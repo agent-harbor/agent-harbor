@@ -40,9 +40,12 @@
 //! deployment by exporting `AH_VM_BASE_IMAGE` before starting the
 //! daemon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::ffi::OsString;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use ah_cloud_bootstrap::{
@@ -62,7 +65,8 @@ use async_trait::async_trait;
 /// concurrent `vm-sessions/launch` requests.
 pub struct TartVmSessionLauncher {
     orchestrator: Arc<TartOrchestrator>,
-    active_vms: Mutex<HashMap<String, String>>,
+    active_vms: Mutex<HashMap<String, ActiveVm>>,
+    cleanup_watchdog: VmSessionCleanupWatchdog,
 }
 
 impl TartVmSessionLauncher {
@@ -74,6 +78,7 @@ impl TartVmSessionLauncher {
         Arc::new(Self {
             orchestrator,
             active_vms: Mutex::new(HashMap::new()),
+            cleanup_watchdog: VmSessionCleanupWatchdog::production(),
         })
     }
 }
@@ -151,17 +156,34 @@ impl VmSessionLauncher for TartVmSessionLauncher {
             let _ = self.orchestrator.delete_vm(&vm_id, true);
             return Err(format!("start_vm for session '{}': {err}", session_name));
         }
-        remember_active_vm(&self.active_vms, spec, &vm_id)?;
+        let cleanup_cancel_file = match self.cleanup_watchdog.register(&vm_id, "tart") {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = self.orchestrator.delete_vm(&vm_id, true);
+                return Err(err);
+            }
+        };
+        let active_vm = ActiveVm {
+            vm_id,
+            cleanup_cancel_file,
+        };
+        if let Err(err) = remember_active_vm(&self.active_vms, spec, active_vm.clone()) {
+            let _ = self.orchestrator.delete_vm(&active_vm.vm_id, true);
+            signal_vm_cleanup_watchdog_cancel(&active_vm.cleanup_cancel_file);
+            return Err(err);
+        }
         Ok(())
     }
 
     async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        let Some(vm_id) = take_active_vm(&self.active_vms, spec)? else {
+        let Some(active_vm) = take_active_vm(&self.active_vms, spec)? else {
             return Ok(());
         };
         self.orchestrator
-            .delete_vm(&vm_id, true)
-            .map_err(|e| format!("delete Tart VM '{vm_id}' after session: {e}"))
+            .delete_vm(&active_vm.vm_id, true)
+            .map_err(|e| format!("delete Tart VM '{}' after session: {e}", active_vm.vm_id))?;
+        signal_vm_cleanup_watchdog_cancel(&active_vm.cleanup_cancel_file);
+        Ok(())
     }
 }
 
@@ -174,8 +196,9 @@ impl VmSessionLauncher for TartVmSessionLauncher {
 /// reaches a terminal session state.
 pub struct CloudInitVmSessionLauncher {
     orchestrator: Arc<dyn VmOrchestrator>,
-    active_vms: Mutex<HashMap<String, String>>,
+    active_vms: Mutex<HashMap<String, ActiveVm>>,
     diagnostics_root: Option<PathBuf>,
+    cleanup_watchdog: VmSessionCleanupWatchdog,
 }
 
 impl CloudInitVmSessionLauncher {
@@ -184,6 +207,7 @@ impl CloudInitVmSessionLauncher {
             orchestrator,
             active_vms: Mutex::new(HashMap::new()),
             diagnostics_root: default_vm_diagnostics_root(),
+            cleanup_watchdog: VmSessionCleanupWatchdog::production(),
         })
     }
 
@@ -192,10 +216,24 @@ impl CloudInitVmSessionLauncher {
         orchestrator: Arc<dyn VmOrchestrator>,
         diagnostics_root: PathBuf,
     ) -> Arc<Self> {
+        Self::new_with_test_runtime(
+            orchestrator,
+            Some(diagnostics_root),
+            VmSessionCleanupWatchdog::noop_for_tests(),
+        )
+    }
+
+    #[cfg(test)]
+    fn new_with_test_runtime(
+        orchestrator: Arc<dyn VmOrchestrator>,
+        diagnostics_root: Option<PathBuf>,
+        cleanup_watchdog: VmSessionCleanupWatchdog,
+    ) -> Arc<Self> {
         Arc::new(Self {
             orchestrator,
             active_vms: Mutex::new(HashMap::new()),
-            diagnostics_root: Some(diagnostics_root),
+            diagnostics_root,
+            cleanup_watchdog,
         })
     }
 }
@@ -257,17 +295,39 @@ impl VmSessionLauncher for CloudInitVmSessionLauncher {
             }
             return Err(detail);
         }
-        remember_active_vm(&self.active_vms, spec, &vm_id)?;
+        let orchestrator_arg = if spec.vm_orchestrator == "auto" {
+            "qemu"
+        } else {
+            spec.vm_orchestrator.as_str()
+        };
+        let cleanup_cancel_file = match self.cleanup_watchdog.register(&vm_id, orchestrator_arg) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = self.orchestrator.delete_vm(&vm_id, true);
+                return Err(err);
+            }
+        };
+        let active_vm = ActiveVm {
+            vm_id,
+            cleanup_cancel_file,
+        };
+        if let Err(err) = remember_active_vm(&self.active_vms, spec, active_vm.clone()) {
+            let _ = self.orchestrator.delete_vm(&active_vm.vm_id, true);
+            signal_vm_cleanup_watchdog_cancel(&active_vm.cleanup_cancel_file);
+            return Err(err);
+        }
         Ok(())
     }
 
     async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        let Some(vm_id) = take_active_vm(&self.active_vms, spec)? else {
+        let Some(active_vm) = take_active_vm(&self.active_vms, spec)? else {
             return Ok(());
         };
         self.orchestrator
-            .delete_vm(&vm_id, true)
-            .map_err(|e| format!("delete VM '{vm_id}' after session: {e}"))
+            .delete_vm(&active_vm.vm_id, true)
+            .map_err(|e| format!("delete VM '{}' after session: {e}", active_vm.vm_id))?;
+        signal_vm_cleanup_watchdog_cancel(&active_vm.cleanup_cancel_file);
+        Ok(())
     }
 }
 
@@ -306,26 +366,203 @@ fn active_vm_key(spec: &VmLaunchSpec) -> String {
     format!("{}:{}", spec.vm_name, spec.bootstrap_jti)
 }
 
+#[derive(Debug, Clone)]
+struct ActiveVm {
+    vm_id: String,
+    cleanup_cancel_file: PathBuf,
+}
+
 fn remember_active_vm(
-    active_vms: &Mutex<HashMap<String, String>>,
+    active_vms: &Mutex<HashMap<String, ActiveVm>>,
     spec: &VmLaunchSpec,
-    vm_id: &str,
+    active_vm: ActiveVm,
 ) -> Result<(), String> {
     active_vms
         .lock()
         .map_err(|_| "active VM map lock poisoned".to_string())?
-        .insert(active_vm_key(spec), vm_id.to_string());
+        .insert(active_vm_key(spec), active_vm);
     Ok(())
 }
 
 fn take_active_vm(
-    active_vms: &Mutex<HashMap<String, String>>,
+    active_vms: &Mutex<HashMap<String, ActiveVm>>,
     spec: &VmLaunchSpec,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ActiveVm>, String> {
     Ok(active_vms
         .lock()
         .map_err(|_| "active VM map lock poisoned".to_string())?
         .remove(&active_vm_key(spec)))
+}
+
+type SpawnVmCleanupWatchdog = dyn Fn(Vec<OsString>) -> Result<u32, String> + Send + Sync;
+
+#[derive(Clone)]
+struct VmSessionCleanupWatchdog {
+    root: PathBuf,
+    parent_pid: u32,
+    spawn: Arc<SpawnVmCleanupWatchdog>,
+}
+
+impl VmSessionCleanupWatchdog {
+    fn production() -> Self {
+        Self {
+            root: default_vm_cleanup_watchdog_root(),
+            parent_pid: std::process::id(),
+            spawn: Arc::new(spawn_vm_cleanup_watchdog_command),
+        }
+    }
+
+    fn register(&self, vm_id: &str, orchestrator_id: &str) -> Result<PathBuf, String> {
+        let cancel_file =
+            vm_session_cleanup_watchdog_cancel_file(&self.root, vm_id, self.parent_pid);
+        if let Some(parent) = cancel_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "create VM cleanup watchdog directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        if cancel_file.exists() {
+            fs::remove_file(&cancel_file).map_err(|e| {
+                format!(
+                    "remove stale VM cleanup watchdog sentinel '{}': {e}",
+                    cancel_file.display()
+                )
+            })?;
+        }
+
+        let args =
+            vm_session_cleanup_watchdog_args(vm_id, orchestrator_id, self.parent_pid, &cancel_file);
+        let watchdog_pid = (self.spawn)(args).map_err(|e| {
+            format!("spawn cleanup watchdog for temporary VM '{vm_id}' ({orchestrator_id}): {e}")
+        })?;
+        tracing::info!(
+            vm_id,
+            orchestrator_id,
+            parent_pid = self.parent_pid,
+            watchdog_pid,
+            cancel_file = %cancel_file.display(),
+            "spawned daemon-backed VM cleanup watchdog"
+        );
+        Ok(cancel_file)
+    }
+
+    #[cfg(test)]
+    fn noop_for_tests() -> Self {
+        Self {
+            root: std::env::temp_dir().join(format!(
+                "ah-vm-cleanup-watchdog-test-{}",
+                std::process::id()
+            )),
+            parent_pid: 1,
+            spawn: Arc::new(|_| Ok(0)),
+        }
+    }
+
+    #[cfg(test)]
+    fn recording_for_tests(
+        root: PathBuf,
+        parent_pid: u32,
+        calls: Arc<Mutex<Vec<Vec<OsString>>>>,
+    ) -> Self {
+        Self {
+            root,
+            parent_pid,
+            spawn: Arc::new(move |args| {
+                calls.lock().expect("watchdog calls").push(args);
+                Ok(2468)
+            }),
+        }
+    }
+}
+
+fn spawn_vm_cleanup_watchdog_command(args: Vec<OsString>) -> Result<u32, String> {
+    let executable = std::env::current_exe()
+        .map_err(|e| format!("resolve current ah executable for cleanup watchdog: {e}"))?;
+    let mut command = Command::new(executable);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .map(|child| child.id())
+        .map_err(|e| format!("execute hidden `ah vm cleanup-watchdog`: {e}"))
+}
+
+fn signal_vm_cleanup_watchdog_cancel(cancel_file: &Path) {
+    if let Some(parent) = cancel_file.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            tracing::warn!(
+                cancel_file = %cancel_file.display(),
+                error = %err,
+                "failed to create VM cleanup watchdog cancel directory"
+            );
+            return;
+        }
+    }
+    if let Err(err) = fs::write(cancel_file, b"normal teardown completed\n") {
+        tracing::warn!(
+            cancel_file = %cancel_file.display(),
+            error = %err,
+            "failed to signal VM cleanup watchdog cancellation"
+        );
+    }
+}
+
+fn vm_session_cleanup_watchdog_args(
+    vm_id: &str,
+    orchestrator_id: &str,
+    parent_pid: u32,
+    cancel_file: &Path,
+) -> Vec<OsString> {
+    vec![
+        OsString::from("vm"),
+        OsString::from("--orchestrator"),
+        OsString::from(orchestrator_id),
+        OsString::from("cleanup-watchdog"),
+        OsString::from(vm_id),
+        OsString::from("--parent-pid"),
+        OsString::from(parent_pid.to_string()),
+        OsString::from("--cancel-file"),
+        cancel_file.as_os_str().to_os_string(),
+    ]
+}
+
+fn vm_session_cleanup_watchdog_cancel_file(root: &Path, vm_id: &str, parent_pid: u32) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    vm_id.hash(&mut hasher);
+    parent_pid.hash(&mut hasher);
+    let hash = hasher.finish();
+    let stem = sanitized_watchdog_file_stem(vm_id);
+    root.join(format!("{parent_pid}-{stem}-{hash:016x}.cancel"))
+}
+
+fn sanitized_watchdog_file_stem(value: &str) -> String {
+    let stem: String = value
+        .chars()
+        .map(|ch| match ch {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => ch,
+            _ => '-',
+        })
+        .take(72)
+        .collect();
+    if stem.is_empty() {
+        "vm".to_string()
+    } else {
+        stem
+    }
+}
+
+fn default_vm_cleanup_watchdog_root() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("agent-harbor")
+        .join("vm-cleanup-watchdogs")
 }
 
 fn default_vm_diagnostics_root() -> Option<PathBuf> {
@@ -368,6 +605,7 @@ fn collect_vm_launch_diagnostics(
 mod tests {
     use super::*;
     use ah_vm::mock::MockVmOrchestrator;
+    use std::ffi::OsStr;
 
     fn sample_spec() -> VmLaunchSpec {
         VmLaunchSpec {
@@ -389,7 +627,15 @@ mod tests {
         let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
         let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
         let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
-        let launcher = CloudInitVmSessionLauncher::new(orchestrator);
+        let watchdog_root = tempfile::tempdir().expect("watchdog root");
+        let watchdog_calls = Arc::new(Mutex::new(Vec::new()));
+        let cleanup_watchdog = VmSessionCleanupWatchdog::recording_for_tests(
+            watchdog_root.path().to_path_buf(),
+            4242,
+            watchdog_calls.clone(),
+        );
+        let launcher =
+            CloudInitVmSessionLauncher::new_with_test_runtime(orchestrator, None, cleanup_watchdog);
         let spec = sample_spec();
 
         launcher.launch(&spec).await.expect("launch through mock");
@@ -419,6 +665,35 @@ mod tests {
         let start_calls = mock.calls_for("start_vm");
         assert_eq!(start_calls.len(), 1, "created VM should be started");
         let backend_vm_id = start_calls[0].args[0].clone();
+        let watchdog_calls = watchdog_calls.lock().expect("watchdog calls").clone();
+        assert_eq!(
+            watchdog_calls.len(),
+            1,
+            "successful daemon-backed VM launches must arm a cleanup watchdog"
+        );
+        let expected_cancel_file =
+            vm_session_cleanup_watchdog_cancel_file(watchdog_root.path(), &backend_vm_id, 4242);
+        let watchdog_args: Vec<&OsStr> =
+            watchdog_calls[0].iter().map(OsString::as_os_str).collect();
+        assert_eq!(
+            watchdog_args,
+            vec![
+                OsStr::new("vm"),
+                OsStr::new("--orchestrator"),
+                OsStr::new("qemu"),
+                OsStr::new("cleanup-watchdog"),
+                OsStr::new(backend_vm_id.as_str()),
+                OsStr::new("--parent-pid"),
+                OsStr::new("4242"),
+                OsStr::new("--cancel-file"),
+                expected_cancel_file.as_os_str(),
+            ],
+            "daemon-backed VM sessions must arm the hidden cleanup watchdog with a cancel sentinel"
+        );
+        assert!(
+            !expected_cancel_file.exists(),
+            "cancel sentinel should not exist before normal teardown finishes"
+        );
 
         launcher.teardown(&spec).await.expect("teardown through mock");
 
@@ -433,6 +708,10 @@ mod tests {
             delete_calls[0].args.iter().any(|arg| arg == "force=true"),
             "teardown should force-delete the created VM, got {:?}",
             delete_calls[0].args
+        );
+        assert!(
+            expected_cancel_file.exists(),
+            "normal teardown should signal the watchdog only after deleting the VM"
         );
     }
 
@@ -498,6 +777,27 @@ mod tests {
         assert_eq!(
             payload.enrollment.fleet_url.as_deref(),
             Some("https://127.0.0.1:34160")
+        );
+    }
+
+    #[test]
+    fn cleanup_watchdog_cancel_file_stays_under_runtime_root() {
+        let root = PathBuf::from("/tmp/ah-watchdog-root");
+        let path = vm_session_cleanup_watchdog_cancel_file(&root, "../../vm/id with spaces", 99);
+
+        assert!(
+            path.starts_with(&root),
+            "watchdog cancel files must stay below the runtime root: {}",
+            path.display()
+        );
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        assert!(
+            !file_name.contains('/'),
+            "cancel file name must not preserve path separators: {file_name}"
+        );
+        assert!(
+            file_name.starts_with("99-..-..-vm-id-with-spaces-"),
+            "unexpected sanitized cancel file name: {file_name}"
         );
     }
 }

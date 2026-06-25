@@ -150,6 +150,27 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
         .collect()
 }
 
+fn recording_infrastructure_env_vars() -> Vec<String> {
+    const PASSTHROUGH_KEYS: &[&str] = &[
+        "AH_DAEMON_PID_FILE",
+        "AH_DAEMON_CONTROL_SOCK",
+        "AH_SOCKET_DIR",
+        "AH_HOME",
+        "AH_DAEMON_DB_PATH",
+        "AH_VM_SESSION_LAUNCH_URL",
+        "AH_FLEET_URL",
+        "AH_VM_SESSION_GUEST_SERVER_URL",
+        "AH_VM_SESSION_GUEST_FLEET_URL",
+        "AH_VM_SESSION_TENANT_ID",
+        "AH_VM_SESSION_PROJECT_ID",
+    ];
+
+    PASSTHROUGH_KEYS
+        .iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| format!("{key}={value}")))
+        .collect()
+}
+
 fn recording_task_manager_socket(monitoring_enabled: bool) -> Option<String> {
     if !monitoring_enabled {
         return None;
@@ -674,6 +695,7 @@ macro_rules! define_agent_launcher {
                 let agent_model = self.common.model.clone();
 
                 let mut env_vars = recording_env_vars_for_agent($agent);
+                env_vars.extend(recording_infrastructure_env_vars());
                 if let Some(socket) = notification_socket.as_ref() {
                     // The direct launcher records an `ah <agent> --no-record`
                     // child. When transparent request capture was explicitly
@@ -877,6 +899,35 @@ mod tests {
         assert!(env_vars.contains(&"CODEX_API_BASE=http://127.0.0.1:23456/".to_string()));
         assert!(env_vars.contains(&"CODEX_API_KEY=test-codex-key".to_string()));
         assert!(!env_vars.iter().any(|value| value.starts_with("CURSOR_API_ENDPOINT=")));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn recording_infrastructure_env_forwards_private_daemon_endpoint() {
+        let _pid = EnvGuard::set("AH_DAEMON_PID_FILE", "/tmp/review-run/server.pid");
+        let _control = EnvGuard::set("AH_DAEMON_CONTROL_SOCK", "/tmp/review-run/daemon.sock");
+        let _socket_dir = EnvGuard::set("AH_SOCKET_DIR", "/tmp/review-run");
+        let _home = EnvGuard::set("AH_HOME", "/tmp/review-run/home");
+        let _db = EnvGuard::set("AH_DAEMON_DB_PATH", "/tmp/review-run/daemon.sqlite");
+        let _launch = EnvGuard::set("AH_VM_SESSION_LAUNCH_URL", "http://127.0.0.1:40123");
+        let _fleet = EnvGuard::set("AH_FLEET_URL", "https://127.0.0.1:40124");
+        let _payload = EnvGuard::set("AH_DAEMON_PAYLOAD_VERSION", "stale-parent-version");
+
+        let env_vars = recording_infrastructure_env_vars();
+
+        assert!(env_vars.contains(&"AH_DAEMON_PID_FILE=/tmp/review-run/server.pid".to_string()));
+        assert!(
+            env_vars.contains(&"AH_DAEMON_CONTROL_SOCK=/tmp/review-run/daemon.sock".to_string())
+        );
+        assert!(env_vars.contains(&"AH_SOCKET_DIR=/tmp/review-run".to_string()));
+        assert!(env_vars.contains(&"AH_HOME=/tmp/review-run/home".to_string()));
+        assert!(env_vars.contains(&"AH_DAEMON_DB_PATH=/tmp/review-run/daemon.sqlite".to_string()));
+        assert!(env_vars.contains(&"AH_VM_SESSION_LAUNCH_URL=http://127.0.0.1:40123".to_string()));
+        assert!(env_vars.contains(&"AH_FLEET_URL=https://127.0.0.1:40124".to_string()));
+        assert!(
+            !env_vars.iter().any(|value| value.starts_with("AH_DAEMON_PAYLOAD_VERSION=")),
+            "the child should compute its own payload version for the ah binary it is running"
+        );
     }
 
     #[test]

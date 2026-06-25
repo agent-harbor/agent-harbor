@@ -48,7 +48,10 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ah_vm::VmOrchestrator;
 use anyhow::{Context, Result, bail};
@@ -102,6 +105,10 @@ pub enum VmCommands {
 
     /// Delete a VM and its resources
     Delete(VmDeleteArgs),
+
+    /// Watch a parent process and delete a temporary VM after it exits.
+    #[command(hide = true)]
+    CleanupWatchdog(VmCleanupWatchdogArgs),
 
     /// Manage VM snapshots (M30: create / restore / list).
     Snapshot(VmSnapshotArgs),
@@ -171,6 +178,25 @@ pub struct VmDeleteArgs {
     /// attempting to delete a running VM is an error.
     #[arg(long)]
     pub force: bool,
+}
+
+/// Arguments for the hidden temporary-VM cleanup watchdog.
+#[derive(Debug, Clone, Args)]
+pub struct VmCleanupWatchdogArgs {
+    /// Name or ID of the temporary VM to delete.
+    pub vm: String,
+
+    /// Parent process PID to monitor.
+    #[arg(long)]
+    pub parent_pid: u32,
+
+    /// Poll interval in milliseconds.
+    #[arg(long, default_value = "1000")]
+    pub poll_interval_ms: u64,
+
+    /// Sentinel file that cancels the watchdog during normal teardown.
+    #[arg(long)]
+    pub cancel_file: Option<PathBuf>,
 }
 
 /// Arguments for `ah vm snapshot` (M30).
@@ -433,6 +459,17 @@ impl VmArgs {
             }
             VmCommands::Delete(args) => {
                 let output = run_vm_delete(&orch_refs, &args.vm, args.force)?;
+                print!("{output}");
+            }
+            VmCommands::CleanupWatchdog(args) => {
+                let output = run_vm_cleanup_watchdog(
+                    &orch_refs,
+                    &args.vm,
+                    args.parent_pid,
+                    Duration::from_millis(args.poll_interval_ms),
+                    args.cancel_file.as_deref(),
+                    process_is_alive,
+                )?;
                 print!("{output}");
             }
             VmCommands::Snapshot(args) => {
@@ -720,6 +757,89 @@ pub fn run_vm_delete(
     ))
 }
 
+/// Watch `parent_pid` and force-delete `vm_name_or_id` once the parent exits.
+///
+/// This is used as a crash/SIGTERM backstop for temporary VM-backed agent
+/// sessions. Normal session cleanup may delete the VM first; in that case the
+/// watchdog exits successfully after observing that the VM is already absent.
+pub fn run_vm_cleanup_watchdog<F>(
+    orchestrators: &[&dyn VmOrchestrator],
+    vm_name_or_id: &str,
+    parent_pid: u32,
+    poll_interval: Duration,
+    cancel_file: Option<&Path>,
+    mut parent_alive: F,
+) -> Result<String>
+where
+    F: FnMut(u32) -> bool,
+{
+    while parent_alive(parent_pid) {
+        if cleanup_watchdog_cancelled(cancel_file) {
+            return Ok(format!(
+                "VM cleanup watchdog for '{vm_name_or_id}' cancelled before parent {parent_pid} exited\n"
+            ));
+        }
+        std::thread::sleep(poll_interval);
+    }
+    if cleanup_watchdog_cancelled(cancel_file) {
+        return Ok(format!(
+            "VM cleanup watchdog for '{vm_name_or_id}' cancelled after parent {parent_pid} exited\n"
+        ));
+    }
+
+    let Some((orch, vm_id)) = find_vm_optional(orchestrators, vm_name_or_id)? else {
+        return Ok(format!(
+            "VM '{vm_name_or_id}' already absent after parent {parent_pid} exited\n"
+        ));
+    };
+
+    orch.delete_vm(&vm_id, true).with_context(|| {
+        format!(
+            "Failed to delete temporary VM '{}' on {} after parent {} exited",
+            vm_name_or_id,
+            orch.name(),
+            parent_pid
+        )
+    })?;
+
+    Ok(format!(
+        "VM '{}' deleted after parent {} exited (orchestrator: {})\n",
+        vm_name_or_id,
+        parent_pid,
+        orch.name()
+    ))
+}
+
+fn cleanup_watchdog_cancelled(cancel_file: Option<&Path>) -> bool {
+    let Some(path) = cancel_file else {
+        return false;
+    };
+    if !path.exists() {
+        return false;
+    }
+    let _ = fs::remove_file(path);
+    true
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// M30: dispatch the `ah vm snapshot create|restore|list` subcommand to the
 /// orchestrator that owns `vm`.
 ///
@@ -837,6 +957,23 @@ fn find_vm<'a>(
     orchestrators: &[&'a dyn VmOrchestrator],
     vm_name_or_id: &str,
 ) -> Result<(&'a dyn VmOrchestrator, String)> {
+    if let Some(found) = find_vm_optional(orchestrators, vm_name_or_id)? {
+        return Ok(found);
+    }
+
+    // Not found in any orchestrator.
+    let searched: Vec<&str> = orchestrators.iter().map(|o| o.id()).collect();
+    bail!(
+        "VM '{}' not found in any orchestrator (searched: {})",
+        vm_name_or_id,
+        searched.join(", ")
+    )
+}
+
+fn find_vm_optional<'a>(
+    orchestrators: &[&'a dyn VmOrchestrator],
+    vm_name_or_id: &str,
+) -> Result<Option<(&'a dyn VmOrchestrator, String)>> {
     // Phase 1: Try by exact VM ID (using get_vm which looks up by ID).
     for orch in orchestrators {
         match orch.get_vm(&vm_name_or_id.to_string()) {
@@ -846,7 +983,7 @@ fn find_vm<'a>(
                     orchestrator = orch.id(),
                     "found VM by ID"
                 );
-                return Ok((*orch, vm_name_or_id.to_string()));
+                return Ok(Some((*orch, vm_name_or_id.to_string())));
             }
             Err(ah_vm::VmError::NotFound(_)) => continue,
             Err(e) => {
@@ -878,17 +1015,11 @@ fn find_vm<'a>(
                 orchestrator = orch.id(),
                 "found VM by name"
             );
-            return Ok((*orch, vm.id.clone()));
+            return Ok(Some((*orch, vm.id.clone())));
         }
     }
 
-    // Not found in any orchestrator.
-    let searched: Vec<&str> = orchestrators.iter().map(|o| o.id()).collect();
-    bail!(
-        "VM '{}' not found in any orchestrator (searched: {})",
-        vm_name_or_id,
-        searched.join(", ")
-    )
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,6 +1311,126 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
         assert_eq!(parsed["count"], 1);
         assert_eq!(parsed["snapshots"][0], "v1");
+    }
+
+    #[test]
+    fn cleanup_watchdog_deletes_temporary_vm_after_parent_exits() {
+        use ah_vm::VmCreateOptions;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("temporary-review-vm"),
+                image: "ubuntu:22.04",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create temporary VM");
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+        let mut polls = 0;
+
+        let output =
+            run_vm_cleanup_watchdog(&orchs, &vm_id, 42, Duration::from_millis(0), None, |_| {
+                polls += 1;
+                polls == 1
+            })
+            .expect("watchdog cleanup");
+
+        assert!(
+            output.contains("deleted after parent 42 exited"),
+            "unexpected output: {output}"
+        );
+        let delete_calls = mock.calls_for("delete_vm");
+        assert_eq!(
+            delete_calls.len(),
+            1,
+            "watchdog must delete the temporary VM"
+        );
+        assert_eq!(delete_calls[0].args[0], vm_id);
+        assert!(
+            delete_calls[0].args.iter().any(|arg| arg == "force=true"),
+            "watchdog cleanup must force-delete temporary VMs: {:?}",
+            delete_calls[0].args
+        );
+    }
+
+    #[test]
+    fn cleanup_watchdog_treats_already_deleted_vm_as_success() {
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let mock = MockVmOrchestrator::new();
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+
+        let output = run_vm_cleanup_watchdog(
+            &orchs,
+            "missing-temporary-vm",
+            42,
+            Duration::from_millis(0),
+            None,
+            |_| false,
+        )
+        .expect("already-clean cleanup should be success");
+
+        assert!(
+            output.contains("already absent after parent 42 exited"),
+            "unexpected output: {output}"
+        );
+        assert!(
+            mock.calls_for("delete_vm").is_empty(),
+            "watchdog must not issue delete when the VM is already absent"
+        );
+    }
+
+    #[test]
+    fn cleanup_watchdog_cancel_file_skips_delete() {
+        use ah_vm::VmCreateOptions;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cancel_file = temp.path().join("cancel");
+        fs::write(&cancel_file, b"normal teardown").expect("write cancel sentinel");
+        let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("temporary-review-vm"),
+                image: "ubuntu:22.04",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create temporary VM");
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+
+        let output = run_vm_cleanup_watchdog(
+            &orchs,
+            &vm_id,
+            42,
+            Duration::from_millis(0),
+            Some(&cancel_file),
+            |_| true,
+        )
+        .expect("cancelled watchdog should succeed");
+
+        assert!(
+            output.contains("cancelled before parent 42 exited"),
+            "unexpected output: {output}"
+        );
+        assert!(
+            !cancel_file.exists(),
+            "watchdog should consume the one-shot cancel sentinel"
+        );
+        assert!(
+            mock.calls_for("delete_vm").is_empty(),
+            "cancelled watchdog must not delete a VM during normal teardown"
+        );
     }
 
     #[test]

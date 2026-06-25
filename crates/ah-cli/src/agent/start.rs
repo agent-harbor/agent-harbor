@@ -5223,11 +5223,12 @@ impl AgentStartArgs {
         // blocking client both lives and dies off the async runtime. The
         // orchestrator is intentionally not returned (it would be dropped on
         // the async thread); temporary-VM teardown reconstructs it below.
-        let (vm_id, is_temporary) = {
+        let (vm_id, is_temporary, orchestrator_id) = {
             let args = self.clone();
             let starting_point_image = starting_point_image.clone();
-            tokio::task::spawn_blocking(move || -> anyhow::Result<(String, bool)> {
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(String, bool, String)> {
                 let orchestrator = args.create_vm_orchestrator()?;
+                let orchestrator_id = orchestrator.id().to_string();
                 tracing::info!(
                     orchestrator_id = orchestrator.id(),
                     orchestrator_name = orchestrator.name(),
@@ -5253,7 +5254,7 @@ impl AgentStartArgs {
                             .start_vm(name)
                             .map_err(|e| anyhow::anyhow!("failed to start VM '{}': {}", name, e))?;
                     }
-                    Ok((name.clone(), false))
+                    Ok((name.clone(), false, orchestrator_id))
                 } else {
                     let vm_name = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
                     tracing::info!(vm_name = %vm_name, "creating temporary VM");
@@ -5275,12 +5276,16 @@ impl AgentStartArgs {
                         anyhow::anyhow!("failed to start temporary VM '{}': {}", id, e)
                     })?;
                     tracing::info!(vm_id = %id, "temporary VM created and started");
-                    Ok((id, true))
+                    Ok((id, true, orchestrator_id))
                 }
             })
             .await
             .map_err(|e| anyhow::anyhow!("VM orchestrator task panicked: {e}"))??
         };
+
+        if is_temporary {
+            spawn_temporary_vm_cleanup_watchdog(&vm_id, &orchestrator_id);
+        }
 
         // Run the main VM execution flow, capturing any error so we can
         // clean up the temporary VM regardless of success or failure.
@@ -5566,6 +5571,19 @@ impl AgentStartArgs {
                 "devcontainer session launch requires the daemon REST \
                  /api/v1/vm-sessions/launch endpoint; the in-process LR2 VM fallback \
                  cannot boot devcontainers. Restart the Agent Harbor daemon/server and retry."
+            );
+        }
+        if self.sandbox_type == "vm"
+            && (matches!(
+                self.vm_orchestrator.as_str(),
+                "qemu" | "lima" | "hyperv" | "virtualbox"
+            ) || (cfg!(target_os = "linux") && self.vm_orchestrator == "auto"))
+        {
+            anyhow::bail!(
+                "VM session launch with --vm-orchestrator {} requires the daemon REST \
+                 /api/v1/vm-sessions/launch endpoint; the in-process LR2 fallback \
+                 cannot boot this VM backend. Restart the Agent Harbor daemon/server and retry.",
+                self.vm_orchestrator
             );
         }
         Ok(())
@@ -6085,6 +6103,62 @@ fn cleanup_temporary_vm(orchestrator: &dyn VmOrchestrator, vm_id: &ah_vm::VmId) 
             "failed to delete temporary VM during cleanup"
         );
     }
+}
+
+fn spawn_temporary_vm_cleanup_watchdog(vm_id: &ah_vm::VmId, orchestrator_id: &str) {
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                orchestrator_id,
+                error = %err,
+                "cleanup watchdog: could not resolve current ah executable"
+            );
+            return;
+        }
+    };
+    let args = temporary_vm_cleanup_watchdog_args(vm_id, orchestrator_id, std::process::id());
+    let mut command = Command::new(executable);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match command.spawn() {
+        Ok(child) => {
+            tracing::info!(
+                vm_id = %vm_id,
+                orchestrator_id,
+                watchdog_pid = child.id(),
+                "spawned temporary VM cleanup watchdog"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                orchestrator_id,
+                error = %err,
+                "failed to spawn temporary VM cleanup watchdog"
+            );
+        }
+    }
+}
+
+fn temporary_vm_cleanup_watchdog_args(
+    vm_id: &ah_vm::VmId,
+    orchestrator_id: &str,
+    parent_pid: u32,
+) -> Vec<OsString> {
+    vec![
+        OsString::from("vm"),
+        OsString::from("--orchestrator"),
+        OsString::from(orchestrator_id),
+        OsString::from("cleanup-watchdog"),
+        OsString::from(vm_id),
+        OsString::from("--parent-pid"),
+        OsString::from(parent_pid.to_string()),
+    ]
 }
 
 // The legacy URL-based VM REST helpers (`create_task_via_rest_url`,
@@ -10438,6 +10512,23 @@ trust_level = "trusted"
     }
 
     #[test]
+    fn qemu_lr2_fallback_fails_before_vm_provisioning() {
+        let args = vm_orch_test_args("vm", "qemu", "linux");
+
+        let error = args
+            .validate_lr2_fallback_supported()
+            .expect_err("qemu launches require the daemon REST route");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("/api/v1/vm-sessions/launch")
+                && message.contains("cannot boot this VM backend")
+                && !message.contains("vm_provisioning supports"),
+            "diagnostic should explain the missing daemon route without falling into stale VM provisioning, got: {message}"
+        );
+    }
+
+    #[test]
     fn qemu_vm_orchestrator_is_not_hardcoded_as_unimplemented() {
         let args = vm_orch_test_args("vm", "qemu", "linux");
 
@@ -10455,6 +10546,27 @@ trust_level = "trusted"
                 );
             }
         }
+    }
+
+    #[test]
+    fn temporary_vm_cleanup_watchdog_args_target_hidden_vm_command() {
+        let vm_id = "ah-agent-temporary-123".to_string();
+        let args = temporary_vm_cleanup_watchdog_args(&vm_id, "qemu", 12345);
+        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("vm"),
+                OsStr::new("--orchestrator"),
+                OsStr::new("qemu"),
+                OsStr::new("cleanup-watchdog"),
+                OsStr::new("ah-agent-temporary-123"),
+                OsStr::new("--parent-pid"),
+                OsStr::new("12345"),
+            ],
+            "temporary VM sessions must spawn the cleanup watchdog with the owning parent pid"
+        );
     }
 
     #[test]

@@ -172,10 +172,6 @@ fn timeline_metadata_keyed_by_ref(
     metadata
 }
 
-fn datetime_from_millis(timestamp: u64) -> Option<DateTime<Utc>> {
-    DateTime::<Utc>::from_timestamp_millis(timestamp as i64)
-}
-
 fn relative_seconds(base_time: DateTime<Utc>, time: DateTime<Utc>) -> f64 {
     let millis = (time - base_time).num_milliseconds().max(0);
     millis as f64 / 1000.0
@@ -190,9 +186,7 @@ fn choose_base_time(
     if let Some(started_at) = session.session.started_at {
         candidates.push(started_at);
     }
-    if let Some(first_event_time) =
-        events.iter().filter_map(|event| datetime_from_millis(event.timestamp())).min()
-    {
+    if let Some(first_event_time) = events.iter().filter_map(session_event_datetime).min() {
         candidates.push(first_event_time);
     }
     if let Some(first_snapshot_time) = snapshots.iter().map(|snapshot| snapshot.created_at).min() {
@@ -751,7 +745,7 @@ fn nearest_snapshot_for_event(
     event_timestamp: u64,
     snapshots: &[SnapshotMetadata],
 ) -> Option<&SnapshotMetadata> {
-    let event_time = datetime_from_millis(event_timestamp)?;
+    let event_time = event_timestamp_to_datetime(event_timestamp)?;
     snapshots
         .iter()
         .filter(|snapshot| snapshot.created_at <= event_time)
@@ -860,7 +854,7 @@ async fn build_timeline_data(
     let mut moment_ids = HashSet::new();
     for (idx, event) in events.iter().enumerate() {
         let timestamp = event.timestamp();
-        let event_time = datetime_from_millis(timestamp).unwrap_or(base_time);
+        let event_time = session_event_datetime(event).unwrap_or(base_time);
         let snapshot = nearest_snapshot_for_event(timestamp, &snapshots);
         let id = format!("event-{idx}");
         moment_ids.insert(id.clone());
@@ -2258,7 +2252,7 @@ pub async fn download_session_recording(
         .events
         .iter()
         .map(|event| {
-            let event_ts = datetime_from_millis(event.timestamp()).unwrap_or(data.base_time);
+            let event_ts = session_event_datetime(event).unwrap_or(data.base_time);
             SessionRecordingEvent {
                 ts: relative_seconds(data.base_time, event_ts),
                 stream: event_kind(event).to_string(),
@@ -5100,6 +5094,65 @@ mod tests {
         assert_eq!(
             response.duration_sec, response.current_time,
             "running timeline duration should grow with currentTime so scrubbers can scale live sessions"
+        );
+    }
+
+    #[test]
+    fn timeline_uses_second_precision_event_timestamps_for_live_recordings() {
+        let started_at = Utc::now() - chrono::Duration::seconds(120);
+        let event_timestamp = started_at.timestamp() as u64;
+        let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
+        let internal_session = InternalSession {
+            session: test_session(
+                "second-precision-live-timeline",
+                SessionStatus::Running,
+                started_at,
+            ),
+            created_at: started_at,
+            updated_at: started_at,
+            logs: Vec::new(),
+            events: vec![event.clone()],
+            observed_timeline: None,
+            fleet_assignment: None,
+        };
+
+        let base_time = choose_base_time(&internal_session, std::slice::from_ref(&event), &[]);
+        let event_time = session_event_datetime(&event).expect("second-precision timestamp");
+        let event_offset = relative_seconds(base_time, event_time);
+
+        assert!(
+            event_offset < 1.0,
+            "second-precision event should anchor near the live session start, got {event_offset}s"
+        );
+
+        let response = timeline_response(&TimelineData {
+            session: internal_session.session,
+            events: vec![event],
+            snapshots: Vec::new(),
+            fs_snapshots: Vec::new(),
+            moments: vec![SessionMoment {
+                id: "event-0".to_string(),
+                ts: event_offset,
+                label: "Status: running".to_string(),
+                kind: "event".to_string(),
+                type_: "status".to_string(),
+                description: None,
+                fs_snapshot_id: None,
+                snapshot_id: None,
+                event_index: Some(0),
+                event_timestamp: Some(event_timestamp),
+            }],
+            base_time,
+            duration_sec: event_offset,
+        });
+
+        assert!(
+            response.current_time < 3600.0,
+            "live timeline duration should remain bounded by wall-clock runtime, got {response:?}"
+        );
+        assert!(
+            response.current_time >= 100.0,
+            "live timeline duration should still advance for running sessions: {response:?}"
         );
     }
 

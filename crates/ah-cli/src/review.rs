@@ -14,8 +14,10 @@
 //! mode because workspace preparation happens inside the guest.
 
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -512,12 +514,12 @@ impl ReviewInvocation {
         validate_reviewers(&reviewers)?;
         let execution = resolve_review_execution(&self.common, reviewers.len())?;
         validate_review_configuration(&self.common, execution)?;
-        if !self.common.dry_run {
-            validate_live_review_launch(&self.common, execution).await?;
-        }
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
+        if !self.common.dry_run {
+            validate_live_review_launch(&self.common, execution, &run_dir).await?;
+        }
 
         println!("Review scope: {}", subject.scope_label());
         println!("Review target:\n{}\n", subject.summary);
@@ -1546,11 +1548,12 @@ fn validate_review_completion_policy(
 async fn validate_live_review_launch(
     common: &ReviewCommonArgs,
     execution: ReviewExecution,
+    run_dir: &Path,
 ) -> anyhow::Result<()> {
     if execution.concurrent_sessions > 1 {
         validate_review_multiplexer_for_live_launch(common.multiplexer.as_ref())?;
     }
-    ensure_review_recording_daemon().await
+    ensure_review_recording_daemon(run_dir).await
 }
 
 fn validate_review_multiplexer_for_live_launch(
@@ -1562,8 +1565,8 @@ fn validate_review_multiplexer_for_live_launch(
     Ok(())
 }
 
-async fn ensure_review_recording_daemon() -> anyhow::Result<()> {
-    let opts = review_recording_daemon_options()
+async fn ensure_review_recording_daemon(run_dir: &Path) -> anyhow::Result<()> {
+    let opts = review_recording_daemon_options(run_dir)
         .context("building daemon launch options for review session recording")?;
     match ensure_review_recording_daemon_once(opts.clone()).await {
         Ok(()) => Ok(()),
@@ -1732,7 +1735,44 @@ async fn wait_for_review_recording_daemon_pid_file_with_grace(
     }
 }
 
-fn review_recording_daemon_options() -> anyhow::Result<ah_daemon::client::EnsureDaemonOptions> {
+#[derive(Clone, Debug)]
+struct ReviewRecordingDaemonPaths {
+    pid_file_path: PathBuf,
+    control_sock_path: PathBuf,
+    task_manager_sock_path: PathBuf,
+}
+
+fn review_recording_daemon_paths(run_dir: &Path) -> ReviewRecordingDaemonPaths {
+    let state_dir = run_dir.join("recording-daemon");
+    let runtime_dir = review_recording_daemon_runtime_dir(run_dir);
+    ReviewRecordingDaemonPaths {
+        pid_file_path: state_dir.join("server.pid"),
+        control_sock_path: runtime_dir.join("daemon.sock"),
+        task_manager_sock_path: runtime_dir.join("task-manager.sock"),
+    }
+}
+
+fn review_recording_daemon_runtime_dir(run_dir: &Path) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    run_dir.hash(&mut hasher);
+    let hash = hasher.finish();
+    let run_name = run_dir.file_name().and_then(OsStr::to_str).unwrap_or("run");
+    let safe_name = run_name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(48)
+        .collect::<String>();
+    let safe_name = if safe_name.is_empty() {
+        "run".to_string()
+    } else {
+        safe_name
+    };
+    std::env::temp_dir().join(format!("ah-review-{safe_name}-{hash:016x}"))
+}
+
+fn review_recording_daemon_options(
+    run_dir: &Path,
+) -> anyhow::Result<ah_daemon::client::EnsureDaemonOptions> {
     let executable = std::env::var_os("AH_BIN")
         .map(PathBuf::from)
         .map(Ok)
@@ -1742,13 +1782,14 @@ fn review_recording_daemon_options() -> anyhow::Result<ah_daemon::client::Ensure
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating daemon log directory {}", parent.display()))?;
     }
+    let paths = review_recording_daemon_paths(run_dir);
 
     Ok(review_recording_daemon_options_for(
         executable,
         log_file,
-        crate::daemon::resolve_pid_file_path(None),
-        crate::daemon::resolve_control_socket_path(None),
-        ah_core::task_manager_wire::task_manager_socket_path(),
+        paths.pid_file_path,
+        paths.control_sock_path,
+        paths.task_manager_sock_path,
         std::env::vars_os().collect(),
     ))
 }
@@ -5744,6 +5785,32 @@ mod tests {
                 OsStr::new("0"),
             ],
             "review launches must start the recording daemon shape with fleet enabled"
+        );
+    }
+
+    #[test]
+    fn review_recording_daemon_paths_are_scoped_to_the_review_run() {
+        let run_dir = Path::new("/workspace/repo/target/ah-review/run-123");
+        let paths = review_recording_daemon_paths(run_dir);
+
+        assert_eq!(
+            paths.pid_file_path,
+            run_dir.join("recording-daemon").join("server.pid")
+        );
+        assert_ne!(
+            paths.pid_file_path,
+            crate::daemon::resolve_pid_file_path(None),
+            "review recording daemon must not publish to the user-facing daemon PID file"
+        );
+        assert!(
+            paths.control_sock_path.starts_with(std::env::temp_dir()),
+            "review control sockets should stay under a short runtime path: {}",
+            paths.control_sock_path.display()
+        );
+        assert_eq!(
+            paths.control_sock_path.parent(),
+            paths.task_manager_sock_path.parent(),
+            "review control and task-manager sockets must share the private socket namespace"
         );
     }
 
