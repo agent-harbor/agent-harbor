@@ -25,6 +25,7 @@ mod common;
 use std::{collections::HashMap, net::TcpListener, time::Duration};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::DEFAULT_TENANT_ID;
 use ah_rest_api_contract::{
     RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionLogLevel,
     SessionStatus, SessionToolStatus, TaskInfo, VcsInfo, WorkspaceInfo,
@@ -38,6 +39,7 @@ use chrono::Utc;
 use common::acp::set_unique_socket_dir;
 use futures::StreamExt;
 use reqwest::Client;
+use serde_json::Value;
 use serial_test::serial;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -103,11 +105,11 @@ async fn wait_for_health(base_url: &str) {
 /// that the SSE handler uses for event subscription.
 fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String, TenantKey) {
     let session_id = Uuid::new_v4().to_string();
-    let tenant_key = TenantKey::new("default".to_string(), None);
+    let tenant_key = TenantKey::new(DEFAULT_TENANT_ID.to_string(), None);
 
     let session = Session {
         id: session_id.clone(),
-        tenant_id: Some("default".to_string()),
+        tenant_id: Some(DEFAULT_TENANT_ID.to_string()),
         project_id: None,
         task: TaskInfo {
             prompt: prompt.to_string(),
@@ -184,6 +186,8 @@ struct ParsedSseEvent {
     /// The raw JSON data
     #[allow(dead_code)]
     data: String,
+    /// The parsed public SSE JSON payload, if successful
+    json: Option<Value>,
     /// The parsed SessionEvent, if successful
     parsed: Option<SessionEvent>,
 }
@@ -227,10 +231,12 @@ async fn collect_sse_events(
                 }
 
                 if !data.is_empty() {
+                    let json = serde_json::from_str::<Value>(&data).ok();
                     let parsed = serde_json::from_str::<SessionEvent>(&data).ok();
                     events.push(ParsedSseEvent {
                         event_type,
                         data,
+                        json,
                         parsed,
                     });
 
@@ -245,6 +251,18 @@ async fn collect_sse_events(
     // Run collection with timeout - if timeout occurs, we still return what we collected
     let _ = timeout(timeout_duration, collection_future).await;
     events
+}
+
+fn public_event_type(event: &ParsedSseEvent) -> Option<&str> {
+    event.json.as_ref()?.get("type")?.as_str()
+}
+
+fn public_event_message(event: &ParsedSseEvent) -> Option<&str> {
+    event.json.as_ref()?.get("message")?.as_str()
+}
+
+fn public_event_timestamp(event: &ParsedSseEvent) -> Option<u64> {
+    event.json.as_ref()?.get("timestamp")?.as_u64()
 }
 
 // =============================================================================
@@ -320,14 +338,9 @@ async fn test_sse_fence_events_in_order() {
     // Verify we received fence events
     let fence_logs: Vec<_> = collected
         .iter()
-        .filter_map(|e| e.parsed.as_ref())
-        .filter(|e| {
-            if let SessionEvent::Log(log) = e {
-                let msg = String::from_utf8_lossy(&log.message);
-                msg.starts_with("fence.")
-            } else {
-                false
-            }
+        .filter(|event| {
+            public_event_type(event) == Some("log")
+                && public_event_message(event).is_some_and(|message| message.starts_with("fence."))
         })
         .collect();
 
@@ -338,7 +351,8 @@ async fn test_sse_fence_events_in_order() {
     );
 
     // Verify monotonic timestamps
-    let timestamps: Vec<u64> = fence_logs.iter().map(|e| e.timestamp()).collect();
+    let timestamps: Vec<u64> =
+        fence_logs.iter().filter_map(|event| public_event_timestamp(event)).collect();
     for i in 1..timestamps.len() {
         assert!(
             timestamps[i] >= timestamps[i - 1],
@@ -351,13 +365,7 @@ async fn test_sse_fence_events_in_order() {
     // Verify event order by message content
     let messages: Vec<String> = fence_logs
         .iter()
-        .filter_map(|e| {
-            if let SessionEvent::Log(log) = e {
-                Some(String::from_utf8_lossy(&log.message).to_string())
-            } else {
-                None
-            }
-        })
+        .filter_map(|event| public_event_message(event).map(str::to_string))
         .collect();
 
     assert!(
@@ -444,14 +452,10 @@ async fn test_sse_path_fixation_events() {
     // Filter for path events
     let path_logs: Vec<_> = collected
         .iter()
-        .filter_map(|e| e.parsed.as_ref())
-        .filter(|e| {
-            if let SessionEvent::Log(log) = e {
-                let msg = String::from_utf8_lossy(&log.message);
-                msg.starts_with("connect.path.")
-            } else {
-                false
-            }
+        .filter(|event| {
+            public_event_type(event) == Some("log")
+                && public_event_message(event)
+                    .is_some_and(|message| message.starts_with("connect.path."))
         })
         .collect();
 
@@ -464,13 +468,7 @@ async fn test_sse_path_fixation_events() {
     // Verify event types are present
     let messages: Vec<String> = path_logs
         .iter()
-        .filter_map(|e| {
-            if let SessionEvent::Log(log) = e {
-                Some(String::from_utf8_lossy(&log.message).to_string())
-            } else {
-                None
-            }
-        })
+        .filter_map(|event| public_event_message(event).map(str::to_string))
         .collect();
 
     assert!(
@@ -605,7 +603,7 @@ async fn test_sse_mixed_event_stream() {
     let _ = event_pusher.await;
 
     // Verify we received multiple event types
-    let parsed_events: Vec<_> = collected.iter().filter_map(|e| e.parsed.as_ref()).collect();
+    let parsed_events: Vec<_> = collected.iter().filter_map(|event| event.json.as_ref()).collect();
 
     assert!(
         parsed_events.len() >= 8,
@@ -621,12 +619,12 @@ async fn test_sse_mixed_event_stream() {
     let mut thought_count = 0;
 
     for event in &parsed_events {
-        match event {
-            SessionEvent::Status(_) => status_count += 1,
-            SessionEvent::Log(_) => log_count += 1,
-            SessionEvent::ToolUse(_) => tool_use_count += 1,
-            SessionEvent::ToolResult(_) => tool_result_count += 1,
-            SessionEvent::Thought(_) => thought_count += 1,
+        match event.get("type").and_then(Value::as_str) {
+            Some("status") => status_count += 1,
+            Some("log") => log_count += 1,
+            Some("tool_use") => tool_use_count += 1,
+            Some("tool_result") => tool_result_count += 1,
+            Some("thought") => thought_count += 1,
             _ => {}
         }
     }
@@ -641,7 +639,10 @@ async fn test_sse_mixed_event_stream() {
     assert!(thought_count >= 1, "Should have at least 1 thought event");
 
     // Verify ALL timestamps are monotonically increasing
-    let timestamps: Vec<u64> = parsed_events.iter().map(|e| e.timestamp()).collect();
+    let timestamps: Vec<u64> = parsed_events
+        .iter()
+        .filter_map(|event| event.get("timestamp")?.as_u64())
+        .collect();
     for i in 1..timestamps.len() {
         assert!(
             timestamps[i] >= timestamps[i - 1],
@@ -742,11 +743,8 @@ async fn test_sse_reconnect_continues_stream() {
     );
 
     // Check that we received events (either history replay or new events)
-    let all_timestamps: Vec<u64> = reconnect_events
-        .iter()
-        .filter_map(|e| e.parsed.as_ref())
-        .map(|e| e.timestamp())
-        .collect();
+    let all_timestamps: Vec<u64> =
+        reconnect_events.iter().filter_map(public_event_timestamp).collect();
 
     // Timestamps should still be monotonic within the reconnected stream
     for i in 1..all_timestamps.len() {
@@ -813,11 +811,7 @@ async fn test_sse_timestamp_monotonicity_under_load() {
     let collected = collect_sse_events(&client, &sse_url, 60, Duration::from_secs(5)).await;
     let _ = event_pusher.await;
 
-    let timestamps: Vec<u64> = collected
-        .iter()
-        .filter_map(|e| e.parsed.as_ref())
-        .map(|e| e.timestamp())
-        .collect();
+    let timestamps: Vec<u64> = collected.iter().filter_map(public_event_timestamp).collect();
 
     // Verify we received a substantial number of events
     assert!(

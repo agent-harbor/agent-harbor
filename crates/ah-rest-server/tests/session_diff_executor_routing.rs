@@ -62,6 +62,7 @@ use tokio::sync::Mutex;
 /// returns a fixed `SessionDiffPayload` from the M15 fixture.
 struct StubPullClient {
     diff: SessionDiffPayload,
+    transport_error: Option<String>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -69,6 +70,15 @@ impl StubPullClient {
     fn new(diff: SessionDiffPayload) -> Self {
         Self {
             diff,
+            transport_error: None,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn transport_error(diff: SessionDiffPayload, message: impl Into<String>) -> Self {
+        Self {
+            diff,
+            transport_error: Some(message.into()),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -82,6 +92,9 @@ impl StubPullClient {
 impl ExecutorPullClient for StubPullClient {
     async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
         self.calls.lock().await.push(request.method_name().to_string());
+        if let Some(message) = self.transport_error.as_ref() {
+            return Err(PullClientError::Transport(message.clone()));
+        }
         match request {
             PullRpcRequest::GetSessionDiff { .. } => {
                 Ok(PullRpcResponse::SessionDiff(self.diff.clone()))
@@ -111,6 +124,15 @@ fn ephemeral_addr() -> SocketAddr {
 }
 
 async fn spawn_server(session_id: &str, executor_id: &str, diff: SessionDiffPayload) -> Harness {
+    spawn_server_with_pull_client(session_id, executor_id, Arc::new(StubPullClient::new(diff)))
+        .await
+}
+
+async fn spawn_server_with_pull_client(
+    session_id: &str,
+    executor_id: &str,
+    pull_client: Arc<StubPullClient>,
+) -> Harness {
     let addr = ephemeral_addr();
     let config = ServerConfig {
         bind_addr: addr,
@@ -131,7 +153,6 @@ async fn spawn_server(session_id: &str, executor_id: &str, diff: SessionDiffPayl
     );
     state.executor_presence = presence.clone();
 
-    let pull_client = Arc::new(StubPullClient::new(diff));
     let pull_client_dyn: Arc<dyn ExecutorPullClient> = pull_client.clone();
     let router = Arc::new(StaticExecutorRouter::new());
     router
@@ -426,6 +447,64 @@ async fn session_diff_returns_503_when_executor_lost() {
     assert!(
         calls.is_empty(),
         "no pull-RPCs may be issued when the executor is Lost; got {calls:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_diff_returns_503_when_executor_transport_drops() {
+    let session_id = "sess-transport-drop-diff";
+    let executor_id = "exec-transport-drop-diff";
+    let diff = fixture_diff(session_id);
+    let pull_client = Arc::new(StubPullClient::transport_error(diff, "connection lost"));
+    let harness = spawn_server_with_pull_client(session_id, executor_id, pull_client).await;
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/diff", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /diff");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let body: Value = response.json().await.expect("decode 503 body");
+    assert_eq!(body["title"], "Service Unavailable");
+    let detail = body["detail"].as_str().expect("detail");
+    assert!(
+        detail.contains("transport failure") && detail.contains("connection lost"),
+        "unexpected body: {body}"
+    );
+
+    let calls = harness.pull_client.calls().await;
+    assert_eq!(
+        calls,
+        vec!["get_session_diff".to_string()],
+        "transport drop must happen after exactly one attempted pull-RPC"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_files_returns_503_when_executor_transport_drops() {
+    let session_id = "sess-transport-drop-files";
+    let executor_id = "exec-transport-drop-files";
+    let diff = fixture_diff(session_id);
+    let pull_client = Arc::new(StubPullClient::transport_error(diff, "connection lost"));
+    let harness = spawn_server_with_pull_client(session_id, executor_id, pull_client).await;
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/files", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /files");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let body: Value = response.json().await.expect("decode 503 body");
+    assert_eq!(body["title"], "Service Unavailable");
+    let detail = body["detail"].as_str().expect("detail");
+    assert!(
+        detail.contains("transport failure") && detail.contains("connection lost"),
+        "unexpected body: {body}"
+    );
+
+    let calls = harness.pull_client.calls().await;
+    assert_eq!(
+        calls,
+        vec!["get_session_diff".to_string()],
+        "GET /files should dispatch exactly one GetSessionDiff RPC before transport failure"
     );
 }
 

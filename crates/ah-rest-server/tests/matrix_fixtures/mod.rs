@@ -29,7 +29,7 @@
 //!
 //! - [`DendriteFixture::start().await`] — spawns the subprocess on a
 //!   dynamic HTTP port; waits for `/_matrix/client/versions` to
-//!   respond (cap 20 s — dendrite's initial DB migration takes a few
+//!   respond (cap 60 s — dendrite's initial DB migration takes a few
 //!   seconds).
 //! - [`DendriteFixture::base_url`] — `http://127.0.0.1:<port>`.
 //! - [`DendriteFixture::server_name`] — `test.local` (constant).
@@ -73,9 +73,18 @@ pub struct DendriteFixture {
     _tempdir: TempDir,
 }
 
+pub const DENDRITE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn dendrite_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(DENDRITE_HTTP_TIMEOUT)
+        .build()
+        .expect("build dendrite fixture reqwest client")
+}
+
 impl DendriteFixture {
     /// Spawn dendrite on a dynamic port; return once
-    /// `/_matrix/client/versions` responds (max 20 s wait).
+    /// `/_matrix/client/versions` responds (max 60 s wait).
     pub async fn start() -> Self {
         let port = pick_free_port();
         Self::start_on_port(port).await
@@ -171,10 +180,7 @@ impl DendriteFixture {
             .spawn()
             .unwrap_or_else(|e| panic!("spawn dendrite: {e}"));
 
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .expect("build reqwest client");
+        let http = dendrite_http_client();
 
         let fixture = Self {
             http_port: port,
@@ -193,7 +199,7 @@ impl DendriteFixture {
         loop {
             if Instant::now() > deadline {
                 panic!(
-                    "dendrite subprocess did not become ready within 20s (HTTP at {})",
+                    "dendrite subprocess did not become ready within 60s (HTTP at {})",
                     fixture.base_url(),
                 );
             }

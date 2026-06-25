@@ -411,7 +411,42 @@ fn parse_sse_frame(frame: &[u8]) -> Option<SessionEvent> {
         return None;
     }
     let payload = data_lines.join("\n");
-    serde_json::from_str(&payload).ok()
+    let mut value: serde_json::Value = serde_json::from_str(&payload).ok()?;
+    normalize_public_text_event(&mut value);
+    serde_json::from_value(value).ok()
+}
+
+fn normalize_public_text_event(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    match object.get("type").and_then(serde_json::Value::as_str) {
+        Some("log") => {
+            normalize_string_field_to_bytes(object, "message");
+            normalize_string_field_to_bytes(object, "tool_execution_id");
+        }
+        Some("error") => normalize_string_field_to_bytes(object, "message"),
+        _ => {}
+    }
+}
+
+fn normalize_string_field_to_bytes(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) {
+    let Some(text) = object.get(field).and_then(serde_json::Value::as_str).map(str::to_owned)
+    else {
+        return;
+    };
+    object.insert(
+        field.to_string(),
+        serde_json::Value::Array(
+            text.into_bytes()
+                .into_iter()
+                .map(|byte| serde_json::Value::Number(serde_json::Number::from(byte)))
+                .collect(),
+        ),
+    );
 }
 
 /// Get the timestamp from a session event for ordering verification.

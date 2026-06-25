@@ -710,6 +710,24 @@ async fn persist_timeline_snapshot_record(
     snapshot: &SnapshotMetadata,
     metadata: TimelineSnapshotMetadata,
 ) -> ServerResult<()> {
+    let has_session_row = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+        .is_some();
+    if !has_session_row {
+        warn!(
+            session_id = %session_id,
+            snapshot_id = %snapshot.id,
+            "skipping timeline snapshot metadata persistence for AHR-only legacy session"
+        );
+        return Ok(());
+    }
+
     let store = FsSnapshotStore::new(state.db.pool(), tenant_ctx);
     let record = FsSnapshotRecord {
         id: 0,
@@ -908,15 +926,26 @@ async fn build_timeline_data(
     })
 }
 
+fn timeline_elapsed_time(data: &TimelineData) -> f64 {
+    let wall_clock_time = data
+        .session
+        .ended_at
+        .or_else(|| data.session.started_at.map(|_| Utc::now()))
+        .map(|time| relative_seconds(data.base_time, time))
+        .unwrap_or(data.duration_sec);
+    data.duration_sec.max(wall_clock_time)
+}
+
 fn timeline_response(data: &TimelineData) -> SessionTimelineResponse {
     let has_input = data
         .events
         .iter()
         .any(|event| matches!(event, SessionEvent::UserInput(_) | SessionEvent::Log(_)));
+    let current_time = timeline_elapsed_time(data);
     SessionTimelineResponse {
         session_id: data.session.id.clone(),
-        duration_sec: data.duration_sec,
-        current_time: data.duration_sec,
+        duration_sec: current_time,
+        current_time,
         recording: Some(SessionTimelineRecording {
             format: "ahr-json".to_string(),
             uri: Some(format!("/api/v1/sessions/{}/recording", data.session.id)),
@@ -1530,7 +1559,7 @@ fn legacy_recording_candidates(recordings_dir: &FsPath, filters: &FilterQuery) -
             continue;
         };
         let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-        let Ok(metadata) = std::fs::metadata(&events_path) else {
+        let Some(metadata) = legacy_recording_events_metadata(&events_path) else {
             continue;
         };
         let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -1563,6 +1592,18 @@ fn legacy_recording_scan_limit(filters: &FilterQuery) -> Option<usize> {
     Some(desired.clamp(LEGACY_RECORDING_SCAN_MIN, LEGACY_RECORDING_SCAN_MAX))
 }
 
+fn legacy_recording_events_metadata(events_path: &FsPath) -> Option<std::fs::Metadata> {
+    let metadata = std::fs::symlink_metadata(events_path).ok()?;
+    if metadata.is_file() {
+        return Some(metadata);
+    }
+    warn!(
+        path = %events_path.display(),
+        "ignoring legacy recording events path that is not a regular file"
+    );
+    None
+}
+
 fn active_legacy_recording_status_filter(status: &str) -> bool {
     matches!(
         status.to_ascii_lowercase().as_str(),
@@ -1581,6 +1622,7 @@ fn legacy_recording_summary(
     session_id: &str,
 ) -> Option<LegacySessionEventSummary> {
     let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+    legacy_recording_events_metadata(&events_path)?;
     let mut summary = LegacySessionEventSummary::default();
     match ahr_events::visit_session_events(&events_path, |event| summary.observe(&event)) {
         Ok(0) => None,
@@ -2420,9 +2462,9 @@ pub(crate) fn executor_unreachable_response(executor_id: &str, presence: &str) -
 }
 
 /// Map a pull-RPC failure onto a `ServerError`. Transport-level failures
-/// become `Internal` (the REST handler decides whether to surface
-/// `executor_unreachable` based on presence — this fallback is for
-/// mid-flight transport errors).
+/// are session-inspection availability failures, not server bugs: a VM or
+/// devcontainer executor may have torn down between route resolution and the
+/// RPC dispatch.
 pub(crate) fn map_pull_error(
     method: &'static str,
     executor_id: &str,
@@ -2430,7 +2472,7 @@ pub(crate) fn map_pull_error(
 ) -> ServerError {
     use crate::executor_routing::PullClientError;
     match err {
-        PullClientError::Transport(msg) => ServerError::Internal(format!(
+        PullClientError::Transport(msg) => ServerError::ServiceUnavailable(format!(
             "executor {executor_id} pull-RPC {method} transport failure: {msg}"
         )),
         PullClientError::Responder { code, message } if code == "not_found" => {
@@ -2671,7 +2713,7 @@ async fn try_dispatch_session_files(
             )
             .await
             {
-                return Err(ServerError::Internal(format!(
+                return Err(ServerError::ServiceUnavailable(format!(
                     "executor '{id}' is unreachable: {tag}"
                 )));
             }
@@ -2690,7 +2732,7 @@ async fn try_dispatch_session_files(
             executor_id,
             presence,
         } => {
-            return Err(ServerError::Internal(format!(
+            return Err(ServerError::ServiceUnavailable(format!(
                 "executor '{executor_id}' is unreachable: {presence}"
             )));
         }
@@ -3723,12 +3765,12 @@ pub async fn delete_session(
 ) -> ServerResult<()> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    // Stop the task if it's running. A stop failure that is_db_unavailable
+    // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
-    // (Durable-Execution-State-and-HA M8b §4); other stop failures are
+    // (Durable-Execution-State-and-HA M8b §4); other cancel failures are
     // best-effort here and do not block the delete.
     if let Some(controller) = state.task_controller.as_ref() {
-        if let Err(e) = controller.stop_task(&session_id).await {
+        if let Err(e) = controller.cancel_task(&session_id).await {
             if is_db_unavailable(&e) {
                 maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
             }
@@ -4913,6 +4955,62 @@ fn header_value(value: &str) -> Result<HeaderValue, ServerError> {
 mod tests {
     use super::*;
 
+    fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
+        Session {
+            id: id.to_string(),
+            tenant_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
+            project_id: Some("ah-local-default".to_string()),
+            task: TaskInfo {
+                prompt: "timeline regression".to_string(),
+                attachments: HashMap::new(),
+                labels: HashMap::new(),
+            },
+            agent: AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.5".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: WorkspaceInfo {
+                snapshot_provider: "vm".to_string(),
+                mount_path: "/home/agent/agent-harbor".to_string(),
+                host: Some("ah-agent-test".to_string()),
+                devcontainer_details: None,
+            },
+            vcs: VcsInfo {
+                repo_url: None,
+                branch: None,
+                commit: None,
+            },
+            sandbox: None,
+            llm_provider: None,
+            status,
+            started_at: Some(started_at),
+            ended_at: None,
+            parent_session_ids: Vec::new(),
+            continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            head_snapshot: None,
+            links: SessionLinks {
+                self_link: format!("/api/v1/sessions/{id}"),
+                events: format!("/api/v1/sessions/{id}/events"),
+                logs: format!("/api/v1/sessions/{id}/logs"),
+            },
+        }
+    }
+
     #[test]
     fn sse_history_replay_filter_preserves_duplicate_multiplicity() {
         let duplicate_status = SessionEvent::status(SessionStatus::Completed, 1_779_997_177_415);
@@ -4967,6 +5065,42 @@ mod tests {
         let error_json = public_session_event_json(&error);
         assert_eq!(error_json["type"], "error");
         assert_eq!(error_json["message"], "agent failed");
+    }
+
+    #[test]
+    fn timeline_response_advances_current_time_for_running_session() {
+        let started_at = Utc::now() - chrono::Duration::seconds(120);
+        let data = TimelineData {
+            session: test_session("running-timeline", SessionStatus::Running, started_at),
+            events: vec![SessionEvent::status(SessionStatus::Running, 1_700_000_000)],
+            snapshots: Vec::new(),
+            fs_snapshots: Vec::new(),
+            moments: vec![SessionMoment {
+                id: "event-0".to_string(),
+                ts: 13.0,
+                label: "Status: running".to_string(),
+                kind: "event".to_string(),
+                type_: "status".to_string(),
+                description: None,
+                fs_snapshot_id: None,
+                snapshot_id: None,
+                event_index: Some(0),
+                event_timestamp: Some(1_700_000_000),
+            }],
+            base_time: started_at,
+            duration_sec: 13.0,
+        };
+
+        let response = timeline_response(&data);
+
+        assert!(
+            response.current_time >= 100.0,
+            "running timeline currentTime should reflect wall-clock elapsed time: {response:?}"
+        );
+        assert_eq!(
+            response.duration_sec, response.current_time,
+            "running timeline duration should grow with currentTime so scrubbers can scale live sessions"
+        );
     }
 
     #[test]

@@ -54,7 +54,7 @@ use ah_rest_server::matrix_inbound::{
     ScriptedMatrixDispatcher, SingleMatrixClientResolver,
 };
 
-use matrix_fixtures::{DendriteFixture, FIXTURE_SERVER_NAME};
+use matrix_fixtures::{DendriteFixture, FIXTURE_SERVER_NAME, dendrite_http_client};
 
 // ---------------------------------------------------------------------------
 // Test isolation helpers
@@ -1037,7 +1037,7 @@ async fn create_dm_room(
     creator_token: &str,
     invite_mxid: &str,
 ) -> anyhow::Result<String> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let http = dendrite_http_client();
     let body = serde_json::json!({
         "preset": "trusted_private_chat",
         "is_direct": true,
@@ -1066,7 +1066,7 @@ async fn create_dm_room(
 }
 
 async fn join_room(dendrite: &DendriteFixture, token: &str, room_id: &str) -> anyhow::Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let http = dendrite_http_client();
     let path = format!("/_matrix/client/v3/join/{}", urlencoding::encode(room_id),);
     let resp = http
         .post(format!("{}{}", dendrite.base_url(), path))

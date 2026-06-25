@@ -48,7 +48,7 @@ use ah_rest_server::matrix_inbound::{
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::chat_matrix::{ChatMatrixAdapter, ChatMatrixContext};
-use crate::matrix_fixtures::DendriteFixture;
+use crate::matrix_fixtures::{DendriteFixture, dendrite_http_client};
 
 /// Per-instance suffix counter so multiple Flow B scenarios sharing a
 /// process don't collide on dendrite user account names.
@@ -133,7 +133,7 @@ impl WorkspaceListLookup for FixedWorkspaceList {
 }
 
 async fn join_room(dendrite: &DendriteFixture, token: &str, room_id: &str) -> anyhow::Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let http = dendrite_http_client();
     let path = format!("/_matrix/client/v3/join/{}", urlencoding::encode(room_id),);
     let resp = http
         .post(format!("{}{}", dendrite.base_url(), path))

@@ -177,10 +177,21 @@ async fn require_branch_file_route_access(
             if router.route_branch(branch_id).await.is_none() {
                 return Err(local_error);
             }
-            require_tenant_session(state, tenant_ctx, branch_id)
-                .await
-                .map(|_| ())
-                .map_err(|_| local_error)
+            let tenant_id = tenant_id_string(tenant_ctx);
+            if let Some(owner) = router.route_tenant_id(branch_id).await {
+                return if owner == tenant_id {
+                    Ok(())
+                } else {
+                    Err(local_error)
+                };
+            }
+            if allow_unscoped_agentfs(state)
+                || require_tenant_session(state, tenant_ctx, branch_id).await.is_ok()
+            {
+                Ok(())
+            } else {
+                Err(local_error)
+            }
         }
     }
 }
