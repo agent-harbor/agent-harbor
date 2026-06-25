@@ -181,6 +181,20 @@ describe('ViewModel API Contract Tests', () => {
       expect(vm.viewProps).toBeDefined();
     });
 
+    it('uses workspace mount path as repo label when VCS URL is absent', () => {
+      const session = createFixtureSession({
+        vcs: {},
+        workspace: {
+          snapshotProvider: 'in_place',
+          mountPath: '/home/zahary/ah/security/agent-harbor',
+        },
+      });
+      const vm = new SessionCardVM(configFromSession(session));
+
+      expect(vm.repoName).toBe('agent-harbor');
+      expect(vm.viewProps.repoName).toBe('agent-harbor');
+    });
+
     it('handles session with DAG topology fields', () => {
       const session = createFixtureSession({
         parentSessionIds: ['parent-1', 'parent-2'],
@@ -233,6 +247,17 @@ describe('ViewModel API Contract Tests', () => {
     it('getRepoName extracts name from API vcs.repo_url', () => {
       const session = createFixtureSession();
       expect(getRepoName(session.vcs.repo_url)).toBe('webapp');
+    });
+
+    it('getRepoName falls back to API workspace.mountPath', () => {
+      const session = createFixtureSession({
+        vcs: {},
+        workspace: {
+          snapshotProvider: 'in_place',
+          mountPath: '/tmp/agent-harbor',
+        },
+      });
+      expect(getRepoName(session.vcs.repo_url, session.workspace?.mountPath)).toBe('agent-harbor');
     });
   });
 

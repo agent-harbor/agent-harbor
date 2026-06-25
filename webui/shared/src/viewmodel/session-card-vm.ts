@@ -91,22 +91,30 @@ export const formatSessionDate = (dateString: string): string => {
 };
 
 /**
- * Extracts a human-readable repository name from a Git URL.
+ * Extracts a human-readable repository name from a Git URL or local workspace path.
  *
  * Handles URLs ending in `.git` (e.g. 'https://github.com/org/repo.git' -> 'repo')
- * and falls back to the last path segment. Returns 'Unknown' for missing/invalid URLs.
+ * and falls back to the last path segment. Local sessions may not have a VCS URL,
+ * so the workspace mount path is used as a second source before returning 'Unknown'.
  *
  * @param url - Git repository URL, or undefined
+ * @param workspaceMountPath - Local workspace mount path, or undefined
  * @returns Repository display name
  */
-export const getRepoName = (url?: string): string => {
-  if (!url) return 'Unknown';
+export const getRepoName = (url?: string, workspaceMountPath?: string): string => {
+  const basenameFromPath = (value?: string): string | undefined => {
+    const trimmed = value?.replace(/[/\\]+$/, '');
+    const segment = trimmed?.split(/[/\\]+/).pop();
+    return segment || undefined;
+  };
+
+  if (!url) return basenameFromPath(workspaceMountPath) ?? 'Unknown';
   try {
     const match = url.match(/\/([^/]+)\.git$/);
     const segment = match?.[1] ?? url.split('/').pop();
-    return segment || 'Unknown';
+    return segment || basenameFromPath(workspaceMountPath) || 'Unknown';
   } catch {
-    return 'Unknown';
+    return basenameFromPath(workspaceMountPath) ?? 'Unknown';
   }
 };
 
@@ -386,7 +394,7 @@ export class SessionCardVM {
 
   /** Repository display name extracted from the VCS URL. */
   get repoName(): string {
-    return getRepoName(this.config.session.vcs.repo_url);
+    return getRepoName(this.config.session.vcs.repo_url, this.config.session.workspace?.mountPath);
   }
 
   /** Branch name from VCS config, or undefined. */
