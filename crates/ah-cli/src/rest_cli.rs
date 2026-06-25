@@ -22,6 +22,25 @@ const LOCAL_DAEMON_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_DAEMON_RESTART_GRACE: Duration = Duration::from_secs(5);
 const LOCAL_DAEMON_RESTART_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+#[derive(Debug, Clone, Copy)]
+enum LocalDaemonEnsureMode {
+    Strict,
+    Observer,
+}
+
+impl LocalDaemonEnsureMode {
+    fn payload_version_match(self) -> ah_daemon::client::PayloadVersionMatch {
+        match self {
+            Self::Strict => ah_daemon::client::PayloadVersionMatch::Exact,
+            Self::Observer => ah_daemon::client::PayloadVersionMatch::AllowRuntimeToolDrift,
+        }
+    }
+
+    fn restart_unhealthy(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
 /// Common target/authentication flags for REST-backed CLI commands.
 #[derive(Debug, Clone, Default, Args)]
 pub struct RestTargetArgs {
@@ -71,6 +90,17 @@ impl RestTargetArgs {
         RestTarget::from_args_or_start_local_daemon(self, config).await
     }
 
+    /// Resolve an explicit REST target, or ensure the local daemon is available
+    /// using observer-safe discovery.
+    pub async fn client_or_observe_local_daemon(&self, config: &Config) -> Result<RestTarget> {
+        RestTarget::from_args_or_start_local_daemon_with_mode(
+            self,
+            config,
+            LocalDaemonEnsureMode::Observer,
+        )
+        .await
+    }
+
     pub fn client_for_base_url(&self, base_url: &str) -> Result<RestTarget> {
         validate_auth_args(self)?;
         RestTarget::from_base_url(base_url, resolve_auth(self))
@@ -100,13 +130,22 @@ impl RestTarget {
         args: &RestTargetArgs,
         config: &Config,
     ) -> Result<Self> {
+        Self::from_args_or_start_local_daemon_with_mode(args, config, LocalDaemonEnsureMode::Strict)
+            .await
+    }
+
+    async fn from_args_or_start_local_daemon_with_mode(
+        args: &RestTargetArgs,
+        config: &Config,
+        mode: LocalDaemonEnsureMode,
+    ) -> Result<Self> {
         validate_auth_args(args)?;
         let auth = resolve_auth(args);
 
         let base_url = if let Some(base) = configured_base_url(args, config) {
             validate_http_base_url(base)?
         } else {
-            ensure_local_daemon_rest_base_url(&auth).await?
+            ensure_local_daemon_rest_base_url(&auth, mode).await?
         };
         Self::from_base_url(&base_url, auth)
     }
@@ -332,8 +371,11 @@ fn discover_local_daemon_rest_base_url() -> Result<String> {
     local_daemon_rest_base_url_from_pid_file(&pid_file_path)
 }
 
-async fn ensure_local_daemon_rest_base_url(auth: &AuthConfig) -> Result<String> {
-    let opts = local_daemon_ensure_options()?;
+async fn ensure_local_daemon_rest_base_url(
+    auth: &AuthConfig,
+    mode: LocalDaemonEnsureMode,
+) -> Result<String> {
+    let opts = local_daemon_ensure_options(mode)?;
     let stream = ah_daemon::ensure_daemon_running(opts)
         .await
         .context("ensuring local daemon REST endpoint is available")?;
@@ -343,7 +385,7 @@ async fn ensure_local_daemon_rest_base_url(auth: &AuthConfig) -> Result<String> 
     let base_url = local_daemon_rest_base_url_from_pid_file(&pid_file_path)?;
     match probe_local_daemon_sessions_ready(&base_url, auth).await {
         Ok(()) => Ok(base_url),
-        Err(first_error) => {
+        Err(first_error) if mode.restart_unhealthy() => {
             warn!(
                 error = %first_error,
                 pid_file = %pid_file_path.display(),
@@ -353,7 +395,7 @@ async fn ensure_local_daemon_rest_base_url(auth: &AuthConfig) -> Result<String> 
                 .await
                 .context("restarting unhealthy local daemon")?;
 
-            let opts = local_daemon_ensure_options()?;
+            let opts = local_daemon_ensure_options(mode)?;
             let stream = ah_daemon::ensure_daemon_running(opts)
                 .await
                 .context("ensuring restarted local daemon REST endpoint is available")?;
@@ -366,9 +408,16 @@ async fn ensure_local_daemon_rest_base_url(auth: &AuthConfig) -> Result<String> 
                     format!(
                         "local daemon REST remained unhealthy after restart; first failure: {first_error:#}"
                     )
-                })?;
+            })?;
             Ok(restarted_base_url)
         }
+        Err(first_error) => Err(first_error).with_context(|| {
+            format!(
+                "local daemon REST session readiness probe failed for observer command; \
+                 not restarting active daemon recorded in {}",
+                pid_file_path.display()
+            )
+        }),
     }
 }
 
@@ -465,7 +514,9 @@ async fn wait_for_local_daemon_to_exit(pid: u32) {
     );
 }
 
-fn local_daemon_ensure_options() -> Result<ah_daemon::client::EnsureDaemonOptions> {
+fn local_daemon_ensure_options(
+    mode: LocalDaemonEnsureMode,
+) -> Result<ah_daemon::client::EnsureDaemonOptions> {
     let executable =
         std::env::var_os("AH_BIN").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
             std::env::current_exe().context("locating current executable for daemon spawn")
@@ -487,6 +538,7 @@ fn local_daemon_ensure_options() -> Result<ah_daemon::client::EnsureDaemonOption
         pid_file_path,
         control_sock_path,
         std::env::vars_os().collect(),
+        mode.payload_version_match(),
     ))
 }
 
@@ -503,6 +555,7 @@ fn local_daemon_ensure_options_with(
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     spawn_env: Vec<(OsString, OsString)>,
+    version_match: ah_daemon::client::PayloadVersionMatch,
 ) -> ah_daemon::client::EnsureDaemonOptions {
     let payload_version = crate::daemon::payload_version_for_executable(&executable);
     let mut spawn_env = spawn_env;
@@ -526,6 +579,7 @@ fn local_daemon_ensure_options_with(
         spawn_args,
         spawn_env,
         expected_version: Some(payload_version),
+        version_match,
         overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
 }
@@ -664,6 +718,7 @@ mod tests {
             PathBuf::from("/tmp/server.pid"),
             PathBuf::from("/tmp/control.sock"),
             vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))],
+            LocalDaemonEnsureMode::Strict.payload_version_match(),
         );
 
         let expected_args: Vec<OsString> = [
@@ -691,6 +746,27 @@ mod tests {
             key == OsStr::new("AH_DAEMON_PAYLOAD_VERSION")
                 && value == OsStr::new(opts.expected_version.as_deref().unwrap())
         }));
+        assert_eq!(
+            opts.version_match,
+            ah_daemon::client::PayloadVersionMatch::Exact
+        );
+    }
+
+    #[test]
+    fn observer_local_daemon_discovery_allows_runtime_tool_drift() {
+        let opts = local_daemon_ensure_options_with(
+            PathBuf::from("/opt/agent-harbor/bin/ah"),
+            PathBuf::from("/tmp/ah-daemon.log"),
+            PathBuf::from("/tmp/server.pid"),
+            PathBuf::from("/tmp/control.sock"),
+            vec![],
+            LocalDaemonEnsureMode::Observer.payload_version_match(),
+        );
+
+        assert_eq!(
+            opts.version_match,
+            ah_daemon::client::PayloadVersionMatch::AllowRuntimeToolDrift
+        );
     }
 
     #[test]

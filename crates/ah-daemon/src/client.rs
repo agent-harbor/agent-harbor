@@ -92,6 +92,16 @@ pub struct EnsureDaemonOptions {
     /// still connect to externally managed daemons that do not share the
     /// caller's build identity.
     pub expected_version: Option<String>,
+    /// How strictly a live daemon PID file version must match
+    /// [`expected_version`].
+    ///
+    /// Launcher paths should keep the default exact policy so a daemon with a
+    /// different binary identity or helper environment is replaced before it is
+    /// asked to create new work. Read-only observers can opt into tolerating
+    /// `|runtime-tools:` drift so monitoring commands do not kill an active
+    /// daemon merely because the caller's ambient `PATH` resolves helper tools
+    /// differently.
+    pub version_match: PayloadVersionMatch,
     pub overall_timeout: Duration,
 }
 
@@ -103,9 +113,16 @@ impl EnsureDaemonOptions {
             spawn_args: Vec::new(),
             spawn_env: Vec::new(),
             expected_version: None,
+            version_match: PayloadVersionMatch::Exact,
             overall_timeout: DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadVersionMatch {
+    Exact,
+    AllowRuntimeToolDrift,
 }
 
 /// Ensure the unified daemon is running and return a connected stream to
@@ -245,11 +262,9 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
     let mut live_pid_without_socket = None;
     let needs_spawn = match read_pid_file_opt(&opts.pid_file_path) {
         Ok(Some(pf)) => {
-            if opts
-                .expected_version
-                .as_deref()
-                .is_some_and(|expected_version| pf.version != expected_version)
-            {
+            if opts.expected_version.as_deref().is_some_and(|expected_version| {
+                !payload_version_matches(&pf.version, expected_version, opts.version_match)
+            }) {
                 let expected_version =
                     opts.expected_version.as_deref().expect("checked Some above");
                 warn!(
@@ -335,6 +350,27 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
         }
     }
     connect_with_retry(&opts.control_sock_path, deadline).await
+}
+
+fn payload_version_matches(
+    pid_file_version: &str,
+    expected_version: &str,
+    policy: PayloadVersionMatch,
+) -> bool {
+    if pid_file_version == expected_version {
+        return true;
+    }
+    if policy != PayloadVersionMatch::AllowRuntimeToolDrift {
+        return false;
+    }
+
+    let Some((pid_payload, _)) = pid_file_version.split_once("|runtime-tools:") else {
+        return false;
+    };
+    let Some((expected_payload, _)) = expected_version.split_once("|runtime-tools:") else {
+        return false;
+    };
+    pid_payload == expected_payload
 }
 
 /// Block on the event-driven readiness channel rather than polling for the PID
@@ -600,6 +636,7 @@ mod tests {
             spawn_args: vec!["unused-by-inproc-test".into()],
             spawn_env: Vec::new(),
             expected_version: None,
+            version_match: PayloadVersionMatch::Exact,
             overall_timeout: Duration::from_secs(5),
         };
         let spawn_count = Arc::new(AtomicUsize::new(0));
@@ -689,6 +726,7 @@ mod tests {
             spawn_args: vec!["unused-by-inproc-test".into()],
             spawn_env: Vec::new(),
             expected_version: None,
+            version_match: PayloadVersionMatch::Exact,
             overall_timeout: Duration::from_secs(5),
         };
         let spawn_count_for_spawner = spawn_count.clone();
@@ -746,6 +784,99 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
+    async fn live_pid_with_runtime_tool_drift_is_reused_by_observer_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .spawn()
+            .expect("spawn placeholder live daemon pid");
+        let mut listener = ah_ipc::IpcListener::bind(&control_sock).unwrap();
+        let accept_task = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        crate::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &crate::pidfile::DaemonPidFile {
+                pid: child.id(),
+                version: "same-build|bin:/opt/ah:1:2:3|runtime-tools:qemu=/old".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .unwrap();
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let opts = EnsureDaemonOptions {
+            pid_file_path: pid_file.clone(),
+            control_sock_path: control_sock.clone(),
+            spawn_args: vec!["unused-by-inproc-test".into()],
+            spawn_env: Vec::new(),
+            expected_version: Some(
+                "same-build|bin:/opt/ah:1:2:3|runtime-tools:qemu=/new".to_string(),
+            ),
+            version_match: PayloadVersionMatch::AllowRuntimeToolDrift,
+            overall_timeout: Duration::from_secs(5),
+        };
+        let spawn_count_for_spawner = spawn_count.clone();
+        let res = ensure_daemon_running_for_tests(opts, move |opts| {
+            Box::pin(async move {
+                spawn_count_for_spawner.fetch_add(1, Ordering::SeqCst);
+                if let Some(parent) = opts.control_sock_path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let mut listener = ah_ipc::IpcListener::bind(&opts.control_sock_path)?;
+                tokio::spawn(async move {
+                    while let Ok(stream) = listener.accept().await {
+                        drop(stream);
+                    }
+                });
+                crate::pidfile::write_pid_file_atomic(
+                    &opts.pid_file_path,
+                    &crate::pidfile::DaemonPidFile {
+                        pid: std::process::id(),
+                        version: opts.expected_version.unwrap_or_else(|| "test".to_string()),
+                        started_at: chrono::Utc::now().to_rfc3339(),
+                        control_sock: opts.control_sock_path,
+                        rest: None,
+                        fleet: None,
+                        acp_sock: None,
+                        task_manager_sock: None,
+                    },
+                )?;
+                Ok(())
+            })
+        })
+        .await;
+
+        drop(res.expect("observer discovery should reuse runtime-tool-drift daemon"));
+        assert_eq!(
+            spawn_count.load(Ordering::SeqCst),
+            0,
+            "observer discovery must not respawn on runtime-tool-only drift"
+        );
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "runtime-tool drift must not terminate the live daemon"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        accept_task.abort();
+        let _ = accept_task.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
     async fn live_pid_with_mismatched_version_is_replaced_before_reuse() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("daemon.pid");
@@ -783,6 +914,7 @@ mod tests {
             spawn_args: vec!["unused-by-inproc-test".into()],
             spawn_env: Vec::new(),
             expected_version: Some("new-build".to_string()),
+            version_match: PayloadVersionMatch::Exact,
             overall_timeout: Duration::from_secs(5),
         };
         let spawn_count_for_spawner = spawn_count.clone();

@@ -171,6 +171,7 @@ async fn acp_thin_client_uses_unified_daemon() {
         spawn_args: vec!["unused-by-tests".into()],
         spawn_env: Vec::new(),
         expected_version: None,
+        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
         overall_timeout: Duration::from_secs(5),
     };
 

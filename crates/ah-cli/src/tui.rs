@@ -2686,6 +2686,7 @@ controlling TTY is available for tmux.",
                 spawn_args,
                 spawn_env,
                 expected_version: Some(payload_version),
+                version_match: ah_daemon::client::PayloadVersionMatch::Exact,
                 // Generous: a cold daemon start under load runs migrations +
                 // binds sockets and can take tens of seconds while making
                 // progress; giving up early fails to reach a healthy daemon.

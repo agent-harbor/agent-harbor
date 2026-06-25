@@ -104,6 +104,7 @@ impl CurrentPortOptions {
             spawn_args: self.spawn_args.clone(),
             spawn_env: self.spawn_env.clone(),
             expected_version: None,
+            version_match: crate::client::PayloadVersionMatch::Exact,
             overall_timeout: self.overall_timeout,
         }
     }

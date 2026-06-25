@@ -1142,6 +1142,7 @@ async fn ensure_unified_daemon(
         spawn_args,
         spawn_env,
         expected_version: Some(payload_version),
+        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
         // Generous, and decoupled from idle_timeout: discovery must wait for a
         // cold daemon start (migrations + socket bind) which under load takes
         // tens of seconds while making progress. The previous `idle_timeout.min(10)`

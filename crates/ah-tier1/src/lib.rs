@@ -1876,6 +1876,7 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
         ],
         spawn_env,
         expected_version: None,
+        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
         overall_timeout: Duration::from_secs(10),
     };
 

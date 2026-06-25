@@ -6285,6 +6285,7 @@ fn vm_session_daemon_options_for(
         ],
         spawn_env,
         expected_version: Some(payload_version),
+        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
         overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
 }

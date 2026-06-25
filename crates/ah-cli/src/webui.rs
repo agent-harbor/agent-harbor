@@ -101,6 +101,7 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
         spawn_args,
         spawn_env,
         expected_version: Some(payload_version),
+        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
         // Generous: a cold daemon start under load runs migrations + binds its
         // sockets and can take tens of seconds while still making progress;
         // giving up early would fail to reach a healthy daemon in the field.
