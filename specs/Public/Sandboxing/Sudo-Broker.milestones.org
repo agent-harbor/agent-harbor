@@ -1,0 +1,278 @@
+#+TITLE: Configurable Sudo Broker Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M0 complete (policy engine, 17 tests passing). Implement M1 — the per-session PATH-shim broker over a Unix socket (Rust port of the dotfiles prototype) with SCM_RIGHTS FD passing, peer verification, arming, and allowlist fast-path.
+  :last_updated: 2026-06-25
+  :current_milestone: M1
+  :executive_summary: M0 (policy engine) complete and green: deny-by-default allowlist matcher, front-end flag parser, program canonicalization, shell-injection guard. Next: M1 PATH-shim broker.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Give agents scoped, auditable, on-the-fly access to privileged commands via a policy-checked broker that reuses Agent Harbor's existing dynamic-access approval plumbing and privileged-execution daemon, across Linux, macOS, and Windows.
+  :related_specs: [[file:Sudo-Broker.md][Sudo-Broker.md]], [[file:Privileged-Daemon.md][Privileged-Daemon.md]], [[file:Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../Command-Execution-Tracing.md][Command-Execution-Tracing.md]], [[file:../Configuration.md][Configuration.md]], [[file:../Prompt-Engineering.md][Prompt-Engineering.md]]
+  :END:
+
+  This initiative implements the design in [[file:Sudo-Broker.md][Sudo-Broker.md]].
+  Two launch flags (`--allowed-sudo-commands`, `--allow-dynamic-sudo`) arm a
+  per-session broker that intercepts every privileged invocation, checks it
+  against policy, and escalates non-allowlisted commands to a human approval
+  request that reuses the same UX as dynamic filesystem-access requests.
+  Approved commands run from a privileged context while preserving the illusion
+  that the user interacts with the process normally in the agent's terminal.
+
+* Milestones
+
+** M0: Policy Engine Foundation
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Scaffold `crates/ah-sudo-broker` crate (lib) in the workspace.
+    - [x] `SudoInvocation`, `ElevationKind`, `RunAsIdentity`, `PeerIdentity` types.
+    - [x] `SudoDecision` mapped onto shared `Decision`/`PolicyScope` vocabulary.
+    - [x] Front-end flag parser (strip `sudo`/`runas` flags; reject dangerous ones).
+    - [x] Program canonicalization (PATH lookup + symlink resolve in the broker).
+    - [x] Allowlist matcher (globset over canonical command; metacharacter guard).
+    - [x] Deny-by-default semantics; structured deny reasons.
+
+*** Verification
+    - test_name: test_allowlist_matches_simple_command
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `apt-get update` matches pattern `apt-get *` and is allowed
+      status: passing
+    - test_name: test_allowlist_denies_unlisted_command
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `rm -rf /` with allowlist `apt-get *` yields deny-by-default
+      status: passing
+    - test_name: test_shell_wrapper_injection_denied
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `sudo sh -c 'apt-get update; rm -rf /'` is denied despite apt-get in pattern
+      status: passing
+    - test_name: test_absolute_path_canonicalizes_to_program
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: A bare program name and its PATH-resolved absolute path canonicalize to the same program
+      status: passing
+    - test_name: test_frontend_flag_parser_strips_run_as
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `sudo -u postgres psql` parses program=psql, run_as=postgres
+      status: passing
+
+*** Implementation Details
+    The policy engine is transport-agnostic: it operates on a normalized
+    `SudoInvocation` and returns a `PolicyOutcome` (Allow / Escalate / Deny)
+    with a structured `OutcomeReason`. Front-end flags are parsed by the broker
+    (`parse.rs`) rather than trusted from argv shape; env-preserving and
+    login-shell flags (`-E`, `-i`, `-s`, …) are rejected. The target program is
+    canonicalized via a broker-side `PATH` lookup + symlink resolution so an
+    allowlist entry written as a bare name also matches absolute-path
+    invocations. Allowlist matching uses `globset` over the shell-quoted
+    canonical command and is deny-by-default. A shell-injection guard refuses
+    `sh -c`/`cmd /c` wrappers and chaining metacharacters unless an allowlist
+    pattern literally contains them. `Decision`/`PolicyScope` mirror the
+    `ah-sandbox-supervisor-proto` vocabulary so the same approval UI renders
+    sudo decisions.
+
+*** Key Source Files
+    - crates/ah-sudo-broker/src/lib.rs - Core types and PolicyOutcome/OutcomeReason
+    - crates/ah-sudo-broker/src/parse.rs - Front-end (sudo/runas) flag parser
+    - crates/ah-sudo-broker/src/policy.rs - PolicyEngine: canonicalization, allowlist, injection guard
+    - crates/ah-sudo-broker/Cargo.toml - Crate manifest
+
+*** Outstanding Tasks
+    - [ ] Decide AllowPersist{User} storage (open question 1) — resolved in M2.
+
+** M1: Per-Session PATH-Shim Broker (POSIX)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Broker server over Unix domain socket with `SCM_RIGHTS` stdio FD passing (Rust port of the dotfiles prototype).
+    - [ ] `SO_PEERCRED`/`getpeereid` peer verification on every request.
+    - [ ] Private shim dir creation; `sudo` stand-in written and prepended to agent `PATH`.
+    - [ ] Broker client path used by the shim (forward argv + cwd + FDs).
+    - [ ] Arming via session `sudo -v` + 60s keepalive (`sudo -n -v`) + `sudo -k` on disarm.
+    - [ ] Allowlist fast-path: allowlisted commands run with no prompt.
+    - [ ] Terminal illusion via inherited FDs / client-owned PTY (shared `ah-pty-exec` helper).
+    - [ ] Runtime dir + socket permissions (0700 dir, 0600 socket).
+
+*** Verification
+    - test_name: e2e_shim_runs_allowlisted_sudo
+      description: Agent invoking allowlisted `sudo` runs it through the broker and gets correct output/exit code
+      status: pending
+    - test_name: e2e_shim_denies_unlisted_without_dynamic
+      description: Non-allowlisted command exits 126 with policy message when dynamic is off
+      status: pending
+    - test_name: test_broker_rejects_unverified_peer
+      description: A request from a peer whose creds cannot be verified is denied
+      status: pending
+    - test_name: test_arming_keepalive_refreshes_timestamp
+      description: Keepalive task keeps the sudo timestamp valid across the session
+      status: pending
+
+** M2: Approval-Bus Integration (Dynamic Requests)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] `SudoApprovalRequest` payload + `Decision` response wired onto the dynamic-access bus.
+    - [ ] Broker blocks non-allowlisted commands and raises an approval request when dynamic is enabled.
+    - [ ] Decision application: Allow / AllowPersist{Session|User} / Deny / DenyPersist{Session}.
+    - [ ] Session + user scoped persistence of approvals.
+    - [ ] Audit-log entries for allow/deny/escalate via `ah agent audit`.
+    - [ ] Fail-closed on any bus/transport error.
+
+*** Verification
+    - test_name: e2e_dynamic_request_blocks_until_decision
+      description: A dynamic request blocks the caller until an approve/deny decision arrives
+      status: pending
+    - test_name: test_allow_persist_session_skips_second_prompt
+      description: AllowPersist{Session} auto-approves an identical later invocation
+      status: pending
+    - test_name: test_audit_records_decision_and_identity
+      description: Each decision is recorded with verified requester identity and canonical command
+      status: pending
+
+** M3: CLI, Config, and Prompt Integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] `--allowed-sudo-commands`, `--allow-dynamic-sudo`, `--sudo-run-as`, `--no-sudo-daemon` on `AgentStartArgs`.
+    - [ ] Same flags on `CommonAgentFlags` (direct launchers: `ah claude`, `ah codex`, …).
+    - [ ] `AgentCommands::RequestSudo` subcommand (`ah agent request-sudo --command --reason`).
+    - [ ] `[sudo]` config section + env mapping + JSON schema + configuration-keys-inventory entry.
+    - [ ] Prompt preamble injection when armed (with allowlist summary).
+    - [ ] `ah agent audit --sudo` filter.
+
+*** Verification
+    - test_name: test_flags_arm_broker_and_set_env
+      description: Either sudo flag arms the broker and exports AH_SUDO_SOCKET to the agent
+      status: pending
+    - test_name: e2e_request_sudo_grants_then_runs
+      description: request-sudo approval lets a subsequent `sudo <cmd>` succeed
+      status: pending
+    - test_name: test_config_precedence_for_sudo_keys
+      description: CLI flag overrides env which overrides config file for sudo keys
+      status: pending
+    - test_name: test_prompt_preamble_emitted_when_armed
+      description: The privileged-commands preamble is injected only when the broker is armed
+      status: pending
+
+** M4: TUI Approval Dialog
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Render `SudoApprovalRequest` in the existing TUI approval modal.
+    - [ ] Actions: Approve / Approve for session / Deny.
+    - [ ] Password field shown when `armed == false`; entry arms the broker.
+    - [ ] Decision sent back over the approval channel; modal dismisses.
+
+*** Verification
+    - test_name: test_tui_renders_sudo_request_with_reason
+      description: TUI modal shows command, run-as identity, and reason text
+      status: pending
+    - test_name: test_tui_password_entry_arms_then_approves
+      description: Entering a password in the unarmed dialog arms the broker and approves
+      status: pending
+
+** M5: WebUI Approval Dialog
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Approval viewmodel + component for sudo requests in the WebUI inbox.
+    - [ ] Surfacing via the pending-request stream (SSE/long-poll).
+    - [ ] Secure password field for arming; transient, never persisted.
+    - [ ] Decision POST resolves the request.
+
+*** Verification
+    - test_name: e2e_webui_approve_sudo_request
+      description: Approving a sudo request in the WebUI unblocks the agent
+      status: pending
+    - test_name: e2e_webui_deny_sudo_request
+      description: Denying in the WebUI returns a denial to the agent
+      status: pending
+
+** M6: REST Integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] `SudoConfig` fields on `CreateTaskRequest`/`SandboxConfig` (allowed_commands, allow_dynamic, run_as, use_daemon).
+    - [ ] Sudo requests appear as a typed variant in the pending-approvals stream.
+    - [ ] Decision endpoint accepts `Decision` + optional transient credential.
+    - [ ] All fields optional; default = sudo disabled (no behavior change).
+
+*** Verification
+    - test_name: e2e_rest_launch_task_with_sudo_armed
+      description: A task created via REST with sudo config launches with the broker armed
+      status: pending
+    - test_name: e2e_rest_resolve_sudo_approval
+      description: A pending sudo approval is resolvable via the REST decision endpoint
+      status: pending
+
+** M7: Privileged-Daemon Backend + Interception Hardening
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] `RunElevated` request/response added to `ah-fs-snapshots-daemon` protocol.
+    - [ ] Daemon runs approved command as root WITHOUT privilege-drop, reusing PTY modes + session-socket signal/resize/exit relay.
+    - [ ] `decision_token` minting (broker) + validation (daemon) so the daemon honors broker policy, not raw peer uid.
+    - [ ] Broker routes through the root daemon when available; falls back to `sudo -n` otherwise (shared `ah-pty-exec`).
+    - [ ] `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` exec-rewrite of absolute-path `sudo` via `ah-command-trace-shim`.
+
+*** Verification
+    - test_name: e2e_daemon_runs_elevated_with_pty
+      description: An approved command runs as root via the daemon with a working interactive PTY and correct exit code
+      status: pending
+    - test_name: test_daemon_rejects_invalid_decision_token
+      description: A RunElevated request with a bad/absent decision_token is refused
+      status: pending
+    - test_name: e2e_absolute_path_sudo_intercepted
+      description: `/usr/bin/sudo <cmd>` (bypassing PATH) is still routed to the broker
+      status: pending
+
+** M8: Windows Support
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :END:
+
+*** Deliverables
+    - [ ] PATH shims for `sudo.exe` and `runas.exe`; named-pipe transport to the broker.
+    - [ ] Per-session elevated helper launched once via `ShellExecute("runas")` (single UAC prompt).
+    - [ ] Approved commands run by the helper with elevated token; ConPTY + pipe stdio relay for terminal illusion.
+    - [ ] Detours hook of `CreateProcess`/`ShellExecuteEx("runas")` for API-level hardening.
+    - [ ] `CreateProcessAsUser` session break-in when launched from a non-interactive service.
+    - [ ] Token SID peer verification analogous to `SO_PEERCRED`.
+
+*** Verification
+    - test_name: e2e_windows_sudo_intercepted_and_approved
+      description: Win11 `sudo <cmd>` is routed to the broker and runs after approval
+      status: pending
+    - test_name: e2e_windows_runas_intercepted
+      description: `runas` invocation is routed to the broker and policy-checked
+      status: pending
+    - test_name: test_windows_token_sid_peer_verification
+      description: A pipe client's token SID is verified before any elevated run
+      status: pending

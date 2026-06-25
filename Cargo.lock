@@ -2881,6 +2881,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-sudo-broker"
+version = "0.4.0"
+dependencies = [
+ "globset",
+ "serde",
+ "serde_json",
+ "shlex 1.3.0",
+ "thiserror 1.0.69",
+ "which 7.0.3",
+]
+
+[[package]]
 name = "ah-test-scenarios"
 version = "0.4.0"
 dependencies = [
