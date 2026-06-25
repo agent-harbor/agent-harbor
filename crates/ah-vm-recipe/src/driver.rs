@@ -1255,6 +1255,9 @@ impl VmOrchestrator for MockOrchestrator {
     fn list_images(&self) -> Result<Vec<String>, VmError> {
         self.inner.list_images()
     }
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        self.inner.delete_image(image)
+    }
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         self.inner.create_vm(opts)
     }

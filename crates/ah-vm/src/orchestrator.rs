@@ -400,6 +400,18 @@ pub trait VmOrchestrator: Send + Sync {
         Err(VmError::NotAvailable(self.id()))
     }
 
+    /// Delete a backend-managed image from the local image store.
+    ///
+    /// This is intentionally separate from [`delete_vm`](Self::delete_vm):
+    /// recipe retention policies and `ah vm gc` operate on finalized images,
+    /// not on any temporary VM instances that happened to produce them.
+    /// Backends that do not expose a local image deletion primitive keep the
+    /// default [`VmError::NotAvailable`] implementation.
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        let _ = image;
+        Err(VmError::NotAvailable(self.id()))
+    }
+
     /// Create a new VM from an image.
     ///
     /// Returns the [`VmId`] of the newly created (but not yet started) VM.

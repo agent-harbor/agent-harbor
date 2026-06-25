@@ -652,13 +652,21 @@ impl VmOrchestrator for TartOrchestrator {
     }
 
     fn list_images(&self) -> Result<Vec<String>, VmError> {
-        // Tart doesn't expose a structured "list images" command. Return
-        // the two cirruslabs goldens as a convenience baseline; consumers
-        // can pass arbitrary OCI references via `provision_baseline`.
-        Ok(vec![
-            CIRRUSLABS_MACOS_GOLDEN.to_string(),
-            CIRRUSLABS_LINUX_ARM_GOLDEN.to_string(),
-        ])
+        // Tart represents local images as stopped/running VMs. Include
+        // those local names so recipe retention can prune project images,
+        // while preserving the two cirruslabs goldens as convenience
+        // baselines for callers that expect them in the image list.
+        let mut images = self.list_tart_vms();
+        for golden in [CIRRUSLABS_MACOS_GOLDEN, CIRRUSLABS_LINUX_ARM_GOLDEN] {
+            if !images.iter().any(|image| image == golden) {
+                images.push(golden.to_string());
+            }
+        }
+        Ok(images)
+    }
+
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        self.run_tart_ok(&["delete", image], Duration::from_secs(300))
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {

@@ -332,6 +332,17 @@ impl VmOrchestrator for MockVmOrchestrator {
         Ok(alias.to_owned())
     }
 
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        self.record("delete_image", vec![image.to_owned()]);
+        let mut images = self.images.lock().expect("lock poisoned");
+        let Some(index) = images.iter().position(|entry| entry == image) else {
+            return Err(VmError::NotFound(image.to_owned()));
+        };
+        images.remove(index);
+        self.image_created_at.lock().expect("lock poisoned").remove(image);
+        Ok(())
+    }
+
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         let mut args = vec![
             format!("image={}", opts.image),

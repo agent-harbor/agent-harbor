@@ -222,6 +222,11 @@ impl VmOrchestrator for DockerOrchestrator {
             .collect())
     }
 
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        self.run_ok(&["rmi", image])?;
+        Ok(())
+    }
+
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         // SC25 C3: `docker create` is the right primitive for the
         // separated create/start lifecycle (`start_vm` will boot it).

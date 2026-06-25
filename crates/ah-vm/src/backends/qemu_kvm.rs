@@ -1057,6 +1057,18 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         Ok(alias.to_owned())
     }
 
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        let image_path = self.resolve_image_path(image)?;
+        let images_dir = self.images_dir().canonicalize().map_err(VmError::Io)?;
+        if !image_path.starts_with(&images_dir) {
+            return Err(VmError::OperationFailed(format!(
+                "refusing to delete QEMU image outside managed image store: {}",
+                image_path.display()
+            )));
+        }
+        fs::remove_file(&image_path).map_err(VmError::Io)
+    }
+
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         // Generate a unique VM ID based on the requested name.
         let vm_id = generate_vm_id(opts.name);
@@ -1686,6 +1698,13 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         sha256_file(&image_path)
             .map(|digest| format!("sha256:{digest}"))
             .map_err(VmError::Io)
+    }
+
+    fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        let image_path = self.resolve_image_path(image)?;
+        let metadata = fs::metadata(&image_path).map_err(VmError::Io)?;
+        let timestamp = metadata.created().or_else(|_| metadata.modified()).map_err(VmError::Io)?;
+        Ok(chrono::DateTime::<chrono::Utc>::from(timestamp))
     }
 
     /// Take a named snapshot of the VM's disk using QEMU's internal
@@ -2688,6 +2707,40 @@ mod tests {
                 sha256_file(&source).expect("fixture digest should compute")
             )
         );
+    }
+
+    #[test]
+    fn test_qemu_delete_image_removes_managed_alias_only() {
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let source = temp.path().join("source.qcow2");
+        fs::write(&source, b"fake qcow2 fixture").expect("write source image");
+        let outside = temp.path().join("outside.qcow2");
+        fs::write(&outside, b"outside").expect("write outside image");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        orch.import_image(&source, "ah-old").expect("import fixture");
+
+        let created_at = orch.image_created_at("ah-old").expect("image timestamp");
+        assert!(
+            created_at <= chrono::Utc::now(),
+            "managed image timestamp should come from filesystem metadata"
+        );
+        orch.delete_image("ah-old").expect("delete managed image");
+        assert!(
+            orch.resolve_image_path("ah-old").is_err(),
+            "deleted managed image alias should no longer resolve"
+        );
+        let err = orch
+            .delete_image(outside.to_str().expect("utf8 path"))
+            .expect_err("direct paths outside the managed image store must be rejected");
+        assert!(
+            err.to_string().contains("outside managed image store"),
+            "unexpected error: {err}"
+        );
+        assert!(outside.exists(), "outside image must not be deleted");
     }
 
     #[test]
