@@ -2059,6 +2059,13 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "AgentFS daemon NixOS module must fail loudly when the daemon package is missing \
          instead of silently selecting an AH CLI package"
     );
+    assert!(
+        agentfs_module.contains(
+            "unitConfig.ConditionPathIsExecutable = \"${cfg.package}/bin/agentfs-daemon\";"
+        ),
+        "AgentFS daemon NixOS service must skip cleanly when a cached base image carries \
+         a stale daemon store path instead of restart-looping before project bootstrap can repair it"
+    );
     for env in [
         "\"HOME=/var/lib/ah/bootstrap\"",
         "\"XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share\"",

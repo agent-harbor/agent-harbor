@@ -119,6 +119,7 @@ in
 
       wantedBy = [ "multi-user.target" ];
       after = [ "local-fs.target" ];
+      unitConfig.ConditionPathIsExecutable = "${cfg.package}/bin/agentfs-daemon";
 
       serviceConfig = {
         Type = "simple";
