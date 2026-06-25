@@ -255,7 +255,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
-            && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
+            && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier")
             && script.contains("Environment=HOME=/var/lib/ah/bootstrap")
             && script.contains("Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share")
             && script.contains("Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state")

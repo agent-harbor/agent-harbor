@@ -117,9 +117,10 @@
       # script at /usr/local/bin/ah-container-entrypoint.sh; we mirror
       # it here so the in-image experience matches across flavours.
       entrypointShim = pkgs.writeShellScriptBin "ah-container-entrypoint" ''
-        # Phase 1: SC10 carrier bootstrap.
+        # Phase 1: SC10 carrier bootstrap. Missing carriers are allowed
+        # for recipe sessions; malformed carriers still fail.
         if [ -n "''${AH_BOOTSTRAP_PAYLOAD_BASE64:-}" ] && command -v ah >/dev/null 2>&1; then
-          ah server bootstrap-from-carrier || true
+          ah server bootstrap-from-carrier --allow-missing-carrier
         fi
 
         # SC31: when the image bake included `agentfs-daemon`, fork it

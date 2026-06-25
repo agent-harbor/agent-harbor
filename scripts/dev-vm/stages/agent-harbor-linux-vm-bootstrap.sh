@@ -84,7 +84,7 @@ Wants=cloud-config.service
 
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/ah server bootstrap-from-carrier
+ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier
 Environment=HOME=/var/lib/ah/bootstrap
 Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share
 Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state

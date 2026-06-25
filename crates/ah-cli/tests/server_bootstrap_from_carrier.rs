@@ -77,6 +77,16 @@ fn run_bootstrap(
     home_dir: &Path,
     envs: &[(&str, &Path)],
 ) -> std::process::Output {
+    run_bootstrap_with_extra_args(bootstrap_json, enrollments_toml, home_dir, envs, &[])
+}
+
+fn run_bootstrap_with_extra_args(
+    bootstrap_json: &Path,
+    enrollments_toml: &Path,
+    home_dir: &Path,
+    envs: &[(&str, &Path)],
+    extra_args: &[&str],
+) -> std::process::Output {
     let mut cmd = Command::new(ah_bin());
     cmd.args([
         "server",
@@ -89,6 +99,7 @@ fn run_bootstrap(
     .arg(enrollments_toml)
     .arg("--home-dir")
     .arg(home_dir);
+    cmd.args(extra_args);
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -352,6 +363,113 @@ fn bootstrap_idempotent_on_second_boot() {
     assert!(
         carrier_path.exists(),
         "second-boot must not touch the carrier"
+    );
+}
+
+#[test]
+fn bootstrap_missing_carrier_is_strict_by_default() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = run_bootstrap(&bootstrap_json, &enrollments_toml, &home, &[]);
+    assert!(
+        !out.status.success(),
+        "missing carrier should fail without the optional bootstrap flag"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no bootstrap carrier found"),
+        "missing-carrier failure should explain the cause; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !bootstrap_json.exists(),
+        "strict missing-carrier failure must not create bootstrap.json"
+    );
+    assert!(
+        !enrollments_toml.exists(),
+        "strict missing-carrier failure must not seed enrollments.toml"
+    );
+}
+
+#[test]
+fn bootstrap_allow_missing_carrier_is_noop() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = run_bootstrap_with_extra_args(
+        &bootstrap_json,
+        &enrollments_toml,
+        &home,
+        &[],
+        &["--allow-missing-carrier"],
+    );
+    assert!(
+        out.status.success(),
+        "optional missing-carrier run failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("optional bootstrap skipped"),
+        "optional missing-carrier run should log an explicit no-op; got {combined}"
+    );
+    assert!(
+        !bootstrap_json.exists(),
+        "optional missing-carrier run must not create bootstrap.json"
+    );
+    assert!(
+        !enrollments_toml.exists(),
+        "optional missing-carrier run must not seed enrollments.toml"
+    );
+}
+
+#[test]
+fn bootstrap_allow_missing_carrier_still_rejects_invalid_carrier() {
+    let dir = tempdir().unwrap();
+    let carrier_path = dir.path().join("bad-user-data.txt");
+    std::fs::write(&carrier_path, "#cloud-config\nwrite_files: [not-json]\n")
+        .expect("write invalid carrier");
+
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = run_bootstrap_with_extra_args(
+        &bootstrap_json,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CARRIER_CLOUD_INIT", carrier_path.as_path())],
+        &["--allow-missing-carrier"],
+    );
+    assert!(
+        !out.status.success(),
+        "optional mode must not hide malformed carriers"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("parse bootstrap"),
+        "invalid carrier failure should identify parsing; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !bootstrap_json.exists(),
+        "invalid carrier must not create bootstrap.json"
     );
 }
 

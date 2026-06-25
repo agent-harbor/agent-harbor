@@ -112,12 +112,11 @@ tini)
 # execs enrollment-agent as the long-lived in-container daemon.
 set -euo pipefail
 
-# Phase 1: idempotent bootstrap. Exits 0 even on "already
-# provisioned" so a container restart after a previous boot just
-# re-launches the enrollment-agent against the existing
-# /var/lib/ah/bootstrap.json.
+# Phase 1: idempotent bootstrap. Missing carriers are allowed for
+# host-driven recipe sessions; malformed carriers still fail the
+# entrypoint instead of being silently ignored.
 if [[ -n "${AH_BOOTSTRAP_PAYLOAD_BASE64:-}" ]]; then
-  /usr/local/bin/ah server bootstrap-from-carrier || true
+  /usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier
 fi
 
 # Phase 2: enrollment-agent as PID-1 (under tini). This is the
@@ -144,7 +143,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/ah server bootstrap-from-carrier
+ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier
 RemainAfterExit=yes
 
 [Install]

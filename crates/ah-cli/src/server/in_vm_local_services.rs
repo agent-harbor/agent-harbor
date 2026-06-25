@@ -2561,13 +2561,34 @@ impl LocalServices for InVmLocalServices {
 // SC9 git-diff helpers
 // =============================================================================
 
+fn git_args_for_workspace(cwd: &Path) -> Vec<String> {
+    vec![
+        "-c".to_string(),
+        format!("safe.directory={}", cwd.display()),
+        "-C".to_string(),
+        cwd.display().to_string(),
+    ]
+}
+
+fn git_command_parts_for_workspace(
+    cwd: &Path,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> (String, Vec<String>) {
+    let mut args = git_args_for_workspace(cwd);
+    if let Some(target) = drop_target {
+        let mut child_command = vec!["git".to_string()];
+        child_command.append(&mut args);
+        drop_privs_command_for(target, child_command)
+    } else {
+        ("git".to_string(), args)
+    }
+}
+
 fn git_command_for_workspace(cwd: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("git");
-    command
-        .arg("-c")
-        .arg(format!("safe.directory={}", cwd.display()))
-        .arg("-C")
-        .arg(cwd);
+    let drop_target = should_drop_to_agent();
+    let (program, args) = git_command_parts_for_workspace(cwd, drop_target.as_ref());
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
     command
 }
 
@@ -4352,6 +4373,51 @@ diff --git a/y b/y
             output.status.success(),
             "safe-directory git command should survive dubious-owner checks: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_command_for_workspace_wraps_vm_workspace_inspection_as_agent() {
+        let _log = create_test_log("git-command-drop-privs-wrapper");
+        let cwd = PathBuf::from("/home/agent/agent-harbor");
+        let home = PathBuf::from("/home/agent");
+        let (program, args) = git_command_parts_for_workspace(
+            &cwd,
+            Some(&AgentPrivilegeWrapper::SudoDrop {
+                user: "agent".to_string(),
+                home: home.clone(),
+            }),
+        );
+
+        assert_eq!(program, locate_sudo_binary().display().to_string());
+        assert!(
+            args.starts_with(&["-n".to_string(), "-E".to_string(), "--".to_string()]),
+            "sudo bridge should be non-interactive and preserve the environment: {args:?}"
+        );
+        assert!(
+            args.windows(6).any(|window| window
+                == [
+                    "server",
+                    "drop-privs-exec",
+                    "--user",
+                    "agent",
+                    "--home",
+                    home.to_str().expect("utf8 home"),
+                ]),
+            "inspection command should enter the agent account before touching the workspace: {args:?}"
+        );
+        let child_separator =
+            args.iter().rposition(|arg| arg == "--").expect("drop-privs command separator");
+        assert_eq!(
+            &args[child_separator + 1..],
+            &[
+                "git".to_string(),
+                "-c".to_string(),
+                "safe.directory=/home/agent/agent-harbor".to_string(),
+                "-C".to_string(),
+                "/home/agent/agent-harbor".to_string(),
+            ]
         );
     }
 

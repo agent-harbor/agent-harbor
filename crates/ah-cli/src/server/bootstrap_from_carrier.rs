@@ -90,6 +90,14 @@ pub struct BootstrapFromCarrierArgs {
     /// is what gives the `ah-enroll` service user its read access.
     #[arg(long = "test-mode", hide = true)]
     pub test_mode: bool,
+
+    /// Treat an absent carrier as a successful no-op.
+    ///
+    /// Recipe-built VMs and devcontainers can boot without a BI1
+    /// enrollment carrier when the host drives setup over SSH or a
+    /// container exec channel. Malformed carriers still fail loudly.
+    #[arg(long = "allow-missing-carrier", hide = true)]
+    pub allow_missing_carrier: bool,
 }
 
 impl BootstrapFromCarrierArgs {
@@ -109,12 +117,15 @@ impl BootstrapFromCarrierArgs {
             .or_else(|| std::env::var_os("AH_BOOTSTRAP_ENROLLMENTS_TOML_PATH").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from(DEFAULT_ENROLLMENTS_TOML_PATH));
         let test_mode = self.test_mode || std::env::var_os("AH_BOOTSTRAP_TEST_MODE").is_some();
+        let allow_missing_carrier = self.allow_missing_carrier
+            || std::env::var_os("AH_BOOTSTRAP_ALLOW_MISSING_CARRIER").is_some();
 
         run_bootstrap(BootstrapTargets {
             bootstrap_json,
             enrollments_toml,
             home_dir: self.home_dir.clone(),
             test_mode,
+            allow_missing_carrier,
         })
     }
 }
@@ -125,6 +136,7 @@ struct BootstrapTargets {
     enrollments_toml: PathBuf,
     home_dir: Option<PathBuf>,
     test_mode: bool,
+    allow_missing_carrier: bool,
 }
 
 fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
@@ -154,8 +166,18 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
     }
 
     // ---- Discover the carrier.
-    let found = locate_carrier()?
-        .ok_or_else(|| anyhow!("no bootstrap carrier found in canonical §4 paths"))?;
+    let found = match locate_carrier()? {
+        Some(found) => found,
+        None if targets.allow_missing_carrier => {
+            info!("no bootstrap carrier found; optional bootstrap skipped");
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("no bootstrap carrier found; optional bootstrap skipped");
+            }
+            return Ok(());
+        }
+        None => bail!("no bootstrap carrier found in canonical §4 paths"),
+    };
 
     let payload = parse_carrier(&found)
         .with_context(|| format!("parse bootstrap from {}", found.source.display()))?;

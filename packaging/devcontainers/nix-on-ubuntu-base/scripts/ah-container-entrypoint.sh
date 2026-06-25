@@ -22,11 +22,11 @@
 
 set -euo pipefail
 
-# Phase 1: SC10 carrier bootstrap. Best-effort — a missing `ah`
-# binary (which happens when no Layer-3 has copied it in yet) is not
-# a fatal error for plain interactive shells.
+# Phase 1: SC10 carrier bootstrap. A missing `ah` binary (which
+# happens when no Layer-3 has copied it in yet) is not fatal for plain
+# interactive shells; malformed carriers still fail once `ah` exists.
 if [[ -n "${AH_BOOTSTRAP_PAYLOAD_BASE64:-}" ]] && command -v ah >/dev/null 2>&1; then
-  ah server bootstrap-from-carrier || true
+  ah server bootstrap-from-carrier --allow-missing-carrier
 fi
 
 # SC31: fork the in-VM AgentFS control-plane daemon if the image
