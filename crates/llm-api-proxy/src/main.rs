@@ -905,7 +905,12 @@ fn build_shielding_components(args: &SecretShieldingCliArgs) -> Option<Shielding
     }
 
     let request_shield_runtime = Arc::new(RequestShieldRuntime::from_resolved(&resolved));
-    let response_rehydrator = Arc::new(ResponseRehydrator::from_resolved(&resolved));
+    // M5: the response rehydrator references the SAME live shared map the request
+    // runtime mints into, so backstop-minted (undeclared-secret) placeholders are
+    // rehydrated on the response path too — not just the pre-assigned known ones.
+    let response_rehydrator = Arc::new(ResponseRehydrator::from_shared_map(
+        request_shield_runtime.shared_map(),
+    ));
     tracing::info!(
         mode = ?resolved.mode(),
         secrets = resolved.known_values().len(),
@@ -5741,7 +5746,10 @@ mod tests {
             };
             assert_eq!(req_outcome.total_occurrences(), 1, "mode {mode}");
             let shielded_text = String::from_utf8(shielded).unwrap();
-            assert!(!shielded_text.contains(secret), "mode {mode}: secret leaked");
+            assert!(
+                !shielded_text.contains(secret),
+                "mode {mode}: secret leaked"
+            );
             let placeholder = req_outcome.replacements[0].0.clone();
             assert!(shielded_text.contains(&placeholder), "mode {mode}");
 

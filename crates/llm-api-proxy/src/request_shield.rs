@@ -25,7 +25,7 @@
 //! a secret that is a substring of another secret does not corrupt the longer
 //! one's placeholder.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ah_config_types::secret_shielding::SecretShieldMode;
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -146,6 +146,13 @@ pub struct ShieldOutcome {
     /// intentionally **not** carried here (only the neutral placeholder), so the
     /// outcome is safe to surface in events/audit.
     pub replacements: Vec<(String, usize)>,
+    /// Observability metric (M5): the number of placeholder-shaped fragments
+    /// (`[AH_TKN_<hex>]`) that appeared in a response but could NOT be restored
+    /// to a real value, because no live-map entry was found (e.g. a
+    /// model-fabricated lookalike token, or a token from another session). The
+    /// request direction never produces these; on the response direction a
+    /// non-zero value flags a potential mangling/leak the operator can observe.
+    pub unrestored_fragments: usize,
 }
 
 impl ShieldOutcome {
@@ -154,9 +161,15 @@ impl ShieldOutcome {
         self.replacements.iter().map(|(_, n)| *n).sum()
     }
 
-    /// True when nothing was replaced.
+    /// The number of placeholder-shaped fragments that could not be restored on
+    /// the response (M5 mangling metric). Always zero on the request direction.
+    pub fn unrestored_fragments(&self) -> usize {
+        self.unrestored_fragments
+    }
+
+    /// True when nothing was replaced and there were no unrestored fragments.
     pub fn is_empty(&self) -> bool {
-        self.replacements.is_empty()
+        self.replacements.is_empty() && self.unrestored_fragments == 0
     }
 
     /// Build one [`SecretShieldedEvent`] per replaced secret for the given
@@ -195,6 +208,14 @@ impl RequestShielder {
     pub fn from_resolved(resolved: &ResolvedSecrets) -> Self {
         // Deduplicate values (defensive: load_known_values already dedups) and
         // pair each with the stable placeholder pre-assigned in M0.
+        //
+        // M5 (encoding-aware matching): for each known value we also register its
+        // encoded variants (base64 / base64url / URL-encoded / JSON-escaped /
+        // whitespace-collapsed PEM) as additional patterns mapping to the SAME
+        // placeholder, so a secret that reaches the body base64-/url-/json-encoded
+        // is still tokenized and round-trips. Variants are registered AFTER the
+        // raw value, and the dedup guard skips any variant that collides with a
+        // raw value (the raw value's own pairing wins).
         let mut values: Vec<String> = Vec::new();
         let mut placeholders: Vec<String> = Vec::new();
         for kv in resolved.known_values() {
@@ -209,6 +230,18 @@ impl RequestShielder {
             };
             values.push(kv.value.clone());
             placeholders.push(placeholder.to_string());
+        }
+        // Collect raw values up front so a variant never shadows a raw value.
+        let raw_count = values.len();
+        for idx in 0..raw_count {
+            let placeholder = placeholders[idx].clone();
+            for variant in crate::secret_shielding::encoded_variants(&values[idx]) {
+                if values.iter().any(|v| v == &variant) {
+                    continue;
+                }
+                values.push(variant);
+                placeholders.push(placeholder.clone());
+            }
         }
 
         let automaton = if values.is_empty() {
@@ -291,14 +324,20 @@ impl RequestShielder {
         }
         let mut counts = vec![0usize; self.placeholders.len()];
         self.shield_value(body, &mut counts);
-        let replacements = self
-            .placeholders
-            .iter()
-            .zip(counts.iter())
-            .filter(|(_, n)| **n > 0)
-            .map(|(p, n)| (p.clone(), *n))
-            .collect();
-        ShieldOutcome { replacements }
+        // Aggregate occurrences by placeholder: with M5 encoding-aware matching,
+        // several pattern ids (the raw value plus its encoded variants) share one
+        // placeholder, so sum their counts into a single entry per placeholder.
+        let mut by_placeholder: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for (placeholder, n) in self.placeholders.iter().zip(counts.iter()) {
+            if *n > 0 {
+                *by_placeholder.entry(placeholder.clone()).or_insert(0) += *n;
+            }
+        }
+        ShieldOutcome {
+            replacements: by_placeholder.into_iter().collect(),
+            unrestored_fragments: 0,
+        }
     }
 
     /// Shield a raw request body's bytes: parse as JSON, tokenize known values
@@ -373,7 +412,12 @@ pub struct RequestShieldRuntime {
     /// The shared session map. The M1 placeholders were pre-assigned here at
     /// session start; the M3 backstop mints additional placeholders into it so a
     /// pattern-detected value round-trips through the same map.
-    map: Mutex<PlaceholderMap>,
+    ///
+    /// Held behind an [`Arc`] so the response-path [`crate::response_rehydrate::ResponseRehydrator`]
+    /// can reference the SAME live map (M5): a placeholder minted at request time
+    /// by the backstop becomes visible to the response path immediately, with no
+    /// rebuild of a static automaton.
+    map: Arc<Mutex<PlaceholderMap>>,
 }
 
 impl RequestShieldRuntime {
@@ -397,13 +441,23 @@ impl RequestShieldRuntime {
             backstop,
             mode: resolved.mode(),
             known_values,
-            map: Mutex::new(resolved.placeholders().clone()),
+            map: Arc::new(Mutex::new(resolved.placeholders().clone())),
         }
     }
 
     /// The shielding mode for this session.
     pub fn mode(&self) -> SecretShieldMode {
         self.mode
+    }
+
+    /// The shared live value↔placeholder map this runtime mints into.
+    ///
+    /// The response-path rehydrator is built from this same [`Arc`] so a
+    /// placeholder minted at request time — including ones the M3 pattern
+    /// backstop mints for an *undeclared* secret — is reversible on the response
+    /// path the moment the model echoes it back (M5).
+    pub fn shared_map(&self) -> Arc<Mutex<PlaceholderMap>> {
+        Arc::clone(&self.map)
     }
 
     /// Reverse a placeholder back to its real value, consulting the live shared
@@ -913,5 +967,234 @@ mod tests {
                 panic!("on mode must NOT block; got block: {reason}");
             }
         }
+    }
+
+    /// M5 (encoding-aware matching): a known secret that appears in the outbound
+    /// body **base64-encoded, base64url-encoded, URL-encoded, or JSON-escaped** is
+    /// still tokenized to the SAME placeholder as the raw value — and therefore
+    /// round-trips: rehydrating the placeholder recovers the raw secret. A model
+    /// or tool can easily emit a secret in one of these encodings (writing a
+    /// `.env`, a URL query string, an Authorization header), so the shield must
+    /// not be blind to them.
+    #[test]
+    fn test_encoding_aware_known_value_matching() {
+        use crate::response_rehydrate::ResponseRehydrator;
+        use base64::Engine as _;
+
+        // A declared known secret with characters that change under every encoding
+        // (so the encoded forms genuinely differ from the raw value) — including a
+        // double-quote and a newline so the JSON-escaped form is non-trivial.
+        let secret = "p@ss/w0\"rd+db:\nsecret value=1234";
+        let resolved = resolved_with_values(&[secret]);
+        let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
+        let shielder = RequestShielder::from_resolved(&resolved);
+
+        let b64_std = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
+        let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        // JSON-escaped form: the inner bytes serde_json would emit (e.g. `=` is
+        // safe but `/` stays, quotes/backslashes escape) — here we exercise a
+        // value with a quote to force escaping.
+        let json_quoted = serde_json::to_string(secret).unwrap();
+        let json_inner = &json_quoted[1..json_quoted.len() - 1];
+        // URL/percent-encoded form (spaces → %20, `@` → %40, `/` → %2F, ...).
+        let url_form = {
+            let mut s = String::new();
+            for &b in secret.as_bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    s.push(b as char);
+                } else {
+                    s.push_str(&format!("%{b:02X}"));
+                }
+            }
+            s
+        };
+
+        // Sanity: the encodings really differ from the raw value.
+        for enc in [&b64_std, &b64_url, &url_form] {
+            assert_ne!(enc, secret, "encoding did not change the value");
+        }
+
+        // Each encoded occurrence must be tokenized to the SAME placeholder.
+        for (label, encoded) in [
+            ("base64-std", b64_std.as_str()),
+            ("base64-url", b64_url.as_str()),
+            ("url-encoded", url_form.as_str()),
+            ("json-escaped", json_inner),
+        ] {
+            let mut body =
+                serde_json::json!({ "messages": [ { "content": format!("v={encoded}") } ] });
+            let outcome = shielder.shield_json(&mut body);
+            let serialized = serde_json::to_string(&body).unwrap();
+            assert!(
+                !serialized.contains(encoded),
+                "{label}: encoded secret leaked: {serialized}"
+            );
+            let content = body["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(
+                content,
+                format!("v={token}"),
+                "{label}: encoded value not tokenized to the raw value's placeholder"
+            );
+            assert_eq!(outcome.total_occurrences(), 1, "{label}: occurrence count");
+
+            // Round-trip: the placeholder rehydrates to the RAW secret (so the
+            // agent gets the usable value regardless of how it was encoded).
+            let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+            let (restored, _) = rehydrator.rehydrate_bytes(format!("got {token}").as_bytes());
+            assert_eq!(
+                String::from_utf8(restored).unwrap(),
+                format!("got {secret}"),
+                "{label}: round-trip did not recover the raw secret"
+            );
+        }
+    }
+
+    /// M5 (prompt-cache stability): stable tokenization keeps the cacheable
+    /// request prefix BYTE-IDENTICAL across turns. The same secret always maps to
+    /// the same placeholder, so a request prefix that is unchanged between turns
+    /// (the system prompt + early messages an Anthropic prompt-cache breakpoint
+    /// covers) serializes to the exact same bytes — preserving the cache prefix.
+    #[test]
+    fn test_prompt_cache_prefix_stability() {
+        let secret = "supersecret-db-password-1234";
+        let resolved = resolved_with_values(&[secret]);
+        let shielder = RequestShielder::from_resolved(&resolved);
+
+        // The cacheable prefix: a system prompt that embeds the secret. It is the
+        // same content on every turn.
+        let prefix_system = format!("You may connect using {secret} when needed.");
+
+        // Turn 1: prefix + one user message.
+        let mut turn1 = serde_json::json!({
+            "model": "claude-test",
+            "system": prefix_system,
+            "messages": [ { "role": "user", "content": "first question" } ]
+        });
+        // Turn 2: the SAME prefix + a longer conversation tail.
+        let mut turn2 = serde_json::json!({
+            "model": "claude-test",
+            "system": prefix_system,
+            "messages": [
+                { "role": "user", "content": "first question" },
+                { "role": "assistant", "content": "first answer" },
+                { "role": "user", "content": "second question" }
+            ]
+        });
+
+        shielder.shield_json(&mut turn1);
+        shielder.shield_json(&mut turn2);
+
+        // The shielded system prompt (the cacheable prefix) is byte-identical
+        // across both turns — the secret tokenized to the same placeholder.
+        let sys1 = turn1["system"].as_str().unwrap();
+        let sys2 = turn2["system"].as_str().unwrap();
+        assert_eq!(sys1, sys2, "shielded cache prefix drifted across turns");
+        assert!(!sys1.contains(secret), "secret survived in the prefix");
+        assert!(sys1.contains("[AH_TKN_"), "prefix not tokenized");
+
+        // And the shared user message common to both turns is also identical.
+        assert_eq!(
+            turn1["messages"][0]["content"].as_str().unwrap(),
+            turn2["messages"][0]["content"].as_str().unwrap(),
+        );
+
+        // Re-running the same turn yields byte-identical serialized bytes — the
+        // strongest form of cache-prefix stability.
+        let mut turn1_again = serde_json::json!({
+            "model": "claude-test",
+            "system": prefix_system,
+            "messages": [ { "role": "user", "content": "first question" } ]
+        });
+        shielder.shield_json(&mut turn1_again);
+        assert_eq!(
+            serde_json::to_vec(&turn1).unwrap(),
+            serde_json::to_vec(&turn1_again).unwrap(),
+            "identical input did not shield to identical bytes"
+        );
+    }
+
+    /// M5 throughput benchmark (deterministic, lenient budget so it is not flaky
+    /// in CI even under heavy parallel test load): scan a representative multi-KB
+    /// request body and a multi-KB response body `iterations` times and assert the
+    /// total work finishes within a GENEROUS absolute wall-clock budget.
+    ///
+    /// Budget: a few hundred KB of payload scanned 50 times (≈10 MB total) must
+    /// complete in under 5 seconds — i.e. an effective floor of ~2 MB/s, which is
+    /// ~100x below the real Aho-Corasick/regex scan rate on commodity hardware.
+    /// An absolute time budget (rather than a measured MB/s rate) is used so a
+    /// busy CI runner that briefly starves this thread does not flake it; the
+    /// budget is still tight enough that an accidental O(n²) or
+    /// per-byte-allocation regression on multi-KB×50 payloads blows past it.
+    #[test]
+    fn bench_shielding_scan_throughput() {
+        use crate::response_rehydrate::ResponseRehydrator;
+        use std::time::Instant;
+
+        let secret = "supersecret-db-password-1234";
+        let other = "sk-live-AAAA1111BBBB2222CCCC3333";
+        let resolved = resolved_with_values(&[secret, other]);
+        let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
+        let shielder = RequestShielder::from_resolved(&resolved);
+        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+
+        // A representative request body: a system prompt + a long conversation
+        // with the secret sprinkled in, padded with prose to a few KB.
+        let mut convo = String::new();
+        for i in 0..200 {
+            convo.push_str(&format!(
+                "Turn {i}: the user pasted {secret} and asked to refactor the function \
+                 handleRequestBodyStream while keeping the public API stable. "
+            ));
+        }
+        let request_body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-test",
+            "system": format!("Connect using {secret}. Be concise."),
+            "messages": [ { "role": "user", "content": convo } ]
+        }))
+        .unwrap();
+        assert!(
+            request_body.len() > 4096,
+            "request payload should be multi-KB"
+        );
+
+        // A representative response body: SSE-shaped text echoing the placeholder.
+        let mut response_body = String::new();
+        for i in 0..200 {
+            response_body.push_str(&format!(
+                "data: {{\"text\":\"step {i}: write {token} to the config file\"}}\n\n"
+            ));
+        }
+        let response_bytes = response_body.into_bytes();
+        assert!(
+            response_bytes.len() > 4096,
+            "response payload should be multi-KB"
+        );
+
+        let iterations = 50usize;
+        let total_bytes = (request_body.len() + response_bytes.len()) * iterations;
+
+        let start = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iterations {
+            let (out, outcome) = shielder.shield_body_bytes(&request_body);
+            sink += out.len() + outcome.total_occurrences();
+            let (restored, r_outcome) = rehydrator.rehydrate_bytes(&response_bytes);
+            sink += restored.len() + r_outcome.total_occurrences();
+        }
+        let elapsed = start.elapsed();
+        assert!(sink > 0, "work was elided");
+
+        let mb = total_bytes as f64 / (1024.0 * 1024.0);
+        // Generous absolute budget: ~10 MB of scan work must finish well under
+        // 5 s even on a contended runner. This is an effective ~2 MB/s floor;
+        // a real regression (quadratic scan) would take orders of magnitude
+        // longer on multi-KB×50 payloads.
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+        let throughput = mb / elapsed.as_secs_f64().max(1e-9);
+        assert!(
+            elapsed < BUDGET,
+            "shielding scan of {mb:.2} MB took {elapsed:?} (>{BUDGET:?}); \
+             effective throughput {throughput:.1} MB/s — likely a scan regression"
+        );
     }
 }

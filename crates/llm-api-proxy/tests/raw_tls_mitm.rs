@@ -5,8 +5,8 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
-use bytes::Bytes;
 use ah_config_types::secret_shielding::{SecretShieldMode, SecretShieldingConfig, SecretSource};
+use bytes::Bytes;
 use llm_api_proxy::{
     mitm::{
         GeneratedCa, GeneratedServerCertificate, MitmRoute, TlsMitmConfig, TlsMitmProxy,
@@ -668,9 +668,14 @@ fn shielding_pair_for(
         }],
     };
     let resolved = ResolvedSecrets::resolve(&config);
-    let placeholder = resolved.placeholders().get_placeholder(secret).expect("placeholder").to_string();
+    let placeholder = resolved
+        .placeholders()
+        .get_placeholder(secret)
+        .expect("placeholder")
+        .to_string();
     let shielder = Arc::new(RequestShieldRuntime::from_resolved(&resolved));
-    let rehydrator = Arc::new(ResponseRehydrator::from_resolved(&resolved));
+    // Share the live map (M5): the rehydrator reverses request-minted placeholders.
+    let rehydrator = Arc::new(ResponseRehydrator::from_shared_map(shielder.shared_map()));
     (shielder, rehydrator, placeholder)
 }
 
@@ -693,7 +698,8 @@ async fn e2e_secret_shield_round_trip() {
     let (mitm_ca_cert_path, mitm_ca_key_path) =
         write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
 
-    let upstream_ca = generate_ca("agent-harbor-shield-e2e-upstream-ca").expect("generate upstream ca");
+    let upstream_ca =
+        generate_ca("agent-harbor-shield-e2e-upstream-ca").expect("generate upstream ca");
     let upstream_leaf = issue_server_certificate(
         &upstream_ca.cert_pem,
         &upstream_ca.key_pem,

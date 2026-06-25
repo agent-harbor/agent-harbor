@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 
 use ah_config_types::secret_shielding::{SecretShieldMode, SecretShieldingConfig, SecretSource};
+use base64::Engine as _;
 
 /// Default length/entropy floor applied to declared values when a source group
 /// does not specify its own `min-length`.
@@ -344,6 +345,95 @@ impl ResolvedSecrets {
     pub fn is_noop(&self) -> bool {
         self.mode == SecretShieldMode::Off && self.known_values.is_empty()
     }
+}
+
+/// JSON-escape `value` the way `serde_json` would, returning the inner string
+/// **without** the surrounding quotes. This is the exact byte sequence a secret
+/// would have if it appeared inside a JSON string literal that contains escape
+/// sequences (e.g. a PEM key with `\n` newlines, or a value with embedded
+/// quotes). Returns `None` when the escaped form equals the raw value (no
+/// escaping was needed), so we do not register a redundant variant.
+fn json_escaped_variant(value: &str) -> Option<String> {
+    let quoted = serde_json::to_string(value).ok()?;
+    // Strip the surrounding quotes serde_json adds.
+    let inner = &quoted[1..quoted.len() - 1];
+    if inner == value {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
+/// Percent-encode `value` (RFC 3986 `application/x-www-form-urlencoded`-style:
+/// every byte that is not an unreserved character becomes `%XX`). Returns `None`
+/// when the encoded form equals the raw value (the value was already URL-safe).
+fn url_encoded_variant(value: &str) -> Option<String> {
+    fn is_unreserved(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+    }
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if is_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(char::from_digit((b >> 4) as u32, 16).unwrap().to_ascii_uppercase());
+            out.push(char::from_digit((b & 0xf) as u32, 16).unwrap().to_ascii_uppercase());
+        }
+    }
+    if out == value { None } else { Some(out) }
+}
+
+/// Return the distinct **encoded** representations of `value` that a model or
+/// tool might emit in outbound traffic, each of which should tokenize to the
+/// SAME placeholder so the secret round-trips regardless of encoding (M5):
+///
+/// - standard base64 and base64url (no padding) of the raw bytes,
+/// - URL/percent-encoding,
+/// - JSON-escaped form (relevant for PEM/newline/quote-bearing values),
+/// - a single-line (whitespace-stripped) form for line-wrapped PEM-like
+///   material, so a key whose stored form has hard line breaks is still matched
+///   when re-emitted on one line.
+///
+/// The raw value itself is intentionally **not** included (the caller registers
+/// it as the primary pattern); only variants that differ from the raw value are
+/// returned, and duplicates are removed. Short values are skipped for the
+/// base64/url variants because their encodings are too generic and would raise
+/// false positives; the length floor mirrors the shielding `min-length` default.
+pub fn encoded_variants(value: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |candidate: String| {
+        if candidate != value && !candidate.is_empty() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+
+    // base64 variants only for values long enough that their encoding is not
+    // generic noise.
+    if value.len() >= DEFAULT_MIN_LENGTH {
+        let std_b64 = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
+        push(std_b64);
+        let url_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes());
+        push(url_b64);
+
+        if let Some(url) = url_encoded_variant(value) {
+            push(url);
+        }
+    }
+
+    if let Some(json) = json_escaped_variant(value) {
+        push(json);
+    }
+
+    // Line-wrapped / whitespace variant: if the value contains internal
+    // whitespace (PEM blocks, multi-line keys), also register the form with all
+    // ASCII whitespace removed, so a single-line re-emission still matches.
+    let collapsed: String = value.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if collapsed.len() >= DEFAULT_MIN_LENGTH {
+        push(collapsed);
+    }
+
+    out
 }
 
 #[cfg(test)]

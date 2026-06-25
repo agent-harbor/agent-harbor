@@ -168,19 +168,30 @@ silently forwarding secrets.
 
 ## Limitations
 
-- **Transformed copies.** Exact-match misses a secret that appears base64-encoded,
-  URL-/JSON-escaped, or line-wrapped. The pattern backstop catches some; optional
-  encoding-aware matching of known values is a planned enhancement.
+- **Transformed copies.** Plain exact-match would miss a secret that appears
+  base64-encoded, URL-/JSON-escaped, or line-wrapped. As of M5, the request path
+  is **encoding-aware** for known values: each known value also registers its
+  base64 / base64url / URL-encoded / JSON-escaped / whitespace-collapsed variants
+  as additional patterns mapping to the SAME placeholder, so an encoded copy is
+  tokenized and round-trips to the raw value. The pattern backstop still covers
+  undeclared secrets. Arbitrary/compound transforms (e.g. gzip, custom encodings)
+  remain out of scope.
 - **Placeholder mangling.** If the model does not echo a placeholder verbatim
   (reformats, splits, translates it), that instance cannot be restored. The
-  placeholder format minimizes this; partial restoration is not attempted, and
-  occurrences are counted for observability. No surveyed tool publishes empirical
-  mangling/streaming-fragmentation rates, so this is measured in-house (M5).
+  placeholder format minimizes this; partial restoration is not attempted. As of
+  M5 the response rehydrator is **map-driven** — it matches the generic
+  `[AH_TKN_<hex>]` shape and counts every token-shaped fragment it cannot restore
+  from the live map (`ShieldOutcome::unrestored_fragments`) so mangling is
+  observable. No surveyed tool publishes empirical mangling/streaming-fragmentation
+  rates, so this is measured in-house.
 - **Safety-filter refusals.** A token whose surrounding context still names the
   sensitive type can cause the model to refuse (observed at ~15–20% in one study);
   this is why the placeholder carries no sensitive label and why, if a secret is
   embedded in an obviously sensitive phrase, the phrase is neutralized alongside
-  tokenization.
+  tokenization. The live safety-refusal-rate bake-off across candidate formats
+  requires a real model and is therefore a **manual, out-of-CI** check (consistent
+  with the repo's live-provider-tests-are-manual policy); the already-validated
+  neutral `[AH_TKN_<hex>]` format is the chosen production token.
 - **Semantic dependence.** A task that genuinely requires the model to reason
   about a secret's _content_ (rare for coding agents, which pass secrets through
   to tools) will not work while that secret is shielded.

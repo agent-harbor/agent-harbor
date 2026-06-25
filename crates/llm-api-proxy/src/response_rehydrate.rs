@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Outbound Secret Shielding — response-path rehydration (milestone M2).
+//! Outbound Secret Shielding — response-path rehydration (milestones M2 + M5).
 //!
 //! This module implements the **response path** of the tokenization engine
 //! described in `specs/Public/Outbound-Secret-Shielding.md`
@@ -14,119 +14,141 @@
 //! Two surfaces are supported:
 //!
 //! - [`ResponseRehydrator::rehydrate_bytes`] for **non-streaming** response
-//!   bodies: a single multi-pattern pass restores every placeholder occurrence.
+//!   bodies: a single pass restores every placeholder occurrence.
 //! - [`StreamingRehydrator`] for **streaming SSE** responses: it rehydrates
-//!   across chunk boundaries by retaining a tail buffer at least as long as the
-//!   longest placeholder, so a placeholder split across two SSE frames is still
-//!   restored. The tail is flushed at stream end.
+//!   across chunk boundaries by retaining a fixed-length tail buffer, so a
+//!   placeholder split across two SSE frames is still restored. The tail is
+//!   flushed at stream end.
 //!
-//! Matching is byte-exact multi-pattern via [`aho_corasick`]; the response body
-//! is not assumed to be JSON (SSE frames are `data:`-prefixed JSON fragments, raw
-//! text, etc.), so rehydration operates on the raw bytes and never corrupts a
-//! non-placeholder span.
+//! ## Map-driven matching (M5)
+//!
+//! Matching is **generic token-pattern + live-map reverse-lookup**, not a static
+//! automaton over known values. The rehydrator scans for the fixed placeholder
+//! shape `[AH_TKN_<hex>]` and, for each match, reverse-looks-up the SHARED live
+//! [`crate::secret_shielding::PlaceholderMap`] (via [`PlaceholderMap::value_for`])
+//! to obtain the real value. Because the request-path
+//! [`crate::request_shield::RequestShieldRuntime`] mints into the SAME shared map
+//! — including placeholders the M3 pattern backstop mints for *undeclared*
+//! secrets — ANY minted placeholder (known OR backstop) is rehydrated when the
+//! model echoes it, with no rebuild. A matched token whose value is not in the
+//! map (e.g. a model-fabricated lookalike) is left verbatim and counted as an
+//! *unrestored fragment* for the observability metric.
+//!
+//! The token shape is fixed-length, which simplifies the streaming tail buffer:
+//! the carry tail is exactly `TOKEN_LEN - 1` bytes.
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use std::sync::{Arc, Mutex};
+
+use regex::bytes::Regex;
+use std::sync::OnceLock;
 
 use crate::request_shield::{ShieldDirection, ShieldOutcome};
-use crate::secret_shielding::ResolvedSecrets;
+use crate::secret_shielding::{PlaceholderMap, ResolvedSecrets};
 
-/// A compiled response-path rehydrator for one session.
+/// Byte length of a placeholder token: `[AH_TKN_` (8) + 12 hex + `]` (1) = 21.
+/// The streaming carry tail retains `TOKEN_LEN - 1` trailing bytes so a token
+/// split across a chunk boundary is still matched.
+const TOKEN_LEN: usize = 21;
+
+/// The fixed generic placeholder-token pattern (`[AH_TKN_<12 hex>]`), compiled
+/// once. The rehydrator matches this shape and reverse-looks-up the live map.
+fn token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\[AH_TKN_[0-9a-f]{12}\]").expect("valid placeholder token regex")
+    })
+}
+
+/// A map-driven response-path rehydrator for one session.
 ///
-/// Built once from the session's [`ResolvedSecrets`]; it shares the same
-/// value↔placeholder map the request-path [`crate::request_shield::RequestShielder`]
-/// uses, so a placeholder minted on the request path reverses to the exact
-/// original secret value on the response path.
+/// Holds the SHARED live value↔placeholder map (the SAME [`Arc`] the request
+/// runtime mints into). It matches the generic `[AH_TKN_<hex>]` token shape and
+/// reverses each match through the live map, so request-minted placeholders —
+/// including M3 backstop placeholders for undeclared secrets — are rehydrated on
+/// the response without any static automaton rebuild.
 #[derive(Debug, Clone)]
 pub struct ResponseRehydrator {
-    automaton: Option<AhoCorasick>,
-    /// Real secret value for each pattern, indexed in parallel with the
-    /// automaton's pattern ids (the order placeholders were added).
-    values: Vec<String>,
-    /// The placeholder token for each pattern (kept for occurrence reporting;
-    /// the event carries the neutral placeholder, never the real value).
-    placeholders: Vec<String>,
-    /// Length in bytes of the longest placeholder pattern; the streaming tail
-    /// buffer must retain at least `max_placeholder_len - 1` trailing bytes so a
-    /// placeholder split across a chunk boundary is still matched.
-    max_placeholder_len: usize,
+    /// The shared live map. `None` for an explicit no-op rehydrator.
+    map: Option<Arc<Mutex<PlaceholderMap>>>,
 }
 
 impl ResponseRehydrator {
     /// Build a rehydrator from the resolved secret set.
     ///
-    /// Returns a no-op rehydrator (matches nothing) when there are no shielded
-    /// values. The patterns are the **placeholders** and the replacements are the
-    /// **real values** — the inverse of the request-path shielder.
+    /// Returns a no-op rehydrator when there are no shielded values. The map is a
+    /// fresh snapshot of the resolved placeholders; prefer
+    /// [`Self::from_shared_map`] to share the *live* request-runtime map so
+    /// backstop-minted placeholders are visible.
     pub fn from_resolved(resolved: &ResolvedSecrets) -> Self {
-        let map = resolved.placeholders();
-        let mut placeholders: Vec<String> = Vec::new();
-        let mut values: Vec<String> = Vec::new();
-        // Walk the known values so the pairing is deterministic and stable; pull
-        // each one's stable placeholder from the shared map.
-        for kv in resolved.known_values() {
-            if kv.value.is_empty() {
-                continue;
-            }
-            let Some(placeholder) = map.get_placeholder(&kv.value) else {
-                continue;
-            };
-            if placeholders.iter().any(|p| p == placeholder) {
-                continue;
-            }
-            placeholders.push(placeholder.to_string());
-            values.push(kv.value.clone());
+        if resolved.placeholders().is_empty() {
+            return Self { map: None };
         }
-
-        let max_placeholder_len = placeholders.iter().map(|p| p.len()).max().unwrap_or(0);
-
-        let automaton = if placeholders.is_empty() {
-            None
-        } else {
-            // Placeholders are mutually non-overlapping opaque tokens; leftmost
-            // longest is still the safe choice and keeps behavior identical to
-            // the request path.
-            AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(&placeholders)
-                .ok()
-        };
-
         Self {
-            automaton,
-            values,
-            placeholders,
-            max_placeholder_len,
+            map: Some(Arc::new(Mutex::new(resolved.placeholders().clone()))),
         }
+    }
+
+    /// Build a rehydrator over the SHARED live value↔placeholder map (M5).
+    ///
+    /// This is the production constructor: pass the [`Arc`] returned by
+    /// [`crate::request_shield::RequestShieldRuntime::shared_map`] so a
+    /// placeholder minted at request time — known OR pattern-backstop — reverses
+    /// on the response path the instant the model echoes it back.
+    pub fn from_shared_map(map: Arc<Mutex<PlaceholderMap>>) -> Self {
+        Self { map: Some(map) }
     }
 
     /// True when this rehydrator would never replace anything.
+    ///
+    /// A map-backed rehydrator is never structurally a no-op: even an empty
+    /// shared map may gain placeholders at request time (backstop), so we keep it
+    /// active. Only the explicit `None`-map form is a no-op.
     pub fn is_noop(&self) -> bool {
-        self.automaton.is_none()
+        self.map.is_none()
     }
 
-    /// The length in bytes of the longest placeholder token (0 for a no-op
-    /// rehydrator). The streaming tail buffer is sized from this.
+    /// The fixed placeholder-token length in bytes (0 for a no-op rehydrator).
+    /// The streaming tail buffer is sized from this.
     pub fn max_placeholder_len(&self) -> usize {
-        self.max_placeholder_len
+        if self.is_noop() { 0 } else { TOKEN_LEN }
     }
 
     /// Replace every placeholder occurrence in `data` with its real secret
-    /// value, accumulating per-placeholder occurrence counts into `counts`
-    /// (indexed in parallel with [`Self::placeholders`]).
+    /// value, accumulating per-placeholder restored counts into `counts` and the
+    /// count of token-shaped fragments that could NOT be restored (no live-map
+    /// entry) into `unrestored`.
     ///
-    /// Returns `Some(replaced)` when at least one placeholder was found, `None`
-    /// when the input is unchanged (so the caller can avoid an allocation/copy).
-    fn rehydrate_into(&self, data: &[u8], counts: &mut [usize]) -> Option<Vec<u8>> {
-        let automaton = self.automaton.as_ref()?;
+    /// Returns `Some(replaced)` when at least one placeholder was restored,
+    /// `None` when the input is unchanged.
+    fn rehydrate_into(
+        &self,
+        data: &[u8],
+        counts: &mut std::collections::HashMap<String, usize>,
+        unrestored: &mut usize,
+    ) -> Option<Vec<u8>> {
+        let map = self.map.as_ref()?;
+        let guard = map.lock().unwrap();
         let mut result: Option<Vec<u8>> = None;
         let mut last_end = 0usize;
-        for m in automaton.find_iter(data) {
-            let pat = m.pattern().as_usize();
-            counts[pat] += 1;
-            let out = result.get_or_insert_with(Vec::new);
-            out.extend_from_slice(&data[last_end..m.start()]);
-            out.extend_from_slice(self.values[pat].as_bytes());
-            last_end = m.end();
+        for m in token_regex().find_iter(data) {
+            // SAFETY: the regex matches only ASCII `[AH_TKN_<hex>]`, so the match
+            // is valid UTF-8.
+            let token = std::str::from_utf8(&data[m.start()..m.end()]).unwrap();
+            match guard.value_for(token) {
+                Some(value) => {
+                    let out = result.get_or_insert_with(Vec::new);
+                    out.extend_from_slice(&data[last_end..m.start()]);
+                    out.extend_from_slice(value.as_bytes());
+                    last_end = m.end();
+                    *counts.entry(token.to_string()).or_insert(0) += 1;
+                }
+                None => {
+                    // A token-shaped fragment we did not mint (model-fabricated or
+                    // from another session): leave it verbatim, count it for the
+                    // unrestored-fragment metric.
+                    *unrestored += 1;
+                }
+            }
         }
         if let Some(out) = result.as_mut() {
             out.extend_from_slice(&data[last_end..]);
@@ -142,23 +164,27 @@ impl ResponseRehydrator {
         if self.is_noop() || data.is_empty() {
             return (data.to_vec(), ShieldOutcome::default());
         }
-        let mut counts = vec![0usize; self.placeholders.len()];
-        match self.rehydrate_into(data, &mut counts) {
-            Some(replaced) => (replaced, self.outcome(&counts)),
-            None => (data.to_vec(), ShieldOutcome::default()),
+        let mut counts = std::collections::HashMap::new();
+        let mut unrestored = 0usize;
+        match self.rehydrate_into(data, &mut counts, &mut unrestored) {
+            Some(replaced) => (replaced, Self::outcome(counts, unrestored)),
+            None => (data.to_vec(), Self::outcome(counts, unrestored)),
         }
     }
 
-    /// Build a [`ShieldOutcome`] (response direction) from per-pattern counts.
-    fn outcome(&self, counts: &[usize]) -> ShieldOutcome {
-        let replacements = self
-            .placeholders
-            .iter()
-            .zip(counts.iter())
-            .filter(|(_, n)| **n > 0)
-            .map(|(p, n)| (p.clone(), *n))
-            .collect();
-        ShieldOutcome { replacements }
+    /// Build a [`ShieldOutcome`] (response direction) from per-token counts and
+    /// the unrestored-fragment tally.
+    fn outcome(
+        counts: std::collections::HashMap<String, usize>,
+        unrestored: usize,
+    ) -> ShieldOutcome {
+        let mut replacements: Vec<(String, usize)> = counts.into_iter().collect();
+        // Deterministic ordering for stable events/tests.
+        replacements.sort();
+        ShieldOutcome {
+            replacements,
+            unrestored_fragments: unrestored,
+        }
     }
 
     /// Direction tag for events emitted by this rehydrator.
@@ -171,7 +197,8 @@ impl ResponseRehydrator {
         StreamingRehydrator {
             rehydrator: self,
             pending: Vec::new(),
-            counts: vec![0usize; self.placeholders.len()],
+            counts: std::collections::HashMap::new(),
+            unrestored: 0,
         }
     }
 }
@@ -189,7 +216,10 @@ pub struct StreamingRehydrator<'a> {
     /// Bytes carried over from previous chunks that have not yet been flushed
     /// because they could be the start of a placeholder.
     pending: Vec<u8>,
-    counts: Vec<usize>,
+    /// Per-token restored counts (neutral placeholder → occurrences).
+    counts: std::collections::HashMap<String, usize>,
+    /// Count of token-shaped fragments seen but not restorable from the map.
+    unrestored: usize,
 }
 
 impl<'a> StreamingRehydrator<'a> {
@@ -200,38 +230,40 @@ impl<'a> StreamingRehydrator<'a> {
     /// placeholder split across any number of chunk boundaries is restored
     /// exactly once and non-placeholder bytes are never corrupted.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        if self.rehydrator.is_noop() {
+        let Some(map) = self.rehydrator.map.as_ref() else {
             return chunk.to_vec();
-        }
+        };
         self.pending.extend_from_slice(chunk);
 
-        let automaton = match self.rehydrator.automaton.as_ref() {
-            Some(a) => a,
-            None => return std::mem::take(&mut self.pending),
-        };
-
         // Apply every *complete* placeholder match found in the buffer (a fully
-        // matched token will never grow, so it is always safe to rehydrate), and
-        // emit the non-placeholder bytes between matches — but hold back a carry
-        // tail of `max_placeholder_len - 1` bytes at the very end, because those
-        // could be the prefix of a placeholder that completes in the next chunk.
-        //
-        // `keep` is the largest possible incomplete-placeholder prefix length.
-        let keep = self.rehydrator.max_placeholder_len.saturating_sub(1);
+        // matched fixed-length token will never grow, so it is always safe to
+        // rehydrate), and emit the non-placeholder bytes between matches — but
+        // hold back a carry tail of `TOKEN_LEN - 1` bytes at the very end,
+        // because those could be the prefix of a token that completes in the next
+        // chunk.
+        let keep = TOKEN_LEN.saturating_sub(1);
         let safe_len = self.pending.len().saturating_sub(keep);
 
+        let guard = map.lock().unwrap();
         let mut out: Vec<u8> = Vec::new();
         let mut cursor = 0usize;
-        for m in automaton.find_iter(&self.pending) {
-            // A complete match is safe to apply wherever it ends. (Matches are
-            // non-overlapping and leftmost-longest, so applying it cannot
-            // mis-handle a longer token.)
-            let pat = m.pattern().as_usize();
-            self.counts[pat] += 1;
-            out.extend_from_slice(&self.pending[cursor..m.start()]);
-            out.extend_from_slice(self.rehydrator.values[pat].as_bytes());
-            cursor = m.end();
+        for m in token_regex().find_iter(&self.pending) {
+            let token = std::str::from_utf8(&self.pending[m.start()..m.end()]).unwrap();
+            match guard.value_for(token) {
+                Some(value) => {
+                    out.extend_from_slice(&self.pending[cursor..m.start()]);
+                    out.extend_from_slice(value.as_bytes());
+                    cursor = m.end();
+                    *self.counts.entry(token.to_string()).or_insert(0) += 1;
+                }
+                None => {
+                    // Unmintable token-shaped fragment: counted, left verbatim
+                    // (it stays in the non-placeholder span and is emitted below).
+                    self.unrestored += 1;
+                }
+            }
         }
+        drop(guard);
         // Emit raw (non-placeholder) bytes only up to the safe cut point; retain
         // the tail (and anything after `cursor` past it) for the next chunk so a
         // straddling placeholder can still complete.
@@ -248,17 +280,14 @@ impl<'a> StreamingRehydrator<'a> {
     /// completed exactly at the end of the stream and emit the remaining bytes.
     pub fn finish(mut self) -> (Vec<u8>, ShieldOutcome) {
         if self.rehydrator.is_noop() || self.pending.is_empty() {
-            let outcome = self.rehydrator.outcome(&self.counts);
+            let outcome = ResponseRehydrator::outcome(self.counts, self.unrestored);
             return (std::mem::take(&mut self.pending), outcome);
         }
-        let (rehydrated, tail_outcome) = self.rehydrator.rehydrate_bytes(&self.pending);
-        // Fold the tail's counts into the running totals.
-        for (placeholder, n) in tail_outcome.replacements {
-            if let Some(idx) = self.rehydrator.placeholders.iter().position(|p| p == &placeholder) {
-                self.counts[idx] += n;
-            }
-        }
-        let outcome = self.rehydrator.outcome(&self.counts);
+        let pending = std::mem::take(&mut self.pending);
+        let restored =
+            self.rehydrator.rehydrate_into(&pending, &mut self.counts, &mut self.unrestored);
+        let rehydrated = restored.unwrap_or(pending);
+        let outcome = ResponseRehydrator::outcome(self.counts, self.unrestored);
         (rehydrated, outcome)
     }
 }
@@ -424,5 +453,104 @@ mod tests {
         let (tail, _) = stream.finish();
         emitted.extend_from_slice(&tail);
         assert_eq!(emitted, b"hello world");
+    }
+
+    /// M5 (deliverable 1 — closes the M3/M4 deferred gap): a secret that is
+    /// detected ONLY by the M3 pattern backstop (an *undeclared* secret, never in
+    /// the known-value manifest) is tokenized on the request; when the model
+    /// echoes that placeholder back in the response, the SHARED-map rehydrator
+    /// restores it to the REAL value. The static known-value automaton of M2/M3
+    /// could not do this; the map-driven rehydrator can because it reverse-looks-up
+    /// the SAME live map the backstop minted into.
+    #[test]
+    fn test_backstop_placeholder_rehydrated_on_response() {
+        use crate::request_shield::{RequestShieldRuntime, ShieldDecision};
+
+        // A runtime with the pattern backstop ON and NO declared known values, so
+        // the placeholder can only come from the backstop path.
+        let config = SecretShieldingConfig {
+            mode: Some(SecretShieldMode::On),
+            patterns: Some(true),
+            secrets: vec![SecretSource {
+                values: vec![],
+                min_length: Some(4),
+                ..Default::default()
+            }],
+        };
+        let resolved = ResolvedSecrets::resolve(&config);
+        let runtime = RequestShieldRuntime::from_resolved(&resolved);
+        // The rehydrator references the SAME live map the runtime mints into.
+        let rehydrator = ResponseRehydrator::from_shared_map(runtime.shared_map());
+
+        // An undeclared GitHub token in the outbound request.
+        let undeclared = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "messages": [ { "role": "user", "content": format!("auth with {undeclared}") } ]
+        }))
+        .unwrap();
+
+        let placeholder = match runtime.shield_outbound(&body) {
+            ShieldDecision::Forward { backstop, .. } => {
+                assert_eq!(backstop.hits.len(), 1, "backstop should fire once");
+                backstop.hits[0].placeholder.clone()
+            }
+            ShieldDecision::Blocked { reason } => panic!("unexpected block: {reason}"),
+        };
+
+        // Sanity: before the request minted it, the placeholder is a real token.
+        assert!(placeholder.starts_with("[AH_TKN_"));
+
+        // The model echoes the backstop-minted placeholder back in a tool call.
+        let response = format!("{{\"tool\":\"write\",\"data\":\"token={placeholder}\"}}");
+        let (restored, outcome) = rehydrator.rehydrate_bytes(response.as_bytes());
+        let restored = String::from_utf8(restored).unwrap();
+
+        // The REAL undeclared secret is delivered to the agent, no placeholder
+        // survives, and the backstop value round-trips end-to-end.
+        assert!(
+            restored.contains(undeclared),
+            "backstop secret not rehydrated: {restored}"
+        );
+        assert!(
+            !restored.contains(&placeholder),
+            "placeholder survived: {restored}"
+        );
+        assert_eq!(outcome.total_occurrences(), 1);
+        assert_eq!(outcome.unrestored_fragments(), 0);
+    }
+
+    /// M5 mangling metric: a placeholder-shaped fragment that was never minted
+    /// (e.g. fabricated by the model, or from a different session) is left
+    /// verbatim and counted as an unrestored fragment, while a legitimately
+    /// minted placeholder in the same body is restored.
+    #[test]
+    fn unrestored_placeholder_fragment_is_counted() {
+        let secret = "supersecret-db-password-1234";
+        let resolved = resolved_with_values(&[secret]);
+        let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
+        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+
+        // One real token + one token-shaped fragment we never minted.
+        let fabricated = "[AH_TKN_ffffffffffff]";
+        assert_ne!(&token, fabricated);
+        let body = format!("real={token} fake={fabricated}");
+        let (out, outcome) = rehydrator.rehydrate_bytes(body.as_bytes());
+        let restored = String::from_utf8(out).unwrap();
+
+        assert!(
+            restored.contains(secret),
+            "real token not restored: {restored}"
+        );
+        // The fabricated token is left verbatim (we cannot invent a value).
+        assert!(
+            restored.contains(fabricated),
+            "fabricated token mangled: {restored}"
+        );
+        assert_eq!(outcome.total_occurrences(), 1, "one real restoration");
+        assert_eq!(
+            outcome.unrestored_fragments(),
+            1,
+            "the fabricated token must be counted as unrestored"
+        );
     }
 }
