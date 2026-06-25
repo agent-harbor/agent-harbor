@@ -16,13 +16,32 @@
 //! and refuses shell-wrapper injection unless the allowlist pattern explicitly
 //! permits it.
 
-#![forbid(unsafe_code)]
+// FD passing (`SCM_RIGHTS`), peer-credential capture (`getpeereid`), and
+// stdio dup'ing require a small amount of `unsafe`. It is confined to the
+// transport/shim/arming modules and each block carries a SAFETY comment;
+// everything else stays unsafe-free.
+#![deny(unsafe_code)]
 
+mod arming;
+mod client;
 mod parse;
 mod policy;
+mod server;
+mod shim;
+mod transport;
 
+pub use arming::{
+    DEFAULT_KEEPALIVE_SECS, Keepalive, invalidate_sudo, real_sudo, refresh_sudo, run_approved,
+    validate_sudo,
+};
+pub use client::run_client;
 pub use parse::{ParseError, RawInvocation, parse_invocation};
 pub use policy::{PolicyEngine, PolicyError};
+pub use server::{Broker, BrokerConfig, handle_connection};
+pub use shim::{REAL_SUDO_ENV, SESSION_ACTIVE_ENV, SOCKET_ENV, Shim};
+pub use transport::{
+    BrokerRequest, BrokerResponse, FD_COUNT, peer_identity, recv_request_with_fds, send_response,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -102,8 +121,43 @@ impl SudoInvocation {
     /// The canonical command string used for allowlist matching and display:
     /// the resolved program path followed by its arguments, shell-quoted.
     pub fn canonical_command(&self) -> String {
+        self.command_with_program(&self.program.to_string_lossy())
+    }
+
+    /// The basename form of the command string used for allowlist matching:
+    /// the program invoked *by name* (no directory) followed by its arguments,
+    /// shell-quoted the same way as [`canonical_command`](Self::canonical_command).
+    ///
+    /// This lets a bare-name allowlist pattern (e.g. `echo *`) match an
+    /// invocation whose `program` has been canonicalized to an absolute path
+    /// (e.g. `/nix/store/.../bin/echo hello`), since `globset`'s `*` does not
+    /// cross `/`.
+    ///
+    /// The name is taken from `argv[0]` (the name the requester actually used),
+    /// not from the symlink-resolved `program`. On systems where a command is a
+    /// symlink to a multi-call binary (e.g. NixOS `echo` -> `coreutils`),
+    /// `program.file_name()` would be the multiplexer name (`coreutils`) and a
+    /// bare-name pattern (`echo *`) would never match; using `argv[0]`'s
+    /// basename preserves the invoked name. Falls back to `program`'s file name,
+    /// then to the full canonical string.
+    pub fn basename_command(&self) -> String {
+        let invoked = self
+            .argv
+            .first()
+            .map(PathBuf::from)
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .or_else(|| self.program.file_name().map(|s| s.to_string_lossy().into_owned()));
+        match invoked {
+            Some(name) => self.command_with_program(&name),
+            None => self.canonical_command(),
+        }
+    }
+
+    /// Shared command-string builder: `program_str` followed by `argv[1..]`,
+    /// shell-quoted canonically.
+    fn command_with_program(&self, program_str: &str) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(self.argv.len());
-        parts.push(self.program.to_string_lossy().into_owned());
+        parts.push(program_str.to_owned());
         for arg in self.argv.iter().skip(1) {
             parts.push(arg.clone());
         }

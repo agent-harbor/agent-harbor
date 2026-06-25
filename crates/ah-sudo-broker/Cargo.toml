@@ -10,8 +10,26 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[lib]
+name = "ah_sudo_broker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-sudo-broker"
+path = "src/bin/ah-sudo-broker.rs"
+
 [dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
 globset = "0.4"
+libc = { workspace = true }
+nix = { workspace = true, features = [
+  "socket",
+  "uio",
+  "fs",
+  "user",
+  "process",
+] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shlex = "1.3"
@@ -19,3 +37,4 @@ thiserror = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }

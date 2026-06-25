@@ -303,6 +303,15 @@ The timestamp is scoped to the broker process (the prototype relies on sudoers
 `timestamp_type=ppid`); the broker is the stable parent so all approved
 commands share one credential cache without widening it to the agent.
 
+The path to the real `sudo` binary the broker execs is resolved from the
+`AH_SUDO_REAL_SUDO` environment variable first (falling back to
+`/run/wrappers/bin/sudo`, `/usr/bin/sudo`, then a `$PATH` lookup). This mirrors
+the prototype's `AI_REAL_SUDO` and is the seam the test suite uses to inject a
+fake `sudo` (one that simply `exec`s its target), so the full shim → socket →
+policy → "sudo" → command round-trip — including `sudo -v` arming and the
+`sudo -n -v` keepalive — is exercised in CI with real FD passing and real exit
+codes but no privilege.
+
 ### Windows
 
 Windows has no ambient credential cache equivalent. Arming maps to obtaining an

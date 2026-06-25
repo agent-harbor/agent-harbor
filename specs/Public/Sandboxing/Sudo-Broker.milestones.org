@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 complete (policy engine, 17 tests passing). Implement M1 — the per-session PATH-shim broker over a Unix socket (Rust port of the dotfiles prototype) with SCM_RIGHTS FD passing, peer verification, arming, and allowlist fast-path.
+  :next_steps: M1 complete (PATH-shim broker over a Unix socket: SCM_RIGHTS FD passing, SO_PEERCRED/getpeereid peer verification, sudo -v arming + keepalive + sudo -k disarm, allowlist fast-path, 0600 socket / 0700 runtime dir). Next: M2 — wire non-allowlisted commands to the dynamic-access approval bus (SudoApprovalRequest + Decision), with session/user-scoped persistence and audit-log entries.
   :last_updated: 2026-06-25
-  :current_milestone: M1
-  :executive_summary: M0 (policy engine) complete and green: deny-by-default allowlist matcher, front-end flag parser, program canonicalization, shell-injection guard. Next: M1 PATH-shim broker.
+  :current_milestone: M2
+  :executive_summary: M0 (policy engine) and M1 (per-session PATH-shim broker) complete and green. M1 adds a lib+binary `ah-sudo-broker` with `serve`/`client` subcommands: a Unix-socket broker that receives argv+cwd plus the shim's stdio FDs via SCM_RIGHTS, verifies the peer, runs the M0 policy engine, and executes allowlisted commands under `sudo -n`. The real sudo is injectable via `AH_SUDO_REAL_SUDO` so the whole round-trip is testable without privilege. Next: M2 approval-bus integration.
   :END:
 
 * Introduction
@@ -56,6 +56,18 @@
       file: crates/ah-sudo-broker/src/policy.rs
       description: A bare program name and its PATH-resolved absolute path canonicalize to the same program
       status: passing
+    - test_name: test_bare_name_pattern_matches_canonicalized_program
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: Bare-name pattern `echo *` matches the canonicalized absolute program path via the basename form
+      status: passing
+    - test_name: test_absolute_path_pattern_matches_when_written_absolute
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: An absolute-path allowlist pattern matches the canonical (absolute) command form
+      status: passing
+    - test_name: test_bare_name_pattern_does_not_match_other_program
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `echo *` does not allow a different program (`cat`); dual match does not over-broaden
+      status: passing
     - test_name: test_frontend_flag_parser_strips_run_as
       file: crates/ah-sudo-broker/src/policy.rs
       description: `sudo -u postgres psql` parses program=psql, run_as=postgres
@@ -87,33 +99,76 @@
 
 ** M1: Per-Session PATH-Shim Broker (POSIX)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Broker server over Unix domain socket with `SCM_RIGHTS` stdio FD passing (Rust port of the dotfiles prototype).
-    - [ ] `SO_PEERCRED`/`getpeereid` peer verification on every request.
-    - [ ] Private shim dir creation; `sudo` stand-in written and prepended to agent `PATH`.
-    - [ ] Broker client path used by the shim (forward argv + cwd + FDs).
-    - [ ] Arming via session `sudo -v` + 60s keepalive (`sudo -n -v`) + `sudo -k` on disarm.
-    - [ ] Allowlist fast-path: allowlisted commands run with no prompt.
-    - [ ] Terminal illusion via inherited FDs / client-owned PTY (shared `ah-pty-exec` helper).
-    - [ ] Runtime dir + socket permissions (0700 dir, 0600 socket).
+    - [x] Broker server over Unix domain socket with `SCM_RIGHTS` stdio FD passing (Rust port of the dotfiles prototype).
+    - [x] `SO_PEERCRED`/`getpeereid` peer verification on every request.
+    - [x] Private shim dir creation; `sudo` stand-in written and prepended to agent `PATH`.
+    - [x] Broker client path used by the shim (forward argv + cwd + FDs).
+    - [x] Arming via session `sudo -v` + 60s keepalive (`sudo -n -v`) + `sudo -k` on disarm.
+    - [x] Allowlist fast-path: allowlisted commands run with no prompt.
+    - [x] Terminal illusion via inherited FDs (M1 scope; client-owned PTY + shared `ah-pty-exec` helper deferred to M7).
+    - [x] Runtime dir + socket permissions (0700 dir, 0600 socket).
 
 *** Verification
     - test_name: e2e_shim_runs_allowlisted_sudo
+      file: crates/ah-sudo-broker/tests/e2e.rs
       description: Agent invoking allowlisted `sudo` runs it through the broker and gets correct output/exit code
-      status: pending
+      status: passing
     - test_name: e2e_shim_denies_unlisted_without_dynamic
+      file: crates/ah-sudo-broker/tests/e2e.rs
       description: Non-allowlisted command exits 126 with policy message when dynamic is off
-      status: pending
+      status: passing
     - test_name: test_broker_rejects_unverified_peer
+      file: crates/ah-sudo-broker/src/server.rs
       description: A request from a peer whose creds cannot be verified is denied
-      status: pending
+      status: passing
     - test_name: test_arming_keepalive_refreshes_timestamp
+      file: crates/ah-sudo-broker/tests/e2e.rs
       description: Keepalive task keeps the sudo timestamp valid across the session
-      status: pending
+      status: passing
+
+*** Implementation Details
+    The crate is now lib + a binary `ah-sudo-broker` with `serve` and `client`
+    subcommands, a faithful Rust port of `~/dotfiles/bin/ai-sudo-broker`. The
+    `serve` path binds a Unix domain socket (0600) inside a private runtime dir
+    (0700) under `XDG_RUNTIME_DIR`/`TMPDIR`/`/tmp`, validates the session
+    credential with `sudo -v`, starts a keepalive task that runs `sudo -n -v`
+    every `keepalive_secs` (default 60), and runs `sudo -k` on drop (disarm).
+    Each shim connection is served on its own thread: the broker captures the
+    peer's verified credentials (`SO_PEERCRED` on Linux, `getpeereid(2)` on
+    macOS) *before* any read, receives a one-line JSON request (argv + cwd) plus
+    the client's stdin/stdout/stderr FDs via `SCM_RIGHTS`, runs the M0
+    `PolicyEngine`, and on Allow execs `sudo -n -- <program> <args>` with the
+    passed FDs wired to the child's stdio (the terminal illusion for M1 — full
+    PTY/signal relay is M7). An unverified peer, a rejected front-end flag, a
+    shell-injection guard hit, or a non-allowlisted command with dynamic
+    disabled all deny with exit `126` and the policy message; dynamic escalation
+    is deferred to M2. The `client` subcommand connects to `AH_SUDO_SOCKET`,
+    forwards argv+cwd, passes FDs 0/1/2, and propagates the broker's exit
+    status. The shim module writes the `sudo` stand-in (`exec ah-sudo-broker
+    client "$@"`) and exposes the `PATH` prefix + env vars (`AH_SUDO_SOCKET`,
+    `AH_SUDO_SESSION_ACTIVE`). The real `sudo` is injectable via
+    `AH_SUDO_REAL_SUDO` (mirroring the prototype's `AI_REAL_SUDO`), letting the
+    e2e tests drive the full shim → socket → policy → fake-sudo → command
+    round-trip — with real FD passing and real exit codes — under no privilege.
+    FD-passing reuses the `ah-fs-snapshots-daemon` `sendmsg`/`recvmsg` +
+    `ControlMessage::ScmRights` technique. Crate-level `forbid(unsafe_code)` was
+    relaxed to `deny(unsafe_code)` with narrowly-scoped `#[allow(unsafe_code)]`
+    blocks (each with a SAFETY comment) only for the FFI calls FD/socket work
+    requires (`getpeereid`, `dup`, `close`, `getrandom`, signal handler).
+
+*** Key Source Files
+    - crates/ah-sudo-broker/src/transport.rs - Unix-socket wire protocol, SCM_RIGHTS FD send/recv, SO_PEERCRED/getpeereid peer capture
+    - crates/ah-sudo-broker/src/server.rs - Broker accept loop, per-connection policy evaluation + execution, disarm-on-drop (inline test_broker_rejects_unverified_peer)
+    - crates/ah-sudo-broker/src/arming.rs - sudo -v / sudo -n -v keepalive / sudo -k, run_approved under `sudo -n`, real_sudo resolution (AH_SUDO_REAL_SUDO)
+    - crates/ah-sudo-broker/src/shim.rs - Private 0700 runtime dir, 0600 socket path, `sudo` stand-in script, PATH prefix + env vars
+    - crates/ah-sudo-broker/src/client.rs - Shim client: connect to AH_SUDO_SOCKET, forward argv+cwd+FDs, return exit status
+    - crates/ah-sudo-broker/src/bin/ah-sudo-broker.rs - `serve`/`client` CLI binary
+    - crates/ah-sudo-broker/tests/e2e.rs - End-to-end shim round-trip + keepalive tests with an injected fake sudo
 
 ** M2: Approval-Bus Integration (Dynamic Requests)
    :PROPERTIES:

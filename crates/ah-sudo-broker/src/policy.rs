@@ -143,12 +143,24 @@ impl PolicyEngine {
             };
         }
 
-        let canonical = inv.canonical_command();
-        let matches = self.globset.matches(&canonical);
-        if let Some(idx) = matches.first() {
+        // Dual-match: a pattern allows the invocation if it matches EITHER the
+        // canonical (absolute, symlink-resolved program path) command string OR
+        // the basename form (program file name + args). Bare-name patterns like
+        // `echo *` are written without a directory, and `globset`'s `*` does not
+        // cross `/`, so they can only ever match the basename form; absolute
+        // patterns like `/usr/bin/echo *` match the canonical form. We try both.
+        //
+        // Security note: a bare-name pattern intentionally matches the command
+        // by name regardless of where it resolves on disk — the same semantics
+        // as PATH/sudo (`echo` means "the echo on PATH"). A user who wants to
+        // pin a specific on-disk location writes an absolute-path pattern, which
+        // only matches the canonical form. Deny-by-default and the shell
+        // injection guard above are unaffected; this only widens the set of
+        // command STRINGS tested, never the matching rules.
+        if let Some(idx) = self.match_index(inv) {
             return PolicyOutcome::Allow {
                 reason: OutcomeReason::Allowlisted {
-                    pattern: self.patterns[*idx].clone(),
+                    pattern: self.patterns[idx].clone(),
                 },
             };
         }
@@ -208,10 +220,24 @@ impl PolicyEngine {
 
     /// Whether the allowlist explicitly anticipates a shell wrapper (a pattern
     /// that names the shell with `-c`). Conservative: only true when a pattern
-    /// would actually match the canonical command including the `-c` form.
+    /// would actually match the command (canonical or basename form) including
+    /// the `-c` form.
     fn shell_wrapper_allowed(&self, inv: &SudoInvocation) -> bool {
+        self.match_index(inv).is_some()
+    }
+
+    /// Index of the first allowlist pattern that matches the invocation, testing
+    /// both the canonical (absolute-path) and basename forms of the command
+    /// string. Returns `None` when nothing matches. See [`evaluate`] for the
+    /// rationale behind the dual match.
+    fn match_index(&self, inv: &SudoInvocation) -> Option<usize> {
         let canonical = inv.canonical_command();
-        self.globset.is_match(&canonical)
+        let basename = inv.basename_command();
+        let mut matched = self.globset.matches(&canonical);
+        if basename != canonical {
+            matched.extend(self.globset.matches(&basename));
+        }
+        matched.into_iter().min()
     }
 }
 
@@ -405,6 +431,82 @@ mod tests {
         assert_eq!(
             by_name.program, by_abs.program,
             "bare name and absolute path must canonicalize equally"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bare_name_pattern_matches_canonicalized_program() {
+        // A bare-name allowlist entry must match even though the engine
+        // canonicalizes the program to an absolute, symlink-resolved path
+        // (e.g. /nix/store/.../bin/echo). `globset`'s `*` does not cross `/`,
+        // so this genuinely exercises the basename-form match. `echo` exists as
+        // a real binary on PATH on this host.
+        let eng = PolicyEngine::new("echo *", false).unwrap();
+        let (inv, outcome) = eng
+            .check(
+                ElevationKind::Sudo,
+                &argv(&["sudo", "echo", "hello"]),
+                cwd(),
+                peer(),
+            )
+            .unwrap();
+        assert!(
+            inv.program.is_absolute(),
+            "program should canonicalize to an absolute path, got {:?}",
+            inv.program
+        );
+        assert!(
+            matches!(outcome, PolicyOutcome::Allow { .. }),
+            "bare-name pattern must match the canonicalized program; got {outcome:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_absolute_path_pattern_matches_when_written_absolute() {
+        // When the user writes an absolute-path pattern, it must match the
+        // canonical (absolute) form of the command. Resolve `echo`'s real path
+        // and build the allowlist from it.
+        let resolved = which::which("echo").expect("echo must resolve on PATH");
+        let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let pattern = format!("{} *", resolved.display());
+        let eng = PolicyEngine::new(&pattern, false).unwrap();
+        let (_, outcome) = eng
+            .check(
+                ElevationKind::Sudo,
+                &argv(&["sudo", "echo", "hello"]),
+                cwd(),
+                peer(),
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, PolicyOutcome::Allow { .. }),
+            "absolute-path pattern must match the canonical command; got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn test_bare_name_pattern_does_not_match_other_program() {
+        // The dual match must not broaden a bare-name pattern to a DIFFERENT
+        // program: `echo *` must never allow `cat`.
+        let eng = PolicyEngine::new("echo *", false).unwrap();
+        let (_, outcome) = eng
+            .check(
+                ElevationKind::Sudo,
+                &argv(&["sudo", "cat", "/etc/shadow"]),
+                cwd(),
+                peer(),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                PolicyOutcome::Deny {
+                    reason: OutcomeReason::NotAllowlisted
+                }
+            ),
+            "echo * must not allow a different program; got {outcome:?}"
         );
     }
 
