@@ -77,7 +77,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1494,9 +1495,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         // Pass the entire remote command as a single string to the remote shell.
         ssh_cmd.arg(&remote_command);
 
-        let output = ssh_cmd
-            .output()
-            .map_err(|e| VmError::SshFailed(format!("failed to execute SSH command: {e}")))?;
+        let output = run_command_with_optional_timeout(&mut ssh_cmd, opts.timeout)?;
 
         Ok(ExecResult {
             exit_code: output.status.code().unwrap_or(-1),
@@ -1875,6 +1874,38 @@ fn host_tool_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 fn scrub_host_tool_env(command: &mut Command) {
     command.env_remove("LD_LIBRARY_PATH");
     command.env_remove("DYLD_LIBRARY_PATH");
+}
+
+fn run_command_with_optional_timeout(
+    command: &mut Command,
+    timeout: Option<Duration>,
+) -> Result<Output, VmError> {
+    let Some(timeout) = timeout else {
+        return command.output().map_err(|error| {
+            VmError::SshFailed(format!("failed to execute SSH command: {error}"))
+        });
+    };
+    if timeout.is_zero() {
+        return Err(VmError::Timeout);
+    }
+
+    let mut child =
+        command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|error| {
+            VmError::SshFailed(format!("failed to execute SSH command: {error}"))
+        })?;
+    let started = Instant::now();
+
+    loop {
+        match child.try_wait().map_err(VmError::Io)? {
+            Some(_) => return child.wait_with_output().map_err(VmError::Io),
+            None if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VmError::Timeout);
+            }
+            None => thread::sleep(Duration::from_millis(50)),
+        }
+    }
 }
 
 fn qemu_monitor_socket_path(vm_id: &str) -> PathBuf {
@@ -3126,11 +3157,42 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
             cwd: Some("/tmp/ah-vm-build/bootstrap"),
             env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "vm-review")]),
             user: Some("agent"),
+            ..ExecOptions::default()
         };
         let cmd = build_remote_command(&["/tmp/script.sh"], &opts);
         assert_eq!(
             cmd,
             "cd '/tmp/ah-vm-build/bootstrap' && sudo -u 'agent' -- env 'AH_NIX_DEVSHELL=vm-review' '/tmp/script.sh'"
+        );
+    }
+
+    #[test]
+    fn run_command_with_optional_timeout_returns_completed_output() {
+        let output = run_command_with_optional_timeout(
+            Command::new("sh").args(["-c", "printf done"]),
+            Some(Duration::from_secs(2)),
+        )
+        .expect("command should complete before timeout");
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "done");
+    }
+
+    #[test]
+    fn run_command_with_optional_timeout_kills_slow_command() {
+        let started = Instant::now();
+        let result = run_command_with_optional_timeout(
+            Command::new("sh").args(["-c", "sleep 5"]),
+            Some(Duration::from_millis(100)),
+        );
+
+        assert!(
+            matches!(result, Err(VmError::Timeout)),
+            "slow command should fail with VmError::Timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout should kill the command near its configured deadline"
         );
     }
 

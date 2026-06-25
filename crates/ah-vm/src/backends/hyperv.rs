@@ -2003,6 +2003,7 @@ mod tests {
             cwd: Some("/tmp/ah-vm-build/bootstrap"),
             env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "vm-review")]),
             user: Some("agent"),
+            ..ExecOptions::default()
         };
         let cmd = build_remote_command(&["/tmp/script.sh"], &opts);
         assert_eq!(

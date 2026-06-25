@@ -257,6 +257,10 @@ pub struct ExecOptions<'a> {
     /// User to run the command as. `None` means use the default SSH user or
     /// the backend's default.
     pub user: Option<&'a str>,
+
+    /// Optional wall-clock timeout for the command. `None` means use the
+    /// backend's default behavior with no AH-imposed command deadline.
+    pub timeout: Option<Duration>,
 }
 
 /// Result of executing a command inside a VM.

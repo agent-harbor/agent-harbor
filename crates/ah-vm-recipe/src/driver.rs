@@ -547,6 +547,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 cwd: Some(cwd.as_str()),
                 env: env_borrowed,
                 user: Some(user.as_str()),
+                timeout: Some(Duration::from_secs(stage.timeout_secs)),
             };
 
             // SC22 C1e: per-stage cache invalidation marker. The
@@ -654,6 +655,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                             cwd: None,
                             env: env_map,
                             user: Some(user.as_str()),
+                            timeout: None,
                         },
                     );
                 }
@@ -1075,6 +1077,7 @@ fn run_image_capture_hygiene<O: VmOrchestrator + ?Sized>(
                 cwd: None,
                 env: std::collections::HashMap::new(),
                 user: Some("root"),
+                timeout: None,
             },
         )
         .map_err(|error| anyhow::anyhow!("image capture hygiene exec: {error}"))?;
@@ -1182,6 +1185,7 @@ pub struct MockOrchestrator {
     next_image_digest: Mutex<Option<String>>,
     graceful_stop_timeouts_remaining: Mutex<usize>,
     graceful_stop_timeout_secs: Mutex<Vec<Option<u64>>>,
+    stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
     image_capture_hygiene_users: Mutex<Vec<String>>,
 }
 
@@ -1200,6 +1204,7 @@ impl MockOrchestrator {
             next_image_digest: Mutex::new(Some("sha256:mock-base-image".to_string())),
             graceful_stop_timeouts_remaining: Mutex::new(0),
             graceful_stop_timeout_secs: Mutex::new(Vec::new()),
+            stage_exec_timeout_secs: Mutex::new(Vec::new()),
             image_capture_hygiene_users: Mutex::new(Vec::new()),
         }
     }
@@ -1217,6 +1222,11 @@ impl MockOrchestrator {
     /// Return graceful stop timeout budgets passed by the recipe driver.
     pub fn graceful_stop_timeout_secs(&self) -> Vec<Option<u64>> {
         self.graceful_stop_timeout_secs.lock().unwrap().clone()
+    }
+
+    /// Return timeout budgets passed to actual stage-script exec calls.
+    pub fn stage_exec_timeout_secs(&self) -> Vec<Option<u64>> {
+        self.stage_exec_timeout_secs.lock().unwrap().clone()
     }
 
     /// Return the ordered list of method invocations (inner + SC4 extensions).
@@ -1301,6 +1311,12 @@ impl VmOrchestrator for MockOrchestrator {
     }
     fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
         let result = self.inner.exec(vm, cmd, opts);
+        if result.is_ok() && cmd.len() == 1 && cmd[0].ends_with("/script.sh") {
+            self.stage_exec_timeout_secs
+                .lock()
+                .unwrap()
+                .push(opts.timeout.map(|value| value.as_secs()));
+        }
         if result.is_ok()
             && cmd.len() == 3
             && cmd[0] == "/bin/sh"
@@ -1591,6 +1607,64 @@ graceful_timeout_secs = 137
             observed,
             vec![Some(137)],
             "recipe [shutdown].graceful_timeout_secs must reach the VM backend; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn driver_passes_stage_timeout_to_stage_exec() {
+        let log_path = test_log_path("recipe-stage-timeout");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+        let recipe_toml = r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+timeout_secs = 23
+
+[output]
+tags = ["latest"]
+"#;
+
+        driver
+            .build(
+                &Recipe::from_str(recipe_toml).unwrap(),
+                recipe_toml.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build");
+
+        let observed = mock.stage_exec_timeout_secs();
+        write(
+            &log_path,
+            &format!("observed stage exec timeouts: {observed:?}\n"),
+        );
+        assert_eq!(
+            observed,
+            vec![Some(23)],
+            "recipe [[stage]].timeout_secs must reach the VM backend for lifecycle cleanup enforcement; diagnostic log: {}",
             log_path.display()
         );
     }
