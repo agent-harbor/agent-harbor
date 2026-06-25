@@ -305,6 +305,7 @@ in
 
       environment = {
         RUST_LOG = lib.mkDefault "info,ah_cli=debug";
+        PATH = "/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin";
         # Pin the runtime directory so the daemon's path resolver picks
         # the systemd-managed `/run/agent-harbor` instead of the
         # per-user `$XDG_RUNTIME_DIR` fallback. The daemon honors

@@ -27,11 +27,17 @@
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{collections::HashMap, net::SocketAddr};
 
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_executor_control_proto::{
     PullRpcError, PullRpcRequest, PullRpcResponse, SessionDiffPayload,
 };
 use ah_local_db::test_insert_minimal_session_row;
+use ah_rest_api_contract::{
+    LogEntry, RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionStatus,
+    TaskInfo, VcsInfo, WorkspaceInfo,
+};
 use ah_rest_server::{
     Server, ServerConfig,
     dependencies::DefaultServerDependencies,
@@ -39,8 +45,10 @@ use ah_rest_server::{
     executor_routing::{
         ExecutorPullClient, ExecutorSessionRouter, PullClientError, StaticExecutorRouter,
     },
+    models::InternalSession,
 };
 use async_trait::async_trait;
+use chrono::Utc;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -95,11 +103,15 @@ struct Harness {
     presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
 }
 
-async fn spawn_server(session_id: &str, executor_id: &str, diff: SessionDiffPayload) -> Harness {
+fn ephemeral_addr() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
     let addr = listener.local_addr().expect("addr");
     drop(listener);
+    addr
+}
 
+async fn spawn_server(session_id: &str, executor_id: &str, diff: SessionDiffPayload) -> Harness {
+    let addr = ephemeral_addr();
     let config = ServerConfig {
         bind_addr: addr,
         ..Default::default()
@@ -159,6 +171,110 @@ async fn spawn_server(session_id: &str, executor_id: &str, diff: SessionDiffPayl
         pull_client,
         presence,
     }
+}
+
+struct UnroutedHarness {
+    base_url: String,
+}
+
+async fn spawn_server_with_unrouted_vm_session(session_id: &str) -> UnroutedHarness {
+    let addr = ephemeral_addr();
+    let config = ServerConfig {
+        bind_addr: addr,
+        ..Default::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config.clone())
+        .await
+        .expect("server deps");
+    let (state, mut abort_handles) = deps.into_state_with_abort_handles();
+
+    insert_vm_session(&state, session_id).await;
+
+    let server = Server::with_state(config, state).await.expect("server");
+    let base_url = format!("http://{addr}");
+    tokio::spawn(async move {
+        let _ = server.run().await;
+        for abort in abort_handles.drain(..) {
+            abort.abort();
+        }
+    });
+
+    wait_for_health(&base_url).await;
+    UnroutedHarness { base_url }
+}
+
+async fn insert_vm_session(state: &ah_rest_server::state::AppState, session_id: &str) {
+    let now = Utc::now();
+    let session = Session {
+        id: session_id.to_string(),
+        tenant_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
+        project_id: Some("ah-local-default".to_string()),
+        task: TaskInfo {
+            prompt: "vm session diff routing regression".to_string(),
+            attachments: HashMap::new(),
+            labels: HashMap::new(),
+        },
+        agent: AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5.5".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: WorkspaceInfo {
+            snapshot_provider: "vm".to_string(),
+            mount_path: "/home/agent/agent-harbor".to_string(),
+            host: Some("ah-agent-test".to_string()),
+            devcontainer_details: None,
+        },
+        vcs: VcsInfo {
+            repo_url: None,
+            branch: None,
+            commit: None,
+        },
+        sandbox: None,
+        llm_provider: None,
+        status: SessionStatus::Running,
+        started_at: Some(now),
+        ended_at: None,
+        parent_session_ids: Vec::new(),
+        continues_from: None,
+        forked_from: None,
+        agentfs_branch_id: None,
+        base_snapshot: None,
+        head_snapshot: None,
+        links: SessionLinks {
+            self_link: format!("/api/v1/sessions/{session_id}"),
+            events: format!("/api/v1/sessions/{session_id}/events"),
+            logs: format!("/api/v1/sessions/{session_id}/logs"),
+        },
+    };
+    state
+        .session_store
+        .insert_session(
+            InternalSession {
+                session,
+                created_at: now,
+                updated_at: now,
+                logs: Vec::<LogEntry>::new(),
+                events: Vec::<SessionEvent>::new(),
+                observed_timeline: None,
+                fleet_assignment: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("insert VM session");
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -310,5 +426,47 @@ async fn session_diff_returns_503_when_executor_lost() {
     assert!(
         calls.is_empty(),
         "no pull-RPCs may be issued when the executor is Lost; got {calls:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_diff_returns_503_for_unrouted_vm_workspace() {
+    let session_id = "sess-unrouted-vm-diff";
+    let harness = spawn_server_with_unrouted_vm_session(session_id).await;
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/diff", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /diff");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let body: Value = response.json().await.expect("decode 503 body");
+    assert_eq!(body["title"], "Service Unavailable");
+    assert!(
+        body["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("without a live executor route"),
+        "unexpected body: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_files_returns_503_for_unrouted_vm_workspace() {
+    let session_id = "sess-unrouted-vm-files";
+    let harness = spawn_server_with_unrouted_vm_session(session_id).await;
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/files", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /files");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let body: Value = response.json().await.expect("decode 503 body");
+    assert_eq!(body["title"], "Service Unavailable");
+    assert!(
+        body["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("without a live executor route"),
+        "unexpected body: {body}"
     );
 }

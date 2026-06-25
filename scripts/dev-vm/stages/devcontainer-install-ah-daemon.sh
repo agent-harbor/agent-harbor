@@ -161,6 +161,7 @@ Requires=ah-bootstrap.service
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin
 Environment=AH_AGENT_NIX_DEVELOP=$RUNTIME_NIX_DEVELOP
 UNIT
     if [[ -n "$RUNTIME_NIX_DEVSHELL" ]]; then

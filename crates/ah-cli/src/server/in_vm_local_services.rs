@@ -643,6 +643,20 @@ fn agent_home_for_credentials(drop_target: Option<&AgentPrivilegeWrapper>) -> Pa
         .unwrap_or_else(|| PathBuf::from("/home/agent"))
 }
 
+const AGENT_RUNTIME_PATH: &str = "/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin";
+
+fn agent_runtime_path_env(existing: Option<&str>) -> String {
+    let mut parts: Vec<&str> = AGENT_RUNTIME_PATH.split(':').collect();
+    if let Some(existing) = existing {
+        for entry in existing.split(':').filter(|entry| !entry.is_empty()) {
+            if !parts.contains(&entry) {
+                parts.push(entry);
+            }
+        }
+    }
+    parts.join(":")
+}
+
 fn validate_credential_relative_path(path: &str) -> Result<PathBuf, PullRpcError> {
     let raw = Path::new(path);
     if raw.as_os_str().is_empty() || raw.is_absolute() {
@@ -1447,19 +1461,19 @@ impl LocalServices for InVmLocalServices {
             "SC9: get_session_diff via `git diff` against session cwd"
         );
 
-        let diff_text = match run_git_diff(&cwd).await {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(
-                    component = "in-vm-local-services",
-                    session_id,
-                    cwd = %cwd.display(),
-                    error = %err,
-                    "SC9: `git diff` failed; returning empty diff payload"
-                );
-                String::new()
-            }
-        };
+        let diff_text = run_git_diff(&cwd).await.map_err(|err| {
+            warn!(
+                component = "in-vm-local-services",
+                session_id,
+                cwd = %cwd.display(),
+                error = %err,
+                "SC9: `git diff` failed; reporting executor inspection failure"
+            );
+            PullRpcError::internal(format!(
+                "in-VM diff failed for workspace '{}': {err}",
+                cwd.display()
+            ))
+        })?;
         let stat = match run_git_diff_stat(&cwd).await {
             Ok(s) => s,
             Err(err) => {
@@ -1740,9 +1754,24 @@ impl LocalServices for InVmLocalServices {
         })?;
         let rel = safe_in_vm_workspace_relative_path(path)?;
         let path_for_git = relative_path_for_git(&rel);
-        let diff = run_git_command(&cwd, &["diff", "HEAD", "--", &path_for_git])
-            .await
-            .unwrap_or_default();
+        let diff =
+            run_git_command(&cwd, &["diff", "HEAD", "--", &path_for_git])
+                .await
+                .map_err(|err| {
+                    warn!(
+                        component = "in-vm-local-services",
+                        session_id,
+                        cwd = %cwd.display(),
+                        path = %path_for_git,
+                        error = %err,
+                        "SC21: path-scoped `git diff` failed; reporting executor inspection failure"
+                    );
+                    PullRpcError::internal(format!(
+                        "in-VM path diff failed for workspace '{}' path '{}': {err}",
+                        cwd.display(),
+                        path_for_git
+                    ))
+                })?;
         Ok(SessionDiffPathPayload {
             session_id: session_id.to_string(),
             path: path_for_git,
@@ -1987,6 +2016,17 @@ impl LocalServices for InVmLocalServices {
                 "SC32: attached scoped remote credential env"
             );
         }
+        // The in-VM launch chain may execute scripts with
+        // `#!/usr/bin/env bash` before the cached devshell has a chance to
+        // source its environment. Systemd services and sudo frequently carry a
+        // minimal PATH, so pin a known runtime PATH after scoped credential env
+        // is attached and prevent a credential payload from overriding it.
+        env_vars.retain(|(key, _)| key != "PATH");
+        let inherited_path = std::env::var("PATH").ok();
+        env_vars.push((
+            "PATH".to_string(),
+            agent_runtime_path_env(inherited_path.as_deref()),
+        ));
 
         // SC17: probe for the image-baked MITM CA + command-trace shim
         // so we can extend the recording stack to byte-for-byte parity
@@ -3630,6 +3670,33 @@ mod tests {
     }
 
     #[test]
+    fn agent_runtime_path_includes_nixos_bash_locations_before_existing_path() {
+        let path = agent_runtime_path_env(Some("/custom/bin:/usr/bin"));
+
+        assert!(
+            path.starts_with("/usr/local/bin:/home/agent/.nix-profile/bin"),
+            "runtime PATH should prefer image-owned launch directories; got {path}"
+        );
+        assert!(
+            path.split(':').any(|entry| entry == "/run/current-system/sw/bin"),
+            "runtime PATH must include the NixOS system profile so /usr/bin/env bash works; got {path}"
+        );
+        assert!(
+            path.split(':').any(|entry| entry == "/bin"),
+            "runtime PATH must include FHS shell locations for devcontainers; got {path}"
+        );
+        assert!(
+            path.ends_with("/custom/bin"),
+            "existing PATH entries should be retained after trusted launch dirs; got {path}"
+        );
+        assert_eq!(
+            path.split(':').filter(|entry| *entry == "/usr/bin").count(),
+            1,
+            "existing PATH entries already present in the default runtime PATH must not be duplicated; got {path}"
+        );
+    }
+
+    #[test]
     fn nix_develop_wrapper_respects_disable_flag() {
         let workspace = tempfile::tempdir().expect("temp workspace");
         std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
@@ -4224,6 +4291,31 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    async fn get_session_diff_reports_git_failure_instead_of_empty_payload() {
+        let _log = create_test_log("get-session-diff-git-failure");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("not-a-repo.txt"), "dirty\n").expect("seed file");
+
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc9-non-git";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), tmp.path().to_path_buf());
+
+        let err = services
+            .get_session_diff(session_id)
+            .await
+            .expect_err("non-git workspace inspection should fail explicitly");
+        assert_eq!(err.code, "internal");
+        assert!(
+            err.message.contains("in-VM diff failed"),
+            "error should explain the failed in-VM inspection, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn git_command_for_workspace_allows_dubious_owner_sessions() {
         let _log = create_test_log("git-command-safe-directory");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4508,6 +4600,31 @@ diff --git a/y b/y
         );
         assert_eq!(payload.session_id, session_id);
         assert_eq!(payload.path, "README.md");
+    }
+
+    #[tokio::test]
+    async fn sc21_get_session_diff_path_reports_git_failure_instead_of_empty_payload() {
+        let _log = create_test_log("get-session-diff-path-git-failure");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("README.md"), "dirty\n").expect("seed file");
+
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc21-path-non-git";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), tmp.path().to_path_buf());
+
+        let err = services
+            .get_session_diff_path(session_id, "README.md")
+            .await
+            .expect_err("path diff on a non-git workspace should fail explicitly");
+        assert_eq!(err.code, "internal");
+        assert!(
+            err.message.contains("in-VM path diff failed"),
+            "error should explain the failed in-VM path inspection, got: {err:?}"
+        );
     }
 
     #[tokio::test]

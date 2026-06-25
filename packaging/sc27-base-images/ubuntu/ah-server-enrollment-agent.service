@@ -72,6 +72,7 @@ SyslogIdentifier=ah-enrollment-daemon
 
 Environment=RUST_LOG=info,ah_cli=debug
 Environment=XDG_RUNTIME_DIR=/run/agent-harbor
+Environment=PATH=/usr/local/bin:/home/agent/.local/bin:/usr/bin:/bin
 
 [Install]
 WantedBy=multi-user.target

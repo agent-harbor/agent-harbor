@@ -261,6 +261,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state")
             && script.contains("Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
+            && script.contains("Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin")
             && script.contains("Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell")
             && script.contains("Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell")
             && script.contains("Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop")
@@ -1940,6 +1941,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
     assert!(
+        nix_module.contains(
+            "PATH = \"/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin\""
+        ),
+        "NixOS enrollment daemon must pin a runtime PATH that lets /usr/bin/env resolve bash before the cached devshell wrapper runs"
+    );
+    assert!(
         nix_module.contains("ProtectHome = \"tmpfs\"")
             && nix_module.contains("ReadWritePaths = [")
             && nix_module.contains("\"/home/agent\"")
@@ -2091,6 +2098,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "Ubuntu enrollment-agent unit must start with admin/client supplementary groups"
     );
     assert!(
+        unit.contains("Environment=PATH=/usr/local/bin:/home/agent/.local/bin:/usr/bin:/bin"),
+        "Ubuntu enrollment-agent unit must pin a runtime PATH for env-based wrapper shebangs"
+    );
+    assert!(
         unit.contains("NoNewPrivileges=false"),
         "Ubuntu enrollment-agent unit must not disable the sudo setuid transition needed by the narrow drop-privs bridge"
     );
@@ -2136,6 +2147,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         devcontainer_stage.contains("NoNewPrivileges=false")
             && devcontainer_stage.contains("RUNTIME_NIX_DEVELOP=\"${AH_AGENT_NIX_DEVELOP:-auto}\"")
+            && devcontainer_stage.contains("Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin")
             && devcontainer_stage.contains("Environment=AH_AGENT_NIX_DEVELOP=$RUNTIME_NIX_DEVELOP")
             && devcontainer_stage.contains("Environment=AH_AGENT_NIX_DEVSHELL=%s")
             && devcontainer_stage.contains("ProtectHome=tmpfs")

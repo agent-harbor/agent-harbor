@@ -3337,6 +3337,13 @@ fn parse_git_numstat_path(raw_path: &str) -> (String, Option<String>) {
 }
 
 fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {
+    if session_requires_remote_executor(session) {
+        return Err(remote_workspace_unavailable(
+            session,
+            "inspect files or diffs",
+        ));
+    }
+
     let workspace = PathBuf::from(&session.workspace.mount_path);
     if !workspace.is_absolute() {
         return Err(ServerError::BadRequest(format!(
@@ -3353,6 +3360,21 @@ fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {
         )));
     }
     Ok(workspace)
+}
+
+fn session_requires_remote_executor(session: &Session) -> bool {
+    matches!(
+        session.workspace.snapshot_provider.as_str(),
+        "vm" | "devcontainer"
+    )
+}
+
+fn remote_workspace_unavailable(session: &Session, action: &str) -> ServerError {
+    let host = session.workspace.host.as_deref().unwrap_or("unknown host");
+    ServerError::ServiceUnavailable(format!(
+        "session '{}' uses remote workspace provider '{}' on '{}'; cannot {action} without a live executor route",
+        session.id, session.workspace.snapshot_provider, host
+    ))
 }
 
 fn read_git_worktree_regular_file(

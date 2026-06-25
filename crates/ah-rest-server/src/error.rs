@@ -70,6 +70,9 @@ pub enum ServerError {
     #[error("Payload too large: {0}")]
     PayloadTooLarge(String),
 
+    #[error("Service unavailable: {0}")]
+    ServiceUnavailable(String),
+
     #[error("Internal server error: {0}")]
     Internal(String),
 
@@ -211,6 +214,13 @@ impl ServerError {
                 problem_type: "https://docs.example.com/errors/payload-too-large".to_string(),
                 title: "Payload Too Large".to_string(),
                 status: Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::ServiceUnavailable(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/service-unavailable".to_string(),
+                title: "Service Unavailable".to_string(),
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),
             },

@@ -95,6 +95,7 @@ UNIT
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin
 Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell
 Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell
 Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop
