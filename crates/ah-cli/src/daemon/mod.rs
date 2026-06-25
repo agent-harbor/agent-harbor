@@ -56,44 +56,99 @@ pub use status::{StatusArgs, StatusOutcome, compute_status, render_status};
 /// from the same dirty commit all report the same `...dirty` version while the
 /// executable bytes have changed. Include stable file metadata so clients do
 /// not reuse a daemon running a deleted or stale debug binary.
+///
+/// The identity also includes the resolved host helper tools used by daemon-
+/// owned VM/devcontainer launchers. A daemon that was spawned before entering a
+/// Nix devshell can otherwise be byte-current but unable to boot a VM because
+/// its inherited `PATH` cannot resolve `cloud-localds`, QEMU, SSH, Docker, or
+/// related helpers.
 pub fn payload_version_for_executable(executable: &Path) -> String {
     let base = crate::version::version_string();
-    let Ok(metadata) = std::fs::metadata(executable) else {
-        return base;
-    };
-    let canonical = executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf());
+    let binary_identity = match std::fs::metadata(executable) {
+        Ok(metadata) => {
+            let canonical = executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        format!(
-            "{}|bin:{}:{}:{}:{}:{}:{}",
-            base,
-            canonical.display(),
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec()
-        )
-    }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                format!(
+                    "{}|bin:{}:{}:{}:{}:{}:{}",
+                    base,
+                    canonical.display(),
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.len(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec()
+                )
+            }
 
-    #[cfg(not(unix))]
-    {
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok());
-        match modified {
-            Some(modified) => format!(
-                "{}|bin:{}:{}:{}",
-                base,
-                canonical.display(),
-                metadata.len(),
-                modified.as_nanos()
-            ),
-            None => format!("{}|bin:{}:{}", base, canonical.display(), metadata.len()),
+            #[cfg(not(unix))]
+            {
+                let modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok());
+                match modified {
+                    Some(modified) => format!(
+                        "{}|bin:{}:{}:{}",
+                        base,
+                        canonical.display(),
+                        metadata.len(),
+                        modified.as_nanos()
+                    ),
+                    None => format!("{}|bin:{}:{}", base, canonical.display(), metadata.len()),
+                }
+            }
         }
+        Err(_) => base,
+    };
+
+    format!(
+        "{}|runtime-tools:{}",
+        binary_identity,
+        daemon_runtime_tool_fingerprint()
+    )
+}
+
+fn daemon_runtime_tool_fingerprint() -> String {
+    let mut tools = vec![
+        "cloud-localds".to_string(),
+        "genisoimage".to_string(),
+        "mkisofs".to_string(),
+        "qemu-img".to_string(),
+        qemu_system_binary_for_host().to_string(),
+        "ssh".to_string(),
+        "scp".to_string(),
+        "ssh-keygen".to_string(),
+        "docker".to_string(),
+        "podman".to_string(),
+        "nerdctl".to_string(),
+        "devcontainer".to_string(),
+        "tart".to_string(),
+        "limactl".to_string(),
+    ];
+    tools.sort();
+    tools.dedup();
+
+    tools
+        .into_iter()
+        .map(|tool| {
+            let resolved = which::which(&tool)
+                .ok()
+                .map(|path| path.canonicalize().unwrap_or(path))
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "<missing>".to_string());
+            format!("{tool}={resolved}")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn qemu_system_binary_for_host() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "qemu-system-aarch64",
+        _ => "qemu-system-x86_64",
     }
 }
 
@@ -276,9 +331,69 @@ mod tests {
             first.contains("|bin:"),
             "payload identity should include executable metadata: {first}"
         );
+        assert!(
+            first.contains("|runtime-tools:"),
+            "payload identity should include daemon runtime helper resolution: {first}"
+        );
         assert_ne!(
             first, second,
             "payload identity should change when executable metadata changes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn payload_version_for_executable_changes_with_runtime_helper_resolution() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let executable = dir.path().join("ah-test-bin");
+        std::fs::write(&executable, b"ah").expect("write executable fixture");
+
+        let first_bin_dir = dir.path().join("first-bin");
+        let second_bin_dir = dir.path().join("second-bin");
+        std::fs::create_dir_all(&first_bin_dir).expect("create first bin dir");
+        std::fs::create_dir_all(&second_bin_dir).expect("create second bin dir");
+        for helper in [
+            first_bin_dir.join("cloud-localds"),
+            second_bin_dir.join("cloud-localds"),
+        ] {
+            std::fs::write(&helper, b"#!/bin/sh\nexit 0\n").expect("write helper");
+            let mut perms = std::fs::metadata(&helper).expect("helper metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&helper, perms).expect("chmod helper");
+        }
+
+        let original_path = std::env::var_os("PATH");
+        std::env::set_var("PATH", &first_bin_dir);
+        let first = payload_version_for_executable(&executable);
+        std::env::set_var("PATH", &second_bin_dir);
+        let second = payload_version_for_executable(&executable);
+        match original_path {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+        let first_helper = first_bin_dir
+            .join("cloud-localds")
+            .canonicalize()
+            .expect("canonical first helper");
+        let second_helper = second_bin_dir
+            .join("cloud-localds")
+            .canonicalize()
+            .expect("canonical second helper");
+
+        assert!(
+            first.contains(&format!("cloud-localds={}", first_helper.display())),
+            "first identity should record first helper path: {first}"
+        );
+        assert!(
+            second.contains(&format!("cloud-localds={}", second_helper.display())),
+            "second identity should record second helper path: {second}"
+        );
+        assert_ne!(
+            first, second,
+            "payload identity must change when daemon runtime helper resolution changes"
         );
     }
 }

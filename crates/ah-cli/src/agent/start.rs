@@ -6,7 +6,7 @@
 use clap::Args;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -53,6 +53,8 @@ const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
 const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
+const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn clean_guest_cwd(value: Option<&str>) -> Option<String> {
     let trimmed = value?.trim();
@@ -5593,18 +5595,63 @@ impl AgentStartArgs {
                 });
             }
         }
-        match ah_daemon::current_port().await {
-            Ok(port) => {
-                let pid_path = crate::daemon::resolve_active_pid_file_path();
-                let pid = crate::daemon::read_pid_file(&pid_path).ok();
-                Some(daemon_endpoints_from_pid_file(pid.as_ref(), port))
-            }
+        match Self::ensure_vm_session_daemon_endpoints().await {
+            Ok(endpoints) => Some(endpoints),
             Err(err) => {
                 tracing::debug!(
-                    error = %err,
-                    "LR3: ah_daemon::current_port() unavailable for vm-sessions/launch"
+                    error = ?err,
+                    "LR3: fleet-capable local daemon unavailable for vm-sessions/launch"
                 );
                 None
+            }
+        }
+    }
+
+    async fn ensure_vm_session_daemon_endpoints() -> anyhow::Result<VmSessionDaemonEndpoints> {
+        let executable = std::env::var_os("AH_BIN")
+            .map(PathBuf::from)
+            .map(Ok)
+            .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
+        let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+        if let Some(parent) = log_file.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating daemon log directory {}", parent.display()))?;
+        }
+
+        let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+        let control_sock_path = vm_session_daemon_control_socket_path(
+            &pid_file_path,
+            crate::daemon::resolve_control_socket_path(None),
+        );
+        let opts = vm_session_daemon_options_for(
+            executable,
+            log_file,
+            pid_file_path.clone(),
+            control_sock_path,
+            std::env::vars_os().collect(),
+        );
+
+        match ensure_vm_session_daemon_endpoints_once(opts.clone()).await {
+            Ok(endpoints) => Ok(endpoints),
+            Err(first_error) => {
+                tracing::warn!(
+                    error = %first_error,
+                    "local Agent Harbor daemon is incompatible with VM session launch; restarting once"
+                );
+                restart_vm_session_daemon_from_pid_file(
+                    &opts.pid_file_path,
+                    &opts.control_sock_path,
+                )
+                .await
+                .context("restarting incompatible local Agent Harbor daemon")?;
+                ensure_vm_session_daemon_endpoints_once(opts)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "local Agent Harbor daemon remained incompatible with VM session launch after restart; \
+                             first validation failure: {first_error:#}"
+                        )
+                    })
             }
         }
     }
@@ -6203,6 +6250,218 @@ fn daemon_endpoints_from_pid_file(
         base_url,
         fleet_url,
         fleet_required: true,
+    }
+}
+
+fn vm_session_daemon_options_for(
+    executable: PathBuf,
+    log_file: PathBuf,
+    pid_file_path: PathBuf,
+    control_sock_path: PathBuf,
+    spawn_env: Vec<(OsString, OsString)>,
+) -> ah_daemon::client::EnsureDaemonOptions {
+    let payload_version = crate::daemon::payload_version_for_executable(&executable);
+    let mut spawn_env = spawn_env;
+    set_vm_session_daemon_spawn_env_override(
+        &mut spawn_env,
+        "AH_DAEMON_PAYLOAD_VERSION",
+        OsStr::new(&payload_version),
+    );
+
+    ah_daemon::client::EnsureDaemonOptions {
+        pid_file_path,
+        control_sock_path,
+        spawn_args: vec![
+            executable.into_os_string(),
+            "--log-file".into(),
+            log_file.into_os_string(),
+            "server".into(),
+            "start".into(),
+            "--no-access-point-loop".into(),
+            "--fleet-listen".into(),
+            "127.0.0.1:0".into(),
+            "--rest-port".into(),
+            "0".into(),
+        ],
+        spawn_env,
+        expected_version: Some(payload_version),
+        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+    }
+}
+
+fn set_vm_session_daemon_spawn_env_override(
+    env: &mut Vec<(OsString, OsString)>,
+    key: &str,
+    value: &OsStr,
+) {
+    env.retain(|(existing, _)| existing != OsStr::new(key));
+    env.push((OsString::from(key), value.to_os_string()));
+}
+
+fn vm_session_daemon_control_socket_path(pid_file_path: &Path, fallback: PathBuf) -> PathBuf {
+    match crate::daemon::read_pid_file_opt(pid_file_path) {
+        Ok(Some(pid_file)) if crate::daemon::is_pid_alive(pid_file.pid) => pid_file.control_sock,
+        _ => fallback,
+    }
+}
+
+async fn ensure_vm_session_daemon_endpoints_once(
+    opts: ah_daemon::client::EnsureDaemonOptions,
+) -> anyhow::Result<VmSessionDaemonEndpoints> {
+    let pid_file_path = opts.pid_file_path.clone();
+    let timeout = opts.overall_timeout;
+    let stream = ah_daemon::client::ensure_daemon_running(opts)
+        .await
+        .context("ensuring fleet-capable local daemon is running for VM session launch")?;
+    drop(stream);
+
+    wait_for_vm_session_daemon_endpoints(&pid_file_path, timeout).await
+}
+
+async fn restart_vm_session_daemon_from_pid_file(
+    pid_file_path: &Path,
+    control_sock_path: &Path,
+) -> anyhow::Result<()> {
+    if let Some(pid_file) = crate::daemon::read_pid_file_opt(pid_file_path)
+        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
+    {
+        if pid_file.pid == std::process::id() {
+            anyhow::bail!(
+                "refusing to restart local daemon recorded in {} because it points at the current process",
+                pid_file_path.display()
+            );
+        }
+        if crate::daemon::is_pid_alive(pid_file.pid) {
+            terminate_vm_session_daemon_process(pid_file.pid)
+                .with_context(|| format!("sending SIGTERM to local daemon pid {}", pid_file.pid))?;
+            wait_for_vm_session_daemon_to_exit(pid_file.pid).await;
+        }
+    }
+
+    let _ = tokio::fs::remove_file(control_sock_path).await;
+    let _ = tokio::fs::remove_file(pid_file_path).await;
+    Ok(())
+}
+
+fn terminate_vm_session_daemon_process(pid: u32) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        Err(err).context("kill(SIGTERM) failed")
+    }
+
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+            .context("launching taskkill")?;
+        if status.success() {
+            Ok(())
+        } else {
+            anyhow::bail!("taskkill failed with status {status}")
+        }
+    }
+}
+
+async fn wait_for_vm_session_daemon_to_exit(pid: u32) {
+    let deadline = tokio::time::Instant::now() + VM_SESSION_DAEMON_RESTART_GRACE;
+    while tokio::time::Instant::now() < deadline {
+        if !crate::daemon::is_pid_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tracing::warn!(
+        pid,
+        grace = ?VM_SESSION_DAEMON_RESTART_GRACE,
+        "local Agent Harbor daemon still appears alive after SIGTERM; continuing VM session restart"
+    );
+}
+
+async fn wait_for_vm_session_daemon_endpoints(
+    pid_file_path: &Path,
+    timeout: std::time::Duration,
+) -> anyhow::Result<VmSessionDaemonEndpoints> {
+    wait_for_vm_session_daemon_endpoints_with_grace(
+        pid_file_path,
+        timeout,
+        VM_SESSION_DAEMON_PUBLICATION_GRACE,
+    )
+    .await
+}
+
+async fn wait_for_vm_session_daemon_endpoints_with_grace(
+    pid_file_path: &Path,
+    timeout: std::time::Duration,
+    publication_grace: std::time::Duration,
+) -> anyhow::Result<VmSessionDaemonEndpoints> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_error = format!("PID file {} is not present", pid_file_path.display());
+    let mut missing_fleet_since: Option<(u32, tokio::time::Instant)> = None;
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "local Agent Harbor daemon did not publish REST and fleet endpoints in {} within {:?}: {}",
+                pid_file_path.display(),
+                timeout,
+                last_error
+            );
+        }
+
+        match crate::daemon::read_pid_file_opt(pid_file_path) {
+            Ok(Some(pid_file)) => {
+                if !crate::daemon::is_pid_alive(pid_file.pid) {
+                    last_error = format!("daemon pid {} is not alive", pid_file.pid);
+                    missing_fleet_since = None;
+                } else if pid_file.rest.is_none() {
+                    last_error = "daemon PID file does not advertise a REST endpoint".to_string();
+                    missing_fleet_since = None;
+                } else if pid_file.fleet.is_none() {
+                    last_error = "daemon PID file does not advertise a fleet endpoint".to_string();
+                    let now = tokio::time::Instant::now();
+                    match missing_fleet_since {
+                        Some((pid, since))
+                            if pid == pid_file.pid
+                                && now.saturating_duration_since(since) >= publication_grace =>
+                        {
+                            anyhow::bail!(
+                                "local Agent Harbor daemon PID file {} remained incompatible with VM session launch for {:?}: {}",
+                                pid_file_path.display(),
+                                publication_grace,
+                                last_error
+                            );
+                        }
+                        Some((pid, _)) if pid == pid_file.pid => {}
+                        _ => missing_fleet_since = Some((pid_file.pid, now)),
+                    }
+                } else {
+                    let rest_port = pid_file.rest.as_ref().expect("checked above").port;
+                    return Ok(daemon_endpoints_from_pid_file(Some(&pid_file), rest_port));
+                }
+            }
+            Ok(None) => {
+                last_error = format!("PID file {} is not present", pid_file_path.display());
+                missing_fleet_since = None;
+            }
+            Err(err) => {
+                last_error = format!(
+                    "failed to read daemon PID file {}: {err:#}",
+                    pid_file_path.display()
+                );
+                missing_fleet_since = None;
+            }
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -7165,6 +7424,91 @@ mod tests {
 
         assert_eq!(endpoints.base_url, "http://127.0.0.1:3999");
         assert_eq!(endpoints.fleet_url.as_deref(), Some("https://[::1]:4433"));
+    }
+
+    #[test]
+    fn vm_session_daemon_options_start_fleet_enabled_daemon_with_payload_identity() {
+        let opts = vm_session_daemon_options_for(
+            PathBuf::from("/opt/agent-harbor/bin/ah"),
+            PathBuf::from("/tmp/ah-daemon.log"),
+            PathBuf::from("/tmp/server.pid"),
+            PathBuf::from("/tmp/control.sock"),
+            vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))],
+        );
+
+        let expected_args: Vec<OsString> = [
+            "/opt/agent-harbor/bin/ah",
+            "--log-file",
+            "/tmp/ah-daemon.log",
+            "server",
+            "start",
+            "--no-access-point-loop",
+            "--fleet-listen",
+            "127.0.0.1:0",
+            "--rest-port",
+            "0",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+
+        assert_eq!(opts.pid_file_path, PathBuf::from("/tmp/server.pid"));
+        assert_eq!(opts.control_sock_path, PathBuf::from("/tmp/control.sock"));
+        assert_eq!(opts.spawn_args, expected_args);
+        assert_eq!(
+            opts.overall_timeout,
+            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        );
+        assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
+        assert!(opts.expected_version.is_some());
+        assert!(opts.expected_version.as_deref().is_some_and(|version| {
+            version.contains("|runtime-tools:") && version.contains("cloud-localds=")
+        }));
+        assert!(opts.spawn_env.iter().any(|(key, value)| {
+            key == OsStr::new("AH_DAEMON_PAYLOAD_VERSION")
+                && value == OsStr::new(opts.expected_version.as_deref().unwrap())
+        }));
+    }
+
+    #[tokio::test]
+    async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("server.pid");
+        crate::daemon::write_pid_file_atomic(
+            &pid_file,
+            &crate::daemon::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: "2026-06-22T00:00:00Z".to_string(),
+                control_sock: dir.path().join("daemon.sock"),
+                rest: Some(crate::daemon::RestEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port: 3001,
+                }),
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .expect("write pid file");
+
+        let err = wait_for_vm_session_daemon_endpoints_with_grace(
+            &pid_file,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .expect_err("daemon without fleet must be incompatible");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("remained incompatible with VM session launch"),
+            "error should explain incompatible live daemon: {message}"
+        );
+        assert!(
+            message.contains("fleet endpoint"),
+            "error should name missing fleet endpoint: {message}"
+        );
     }
 
     #[test]
