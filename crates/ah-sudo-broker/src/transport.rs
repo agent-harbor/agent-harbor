@@ -35,6 +35,11 @@ pub struct BrokerRequest {
     pub args: Vec<String>,
     /// The requester's working directory.
     pub cwd: String,
+    /// Optional human-supplied reason, set by `ah agent request-sudo --reason`
+    /// (M3). The PATH shim leaves this `None`; it is surfaced in the approval
+    /// request when present. Defaulted so older shims remain wire-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The broker's reply: the resulting exit status and an optional message that

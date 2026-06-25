@@ -40,6 +40,7 @@ pub fn run_client(front_end_argv: &[String]) -> i32 {
     let request = BrokerRequest {
         args: front_end_argv.to_vec(),
         cwd,
+        reason: None,
     };
 
     let mut stream = match UnixStream::connect(&socket) {

@@ -21,7 +21,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use ah_sudo_broker::{Broker, BrokerConfig, Keepalive, Shim, refresh_sudo};
+use ah_sudo_broker::{
+    ApprovalDecider, ApprovalOutcome, AuditDecision, AuditLog, Broker, BrokerConfig, BrokerContext,
+    Decision, Gate, Keepalive, MockDecider, PolicyScope, Shim, UserStore, refresh_sudo,
+};
 
 /// Serializes tests that mutate the process-global `AH_SUDO_REAL_SUDO` env var
 /// (the broker's in-process `sudo -v`/keepalive read it). Integration tests in
@@ -267,4 +270,237 @@ fn test_arming_keepalive_refreshes_timestamp() {
         !expired.load(std::sync::atomic::Ordering::Relaxed),
         "successful refreshes must not mark the credential expired"
     );
+}
+
+// ============================================================================
+// M2: dynamic approval-bus integration (escalation / persistence / audit).
+// ============================================================================
+
+/// Start a broker driven by a caller-supplied decider, with an explicit audit
+/// sink and user-store path so the test can inspect both. Returns the running
+/// broker guard plus the audit log handle (for assertions).
+fn start_broker_with_decider(
+    socket: PathBuf,
+    allowlist: &str,
+    decider: Arc<dyn ApprovalDecider>,
+    audit_path: PathBuf,
+    user_store_path: PathBuf,
+) -> RunningBroker {
+    let mut config = BrokerConfig::new(socket, allowlist.to_string(), true);
+    config.keepalive_secs = 1;
+    config.session_id = "e2e-sess".to_string();
+    let audit = AuditLog::to_file(audit_path);
+    let user_store = UserStore::open(user_store_path).expect("user store should open");
+    let ctx = BrokerContext::with_audit(&config, Some(decider), Some(user_store), audit)
+        .expect("context should build");
+    let broker = Broker::bind_with(config, ctx).expect("broker should bind and arm with fake sudo");
+    let stop = broker.stop_flag();
+    let handle = std::thread::spawn(move || {
+        let _broker = broker;
+        let _ = _broker.serve();
+    });
+    RunningBroker {
+        stop,
+        handle: Some(handle),
+    }
+}
+
+/// A non-allowlisted command with dynamic enabled must block the caller until
+/// the decider returns. We gate the decider closed, prove the shim is still
+/// running (command not yet executed), open the gate, then prove the command
+/// ran only after the Allow.
+#[test]
+fn e2e_dynamic_request_blocks_until_decision() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let broker_bin = broker_bin();
+    let shim = Shim::create(&broker_bin).unwrap();
+    let fake_sudo = write_fake_sudo(&shim.dir);
+    unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", &fake_sudo) };
+
+    let marker = shim.dir.join("RAN");
+    let audit_path = shim.dir.join("audit.jsonl");
+    let user_store_path = shim.dir.join("sudo-allowlist.json");
+
+    // Gate the decider closed; it will return Allow only after we open it.
+    let gate = Gate::new();
+    let decider: Arc<dyn ApprovalDecider> = Arc::new(MockDecider::with_gate(
+        ApprovalOutcome::allow(),
+        Arc::clone(&gate),
+    ));
+
+    // `touch` is NOT allowlisted (only `echo` is) and carries no shell
+    // metacharacters → escalates. Running it (via fake-sudo) creates the marker.
+    let _running = start_broker_with_decider(
+        shim.socket_path.clone(),
+        "echo *",
+        Arc::clone(&decider),
+        audit_path,
+        user_store_path,
+    );
+    wait_for_socket(&shim.socket_path);
+
+    // Run the (non-allowlisted) command in a background thread; it blocks on the
+    // gated decider. The command touches a marker file when it actually runs.
+    let stub = shim.bin_dir.join("sudo");
+    let socket = shim.socket_path.clone();
+    let fake = fake_sudo.clone();
+    let marker_arg = marker.clone();
+    let runner = std::thread::spawn(move || {
+        let marker_str = marker_arg.to_string_lossy().into_owned();
+        Command::new(&stub)
+            .args(["touch", &marker_str])
+            .env("AH_SUDO_SOCKET", &socket)
+            .env("AH_SUDO_REAL_SUDO", &fake)
+            .output()
+            .expect("shim sudo should execute")
+    });
+
+    // Give the request time to reach the broker and block on the gate.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !runner.is_finished(),
+        "caller must stay blocked until a decision arrives"
+    );
+    assert!(
+        !marker.exists(),
+        "the command must NOT run before the decision"
+    );
+
+    // Release the decision; now the command should run and the caller unblock.
+    gate.open();
+    let out = runner.join().expect("runner thread joins");
+    assert!(
+        out.status.success(),
+        "approved command should exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        marker.exists(),
+        "the command must have run after the Allow decision"
+    );
+
+    shim.cleanup();
+}
+
+/// After `AllowPersist{Session}` for a command, an identical second invocation
+/// must run WITHOUT consulting the decider again.
+#[test]
+fn test_allow_persist_session_skips_second_prompt() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let broker_bin = broker_bin();
+    let shim = Shim::create(&broker_bin).unwrap();
+    let fake_sudo = write_fake_sudo(&shim.dir);
+    unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", &fake_sudo) };
+
+    let audit_path = shim.dir.join("audit.jsonl");
+    let user_store_path = shim.dir.join("sudo-allowlist.json");
+
+    // Decider returns AllowPersist{Session} and counts how often it was asked.
+    let mock = MockDecider::new(ApprovalOutcome::decision(Decision::AllowPersist {
+        scope: PolicyScope::Session,
+    }));
+    let decider: Arc<dyn ApprovalDecider> = Arc::new(mock.clone());
+
+    let _running = start_broker_with_decider(
+        shim.socket_path.clone(),
+        "echo *",
+        decider,
+        audit_path,
+        user_store_path,
+    );
+    wait_for_socket(&shim.socket_path);
+
+    // `id` is non-allowlisted → escalates the first time, persisted thereafter.
+    let out1 = run_shim_sudo(&shim, &fake_sudo, &["id", "-u"]);
+    assert!(
+        out1.status.success(),
+        "first escalated invocation should be approved; stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let out2 = run_shim_sudo(&shim, &fake_sudo, &["id", "-u"]);
+    assert!(
+        out2.status.success(),
+        "second identical invocation should auto-approve; stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    assert_eq!(
+        mock.call_count(),
+        1,
+        "decider must be consulted exactly once (session persistence)"
+    );
+
+    shim.cleanup();
+}
+
+/// After an allow and a deny, the audit sink must contain entries with the
+/// verified requester identity, the canonical command, and the decision.
+#[test]
+fn test_audit_records_decision_and_identity() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let broker_bin = broker_bin();
+    let shim = Shim::create(&broker_bin).unwrap();
+    let fake_sudo = write_fake_sudo(&shim.dir);
+    unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", &fake_sudo) };
+
+    let audit_path = shim.dir.join("audit.jsonl");
+    let user_store_path = shim.dir.join("sudo-allowlist.json");
+    let audit = AuditLog::to_file(audit_path.clone());
+
+    // One allow (`echo`, allowlisted → runs) and one deny (`id`, escalated then
+    // denied by the decider).
+    let decider: Arc<dyn ApprovalDecider> = Arc::new(MockDecider::new(ApprovalOutcome::deny()));
+    let _running = start_broker_with_decider(
+        shim.socket_path.clone(),
+        "echo *",
+        decider,
+        audit_path,
+        user_store_path,
+    );
+    wait_for_socket(&shim.socket_path);
+
+    let allow_out = run_shim_sudo(&shim, &fake_sudo, &["echo", "audit-allow"]);
+    assert!(allow_out.status.success(), "allowlisted echo should run");
+
+    // Deny a non-allowlisted command carrying a distinctive argument. The audit
+    // entry records the canonical command (the program is symlink-resolved — on
+    // NixOS `chmod` resolves to a coreutils multiplexer — but argv[1..] are
+    // preserved verbatim), so we match on the unmistakable marker argument.
+    let deny_marker = "audit-deny-marker-7f3a";
+    let deny_out = run_shim_sudo(&shim, &fake_sudo, &["chmod", "644", deny_marker]);
+    assert_eq!(
+        deny_out.status.code(),
+        Some(126),
+        "denied approval exits 126"
+    );
+
+    // Read the audit sink and assert it captured both decisions with identity.
+    let entries = audit.read_all().expect("audit log should be readable");
+    let allow = entries
+        .iter()
+        .find(|e| e.decision == AuditDecision::Allow && e.command.contains("audit-allow"))
+        .expect("audit must record the allow with its command");
+    assert!(
+        allow.requester.uid.is_some(),
+        "allow entry must carry the verified requester uid"
+    );
+
+    let deny = entries
+        .iter()
+        .find(|e| e.decision == AuditDecision::Deny && e.command.contains(deny_marker))
+        .expect("audit must record the deny with its canonical command");
+    assert!(
+        deny.requester.uid.is_some(),
+        "deny entry must carry the verified requester uid"
+    );
+    // The escalation itself is also recorded, for the same command.
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.decision == AuditDecision::Escalate && e.command.contains(deny_marker)),
+        "audit must record the escalate event"
+    );
+
+    shim.cleanup();
 }

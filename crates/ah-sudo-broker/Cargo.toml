@@ -20,7 +20,9 @@ path = "src/bin/ah-sudo-broker.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
+dirs = { workspace = true }
 globset = "0.4"
 libc = { workspace = true }
 nix = { workspace = true, features = [

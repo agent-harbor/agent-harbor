@@ -22,23 +22,32 @@
 // everything else stays unsafe-free.
 #![deny(unsafe_code)]
 
+mod approval;
 mod arming;
+mod audit;
 mod client;
 mod parse;
 mod policy;
 mod server;
 mod shim;
+mod store;
 mod transport;
 
+pub use approval::{
+    ApprovalDecider, ApprovalOutcome, Gate, MockDecider, PendingRegistry, RequestIdSource,
+    SudoApprovalRequest,
+};
 pub use arming::{
     DEFAULT_KEEPALIVE_SECS, Keepalive, invalidate_sudo, real_sudo, refresh_sudo, run_approved,
     validate_sudo,
 };
+pub use audit::{AuditDecision, AuditEntry, AuditLog, default_audit_path};
 pub use client::run_client;
 pub use parse::{ParseError, RawInvocation, parse_invocation};
 pub use policy::{PolicyEngine, PolicyError};
-pub use server::{Broker, BrokerConfig, handle_connection};
+pub use server::{Broker, BrokerConfig, BrokerContext, handle_connection};
 pub use shim::{REAL_SUDO_ENV, SESSION_ACTIVE_ENV, SOCKET_ENV, Shim};
+pub use store::{SessionStore, UserStore, default_user_store_path};
 pub use transport::{
     BrokerRequest, BrokerResponse, FD_COUNT, peer_identity, recv_request_with_fds, send_response,
 };
