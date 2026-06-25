@@ -35,8 +35,11 @@ use serde_json::{Value, json};
 use url::form_urlencoded;
 
 const DEFAULT_READINESS_TOTP_CODE: &str = "000000";
-const HOSTED_SESSION_COOKIE: &str = "ah_hosted_session";
-const HOSTED_CSRF_COOKIE: &str = "ah_csrf";
+// `__Host-`-prefixed so the readiness harness matches the production cookie
+// security contract: the browser only accepts these names when sent with
+// Secure + Path=/ and no Domain attribute (see `append_set_cookie` calls).
+const HOSTED_SESSION_COOKIE: &str = "__Host-ah_hosted_session";
+const HOSTED_CSRF_COOKIE: &str = "__Host-ah_csrf";
 const HOSTED_CSRF_HEADER: &str = "x-csrf-token";
 const HOSTED_FIXTURE_SAML_AUDIENCE: &str = "agent-harbor-hosted-fixture";
 const HOSTED_FIXTURE_SAML_KEY: &[u8; 32] = b"agent-harbor-saml-fixture-key!!!";
@@ -679,7 +682,7 @@ pub async fn enterprise_saml_acs(
         .consume_saml_relay_state(&provider, relay_state)
         .await
         .map_err(ServerError::BadRequest)?;
-    verify_fixture_saml_response(&provider, &saml_recipient(&provider), saml_response)?;
+    verify_fixture_saml_blob(&provider, &saml_recipient(&provider), saml_response)?;
     Ok(Json(json!({
         "ok": true,
         "provider": "saml",
@@ -1760,7 +1763,14 @@ fn signed_fixture_saml_response(provider: &str, recipient: &str) -> ServerResult
     ))
 }
 
-fn verify_fixture_saml_response(
+/// TEST-ONLY fixture check for the OSS readiness harness.
+///
+/// This validates a fabricated `AH-SAML-FIXTURE-V1|...` blob carrying a
+/// keyed-blake3 MAC over opaque claims — it is NOT real SAML XML-dsig
+/// signature verification. Production hosted-platform SAML must go through
+/// `ah_auth::verify_saml_signature`, which validates an actual signed
+/// `<saml:Response>` document. Do not wire this into any non-harness path.
+fn verify_fixture_saml_blob(
     provider: &str,
     recipient: &str,
     saml_response: &str,

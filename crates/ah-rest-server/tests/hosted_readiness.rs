@@ -203,13 +203,21 @@ async fn signup_and_signin(client: &Client, base_url: &str, log: &mut TestLog) -
         signin_body.get("accessToken").is_none(),
         "browser signin must not return bearer tokens"
     );
-    let session_cookie = response_cookie(&signin_headers, "ah_hosted_session");
+    let session_cookie = response_cookie(&signin_headers, "__Host-ah_hosted_session");
     assert!(session_cookie.contains("HttpOnly"));
     assert!(session_cookie.contains("Secure"));
     assert!(session_cookie.contains("SameSite=Strict"));
-    let csrf_cookie = response_cookie(&signin_headers, "ah_csrf");
+    // `__Host-`-prefixed cookies are only valid with Secure + Path=/ and no
+    // Domain attribute; assert the harness honours that production contract.
+    assert!(session_cookie.starts_with("__Host-ah_hosted_session="));
+    assert!(session_cookie.contains("Path=/"));
+    assert!(!session_cookie.contains("Domain="));
+    let csrf_cookie = response_cookie(&signin_headers, "__Host-ah_csrf");
     assert!(csrf_cookie.contains("Secure"));
     assert!(csrf_cookie.contains("SameSite=Strict"));
+    assert!(csrf_cookie.starts_with("__Host-ah_csrf="));
+    assert!(csrf_cookie.contains("Path=/"));
+    assert!(!csrf_cookie.contains("Domain="));
     BrowserSession {
         cookie_header: format!(
             "{}; {}",
@@ -769,7 +777,7 @@ async fn test_cookie_session_lifecycle() {
     let active_session = signup_and_signin(&client, &base_url, &mut log).await;
     let active_org_id =
         create_org(&client, &base_url, &active_session, &mut log, "Logout Org").await;
-    let session_cookie_value = cookie_value(&active_session.cookie_header, "ah_hosted_session")
+    let session_cookie_value = cookie_value(&active_session.cookie_header, "__Host-ah_hosted_session")
         .expect("session cookie value");
 
     let logout = client
@@ -848,8 +856,8 @@ async fn test_cookie_session_lifecycle() {
     }
     assert!(failures.is_empty(), "{}", failures.join("; "));
 
-    assert_cookie_cleared(&logout_headers, "ah_hosted_session", true);
-    assert_cookie_cleared(&logout_headers, "ah_csrf", false);
+    assert_cookie_cleared(&logout_headers, "__Host-ah_hosted_session", true);
+    assert_cookie_cleared(&logout_headers, "__Host-ah_csrf", false);
 
     handle.abort();
 }
@@ -1023,7 +1031,7 @@ async fn hosted_passkey_and_totp_require_tokens_and_challenges() {
     ));
     assert_eq!(auth_verify_status, StatusCode::OK);
     assert!(auth_verify_body.get("accessToken").is_none());
-    assert!(response_cookie(&auth_verify_headers, "ah_hosted_session").contains("HttpOnly"));
+    assert!(response_cookie(&auth_verify_headers, "__Host-ah_hosted_session").contains("HttpOnly"));
 
     let auth_replay = client
         .post(format!(
@@ -2201,7 +2209,7 @@ async fn test_passkey_registration_and_login() {
     ));
     assert_eq!(auth_status, StatusCode::OK);
     assert!(auth_body.get("accessToken").is_none());
-    assert!(response_cookie(&auth_headers, "ah_hosted_session").contains("HttpOnly"));
+    assert!(response_cookie(&auth_headers, "__Host-ah_hosted_session").contains("HttpOnly"));
 
     // A tampered signature is rejected (real crypto, not a string compare).
     let auth_options2 = client
@@ -2476,8 +2484,8 @@ async fn test_two_factor_required_for_admin_roles() {
 }
 
 fn browser_session_from_response(headers: &header::HeaderMap, body: &Value) -> BrowserSession {
-    let session_cookie = response_cookie(headers, "ah_hosted_session");
-    let csrf_cookie = response_cookie(headers, "ah_csrf");
+    let session_cookie = response_cookie(headers, "__Host-ah_hosted_session");
+    let csrf_cookie = response_cookie(headers, "__Host-ah_csrf");
     BrowserSession {
         cookie_header: format!(
             "{}; {}",
@@ -2781,7 +2789,7 @@ async fn hosted_session_rotates_on_privilege_change() {
     let client = Client::new();
     let session = signup_and_signin(&client, &base_url, &mut log).await;
     let initial_id =
-        cookie_value(&session.cookie_header, "ah_hosted_session").expect("initial session id");
+        cookie_value(&session.cookie_header, "__Host-ah_hosted_session").expect("initial session id");
 
     let mut current = session;
     let mut last_id = initial_id.clone();
@@ -2799,7 +2807,7 @@ async fn hosted_session_rotates_on_privilege_change() {
         let rotate_body: Value = rotate.json().await.expect("rotate json");
         let new_session = browser_session_from_response(&rotate_headers, &rotate_body);
         let new_id =
-            cookie_value(&new_session.cookie_header, "ah_hosted_session").expect("new session id");
+            cookie_value(&new_session.cookie_header, "__Host-ah_hosted_session").expect("new session id");
         log.record(format!("event {event}: {last_id} -> {new_id}"));
         assert_ne!(new_id, last_id, "session id must rotate on {event}");
 

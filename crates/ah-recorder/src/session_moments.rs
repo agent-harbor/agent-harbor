@@ -114,10 +114,25 @@ pub async fn serve_session_moments(
 ) -> std::io::Result<()> {
     if let Some(parent) = socket_path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        // Restrict the containing directory to the recorder's uid so a
+        // hostile local user cannot pre-create or swap the socket path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     // Clear a stale socket from a previous run before binding.
     let _ = std::fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)?;
+    // Lock the socket down to the recorder's own uid so only this user can
+    // inject session "moments"; without this it inherits the process umask
+    // and may be world-writable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    }
     debug!(
         socket = %socket_path.display(),
         "SC29 (AF 1.1): session-moments ingestion endpoint listening"
@@ -315,6 +330,32 @@ mod tests {
             .expect("record within timeout")
             .expect("sink open");
         assert_eq!(out.records.len(), 1);
+
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_socket_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("session.sock");
+        let fusion = test_buffer();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let sock_srv = sock.clone();
+        let server = tokio::spawn(async move { serve_session_moments(&sock_srv, fusion, tx).await });
+
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "session-moments socket must be uid-private");
 
         server.abort();
     }

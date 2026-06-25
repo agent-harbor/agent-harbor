@@ -384,7 +384,7 @@ impl<'a> BootstrapPickupStore<'a> {
             tx.commit().await?;
             return Ok(PickupRedeemOutcome::AlreadyConsumed);
         }
-        if stored_token != presented_token {
+        if !constant_time_eq(stored_token.as_bytes(), presented_token.as_bytes()) {
             // We deliberately do NOT touch `consumed_at` on a token
             // mismatch — a wrong token from a probe shouldn't lock the
             // legitimate enroller out of its own pickup. The handler
@@ -439,10 +439,36 @@ impl<'a> BootstrapPickupStore<'a> {
     }
 }
 
+/// Length-checked constant-time byte comparison.
+///
+/// Used for the pickup-token bearer-secret check so a network attacker
+/// cannot recover the stored token byte-by-byte via a timing oracle. The
+/// length comparison short-circuits, which only leaks the secret's length
+/// (already bounded/public), not its contents.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for i in 0..a.len() {
+        acc |= a[i] ^ b[i];
+    }
+    acc == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::connection::Database;
+
+    #[test]
+    fn constant_time_eq_matches_and_rejects() {
+        assert!(constant_time_eq(b"token", b"token"));
+        assert!(!constant_time_eq(b"token", b"toked"));
+        assert!(!constant_time_eq(b"token", b"tokens"));
+        assert!(!constant_time_eq(b"token", b""));
+        assert!(constant_time_eq(b"", b""));
+    }
 
     async fn open_db() -> Database {
         Database::open_in_memory().await.expect("open in-memory db")

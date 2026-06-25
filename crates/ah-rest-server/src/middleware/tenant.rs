@@ -63,7 +63,10 @@ use axum::{
 };
 use std::sync::Arc;
 
-const HOSTED_SESSION_COOKIE: &str = "ah_hosted_session";
+// Must match `handlers::hosted_platform::HOSTED_SESSION_COOKIE`: the harness
+// session cookie is `__Host-`-prefixed to honour the production cookie
+// security contract (Secure + Path=/ + no Domain).
+const HOSTED_SESSION_COOKIE: &str = "__Host-ah_hosted_session";
 const HOSTED_CSRF_HEADER: &str = "x-csrf-token";
 
 /// Configuration for the tenant middleware.
