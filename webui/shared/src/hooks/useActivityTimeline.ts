@@ -40,6 +40,8 @@ import {
   type SessionUserInputEvent,
   type SessionTurnCompleteEvent,
   type LlmRequestEvent,
+  type DelegationEvent,
+  type OrchestrationEvent,
   isThinkingEvent,
   isToolExecutionEvent,
   isFileEditEvent,
@@ -49,6 +51,8 @@ import {
   isStatusEvent,
   isLlmRequestEvent,
   isSubAgentEvent,
+  isDelegationEvent,
+  isOrchestrationEvent,
 } from '../api.js';
 import { ActivityTimelineVM, type ActivityCard } from '../viewmodel/activity-timeline-vm.js';
 import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
@@ -101,7 +105,7 @@ export interface UseActivityTimelineResult {
  */
 export interface UseActivityTimelineOptions {
   /** Initial events to populate the timeline (e.g., from SSR pre-population) */
-  initialEvents?: SessionEvent[];
+  initialEvents?: SessionEvent[] | Accessor<SessionEvent[]>;
 
   /** Whether to auto-subscribe on mount (default: true) */
   autoSubscribe?: boolean;
@@ -135,8 +139,13 @@ function hashString(value: string): string {
 }
 
 function generateCardId(event: SessionEvent): string {
-  const ts = 'ts' in event ? event.ts : new Date().toISOString();
+  const ts =
+    'ts' in event ? event.ts : 'timestamp' in event ? event.timestamp : new Date().toISOString();
   return `card-${event.type}-${ts}-${hashString(JSON.stringify(event))}`;
+}
+
+function eventTimestamp(event: DelegationEvent | OrchestrationEvent): Date {
+  return new Date(event.timestamp * 1000);
 }
 
 /**
@@ -305,6 +314,33 @@ function convertLlmRequestEvent(event: LlmRequestEvent): ActivityCard {
   };
 }
 
+function convertDelegationEvent(event: DelegationEvent): ActivityCard {
+  return {
+    id: generateCardId(event),
+    type: 'delegation',
+    timestamp: eventTimestamp(event),
+    content: {
+      kind: event.kind,
+      description: event.description ?? '',
+      activeSubAgents: event.activeSubAgents,
+      totalSubAgents: event.totalSubAgents,
+    },
+  };
+}
+
+function convertOrchestrationEvent(event: OrchestrationEvent): ActivityCard {
+  return {
+    id: generateCardId(event),
+    type: 'orchestration',
+    timestamp: eventTimestamp(event),
+    content: {
+      kind: event.kind,
+      targetSessionId: event.targetSessionId,
+      description: event.description ?? event.kind,
+    },
+  };
+}
+
 /**
  * Converts an SSE SessionEvent to an ActivityCard.
  *
@@ -339,6 +375,14 @@ export function convertSessionEventToCard(event: SessionEvent): ActivityCard | n
     return convertLlmRequestEvent(event);
   }
 
+  if (isDelegationEvent(event)) {
+    return convertDelegationEvent(event);
+  }
+
+  if (isOrchestrationEvent(event)) {
+    return convertOrchestrationEvent(event);
+  }
+
   // Plan events, diff events, status events, log events, and progress events
   // are not converted to activity cards directly
   return null;
@@ -363,7 +407,6 @@ export function useActivityTimeline(
   options: UseActivityTimelineOptions = {},
 ): UseActivityTimelineResult {
   const {
-    initialEvents = [],
     autoSubscribe = true,
     onConnectionStateChange,
     onError,
@@ -400,17 +443,51 @@ export function useActivityTimeline(
   const [error, setError] = createSignal<Error | null>(null);
   const [connectionState, setConnectionState] = createSignal<SSEConnectionState>('disconnected');
   const [updateTrigger, setUpdateTrigger] = createSignal(0);
+  const [hasInitialEventData, setHasInitialEventData] = createSignal(false);
 
   // Unsubscribe function ref
   let unsubscribe: (() => void) | null = null;
 
   let connectionCheckTimeout: ReturnType<typeof setTimeout> | null = null;
+  const hydratedInitialEventKeys = new Set<string>();
 
   /**
    * Trigger a reactive update.
    */
   function triggerUpdate() {
     setUpdateTrigger(n => n + 1);
+  }
+
+  function initialEvents(): SessionEvent[] {
+    const configured = options.initialEvents;
+    return typeof configured === 'function' ? configured() : (configured ?? []);
+  }
+
+  function eventKey(event: SessionEvent): string {
+    return JSON.stringify(event);
+  }
+
+  function hydrateInitialEvents(events: SessionEvent[]) {
+    if (events.length === 0) return;
+
+    let changed = false;
+    for (const event of events) {
+      const key = eventKey(event);
+      if (hydratedInitialEventKeys.has(key)) continue;
+      hydratedInitialEventKeys.add(key);
+
+      const card = convertSessionEventToCard(event);
+      if (card) {
+        timelineVM.addCard(card);
+        changed = true;
+      }
+    }
+
+    setHasInitialEventData(true);
+    setIsLoading(false);
+    if (changed) {
+      triggerUpdate();
+    }
   }
 
   /**
@@ -525,7 +602,7 @@ export function useActivityTimeline(
       unsubscribe = null;
     }
 
-    setIsLoading(true);
+    setIsLoading(!(timelineVM.hasCards || hasInitialEventData()));
     setError(null);
     updateConnectionState('connecting');
 
@@ -577,16 +654,9 @@ export function useActivityTimeline(
     updateConnectionState('disconnected');
   }
 
-  // Initialize with initial events (e.g., from SSR pre-population)
-  if (initialEvents.length > 0) {
-    for (const event of initialEvents) {
-      const card = convertSessionEventToCard(event);
-      if (card) {
-        timelineVM.addCard(card);
-      }
-    }
-    setIsLoading(false);
-  }
+  createEffect(() => {
+    hydrateInitialEvents(initialEvents());
+  });
 
   // Effect to manage subscription based on sessionId changes
   createEffect(() => {

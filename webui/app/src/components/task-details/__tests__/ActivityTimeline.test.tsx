@@ -195,6 +195,30 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       const loadingIndicator = screen.getByTestId('loading-indicator');
       expect(loadingIndicator).toBeTruthy();
     });
+
+    it('renders orchestration cards from durable timeline hydration', () => {
+      const timeline = createTimelineWithCards([
+        createTestCard({
+          id: 'card-orchestration-session-metadata',
+          type: 'orchestration',
+          timestamp: new Date('2025-01-01T00:00:00Z'),
+          content: {
+            kind: 'session_metadata',
+            description: 'Agent Harbor foreground session metadata',
+            targetSessionId: 'session-123',
+          },
+        }),
+      ]);
+      const props = createViewProps({ timeline, isLoading: false });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const card = screen.getByTestId('orchestration-card');
+      expect(card).toBeTruthy();
+      expect(card.textContent).toContain('session_metadata');
+      expect(card.textContent).toContain('Agent Harbor foreground session metadata');
+      expect(card.textContent).toContain('session-123');
+    });
   });
 
   describe('Connection Status', () => {

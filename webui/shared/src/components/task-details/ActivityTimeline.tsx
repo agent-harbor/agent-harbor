@@ -73,7 +73,11 @@ import { TaskCompletedCard } from './cards/TaskCompletedCard.js';
 import { PlanCard, type PlanEntry, type PlanEntryPriority } from './cards/PlanCard.js';
 import { LlmRequestCard } from './cards/LlmRequestCard.js';
 import { HeroCardVM } from '../../viewmodel/hero-card-vm.js';
-import { SubAgentActivityCard } from './HarnessActivityCards.js';
+import {
+  DelegationActivityCard,
+  OrchestrationActivityCard,
+  SubAgentActivityCard,
+} from './HarnessActivityCards.js';
 
 // =============================================================================
 // Types
@@ -230,6 +234,16 @@ function getCardSummary(card: ActivityCardType): string {
       const latestActivity = (content['latestActivity'] as string) ?? '';
       const subAgentId = (content['subAgentId'] as string) ?? '';
       return latestActivity || `Sub-agent ${subAgentId}`;
+    }
+    case 'delegation': {
+      const kind = (content['kind'] as string) ?? '';
+      const description = (content['description'] as string) ?? '';
+      return `Delegation ${kind}: ${description}`;
+    }
+    case 'orchestration': {
+      const kind = (content['kind'] as string) ?? '';
+      const description = (content['description'] as string) ?? '';
+      return `Orchestration ${kind}: ${description}`;
     }
     default:
       return 'Activity';
@@ -430,6 +444,31 @@ function renderCardContent(
       if (isDimmed) subAgentProps.isDimmed = isDimmed;
 
       return <SubAgentActivityCard {...subAgentProps} />;
+    }
+
+    case 'delegation': {
+      const delegationProps: import('./HarnessActivityCards.js').DelegationActivityCardProps = {
+        kind: (content['kind'] as string) ?? 'step',
+        description: (content['description'] as string) ?? '',
+        activeSubAgents: (content['activeSubAgents'] as number) ?? 0,
+        totalSubAgents: (content['totalSubAgents'] as number) ?? 0,
+        timestamp,
+      };
+      if (isDimmed) delegationProps.isDimmed = isDimmed;
+      return <DelegationActivityCard {...delegationProps} />;
+    }
+
+    case 'orchestration': {
+      const orchestrationProps: import('./HarnessActivityCards.js').OrchestrationActivityCardProps =
+        {
+          kind: (content['kind'] as string) ?? 'session_event',
+          description: (content['description'] as string) ?? '',
+          timestamp,
+        };
+      const targetSessionId = content['targetSessionId'] as string | undefined;
+      if (targetSessionId !== undefined) orchestrationProps.targetSessionId = targetSessionId;
+      if (isDimmed) orchestrationProps.isDimmed = isDimmed;
+      return <OrchestrationActivityCard {...orchestrationProps} />;
     }
 
     default:
@@ -932,7 +971,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   const { timeline, isLoading, error, connectionState, updateTrigger } = useActivityTimeline(
     () => props.sessionId,
     {
-      initialEvents: props.initialEvents ?? [],
+      initialEvents: () => props.initialEvents ?? [],
       autoSubscribe: true,
       subscribeToSessionEvents: props.subscribeToSessionEvents,
       onError: err => {

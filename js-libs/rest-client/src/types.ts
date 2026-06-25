@@ -860,6 +860,7 @@ export interface DelegationEvent {
 export interface OrchestrationEvent {
   type: 'orchestration';
   kind:
+    | 'session_metadata'
     | 'task_created'
     | 'session_created'
     | 'prompt_sent'

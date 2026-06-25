@@ -21,6 +21,7 @@
  * - test_activity_card_renders_from_sse: Verifies activity cards appear when SSE events arrive
  */
 
+import { createRoot, createSignal } from 'solid-js';
 import { describe, it, expect } from 'vitest';
 import type {
   SessionEvent,
@@ -34,8 +35,11 @@ import type {
   SessionPlanEvent,
   StatusEvent,
   LogEvent,
+  DelegationEvent,
+  OrchestrationEvent,
 } from '~/lib/api';
 import {
+  useActivityTimeline,
   convertSessionEventToCard,
   convertEventsToCards,
   createTimelineFromEvents,
@@ -82,6 +86,19 @@ interface UserContent {
 interface CompletedContent {
   summary: string;
   accomplishments: string[];
+}
+
+interface DelegationContent {
+  kind: string;
+  description: string;
+  activeSubAgents: number;
+  totalSubAgents: number;
+}
+
+interface OrchestrationContent {
+  kind: string;
+  description: string;
+  targetSessionId?: string;
 }
 
 // =============================================================================
@@ -241,6 +258,35 @@ function createLogEvent(message: string, level = 'info'): LogEvent {
     level,
     message,
     ts: new Date().toISOString(),
+  };
+}
+
+/**
+ * Creates a mock DelegationEvent.
+ */
+function createDelegationEvent(): DelegationEvent {
+  return {
+    type: 'delegation',
+    kind: 'started',
+    description: 'Launching review agents',
+    activeSubAgents: 1,
+    totalSubAgents: 3,
+    timestamp: 1735689600,
+  };
+}
+
+/**
+ * Creates a mock OrchestrationEvent.
+ */
+function createOrchestrationEvent(
+  kind: OrchestrationEvent['kind'] = 'session_metadata',
+): OrchestrationEvent {
+  return {
+    type: 'orchestration',
+    kind,
+    targetSessionId: 'test-session',
+    description: 'Agent Harbor foreground session metadata',
+    timestamp: 1735689600,
   };
 }
 
@@ -514,6 +560,37 @@ describe('useActivityTimeline - Event Conversion', () => {
       });
     });
 
+    describe('Harness lifecycle event conversion', () => {
+      it('test_delegation_event_converts_to_delegation_card', () => {
+        const event = createDelegationEvent();
+        const card = convertSessionEventToCard(event);
+
+        expect(card).not.toBeNull();
+        expect(card!.type).toBe('delegation');
+        expect(card!.timestamp.toISOString()).toBe('2025-01-01T00:00:00.000Z');
+        expect(card!.content).toEqual({
+          kind: 'started',
+          description: 'Launching review agents',
+          activeSubAgents: 1,
+          totalSubAgents: 3,
+        } satisfies DelegationContent);
+      });
+
+      it('test_orchestration_event_converts_to_orchestration_card', () => {
+        const event = createOrchestrationEvent();
+        const card = convertSessionEventToCard(event);
+
+        expect(card).not.toBeNull();
+        expect(card!.type).toBe('orchestration');
+        expect(card!.timestamp.toISOString()).toBe('2025-01-01T00:00:00.000Z');
+        expect(card!.content).toEqual({
+          kind: 'session_metadata',
+          description: 'Agent Harbor foreground session metadata',
+          targetSessionId: 'test-session',
+        } satisfies OrchestrationContent);
+      });
+    });
+
     describe('Events that do not map to cards', () => {
       it('test_status_event_returns_null', () => {
         const event = createStatusEvent('running');
@@ -551,14 +628,16 @@ describe('useActivityTimeline - Event Conversion', () => {
         createThinkingEvent('Thought 1'),
         createStatusEvent('running'),
         createThinkingEvent('Thought 2'),
+        createOrchestrationEvent(),
         createLogEvent('Log message'),
       ];
 
       const cards = convertEventsToCards(events);
 
-      expect(cards).toHaveLength(2);
+      expect(cards).toHaveLength(3);
       expect(cards[0]?.type).toBe('thought');
       expect(cards[1]?.type).toBe('thought');
+      expect(cards[2]?.type).toBe('orchestration');
     });
 
     it('test_preserves_event_order', () => {
@@ -936,5 +1015,35 @@ describe('useActivityTimeline - Integration Scenarios', () => {
     expect(vm.getCardCountByType('thought')).toBe(1);
     expect(vm.getCardCountByType('ran')).toBe(1);
     expect(vm.getCardCountByType('edited')).toBe(1);
+  });
+
+  it('test_initial_events_accessor_hydrates_after_mount', async () => {
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [events, setEvents] = createSignal<SessionEvent[]>([]);
+        const result = useActivityTimeline(() => 'test-session', {
+          autoSubscribe: false,
+          initialEvents: events,
+        });
+
+        expect(result.timeline().cardCount).toBe(0);
+        expect(result.isLoading()).toBe(true);
+
+        setEvents([createOrchestrationEvent()]);
+
+        queueMicrotask(() => {
+          try {
+            expect(result.timeline().cardCount).toBe(1);
+            expect(result.timeline().getCardAt(0)?.type).toBe('orchestration');
+            expect(result.isLoading()).toBe(false);
+            dispose();
+            resolve();
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
   });
 });

@@ -79,6 +79,7 @@ import { useSessionDetails } from '../../../hooks/useSessionDetails';
 import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../../hooks/useManagerFollowup';
+import { timelineMomentsToSessionEvents } from '../../../lib/session-timeline-events';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/timeline-vm';
@@ -678,6 +679,21 @@ export default function TaskDetailsPage() {
         typeof (event as { type?: unknown }).type === 'string'
       );
     });
+  });
+
+  const initialActivityEvents = createMemo((): SessionEvent[] => {
+    const events: SessionEvent[] = [];
+    const seen = new Set<string>();
+    for (const event of [
+      ...timelineMomentsToSessionEvents(sessionTimelineData()),
+      ...recentSessionEvents(),
+    ]) {
+      const key = JSON.stringify(event);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      events.push(event);
+    }
+    return events;
   });
 
   const handleFeedbackRespond = async (feedbackId: string, response: unknown) => {
@@ -1393,7 +1409,7 @@ export default function TaskDetailsPage() {
               </Show>
               <ActivityTimeline
                 sessionId={focusedSessionId() ?? ''}
-                initialEvents={recentSessionEvents()}
+                initialEvents={initialActivityEvents()}
                 class="min-h-0 flex-1"
                 onHeroStop={handleStopFocusedSession}
                 onBranch={handleTimelineBranch}

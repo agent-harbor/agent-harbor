@@ -780,7 +780,7 @@ export interface DelegationEvent {
  */
 export interface OrchestrationEvent {
     type: 'orchestration';
-    kind: 'task_created' | 'session_created' | 'prompt_sent' | 'session_cancelled' | 'snapshot_created' | 'branch_created' | 'milestone_updated' | 'review_requested' | 'memory_updated' | 'specs_searched';
+    kind: 'session_metadata' | 'task_created' | 'session_created' | 'prompt_sent' | 'session_cancelled' | 'snapshot_created' | 'branch_created' | 'milestone_updated' | 'review_requested' | 'memory_updated' | 'specs_searched';
     targetSessionId?: string;
     description?: string;
     payload?: Record<string, unknown>;

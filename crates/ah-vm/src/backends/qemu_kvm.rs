@@ -79,7 +79,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1889,15 +1889,26 @@ fn run_command_with_optional_timeout(
         return Err(VmError::Timeout);
     }
 
-    let mut child =
-        command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|error| {
-            VmError::SshFailed(format!("failed to execute SSH command: {error}"))
-        })?;
+    let (stdout_capture, stdout_file) = TempOutputCapture::create("stdout")?;
+    let (stderr_capture, stderr_file) = TempOutputCapture::create("stderr")?;
+    let mut child = command
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .map_err(|error| VmError::SshFailed(format!("failed to execute SSH command: {error}")))?;
     let started = Instant::now();
 
     loop {
         match child.try_wait().map_err(VmError::Io)? {
-            Some(_) => return child.wait_with_output().map_err(VmError::Io),
+            Some(status) => {
+                let stdout = stdout_capture.read()?;
+                let stderr = stderr_capture.read()?;
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             None if started.elapsed() >= timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1905,6 +1916,43 @@ fn run_command_with_optional_timeout(
             }
             None => thread::sleep(Duration::from_millis(50)),
         }
+    }
+}
+
+struct TempOutputCapture {
+    path: PathBuf,
+}
+
+impl TempOutputCapture {
+    fn create(stream: &str) -> Result<(Self, fs::File), VmError> {
+        let base = std::env::temp_dir();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        for attempt in 0..100u32 {
+            let path = base.join(format!(
+                "ah-vm-qemu-capture-{stream}-{}-{now}-{attempt}.log",
+                std::process::id()
+            ));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((Self { path }, file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(VmError::Io(error)),
+            }
+        }
+
+        Err(VmError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate temporary qemu command capture file",
+        )))
+    }
+
+    fn read(&self) -> Result<Vec<u8>, VmError> {
+        fs::read(&self.path).map_err(VmError::Io)
+    }
+}
+
+impl Drop for TempOutputCapture {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -3176,6 +3224,19 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(String::from_utf8_lossy(&output.stdout), "done");
+    }
+
+    #[test]
+    fn run_command_with_optional_timeout_handles_large_output_without_deadlock() {
+        let output = run_command_with_optional_timeout(
+            Command::new("sh").args(["-c", "yes x | head -c 1048576"]),
+            Some(Duration::from_secs(5)),
+        )
+        .expect("large-output command should complete before timeout");
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout.len(), 1_048_576);
+        assert!(output.stderr.is_empty());
     }
 
     #[test]
