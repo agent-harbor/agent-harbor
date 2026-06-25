@@ -792,11 +792,14 @@ impl EnrolledExecutor {
     /// # Security
     ///
     /// The caller MUST validate the Hello message's tenant_id against the
-    /// connection's SPIFFE certificate or enrollment token before calling this.
-    fn from_hello(hello: &Hello, connection: quinn::Connection) -> Self {
+    /// connection's SPIFFE certificate or enrollment token before calling
+    /// this, and MUST have bound `hello.executor_id` to the verified SVID
+    /// `vm_id`. `authoritative_tenant_id` is the server-side authoritative
+    /// tenant (NOT the cleartext Hello claim) — it is what gets stored.
+    fn from_hello(hello: &Hello, authoritative_tenant_id: &str, connection: quinn::Connection) -> Self {
         Self {
             executor_id: hello.executor_id.clone(),
-            tenant_id: hello.authz_context.tenant_id.clone(),
+            tenant_id: authoritative_tenant_id.to_string(),
             connection,
             resources: hello.resources.clone(),
             labels: hello.labels.clone(),
@@ -881,9 +884,9 @@ impl ExecutorRegistry {
 
     /// List all executor IDs currently enrolled.
     ///
-    /// Available for future use in fleet inventory queries and command dispatch.
-    #[allow(dead_code)]
-    async fn list_ids(&self) -> Vec<String> {
+    /// Available for fleet inventory queries, command dispatch, and
+    /// integration tests asserting registration outcomes.
+    pub async fn list_ids(&self) -> Vec<String> {
         let executors = self.executors.read().await;
         executors.keys().cloned().collect()
     }
@@ -1018,7 +1021,13 @@ impl PeerPolicyClientVerifier {
 
 impl ClientCertVerifier for PeerPolicyClientVerifier {
     fn offer_client_auth(&self) -> bool {
-        self.inner.offer_client_auth()
+        // Force the server to REQUEST a client certificate (CertificateRequest)
+        // regardless of what the inner webpki verifier would offer. Combined with
+        // `client_auth_mandatory() == true`, this makes the QUIC mTLS handshake
+        // REJECT a client that presents no certificate — so an anonymous executor
+        // connection is refused at the handshake (defense-in-depth with the
+        // app-layer SVID-SAN binding in `executor_identity_from_peer_cert`).
+        true
     }
 
     fn client_auth_mandatory(&self) -> bool {
@@ -2999,6 +3008,117 @@ pub(crate) fn gateway_node_id() -> String {
     })
 }
 
+/// Authoritative executor identity proven by the peer's verified mTLS
+/// end-entity (SVID) certificate.
+///
+/// This is the security anchor for executor enrollment: the values here
+/// come from the SPIFFE URI SAN of a certificate whose chain has ALREADY
+/// been verified against the AH CA by the QUIC mTLS handshake (see
+/// [`build_quic_server_config`] / [`PeerPolicyClientVerifier`]). The
+/// `Hello` message is therefore treated only as an *authenticated hint*:
+/// any field that grants authority (the executor identity, the tenant)
+/// must be cross-checked against this struct, never trusted from the
+/// cleartext Hello alone.
+#[derive(Debug, Clone)]
+pub struct ExecutorCertIdentity {
+    /// The SPIFFE `vm_id` — the trailing path segment of the SVID URI
+    /// SAN (`spiffe://<trust-domain>/ah/executor/<vm_id>`). By the LR2
+    /// convention `vm_id == executor_id`, so this is the value the
+    /// `Hello.executor_id` claim MUST equal.
+    pub vm_id: String,
+    /// SPIFFE trust domain (URI authority component). The tenant the
+    /// connection is authorized for must be governed by this trust
+    /// domain.
+    pub trust_domain: String,
+    /// Full SPIFFE ID URI, retained for logging / diagnostics.
+    pub spiffe_id: String,
+}
+
+/// Extract the executor's authoritative identity from the verified peer
+/// (client) certificate of a QUIC connection.
+///
+/// Fails closed: returns `Err` when there is no verified peer cert, when
+/// the cert cannot be parsed, when it carries no SPIFFE (`spiffe://…`)
+/// URI SAN, or when that SAN is malformed (missing trust domain or
+/// `vm_id`). The chain itself is already verified to the AH CA by the
+/// mTLS handshake before this code runs — this helper only *reads* the
+/// already-trusted identity out of the leaf.
+///
+/// The quinn API surface used: `connection.peer_identity()` returns a
+/// `Box<dyn Any>` that, for the rustls backend, downcasts to
+/// `Vec<CertificateDer>` (the peer's verified cert chain, leaf first).
+fn executor_identity_from_peer_cert(
+    connection: &quinn::Connection,
+) -> Result<ExecutorCertIdentity> {
+    use x509_parser::extensions::GeneralName;
+    use x509_parser::prelude::FromDer;
+
+    let identity = connection
+        .peer_identity()
+        .context("no verified peer certificate on QUIC connection (client mTLS cert required)")?;
+    let certs = identity
+        .downcast_ref::<Vec<CertificateDer<'static>>>()
+        .context("peer identity is not an X.509 certificate chain")?;
+    let leaf = certs
+        .first()
+        .context("verified peer certificate chain is empty")?;
+
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(leaf.as_ref())
+        .map_err(|e| anyhow::anyhow!("failed to parse peer end-entity certificate: {e}"))?;
+
+    let san = cert
+        .subject_alternative_name()
+        .map_err(|e| anyhow::anyhow!("failed to parse peer certificate SAN extension: {e}"))?
+        .context("peer certificate has no Subject Alternative Name extension")?;
+
+    // Find the SPIFFE URI SAN.
+    let spiffe_id = san
+        .value
+        .general_names
+        .iter()
+        .filter_map(|gn| match gn {
+            GeneralName::URI(uri) => Some(uri.to_string()),
+            _ => None,
+        })
+        .find(|uri: &String| uri.starts_with("spiffe://"))
+        .context("peer certificate has no spiffe:// URI SAN")?;
+
+    let (trust_domain, vm_id) = parse_executor_spiffe_id(&spiffe_id)?;
+    Ok(ExecutorCertIdentity {
+        vm_id,
+        trust_domain,
+        spiffe_id,
+    })
+}
+
+/// Parse a SPIFFE ID URI into `(trust_domain, vm_id)`.
+///
+/// The executor SVID SAN format issued at enrollment is
+/// `spiffe://<trust-domain>/ah/executor/<vm_id>` (see
+/// `ah_rest_server::enrollment::EnrollmentService::spiffe_id_for_vm`).
+/// The trust domain is the URI authority; the `vm_id` (== executor_id by
+/// the LR2 convention) is the trailing path segment. Returns `Err` on a
+/// missing authority or an empty/missing final path segment.
+fn parse_executor_spiffe_id(spiffe_id: &str) -> Result<(String, String)> {
+    let rest = spiffe_id
+        .strip_prefix("spiffe://")
+        .context("SPIFFE ID does not start with spiffe://")?;
+    let mut parts = rest.splitn(2, '/');
+    let trust_domain = parts.next().filter(|s| !s.is_empty()).with_context(|| {
+        format!("SPIFFE ID '{spiffe_id}' has no trust-domain authority component")
+    })?;
+    let path = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("SPIFFE ID '{spiffe_id}' has no path component"))?;
+    let vm_id = path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("SPIFFE ID '{spiffe_id}' has an empty trailing path segment"))?;
+    Ok((trust_domain.to_string(), vm_id.to_string()))
+}
+
 /// Handle a single executor QUIC connection.
 ///
 /// This function implements the executor enrollment protocol:
@@ -3017,8 +3137,12 @@ pub(crate) fn gateway_node_id() -> String {
 ///
 /// # Security
 ///
-/// The Hello message's tenant_id is validated against the expected tenant.
-/// In production, this should also validate against SPIFFE certificates.
+/// The executor's identity is derived from the verified mTLS client
+/// (SVID) certificate via [`executor_identity_from_peer_cert`], NOT from
+/// the cleartext `Hello`. The `Hello.executor_id` claim is rejected
+/// unless it matches the cert-derived `vm_id`, defeating cross-executor
+/// impersonation (a holder of any valid SVID claiming a victim's
+/// executor_id). The tenant is validated as an additional guard.
 pub async fn handle_executor_connection(
     connection: quinn::Connection,
     registry: ExecutorRegistry,
@@ -3053,7 +3177,59 @@ pub async fn handle_executor_connection(
         }
     };
 
-    // Validate tenant_id
+    // SECURITY (executor-impersonation defense): the authoritative
+    // executor identity is the SPIFFE `vm_id` in the verified mTLS client
+    // (SVID) cert — NOT the cleartext `Hello.executor_id`. The mTLS
+    // handshake (see `build_quic_server_config`) already verified the
+    // cert chain to the AH CA and enforced the SAN allowlist; here we
+    // bind the *specific* claimed identity to the cert so a holder of
+    // any valid in-tenant SVID cannot register under a victim's
+    // executor_id. Fail closed: no/invalid cert, absent/malformed SAN,
+    // or a mismatch all reject the connection before it touches the
+    // ExecutorRegistry / presence registry / feature store.
+    let cert_identity = match executor_identity_from_peer_cert(&connection) {
+        Ok(identity) => identity,
+        Err(err) => {
+            warn!(
+                remote = %remote_addr,
+                claimed_executor_id = %hello_data.executor_id,
+                error = %format!("{err:#}"),
+                "rejecting executor connection: could not establish identity from verified peer SVID cert"
+            );
+            bail!("executor SVID identity required: {err:#}");
+        }
+    };
+
+    if cert_identity.vm_id != hello_data.executor_id {
+        warn!(
+            remote = %remote_addr,
+            claimed_executor_id = %hello_data.executor_id,
+            cert_vm_id = %cert_identity.vm_id,
+            cert_spiffe_id = %cert_identity.spiffe_id,
+            "rejecting executor connection: Hello.executor_id does not match verified SVID identity (impersonation attempt)"
+        );
+        // Mirror the existing rejection shape so the executor sees a NACK.
+        let nack = HelloAck {
+            tenant_id: hello_data.authz_context.tenant_id.clone(),
+            authorized: false,
+            message: Some(format!(
+                "executor_id '{}' does not match verified SVID identity '{}'",
+                hello_data.executor_id, cert_identity.vm_id
+            )),
+            authorized_at: Utc::now(),
+        };
+        let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+        bail!(
+            "executor impersonation rejected: Hello.executor_id '{}' != SVID vm_id '{}'",
+            hello_data.executor_id,
+            cert_identity.vm_id
+        );
+    }
+
+    // Validate tenant_id (additional guard; the cert SAN is the primary
+    // authority for *identity*, while the expected-tenant check binds the
+    // connection to the fleet's tenant). The cert's trust domain governs
+    // the tenant namespace.
     if let Err(err) = hello_data.validate_tenant(expected_tenant_id) {
         warn!(
             remote = %remote_addr,
@@ -3072,8 +3248,10 @@ pub async fn handle_executor_connection(
         bail!("tenant validation failed: {}", err);
     }
 
-    // Create enrolled executor entry
-    let executor = EnrolledExecutor::from_hello(&hello_data, connection.clone());
+    // Create enrolled executor entry. The tenant stored is the
+    // server-side authoritative value, never the cleartext Hello claim.
+    let executor =
+        EnrolledExecutor::from_hello(&hello_data, expected_tenant_id, connection.clone());
     let executor_id = executor.executor_id.clone();
 
     info!(
@@ -4731,6 +4909,38 @@ mod tests {
         assert_eq!(hello.resources.get("memory"), Some(&"32G".to_string()));
         assert_eq!(hello.labels.get("region"), Some(&"us-west-2".to_string()));
         assert_eq!(hello.labels.get("os"), Some(&"linux".to_string()));
+    }
+
+    #[test]
+    fn test_parse_executor_spiffe_id_production_format() {
+        // The enrollment service issues SVIDs of the form
+        // `spiffe://<trust-domain>/ah/executor/<vm_id>`.
+        let (td, vm) =
+            parse_executor_spiffe_id("spiffe://ah.local/ah/executor/vm-42").expect("parse");
+        assert_eq!(td, "ah.local");
+        assert_eq!(vm, "vm-42");
+    }
+
+    #[test]
+    fn test_parse_executor_spiffe_id_trailing_segment_is_vm_id() {
+        // The vm_id is always the trailing path segment regardless of the
+        // intermediate workload path (e.g. test harnesses use /ah/agent/).
+        let (td, vm) =
+            parse_executor_spiffe_id("spiffe://example.org/ah/agent/executor-1").expect("parse");
+        assert_eq!(td, "example.org");
+        assert_eq!(vm, "executor-1");
+    }
+
+    #[test]
+    fn test_parse_executor_spiffe_id_rejects_malformed() {
+        // Missing scheme.
+        assert!(parse_executor_spiffe_id("https://ah.local/ah/executor/vm-1").is_err());
+        // Missing path component.
+        assert!(parse_executor_spiffe_id("spiffe://ah.local").is_err());
+        // Empty trust domain.
+        assert!(parse_executor_spiffe_id("spiffe:///ah/executor/vm-1").is_err());
+        // Empty trailing segment.
+        assert!(parse_executor_spiffe_id("spiffe://ah.local/ah/executor/").is_err());
     }
 
     #[test]

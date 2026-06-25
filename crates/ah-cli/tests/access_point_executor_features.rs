@@ -62,19 +62,144 @@ use ah_connectivity::install_default_crypto_provider;
 use ah_domain_types::executor_features::{
     FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope, feature_set_hash,
 };
+use ah_identity_provider::{PeerPolicy, TlsMaterials};
 use ah_local_db::{Database, ExecutorFeaturesStore, PoolConfig};
 use ah_rest_server::executor_routing::StaticExecutorRouter;
 use anyhow::{Context, Result};
 use quinn::{ClientConfig, Endpoint, ServerConfig};
-use rcgen::generate_simple_self_signed;
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+};
+use rustls::DistinguishedName as RustlsDistinguishedName;
 use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::timeout;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 const TEST_TENANT_ID: &str = "00000000-0000-0000-0000-000000000000";
+/// Trust domain the test SVIDs are issued under. Mirrors the production
+/// `spiffe://<trust-domain>/ah/executor/<vm_id>` SAN shape so the
+/// access-point's cert→executor_id binding sees the real format.
+const TEST_TRUST_DOMAIN: &str = "ah.local";
+
+fn executor_spiffe_id(vm_id: &str) -> String {
+    format!("spiffe://{TEST_TRUST_DOMAIN}/ah/executor/{vm_id}")
+}
+
+/// Minimal in-test CA used to mint the access-point server SVID and the
+/// executor client SVIDs presented over mTLS.
+struct TestCa {
+    cert: Arc<Certificate>,
+    key: Arc<KeyPair>,
+}
+
+fn generate_test_ca() -> TestCa {
+    let mut params =
+        CertificateParams::new(Vec::<String>::new()).expect("create CA certificate params");
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, "AH Executor Test CA");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let key = KeyPair::generate().expect("generate CA key");
+    let cert = params.self_signed(&key).expect("self-sign CA");
+    TestCa {
+        cert: Arc::new(cert),
+        key: Arc::new(key),
+    }
+}
+
+/// Issue a leaf SVID chained to `ca`. `client` selects clientAuth vs
+/// serverAuth extended key usage. Returns `(cert_der, key_der)`.
+fn issue_spiffe_leaf(
+    ca: &TestCa,
+    spiffe_id: &str,
+    dns_names: &[&str],
+    client: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut params =
+        CertificateParams::new(dns_names.iter().map(|d| d.to_string()).collect::<Vec<_>>())
+            .expect("leaf params");
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    params.extended_key_usages = vec![if client {
+        ExtendedKeyUsagePurpose::ClientAuth
+    } else {
+        ExtendedKeyUsagePurpose::ServerAuth
+    }];
+    params
+        .subject_alt_names
+        .push(SanType::URI(spiffe_id.to_string().try_into().expect("spiffe URI SAN")));
+    let leaf_key = KeyPair::generate().expect("generate leaf key");
+    let cert = params.signed_by(&leaf_key, &ca.cert, &ca.key).expect("sign leaf");
+    (cert.der().to_vec(), leaf_key.serialize_der())
+}
+
+/// mTLS client-cert verifier mirroring the production
+/// `PeerPolicyClientVerifier`: chain verification against the CA roots
+/// plus a SAN-allowlist peer policy. This is what makes the QUIC server
+/// REQUIRE + VERIFY the executor's client cert.
+#[derive(Debug)]
+struct TestPeerPolicyClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    policy: PeerPolicy,
+}
+
+impl ClientCertVerifier for TestPeerPolicyClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+    fn root_hint_subjects(&self) -> &[RustlsDistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        self.inner.verify_client_cert(end_entity, intermediates, now)?;
+        self.policy
+            .validate_peer_cert(end_entity.as_ref())
+            .map_err(|err| RustlsError::General(err.to_string()))?;
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
 
 async fn fresh_db() -> (Database, TempDir) {
     let dir = tempfile::tempdir().expect("create tempdir");
@@ -86,31 +211,70 @@ async fn fresh_db() -> (Database, TempDir) {
     (db, dir)
 }
 
-fn gen_test_server_config() -> (ServerConfig, CertificateDer<'static>) {
+/// Build an mTLS QUIC server config that REQUIRES + VERIFIES the
+/// executor's client cert chain against `ca`, then enforces the executor
+/// SPIFFE-prefix allowlist — matching the production
+/// `build_quic_server_config`.
+fn gen_test_server_config(ca: &TestCa) -> ServerConfig {
     install_default_crypto_provider();
-    let rcgen::CertifiedKey { cert, key_pair } =
-        generate_simple_self_signed(vec!["test.fleet".into()]).expect("self-signed cert");
-    let cert_der: CertificateDer<'static> = cert.der().clone();
-    let key_der = key_pair.serialize_der();
-    let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+    let (server_cert_der, server_key_der) = issue_spiffe_leaf(
+        ca,
+        &format!("spiffe://{TEST_TRUST_DOMAIN}/ah/access-point"),
+        &["localhost", "test.fleet"],
+        false,
+    );
+
+    let mut ca_roots = RootCertStore::empty();
+    ca_roots.add(ca.cert.der().clone()).expect("add CA to server roots");
+
+    let policy = PeerPolicy::SanAllowlist {
+        allowed_dns: Vec::new(),
+        allowed_uris: vec![format!("spiffe://{TEST_TRUST_DOMAIN}/ah/executor/*")],
+    };
+    let materials = TlsMaterials {
+        cert_chain: vec![CertificateDer::from(server_cert_der)],
+        key: PrivateKeyDer::try_from(server_key_der).expect("server key DER"),
+        ca_roots,
+        peer_policy: policy.clone(),
+    };
+
+    let roots = Arc::new(materials.ca_roots.clone());
+    let base_verifier =
+        WebPkiClientVerifier::builder(roots).build().expect("build client cert verifier");
+    let verifier = Arc::new(TestPeerPolicyClientVerifier {
+        inner: base_verifier,
+        policy,
+    });
     let mut crypto = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], priv_key)
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(materials.cert_chain.clone(), materials.key.clone_key())
         .expect("server tls config");
     crypto.alpn_protocols = vec![b"hq-29".to_vec()];
-    let server_config = ServerConfig::with_crypto(Arc::new(
+    ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("quic server config"),
-    ));
-    (server_config, cert_der)
+    ))
 }
 
-fn gen_test_client_config(server_cert: CertificateDer<'static>) -> ClientConfig {
+/// Build a QUIC client config that trusts `ca` for the server cert and
+/// presents `(client_cert_der, client_key_der)` as the executor's mTLS
+/// client SVID. Passing an empty `client_cert_der` produces a client
+/// that presents NO cert (used by the no-cert rejection test).
+fn gen_test_client_config(
+    ca: &TestCa,
+    client_cert_der: Vec<u8>,
+    client_key_der: Vec<u8>,
+) -> ClientConfig {
     install_default_crypto_provider();
     let mut roots = RootCertStore::empty();
-    roots.add(server_cert).expect("add server cert");
-    let mut crypto = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    roots.add(ca.cert.der().clone()).expect("add CA to client roots");
+    let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+    let mut crypto = if client_cert_der.is_empty() {
+        builder.with_no_client_auth()
+    } else {
+        let chain = vec![CertificateDer::from(client_cert_der)];
+        let key = PrivateKeyDer::try_from(client_key_der).expect("client key DER");
+        builder.with_client_auth_cert(chain, key).expect("client auth cert")
+    };
     crypto.alpn_protocols = vec![b"hq-29".to_vec()];
     let client_crypto =
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("quic client config");
@@ -159,37 +323,41 @@ fn descriptor(name: &str, version: &str, health: FeatureHealth) -> FeatureDescri
 }
 
 /// Spawn the access-point side of `handle_executor_connection` against
-/// a freshly-bound QUIC endpoint.
+/// a freshly-bound mTLS QUIC endpoint anchored to `ca`. Returns the
+/// listen address, the handler task, and the shared `ExecutorRegistry`
+/// so tests can assert whether an executor was actually registered.
 async fn spawn_access_point_handler(
+    ca: &TestCa,
     database: Arc<Database>,
     expected_tenant_id: String,
 ) -> Result<(
     SocketAddr,
     tokio::task::JoinHandle<Result<()>>,
-    ClientConfig,
+    ExecutorRegistry,
 )> {
-    spawn_access_point_handler_with_router(database, expected_tenant_id, None).await
+    spawn_access_point_handler_with_router(ca, database, expected_tenant_id, None).await
 }
 
 /// SC22 D1: variant that injects an optional shared
 /// [`StaticExecutorRouter`] so the test can register a route before
 /// `Hello` arrives and assert it is dropped on disconnect.
 async fn spawn_access_point_handler_with_router(
+    ca: &TestCa,
     database: Arc<Database>,
     expected_tenant_id: String,
     router: Option<Arc<StaticExecutorRouter>>,
 ) -> Result<(
     SocketAddr,
     tokio::task::JoinHandle<Result<()>>,
-    ClientConfig,
+    ExecutorRegistry,
 )> {
-    let (server_config, cert_der) = gen_test_server_config();
+    let server_config = gen_test_server_config(ca);
     let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
     let endpoint = Endpoint::server(server_config, listen_addr)?;
     let local_addr = endpoint.local_addr()?;
-    let client_config = gen_test_client_config(cert_der);
 
     let registry = ExecutorRegistry::new();
+    let registry_for_task = registry.clone();
     let inventory = Arc::new(RwLock::new(inventory_snapshot("test-fleet", &Vec::new())));
 
     let handle = tokio::spawn(async move {
@@ -197,7 +365,7 @@ async fn spawn_access_point_handler_with_router(
         let connection = connecting.await.context("complete handshake")?;
         handle_executor_connection(
             connection,
-            registry,
+            registry_for_task,
             None,
             inventory,
             &expected_tenant_id,
@@ -207,18 +375,32 @@ async fn spawn_access_point_handler_with_router(
         .await
     });
 
-    Ok((local_addr, handle, client_config))
+    Ok((local_addr, handle, registry))
 }
 
+/// Connect to the access point presenting the given client config.
+/// Returns the connection plus an opened bidirectional control stream.
 async fn connect_executor(
     server_addr: SocketAddr,
     client_config: ClientConfig,
 ) -> Result<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
     let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
     endpoint.set_default_client_config(client_config);
-    let connection = endpoint.connect(server_addr, "test.fleet")?.await?;
+    let connection = endpoint.connect(server_addr, "localhost")?.await?;
     let (send, recv) = connection.open_bi().await?;
     Ok((connection, send, recv))
+}
+
+/// Connect presenting a client SVID minted for `vm_id` (the executor
+/// identity bound into the SVID SAN).
+async fn connect_executor_as(
+    ca: &TestCa,
+    server_addr: SocketAddr,
+    vm_id: &str,
+) -> Result<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
+    let (cert_der, key_der) = issue_spiffe_leaf(ca, &executor_spiffe_id(vm_id), &[], true);
+    let client_config = gen_test_client_config(ca, cert_der, key_der);
+    connect_executor(server_addr, client_config).await
 }
 
 fn sample_features() -> Vec<FeatureDescriptor> {
@@ -237,9 +419,10 @@ fn sample_features() -> Vec<FeatureDescriptor> {
 async fn hello_features_persisted_and_cleared_via_access_point() {
     let (db, _dir) = fresh_db().await;
     let db = Arc::new(db);
+    let ca = generate_test_ca();
 
-    let (server_addr, ap_handle, client_config) =
-        spawn_access_point_handler(db.clone(), TEST_TENANT_ID.to_string())
+    let (server_addr, ap_handle, _registry) =
+        spawn_access_point_handler(&ca, db.clone(), TEST_TENANT_ID.to_string())
             .await
             .expect("spawn access-point handler");
 
@@ -249,8 +432,10 @@ async fn hello_features_persisted_and_cleared_via_access_point() {
         Hello::new("executor-1", AuthzContext::new(TEST_TENANT_ID)).with_features(features.clone());
     assert_eq!(hello.feature_set_hash, advertised_hash);
 
+    // The client presents a real SVID whose SAN vm_id == "executor-1",
+    // so the access-point's cert→executor_id binding accepts the Hello.
     let (connection, mut send, mut recv) =
-        connect_executor(server_addr, client_config).await.expect("connect executor");
+        connect_executor_as(&ca, server_addr, "executor-1").await.expect("connect executor");
     write_one_message(&mut send, &ControlMessage::Hello(hello))
         .await
         .expect("send Hello");
@@ -385,6 +570,7 @@ async fn router_route_is_forgotten_when_executor_disconnects() {
 
     let (db, _dir) = fresh_db().await;
     let db = Arc::new(db);
+    let ca = generate_test_ca();
     let router = Arc::new(StaticExecutorRouter::new());
 
     // 2. Pre-register a session route that points at the executor the
@@ -402,7 +588,8 @@ async fn router_route_is_forgotten_when_executor_disconnects() {
     );
 
     // 3. Spawn the handler with the SAME router clone.
-    let (server_addr, ap_handle, client_config) = spawn_access_point_handler_with_router(
+    let (server_addr, ap_handle, _registry) = spawn_access_point_handler_with_router(
+        &ca,
         db.clone(),
         TEST_TENANT_ID.to_string(),
         Some(router.clone()),
@@ -410,10 +597,11 @@ async fn router_route_is_forgotten_when_executor_disconnects() {
     .await
     .expect("spawn access-point handler");
 
-    // 4. Send a Hello as the matching executor_id.
+    // 4. Send a Hello as the matching executor_id, presenting an SVID
+    // whose SAN vm_id == "executor-disc-1".
     let hello = Hello::new("executor-disc-1", AuthzContext::new(TEST_TENANT_ID));
     let (connection, mut send, mut recv) =
-        connect_executor(server_addr, client_config).await.expect("connect executor");
+        connect_executor_as(&ca, server_addr, "executor-disc-1").await.expect("connect executor");
     write_one_message(&mut send, &ControlMessage::Hello(hello))
         .await
         .expect("send Hello");
@@ -448,4 +636,170 @@ async fn router_route_is_forgotten_when_executor_disconnects() {
         router.route_session("session-routed-by-test").await.is_none(),
         "route should be dropped after the executor disconnected"
     );
+}
+
+// =============================================================================
+// Executor-impersonation defense (SVID SAN ↔ Hello.executor_id binding)
+// =============================================================================
+
+/// Positive path: a Hello whose `executor_id` MATCHES the presented SVID
+/// SAN `vm_id` is accepted, authorized, and registered in the
+/// `ExecutorRegistry`.
+#[tokio::test]
+async fn hello_matching_svid_identity_is_accepted_and_registered() {
+    let (db, _dir) = fresh_db().await;
+    let db = Arc::new(db);
+    let ca = generate_test_ca();
+
+    let (server_addr, ap_handle, registry) =
+        spawn_access_point_handler(&ca, db.clone(), TEST_TENANT_ID.to_string())
+            .await
+            .expect("spawn access-point handler");
+
+    // SVID vm_id == Hello.executor_id == "vm-legit".
+    let hello = Hello::new("vm-legit", AuthzContext::new(TEST_TENANT_ID));
+    let (connection, mut send, mut recv) =
+        connect_executor_as(&ca, server_addr, "vm-legit").await.expect("connect executor");
+    write_one_message(&mut send, &ControlMessage::Hello(hello))
+        .await
+        .expect("send Hello");
+
+    let ack = timeout(TEST_TIMEOUT, read_one_message(&mut recv))
+        .await
+        .expect("HelloAck timeout")
+        .expect("read HelloAck");
+    match ack {
+        ControlMessage::HelloAck(a) => {
+            assert!(a.authorized, "matching SVID identity must be authorized");
+            assert_eq!(a.tenant_id, TEST_TENANT_ID);
+        }
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+
+    // The executor must be registered (poll briefly: registration
+    // happens right after HelloAck, before the one-shot recv EOF tears
+    // the connection down and prunes it).
+    let mut registered = false;
+    for _ in 0..200 {
+        if registry.list_ids().await.iter().any(|id| id == "vm-legit") {
+            registered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        registered,
+        "executor with matching SVID identity must be added to the registry"
+    );
+
+    drop(send);
+    drop(recv);
+    connection.close(0u32.into(), b"test done");
+    drop(connection);
+    let _ = timeout(TEST_TIMEOUT, ap_handle).await;
+}
+
+/// Negative path (impersonation): a Hello whose `executor_id` does NOT
+/// match the presented SVID SAN `vm_id` is REJECTED — the handler errors
+/// out and the victim's id is never registered, even though the SVID is
+/// valid and in the expected tenant.
+#[tokio::test]
+async fn hello_mismatched_svid_identity_is_rejected_not_registered() {
+    let (db, _dir) = fresh_db().await;
+    let db = Arc::new(db);
+    let ca = generate_test_ca();
+
+    let (server_addr, ap_handle, registry) =
+        spawn_access_point_handler(&ca, db.clone(), TEST_TENANT_ID.to_string())
+            .await
+            .expect("spawn access-point handler");
+
+    // Attacker holds a VALID SVID for "vm-attacker" (passes the mTLS
+    // chain + SAN-prefix allowlist) but claims the victim's id in Hello.
+    let hello = Hello::new("vm-victim", AuthzContext::new(TEST_TENANT_ID));
+    let (connection, mut send, mut recv) =
+        connect_executor_as(&ca, server_addr, "vm-attacker").await.expect("connect executor");
+    write_one_message(&mut send, &ControlMessage::Hello(hello))
+        .await
+        .expect("send Hello");
+
+    // The handler may either NACK or simply drop; in all cases it must
+    // NOT register the victim's id. Best-effort read of any NACK.
+    if let Ok(Ok(ControlMessage::HelloAck(a))) =
+        timeout(Duration::from_secs(2), read_one_message(&mut recv)).await
+    {
+        assert!(
+            !a.authorized,
+            "impersonation HelloAck (if any) must be unauthorized"
+        );
+    }
+
+    // The handler task must terminate with an error (rejection).
+    let task_result = timeout(TEST_TIMEOUT, ap_handle)
+        .await
+        .expect("AP handler timeout")
+        .expect("AP handler task panicked");
+    assert!(
+        task_result.is_err(),
+        "impersonation attempt must cause handle_executor_connection to fail"
+    );
+
+    // Neither the claimed victim id nor the attacker's real id may be
+    // registered.
+    let ids = registry.list_ids().await;
+    assert!(
+        !ids.iter().any(|id| id == "vm-victim"),
+        "victim id must never be registered via impersonation (registry: {ids:?})"
+    );
+    assert!(
+        !ids.iter().any(|id| id == "vm-attacker"),
+        "attacker id must not be registered either (registry: {ids:?})"
+    );
+
+    drop(send);
+    drop(recv);
+    connection.close(0u32.into(), b"test done");
+    drop(connection);
+}
+
+/// Fail-closed: a client presenting NO client certificate cannot
+/// complete the mTLS handshake (the server requires + verifies the
+/// client cert chain), so it never reaches `handle_executor_connection`
+/// and nothing is registered.
+#[tokio::test]
+async fn connection_without_client_cert_is_rejected() {
+    let (db, _dir) = fresh_db().await;
+    let db = Arc::new(db);
+    let ca = generate_test_ca();
+
+    let (server_addr, ap_handle, registry) =
+        spawn_access_point_handler(&ca, db.clone(), TEST_TENANT_ID.to_string())
+            .await
+            .expect("spawn access-point handler");
+
+    // No client cert presented. With `offer_client_auth()` + `client_auth_mandatory()`
+    // both true, the mandatory mTLS handshake should refuse this outright; if QUIC
+    // handshake timing nevertheless lets the connection form, the app-layer SVID-SAN
+    // binding (`executor_identity_from_peer_cert` -> Err -> bail) still refuses it.
+    // The load-bearing SECURITY property either way: NO executor is registered.
+    let client_config = gen_test_client_config(&ca, Vec::new(), Vec::new());
+    if let Ok((connection, mut send, mut recv)) =
+        connect_executor(server_addr, client_config).await
+    {
+        // Handshake formed despite no cert: drive the handler and confirm it
+        // refuses (no verifiable SVID identity), registering nothing.
+        let hello = Hello::new("vm-nocert", AuthzContext::new(TEST_TENANT_ID));
+        let _ = write_one_message(&mut send, &ControlMessage::Hello(hello)).await;
+        let _ = timeout(Duration::from_secs(2), read_one_message(&mut recv)).await;
+        connection.close(0u32.into(), b"test done");
+    }
+
+    // Give the server a brief moment to (not) register, then assert the property.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let ids = registry.list_ids().await;
+    assert!(
+        ids.is_empty(),
+        "a connection without a valid SVID client cert must register no executor (registry: {ids:?})"
+    );
+    ap_handle.abort();
 }
