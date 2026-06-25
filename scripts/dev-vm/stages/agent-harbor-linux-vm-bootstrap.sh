@@ -128,6 +128,53 @@ UNIT
   fi
 }
 
+ah_linux_vm_install_agentfs_daemon_systemd_override() {
+  if [[ "$BASE_FLAVOR" != "nixos" ]]; then
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1 || [[ ! -d /run/systemd/system ]]; then
+    return 0
+  fi
+  if ! ah_project_can_sudo; then
+    echo "WARN: sudo unavailable; cannot repair agentfs-daemon.service" >&2
+    return 0
+  fi
+
+  local daemon_source="${AH_HOST_AGENTFS_DAEMON_BINARY:-/tmp/ah-vm-build/host-agentfs-daemon}"
+  if [[ ! -x "$daemon_source" && -x "$SOURCE_ROOT/target/debug/agentfs-daemon" ]]; then
+    daemon_source="$SOURCE_ROOT/target/debug/agentfs-daemon"
+  fi
+
+  if [[ ! -x "$daemon_source" ]]; then
+    echo ">>> building agentfs-daemon for in-VM service repair" >&2
+    ah_project_run_devshell_command cargo build -p agentfs-daemon --locked
+    daemon_source="$PROJECT_ROOT/target/debug/agentfs-daemon"
+  fi
+
+  if [[ ! -x "$daemon_source" ]]; then
+    echo "FAIL: agentfs-daemon binary unavailable after build at '$daemon_source'" >&2
+    return 6
+  fi
+
+  echo ">>> installing agentfs-daemon from $daemon_source" >&2
+  sudo -n install -d -m 0755 /usr/local/bin
+  sudo -n install -m 0755 "$daemon_source" /usr/local/bin/agentfs-daemon
+  sudo -n install -d -m 0750 /var/lib/agentfs-daemon /var/lib/agentfs-daemon/backstore
+  sudo -n install -d -m 0755 /etc/systemd/system/agentfs-daemon.service.d
+  sudo -n tee /etc/systemd/system/agentfs-daemon.service.d/10-local-agentfs-daemon.conf >/dev/null <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/agentfs-daemon /var/lib/agentfs-daemon/agentfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentfs-daemon/backstore
+UNIT
+
+  sudo -n systemctl daemon-reload || true
+  sudo -n systemctl reset-failed agentfs-daemon.service || true
+  if systemctl is-enabled --quiet agentfs-daemon.service; then
+    sudo -n systemctl restart agentfs-daemon.service
+    sudo -n systemctl is-active --quiet agentfs-daemon.service
+  fi
+}
+
 if [[ "$PROJECT_ROOT" == "$SOURCE_ROOT" ]]; then
   echo "FAIL: Linux VM project build root must not be the mounted source root" >&2
   echo "      source/build root: $PROJECT_ROOT" >&2
@@ -189,6 +236,7 @@ if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
     ah_project_warm_nix_develop "$PROJECT_ROOT"
     ah_project_install_cached_devshell "$PROJECT_ROOT"
     ah_project_verify_cached_devshell_agent_clis
+    ah_linux_vm_install_agentfs_daemon_systemd_override
   else
     echo "FAIL: no flake.nix at $PROJECT_ROOT" >&2
     exit 5

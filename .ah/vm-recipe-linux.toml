@@ -70,6 +70,13 @@ mode = "0755"
 strip = true
 optional = true
 
+[[stage.host_file]]
+source = "target/debug/agentfs-daemon"
+dest = "/tmp/ah-vm-build/host-agentfs-daemon"
+mode = "0755"
+strip = true
+optional = true
+
 [output]
 tags = ["latest"]
 retention = { keep_count = 3 }

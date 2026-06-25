@@ -406,12 +406,32 @@ impl StartingPointProvider for VmStartingPointProvider {
                 snapshot_id,
                 provider_kind,
                 snapshot_meta,
-            } => SnapshotRef {
-                id: snapshot_id.clone(),
-                label: Some(starting_point.id.0.clone()),
-                provider: provider_kind.clone(),
-                meta: snapshot_meta.clone(),
-            },
+            } => {
+                match snapshot_meta.get("vm_id") {
+                    Some(vm_id) if vm_id == &self.vm_id => {}
+                    Some(vm_id) => {
+                        anyhow::bail!(
+                            "starting point {} belongs to VM '{}', not '{}'",
+                            starting_point.id,
+                            vm_id,
+                            self.vm_id
+                        );
+                    }
+                    None => {
+                        anyhow::bail!(
+                            "starting point {} is missing VM ownership metadata",
+                            starting_point.id
+                        );
+                    }
+                }
+
+                SnapshotRef {
+                    id: snapshot_id.clone(),
+                    label: Some(starting_point.id.0.clone()),
+                    provider: provider_kind.clone(),
+                    meta: snapshot_meta.clone(),
+                }
+            }
         };
         let ws = self
             .fs
@@ -450,5 +470,44 @@ mod tests {
                 assert_eq!(snapshot_meta.get("vm_id").unwrap(), "test-vm");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_workspace_rejects_starting_point_from_another_vm() {
+        let fs: Arc<dyn FsSnapshotProvider> = Arc::new(StubFsSnapshotProvider::new());
+        let owner = VmStartingPointProvider::with_stub_build_runner("owner-vm", fs.clone());
+        let attacker = VmStartingPointProvider::with_stub_build_runner("attacker-vm", fs);
+
+        let sp = owner.create_clean_clone("https://example/repo.git", "abc123").await.unwrap();
+        let err = attacker
+            .prepare_workspace(&sp, WorkingCopyMode::CowOverlay)
+            .await
+            .expect_err("cross-VM starting points must not be branchable");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("belongs to VM 'owner-vm', not 'attacker-vm'"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_workspace_rejects_starting_point_without_vm_metadata() {
+        let provider = build_provider();
+        let mut sp =
+            provider.create_clean_clone("https://example/repo.git", "abc123").await.unwrap();
+        let StorageBackend::FsSnapshot { snapshot_meta, .. } = &mut sp.storage;
+        snapshot_meta.remove("vm_id");
+
+        let err = provider
+            .prepare_workspace(&sp, WorkingCopyMode::CowOverlay)
+            .await
+            .expect_err("VM starting points must carry ownership metadata");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("is missing VM ownership metadata"),
+            "unexpected error: {message}"
+        );
     }
 }

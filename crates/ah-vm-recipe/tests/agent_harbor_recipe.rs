@@ -196,7 +196,17 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
                 && host_file.strip
                 && host_file.optional
         }),
-        "Linux VM recipe must inject only the stripped host-built ah binary"
+        "Linux VM recipe must inject a stripped host-built ah binary without copying target/"
+    );
+    assert!(
+        stage.host_files.iter().any(|host_file| {
+            host_file.source == "target/debug/agentfs-daemon"
+                && host_file.dest == "/tmp/ah-vm-build/host-agentfs-daemon"
+                && host_file.strip
+                && host_file.optional
+        }),
+        "Linux VM recipe must optionally inject a stripped host-built agentfs-daemon \
+         so stale Layer-2 systemd units can be repaired without rebuilding the base image"
     );
     assert_eq!(
         stage.env.0.get("AH_NIX_DEVSHELL").map(String::as_str),
@@ -248,11 +258,14 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert!(
         script.contains("ah_linux_vm_install_local_ah_systemd_overrides")
+            && script.contains("ah_linux_vm_install_agentfs_daemon_systemd_override")
             && script.contains("/etc/systemd/system.control")
             && script.contains("/etc/systemd/system")
             && script.contains("/run/systemd/system")
             && script.contains("$override_root/ah-bootstrap-from-carrier.service.d")
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
+            && script.contains("/etc/systemd/system/agentfs-daemon.service.d")
+            && script.contains("ExecStart=/usr/local/bin/agentfs-daemon")
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier")
