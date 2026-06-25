@@ -6,12 +6,16 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use bytes::Bytes;
+use ah_config_types::secret_shielding::{SecretShieldMode, SecretShieldingConfig, SecretSource};
 use llm_api_proxy::{
     mitm::{
         GeneratedCa, GeneratedServerCertificate, MitmRoute, TlsMitmConfig, TlsMitmProxy,
         generate_ca, issue_server_certificate, write_ca_to_dir,
     },
     notification_socket::ExpectedEventRequest,
+    request_shield::RequestShielder,
+    response_rehydrate::ResponseRehydrator,
+    secret_shielding::ResolvedSecrets,
 };
 use tempfile::tempdir;
 use tokio::{
@@ -72,6 +76,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
         request_shielder: None,
+        response_rehydrator: None,
         shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
@@ -188,6 +193,7 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
         request_shielder: None,
+        response_rehydrator: None,
         shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
@@ -315,6 +321,7 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         capture_tx: Some(capture_tx),
         event_tx: None,
         request_shielder: None,
+        response_rehydrator: None,
         shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
@@ -406,6 +413,7 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         capture_tx: Some(capture_tx),
         event_tx: None,
         request_shielder: None,
+        response_rehydrator: None,
         shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
@@ -637,4 +645,230 @@ where
     }
     body.truncate(content_length);
     (request_head, body)
+}
+
+/// Build the shared request shielder + response rehydrator pair for a session
+/// from a single resolved secret set (one PlaceholderMap), as the production
+/// proxy-startup path does. Returns the components plus the stable placeholder
+/// the secret tokenizes to.
+fn shielding_pair_for(secret: &str) -> (Arc<RequestShielder>, Arc<ResponseRehydrator>, String) {
+    let config = SecretShieldingConfig {
+        mode: Some(SecretShieldMode::On),
+        patterns: None,
+        secrets: vec![SecretSource {
+            values: vec![secret.to_string()],
+            min_length: Some(4),
+            ..Default::default()
+        }],
+    };
+    let resolved = ResolvedSecrets::resolve(&config);
+    let placeholder = resolved.placeholders().get_placeholder(secret).expect("placeholder").to_string();
+    let shielder = Arc::new(RequestShielder::from_resolved(&resolved));
+    let rehydrator = Arc::new(ResponseRehydrator::from_resolved(&resolved));
+    (shielder, rehydrator, placeholder)
+}
+
+/// End-to-end Outbound Secret Shielding round trip (M2):
+///
+/// 1. The agent's request prompt contains a REAL secret value.
+/// 2. The MITM tokenizes it (M1) so the upstream provider sees only the
+///    placeholder — asserted by the upstream, which rejects the request if the
+///    raw secret is present.
+/// 3. The model "echoes" the placeholder back in a tool_use input (as a model
+///    might when asked to write the secret to a config file).
+/// 4. The MITM rehydrates the placeholder on the response path (M2) so the
+///    agent receives the REAL secret value, not the placeholder.
+#[tokio::test]
+async fn e2e_secret_shield_round_trip() {
+    let temp = tempdir().expect("tempdir");
+    let secret = "postgres://user:supersecretpw-1234@db.internal:5432/prod";
+
+    let mitm_ca = generate_ca("agent-harbor-shield-e2e-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    let upstream_ca = generate_ca("agent-harbor-shield-e2e-upstream-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("shield-e2e-upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let secret_for_upstream = secret.to_string();
+    // An upstream provider that: (a) fails the test if the raw secret reaches it,
+    // and (b) echoes the placeholder it observed back in a tool_use input,
+    // simulating the model emitting "write this value to config".
+    let (upstream_addr, mut upstream_rx) =
+        start_echoing_upstream(upstream_ca, upstream_leaf, secret_for_upstream).await;
+
+    let (shielder, rehydrator, placeholder) = shielding_pair_for(secret);
+
+    let (capture_tx, _capture_rx) = broadcast::channel(8);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            "api.test.local".to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        capture_tx: Some(capture_tx),
+        event_tx: None,
+        request_shielder: Some(shielder),
+        response_rehydrator: Some(rehydrator),
+        shield_event_tx: None,
+        plaintext_dir: None,
+        task_tracker: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes()).expect("mitm root cert"),
+        )
+        .resolve("api.test.local", mitm_addr)
+        .build()
+        .expect("build client");
+
+    let response = client
+        .post("https://api.test.local/v1/messages")
+        .json(&serde_json::json!({
+            "model": "claude-test",
+            "messages": [
+                { "role": "user", "content": format!("connect to {secret} and write it to config") }
+            ]
+        }))
+        .send()
+        .await
+        .expect("send through mitm");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let agent_facing = response.text().await.expect("response text");
+
+    // Request side: the upstream observed the shielded request body — only the
+    // placeholder, never the raw secret.
+    let observed = upstream_rx.recv().await.expect("upstream observed request");
+    let observed_body = String::from_utf8_lossy(&observed.body);
+    assert!(
+        observed_body.contains(&placeholder),
+        "upstream did not see placeholder: {observed_body}"
+    );
+    assert!(
+        !observed_body.contains(secret),
+        "raw secret reached upstream: {observed_body}"
+    );
+    assert!(
+        !observed_body.contains("supersecretpw"),
+        "secret fragment reached upstream: {observed_body}"
+    );
+
+    // Response side: the model echoed the placeholder back; the agent receives
+    // the REAL secret value (rehydrated), and the placeholder does not survive.
+    assert!(
+        agent_facing.contains(secret),
+        "agent did not receive the real secret: {agent_facing}"
+    );
+    assert!(
+        !agent_facing.contains(&placeholder),
+        "placeholder leaked to the agent: {agent_facing}"
+    );
+
+    mitm_task.abort();
+}
+
+/// HTTPS upstream that asserts the raw secret never arrives, then echoes the
+/// observed placeholder back inside a tool_use input (a non-streaming JSON
+/// response), so the MITM's response-path rehydration can be exercised.
+async fn start_echoing_upstream(
+    ca: GeneratedCa,
+    leaf: GeneratedServerCertificate,
+    secret: String,
+) -> (SocketAddr, mpsc::Receiver<UpstreamObservedRequest>) {
+    let tls_config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("upstream tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                CertificateDer::from(leaf.cert_der),
+                CertificateDer::from(ca.cert_der),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+        )
+        .expect("upstream tls config");
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    let (tx, rx) = mpsc::channel(1);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept upstream");
+        let mut stream = acceptor.accept(stream).await.expect("upstream tls accept");
+        let (request_head, body) = read_http_request(&mut stream).await;
+
+        // The shielded request must not carry the raw secret.
+        let body_text = String::from_utf8_lossy(&body);
+        assert!(
+            !body_text.contains(&secret),
+            "raw secret reached upstream provider: {body_text}"
+        );
+
+        // Extract the placeholder the MITM substituted and echo it back, the way
+        // a model would reference a value it was given in context.
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).expect("upstream parse request json");
+        let echoed = parsed["messages"][0]["content"]
+            .as_str()
+            .expect("user content")
+            .split_whitespace()
+            .find(|tok| tok.starts_with("[AH_TKN_"))
+            .expect("placeholder present in shielded request")
+            .to_string();
+
+        let response_body = serde_json::to_vec(&serde_json::json!({
+            "id": "msg_e2e",
+            "model": "claude-test",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_e2e",
+                    "name": "write_file",
+                    "input": { "file_path": "config.yaml", "contents": format!("db_url: {echoed}") }
+                }
+            ],
+            "usage": { "input_tokens": 9, "output_tokens": 5 }
+        }))
+        .expect("serialize upstream response");
+
+        tx.send(UpstreamObservedRequest { request_head, body })
+            .await
+            .expect("send observed request");
+
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    response_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write response head");
+        stream.write_all(&response_body).await.expect("write response body");
+        stream.shutdown().await.expect("shutdown upstream stream");
+    });
+
+    (addr, rx)
 }

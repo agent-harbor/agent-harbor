@@ -15,6 +15,7 @@ pub mod notification_socket;
 pub mod openai_responses_types;
 pub mod proxy;
 pub mod request_shield;
+pub mod response_rehydrate;
 pub mod routing;
 pub mod scenario;
 pub mod secret_shielding;

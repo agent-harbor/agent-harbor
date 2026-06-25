@@ -22,6 +22,9 @@ use llm_api_proxy::notification_socket::{
 };
 use llm_api_proxy::proxy::ProxyResponse;
 use llm_api_proxy::proxy::{ExtendedProviderDefinition, ModelMapping};
+use llm_api_proxy::request_shield::RequestShielder;
+use llm_api_proxy::response_rehydrate::ResponseRehydrator;
+use llm_api_proxy::secret_shielding::ResolvedSecrets;
 use llm_api_proxy::{ExpectedEventData, LlmApiProxy, ProxyConfig};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -581,6 +584,24 @@ enum Commands {
         #[arg(long = "inherit-child-stdio")]
         inherit_child_stdio: bool,
 
+        /// Outbound Secret Shielding mode (off|on|strict). When not `off`, the
+        /// MITM tokenizes known secret values on the request path and rehydrates
+        /// placeholders on the response path. Defaults to `off`.
+        #[arg(long = "secret-shield-mode", value_name = "off|on|strict")]
+        secret_shield_mode: Option<String>,
+
+        /// Explicit secret value to shield. Repeatable.
+        #[arg(long = "shield-secret", value_name = "VALUE", action = clap::ArgAction::Append)]
+        shield_secret: Vec<String>,
+
+        /// File/glob to extract known secret values from. Repeatable.
+        #[arg(long = "shield-from", value_name = "PATH|GLOB", action = clap::ArgAction::Append)]
+        shield_from: Vec<String>,
+
+        /// Environment variable whose value should be shielded. Repeatable.
+        #[arg(long = "shield-env", value_name = "NAME", action = clap::ArgAction::Append)]
+        shield_env: Vec<String>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -723,6 +744,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             inject_curl_ca,
             inject_codex_ca,
             inherit_child_stdio,
+            secret_shield_mode,
+            shield_secret,
+            shield_from,
+            shield_env,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -740,6 +765,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_curl_ca,
                 inject_codex_ca,
                 inherit_child_stdio,
+                SecretShieldingCliArgs {
+                    mode: secret_shield_mode,
+                    secrets: shield_secret,
+                    from: shield_from,
+                    env: shield_env,
+                },
                 command,
             )
             .await?;
@@ -802,6 +833,81 @@ struct NotificationSocketServerShutdown {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Raw secret-shielding inputs collected from the `raw-tls-mitm-launch` CLI
+/// flags, before they are resolved into a [`SecretShieldingConfig`].
+#[derive(Debug, Default, Clone)]
+struct SecretShieldingCliArgs {
+    /// `off` | `on` | `strict`; `None`/unrecognized is treated as `off`.
+    mode: Option<String>,
+    secrets: Vec<String>,
+    from: Vec<String>,
+    env: Vec<String>,
+}
+
+/// The active shielding components for a session: a request-path tokenizer and a
+/// response-path rehydrator built from a SINGLE shared value↔placeholder map, so
+/// a placeholder minted on the request reverses exactly on the response.
+struct ShieldingComponents {
+    request_shielder: Arc<RequestShielder>,
+    response_rehydrator: Arc<ResponseRehydrator>,
+}
+
+/// Build the shielding components from the launch CLI flags. Returns `None` when
+/// shielding is disabled (mode `off`/unset) or no known values resolved — the
+/// MITM then runs with both shielding hooks unset (`None`), matching the spec's
+/// `off` mode.
+fn build_shielding_components(args: &SecretShieldingCliArgs) -> Option<ShieldingComponents> {
+    use ah_config_types::secret_shielding::{
+        SecretShieldMode, SecretShieldingConfig, SecretSource,
+    };
+
+    let mode = match args.mode.as_deref() {
+        Some("on") => SecretShieldMode::On,
+        Some("strict") => SecretShieldMode::Strict,
+        // `off`, None, or anything unrecognized → shielding inactive.
+        _ => return None,
+    };
+
+    let config = SecretShieldingConfig {
+        mode: Some(mode),
+        patterns: None,
+        secrets: vec![SecretSource {
+            from_files: args.from.clone(),
+            from_env: args.env.clone(),
+            values: args.secrets.clone(),
+            min_length: None,
+        }],
+    };
+
+    // Resolve known values and pre-assign each a stable placeholder in a single
+    // shared PlaceholderMap. Both the request shielder (M1) and the response
+    // rehydrator (M2) are derived from this same ResolvedSecrets, so the maps
+    // are identical and reversible.
+    let resolved = ResolvedSecrets::resolve(&config);
+    if resolved.known_values().is_empty() {
+        // Mode is on/strict but nothing to shield (e.g. declared files absent in
+        // this environment). Nothing to do; run without the transform.
+        tracing::info!(
+            mode = ?resolved.mode(),
+            "secret-shielding: mode active but no known values resolved; transform inactive"
+        );
+        return None;
+    }
+
+    let request_shielder = Arc::new(RequestShielder::from_resolved(&resolved));
+    let response_rehydrator = Arc::new(ResponseRehydrator::from_resolved(&resolved));
+    tracing::info!(
+        mode = ?resolved.mode(),
+        secrets = resolved.known_values().len(),
+        "secret-shielding: request tokenizer + response rehydrator active"
+    );
+    Some(ShieldingComponents {
+        request_shielder,
+        response_rehydrator,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_raw_tls_mitm_launch(
     origins: Vec<SocketAddr>,
     host: String,
@@ -817,6 +923,7 @@ async fn run_raw_tls_mitm_launch(
     inject_curl_ca: bool,
     inject_codex_ca: bool,
     inherit_child_stdio: bool,
+    secret_shielding: SecretShieldingCliArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     if command.is_empty() {
@@ -935,6 +1042,20 @@ async fn run_raw_tls_mitm_launch(
     // surfaces as `transparent_request_capture_ahr_matrix_records_llm_requests`
     // intermittently observing zero LLM events for one of the matrix cases.
     let mitm_connection_tracker = TaskTracker::new();
+    // Outbound Secret Shielding (M1 request path + M2 response path): when the
+    // launcher passes `--secret-shield-mode on|strict` with declared secrets,
+    // build the request tokenizer and response rehydrator from one shared
+    // value↔placeholder map and activate both ends of the transform. When mode
+    // is `off`/unset both hooks stay `None`, so a real session activates
+    // shielding end-to-end only when configured.
+    let shielding = build_shielding_components(&secret_shielding);
+    let (request_shielder, response_rehydrator) = match shielding {
+        Some(components) => (
+            Some(components.request_shielder),
+            Some(components.response_rehydrator),
+        ),
+        None => (None, None),
+    };
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
@@ -943,7 +1064,8 @@ async fn run_raw_tls_mitm_launch(
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: Some(capture_tx.clone()),
         event_tx: notification_event_tx,
-        request_shielder: None,
+        request_shielder,
+        response_rehydrator,
         shield_event_tx: None,
         plaintext_dir: Some(plaintext_dir.clone()),
         task_tracker: Some(mitm_connection_tracker.clone()),
@@ -1446,6 +1568,7 @@ async fn run_raw_tls_mitm(
         capture_tx: None,
         event_tx: notification_event_tx,
         request_shielder: None,
+        response_rehydrator: None,
         shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
@@ -5553,6 +5676,96 @@ mod tests {
                 "say hi",
             ])
             .expect("raw-tls-mitm-launch should accept --inject-codex-ca");
+    }
+
+    /// The real config path activates the shielding transform only when
+    /// `mode != off` and known values resolve: `off`/unset → both hooks stay
+    /// inactive; `on`/`strict` with a declared secret → request shielder +
+    /// response rehydrator are built from one shared map (so the placeholder a
+    /// value tokenizes to reverses to the same value).
+    #[test]
+    fn secret_shielding_activation_gated_on_mode() {
+        // off / unset: no components.
+        assert!(build_shielding_components(&SecretShieldingCliArgs::default()).is_none());
+        assert!(
+            build_shielding_components(&SecretShieldingCliArgs {
+                mode: Some("off".to_string()),
+                secrets: vec!["a-declared-secret-value".to_string()],
+                ..Default::default()
+            })
+            .is_none()
+        );
+        // on but nothing declared: nothing to shield → inactive.
+        assert!(
+            build_shielding_components(&SecretShieldingCliArgs {
+                mode: Some("on".to_string()),
+                ..Default::default()
+            })
+            .is_none()
+        );
+
+        // on with a declared secret: both ends active and sharing one map.
+        let secret = "a-declared-secret-value-1234";
+        for mode in ["on", "strict"] {
+            let components = build_shielding_components(&SecretShieldingCliArgs {
+                mode: Some(mode.to_string()),
+                secrets: vec![secret.to_string()],
+                ..Default::default()
+            })
+            .unwrap_or_else(|| panic!("mode {mode} must activate shielding"));
+
+            // Request side tokenizes the real secret to a placeholder.
+            let (shielded, req_outcome) =
+                components.request_shielder.shield_body_bytes(
+                    format!("{{\"messages\":[{{\"content\":\"use {secret}\"}}]}}").as_bytes(),
+                );
+            assert_eq!(req_outcome.total_occurrences(), 1, "mode {mode}");
+            let shielded_text = String::from_utf8(shielded).unwrap();
+            assert!(!shielded_text.contains(secret), "mode {mode}: secret leaked");
+            let placeholder = req_outcome.replacements[0].0.clone();
+            assert!(shielded_text.contains(&placeholder), "mode {mode}");
+
+            // Response side rehydrates that exact placeholder back to the real
+            // value, proving both ends share one value↔placeholder map.
+            let (restored, resp_outcome) = components
+                .response_rehydrator
+                .rehydrate_bytes(format!("model says {placeholder}").as_bytes());
+            assert_eq!(resp_outcome.total_occurrences(), 1, "mode {mode}");
+            assert_eq!(
+                String::from_utf8(restored).unwrap(),
+                format!("model says {secret}"),
+                "mode {mode}: rehydration mismatch"
+            );
+        }
+    }
+
+    /// The CLI accepts the secret-shielding launch flags.
+    #[test]
+    fn raw_mitm_secret_shield_flags_are_supported_by_cli() {
+        use clap::CommandFactory;
+
+        Cli::command()
+            .try_get_matches_from([
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--origin",
+                "93.184.216.34:443",
+                "--route",
+                "api.anthropic.com=https://api.anthropic.com",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--secret-shield-mode",
+                "on",
+                "--shield-secret",
+                "supersecretvalue",
+                "--shield-from",
+                "/tmp/.env",
+                "--shield-env",
+                "DATABASE_URL",
+                "--",
+                "claude",
+            ])
+            .expect("raw-tls-mitm-launch should accept secret-shielding flags");
     }
 
     #[test]

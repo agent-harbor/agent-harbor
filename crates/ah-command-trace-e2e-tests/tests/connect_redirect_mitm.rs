@@ -87,6 +87,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
         request_shielder: None,
+        response_rehydrator: None,
         shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,

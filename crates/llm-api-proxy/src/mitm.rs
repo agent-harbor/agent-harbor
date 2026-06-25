@@ -53,7 +53,8 @@ use tokio_tungstenite::{
 use tokio_util::task::TaskTracker;
 
 use crate::notification_socket::{ExpectedEventData, ExpectedEventRequest, LlmApiCallData};
-use crate::request_shield::{RequestShielder, SecretShieldedEvent, ShieldDirection};
+use crate::request_shield::{RequestShielder, SecretShieldedEvent, ShieldDirection, ShieldOutcome};
+use crate::response_rehydrate::ResponseRehydrator;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -93,6 +94,12 @@ pub struct TlsMitmConfig {
     /// MITM replaces known secret values with their stable placeholders in the
     /// parsed inference request body before relaying it upstream (M1).
     pub request_shielder: Option<Arc<RequestShielder>>,
+    /// Optional Outbound Secret Shielding response-path rehydrator. When set,
+    /// the MITM restores placeholders the provider echoes back to their real
+    /// secret values before the bytes reach the agent, on both non-streaming and
+    /// streaming SSE responses (M2). It shares the session value↔placeholder map
+    /// with `request_shielder`, so a request-minted placeholder reverses exactly.
+    pub response_rehydrator: Option<Arc<ResponseRehydrator>>,
     /// Optional `SecretShielded` event sink. When set together with
     /// `request_shielder`, the MITM emits one event per replaced secret for the
     /// request direction.
@@ -151,6 +158,7 @@ pub struct TlsMitmProxy {
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
     request_shielder: Option<Arc<RequestShielder>>,
+    response_rehydrator: Option<Arc<ResponseRehydrator>>,
     shield_event_tx: Option<broadcast::Sender<SecretShieldedEvent>>,
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: Arc<Mutex<HashSet<String>>>,
@@ -217,6 +225,7 @@ impl TlsMitmProxy {
             capture_tx: config.capture_tx,
             event_tx: config.event_tx,
             request_shielder: config.request_shielder,
+            response_rehydrator: config.response_rehydrator,
             shield_event_tx: config.shield_event_tx,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
             completed_tools: Arc::new(Mutex::new(HashSet::new())),
@@ -241,6 +250,7 @@ impl TlsMitmProxy {
                 capture_tx: self.capture_tx.clone(),
                 event_tx: self.event_tx.clone(),
                 request_shielder: self.request_shielder.clone(),
+                response_rehydrator: self.response_rehydrator.clone(),
                 shield_event_tx: self.shield_event_tx.clone(),
                 expected_tools: self.expected_tools.clone(),
                 completed_tools: self.completed_tools.clone(),
@@ -319,6 +329,7 @@ struct MitmProxyContext {
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
     request_shielder: Option<Arc<RequestShielder>>,
+    response_rehydrator: Option<Arc<ResponseRehydrator>>,
     shield_event_tx: Option<broadcast::Sender<SecretShieldedEvent>>,
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: Arc<Mutex<HashSet<String>>>,
@@ -447,6 +458,9 @@ where
         &headers,
         response,
         plaintext_response_body.as_mut(),
+        rehydrator_for(&context, inference_endpoint),
+        &context,
+        &origin_host,
     )
     .await?;
 
@@ -598,6 +612,9 @@ async fn handle_h2_request(
         &mut send_stream,
         response,
         plaintext_response_body.as_mut(),
+        rehydrator_for(&context, inference_endpoint),
+        &context,
+        &origin_host,
     )
     .await?;
 
@@ -1401,12 +1418,16 @@ fn should_forward_response_header(name: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_http11_upstream_response_stream<W>(
     writer: &mut W,
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    rehydrator: Option<&ResponseRehydrator>,
+    context: &MitmProxyContext,
+    session_id: &str,
 ) -> Result<(usize, Vec<u8>)>
 where
     W: AsyncWrite + Unpin,
@@ -1427,9 +1448,15 @@ where
     }
     writer.write_all(b"\r\n").await?;
 
+    // Secret shielding (M2): rehydrate placeholders the provider echoes back to
+    // their real values before the bytes reach the agent, streaming across SSE
+    // chunk boundaries via a tail buffer. The plaintext artifact + response
+    // summary (capture/AHR) keep the SHIELDED form; only the agent-facing bytes
+    // are rehydrated, so the real value is never persisted to a record.
     let mut response_body_bytes = 0_usize;
     let mut response_summary = Vec::new();
     let mut upstream_stream = response.bytes_stream();
+    let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
@@ -1438,10 +1465,26 @@ where
             file.write_all(&chunk).await?;
             file.flush().await?;
         }
-        writer.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
-        writer.write_all(&chunk).await?;
-        writer.write_all(b"\r\n").await?;
-        writer.flush().await?;
+        let outbound = match stream_rehydrate.as_mut() {
+            Some(state) => state.push(&chunk),
+            None => chunk.to_vec(),
+        };
+        if !outbound.is_empty() {
+            writer.write_all(format!("{:x}\r\n", outbound.len()).as_bytes()).await?;
+            writer.write_all(&outbound).await?;
+            writer.write_all(b"\r\n").await?;
+            writer.flush().await?;
+        }
+    }
+    if let Some(state) = stream_rehydrate {
+        let (tail, outcome) = state.finish();
+        if !tail.is_empty() {
+            writer.write_all(format!("{:x}\r\n", tail.len()).as_bytes()).await?;
+            writer.write_all(&tail).await?;
+            writer.write_all(b"\r\n").await?;
+            writer.flush().await?;
+        }
+        emit_rehydration_events(context, session_id, &outcome);
     }
     writer.write_all(b"0\r\n\r\n").await?;
     writer.shutdown().await?;
@@ -1452,10 +1495,14 @@ async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    rehydrator: Option<&ResponseRehydrator>,
+    context: &MitmProxyContext,
+    session_id: &str,
 ) -> Result<(usize, Vec<u8>)> {
     let mut response_body_bytes = 0_usize;
     let mut response_summary = Vec::new();
     let mut upstream_stream = response.bytes_stream();
+    let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
@@ -1464,10 +1511,54 @@ async fn send_h2_upstream_response_stream(
             file.write_all(&chunk).await?;
             file.flush().await?;
         }
-        send_h2_data(send_stream, Bytes::copy_from_slice(&chunk), false).await?;
+        let outbound = match stream_rehydrate.as_mut() {
+            Some(state) => state.push(&chunk),
+            None => chunk.to_vec(),
+        };
+        if !outbound.is_empty() {
+            send_h2_data(send_stream, Bytes::from(outbound), false).await?;
+        }
+    }
+    if let Some(state) = stream_rehydrate {
+        let (tail, outcome) = state.finish();
+        if !tail.is_empty() {
+            send_h2_data(send_stream, Bytes::from(tail), false).await?;
+        }
+        emit_rehydration_events(context, session_id, &outcome);
     }
     send_h2_data(send_stream, Bytes::new(), true).await?;
     Ok((response_body_bytes, response_summary))
+}
+
+/// Resolve the active response-path rehydrator for this exchange, gating on the
+/// request being an inference endpoint (the same gate the request path uses).
+fn rehydrator_for(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+) -> Option<&ResponseRehydrator> {
+    context
+        .response_rehydrator
+        .as_ref()
+        .filter(|_| inference_endpoint)
+        .map(|r| r.as_ref())
+}
+
+/// Emit one `SecretShielded` response-direction event per rehydrated secret.
+/// Carries only the neutral placeholder + occurrence count, never the value.
+fn emit_rehydration_events(context: &MitmProxyContext, session_id: &str, outcome: &ShieldOutcome) {
+    if outcome.is_empty() {
+        return;
+    }
+    if let Some(tx) = context.shield_event_tx.as_ref() {
+        for event in outcome.events(session_id, ShieldDirection::Response) {
+            let _ = tx.send(event);
+        }
+    }
+    tracing::debug!(
+        secrets = outcome.replacements.len(),
+        occurrences = outcome.total_occurrences(),
+        "secret-shielding: rehydrated placeholders in inbound response"
+    );
 }
 
 struct PlaintextRecorder {

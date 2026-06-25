@@ -349,6 +349,43 @@ fn recording_notification_socket(session_id: &str) -> String {
     })
 }
 
+/// Outbound Secret Shielding launch flags for the `raw-tls-mitm-launch`
+/// subcommand, derived from the `AH_SECRET_SHIELD_*` environment the recorder
+/// session exports when secret-shielding is configured (`mode != off`). When
+/// `AH_SECRET_SHIELD_MODE` is unset or `off`, no flags are emitted and the proxy
+/// runs without the transform — matching the spec's `off` mode.
+///
+/// `AH_SHIELD_SECRET`, `AH_SHIELD_FROM`, and `AH_SHIELD_ENV` accept one or more
+/// entries separated by the ASCII unit separator (`\x1f`) so values containing
+/// commas/spaces survive intact.
+fn secret_shielding_launch_args() -> Vec<String> {
+    let mode = std::env::var("AH_SECRET_SHIELD_MODE")
+        .ok()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    let mode = match mode.as_deref() {
+        Some("on") => "on",
+        Some("strict") => "strict",
+        // off / unset / unrecognized → shielding inactive.
+        _ => return Vec::new(),
+    };
+
+    let mut args = vec!["--secret-shield-mode".to_string(), mode.to_string()];
+    for (var, flag) in [
+        ("AH_SHIELD_SECRET", "--shield-secret"),
+        ("AH_SHIELD_FROM", "--shield-from"),
+        ("AH_SHIELD_ENV", "--shield-env"),
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            for entry in raw.split('\u{1f}').filter(|e| !e.is_empty()) {
+                args.push(flag.to_string());
+                args.push(entry.to_string());
+            }
+        }
+    }
+    args
+}
+
 fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
     match agent {
         AgentSoftware::Claude | AgentSoftware::Gemini => (true, false, false),
@@ -583,6 +620,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args.push("--shim".to_string());
         wrapper_args.push(path.to_string_lossy().to_string());
     }
+    // Outbound Secret Shielding (M1 request + M2 response): thread the resolved
+    // secret-shielding launch flags into the proxy so a real session activates
+    // the transform end-to-end when `mode != off`.
+    wrapper_args.extend(secret_shielding_launch_args());
     wrapper_args.push("--".to_string());
     wrapper_args.push(command);
     wrapper_args.extend(args);
@@ -1249,6 +1290,74 @@ mod tests {
             args.windows(2)
                 .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
         );
+    }
+
+    // Unix-only: the transparent-capture wrapper is only configured on Unix.
+    // When secret-shielding is active (`AH_SECRET_SHIELD_MODE != off`) the
+    // launcher threads the shielding flags into the proxy's `raw-tls-mitm-launch`
+    // args, so the M1 request transform + M2 response rehydration go live.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_threads_secret_shielding_flags() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::set(
+            "AH_NOTIFICATION_SOCKET",
+            std::env::temp_dir()
+                .join("agent-harbor-shield-events.sock")
+                .to_string_lossy()
+                .as_ref(),
+        );
+        let _mode = EnvGuard::set("AH_SECRET_SHIELD_MODE", "on");
+        let _secret = EnvGuard::set("AH_SHIELD_SECRET", "supersecretvalue");
+        let _env = EnvGuard::set("AH_SHIELD_ENV", "DATABASE_URL");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        // The mode + declared values are passed through to the proxy, before the
+        // `--` child-command separator.
+        let dash = args.iter().position(|a| a == "--").expect("child separator present");
+        let shield: Vec<&String> = args[..dash].iter().collect();
+        assert!(
+            shield.windows(2).any(|p| p[0] == "--secret-shield-mode" && p[1] == "on"),
+            "mode flag missing: {args:?}"
+        );
+        assert!(
+            shield
+                .windows(2)
+                .any(|p| p[0] == "--shield-secret" && p[1] == "supersecretvalue"),
+            "shield-secret flag missing: {args:?}"
+        );
+        assert!(
+            shield.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
+            "shield-env flag missing: {args:?}"
+        );
+    }
+
+    // `off`/unset mode emits no shielding flags (spec `off` mode).
+    #[test]
+    #[serial_test::serial(env)]
+    fn secret_shielding_launch_args_off_is_empty() {
+        let _mode = EnvGuard::unset("AH_SECRET_SHIELD_MODE");
+        assert!(secret_shielding_launch_args().is_empty());
+        let _off = EnvGuard::set("AH_SECRET_SHIELD_MODE", "off");
+        assert!(secret_shielding_launch_args().is_empty());
     }
 
     #[test]
