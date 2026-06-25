@@ -1196,6 +1196,47 @@ impl AgentStartArgs {
         self.cwd.as_ref().map(|p| p.display().to_string())
     }
 
+    fn vm_recipe_guest_workdir(&self, start_dir: &Path) -> Option<String> {
+        if !(self.sandbox && self.sandbox_type == "vm") {
+            return None;
+        }
+        let recipe_path = match discover_linux_vm_recipe(start_dir) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    start_dir = %start_dir.display(),
+                    "VM session guest cwd: no Linux VM recipe available"
+                );
+                return None;
+            }
+        };
+        match Self::vm_recipe_guest_workdir_from_recipe(&recipe_path) {
+            Ok(workdir) => workdir,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    recipe = %recipe_path.display(),
+                    "VM session guest cwd: failed to read Linux VM recipe"
+                );
+                None
+            }
+        }
+    }
+
+    fn vm_recipe_guest_workdir_from_recipe(recipe_path: &Path) -> anyhow::Result<Option<String>> {
+        let text = fs::read_to_string(recipe_path)
+            .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+        let recipe = ah_vm_recipe::Recipe::from_str(&text)
+            .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
+        let stage_build_root =
+            recipe.stages.iter().find_map(|stage| stage.env.0.get("AH_PROJECT_BUILD_ROOT"));
+        let output_build_root = recipe.output.env.0.get("AH_PROJECT_BUILD_ROOT");
+        Ok(stage_build_root
+            .or(output_build_root)
+            .and_then(|value| clean_guest_cwd(Some(value))))
+    }
+
     fn devcontainer_image_workdir(&self, image_ref: &str) -> Option<String> {
         if !(self.sandbox && self.sandbox_type == "devcontainer") {
             return None;
@@ -5301,7 +5342,11 @@ impl AgentStartArgs {
                 "LR3: launching VM session via daemon REST endpoint"
             );
             let agent_label = agent_software.to_string().to_ascii_lowercase();
-            let image_workdir_owned = args.devcontainer_image_workdir(vm_id);
+            let image_workdir_owned = match args.sandbox_type.as_str() {
+                "devcontainer" => args.devcontainer_image_workdir(vm_id),
+                "vm" => args.vm_recipe_guest_workdir(&config.working_dir),
+                _ => None,
+            };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
             let (credential_files, credential_env) =
                 Self::remote_credentials_for_config(agent_software, config).await?;
@@ -10126,6 +10171,12 @@ trust_level = "trusted"
             None,
             "VM launches must not send host filesystem paths to the guest"
         );
+        assert_eq!(
+            vm.cwd_for_vm_session_rest_with_sources(Some("/home/agent/agent-harbor"), None)
+                .as_deref(),
+            Some("/home/agent/agent-harbor"),
+            "VM launches can use an explicit guest cwd without leaking the host path"
+        );
 
         let mut devcontainer = vm_orch_test_args("devcontainer", "auto", "linux");
         devcontainer.cwd = Some(host_cwd.clone());
@@ -10158,6 +10209,51 @@ trust_level = "trusted"
             local.cwd_for_vm_session_rest_with_sources(None, None).as_deref(),
             Some(host_cwd.to_str().expect("utf8 cwd")),
             "local launches keep the host cwd"
+        );
+    }
+
+    #[test]
+    fn vm_recipe_guest_workdir_uses_project_build_root_without_host_path() {
+        let root = tempfile::tempdir().expect("temp project root");
+        let ah_dir = root.path().join(".ah");
+        std::fs::create_dir_all(&ah_dir).expect("create .ah");
+        std::fs::write(
+            ah_dir.join("vm-recipe-linux.toml"),
+            r#"
+[recipe]
+name = "demo"
+description = "demo linux vm"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "vm"
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "bootstrap.sh"
+user = "agent"
+
+[stage.env]
+AH_PROJECT_BUILD_ROOT = "/home/agent/demo"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .expect("write recipe");
+
+        let mut vm = vm_orch_test_args("vm", "qemu", "linux");
+        vm.cwd = Some(PathBuf::from("/Users/example/agent-harbor"));
+
+        let guest_workdir = vm.vm_recipe_guest_workdir(root.path());
+        assert_eq!(guest_workdir.as_deref(), Some("/home/agent/demo"));
+        assert_eq!(
+            vm.cwd_for_vm_session_rest_with_sources(None, guest_workdir.as_deref())
+                .as_deref(),
+            Some("/home/agent/demo"),
+            "recipe-backed VM sessions should send the recipe's guest build root, not the host cwd"
         );
     }
 
