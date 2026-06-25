@@ -55,6 +55,15 @@ pub struct VmLaunchSpec {
     /// passing the session id as the image makes GCP/OCI/Hetzner/Azure/
     /// DO/OpenStack fail with image-not-found.
     pub base_image: Option<String>,
+    /// Optional vCPU count for the launched VM. `None` lets the launcher
+    /// apply its deployment default.
+    pub cpus: Option<u32>,
+    /// Optional guest memory size in MiB. `None` lets the launcher apply its
+    /// deployment default.
+    pub memory_mb: Option<u32>,
+    /// Optional guest disk size in GiB. `None` lets the launcher apply its
+    /// deployment default.
+    pub disk_gb: Option<u32>,
     /// Bootstrap JWT the in-VM daemon will redeem.
     pub bootstrap_jwt: String,
     /// JTI of `bootstrap_jwt` — surfaced so the handler can verify the
@@ -163,6 +172,9 @@ pub struct StubVmSessionLaunchCall {
     pub bootstrap_jti: String,
     pub tenant_id: String,
     pub project_id: Option<String>,
+    pub cpus: Option<u32>,
+    pub memory_mb: Option<u32>,
+    pub disk_gb: Option<u32>,
 }
 
 /// Test launcher that records every `launch()` invocation and registers
@@ -179,6 +191,10 @@ pub struct StubVmSessionLauncher {
     presence: Arc<ExecutorPresenceRegistry>,
     /// Recorded launch details per `launch()` call.
     pub calls: tokio::sync::Mutex<Vec<StubVmSessionLaunchCall>>,
+    /// Recorded `on_enrolled()` calls.
+    on_enrolled_calls: tokio::sync::Mutex<Vec<(String, Option<String>)>>,
+    /// Recorded `teardown()` calls.
+    teardown_calls: tokio::sync::Mutex<Vec<String>>,
     /// When `true`, the launcher returns `Err(...)` instead of
     /// registering — tests use this to exercise the boot-error path.
     pub fail_boot: tokio::sync::Mutex<bool>,
@@ -192,6 +208,8 @@ impl StubVmSessionLauncher {
         Arc::new(Self {
             presence,
             calls: tokio::sync::Mutex::new(Vec::new()),
+            on_enrolled_calls: tokio::sync::Mutex::new(Vec::new()),
+            teardown_calls: tokio::sync::Mutex::new(Vec::new()),
             fail_boot: tokio::sync::Mutex::new(false),
             register_delay: tokio::sync::Mutex::new(std::time::Duration::from_millis(0)),
         })
@@ -217,6 +235,14 @@ impl StubVmSessionLauncher {
     pub async fn recorded_launch_calls(&self) -> Vec<StubVmSessionLaunchCall> {
         self.calls.lock().await.clone()
     }
+
+    pub async fn recorded_on_enrolled_calls(&self) -> Vec<(String, Option<String>)> {
+        self.on_enrolled_calls.lock().await.clone()
+    }
+
+    pub async fn recorded_teardown_calls(&self) -> Vec<String> {
+        self.teardown_calls.lock().await.clone()
+    }
 }
 
 #[async_trait]
@@ -228,6 +254,9 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             bootstrap_jti: spec.bootstrap_jti.clone(),
             tenant_id: spec.tenant_id.clone(),
             project_id: spec.project_id.clone(),
+            cpus: spec.cpus,
+            memory_mb: spec.memory_mb,
+            disk_gb: spec.disk_gb,
         });
         if *self.fail_boot.lock().await {
             return Err(format!(
@@ -248,6 +277,23 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             }
             presence.register(&vm_id, &vm_id, std::time::Instant::now()).await;
         });
+        Ok(())
+    }
+
+    async fn on_enrolled(
+        &self,
+        spec: &VmLaunchSpec,
+        executor_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.on_enrolled_calls
+            .lock()
+            .await
+            .push((spec.vm_name.clone(), executor_id.map(str::to_string)));
+        Ok(())
+    }
+
+    async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        self.teardown_calls.lock().await.push(spec.vm_name.clone());
         Ok(())
     }
 }

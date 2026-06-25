@@ -94,6 +94,16 @@ pub struct VmSessionLaunchRequest {
     /// session id / `vm_name` is NEVER used as the image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_image: Option<String>,
+    /// Optional vCPU count forwarded to the launcher. Omitted values let the
+    /// launcher apply its deployment defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    /// Optional guest memory size in MiB forwarded to the launcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    /// Optional guest disk size in GiB forwarded to the launcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gb: Option<u32>,
     /// Agent kind (`"claude"`, `"codex"`, …) — echoed back to the
     /// caller for symmetry but the dispatch step is its own RPC.
     pub agent: String,
@@ -339,6 +349,9 @@ pub async fn launch(
         vm_orchestrator: req.vm_orchestrator.clone(),
         vm_name: req.vm_name.clone(),
         base_image: req.base_image.clone(),
+        cpus: req.cpus,
+        memory_mb: req.memory_mb,
+        disk_gb: req.disk_gb,
         bootstrap_jwt: minted.token.clone(),
         bootstrap_jti: minted.jti.clone(),
         server_url: req.server_url.clone(),
@@ -391,6 +404,14 @@ pub async fn launch(
 
     let response = match await_result {
         Ok(()) => {
+            if let Err(detail) = state.vm_session_launcher.on_enrolled(&spec, Some(&vm_id)).await {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %detail,
+                    "VmSessionLauncher::on_enrolled failed after executor enrollment"
+                );
+            }
+
             // SC8: keep a real session row in the host store before
             // dispatch so the in-VM recorder's AHR uploads to
             // `POST /api/v1/sessions/{id}/recording/append` find an
@@ -448,12 +469,25 @@ pub async fn launch(
             }
         }
     };
+    if vm_session_launch_response_is_terminal(&response) {
+        if let Err(detail) = state.vm_session_launcher.teardown(&spec).await {
+            warn!(
+                vm_id = %vm_id,
+                error = %detail,
+                "VmSessionLauncher::teardown failed after terminal VM session response"
+            );
+        }
+    }
     debug!(
         vm_id = %vm_id,
         status = %response.status,
         "vm-sessions/launch outcome"
     );
     (StatusCode::OK, Json(response)).into_response()
+}
+
+fn vm_session_launch_response_is_terminal(response: &VmSessionLaunchResponse) -> bool {
+    !matches!(response.status.as_str(), "ready")
 }
 
 fn vm_session_status_from_response(response: &VmSessionLaunchResponse) -> SessionStatus {
@@ -961,6 +995,9 @@ mod tests {
             vm_orchestrator: "devcontainer".to_string(),
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test".to_string(),
             base_image: None,
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
             agent: "claude".to_string(),
             prompt: prompt.map(ToString::to_string),
             cwd: Some("/home/agent/agent-harbor".to_string()),

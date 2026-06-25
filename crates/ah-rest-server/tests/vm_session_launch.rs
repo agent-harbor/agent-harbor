@@ -235,6 +235,9 @@ async fn rest_endpoint_launches_vm_session() {
     let body = json!({
         "vm_orchestrator": "tart",
         "vm_name": vm_name,
+        "cpus": 6,
+        "memory_mb": 12288,
+        "disk_gb": 96,
         "agent": "claude",
         "prompt": "echo hi from inside the VM",
         "cwd": "/Users/admin/workspace",
@@ -288,6 +291,11 @@ async fn rest_endpoint_launches_vm_session() {
     assert_eq!(calls.len(), 1, "launcher must be called once");
     assert_eq!(calls[0].0, vm_name);
     assert_eq!(calls[0].1, bootstrap_jti);
+    let launch_calls = harness.launcher.recorded_launch_calls().await;
+    assert_eq!(launch_calls.len(), 1, "launcher must record one rich call");
+    assert_eq!(launch_calls[0].cpus, Some(6));
+    assert_eq!(launch_calls[0].memory_mb, Some(12_288));
+    assert_eq!(launch_calls[0].disk_gb, Some(96));
 
     let enrolled_calls = harness.launcher.recorded_on_enrolled_calls().await;
     assert_eq!(
@@ -772,6 +780,9 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         vm_orchestrator: "tart".to_string(),
         vm_name: "m8-admission-shed".to_string(),
         base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
         agent: "claude".to_string(),
         prompt: Some("never runs — shed before launch".to_string()),
         cwd: None,

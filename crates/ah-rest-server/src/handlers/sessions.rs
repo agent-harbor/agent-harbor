@@ -390,6 +390,8 @@ fn default_session_agent() -> AgentChoice {
 #[derive(serde::Deserialize)]
 struct LegacySessionMetadataPayload {
     agent: Option<AgentChoice>,
+    #[serde(default, alias = "prompt")]
+    task_prompt: Option<String>,
     /// The launcher's `--cwd`. Bug C in the 2026-05-30 platform security
     /// campaign findings: pre-fix this was missing so the REST session view
     /// fell back to the `/tmp/workspace` placeholder for every legacy /
@@ -405,6 +407,7 @@ struct LegacySessionEventSummary {
     latest_event_at: Option<DateTime<Utc>>,
     status: Option<SessionStatus>,
     agent: Option<AgentChoice>,
+    task_prompt: Option<String>,
     workspace_path: Option<String>,
 }
 
@@ -430,6 +433,11 @@ impl LegacySessionEventSummary {
                         if let Some(agent) = metadata.agent {
                             self.agent = Some(agent);
                         }
+                        if let Some(task_prompt) =
+                            non_blank_legacy_metadata_value(metadata.task_prompt)
+                        {
+                            self.task_prompt = Some(task_prompt);
+                        }
                         if let Some(workspace_path) = metadata.workspace_path {
                             self.workspace_path = Some(workspace_path);
                         }
@@ -438,6 +446,16 @@ impl LegacySessionEventSummary {
             }
             _ => {}
         }
+    }
+}
+
+fn non_blank_legacy_metadata_value(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -590,7 +608,7 @@ fn legacy_internal_session_from_summary(
             tenant_id: Some(tenant_id_string(tenant_ctx)),
             project_id: None,
             task: TaskInfo {
-                prompt: String::new(),
+                prompt: summary.task_prompt.unwrap_or_default(),
                 attachments: HashMap::new(),
                 labels: HashMap::new(),
             },
@@ -4112,6 +4130,23 @@ fn apply_log_query(logs: &mut Vec<LogEntry>, query: &LogQuery) {
 mod session_logs_tests {
     use super::*;
 
+    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = PathBuf::from("target/test-logs/ah-rest-sessions");
+        fs::create_dir_all(&dir).expect("create test log dir");
+        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    fn log_failure_hint(path: &FsPath) -> String {
+        let size = fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
+    }
+
     #[test]
     fn session_event_log_entry_preserves_message_level_and_timestamp() {
         let entry = session_event_log_entry(SessionEvent::log(
@@ -4291,6 +4326,42 @@ mod session_logs_tests {
         assert_eq!(
             session.workspace.mount_path, "/home/me/.cache/ah/git-worktrees/ah_123_456_0_main",
             "session.workspace.mount_path must reflect the launcher's --cwd, not the /tmp/workspace placeholder"
+        );
+    }
+
+    #[test]
+    fn legacy_session_metadata_reflects_recorded_task_prompt() {
+        let log = write_test_log(
+            "legacy-session-metadata-task-prompt",
+            "verifies session_metadata.task_prompt becomes Session.task.prompt for WebUI/session inspection\n",
+        );
+        let tenant = TenantContext::default();
+        let payload = serde_json::json!({
+            "task_prompt": "  ah review security-execution-boundaries reviewer  ",
+        });
+        let session = legacy_internal_session_from_events(
+            &tenant,
+            "reviewer-session",
+            &[
+                SessionEvent::Orchestration(
+                    ah_rest_api_contract::types::SessionOrchestrationEvent {
+                        kind: b"session_metadata".to_vec(),
+                        target_session_id: Some(b"reviewer-session".to_vec()),
+                        description: None,
+                        payload: Some(serde_json::to_vec(&payload).unwrap()),
+                        timestamp: 1_700_000_000,
+                    },
+                ),
+                SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+            ],
+        )
+        .session;
+
+        assert_eq!(
+            session.task.prompt,
+            "ah review security-execution-boundaries reviewer",
+            "session.task.prompt must reflect recorded task metadata; {}",
+            log_failure_hint(&log)
         );
     }
 

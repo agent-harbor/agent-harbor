@@ -355,6 +355,10 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     if let Some(workspace) = args.repo.as_ref().filter(|s| !s.trim().is_empty()) {
         payload["workspace_path"] = serde_json::json!(workspace);
     }
+    if let Some(task_prompt) = args.task_prompt.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        payload["task_prompt"] = serde_json::json!(task_prompt);
+    }
     Some(SessionEvent::Orchestration(
         ah_rest_api_contract::types::SessionOrchestrationEvent {
             kind: b"session_metadata".to_vec(),
@@ -380,6 +384,25 @@ mod session_metadata_tests {
         terminal_status_for_exit_success,
     };
     use ah_rest_api_contract::types::SessionStatus;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = PathBuf::from("target/test-logs/ah-tui-record");
+        std::fs::create_dir_all(&dir).expect("create test log dir");
+        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    fn log_failure_hint(path: &Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
+    }
 
     /// Bare-minimum `RecordArgs` factory: every field at its parser default,
     /// `command` set to a placeholder so the struct can be constructed.
@@ -396,6 +419,7 @@ mod session_metadata_tests {
             session_id: None,
             agent_software: None,
             agent_model: None,
+            task_prompt: None,
             rows: None,
             headless: false,
             overlay_key: 2,
@@ -463,6 +487,42 @@ mod session_metadata_tests {
         assert!(
             payload["agent"].is_object(),
             "payload must still carry agent: {payload}"
+        );
+    }
+
+    #[test]
+    fn session_metadata_event_emits_task_prompt_when_set() {
+        let log = write_test_log(
+            "session-metadata-task-prompt",
+            "verifies foreground session metadata carries a non-empty task prompt for REST/WebUI inspection\n",
+        );
+        let mut args = minimal_record_args();
+        args.agent_software = Some("codex".to_string());
+        args.agent_model = Some("gpt-5.5".to_string());
+        args.task_prompt = Some("  Review VM session startup  ".to_string());
+
+        let event = session_metadata_event(&args).expect("metadata event must be emitted");
+        let SessionEvent::Orchestration(orchestration) = event else {
+            panic!(
+                "expected an Orchestration event; {}",
+                log_failure_hint(&log)
+            );
+        };
+        let raw = orchestration
+            .payload
+            .unwrap_or_else(|| panic!("payload must be set; {}", log_failure_hint(&log)));
+        let payload: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_else(|error| {
+            panic!(
+                "payload must be valid JSON: {error}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert_eq!(
+            payload["task_prompt"].as_str(),
+            Some("Review VM session startup"),
+            "payload must carry trimmed task_prompt: {payload}; {}",
+            log_failure_hint(&log)
         );
     }
 
@@ -1715,6 +1775,18 @@ pub struct RecordArgs {
         env = "AH_RECORD_INITIAL_INPUT_DELAY_MS"
     )]
     pub initial_input_delay_ms: u64,
+
+    /// Optional task prompt metadata for daemon-recorded foreground sessions.
+    ///
+    /// This is intentionally hidden: launchers pass it so REST/WebUI session
+    /// inspection can show a meaningful task title for foreground recordings.
+    #[arg(
+        long = "task-prompt",
+        value_name = "TEXT",
+        hide = true,
+        env = "AH_RECORD_TASK_PROMPT"
+    )]
+    pub task_prompt: Option<String>,
 }
 
 /// Extract branch points from a recorded session

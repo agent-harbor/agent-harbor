@@ -40,6 +40,12 @@ struct CapturedLaunchRequest {
     vm_name: String,
     #[serde(default)]
     base_image: Option<String>,
+    #[serde(default)]
+    cpus: Option<u32>,
+    #[serde(default)]
+    memory_mb: Option<u32>,
+    #[serde(default)]
+    disk_gb: Option<u32>,
     agent: String,
     #[serde(default)]
     prompt: Option<String>,
@@ -127,6 +133,9 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         vm_orchestrator: "tart",
         vm_name: "lr3-thin-client-vm",
         base_image: Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test"),
+        cpus: Some(6),
+        memory_mb: Some(12_288),
+        disk_gb: Some(96),
         agent: "claude",
         prompt: Some("echo hi from inside the VM"),
         cwd: Some("/Users/admin/workspace"),
@@ -162,6 +171,9 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         body.base_image.as_deref(),
         Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test")
     );
+    assert_eq!(body.cpus, Some(6));
+    assert_eq!(body.memory_mb, Some(12_288));
+    assert_eq!(body.disk_gb, Some(96));
     assert_eq!(body.agent, "claude");
     assert_eq!(body.prompt.as_deref(), Some("echo hi from inside the VM"));
     assert_eq!(body.cwd.as_deref(), Some("/Users/admin/workspace"));
@@ -188,6 +200,9 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
         vm_orchestrator: "tart",
         vm_name: "lr3-minimal-vm",
         base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
         agent: "codex",
         prompt: None,
         cwd: None,
@@ -213,6 +228,9 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     let body = &captured[0];
     assert_eq!(body.prompt, None);
     assert_eq!(body.base_image, None);
+    assert_eq!(body.cpus, None);
+    assert_eq!(body.memory_mb, None);
+    assert_eq!(body.disk_gb, None);
     assert_eq!(body.owner_rest_base_url, None);
     assert_eq!(body.cwd, None);
     assert_eq!(body.model, None);
@@ -281,6 +299,9 @@ async fn cli_thin_client_propagates_timeout_status() {
         vm_orchestrator: "tart",
         vm_name: "lr3-timeout-case-vm",
         base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
         agent: "claude",
         prompt: None,
         cwd: None,
@@ -311,6 +332,9 @@ async fn cli_thin_client_propagates_error_status() {
         vm_orchestrator: "tart",
         vm_name: "lr3-error-case-vm",
         base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
         agent: "claude",
         prompt: None,
         cwd: None,

@@ -587,6 +587,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         };
         match orch.create_vm(&opts) {

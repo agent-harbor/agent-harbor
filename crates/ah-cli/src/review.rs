@@ -665,13 +665,14 @@ impl ReviewInvocation {
         println!("{}", format_command_for_display(&args));
 
         let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
-        let recording_env = review_recording_daemon_reviewer_env_for_output(&run.output_file)
-            .with_context(|| {
-                format!(
-                    "building review recording daemon environment for {}",
-                    run.output_file.display()
-                )
-            })?;
+        let recording_env =
+            review_recording_daemon_reviewer_env_for_output(&run.output_file, &run.reviewer)
+                .with_context(|| {
+                    format!(
+                        "building review recording daemon environment for {}",
+                        run.output_file.display()
+                    )
+                })?;
         let mut command = Command::new(executable);
         command
             .args(&args)
@@ -978,8 +979,6 @@ impl ReviewInvocation {
         // own account via the existing M9 single-account path.
         let per_reviewer_accounts =
             resolve_per_reviewer_accounts(&self.common, reviewers, chrono::Utc::now()).await?;
-        let recording_env = review_recording_daemon_reviewer_env(run_dir);
-
         for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
             let workspace =
                 prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
@@ -1073,6 +1072,8 @@ impl ReviewInvocation {
                 &collect_output_files,
                 account_override,
             )?;
+            let recording_env =
+                review_recording_daemon_reviewer_env_for_reviewer(run_dir, reviewer);
             let command = build_review_shell_command(
                 &args,
                 &workspace.exec_path,
@@ -1796,8 +1797,25 @@ fn review_recording_daemon_reviewer_env(run_dir: &Path) -> Vec<(OsString, OsStri
     env
 }
 
+fn review_recording_task_prompt(reviewer: &str) -> String {
+    format!("ah review {reviewer} reviewer")
+}
+
+fn review_recording_daemon_reviewer_env_for_reviewer(
+    run_dir: &Path,
+    reviewer: &str,
+) -> Vec<(OsString, OsString)> {
+    let mut env = review_recording_daemon_reviewer_env(run_dir);
+    env.push((
+        OsString::from("AH_RECORD_TASK_PROMPT"),
+        OsString::from(review_recording_task_prompt(reviewer)),
+    ));
+    env
+}
+
 fn review_recording_daemon_reviewer_env_for_output(
     output_file: &Path,
+    reviewer: &str,
 ) -> anyhow::Result<Vec<(OsString, OsString)>> {
     let run_dir = output_file.parent().ok_or_else(|| {
         anyhow::anyhow!(
@@ -1805,7 +1823,9 @@ fn review_recording_daemon_reviewer_env_for_output(
             output_file.display()
         )
     })?;
-    Ok(review_recording_daemon_reviewer_env(run_dir))
+    Ok(review_recording_daemon_reviewer_env_for_reviewer(
+        run_dir, reviewer,
+    ))
 }
 
 fn apply_review_recording_daemon_reviewer_env(command: &mut Command, env: &[(OsString, OsString)]) {
@@ -5759,10 +5779,28 @@ mod tests {
     use std::ffi::OsStr;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[cfg(unix)]
     fn mode_bits(path: &Path) -> u32 {
         fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = PathBuf::from("target/test-logs/ah-cli-review");
+        fs::create_dir_all(&dir).expect("create test log dir");
+        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    fn log_failure_hint(path: &Path) -> String {
+        let size = fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
     }
 
     fn common_args() -> ReviewCommonArgs {
@@ -5941,6 +5979,44 @@ mod tests {
         assert_eq!(
             lines[5],
             daemon_home.join("daemon.sqlite").display().to_string()
+        );
+    }
+
+    #[test]
+    fn reviewer_process_env_sets_concise_recording_task_prompt() {
+        let log = write_test_log(
+            "reviewer-recording-task-prompt",
+            "verifies ah review supplies a concise per-reviewer session label for recorder metadata\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("target/ah-review/run-123");
+        fs::create_dir_all(&run_dir).expect("create run dir");
+
+        let recording_env = review_recording_daemon_reviewer_env_for_reviewer(
+            &run_dir,
+            "security-execution-boundaries",
+        );
+        let task_prompt = recording_env
+            .iter()
+            .find(|(key, _)| key == OsStr::new("AH_RECORD_TASK_PROMPT"))
+            .map(|(_, value)| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| {
+                panic!(
+                    "recording env must include AH_RECORD_TASK_PROMPT; {}",
+                    log_failure_hint(&log)
+                )
+            });
+
+        assert_eq!(
+            task_prompt,
+            "ah review security-execution-boundaries reviewer",
+            "task prompt should identify the reviewer without embedding the full prompt; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            !task_prompt.contains("Full codebase review"),
+            "task prompt should be a concise label, not the generated prompt body; {}",
+            log_failure_hint(&log)
         );
     }
 

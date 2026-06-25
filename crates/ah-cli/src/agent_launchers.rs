@@ -172,6 +172,22 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         .collect()
 }
 
+fn recording_task_prompt(prompt: Option<String>) -> Option<String> {
+    std::env::var("AH_RECORD_TASK_PROMPT")
+        .ok()
+        .and_then(non_blank_recording_task_prompt)
+        .or_else(|| prompt.and_then(non_blank_recording_task_prompt))
+}
+
+fn non_blank_recording_task_prompt(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn recording_task_manager_socket(monitoring_enabled: bool) -> Option<String> {
     if !monitoring_enabled {
         return None;
@@ -639,7 +655,7 @@ macro_rules! define_agent_launcher {
                 if should_record {
                     // Wrap execution with the recorder: re-invoke ourselves
                     // with --no-record as a child of RecordArgs.
-                    return self.run_with_recording(headless).await;
+                    return self.run_with_recording(headless, prompt).await;
                 }
 
                 // No recording — run the agent directly
@@ -671,7 +687,11 @@ macro_rules! define_agent_launcher {
                 }
             }
 
-            async fn run_with_recording(self, headless: bool) -> anyhow::Result<()> {
+            async fn run_with_recording(
+                self,
+                headless: bool,
+                prompt: Option<String>,
+            ) -> anyhow::Result<()> {
                 let session_id = uuid::Uuid::new_v4().to_string();
                 let (command, args) = build_no_record_command();
                 let out_file = std::env::var_os("AH_RECORD_OUT_FILE")
@@ -694,6 +714,7 @@ macro_rules! define_agent_launcher {
         let notification_socket =
             monitoring_enabled.then(|| recording_notification_socket(&session_id));
                 let agent_model = self.common.model.clone();
+                let task_prompt = recording_task_prompt(prompt);
 
                 let mut env_vars = recording_env_vars_for_agent($agent);
                 env_vars.extend(recording_infrastructure_env_vars());
@@ -743,6 +764,7 @@ macro_rules! define_agent_launcher {
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
                         .unwrap_or(750),
+                    task_prompt,
                 };
 
                 if recording_backend == RecordingBackend::PassthroughApi {
@@ -821,6 +843,8 @@ define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct EnvGuard {
         key: &'static str,
@@ -858,6 +882,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = PathBuf::from("target/test-logs/ah-cli-agent-launchers");
+        std::fs::create_dir_all(&dir).expect("create test log dir");
+        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    fn log_failure_hint(path: &Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
     }
 
     fn existing_test_file() -> String {
@@ -930,6 +971,36 @@ mod tests {
         assert!(
             !env_vars.iter().any(|value| value.starts_with("AH_DAEMON_PAYLOAD_VERSION=")),
             "the child should compute its own payload version for the ah binary it is running"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn recording_task_prompt_prefers_environment_label_over_prompt_file_body() {
+        let log = write_test_log(
+            "recording-task-prompt-prefers-env",
+            "verifies review-provided task labels avoid exposing the full prompt-file body in metadata\n",
+        );
+        let _label = EnvGuard::set(
+            "AH_RECORD_TASK_PROMPT",
+            "  ah review security-execution-boundaries reviewer  ",
+        );
+
+        let task_prompt = recording_task_prompt(Some(
+            "Full codebase review prompt with sensitive context".into(),
+        ))
+        .unwrap_or_else(|| {
+            panic!(
+                "task prompt should resolve from env; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert_eq!(
+            task_prompt,
+            "ah review security-execution-boundaries reviewer",
+            "metadata label should be trimmed and prefer AH_RECORD_TASK_PROMPT; {}",
+            log_failure_hint(&log)
         );
     }
 

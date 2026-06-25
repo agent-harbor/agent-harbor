@@ -58,6 +58,10 @@ use ah_vm::backends::tart::TartOrchestrator;
 use ah_vm::orchestrator::VmOrchestrator;
 use async_trait::async_trait;
 
+const DEFAULT_VM_SESSION_CPUS: u32 = 4;
+const DEFAULT_VM_SESSION_MEMORY_MB: u32 = 8192;
+const DEFAULT_VM_SESSION_DISK_GB: u32 = 80;
+
 /// Production launcher backed by a long-lived [`TartOrchestrator`].
 ///
 /// Held inside an [`Arc`] on [`ah_rest_server::state::AppState`]; the
@@ -139,9 +143,21 @@ impl VmSessionLauncher for TartVmSessionLauncher {
         let opts = VmCreateOptions {
             name: Some(session_name.as_str()),
             image: image.as_str(),
-            cpus: None,
-            memory_mb: None,
-            disk_gb: None,
+            cpus: Some(vm_session_resource_u32(
+                spec.cpus,
+                "AH_VM_SESSION_CPUS",
+                DEFAULT_VM_SESSION_CPUS,
+            )),
+            memory_mb: Some(vm_session_resource_u32(
+                spec.memory_mb,
+                "AH_VM_SESSION_MEMORY_MB",
+                DEFAULT_VM_SESSION_MEMORY_MB,
+            )),
+            disk_gb: Some(vm_session_resource_u32(
+                spec.disk_gb,
+                "AH_VM_SESSION_DISK_GB",
+                DEFAULT_VM_SESSION_DISK_GB,
+            )),
             mounts: Vec::new(),
             ssh_user: None,
             cloud_init: None,
@@ -269,9 +285,21 @@ impl VmSessionLauncher for CloudInitVmSessionLauncher {
         let opts = VmCreateOptions {
             name: Some(spec.vm_name.as_str()),
             image: image.as_str(),
-            cpus: None,
-            memory_mb: None,
-            disk_gb: None,
+            cpus: Some(vm_session_resource_u32(
+                spec.cpus,
+                "AH_VM_SESSION_CPUS",
+                DEFAULT_VM_SESSION_CPUS,
+            )),
+            memory_mb: Some(vm_session_resource_u32(
+                spec.memory_mb,
+                "AH_VM_SESSION_MEMORY_MB",
+                DEFAULT_VM_SESSION_MEMORY_MB,
+            )),
+            disk_gb: Some(vm_session_resource_u32(
+                spec.disk_gb,
+                "AH_VM_SESSION_DISK_GB",
+                DEFAULT_VM_SESSION_DISK_GB,
+            )),
             mounts: Vec::new(),
             ssh_user: Some("agent"),
             cloud_init: Some(user_data_path.as_path()),
@@ -582,6 +610,17 @@ fn default_vm_diagnostics_root() -> Option<PathBuf> {
     })
 }
 
+fn vm_session_resource_u32(requested: Option<u32>, env_name: &str, default: u32) -> u32 {
+    if let Some(requested) = requested.filter(|value| *value > 0) {
+        return requested;
+    }
+    std::env::var(env_name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
 fn collect_vm_launch_diagnostics(
     orchestrator: &dyn VmOrchestrator,
     vm_id: &str,
@@ -607,11 +646,37 @@ mod tests {
     use ah_vm::mock::MockVmOrchestrator;
     use std::ffi::OsStr;
 
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = &self.old {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
     fn sample_spec() -> VmLaunchSpec {
         VmLaunchSpec {
             vm_orchestrator: "qemu".to_string(),
             vm_name: "ah-agent-test".to_string(),
             base_image: Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test".to_string()),
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
             bootstrap_jwt: "test-jwt".to_string(),
             bootstrap_jti: "test-jti-12345678".to_string(),
             server_url: "http://127.0.0.1:41029".to_string(),
@@ -623,7 +688,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn cloud_init_launcher_uses_base_image_identity_and_teardown() {
+        let _cpus = EnvGuard::set("AH_VM_SESSION_CPUS", "4");
+        let _memory = EnvGuard::set("AH_VM_SESSION_MEMORY_MB", "8192");
+        let _disk = EnvGuard::set("AH_VM_SESSION_DISK_GB", "80");
         let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
         let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
         let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
@@ -654,6 +723,18 @@ mod tests {
         assert!(
             create_args.iter().any(|arg| arg == "ssh_user=agent"),
             "cloud-init VM sessions should use the Linux project image user, got {create_args:?}"
+        );
+        assert!(
+            create_args.iter().any(|arg| arg == "cpus=4"),
+            "daemon-backed VM sessions must pass recipe-grade vCPUs, got {create_args:?}"
+        );
+        assert!(
+            create_args.iter().any(|arg| arg == "memory_mb=8192"),
+            "daemon-backed VM sessions must not fall back to QEMU's 2 GiB default, got {create_args:?}"
+        );
+        assert!(
+            create_args.iter().any(|arg| arg == "disk_gb=80"),
+            "daemon-backed VM sessions must pass enough disk for Nix/Cargo caches, got {create_args:?}"
         );
         assert!(
             create_args

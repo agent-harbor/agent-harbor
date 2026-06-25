@@ -818,6 +818,12 @@ pub struct VmSessionLaunchRestRequest<'a> {
     pub vm_name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_image: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_gb: Option<u32>,
     pub agent: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<&'a str>,
@@ -948,6 +954,9 @@ mod tests {
             vm_orchestrator: "devcontainer",
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test",
             base_image: None,
+            cpus: Some(6),
+            memory_mb: Some(12_288),
+            disk_gb: Some(96),
             agent: "claude",
             prompt: Some("review"),
             cwd: Some("/home/agent/agent-harbor"),
@@ -969,6 +978,9 @@ mod tests {
 
         assert_eq!(encoded["fs_snapshots"], "agentfs");
         assert_eq!(encoded["owner_rest_base_url"], "http://127.0.0.1:3001");
+        assert_eq!(encoded["cpus"], 6);
+        assert_eq!(encoded["memory_mb"], 12_288);
+        assert_eq!(encoded["disk_gb"], 96);
         assert_eq!(encoded["output_files"][0], "target/ah-review/report.json");
     }
 }
