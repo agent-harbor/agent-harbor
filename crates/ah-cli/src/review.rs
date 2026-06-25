@@ -665,12 +665,20 @@ impl ReviewInvocation {
         println!("{}", format_command_for_display(&args));
 
         let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
+        let recording_env = review_recording_daemon_reviewer_env_for_output(&run.output_file)
+            .with_context(|| {
+                format!(
+                    "building review recording daemon environment for {}",
+                    run.output_file.display()
+                )
+            })?;
         let mut command = Command::new(executable);
         command
             .args(&args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        apply_review_recording_daemon_reviewer_env(&mut command, &recording_env);
         let status = run_reviewer_process(&mut command, &run.reviewer).await?;
 
         if !status.success() {
@@ -691,15 +699,16 @@ impl ReviewInvocation {
         // here — see `run_prepared_reviewers_directly` /
         // `wait_for_parallel_reviewers` for the workspace-isolated paths
         // that do.
-        let mut driver = LocalReviewerGateDriver::new(
-            run.reviewer.clone(),
-            run.output_file.clone(),
-            run.prompt_file.clone(),
-            args.clone(),
-            repo_root.to_path_buf(),
-            None,
-            None,
-        );
+        let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
+            reviewer: run.reviewer.clone(),
+            output_file: run.output_file.clone(),
+            original_prompt_file: run.prompt_file.clone(),
+            launcher_args: args.clone(),
+            cwd: repo_root.to_path_buf(),
+            base_commit: None,
+            remote_patch_file: None,
+            recording_env,
+        });
         let outcome = run_reviewer_schema_gate(&run.output_file, &mut driver).await?;
         if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
             anyhow::bail!(
@@ -969,6 +978,7 @@ impl ReviewInvocation {
         // own account via the existing M9 single-account path.
         let per_reviewer_accounts =
             resolve_per_reviewer_accounts(&self.common, reviewers, chrono::Utc::now()).await?;
+        let recording_env = review_recording_daemon_reviewer_env(run_dir);
 
         for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
             let workspace =
@@ -1069,6 +1079,7 @@ impl ReviewInvocation {
                 &output_file,
                 &status_file,
                 repo_root,
+                &recording_env,
             )?;
             plans.push(ParallelReviewerRun {
                 reviewer: reviewer.clone(),
@@ -1081,6 +1092,7 @@ impl ReviewInvocation {
                 status_file,
                 args,
                 command,
+                recording_env: recording_env.clone(),
             });
         }
 
@@ -1749,6 +1761,56 @@ fn review_recording_daemon_paths(run_dir: &Path) -> ReviewRecordingDaemonPaths {
         pid_file_path: state_dir.join("server.pid"),
         control_sock_path: runtime_dir.join("daemon.sock"),
         task_manager_sock_path: runtime_dir.join("task-manager.sock"),
+    }
+}
+
+fn review_recording_daemon_reviewer_env(run_dir: &Path) -> Vec<(OsString, OsString)> {
+    let paths = review_recording_daemon_paths(run_dir);
+    let daemon_home_path = review_recording_daemon_home_path(&paths.pid_file_path);
+    let daemon_db_path = daemon_home_path.join("daemon.sqlite");
+    let mut env = vec![
+        (
+            OsString::from("AH_DAEMON_PID_FILE"),
+            paths.pid_file_path.into_os_string(),
+        ),
+        (
+            OsString::from("AH_DAEMON_CONTROL_SOCK"),
+            paths.control_sock_path.clone().into_os_string(),
+        ),
+        (
+            OsString::from("AH_TASK_MANAGER_SOCKET"),
+            paths.task_manager_sock_path.into_os_string(),
+        ),
+        (OsString::from("AH_HOME"), daemon_home_path.into_os_string()),
+        (
+            OsString::from("AH_DAEMON_DB_PATH"),
+            daemon_db_path.into_os_string(),
+        ),
+    ];
+    if let Some(socket_dir) = paths.control_sock_path.parent() {
+        env.push((
+            OsString::from("AH_SOCKET_DIR"),
+            socket_dir.as_os_str().to_os_string(),
+        ));
+    }
+    env
+}
+
+fn review_recording_daemon_reviewer_env_for_output(
+    output_file: &Path,
+) -> anyhow::Result<Vec<(OsString, OsString)>> {
+    let run_dir = output_file.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "review output path {} has no parent directory",
+            output_file.display()
+        )
+    })?;
+    Ok(review_recording_daemon_reviewer_env(run_dir))
+}
+
+fn apply_review_recording_daemon_reviewer_env(command: &mut Command, env: &[(OsString, OsString)]) {
+    for (key, value) in env {
+        command.env(key, value);
     }
 }
 
@@ -2592,15 +2654,16 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
             // prompt-file with the nudge text appended, which is the
             // simpler scope-C strategy preferred over converting the
             // reviewer to a long-lived ACP session.
-            let mut driver = LocalReviewerGateDriver::new(
-                plan.reviewer.clone(),
-                plan.output_file.clone(),
-                plan.prompt_file.clone(),
-                plan.args.clone(),
-                plan.workspace.exec_path.clone(),
-                plan.workspace.base_commit.clone(),
-                plan.remote_patch_file.clone(),
-            );
+            let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
+                reviewer: plan.reviewer.clone(),
+                output_file: plan.output_file.clone(),
+                original_prompt_file: plan.prompt_file.clone(),
+                launcher_args: plan.args.clone(),
+                cwd: plan.workspace.exec_path.clone(),
+                base_commit: plan.workspace.base_commit.clone(),
+                remote_patch_file: plan.remote_patch_file.clone(),
+                recording_env: plan.recording_env.clone(),
+            });
             let outcome = match run_reviewer_schema_gate(&plan.output_file, &mut driver).await {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -2702,6 +2765,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        apply_review_recording_daemon_reviewer_env(&mut command, &plan.recording_env);
         let status = run_reviewer_process(&mut command, &plan.reviewer).await?;
         let status_code = status.status_code();
         fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
@@ -2723,15 +2787,16 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
         // reuses `plan.args` (the same `ah <agent>` invocation) so the
         // relaunch sees the same sandbox, VM/devcontainer, home-isolation,
         // and filesystem snapshot settings as the initial launch.
-        let mut driver = LocalReviewerGateDriver::new(
-            plan.reviewer.clone(),
-            plan.output_file.clone(),
-            plan.prompt_file.clone(),
-            plan.args.clone(),
-            plan.workspace.exec_path.clone(),
-            plan.workspace.base_commit.clone(),
-            plan.remote_patch_file.clone(),
-        );
+        let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
+            reviewer: plan.reviewer.clone(),
+            output_file: plan.output_file.clone(),
+            original_prompt_file: plan.prompt_file.clone(),
+            launcher_args: plan.args.clone(),
+            cwd: plan.workspace.exec_path.clone(),
+            base_commit: plan.workspace.base_commit.clone(),
+            remote_patch_file: plan.remote_patch_file.clone(),
+            recording_env: plan.recording_env.clone(),
+        });
         let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
         if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
             anyhow::bail!(
@@ -4349,6 +4414,7 @@ fn build_review_shell_command(
     output_file: &Path,
     status_file: &Path,
     return_cwd: &Path,
+    recording_env: &[(OsString, OsString)],
 ) -> anyhow::Result<String> {
     let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     let command = format_executable_command(&executable, args);
@@ -4358,7 +4424,7 @@ fn build_review_shell_command(
         output_file,
         status_file,
         return_cwd,
-        &review_shell_env_unset_prelude(),
+        &review_shell_env_prelude(recording_env),
     );
     Ok(format!("sh -lc {}", shell_escape(&script)))
 }
@@ -4471,6 +4537,24 @@ fn review_shell_env_unset_prelude() -> String {
     review_shell_env_unset_prelude_for(REVIEW_CREDENTIAL_ENV_VARS, |key| {
         std::env::var_os(key).is_some()
     })
+}
+
+fn review_shell_env_prelude(recording_env: &[(OsString, OsString)]) -> String {
+    let mut prelude = review_shell_env_unset_prelude();
+    prelude.push_str(&review_shell_env_export_prelude(recording_env));
+    prelude
+}
+
+fn review_shell_env_export_prelude(recording_env: &[(OsString, OsString)]) -> String {
+    let mut prelude = String::new();
+    for (key, value) in recording_env {
+        prelude.push_str("export ");
+        prelude.push_str(&key.to_string_lossy());
+        prelude.push('=');
+        prelude.push_str(&shell_escape(&value.to_string_lossy()));
+        prelude.push('\n');
+    }
+    prelude
 }
 
 fn review_shell_env_unset_prelude_for(keys: &[&str], is_present: impl Fn(&str) -> bool) -> String {
@@ -4816,6 +4900,7 @@ struct ParallelReviewerRun {
     status_file: PathBuf,
     args: Vec<String>,
     command: String,
+    recording_env: Vec<(OsString, OsString)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5513,30 +5598,35 @@ pub(crate) struct LocalReviewerGateDriver {
     cwd: PathBuf,
     base_commit: Option<String>,
     remote_patch_file: Option<PathBuf>,
+    recording_env: Vec<(OsString, OsString)>,
     /// Nudges sent so far; the count is used to disambiguate the temporary
     /// nudge prompt files written for each retry so we don't trample the
     /// previous turn's prompt while it is still being read.
     nudge_count: usize,
 }
 
+pub(crate) struct LocalReviewerGateDriverParams {
+    reviewer: String,
+    output_file: PathBuf,
+    original_prompt_file: PathBuf,
+    launcher_args: Vec<String>,
+    cwd: PathBuf,
+    base_commit: Option<String>,
+    remote_patch_file: Option<PathBuf>,
+    recording_env: Vec<(OsString, OsString)>,
+}
+
 impl LocalReviewerGateDriver {
-    pub(crate) fn new(
-        reviewer: String,
-        output_file: PathBuf,
-        original_prompt_file: PathBuf,
-        launcher_args: Vec<String>,
-        cwd: PathBuf,
-        base_commit: Option<String>,
-        remote_patch_file: Option<PathBuf>,
-    ) -> Self {
+    pub(crate) fn new(params: LocalReviewerGateDriverParams) -> Self {
         Self {
-            reviewer,
-            output_file,
-            original_prompt_file,
-            launcher_args,
-            cwd,
-            base_commit,
-            remote_patch_file,
+            reviewer: params.reviewer,
+            output_file: params.output_file,
+            original_prompt_file: params.original_prompt_file,
+            launcher_args: params.launcher_args,
+            cwd: params.cwd,
+            base_commit: params.base_commit,
+            remote_patch_file: params.remote_patch_file,
+            recording_env: params.recording_env,
             nudge_count: 0,
         }
     }
@@ -5650,6 +5740,7 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        apply_review_recording_daemon_reviewer_env(&mut command, &self.recording_env);
         let status = run_reviewer_process(&mut command, &self.reviewer).await?;
         if !status.success() {
             anyhow::bail!(
@@ -5811,6 +5902,45 @@ mod tests {
             paths.control_sock_path.parent(),
             paths.task_manager_sock_path.parent(),
             "review control and task-manager sockets must share the private socket namespace"
+        );
+    }
+
+    #[tokio::test]
+    async fn reviewer_process_env_points_at_review_recording_daemon() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("target/ah-review/run-123");
+        fs::create_dir_all(&run_dir).expect("create run dir");
+        let recording_env = review_recording_daemon_reviewer_env(&run_dir);
+
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf '%s\n%s\n%s\n%s\n%s\n%s\n' \"$AH_DAEMON_PID_FILE\" \"$AH_DAEMON_CONTROL_SOCK\" \"$AH_SOCKET_DIR\" \"$AH_TASK_MANAGER_SOCKET\" \"$AH_HOME\" \"$AH_DAEMON_DB_PATH\"",
+        ]);
+        apply_review_recording_daemon_reviewer_env(&mut command, &recording_env);
+
+        let output = command.output().await.expect("run child");
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        let lines = stdout.lines().collect::<Vec<_>>();
+        let paths = review_recording_daemon_paths(&run_dir);
+        let daemon_home = review_recording_daemon_home_path(&paths.pid_file_path);
+
+        assert_eq!(lines[0], paths.pid_file_path.display().to_string());
+        assert_eq!(lines[1], paths.control_sock_path.display().to_string());
+        assert_eq!(
+            lines[2],
+            paths.control_sock_path.parent().expect("socket dir").display().to_string()
+        );
+        assert_eq!(lines[3], paths.task_manager_sock_path.display().to_string());
+        assert_eq!(lines[4], daemon_home.display().to_string());
+        assert_eq!(
+            lines[5],
+            daemon_home.join("daemon.sqlite").display().to_string()
         );
     }
 
@@ -6484,6 +6614,7 @@ mod tests {
             status_file: PathBuf::from(format!("/tmp/s-{idx}.status")),
             args: Vec::new(),
             command: format!("echo {reviewer}"),
+            recording_env: Vec::new(),
         }
     }
 
@@ -6734,17 +6865,37 @@ mod tests {
     }
 
     #[test]
+    fn review_shell_env_export_prelude_exports_recording_daemon_variables() {
+        let recording_env = vec![(
+            OsString::from("AH_DAEMON_PID_FILE"),
+            OsString::from("/tmp/ah-review/run/recording-daemon/server.pid"),
+        )];
+
+        assert_eq!(
+            review_shell_env_export_prelude(&recording_env),
+            "export AH_DAEMON_PID_FILE='/tmp/ah-review/run/recording-daemon/server.pid'\n"
+        );
+    }
+
+    #[test]
     fn review_shell_command_exits_after_stable_report_file() {
+        let recording_env = vec![(
+            OsString::from("AH_DAEMON_PID_FILE"),
+            OsString::from("/tmp/ah-review/run/recording-daemon/server.pid"),
+        )];
         let command = build_review_shell_command(
             &["gemini".to_string(), "--non-interactive".to_string()],
             Path::new("/workspace/repo"),
             Path::new("/workspace/repo/target/ah-review/run/ah-review-security.json"),
             Path::new("/tmp/ah-review/run/ah-review-security.status"),
             Path::new("/workspace/original"),
+            &recording_env,
         )
         .expect("shell command");
 
         assert!(command.contains("review_pid=$!"));
+        assert!(command.contains("AH_DAEMON_PID_FILE"));
+        assert!(command.contains("/tmp/ah-review/run/recording-daemon/server.pid"));
         assert!(!command.contains("start_time=$(date +%s)"));
         assert!(!command.contains("timeout_seconds=1800"));
         assert!(!command.contains("timed out after"));
@@ -6982,6 +7133,7 @@ mod tests {
                 status_file: run_dir.path().join(format!("ah-review-{reviewer}.status")),
                 args: vec!["claude".to_string()],
                 command: "true".to_string(),
+                recording_env: Vec::new(),
             });
         }
 
@@ -7044,6 +7196,7 @@ mod tests {
             status_file: run_dir.path().join("ah-review-security-secrets.status"),
             args: Vec::new(),
             command: String::new(),
+            recording_env: Vec::new(),
         };
 
         archive_review_reports(&[plan]).expect("archive report");
@@ -7081,6 +7234,7 @@ mod tests {
             status_file: run_dir.path().join("ah-review-security.status"),
             args: vec!["claude".to_string()],
             command: "true".to_string(),
+            recording_env: Vec::new(),
         };
 
         write_parallel_manifest(run_dir.path(), &[plan]).expect("write manifest");
@@ -7280,6 +7434,7 @@ mod tests {
                 status_file,
                 args: Vec::new(),
                 command: String::new(),
+                recording_env: Vec::new(),
             }
         }
 
@@ -7336,6 +7491,7 @@ mod tests {
             status_file: status_file.clone(),
             args: Vec::new(),
             command: String::new(),
+            recording_env: Vec::new(),
         };
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;

@@ -155,6 +155,7 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         "AH_DAEMON_PID_FILE",
         "AH_DAEMON_CONTROL_SOCK",
         "AH_SOCKET_DIR",
+        "AH_TASK_MANAGER_SOCKET",
         "AH_HOME",
         "AH_DAEMON_DB_PATH",
         "AH_VM_SESSION_LAUNCH_URL",
@@ -907,6 +908,7 @@ mod tests {
         let _pid = EnvGuard::set("AH_DAEMON_PID_FILE", "/tmp/review-run/server.pid");
         let _control = EnvGuard::set("AH_DAEMON_CONTROL_SOCK", "/tmp/review-run/daemon.sock");
         let _socket_dir = EnvGuard::set("AH_SOCKET_DIR", "/tmp/review-run");
+        let _task_manager = EnvGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/review-run/tm.sock");
         let _home = EnvGuard::set("AH_HOME", "/tmp/review-run/home");
         let _db = EnvGuard::set("AH_DAEMON_DB_PATH", "/tmp/review-run/daemon.sqlite");
         let _launch = EnvGuard::set("AH_VM_SESSION_LAUNCH_URL", "http://127.0.0.1:40123");
@@ -920,6 +922,7 @@ mod tests {
             env_vars.contains(&"AH_DAEMON_CONTROL_SOCK=/tmp/review-run/daemon.sock".to_string())
         );
         assert!(env_vars.contains(&"AH_SOCKET_DIR=/tmp/review-run".to_string()));
+        assert!(env_vars.contains(&"AH_TASK_MANAGER_SOCKET=/tmp/review-run/tm.sock".to_string()));
         assert!(env_vars.contains(&"AH_HOME=/tmp/review-run/home".to_string()));
         assert!(env_vars.contains(&"AH_DAEMON_DB_PATH=/tmp/review-run/daemon.sqlite".to_string()));
         assert!(env_vars.contains(&"AH_VM_SESSION_LAUNCH_URL=http://127.0.0.1:40123".to_string()));
