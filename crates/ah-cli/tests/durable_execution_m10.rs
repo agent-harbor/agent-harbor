@@ -202,6 +202,7 @@ fn spec(orchestrator: &str, jti: &str, vm_name: &str) -> VmLaunchSpec {
     VmLaunchSpec {
         vm_orchestrator: orchestrator.to_string(),
         vm_name: vm_name.to_string(),
+        base_image: None,
         bootstrap_jwt: "jwt".to_string(),
         bootstrap_jti: jti.to_string(),
         server_url: "https://127.0.0.1:4111".to_string(),

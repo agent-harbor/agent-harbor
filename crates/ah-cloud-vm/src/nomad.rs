@@ -412,20 +412,35 @@ impl CloudOrchestrator for NomadOrchestrator {
             if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
                 continue;
             }
+            // Nomad reports `SubmitTime` as epoch-NANOSECONDS; normalize it to
+            // RFC-3339 so the restore runbook gets a real creation timestamp
+            // instead of always routing to operator approval.
+            let created_at = job
+                .get("SubmitTime")
+                .and_then(|v| v.as_i64())
+                .and_then(nomad_submit_time_to_rfc3339);
             out.push(TaggedResource {
                 vm_id: id.clone(),
                 cloud_resource_uri: Some(self.job_url(&id)),
                 state: nomad_status_to_vmstate(job_status),
                 tags,
                 session_group_id: None,
-                // Nomad reports SubmitTime as epoch-nanoseconds, not RFC-3339;
-                // not normalized on the list path, so the restore runbook treats
-                // it as creation-time-unknown.
-                created_at: None,
+                created_at,
             });
         }
         Ok(out)
     }
+}
+
+/// Convert a Nomad `Job.SubmitTime` (epoch-nanoseconds) to an RFC-3339 string.
+/// Returns `None` for a non-positive or out-of-range value.
+fn nomad_submit_time_to_rfc3339(submit_time_nanos: i64) -> Option<String> {
+    if submit_time_nanos <= 0 {
+        return None;
+    }
+    let secs = submit_time_nanos / 1_000_000_000;
+    let nanos = (submit_time_nanos % 1_000_000_000) as u32;
+    chrono::DateTime::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339())
 }
 
 /// Map a Nomad job `Status` to the adapter's [`VmState`].
@@ -591,6 +606,35 @@ mod tests {
         assert_eq!(
             r.tags.get("ah-owner").map(String::as_str),
             Some("deploy-xyz")
+        );
+    }
+
+    /// S7-cloud created_at: Nomad reports `Job.SubmitTime` in epoch-NANOSECONDS;
+    /// `list_tagged` must normalize it to RFC-3339 so the restore runbook has a
+    /// real creation timestamp instead of routing to operator approval.
+    #[test]
+    fn list_tagged_populates_created_at_from_submit_time() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/v1/jobs", |_| {
+            CannedResponse::ok_json(serde_json::json!([
+                {
+                    "ID": "ah-vm-owned",
+                    "Status": "running",
+                    // 2024-06-01T12:00:00Z in epoch-nanoseconds.
+                    "SubmitTime": 1_717_243_200_000_000_000_i64,
+                    "Meta": {"ah-owner": "deploy-xyz", "ah-lease-id": "lease-1"}
+                }
+            ]))
+        });
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1);
+        let created = found[0].created_at.as_deref().expect("created_at populated");
+        assert!(
+            created.starts_with("2024-06-01T12:00:00"),
+            "SubmitTime must normalize to RFC-3339; got: {created}"
         );
     }
 

@@ -506,6 +506,7 @@ mod tests {
         VmLaunchSpec {
             vm_orchestrator: "devcontainer".to_string(),
             vm_name: "ah-linux-debian-12-test:latest".to_string(),
+            base_image: None,
             bootstrap_jwt: "test-jwt".to_string(),
             bootstrap_jti: "test-jti-12345678".to_string(),
             server_url: "https://127.0.0.1:4111".to_string(),

@@ -44,8 +44,17 @@ pub struct VmLaunchSpec {
     /// `"tart"` | `"lima"` | `"qemu"` — selects the VM backend.
     pub vm_orchestrator: String,
     /// Stable VM identifier (also used as the executor_id key the
-    /// in-VM daemon registers under).
+    /// in-VM daemon registers under). This is the resource NAME, never
+    /// the image reference.
     pub vm_name: String,
+    /// Optional base-image reference the cloud adapter boots from
+    /// (e.g. an AMI id, a GCE image family, an Azure ACG version).
+    /// `None` lets the adapter resolve its own default base image
+    /// (e.g. AWS `resolve_base_image`); it MUST NOT be defaulted to the
+    /// session id / `vm_name`, which is a resource name, not an image —
+    /// passing the session id as the image makes GCP/OCI/Hetzner/Azure/
+    /// DO/OpenStack fail with image-not-found.
+    pub base_image: Option<String>,
     /// Bootstrap JWT the in-VM daemon will redeem.
     pub bootstrap_jwt: String,
     /// JTI of `bootstrap_jwt` — surfaced so the handler can verify the

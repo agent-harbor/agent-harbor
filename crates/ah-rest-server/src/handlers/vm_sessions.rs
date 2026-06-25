@@ -93,8 +93,15 @@ pub struct VmSessionLaunchRequest {
     /// else to the VM implementation.
     pub vm_orchestrator: String,
     /// Stable VM identifier — surfaces in the JWT scope, the
-    /// presence-registry key, and the response.
+    /// presence-registry key, and the response. This is the resource
+    /// NAME, never the image reference.
     pub vm_name: String,
+    /// Optional base-image reference the cloud adapter boots from
+    /// (e.g. an AMI id, a GCE image family, an Azure ACG version).
+    /// `None` lets the adapter resolve its own default base image; the
+    /// session id / `vm_name` is NEVER used as the image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_image: Option<String>,
     /// Agent kind (`"claude"`, `"codex"`, …) — echoed back to the
     /// caller for symmetry but the dispatch step is its own RPC.
     pub agent: String,
@@ -332,6 +339,7 @@ pub async fn launch(
     let spec = VmLaunchSpec {
         vm_orchestrator: req.vm_orchestrator.clone(),
         vm_name: req.vm_name.clone(),
+        base_image: req.base_image.clone(),
         bootstrap_jwt: minted.token.clone(),
         bootstrap_jti: minted.jti.clone(),
         server_url: req.server_url.clone(),
@@ -928,6 +936,7 @@ mod tests {
         VmSessionLaunchRequest {
             vm_orchestrator: "devcontainer".to_string(),
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test".to_string(),
+            base_image: None,
             agent: "claude".to_string(),
             prompt: prompt.map(ToString::to_string),
             cwd: Some("/home/agent/agent-harbor".to_string()),

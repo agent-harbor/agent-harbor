@@ -199,6 +199,14 @@ async fn process_create(
     // (even from another replica) is a provider no-op.
     let token = op.provider_idempotency_key.clone();
     let vm_name = lease.session_id.clone().unwrap_or_else(|| lease_id.clone());
+    // The base image to boot. The launcher records it on the lease
+    // `attributes` (`{"base_image": ...}`); when absent we pass the `"default"`
+    // sentinel so the adapter resolves its own base image (e.g. AWS
+    // `resolve_base_image`). We must NOT pass `vm_name` (a resource name) as the
+    // image — that makes GCP/OCI/Hetzner/Azure/DO/OpenStack fail with
+    // image-not-found.
+    let base_image = base_image_from_attributes(lease.attributes.as_deref())
+        .unwrap_or_else(|| "default".to_string());
     // Prefer the REAL BI1 bootstrap payload the launcher committed into the op
     // (server_url, fleet url, JWT + JTI, CA pin) so the worker-created VM can
     // actually enroll. Fall back to a minimal payload only if the op carried
@@ -214,7 +222,7 @@ async fn process_create(
     let outcome = tokio::task::spawn_blocking(move || {
         let opts = VmCreateOptions {
             name: Some(vm_name.as_str()),
-            image: vm_name.as_str(),
+            image: base_image.as_str(),
             cpus: None,
             memory_mb: None,
             disk_gb: None,
@@ -375,6 +383,21 @@ fn labeling_tags_from_attributes(attributes: Option<&str>) -> BTreeMap<String, S
         tags.insert(AH_ISOLATION_BOUNDARY_TAG.to_string(), boundary.to_string());
     }
     tags
+}
+
+/// Recover the optional base-image reference the launcher recorded on the lease
+/// `attributes` JSON (`{"base_image": "<ref>", ...}`). Returns `None` when the
+/// attributes carry no `base_image` (or are absent/unparseable), in which case
+/// the worker falls back to the `"default"` sentinel so the adapter resolves its
+/// own base image — never the session id.
+fn base_image_from_attributes(attributes: Option<&str>) -> Option<String> {
+    let raw = attributes?;
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    value
+        .get("base_image")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Build the BI1 bootstrap payload the operations worker passes to the adapter

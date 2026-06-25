@@ -67,6 +67,10 @@ struct MockCloudOrchestrator {
     /// the created resource (so the resource "carries" the tags).
     resource_tags:
         Mutex<std::collections::HashMap<VmId, std::collections::BTreeMap<String, String>>>,
+    /// S6: the `opts.image` the launcher passed at create time, recorded so a
+    /// test can prove the base image is threaded (and the session id is NOT
+    /// overloaded as the image).
+    image_at_create: Mutex<Option<String>>,
 }
 
 impl MockCloudOrchestrator {
@@ -82,6 +86,7 @@ impl MockCloudOrchestrator {
             next_id: Mutex::new(1),
             tags_at_create: Mutex::new(None),
             resource_tags: Mutex::new(std::collections::HashMap::new()),
+            image_at_create: Mutex::new(None),
         })
     }
 
@@ -105,6 +110,11 @@ impl MockCloudOrchestrator {
     /// The tag map stamped onto a created resource (I2 proof).
     fn resource_tags(&self, vm_id: &str) -> Option<std::collections::BTreeMap<String, String>> {
         self.resource_tags.lock().unwrap().get(vm_id).cloned()
+    }
+
+    /// The `opts.image` observed at create time (S6 proof).
+    fn image_at_create(&self) -> Option<String> {
+        self.image_at_create.lock().unwrap().clone()
     }
 }
 
@@ -180,11 +190,14 @@ impl CloudOrchestrator for MockCloudOrchestrator {
 
     fn create_vm_with_bootstrap(
         &self,
-        _opts: &VmCreateOptions,
+        opts: &VmCreateOptions,
         _bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
         self.record("create_vm_with_bootstrap");
+        // S6: record the image the launcher passed so a test can prove the
+        // base image is threaded and the session id is NOT used as the image.
+        *self.image_at_create.lock().unwrap() = Some(opts.image.to_string());
 
         // ---- I2 ASSERTION POINT ----
         // Record the tag map the launcher passed so a test can prove the
@@ -265,6 +278,7 @@ fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
     VmLaunchSpec {
         vm_orchestrator: orchestrator.to_string(),
         vm_name: "session-vm".to_string(),
+        base_image: None,
         bootstrap_jwt: "jwt".to_string(),
         bootstrap_jti: jti.to_string(),
         server_url: "https://127.0.0.1:4111".to_string(),
@@ -427,6 +441,52 @@ async fn cloud_launcher_create_carries_lease_and_owner_tags() {
         stamped.get("ah-owner").map(String::as_str),
         Some("deploy-test")
     );
+}
+
+/// S6: a launch carrying an explicit `base_image` threads it into
+/// `VmCreateOptions.image`; a launch WITHOUT one must NOT overload the session
+/// id (`vm_name`) as the image — it falls back to the `"default"` sentinel so
+/// the adapter resolves its own base image (the bug: GCP/OCI/Hetzner/Azure/DO/
+/// OpenStack got `image=session_id` → image-not-found).
+#[tokio::test]
+async fn launch_threads_base_image_and_never_uses_session_id_as_image() {
+    // (a) explicit base image is threaded verbatim.
+    {
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let pool = db.pool().clone();
+        let jti = "img-jti";
+        let lease_id = format!("lease-{jti}");
+        let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+        let launcher = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity());
+        let mut s = spec("aws-ec2", jti);
+        s.base_image = Some("ami-deadbeef".to_string());
+        launcher.intend_and_create(&s).await.expect("launch");
+        assert_eq!(
+            mock.image_at_create().as_deref(),
+            Some("ami-deadbeef"),
+            "explicit base_image must reach VmCreateOptions.image"
+        );
+    }
+    // (b) no base image → the `"default"` sentinel, NEVER the session id.
+    {
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let pool = db.pool().clone();
+        let jti = "noimg-jti";
+        let lease_id = format!("lease-{jti}");
+        let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+        let launcher = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity());
+        let s = spec("aws-ec2", jti); // base_image: None, vm_name: "session-vm"
+        launcher.intend_and_create(&s).await.expect("launch");
+        let image = mock.image_at_create().expect("create ran");
+        assert_ne!(
+            image, s.vm_name,
+            "the session id must NEVER be used as the image"
+        );
+        assert_eq!(
+            image, "default",
+            "no base image → the adapter-resolved default sentinel"
+        );
+    }
 }
 
 /// M2/M4: the PRODUCTION handler/session-driver path drives the full §5

@@ -657,6 +657,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "tart".to_string(),
         vm_name: "m8-admission-shed".to_string(),
+        base_image: None,
         agent: "claude".to_string(),
         prompt: Some("never runs — shed before launch".to_string()),
         cwd: None,

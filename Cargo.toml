@@ -533,7 +533,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = { version = "0.24", default-features = false }
 ureq = { version = "2.0", features = ["json"] }
 url = { version = "2.5", features = ["serde"] }
-uuid = { version = "1.18", features = ["v4", "v7", "serde"] }
+uuid = { version = "1.18", features = ["v4", "v5", "v7", "serde"] }
 validator = { version = "0.20", features = ["derive"] }
 which = "7.0"
 whoami = "2.1"

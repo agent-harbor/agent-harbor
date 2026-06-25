@@ -322,11 +322,15 @@ impl CloudOrchestrator for OciComputeOrchestrator {
         }
         let body: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
-        let id = body
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("ocid1.instance.oc1.{}.x", self.region));
+        // The create response MUST carry the instance OCID. If it doesn't, we
+        // must NOT fabricate one (a bogus id persisted on the lease defeats the
+        // reconciler): signal `StateUnknown` so the worker marks the op
+        // uncertain and the reconciler adopts the real instance by its I2 tags.
+        let Some(id) = body.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+            return Err(VmError::StateUnknown(format!(
+                "oci LaunchInstance for '{name}' returned no instance id; reconcile via tagged list"
+            )));
+        };
         self.cache.lock().unwrap().insert(
             id.clone(),
             CachedInstance {
@@ -465,6 +469,31 @@ mod tests {
         let decoded = ah_cloud_bootstrap::base64_decode(user_data).unwrap();
         let yaml = String::from_utf8(decoded).unwrap();
         assert!(yaml.starts_with("#cloud-config"));
+    }
+
+    /// S7-cloud synthetic-id: a LaunchInstance response missing the instance
+    /// `id` must yield `StateUnknown` (not a fabricated `ocid1.instance...`), so
+    /// the worker marks the op uncertain and the reconciler adopts by tag.
+    #[test]
+    fn create_without_id_yields_state_unknown() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/instances", |_| {
+            CannedResponse::ok_json(serde_json::json!({"lifecycleState": "PROVISIONING"}))
+        });
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("oci-vm"),
+            image: "ocid1.image.oc1..img",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        match orch.create_vm(&opts) {
+            Err(VmError::StateUnknown(_)) => {}
+            other => panic!("expected StateUnknown, got {other:?}"),
+        }
     }
 
     /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is

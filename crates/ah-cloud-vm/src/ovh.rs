@@ -154,9 +154,19 @@ impl VmOrchestrator for OvhCloudOrchestrator {
         Ok(())
     }
     fn stop_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
-        // Same as above — there's no separate stop primitive. Use
-        // delete_vm to reclaim resources.
-        Ok(())
+        // OVH Public Cloud has no separate stop primitive — an instance is
+        // either running or deleted. Returning a silent `Ok(())` here is a
+        // BILLING LEAK for a `managed_executor_host` lease driven to
+        // `desired=stopped`: the reconciler's `stop_resource` would treat the
+        // no-op success as "host stopped" and mark the lease `stopped` while
+        // the instance keeps running (and billing). We instead surface a clear
+        // `NotAvailable` so the reconciler's `stop_resource` returns false (it
+        // does NOT mark the host stopped) and the unsupported operation is
+        // visible rather than masked. (Session-instance teardown uses
+        // `delete_vm`, which IS supported, so it is unaffected.)
+        Err(VmError::NotAvailable(
+            "ovh-cloud: stop is not supported (no stop primitive; use delete to reclaim)",
+        ))
     }
     fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
         let url = format!(
@@ -466,6 +476,21 @@ mod tests {
         assert_eq!(orch.region(), "GRA");
         assert_eq!(orch.project_id(), "project-test");
         assert_eq!(orch.id(), "ovh-cloud");
+    }
+
+    /// S7-cloud OVH stop no-op: OVH has no stop primitive, so `stop_vm` must
+    /// surface a clear error rather than a silent `Ok(())`. A silent success on
+    /// a `managed_executor_host` lease driven to `desired=stopped` would let the
+    /// reconciler mark the host stopped while the instance keeps billing — a
+    /// billing leak. The reconciler's `stop_resource` treats this `Err` as "not
+    /// stopped" and refuses to mark the lease stopped.
+    #[test]
+    fn stop_vm_is_unsupported_not_silent_success() {
+        let orch = make_orch("http://localhost:0");
+        match orch.stop_vm(&"instance-1".to_string(), false) {
+            Err(VmError::NotAvailable(_)) => {}
+            other => panic!("OVH stop must surface NotAvailable, not silent Ok; got {other:?}"),
+        }
     }
 
     #[test]

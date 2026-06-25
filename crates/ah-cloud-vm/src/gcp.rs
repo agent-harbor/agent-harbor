@@ -33,7 +33,23 @@ use ah_vm::{
 use serde_json::json;
 
 use crate::carrier::{BootstrapCarrier, choose_carrier};
-use crate::{CloudOrchestrator, ListFilter, TaggedResource};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource, deterministic_vm_name};
+
+/// Fixed namespace UUID for deriving a deterministic GCP `requestId` from an
+/// AH idempotency token. GCP `instances.insert` requires `requestId` to be a
+/// valid RFC 4122 UUID and rejects anything else (HTTP 400), so the stable AH
+/// token (`ah-op-...`) cannot be sent verbatim. We map it to a DETERMINISTIC
+/// UUIDv5 over this namespace + the token, so a retry with the SAME token
+/// always sends the SAME valid UUID (provider idempotency holds).
+const GCP_REQUEST_ID_NAMESPACE: uuid::Uuid = uuid::uuid!("6f8d6f1e-2c4a-5b3d-9e7f-1a2b3c4d5e6f");
+
+/// Map a stable AH idempotency token to a deterministic RFC 4122 UUID suitable
+/// for GCP's `requestId` query parameter. The mapping is pure, so a retry with
+/// the same token yields the same UUID (a provider no-op rather than a second
+/// instance).
+fn gcp_request_id(token: &str) -> String {
+    uuid::Uuid::new_v5(&GCP_REQUEST_ID_NAMESPACE, token.as_bytes()).to_string()
+}
 
 /// Sanitize a string for use as a GCP Compute label key or value.
 ///
@@ -380,10 +396,22 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
         };
 
         // 2. Compose Instance resource.
-        let name = opts
-            .name
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("ah-vm-{}", uuid::Uuid::new_v4()));
+        //
+        // M4 §4/§5 deterministic-name backstop: when an idempotency token is
+        // present, force the instance name to the DETERMINISTIC name derived
+        // from the token (not `ah-vm-{random uuid}`). GCP instance names are
+        // unique within a zone, so a retry that targets the SAME name collides
+        // at the provider — a second create cannot succeed even if the
+        // `requestId` window expired or the token was rejected. The reconciler
+        // then adopts the existing instance by its I2 tags. An explicit
+        // `opts.name` still wins (callers/tests that pin a name).
+        let name = if let Some(n) = opts.name {
+            n.to_string()
+        } else if !idempotency_token.is_empty() {
+            deterministic_vm_name(idempotency_token)
+        } else {
+            format!("ah-vm-{}", uuid::Uuid::new_v4())
+        };
         let machine_type = if let Some(cpus) = opts.cpus {
             if cpus >= 8 {
                 "e2-standard-8"
@@ -454,14 +482,33 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
         });
 
         // M4 §4/§5: thread the stable idempotency token through `requestId`.
+        // GCP requires `requestId` to be a valid RFC 4122 UUID and rejects
+        // anything else (HTTP 400), so the stable AH token is mapped to a
+        // DETERMINISTIC UUIDv5 (same token → same UUID across retries) and
+        // url-encoded before it goes on the query string.
         let url = if idempotency_token.is_empty() {
             self.instances_url("")
         } else {
-            self.instances_url(&format!("?requestId={idempotency_token}"))
+            let request_id = urlencode(&gcp_request_id(idempotency_token));
+            self.instances_url(&format!("?requestId={request_id}"))
         };
         let resp = self.post_json(&url, &body)?;
-        let instance_id =
-            resp.get("targetId").and_then(|v| v.as_str()).unwrap_or(&name).to_string();
+        // The provider create may not echo the numeric `targetId` (e.g. an
+        // async operation handle). We must NOT fabricate an id from the name —
+        // a bogus id persisted on the lease would defeat the reconciler. Signal
+        // `StateUnknown` so the worker marks the op uncertain and the
+        // reconciler adopts by tag (the deterministic name + I2 tags backstop
+        // the duplicate). With no idempotency token (the non-outbox path) we
+        // keep the legacy name fallback for callers/tests that don't reconcile.
+        let instance_id = match resp.get("targetId").and_then(|v| v.as_str()) {
+            Some(id) => id.to_string(),
+            None if idempotency_token.is_empty() => name.clone(),
+            None => {
+                return Err(VmError::StateUnknown(format!(
+                    "gcp instances.insert for '{name}' returned no targetId; reconcile via tagged list"
+                )));
+            }
+        };
 
         self.cache.lock().unwrap().insert(
             instance_id.clone(),
@@ -885,6 +932,120 @@ mod tests {
         assert!(uris.iter().any(|u| u.ends_with("/start")));
         assert!(uris.iter().any(|u| u.ends_with("/stop")));
         assert!(uris.iter().any(|u| u.ends_with("/vm-1")));
+    }
+
+    /// S5: GCP `requestId` must be a valid RFC 4122 UUID derived DETERMINISTICALLY
+    /// from the stable AH idempotency token (so a retry sends the SAME valid
+    /// UUID — a provider no-op), and the create name is forced to the
+    /// deterministic name from the token (the name-uniqueness backstop). A
+    /// second create with the SAME token reuses the SAME name + UUID.
+    #[test]
+    fn idempotent_create_uses_deterministic_uuid_request_id_and_name() {
+        let server = MockServer::start();
+        server.route(
+            Method::Post,
+            "/projects/ah-test/zones/us-central1-a/instances",
+            |_| CannedResponse::ok_json(serde_json::json!({"targetId": "id-1"})),
+        );
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: None, // force the deterministic-name path
+            image: "agent-harbor-base-x86_64",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let tags = std::collections::BTreeMap::new();
+        let token = "ah-op-create-deadbeef";
+
+        let id1 = orch
+            .create_vm_with_idempotency(&opts, &payload, &tags, token)
+            .expect("first create");
+        let id2 = orch
+            .create_vm_with_idempotency(&opts, &payload, &tags, token)
+            .expect("retry create");
+        assert_eq!(id1, "id-1");
+        assert_eq!(id2, "id-1");
+
+        let captured = server.captured();
+        assert_eq!(
+            captured.len(),
+            2,
+            "two POSTs (mock has no native idempotency)"
+        );
+
+        // The requestId must be a valid UUID and stable across the retry.
+        let expected_uuid = gcp_request_id(token);
+        assert!(
+            uuid::Uuid::parse_str(&expected_uuid).is_ok(),
+            "derived requestId must be a valid RFC 4122 UUID; got: {expected_uuid}"
+        );
+        for cap in &captured {
+            assert!(
+                cap.uri.contains(&format!("requestId={expected_uuid}")),
+                "requestId must be the deterministic UUID (url-safe); got uri: {}",
+                cap.uri
+            );
+            // The create name must be the deterministic name from the token,
+            // NOT a random ah-vm-{uuid}.
+            let body: serde_json::Value = serde_json::from_slice(&cap.body).unwrap();
+            assert_eq!(
+                body["name"].as_str().unwrap(),
+                deterministic_vm_name(token),
+                "create name must be the deterministic token name; got: {body}"
+            );
+        }
+    }
+
+    /// S5: the GCP idempotency capability descriptor is truthful — after the
+    /// UUID fix the requestId path is a real native token, so `native_token`
+    /// and `safe_retry_after_timeout` are both advertised.
+    #[test]
+    fn idempotency_capability_is_native_and_truthful() {
+        let orch = GcpComputeOrchestrator::from_project_zone("ah-test", "us-central1-a");
+        let cap = orch.idempotency_capability(crate::OpKind::Create);
+        assert!(
+            cap.native_token,
+            "GCP requestId is a native idempotency token"
+        );
+        assert!(cap.safe_retry_after_timeout);
+        assert!(cap.lookup_by_tag);
+        assert_eq!(
+            cap.token_retention,
+            Some(std::time::Duration::from_secs(24 * 3600))
+        );
+    }
+
+    /// S7-cloud synthetic-id: a create response missing `targetId` (under an
+    /// idempotency token) yields `StateUnknown` rather than a fabricated id, so
+    /// the worker marks the op uncertain and the reconciler adopts by tag.
+    #[test]
+    fn create_without_target_id_yields_state_unknown() {
+        let server = MockServer::start();
+        server.route(
+            Method::Post,
+            "/projects/ah-test/zones/us-central1-a/instances",
+            |_| CannedResponse::ok_json(serde_json::json!({"status": "DONE"})),
+        );
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: None,
+            image: "agent-harbor-base-x86_64",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let tags = std::collections::BTreeMap::new();
+        match orch.create_vm_with_idempotency(&opts, &payload, &tags, "ah-op-xyz") {
+            Err(VmError::StateUnknown(_)) => {}
+            other => panic!("expected StateUnknown, got {other:?}"),
+        }
     }
 
     #[test]

@@ -74,6 +74,7 @@ fn sample_spec(orchestrator: &str) -> VmLaunchSpec {
     VmLaunchSpec {
         vm_orchestrator: orchestrator.to_string(),
         vm_name: "debian:12-slim".to_string(),
+        base_image: None,
         bootstrap_jwt: "test-jwt-payload".to_string(),
         bootstrap_jti: "test-jti-abcdef12".to_string(),
         server_url: "https://127.0.0.1:4111".to_string(),

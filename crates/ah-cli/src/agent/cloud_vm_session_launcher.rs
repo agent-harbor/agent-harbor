@@ -379,6 +379,23 @@ impl CloudVmSessionLauncher {
         ))
     }
 
+    /// Record the launch's optional `base_image` on the lease `attributes`
+    /// object so the operations worker (and the inline create) boots the right
+    /// image. When the spec carries no `base_image` we record nothing — the
+    /// worker then falls back to the `"default"` sentinel so the adapter
+    /// resolves its own base image, never the session id (`vm_name`).
+    fn record_base_image(attributes_json: &mut serde_json::Value, spec: &VmLaunchSpec) {
+        let Some(image) = spec.base_image.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Some(obj) = attributes_json.as_object_mut() {
+            obj.insert(
+                "base_image".to_string(),
+                serde_json::Value::String(image.to_string()),
+            );
+        }
+    }
+
     /// Build the BI1 [`BootstrapPayload`] from the launch spec — the same
     /// shape the Tart / devcontainer launchers build.
     fn build_bootstrap_payload(spec: &VmLaunchSpec) -> BootstrapPayload {
@@ -443,6 +460,7 @@ impl CloudVmSessionLauncher {
                 }
             }
         }
+        Self::record_base_image(&mut attributes_json, spec);
         let attributes = serde_json::to_string(&attributes_json).map_err(|e| {
             CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
                 "serialize isolation attributes: {e}"
@@ -499,10 +517,15 @@ impl CloudVmSessionLauncher {
         // path) to avoid stalling the async runtime.
         let orchestrator = self.orchestrator.clone();
         let vm_name = spec.vm_name.clone();
+        // The base image to boot. Use the spec's `base_image` when supplied,
+        // else the `"default"` sentinel so the adapter resolves its own base
+        // image — NEVER `vm_name` (a resource name), which makes GCP/OCI/
+        // Hetzner/Azure/DO/OpenStack fail with image-not-found.
+        let base_image = spec.base_image.clone().unwrap_or_else(|| "default".to_string());
         let vm_id = tokio::task::spawn_blocking(move || {
             let opts = VmCreateOptions {
                 name: Some(vm_name.as_str()),
-                image: vm_name.as_str(),
+                image: base_image.as_str(),
                 cpus: None,
                 memory_mb: None,
                 disk_gb: None,
@@ -568,6 +591,7 @@ impl CloudVmSessionLauncher {
                 }
             }
         }
+        Self::record_base_image(&mut attributes_json, spec);
         let attributes = serde_json::to_string(&attributes_json).map_err(|e| {
             CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
                 "serialize isolation attributes: {e}"

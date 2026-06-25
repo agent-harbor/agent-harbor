@@ -821,13 +821,18 @@ fn parse_describe_instances(body: &str) -> Vec<TaggedResource> {
             }
         }
 
+        // EC2 reports the instance's `<launchTime>` (RFC-3339) in each
+        // instances-set item; surface it so the restore runbook has a real
+        // creation timestamp instead of always routing to operator approval.
+        let created_at = extract_between(slice, "<launchTime>", "</launchTime>");
+
         out.push(TaggedResource {
             vm_id: id.clone(),
             cloud_resource_uri: Some(id.clone()),
             state,
             tags,
             session_group_id: None,
-            created_at: None,
+            created_at,
         });
     }
     out
@@ -1264,5 +1269,34 @@ mod tests {
         assert_eq!(r.native_id, "ami-0abc123");
         let r2 = resolve_in_sample("agent-harbor-base-aarch64", Some("aarch64")).unwrap();
         assert_eq!(r2.native_id, "ami-0def456");
+    }
+
+    /// S7-cloud created_at: `DescribeInstances` carries each instance's
+    /// `<launchTime>`; the parser must surface it as `created_at` so the restore
+    /// runbook has a real creation timestamp instead of operator approval.
+    #[test]
+    fn parse_describe_instances_populates_created_at_from_launch_time() {
+        let xml = r#"
+            <DescribeInstancesResponse>
+              <reservationSet><item><instancesSet>
+                <item>
+                  <instanceId>i-abc123</instanceId>
+                  <instanceState><name>running</name></instanceState>
+                  <launchTime>2026-06-01T09:00:00.000Z</launchTime>
+                  <tagSet>
+                    <item><key>ah-owner</key><value>deploy-xyz</value></item>
+                  </tagSet>
+                </item>
+              </instancesSet></item></reservationSet>
+            </DescribeInstancesResponse>
+        "#;
+        let parsed = parse_describe_instances(xml);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].vm_id, "i-abc123");
+        assert_eq!(
+            parsed[0].created_at.as_deref(),
+            Some("2026-06-01T09:00:00.000Z"),
+            "created_at must come from <launchTime>"
+        );
     }
 }

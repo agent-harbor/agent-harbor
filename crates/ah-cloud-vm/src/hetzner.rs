@@ -360,12 +360,20 @@ impl CloudOrchestrator for HetznerCloudOrchestrator {
         }
         let body: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
-        let id = body
+        // The create response MUST carry the new server id. If it doesn't, we
+        // must NOT fabricate one (a bogus id persisted on the lease defeats the
+        // reconciler): signal `StateUnknown` so the worker marks the op
+        // uncertain and the reconciler adopts the real server by its I2 labels.
+        let Some(id) = body
             .get("server")
             .and_then(|v| v.get("id"))
             .and_then(|v| v.as_i64())
             .map(|n| n.to_string())
-            .unwrap_or_else(|| name.clone());
+        else {
+            return Err(VmError::StateUnknown(format!(
+                "hetzner POST /servers for '{name}' returned no server id; reconcile via tagged list"
+            )));
+        };
         self.cache.lock().unwrap().insert(
             id.clone(),
             CachedInstance {
@@ -560,6 +568,31 @@ mod tests {
         let orch = make_orch("http://localhost:0");
         assert_eq!(orch.location(), "fsn1");
         assert_eq!(orch.id(), "hetzner-cloud");
+    }
+
+    /// S7-cloud synthetic-id: a create response without `server.id` must yield
+    /// `StateUnknown` (not a fabricated id from the name), so the worker marks
+    /// the op uncertain and the reconciler adopts the server by its labels.
+    #[test]
+    fn create_without_id_yields_state_unknown() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/servers", |_| {
+            CannedResponse::ok_json(serde_json::json!({"server": {}}))
+        });
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("ht-vm"),
+            image: "ubuntu-24.04",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        match orch.create_vm(&opts) {
+            Err(VmError::StateUnknown(_)) => {}
+            other => panic!("expected StateUnknown, got {other:?}"),
+        }
     }
 
     #[test]

@@ -425,8 +425,13 @@ impl CloudOrchestrator for AzureVmOrchestrator {
     /// `ah-owner` values are read straight back out of `tags` (Azure stores
     /// them verbatim).
     fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        // `$expand=instanceView` is REQUIRED: the resource-group VM list omits
+        // `properties.instanceView` by default, so without it `instanceView.
+        // statuses` (read below for the power state + creation time) is always
+        // absent — every VM would then report `Starting`, and the reconciler
+        // could never observe running/stopped/gone.
         let url = format!(
-            "{}/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines?api-version=2024-03-01",
+            "{}/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines?api-version=2024-03-01&$expand=instanceView",
             self.endpoint, self.config.subscription_id, self.config.resource_group
         );
         let resp = self
@@ -458,31 +463,44 @@ impl CloudOrchestrator for AzureVmOrchestrator {
                 if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
                     continue;
                 }
-                let power = vm
+                let statuses = vm
                     .get("properties")
                     .and_then(|p| p.get("instanceView"))
                     .and_then(|iv| iv.get("statuses"))
-                    .and_then(|s| s.as_array())
-                    .and_then(|arr| {
-                        arr.iter().find_map(|st| {
-                            st.get("code")
-                                .and_then(|c| c.as_str())
-                                .filter(|c| c.starts_with("PowerState/"))
-                                .map(|c| c.trim_start_matches("PowerState/").to_string())
-                        })
-                    });
+                    .and_then(|s| s.as_array());
+                let power = statuses.and_then(|arr| {
+                    arr.iter().find_map(|st| {
+                        st.get("code")
+                            .and_then(|c| c.as_str())
+                            .filter(|c| c.starts_with("PowerState/"))
+                            .map(|c| c.trim_start_matches("PowerState/").to_string())
+                    })
+                });
                 let state =
                     power.as_deref().map(azure_power_to_vmstate).unwrap_or(VmState::Starting);
+                // Creation time: the `ProvisioningState/succeeded` (or
+                // `ProvisioningState/creating`) instance-view status carries a
+                // `time` (RFC-3339) marking when provisioning reached that
+                // state — the closest creation timestamp Azure exposes on the
+                // expanded list. Now that we request `$expand=instanceView`, the
+                // restore runbook gets a real `created_at` instead of routing
+                // every Azure resource to operator approval.
+                let created_at = statuses.and_then(|arr| {
+                    arr.iter()
+                        .filter(|st| {
+                            st.get("code")
+                                .and_then(|c| c.as_str())
+                                .is_some_and(|c| c.starts_with("ProvisioningState/"))
+                        })
+                        .find_map(|st| st.get("time").and_then(|t| t.as_str()).map(str::to_string))
+                });
                 out.push(TaggedResource {
                     vm_id: name.to_string(),
                     cloud_resource_uri: vm.get("id").and_then(|v| v.as_str()).map(str::to_string),
                     state,
                     tags,
                     session_group_id: None,
-                    // Azure surfaces VM creation time only via a separate
-                    // instance-view call; not fetched on the list path, so the
-                    // restore runbook treats it as creation-time-unknown.
-                    created_at: None,
+                    created_at,
                 });
             }
         }
@@ -654,6 +672,56 @@ mod tests {
         assert_eq!(
             r.tags.get("ah-owner").map(String::as_str),
             Some("deploy-xyz")
+        );
+    }
+
+    /// S7-cloud Azure: `list_tagged` MUST request `$expand=instanceView` (or the
+    /// power state is always absent → every VM wrongly reports `Starting`), and
+    /// it must map the power state + populate `created_at` from the
+    /// instance-view statuses.
+    #[test]
+    fn list_tagged_expands_instance_view_and_populates_created_at() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/subscriptions/", |req| {
+            assert!(
+                req.uri.contains("$expand=instanceView"),
+                "list URL must request $expand=instanceView; got uri: {}",
+                req.uri
+            );
+            CannedResponse::ok_json(serde_json::json!({
+                "value": [
+                    {
+                        "name": "vm-owned",
+                        "id": "/subscriptions/x/.../vm-owned",
+                        "tags": {"ah-owner": "deploy-xyz", "ah-lease-id": "lease-abc"},
+                        "properties": {
+                            "instanceView": {
+                                "statuses": [
+                                    {"code": "ProvisioningState/succeeded",
+                                     "time": "2026-06-01T12:34:56Z"},
+                                    {"code": "PowerState/running"}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            }))
+        });
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1);
+        let r = &found[0];
+        assert_eq!(
+            r.state,
+            VmState::Running,
+            "power must map from instanceView"
+        );
+        assert_eq!(
+            r.created_at.as_deref(),
+            Some("2026-06-01T12:34:56Z"),
+            "created_at must come from the ProvisioningState status time"
         );
     }
 
