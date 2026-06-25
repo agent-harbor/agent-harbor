@@ -777,8 +777,9 @@ async fn test_cookie_session_lifecycle() {
     let active_session = signup_and_signin(&client, &base_url, &mut log).await;
     let active_org_id =
         create_org(&client, &base_url, &active_session, &mut log, "Logout Org").await;
-    let session_cookie_value = cookie_value(&active_session.cookie_header, "__Host-ah_hosted_session")
-        .expect("session cookie value");
+    let session_cookie_value =
+        cookie_value(&active_session.cookie_header, "__Host-ah_hosted_session")
+            .expect("session cookie value");
 
     let logout = client
         .post(format!("{base_url}/api/v1/auth/logout"))
@@ -2788,8 +2789,8 @@ async fn hosted_session_rotates_on_privilege_change() {
     let (base_url, handle) = spawn_hosted_server().await;
     let client = Client::new();
     let session = signup_and_signin(&client, &base_url, &mut log).await;
-    let initial_id =
-        cookie_value(&session.cookie_header, "__Host-ah_hosted_session").expect("initial session id");
+    let initial_id = cookie_value(&session.cookie_header, "__Host-ah_hosted_session")
+        .expect("initial session id");
 
     let mut current = session;
     let mut last_id = initial_id.clone();
@@ -2806,8 +2807,8 @@ async fn hosted_session_rotates_on_privilege_change() {
         let rotate_headers = rotate.headers().clone();
         let rotate_body: Value = rotate.json().await.expect("rotate json");
         let new_session = browser_session_from_response(&rotate_headers, &rotate_body);
-        let new_id =
-            cookie_value(&new_session.cookie_header, "__Host-ah_hosted_session").expect("new session id");
+        let new_id = cookie_value(&new_session.cookie_header, "__Host-ah_hosted_session")
+            .expect("new session id");
         log.record(format!("event {event}: {last_id} -> {new_id}"));
         assert_ne!(new_id, last_id, "session id must rotate on {event}");
 

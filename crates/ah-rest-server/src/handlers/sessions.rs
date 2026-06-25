@@ -4579,11 +4579,8 @@ pub async fn stream_session_events(
                 session_id = %session_id,
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
-            let tail_stream = legacy_ahr_tail_stream(
-                recordings_dir.clone(),
-                session_id.clone(),
-                history_len,
-            );
+            let tail_stream =
+                legacy_ahr_tail_stream(recordings_dir.clone(), session_id.clone(), history_len);
             Box::pin(history_stream.chain(tail_stream))
         } else {
             tracing::info!(
@@ -5182,21 +5179,16 @@ mod tests {
         );
 
         let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
-        registry
-            .write_event(session_id, &running, 0)
-            .expect("seed initial AHR event");
+        registry.write_event(session_id, &running, 0).expect("seed initial AHR event");
 
-        let mut tail =
-            legacy_ahr_tail_stream(tmp.path().to_path_buf(), session_id.to_string(), 1);
+        let mut tail = legacy_ahr_tail_stream(tmp.path().to_path_buf(), session_id.to_string(), 1);
         let appended = SessionEvent::log(
             SessionLogLevel::Info,
             "recording-backed live event".to_string(),
             None,
             1_700_000_001,
         );
-        registry
-            .write_event(session_id, &appended, 1)
-            .expect("append live AHR event");
+        registry.write_event(session_id, &appended, 1).expect("append live AHR event");
 
         let item = tokio::time::timeout(Duration::from_secs(2), tail.next())
             .await

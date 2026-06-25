@@ -345,7 +345,8 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
         let sock_srv = sock.clone();
-        let server = tokio::spawn(async move { serve_session_moments(&sock_srv, fusion, tx).await });
+        let server =
+            tokio::spawn(async move { serve_session_moments(&sock_srv, fusion, tx).await });
 
         for _ in 0..100 {
             if sock.exists() {
