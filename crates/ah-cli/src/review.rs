@@ -63,6 +63,11 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
 const REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE: Duration = Duration::from_secs(2);
+const REVIEW_RECORDING_AH_BIN_ENV: &str = "AH_BIN";
+#[cfg(windows)]
+const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah.exe";
+#[cfg(not(windows))]
+const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah";
 const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "CODEX_API_KEY",
@@ -664,7 +669,6 @@ impl ReviewInvocation {
         println!("\n--- {} reviewer ---", run.reviewer);
         println!("{}", format_command_for_display(&args));
 
-        let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
         let recording_env =
             review_recording_daemon_reviewer_env_for_output(&run.output_file, &run.reviewer)
                 .with_context(|| {
@@ -673,6 +677,8 @@ impl ReviewInvocation {
                         run.output_file.display()
                     )
                 })?;
+        let executable = review_launcher_executable(&recording_env)
+            .context("failed to resolve review launcher ah binary")?;
         let mut command = Command::new(executable);
         command
             .args(&args)
@@ -1771,6 +1777,10 @@ fn review_recording_daemon_reviewer_env(run_dir: &Path) -> Vec<(OsString, OsStri
     let daemon_db_path = daemon_home_path.join("daemon.sqlite");
     let mut env = vec![
         (
+            OsString::from(REVIEW_RECORDING_AH_BIN_ENV),
+            review_recording_ah_binary_path(run_dir).into_os_string(),
+        ),
+        (
             OsString::from("AH_DAEMON_PID_FILE"),
             paths.pid_file_path.into_os_string(),
         ),
@@ -1852,13 +1862,60 @@ fn review_recording_daemon_runtime_dir(run_dir: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("ah-review-{safe_name}-{hash:016x}"))
 }
 
-fn review_recording_daemon_options(
-    run_dir: &Path,
-) -> anyhow::Result<ah_daemon::client::EnsureDaemonOptions> {
-    let executable = std::env::var_os("AH_BIN")
+fn review_recording_ah_binary_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("recording-daemon").join(REVIEW_RECORDING_AH_BINARY_NAME)
+}
+
+fn prepare_review_recording_ah_binary(run_dir: &Path) -> anyhow::Result<PathBuf> {
+    let source = std::env::var_os(REVIEW_RECORDING_AH_BIN_ENV)
         .map(PathBuf::from)
         .map(Ok)
         .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
+    prepare_review_recording_ah_binary_from_source(&source, run_dir)
+}
+
+fn prepare_review_recording_ah_binary_from_source(
+    source: &Path,
+    run_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let dest = review_recording_ah_binary_path(run_dir);
+    if source == dest {
+        return Ok(dest);
+    }
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating review ah binary directory {}", parent.display()))?;
+    }
+
+    let temp = dest.with_file_name(format!(
+        ".{}.tmp-{}",
+        REVIEW_RECORDING_AH_BINARY_NAME,
+        uuid::Uuid::new_v4()
+    ));
+    fs::copy(source, &temp).with_context(|| {
+        format!(
+            "copying review ah binary from {} to {}",
+            source.display(),
+            temp.display()
+        )
+    })?;
+    let metadata = fs::metadata(source)
+        .with_context(|| format!("reading review ah binary metadata {}", source.display()))?;
+    fs::set_permissions(&temp, metadata.permissions())
+        .with_context(|| format!("setting review ah binary permissions on {}", temp.display()))?;
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+    fs::rename(&temp, &dest)
+        .with_context(|| format!("publishing private review ah binary at {}", dest.display()))?;
+    Ok(dest)
+}
+
+fn review_recording_daemon_options(
+    run_dir: &Path,
+) -> anyhow::Result<ah_daemon::client::EnsureDaemonOptions> {
+    let executable = prepare_review_recording_ah_binary(run_dir)?;
     let log_file = ah_logging::get_standard_log_path_for_component("daemon");
     if let Some(parent) = log_file.parent() {
         std::fs::create_dir_all(parent)
@@ -1885,6 +1942,11 @@ fn review_recording_daemon_options_for(
     spawn_env: Vec<(OsString, OsString)>,
 ) -> ah_daemon::client::EnsureDaemonOptions {
     let mut spawn_env = spawn_env;
+    set_spawn_env_override(
+        &mut spawn_env,
+        REVIEW_RECORDING_AH_BIN_ENV,
+        executable.as_os_str(),
+    );
     set_spawn_env_override(
         &mut spawn_env,
         "AH_DAEMON_PID_FILE",
@@ -1938,6 +2000,17 @@ fn review_recording_daemon_options_for(
 fn set_spawn_env_override(env: &mut Vec<(OsString, OsString)>, key: &str, value: &OsStr) {
     env.retain(|(existing, _)| existing != OsStr::new(key));
     env.push((OsString::from(key), value.to_os_string()));
+}
+
+fn review_launcher_executable(env: &[(OsString, OsString)]) -> anyhow::Result<PathBuf> {
+    if let Some((_, value)) =
+        env.iter().find(|(key, _)| key == OsStr::new(REVIEW_RECORDING_AH_BIN_ENV))
+    {
+        if !value.as_os_str().is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    std::env::current_exe().context("locating current ah executable")
 }
 
 fn review_recording_daemon_home_path(pid_file_path: &Path) -> PathBuf {
@@ -2773,11 +2846,12 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
 }
 
 async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
-    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     for plan in plans {
         println!("\n--- {} reviewer ---", plan.reviewer);
         println!("{}", format_command_for_display(&plan.args));
 
+        let executable = review_launcher_executable(&plan.recording_env)
+            .context("failed to resolve review launcher ah binary")?;
         let mut command = Command::new(&executable);
         command
             .args(&plan.args)
@@ -4436,7 +4510,8 @@ fn build_review_shell_command(
     return_cwd: &Path,
     recording_env: &[(OsString, OsString)],
 ) -> anyhow::Result<String> {
-    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
+    let executable = review_launcher_executable(recording_env)
+        .context("failed to resolve review shell ah binary")?;
     let command = format_executable_command(&executable, args);
     let script = build_review_shell_script(
         &command,
@@ -5745,7 +5820,8 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
         write_owner_only_file(&nudge_path, body)
             .with_context(|| format!("failed to write nudge prompt {}", nudge_path.display()))?;
 
-        let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
+        let executable = review_launcher_executable(&self.recording_env)
+            .context("failed to resolve review launcher ah binary")?;
         let args = self.args_with_prompt_file(&nudge_path);
         println!(
             "\n--- {} reviewer follow-up (attempt {}) ---",
@@ -5878,6 +5954,10 @@ mod tests {
         );
         assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
         assert!(opts.spawn_env.contains(&(
+            OsString::from(REVIEW_RECORDING_AH_BIN_ENV),
+            OsString::from("/tmp/test-ah")
+        )));
+        assert!(opts.spawn_env.contains(&(
             OsString::from("AH_DAEMON_PID_FILE"),
             OsString::from("/tmp/test-server.pid")
         )));
@@ -5953,7 +6033,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args([
             "-c",
-            "printf '%s\n%s\n%s\n%s\n%s\n%s\n' \"$AH_DAEMON_PID_FILE\" \"$AH_DAEMON_CONTROL_SOCK\" \"$AH_SOCKET_DIR\" \"$AH_TASK_MANAGER_SOCKET\" \"$AH_HOME\" \"$AH_DAEMON_DB_PATH\"",
+            "printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \"$AH_BIN\" \"$AH_DAEMON_PID_FILE\" \"$AH_DAEMON_CONTROL_SOCK\" \"$AH_SOCKET_DIR\" \"$AH_TASK_MANAGER_SOCKET\" \"$AH_HOME\" \"$AH_DAEMON_DB_PATH\"",
         ]);
         apply_review_recording_daemon_reviewer_env(&mut command, &recording_env);
 
@@ -5968,17 +6048,91 @@ mod tests {
         let paths = review_recording_daemon_paths(&run_dir);
         let daemon_home = review_recording_daemon_home_path(&paths.pid_file_path);
 
-        assert_eq!(lines[0], paths.pid_file_path.display().to_string());
-        assert_eq!(lines[1], paths.control_sock_path.display().to_string());
         assert_eq!(
-            lines[2],
+            lines[0],
+            review_recording_ah_binary_path(&run_dir).display().to_string()
+        );
+        assert_eq!(lines[1], paths.pid_file_path.display().to_string());
+        assert_eq!(lines[2], paths.control_sock_path.display().to_string());
+        assert_eq!(
+            lines[3],
             paths.control_sock_path.parent().expect("socket dir").display().to_string()
         );
-        assert_eq!(lines[3], paths.task_manager_sock_path.display().to_string());
-        assert_eq!(lines[4], daemon_home.display().to_string());
+        assert_eq!(lines[4], paths.task_manager_sock_path.display().to_string());
+        assert_eq!(lines[5], daemon_home.display().to_string());
         assert_eq!(
-            lines[5],
+            lines[6],
             daemon_home.join("daemon.sqlite").display().to_string()
+        );
+    }
+
+    #[test]
+    fn private_review_ah_binary_is_copied_under_run_directory() {
+        let log = write_test_log(
+            "private-review-ah-binary-copy",
+            "verifies ah review pins an executable copy inside the review run directory\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source-ah");
+        fs::write(&source, b"fake-ah-binary").unwrap_or_else(|err| {
+            panic!(
+                "source ah binary fixture should be writable: {err}; {}",
+                log_failure_hint(&log)
+            )
+        });
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&source).expect("source metadata").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&source, perms).expect("source permissions");
+        }
+
+        let run_dir = temp.path().join("target/ah-review/run-123");
+        let copied = prepare_review_recording_ah_binary_from_source(&source, &run_dir)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "private review ah binary should be copied: {err:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
+
+        assert_eq!(copied, review_recording_ah_binary_path(&run_dir));
+        assert_eq!(
+            fs::read(&copied).expect("copied binary should be readable"),
+            b"fake-ah-binary",
+            "copied binary must preserve source bytes; {}",
+            log_failure_hint(&log)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&copied).expect("copied metadata").permissions().mode() & 0o111,
+            0o111,
+            "copied binary must stay executable; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn review_launcher_executable_prefers_recording_ah_bin() {
+        let log = write_test_log(
+            "review-launcher-executable-ah-bin",
+            "verifies reviewer launches prefer the pinned review AH_BIN\n",
+        );
+        let env = vec![(
+            OsString::from(REVIEW_RECORDING_AH_BIN_ENV),
+            OsString::from("/tmp/ah-review/run/recording-daemon/ah"),
+        )];
+
+        assert_eq!(
+            review_launcher_executable(&env).unwrap_or_else(|err| {
+                panic!(
+                    "launcher executable should resolve from AH_BIN: {err:#}; {}",
+                    log_failure_hint(&log)
+                )
+            }),
+            PathBuf::from("/tmp/ah-review/run/recording-daemon/ah"),
+            "reviewer launch path must use the run-local ah binary; {}",
+            log_failure_hint(&log)
         );
     }
 
@@ -6955,10 +7109,16 @@ mod tests {
 
     #[test]
     fn review_shell_command_exits_after_stable_report_file() {
-        let recording_env = vec![(
-            OsString::from("AH_DAEMON_PID_FILE"),
-            OsString::from("/tmp/ah-review/run/recording-daemon/server.pid"),
-        )];
+        let recording_env = vec![
+            (
+                OsString::from(REVIEW_RECORDING_AH_BIN_ENV),
+                OsString::from("/tmp/ah-review/run/recording-daemon/ah"),
+            ),
+            (
+                OsString::from("AH_DAEMON_PID_FILE"),
+                OsString::from("/tmp/ah-review/run/recording-daemon/server.pid"),
+            ),
+        ];
         let command = build_review_shell_command(
             &["gemini".to_string(), "--non-interactive".to_string()],
             Path::new("/workspace/repo"),
@@ -6970,6 +7130,7 @@ mod tests {
         .expect("shell command");
 
         assert!(command.contains("review_pid=$!"));
+        assert!(command.contains("/tmp/ah-review/run/recording-daemon/ah"));
         assert!(command.contains("AH_DAEMON_PID_FILE"));
         assert!(command.contains("/tmp/ah-review/run/recording-daemon/server.pid"));
         assert!(!command.contains("start_time=$(date +%s)"));
