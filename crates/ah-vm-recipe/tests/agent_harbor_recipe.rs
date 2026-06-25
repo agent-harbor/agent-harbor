@@ -257,14 +257,15 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         "Linux VM bootstrap must put NixOS setuid wrappers on PATH before using sudo"
     );
     assert!(
-        script.contains("ah_linux_vm_install_local_ah_systemd_overrides")
+        script.contains("ah_linux_vm_systemd_override_root")
+            && script.contains("ah_linux_vm_install_local_ah_systemd_overrides")
             && script.contains("ah_linux_vm_install_agentfs_daemon_systemd_override")
             && script.contains("/etc/systemd/system.control")
             && script.contains("/etc/systemd/system")
             && script.contains("/run/systemd/system")
             && script.contains("$override_root/ah-bootstrap-from-carrier.service.d")
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
-            && script.contains("/etc/systemd/system/agentfs-daemon.service.d")
+            && script.contains("$override_root/agentfs-daemon.service.d")
             && script.contains("ExecStart=/usr/local/bin/agentfs-daemon")
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
@@ -292,6 +293,11 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
             && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge authorized and usable"
+    );
+    assert!(
+        !script.contains("/etc/systemd/system/agentfs-daemon.service.d"),
+        "agentfs-daemon repair must use the writable systemd override-root fallback; \
+         /etc/systemd/system is read-only in the Linux VM image-build stage"
     );
 }
 

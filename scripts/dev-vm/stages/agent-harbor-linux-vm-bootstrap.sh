@@ -26,6 +26,25 @@ if [[ ! -r "$COMMON" && -r /tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-p
   COMMON=/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh
 fi
 
+ah_linux_vm_systemd_override_root() {
+  local purpose="$1"
+  local override_root=""
+  for candidate in /etc/systemd/system.control /etc/systemd/system /run/systemd/system; do
+    if sudo -n install -d -m 0755 "$candidate" 2>/dev/null; then
+      override_root="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$override_root" ]]; then
+    echo "WARN: no writable systemd unit override root; keeping base-image $purpose service units" >&2
+    return 1
+  fi
+  if [[ "$override_root" == /run/systemd/system ]]; then
+    echo "WARN: using runtime-only systemd drop-ins for $purpose; rebuild/import the NixOS base image for persistent service fixes" >&2
+  fi
+  printf '%s\n' "$override_root"
+}
+
 ah_linux_vm_install_local_ah_systemd_overrides() {
   if [[ "$BASE_FLAVOR" != "nixos" ]]; then
     return 0
@@ -42,18 +61,8 @@ ah_linux_vm_install_local_ah_systemd_overrides() {
   fi
 
   local override_root=""
-  for candidate in /etc/systemd/system.control /etc/systemd/system /run/systemd/system; do
-    if sudo -n install -d -m 0755 "$candidate" 2>/dev/null; then
-      override_root="$candidate"
-      break
-    fi
-  done
-  if [[ -z "$override_root" ]]; then
-    echo "WARN: no writable systemd unit override root; keeping base-image service units" >&2
+  if ! override_root="$(ah_linux_vm_systemd_override_root ah)"; then
     return 0
-  fi
-  if [[ "$override_root" == /run/systemd/system ]]; then
-    echo "WARN: using runtime-only systemd drop-ins; rebuild/import the NixOS base image for persistent service fixes" >&2
   fi
 
   local runtime_nix_devshell="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-vm-review}}"
@@ -157,11 +166,16 @@ ah_linux_vm_install_agentfs_daemon_systemd_override() {
   fi
 
   echo ">>> installing agentfs-daemon from $daemon_source" >&2
+  local override_root=""
+  if ! override_root="$(ah_linux_vm_systemd_override_root agentfs-daemon)"; then
+    return 0
+  fi
+
   sudo -n install -d -m 0755 /usr/local/bin
   sudo -n install -m 0755 "$daemon_source" /usr/local/bin/agentfs-daemon
   sudo -n install -d -m 0750 /var/lib/agentfs-daemon /var/lib/agentfs-daemon/backstore
-  sudo -n install -d -m 0755 /etc/systemd/system/agentfs-daemon.service.d
-  sudo -n tee /etc/systemd/system/agentfs-daemon.service.d/10-local-agentfs-daemon.conf >/dev/null <<'UNIT'
+  sudo -n install -d -m 0755 "$override_root/agentfs-daemon.service.d"
+  sudo -n tee "$override_root/agentfs-daemon.service.d/10-local-agentfs-daemon.conf" >/dev/null <<'UNIT'
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/agentfs-daemon /var/lib/agentfs-daemon/agentfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentfs-daemon/backstore
