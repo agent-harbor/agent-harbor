@@ -6582,6 +6582,37 @@ mod tests {
     }
 
     #[test]
+    fn agent_harbor_project_fragment_requires_just_verification_targets() {
+        let fragment_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md");
+        let fragment = fs::read_to_string(&fragment_path).unwrap_or_else(|err| {
+            panic!(
+                "read Agent Harbor project review fragment {}: {err}",
+                fragment_path.display()
+            )
+        });
+
+        assert!(
+            fragment.contains("Do not start a nested devshell"),
+            "project review fragment must prevent VM/devcontainer reviewers from nesting devshells"
+        );
+        assert!(
+            fragment.contains("do not run `nix develop`"),
+            "project review fragment must ban raw nested nix develop verification"
+        );
+        assert!(
+            fragment.contains("raw `cargo test`"),
+            "project review fragment must steer reviewers away from raw cargo test verification"
+        );
+        assert!(
+            fragment.contains("Use the repository's\n  `just` targets")
+                || fragment.contains("Use the repository's `just` targets"),
+            "project review fragment must require repository just targets"
+        );
+    }
+
+    #[test]
     fn security_suite_expands_to_focused_reviewers() {
         let mut args = common_args();
         args.security_suite = true;

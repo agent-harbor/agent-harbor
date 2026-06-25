@@ -1,6 +1,13 @@
 # Agent Harbor Review Instructions
 
 - Follow the repository-level instructions in `AGENTS.md`. In particular, do not run `just test-all` on the host.
+- In Agent Harbor VM/devcontainer review sessions, the launcher already runs the
+  agent inside the cached Nix devshell. Do not start a nested devshell for
+  verification: do not run `nix develop`, `nix shell`, raw `cargo test`, raw
+  `cargo check`, or raw `cargo nextest` to validate fixes. Use the repository's
+  `just` targets so the configured Nix environment, logging, and timeouts are
+  applied consistently. If a required `just` target is missing or broken, report
+  that as an infrastructure issue instead of bypassing it.
 - For workspace-wide Rust verification, use `just test-in-vm`. For a single
   safe package, prefer `just test-rust-package <crate> <test_name> [<test_name>...]`
   with the narrowest useful filters, for example

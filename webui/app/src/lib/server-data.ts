@@ -88,6 +88,7 @@ function transformApiSession(apiSession: Record<string, unknown>): Session {
     prompt,
     vcs,
     runtime,
+    workspace: raw.workspace,
     agent,
     labels: raw.labels ?? raw.task?.labels,
     agentfsBranchId: raw.agentfsBranchId ?? raw.agentfs_branch_id,
