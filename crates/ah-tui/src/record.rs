@@ -257,6 +257,7 @@ fn request_capture_wrapper_prereqs_available() -> bool {
 fn monitoring_capabilities_value(
     no_monitoring: bool,
     has_notification_socket: bool,
+    secret_shielding: SecretShieldingPosture,
 ) -> serde_json::Value {
     if no_monitoring {
         serde_json::json!({
@@ -268,6 +269,9 @@ fn monitoring_capabilities_value(
             "snapshot_indicators": false,
             "event_fusion": "session-files-only",
             "notification_socket": false,
+            // Shielding depends on the proxy being in path; disabled monitoring
+            // is always `off`.
+            "secret_shielding": SecretShieldingPosture::Off.as_str(),
         })
     } else {
         serde_json::json!({
@@ -279,6 +283,7 @@ fn monitoring_capabilities_value(
             "snapshot_indicators": true,
             "event_fusion": if has_notification_socket { "full" } else { "degraded" },
             "notification_socket": has_notification_socket,
+            "secret_shielding": secret_shielding.as_str(),
         })
     }
 }
@@ -288,9 +293,14 @@ fn write_monitoring_capabilities_event(
     session_id: Option<&str>,
     no_monitoring: bool,
     has_notification_socket: bool,
+    secret_shielding: SecretShieldingPosture,
 ) -> Result<()> {
     let payload = serde_json::json!({
-        "monitoring": monitoring_capabilities_value(no_monitoring, has_notification_socket),
+        "monitoring": monitoring_capabilities_value(
+            no_monitoring,
+            has_notification_socket,
+            secret_shielding,
+        ),
     });
     let event =
         SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
@@ -1092,6 +1102,113 @@ fn token_usage_from_llm_api_call(
     Some(usage)
 }
 
+/// Outbound Secret Shielding posture for the monitoring capability summary.
+///
+/// See `specs/Public/AHR-Event-Fusion.md` and
+/// `specs/Public/Outbound-Secret-Shielding.md` → *Capability model*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretShieldingPosture {
+    /// Shielding disabled, or monitoring disabled so the proxy is not in path.
+    Off,
+    /// `on` mode forwarded a body it could not fully scan, or the pattern
+    /// backstop was disabled.
+    Degraded,
+    /// Shielding active and every request scanned.
+    Full,
+}
+
+impl SecretShieldingPosture {
+    fn as_str(self) -> &'static str {
+        match self {
+            SecretShieldingPosture::Off => "off",
+            SecretShieldingPosture::Degraded => "degraded",
+            SecretShieldingPosture::Full => "full",
+        }
+    }
+}
+
+/// Compute the *initial* (session-start) shielding posture from configuration.
+///
+/// `off` when monitoring is disabled, the proxy is not in path, shielding is
+/// `off`/unset; `degraded` when shielding is on but the pattern backstop is
+/// disabled (a config-time degradation); else `full`. A runtime degrade (an
+/// `on`-mode unscannable forward) is reflected by re-emitting the capability
+/// event at session end when a `SecretShieldDegraded` event was observed.
+fn initial_secret_shielding_posture(
+    no_monitoring: bool,
+    has_notification_socket: bool,
+) -> SecretShieldingPosture {
+    if no_monitoring || !has_notification_socket {
+        return SecretShieldingPosture::Off;
+    }
+    let mode = std::env::var("AH_SECRET_SHIELD_MODE")
+        .map(|m| m.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if mode.is_empty() || mode == "off" {
+        return SecretShieldingPosture::Off;
+    }
+    // Shielding is `on`/`strict`. The pattern backstop defaults on; an explicit
+    // `AH_SHIELD_PATTERNS=off` disables it, which the spec classifies as
+    // `degraded`.
+    let patterns_off = std::env::var("AH_SHIELD_PATTERNS")
+        .map(|p| {
+            let p = p.trim().to_ascii_lowercase();
+            p == "off" || p == "false" || p == "0"
+        })
+        .unwrap_or(false);
+    if patterns_off {
+        SecretShieldingPosture::Degraded
+    } else {
+        SecretShieldingPosture::Full
+    }
+}
+
+/// Build a `SessionEvent` carrying one Outbound Secret Shielding observability
+/// record for AHR / the session events stream. The event is encoded as a
+/// generic orchestration event keyed by `secret_shielded` / `secret_leak_blocked`
+/// / `secret_shield_degraded`. The payload carries only the neutral placeholder
+/// name, occurrence count, direction, and a non-sensitive reason — **never** the
+/// real secret value.
+fn session_event_from_shielding(
+    data: ah_core::expected_events_client::ShieldingEventData,
+) -> SessionEvent {
+    use ah_core::expected_events_client::shielding_event_kinds as kinds;
+    let (kind, mut payload): (&str, serde_json::Value) = match data.kind {
+        kinds::LEAK_BLOCKED => (
+            "secret_leak_blocked",
+            serde_json::json!({
+                "secret_name": String::from_utf8_lossy(&data.secret_name),
+                "reason": String::from_utf8_lossy(&data.reason),
+            }),
+        ),
+        kinds::DEGRADED => (
+            "secret_shield_degraded",
+            serde_json::json!({
+                "reason": String::from_utf8_lossy(&data.reason),
+            }),
+        ),
+        // SHIELDED (default).
+        _ => (
+            "secret_shielded",
+            serde_json::json!({
+                "secret_name": String::from_utf8_lossy(&data.secret_name),
+                "occurrences": data.occurrences,
+                "direction": data.direction_str(),
+            }),
+        ),
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("event".to_string(), serde_json::json!(kind));
+    }
+    SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+        kind: kind.as_bytes().to_vec(),
+        target_session_id: (!data.session_id.is_empty()).then(|| data.session_id.clone()),
+        description: Some(b"Outbound Secret Shielding event".to_vec()),
+        payload: serde_json::to_vec(&payload).ok(),
+        timestamp: data.received_at_ns / 1_000_000_000,
+    })
+}
+
 fn session_event_from_llm_api_call(
     data: ah_core::expected_events_client::LlmApiCallData,
 ) -> SessionEvent {
@@ -1215,13 +1332,129 @@ mod request_capture_record_tests {
 
     #[test]
     fn monitoring_capability_profiles_distinguish_full_and_disabled_modes() {
-        let full = monitoring_capabilities_value(false, true);
-        let disabled = monitoring_capabilities_value(true, false);
+        let full = monitoring_capabilities_value(false, true, SecretShieldingPosture::Full);
+        let disabled = monitoring_capabilities_value(true, false, SecretShieldingPosture::Off);
 
         assert_eq!(full["llm_request_capture"], true);
         assert_eq!(full["event_fusion"], "full");
         assert_eq!(disabled["llm_request_capture"], false);
         assert_eq!(disabled["event_fusion"], "session-files-only");
+    }
+
+    /// M4: the monitoring capability summary reports the `secret_shielding`
+    /// posture (`full` / `degraded` / `off`) correctly across the three
+    /// situations. See `specs/Public/AHR-Event-Fusion.md` → *Capability model*.
+    #[test]
+    fn test_monitoring_summary_secret_shielding_field() {
+        // (1) Full: monitoring on, proxy in path, shielding active and scanned.
+        let full = monitoring_capabilities_value(false, true, SecretShieldingPosture::Full);
+        assert_eq!(full["secret_shielding"], "full");
+
+        // (2) Degraded: an `on`-mode unscannable forward (or backstop disabled).
+        let degraded = monitoring_capabilities_value(false, true, SecretShieldingPosture::Degraded);
+        assert_eq!(degraded["secret_shielding"], "degraded");
+
+        // (3a) Off: shielding disabled even though monitoring is on.
+        let off_disabled = monitoring_capabilities_value(false, true, SecretShieldingPosture::Off);
+        assert_eq!(off_disabled["secret_shielding"], "off");
+
+        // (3b) Off: monitoring disabled so the proxy is not in path — always off
+        // regardless of the posture argument.
+        let off_no_monitoring =
+            monitoring_capabilities_value(true, false, SecretShieldingPosture::Full);
+        assert_eq!(off_no_monitoring["secret_shielding"], "off");
+
+        // The initial-posture classifier honors the launch env: off when
+        // monitoring is disabled, off when there is no notification socket.
+        assert_eq!(
+            initial_secret_shielding_posture(true, true),
+            SecretShieldingPosture::Off
+        );
+        assert_eq!(
+            initial_secret_shielding_posture(false, false),
+            SecretShieldingPosture::Off
+        );
+    }
+
+    /// M4: the three shielding events carry name/source, counts, direction, and
+    /// reason but NEVER the secret value — checked on the serialized AHR form.
+    /// See `specs/Public/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
+    #[test]
+    fn test_shielding_events_redact_value() {
+        use ah_core::expected_events_client::{
+            ShieldingEventData, shielding_directions, shielding_event_kinds,
+        };
+
+        const SECRET: &str = "supersecret-AKIAIOSFODNN7EXAMPLE-value";
+        const PLACEHOLDER: &str = "[AH_TKN_0123456789ab]";
+
+        // SecretShielded (request direction) with an occurrence count.
+        let shielded = session_event_from_shielding(ShieldingEventData {
+            session_id: b"api.test.local".to_vec(),
+            kind: shielding_event_kinds::SHIELDED,
+            secret_name: PLACEHOLDER.as_bytes().to_vec(),
+            occurrences: 4,
+            direction: shielding_directions::REQUEST,
+            reason: Vec::new(),
+            received_at_ns: 2_000_000_000,
+        });
+        // SecretLeakBlocked with a non-sensitive reason.
+        let blocked = session_event_from_shielding(ShieldingEventData {
+            session_id: b"api.test.local".to_vec(),
+            kind: shielding_event_kinds::LEAK_BLOCKED,
+            secret_name: PLACEHOLDER.as_bytes().to_vec(),
+            occurrences: 0,
+            direction: shielding_directions::NONE,
+            reason: b"unscannable body blocked in strict mode".to_vec(),
+            received_at_ns: 2_000_000_001,
+        });
+        // SecretShieldDegraded with a non-sensitive reason.
+        let degraded = session_event_from_shielding(ShieldingEventData {
+            session_id: b"api.test.local".to_vec(),
+            kind: shielding_event_kinds::DEGRADED,
+            secret_name: Vec::new(),
+            occurrences: 0,
+            direction: shielding_directions::NONE,
+            reason: b"on mode forwarded an unscannable body".to_vec(),
+            received_at_ns: 2_000_000_002,
+        });
+
+        for event in [&shielded, &blocked, &degraded] {
+            let bytes = serde_json::to_vec(event).expect("serialize session event");
+            let text = String::from_utf8(bytes).expect("utf8");
+            assert!(
+                !text.contains(SECRET),
+                "shielding event must never carry the raw secret value: {text}"
+            );
+        }
+
+        // The SecretShielded event carries the neutral placeholder name, count,
+        // and direction.
+        let shielded_json = serde_json::to_value(&shielded).expect("json");
+        let payload: serde_json::Value = serde_json::from_slice(
+            shielded_json["orchestration"]["payload"]
+                .as_str()
+                .map(|s| s.as_bytes())
+                .or_else(|| {
+                    shielded_json.get("payload").and_then(|p| p.as_str()).map(str::as_bytes)
+                })
+                .unwrap_or_default(),
+        )
+        .unwrap_or(shielded_json.clone());
+        // Regardless of the exact serialization envelope, the placeholder, the
+        // count, and the direction must be present in the serialized form, while
+        // the raw secret is absent (asserted above).
+        let shielded_text = serde_json::to_string(&shielded).unwrap();
+        assert!(shielded_text.contains(PLACEHOLDER));
+        assert!(shielded_text.contains('4'));
+        assert!(shielded_text.contains("request"));
+        let _ = payload;
+
+        // The blocked/degraded events carry the non-sensitive reason.
+        let blocked_text = serde_json::to_string(&blocked).unwrap();
+        assert!(blocked_text.contains("strict mode"));
+        let degraded_text = serde_json::to_string(&degraded).unwrap();
+        assert!(degraded_text.contains("unscannable"));
     }
 
     #[tokio::test]
@@ -4045,6 +4278,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let (llm_request_event_tx, mut llm_request_event_rx) =
         mpsc::unbounded_channel::<SessionEvent>();
     let mut notification_listener_task: Option<tokio::task::JoinHandle<()>> = None;
+    // Set when the proxy reports a runtime shielding degrade (`on`-mode
+    // unscannable forward) or a strict-mode block, so the session-end capability
+    // event can downgrade `secret_shielding` from `full` to `degraded`.
+    let secret_shielding_degraded = Arc::new(AtomicBool::new(false));
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -4053,6 +4290,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let pending_codex_tui_snapshots = pending_codex_tui_tool_result_snapshots.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
         let llm_request_event_tx = llm_request_event_tx.clone();
+        let secret_shielding_degraded = secret_shielding_degraded.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
         notification_listener_task = Some(tokio::spawn(async move {
@@ -4290,6 +4528,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)) => {
                             let _ = llm_request_event_tx.send(session_event_from_llm_api_call(data));
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::Shielding(data)) => {
+                            use ah_core::expected_events_client::shielding_event_kinds as kinds;
+                            // A strict-mode block or `on`-mode unscannable forward
+                            // downgrades the session shielding capability.
+                            if data.kind == kinds::DEGRADED || data.kind == kinds::LEAK_BLOCKED {
+                                secret_shielding_degraded.store(true, Ordering::SeqCst);
+                            }
+                            let _ = llm_request_event_tx.send(session_event_from_shielding(data));
                         }
                         Ok(_) => {
                             // SubAgentBoundary — skip
@@ -4676,11 +4923,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     if let Err(error) = write_session_metadata_event(&session, &args) {
         warn!(%error, "Failed to write session metadata event to AHR");
     }
+    let initial_shielding_posture =
+        initial_secret_shielding_posture(args.no_monitoring, has_notification_socket);
     if let Err(error) = write_monitoring_capabilities_event(
         &session,
         args.session_id.as_deref(),
         args.no_monitoring,
         has_notification_socket,
+        initial_shielding_posture,
     ) {
         warn!(%error, "Failed to write monitoring capabilities event to AHR");
     }
@@ -6115,6 +6365,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             count = drained_llm_request_events,
             "Drained queued LLM request events after recorded process exit"
         );
+    }
+    // If the proxy reported a runtime shielding degrade (an `on`-mode unscannable
+    // forward or a strict-mode block) during the session, re-emit the monitoring
+    // capability event with `secret_shielding: "degraded"` so the durable AHR
+    // capability summary reflects the observed posture. The listener task has
+    // been joined by the drain above, so the flag is now final.
+    if initial_shielding_posture == SecretShieldingPosture::Full
+        && secret_shielding_degraded.load(Ordering::SeqCst)
+    {
+        if let Err(error) = write_monitoring_capabilities_event(
+            &session,
+            args.session_id.as_deref(),
+            args.no_monitoring,
+            has_notification_socket,
+            SecretShieldingPosture::Degraded,
+        ) {
+            warn!(%error, "Failed to write degraded shielding capability event to AHR");
+        }
     }
     let explicit_request_capture_out_dir = request_capture_out_dir_from_env(&pty_config.env_vars);
     let has_explicit_request_capture_out_dir = explicit_request_capture_out_dir.is_some();

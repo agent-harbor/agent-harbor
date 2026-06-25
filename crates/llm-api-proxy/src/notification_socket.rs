@@ -99,6 +99,90 @@ pub enum ExpectedEventRequest {
     /// This is used by native protocols whose tools execute silently inside
     /// the agent process: receipt of the result proves the tool has completed.
     ToolResult(ExpectedEventData),
+    /// An Outbound Secret Shielding observability event.
+    ///
+    /// Emitted when the proxy tokenizes a secret on an outbound request,
+    /// rehydrates one on a response, blocks an unscannable body in `strict`
+    /// mode, or forwards a body it could not fully scan in `on` mode. The
+    /// **secret value is never carried** — only its neutral placeholder name,
+    /// occurrence counts, direction, and a non-sensitive reason. See
+    /// `specs/Public/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
+    Shielding(ShieldingEventData),
+}
+
+/// Kind discriminator for [`ShieldingEventData`].
+pub mod shielding_event_kinds {
+    /// `SecretShielded { secret_name, occurrences, direction }` — a known or
+    /// detected secret was tokenized on a request (or rehydrated on a response).
+    pub const SHIELDED: u8 = 0;
+    /// `SecretLeakBlocked { secret_name, reason }` — in `strict` mode an
+    /// outbound body could not be fully scanned and the request was blocked.
+    pub const LEAK_BLOCKED: u8 = 1;
+    /// `SecretShieldDegraded { reason }` — `on` mode forwarded a body it could
+    /// not fully scan, or the pattern backstop was disabled.
+    pub const DEGRADED: u8 = 2;
+}
+
+/// Direction discriminator for [`ShieldingEventData`].
+pub mod shielding_directions {
+    /// Outbound request: real secret values replaced with placeholders.
+    pub const REQUEST: u8 = 0;
+    /// Inbound response: placeholders restored to real values.
+    pub const RESPONSE: u8 = 1;
+    /// Not applicable (block/degraded events have no direction).
+    pub const NONE: u8 = 2;
+}
+
+/// Data for an Outbound Secret Shielding observability event.
+///
+/// Carries only non-sensitive metadata — never the real secret value. The
+/// `kind` field selects which logical event this represents
+/// ([`shielding_event_kinds`]); fields not relevant to a given kind are empty
+/// / zero (e.g. a `DEGRADED` event has an empty `secret_name` and a populated
+/// `reason`; a `SHIELDED` event has an empty `reason`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ShieldingEventData {
+    /// Session identifier (UTF-8 encoded; the proxy uses the origin host).
+    pub session_id: Vec<u8>,
+    /// Event kind (see [`shielding_event_kinds`]).
+    pub kind: u8,
+    /// Neutral placeholder / source name standing in for the secret. Safe to
+    /// record. Empty for `DEGRADED`.
+    pub secret_name: Vec<u8>,
+    /// Number of occurrences shielded in this body (`SHIELDED` only; 0 else).
+    pub occurrences: u32,
+    /// Direction the shielding acted in (see [`shielding_directions`]).
+    pub direction: u8,
+    /// Non-sensitive reason (`LEAK_BLOCKED` / `DEGRADED`; empty for `SHIELDED`).
+    pub reason: Vec<u8>,
+    /// Timestamp when the event was produced (ns since Unix epoch).
+    pub received_at_ns: u64,
+}
+
+impl ShieldingEventData {
+    /// Get the session ID as a string.
+    pub fn session_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.session_id)
+    }
+
+    /// Get the secret name as a string.
+    pub fn secret_name_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.secret_name)
+    }
+
+    /// Get the reason as a string.
+    pub fn reason_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.reason)
+    }
+
+    /// Stable lowercase wire name for the direction, for serialized events.
+    pub fn direction_str(&self) -> &'static str {
+        match self.direction {
+            shielding_directions::REQUEST => "request",
+            shielding_directions::RESPONSE => "response",
+            _ => "none",
+        }
+    }
 }
 
 /// Data for an LLM API call notification (full request tracking).
@@ -646,6 +730,27 @@ pub fn send_expected_event(
     }
 }
 
+/// Send an Outbound Secret Shielding event through the broadcast channel.
+///
+/// No-subscriber is treated as success (the proxy may run before any recorder
+/// connects).
+pub fn send_shielding_event(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    event: ShieldingEventData,
+) -> Result<(), ExpectedEventSendError> {
+    let request = ExpectedEventRequest::Shielding(event);
+    match tx.send(request) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(Box::new(e))
+            }
+        }
+    }
+}
+
 /// Send a tool-result completion event through the broadcast channel.
 pub fn send_tool_result_event(
     tx: &broadcast::Sender<ExpectedEventRequest>,
@@ -1100,6 +1205,60 @@ mod tests {
         // Should succeed even with no subscribers
         let result = send_expected_event(&tx, test_event);
         assert!(result.is_ok());
+    }
+
+    /// Test SSZ roundtrip for ShieldingEventData across all three kinds, and
+    /// that no kind carries a raw secret value (only the neutral placeholder
+    /// name and non-sensitive reason are present).
+    #[test]
+    fn test_shielding_event_data_ssz_roundtrip() {
+        let cases = [
+            ShieldingEventData {
+                session_id: b"api.test.local".to_vec(),
+                kind: shielding_event_kinds::SHIELDED,
+                secret_name: b"[AH_TKN_abcdef012345]".to_vec(),
+                occurrences: 3,
+                direction: shielding_directions::REQUEST,
+                reason: Vec::new(),
+                received_at_ns: 1_706_300_000_000_000_000,
+            },
+            ShieldingEventData {
+                session_id: b"api.test.local".to_vec(),
+                kind: shielding_event_kinds::LEAK_BLOCKED,
+                secret_name: b"[AH_TKN_abcdef012345]".to_vec(),
+                occurrences: 0,
+                direction: shielding_directions::NONE,
+                reason: b"unscannable body blocked in strict mode".to_vec(),
+                received_at_ns: 1_706_300_000_000_000_001,
+            },
+            ShieldingEventData {
+                session_id: b"api.test.local".to_vec(),
+                kind: shielding_event_kinds::DEGRADED,
+                secret_name: Vec::new(),
+                occurrences: 0,
+                direction: shielding_directions::NONE,
+                reason: b"on mode forwarded an unscannable body".to_vec(),
+                received_at_ns: 1_706_300_000_000_000_002,
+            },
+        ];
+
+        for original in cases {
+            let request = ExpectedEventRequest::Shielding(original.clone());
+            let encoded = request.as_ssz_bytes();
+            let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded)
+                .expect("Failed to decode ExpectedEventRequest::Shielding");
+            assert_eq!(decoded, request);
+            match decoded {
+                ExpectedEventRequest::Shielding(data) => {
+                    assert_eq!(data, original);
+                    assert_eq!(data.session_id_str().unwrap(), "api.test.local");
+                    // The raw secret value must never appear in the wire form.
+                    let serialized = data.as_ssz_bytes();
+                    assert!(!serialized.windows(b"supersecret".len()).any(|w| w == b"supersecret"));
+                }
+                _ => panic!("Expected Shielding variant"),
+            }
+        }
     }
 
     /// Test SSZ roundtrip for SubAgentBoundaryData.

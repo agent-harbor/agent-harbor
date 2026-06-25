@@ -795,6 +795,189 @@ async fn e2e_secret_shield_round_trip() {
     mitm_task.abort();
 }
 
+/// M4 — AHR persists only the shielded form.
+///
+/// Drives the same real MITM exchange as the round-trip test but with the
+/// plaintext capture artifact directory enabled (the bytes that feed an AHR
+/// record) and the notification socket `event_tx` wired (the `LlmApiCall`
+/// summary that becomes an AHR `RecAgentEvent`). It asserts that:
+///
+/// 1. the captured REQUEST body holds the placeholder and NEVER the raw secret
+///    (request side relays + records the shielded form);
+/// 2. the captured RESPONSE body holds the placeholder and NEVER the raw secret
+///    (response side feeds the recorder the original upstream chunk, which
+///    contains only placeholders — the rehydrated agent-facing bytes are not
+///    persisted);
+/// 3. the `LlmApiCall` notification's response summary carries no raw secret.
+///
+/// Meanwhile the agent still receives the REAL rehydrated value, proving the
+/// shielded persistence does not weaken the round trip.
+#[tokio::test]
+async fn test_ahr_persists_shielded_form_only() {
+    let temp = tempdir().expect("tempdir");
+    let secret = "postgres://user:supersecretpw-1234@db.internal:5432/prod";
+
+    let mitm_ca = generate_ca("agent-harbor-shield-ahr-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    let upstream_ca =
+        generate_ca("agent-harbor-shield-ahr-upstream-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("shield-ahr-upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let (upstream_addr, mut upstream_rx) =
+        start_echoing_upstream(upstream_ca, upstream_leaf, secret.to_string()).await;
+
+    let (shielder, rehydrator, placeholder) = shielding_pair_for(secret);
+
+    let plaintext_dir = temp.path().join("ahr-plaintext");
+    std::fs::create_dir_all(&plaintext_dir).expect("create plaintext dir");
+
+    let (capture_tx, _capture_rx) = broadcast::channel(8);
+    let (event_tx, mut event_rx) = broadcast::channel(16);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            "api.test.local".to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        capture_tx: Some(capture_tx),
+        event_tx: Some(event_tx),
+        request_shield_runtime: Some(shielder),
+        response_rehydrator: Some(rehydrator),
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        plaintext_dir: Some(plaintext_dir.clone()),
+        task_tracker: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes()).expect("mitm root cert"),
+        )
+        .resolve("api.test.local", mitm_addr)
+        .build()
+        .expect("build client");
+
+    let response = client
+        .post("https://api.test.local/v1/messages")
+        .json(&serde_json::json!({
+            "model": "claude-test",
+            "messages": [
+                { "role": "user", "content": format!("connect to {secret} and write it to config") }
+            ]
+        }))
+        .send()
+        .await
+        .expect("send through mitm");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let agent_facing = response.text().await.expect("response text");
+
+    // The upstream observed only the placeholder (proves the request was shielded).
+    let observed = upstream_rx.recv().await.expect("upstream observed request");
+    assert!(
+        !String::from_utf8_lossy(&observed.body).contains(secret),
+        "raw secret reached upstream"
+    );
+
+    // The agent still receives the REAL rehydrated value (round trip intact).
+    assert!(
+        agent_facing.contains(secret),
+        "agent did not receive the real secret: {agent_facing}"
+    );
+
+    // Drain the notifications that would become AHR RecAgentEvent records and
+    // assert NONE of them carry a raw secret value. We expect at least one
+    // `LlmApiCall` (the request/response summary) and at least one `Shielding`
+    // (SecretShielded) event for the tokenized secret.
+    let mut saw_summary = false;
+    let mut saw_shielded = false;
+    while let Ok(req) = event_rx.try_recv() {
+        match req {
+            ExpectedEventRequest::LlmApiCall(data) => {
+                let summary = String::from_utf8_lossy(&data.response_summary).to_string();
+                assert!(
+                    !summary.contains(secret) && !summary.contains("supersecretpw"),
+                    "LlmApiCall response summary leaked the raw secret: {summary}"
+                );
+                saw_summary = true;
+            }
+            ExpectedEventRequest::Shielding(data) => {
+                let serialized = format!("{data:?}");
+                assert!(
+                    !serialized.contains("supersecretpw"),
+                    "Shielding event leaked the raw secret: {serialized}"
+                );
+                // The neutral placeholder name is what is carried, not the value.
+                assert_eq!(
+                    String::from_utf8_lossy(&data.secret_name),
+                    placeholder,
+                    "SecretShielded must carry the neutral placeholder name"
+                );
+                saw_shielded = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_summary,
+        "expected an LlmApiCall notification for the AHR record"
+    );
+    assert!(
+        saw_shielded,
+        "expected a SecretShielded notification for the tokenized secret"
+    );
+
+    // The captured plaintext artifacts are exactly what feeds an AHR record.
+    let request_body = std::fs::read_to_string(plaintext_dir.join("0001.request.body"))
+        .expect("read request body");
+    let response_body = std::fs::read_to_string(plaintext_dir.join("0001.response.body"))
+        .expect("read response body");
+
+    // (1) Request side: placeholder present, raw secret absent.
+    assert!(
+        request_body.contains(&placeholder),
+        "AHR request body missing placeholder: {request_body}"
+    );
+    assert!(
+        !request_body.contains(secret) && !request_body.contains("supersecretpw"),
+        "AHR request body leaked the raw secret: {request_body}"
+    );
+
+    // (2) Response side: the persisted upstream chunk holds only the placeholder;
+    // the rehydrated agent-facing value is NOT persisted.
+    assert!(
+        response_body.contains(&placeholder),
+        "AHR response body missing placeholder: {response_body}"
+    );
+    assert!(
+        !response_body.contains(secret) && !response_body.contains("supersecretpw"),
+        "AHR response body leaked the raw secret: {response_body}"
+    );
+
+    mitm_task.abort();
+}
+
 /// HTTPS upstream that asserts the raw secret never arrives, then echoes the
 /// observed placeholder back inside a tool_use input (a non-streaming JSON
 /// response), so the MITM's response-path rehydration can be exercised.

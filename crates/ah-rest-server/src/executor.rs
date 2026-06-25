@@ -2137,10 +2137,12 @@ impl TaskExecutor {
                             }
                             Ok(ExpectedEventRequest::SubAgentBoundary(_))
                             | Ok(ExpectedEventRequest::LlmApiCall(_))
-                            | Ok(ExpectedEventRequest::ToolResult(_)) => {
-                                // Sub-agent boundary, LLM API call, and tool-result
-                                // notifications are handled by recorder-side flows,
-                                // or currently unused by this expected-event policy.
+                            | Ok(ExpectedEventRequest::ToolResult(_))
+                            | Ok(ExpectedEventRequest::Shielding(_)) => {
+                                // Sub-agent boundary, LLM API call, tool-result, and
+                                // secret-shielding notifications are handled by
+                                // recorder-side flows, or currently unused by this
+                                // expected-event policy.
                             }
                             Err(e) => {
                                 debug!(

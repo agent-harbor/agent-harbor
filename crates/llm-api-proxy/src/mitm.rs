@@ -1596,9 +1596,14 @@ fn emit_rehydration_events(context: &MitmProxyContext, session_id: &str, outcome
     if outcome.is_empty() {
         return;
     }
-    if let Some(tx) = context.shield_event_tx.as_ref() {
-        for event in outcome.events(session_id, ShieldDirection::Response) {
-            let _ = tx.send(event);
+    for event in outcome.events(session_id, ShieldDirection::Response) {
+        if let Some(tx) = context.shield_event_tx.as_ref() {
+            let _ = tx.send(event.clone());
+        }
+        // Also surface on the notification socket so the recorder writes a
+        // `SecretShielded` (response direction) RecAgentEvent into AHR.
+        if let Some(tx) = context.event_tx.as_ref() {
+            let _ = crate::notification_socket::send_shielding_event(tx, event.to_notification());
         }
     }
     tracing::debug!(
@@ -1951,6 +1956,15 @@ fn shield_outbound_request_body(
                 %reason,
                 "secret-shielding: blocked outbound inference request (strict mode, unscannable body)"
             );
+            // Surface a `SecretLeakBlocked` event on the notification socket so
+            // the recorder writes a RecAgentEvent into AHR (non-sensitive reason
+            // only — never the secret value).
+            if let Some(tx) = context.event_tx.as_ref() {
+                let _ = crate::notification_socket::send_shielding_event(
+                    tx,
+                    crate::request_shield::secret_leak_blocked_notification(session_id, &reason),
+                );
+            }
             OutboundShieldResult::Blocked(reason)
         }
         ShieldDecision::Forward {
@@ -1960,9 +1974,17 @@ fn shield_outbound_request_body(
             degraded,
         } => {
             if !known.is_empty() {
-                if let Some(tx) = context.shield_event_tx.as_ref() {
-                    for event in known.events(session_id, ShieldDirection::Request) {
-                        let _ = tx.send(event);
+                for event in known.events(session_id, ShieldDirection::Request) {
+                    if let Some(tx) = context.shield_event_tx.as_ref() {
+                        let _ = tx.send(event.clone());
+                    }
+                    // Surface `SecretShielded` (request direction) on the
+                    // notification socket → recorder → AHR.
+                    if let Some(tx) = context.event_tx.as_ref() {
+                        let _ = crate::notification_socket::send_shielding_event(
+                            tx,
+                            event.to_notification(),
+                        );
                     }
                 }
             }
@@ -1971,6 +1993,20 @@ fn shield_outbound_request_body(
                     for hit in &backstop.hits {
                         let _ = tx.send(PatternDetectionEvent::from_hit(session_id, hit));
                     }
+                }
+            }
+            if degraded {
+                // `on` mode forwarded a body it could not fully scan. Surface a
+                // `SecretShieldDegraded` event so the recorder marks the session
+                // capability `degraded` and writes the audit record.
+                if let Some(tx) = context.event_tx.as_ref() {
+                    let _ = crate::notification_socket::send_shielding_event(
+                        tx,
+                        crate::request_shield::secret_shield_degraded_notification(
+                            session_id,
+                            "on mode forwarded an outbound inference body it could not fully scan",
+                        ),
+                    );
                 }
             }
             tracing::debug!(

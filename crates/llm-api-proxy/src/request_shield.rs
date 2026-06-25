@@ -72,6 +72,72 @@ pub struct SecretShieldedEvent {
     pub direction: ShieldDirection,
 }
 
+impl SecretShieldedEvent {
+    /// Convert into the SSZ wire form carried over the notification socket to
+    /// the recorder. Only the neutral placeholder name, occurrence count, and
+    /// direction are carried — never the real secret value.
+    pub fn to_notification(&self) -> crate::notification_socket::ShieldingEventData {
+        use crate::notification_socket::{shielding_directions, shielding_event_kinds};
+        let direction = match self.direction {
+            ShieldDirection::Request => shielding_directions::REQUEST,
+            ShieldDirection::Response => shielding_directions::RESPONSE,
+        };
+        crate::notification_socket::ShieldingEventData {
+            session_id: self.session_id.clone().into_bytes(),
+            kind: shielding_event_kinds::SHIELDED,
+            secret_name: self.secret_name.clone().into_bytes(),
+            occurrences: self.occurrences as u32,
+            direction,
+            reason: Vec::new(),
+            received_at_ns: now_ns(),
+        }
+    }
+}
+
+/// Build a `SecretLeakBlocked` notification (strict-mode block). Carries the
+/// non-sensitive `reason` only — never the secret value.
+pub fn secret_leak_blocked_notification(
+    session_id: &str,
+    reason: &str,
+) -> crate::notification_socket::ShieldingEventData {
+    use crate::notification_socket::{shielding_directions, shielding_event_kinds};
+    crate::notification_socket::ShieldingEventData {
+        session_id: session_id.as_bytes().to_vec(),
+        kind: shielding_event_kinds::LEAK_BLOCKED,
+        secret_name: Vec::new(),
+        occurrences: 0,
+        direction: shielding_directions::NONE,
+        reason: reason.as_bytes().to_vec(),
+        received_at_ns: now_ns(),
+    }
+}
+
+/// Build a `SecretShieldDegraded` notification (on-mode unscannable forward).
+/// Carries the non-sensitive `reason` only — never the secret value.
+pub fn secret_shield_degraded_notification(
+    session_id: &str,
+    reason: &str,
+) -> crate::notification_socket::ShieldingEventData {
+    use crate::notification_socket::{shielding_directions, shielding_event_kinds};
+    crate::notification_socket::ShieldingEventData {
+        session_id: session_id.as_bytes().to_vec(),
+        kind: shielding_event_kinds::DEGRADED,
+        secret_name: Vec::new(),
+        occurrences: 0,
+        direction: shielding_directions::NONE,
+        reason: reason.as_bytes().to_vec(),
+        received_at_ns: now_ns(),
+    }
+}
+
+/// Monotonic-ish wall-clock timestamp in nanoseconds since the Unix epoch.
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
 /// Outcome of shielding a single outbound request body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShieldOutcome {

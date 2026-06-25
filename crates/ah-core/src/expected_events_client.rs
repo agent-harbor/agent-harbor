@@ -90,6 +90,82 @@ pub enum ExpectedEventRequest {
     /// A tool result was observed in a client request before the next LLM
     /// response is returned.
     ToolResult(ExpectedEventData),
+    /// An Outbound Secret Shielding observability event.
+    ///
+    /// Mirrors the proxy-side variant so SSZ union indices stay aligned. The
+    /// recorder consumes this to write `SecretShielded` / `SecretLeakBlocked` /
+    /// `SecretShieldDegraded` RecAgentEvent records. The secret **value is never
+    /// carried** — only its neutral placeholder name, counts, direction, and a
+    /// non-sensitive reason.
+    Shielding(ShieldingEventData),
+}
+
+/// Kind discriminator for [`ShieldingEventData`]. Mirrors the proxy side.
+pub mod shielding_event_kinds {
+    /// `SecretShielded { secret_name, occurrences, direction }`.
+    pub const SHIELDED: u8 = 0;
+    /// `SecretLeakBlocked { secret_name, reason }`.
+    pub const LEAK_BLOCKED: u8 = 1;
+    /// `SecretShieldDegraded { reason }`.
+    pub const DEGRADED: u8 = 2;
+}
+
+/// Direction discriminator for [`ShieldingEventData`]. Mirrors the proxy side.
+pub mod shielding_directions {
+    /// Outbound request (real → placeholder).
+    pub const REQUEST: u8 = 0;
+    /// Inbound response (placeholder → real).
+    pub const RESPONSE: u8 = 1;
+    /// Not applicable.
+    pub const NONE: u8 = 2;
+}
+
+/// Data for an Outbound Secret Shielding observability event.
+///
+/// This mirrors the type in llm-api-proxy for SSZ compatibility. Carries only
+/// non-sensitive metadata — never the real secret value.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ShieldingEventData {
+    /// Session identifier (UTF-8 encoded; the proxy uses the origin host).
+    pub session_id: Vec<u8>,
+    /// Event kind (see [`shielding_event_kinds`]).
+    pub kind: u8,
+    /// Neutral placeholder / source name. Empty for `DEGRADED`.
+    pub secret_name: Vec<u8>,
+    /// Number of occurrences shielded (`SHIELDED` only; 0 else).
+    pub occurrences: u32,
+    /// Direction (see [`shielding_directions`]).
+    pub direction: u8,
+    /// Non-sensitive reason (`LEAK_BLOCKED` / `DEGRADED`; empty for `SHIELDED`).
+    pub reason: Vec<u8>,
+    /// Timestamp when the event was produced (ns since Unix epoch).
+    pub received_at_ns: u64,
+}
+
+impl ShieldingEventData {
+    /// Get the session ID as a string.
+    pub fn session_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.session_id)
+    }
+
+    /// Get the secret name as a string.
+    pub fn secret_name_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.secret_name)
+    }
+
+    /// Get the reason as a string.
+    pub fn reason_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.reason)
+    }
+
+    /// Stable lowercase wire name for the direction.
+    pub fn direction_str(&self) -> &'static str {
+        match self.direction {
+            shielding_directions::REQUEST => "request",
+            shielding_directions::RESPONSE => "response",
+            _ => "none",
+        }
+    }
 }
 
 /// Data for an LLM API call notification (full request tracking).
@@ -473,6 +549,35 @@ mod tests {
             assert!(data.is_start);
         } else {
             panic!("Expected SubAgentBoundary variant");
+        }
+    }
+
+    /// Test SSZ encoding and decoding of ExpectedEventRequest::Shielding.
+    ///
+    /// This guards the SSZ union-index alignment with the proxy-side enum: a
+    /// `Shielding` payload encoded on the proxy must decode here as the same
+    /// variant. It also asserts no raw secret value rides along.
+    #[test]
+    fn test_expected_event_request_shielding_roundtrip() {
+        let data = ShieldingEventData {
+            session_id: b"api.test.local".to_vec(),
+            kind: shielding_event_kinds::LEAK_BLOCKED,
+            secret_name: b"[AH_TKN_0123456789ab]".to_vec(),
+            occurrences: 0,
+            direction: shielding_directions::NONE,
+            reason: b"unscannable body blocked in strict mode".to_vec(),
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+        let request = ExpectedEventRequest::Shielding(data.clone());
+        let encoded = request.as_ssz_bytes();
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("Failed to decode");
+        assert_eq!(decoded, request);
+        if let ExpectedEventRequest::Shielding(got) = decoded {
+            assert_eq!(got, data);
+            assert_eq!(got.kind, shielding_event_kinds::LEAK_BLOCKED);
+            assert_eq!(got.direction_str(), "none");
+        } else {
+            panic!("Expected Shielding variant");
         }
     }
 
