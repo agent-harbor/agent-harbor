@@ -13,7 +13,7 @@ use llm_api_proxy::{
         generate_ca, issue_server_certificate, write_ca_to_dir,
     },
     notification_socket::ExpectedEventRequest,
-    request_shield::RequestShielder,
+    request_shield::RequestShieldRuntime,
     response_rehydrate::ResponseRehydrator,
     secret_shielding::ResolvedSecrets,
 };
@@ -75,9 +75,10 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
-        request_shielder: None,
+        request_shield_runtime: None,
         response_rehydrator: None,
         shield_event_tx: None,
+        pattern_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -192,9 +193,10 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
-        request_shielder: None,
+        request_shield_runtime: None,
         response_rehydrator: None,
         shield_event_tx: None,
+        pattern_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -320,9 +322,10 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: None,
-        request_shielder: None,
+        request_shield_runtime: None,
         response_rehydrator: None,
         shield_event_tx: None,
+        pattern_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -412,9 +415,10 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: None,
-        request_shielder: None,
+        request_shield_runtime: None,
         response_rehydrator: None,
         shield_event_tx: None,
+        pattern_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -651,7 +655,9 @@ where
 /// from a single resolved secret set (one PlaceholderMap), as the production
 /// proxy-startup path does. Returns the components plus the stable placeholder
 /// the secret tokenizes to.
-fn shielding_pair_for(secret: &str) -> (Arc<RequestShielder>, Arc<ResponseRehydrator>, String) {
+fn shielding_pair_for(
+    secret: &str,
+) -> (Arc<RequestShieldRuntime>, Arc<ResponseRehydrator>, String) {
     let config = SecretShieldingConfig {
         mode: Some(SecretShieldMode::On),
         patterns: None,
@@ -663,7 +669,7 @@ fn shielding_pair_for(secret: &str) -> (Arc<RequestShielder>, Arc<ResponseRehydr
     };
     let resolved = ResolvedSecrets::resolve(&config);
     let placeholder = resolved.placeholders().get_placeholder(secret).expect("placeholder").to_string();
-    let shielder = Arc::new(RequestShielder::from_resolved(&resolved));
+    let shielder = Arc::new(RequestShieldRuntime::from_resolved(&resolved));
     let rehydrator = Arc::new(ResponseRehydrator::from_resolved(&resolved));
     (shielder, rehydrator, placeholder)
 }
@@ -721,9 +727,10 @@ async fn e2e_secret_shield_round_trip() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: None,
-        request_shielder: Some(shielder),
+        request_shield_runtime: Some(shielder),
         response_rehydrator: Some(rehydrator),
         shield_event_tx: None,
+        pattern_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })

@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod mitm;
 pub mod notification_socket;
 pub mod openai_responses_types;
+pub mod pattern_backstop;
 pub mod proxy;
 pub mod request_shield;
 pub mod response_rehydrate;

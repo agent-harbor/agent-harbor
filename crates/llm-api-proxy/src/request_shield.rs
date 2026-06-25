@@ -25,9 +25,13 @@
 //! a secret that is a substring of another secret does not corrupt the longer
 //! one's placeholder.
 
+use std::sync::Mutex;
+
+use ah_config_types::secret_shielding::SecretShieldMode;
 use aho_corasick::{AhoCorasick, MatchKind};
 
-use crate::secret_shielding::ResolvedSecrets;
+use crate::pattern_backstop::{BackstopOutcome, PatternBackstop, PatternHit};
+use crate::secret_shielding::{PlaceholderMap, ResolvedSecrets};
 
 /// Direction in which secret shielding acted on a body. M1 only emits the
 /// request direction (real→placeholder); the response direction
@@ -260,12 +264,213 @@ impl RequestShielder {
     }
 }
 
+/// The decision the request-path shielding stage reaches for one outbound
+/// inference body, combining the M1 known-value transform, the M3
+/// pattern/entropy backstop, and the strict-mode fail-closed gate.
+#[derive(Debug)]
+pub enum ShieldDecision {
+    /// Forward the (possibly rewritten) body upstream. `bytes` are the shielded
+    /// bytes; `known` carries the M1 known-value replacements and `backstop`
+    /// carries the M3 pattern hits (both for observability — never raw values).
+    Forward {
+        /// Shielded body bytes to relay upstream and record downstream.
+        bytes: Vec<u8>,
+        /// M1 known-value replacements (placeholder + occurrence count).
+        known: ShieldOutcome,
+        /// M3 pattern-backstop detections (placeholder + detector + count).
+        backstop: BackstopOutcome,
+        /// True when `on` mode forwarded a body it could not fully scan
+        /// (unparseable / non-JSON). The caller records a degraded signal.
+        degraded: bool,
+    },
+    /// `strict` mode: the body could not be fully scanned, so it is **blocked**
+    /// rather than relayed unshielded. `reason` is a non-sensitive description.
+    Blocked {
+        /// Why the request was blocked (no secret material).
+        reason: String,
+    },
+}
+
+/// The full request-path shielding runtime for one session: the M1 known-value
+/// tokenizer, the optional M3 pattern/entropy backstop, the shared session
+/// value↔placeholder map, and the shielding mode that drives strict fail-closed.
+///
+/// This bundles the per-session mutable state (the [`PlaceholderMap`], which the
+/// backstop appends pattern-detected values to) so the MITM can run the complete
+/// outbound-scan decision in one call.
+pub struct RequestShieldRuntime {
+    shielder: RequestShielder,
+    backstop: Option<PatternBackstop>,
+    mode: SecretShieldMode,
+    /// Declared known values, so the backstop can skip anything the M1 path owns.
+    known_values: Vec<String>,
+    /// The shared session map. The M1 placeholders were pre-assigned here at
+    /// session start; the M3 backstop mints additional placeholders into it so a
+    /// pattern-detected value round-trips through the same map.
+    map: Mutex<PlaceholderMap>,
+}
+
+impl RequestShieldRuntime {
+    /// Build the request-path runtime from the resolved secret set. The backstop
+    /// is constructed only when the `patterns` flag is enabled in the config.
+    pub fn from_resolved(resolved: &ResolvedSecrets) -> Self {
+        let shielder = RequestShielder::from_resolved(resolved);
+        let backstop = if resolved.patterns_enabled() {
+            Some(PatternBackstop::new())
+        } else {
+            None
+        };
+        let known_values = resolved
+            .known_values()
+            .iter()
+            .map(|kv| kv.value.clone())
+            .filter(|v| !v.is_empty())
+            .collect();
+        Self {
+            shielder,
+            backstop,
+            mode: resolved.mode(),
+            known_values,
+            map: Mutex::new(resolved.placeholders().clone()),
+        }
+    }
+
+    /// The shielding mode for this session.
+    pub fn mode(&self) -> SecretShieldMode {
+        self.mode
+    }
+
+    /// Reverse a placeholder back to its real value, consulting the live shared
+    /// map (so pattern-minted placeholders, not just the M1 pre-assigned ones,
+    /// round-trip). Used by the response path to rehydrate backstop detections.
+    pub fn value_for(&self, placeholder: &str) -> Option<String> {
+        self.map.lock().unwrap().value_for(placeholder).map(str::to_string)
+    }
+
+    /// Run the complete outbound-scan decision over a raw inference request body.
+    ///
+    /// 1. Parse the body as JSON. On a non-JSON / unparseable body: in `strict`
+    ///    mode return [`ShieldDecision::Blocked`] (fail closed); in `on` mode
+    ///    return the body unchanged, marked `degraded`.
+    /// 2. Apply the M1 known-value tokenization over every string leaf.
+    /// 3. When the backstop is enabled, scan for undeclared secrets, minting
+    ///    placeholders in the shared map and tokenizing them in place.
+    /// 4. Re-serialize and return the shielded bytes plus both outcomes.
+    pub fn shield_outbound(&self, body: &[u8]) -> ShieldDecision {
+        if body.is_empty() {
+            return ShieldDecision::Forward {
+                bytes: Vec::new(),
+                known: ShieldOutcome::default(),
+                backstop: BackstopOutcome::default(),
+                degraded: false,
+            };
+        }
+
+        let mut json = match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(json) => json,
+            Err(_) => {
+                // Unscannable body (not the JSON we expect to parse and walk).
+                if self.mode == SecretShieldMode::Strict {
+                    return ShieldDecision::Blocked {
+                        reason: "outbound inference body is not parseable JSON; \
+                                 blocked in strict mode to avoid leaking an unscanned secret"
+                            .to_string(),
+                    };
+                }
+                // `on` mode: best-effort — forward unchanged, flagged degraded.
+                return ShieldDecision::Forward {
+                    bytes: body.to_vec(),
+                    known: ShieldOutcome::default(),
+                    backstop: BackstopOutcome::default(),
+                    degraded: true,
+                };
+            }
+        };
+
+        // M1: known-value tokenization.
+        let known = self.shielder.shield_json(&mut json);
+
+        // M3: pattern/entropy backstop over undeclared secrets.
+        let backstop = match &self.backstop {
+            Some(backstop) => {
+                let mut map = self.map.lock().unwrap();
+                backstop.scan_json(&mut json, &self.known_values, &mut map)
+            }
+            None => BackstopOutcome::default(),
+        };
+
+        if known.is_empty() && backstop.is_empty() {
+            // Nothing matched; forward the original bytes to avoid a needless
+            // re-serialization (and any key-ordering churn).
+            return ShieldDecision::Forward {
+                bytes: body.to_vec(),
+                known,
+                backstop,
+                degraded: false,
+            };
+        }
+
+        match serde_json::to_vec(&json) {
+            Ok(bytes) => ShieldDecision::Forward {
+                bytes,
+                known,
+                backstop,
+                degraded: false,
+            },
+            Err(_) => {
+                // Re-serialization of a value we just parsed should never fail.
+                // Treat it as an unscannable body: block in strict, forward
+                // (degraded) otherwise — never relay a half-shielded body.
+                if self.mode == SecretShieldMode::Strict {
+                    ShieldDecision::Blocked {
+                        reason: "outbound inference body could not be re-serialized after \
+                                 shielding; blocked in strict mode"
+                            .to_string(),
+                    }
+                } else {
+                    ShieldDecision::Forward {
+                        bytes: body.to_vec(),
+                        known: ShieldOutcome::default(),
+                        backstop: BackstopOutcome::default(),
+                        degraded: true,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One promotable detection event for an undeclared secret found by the M3
+/// backstop. Carries the neutral placeholder and the detector name so the user
+/// can promote the value to the manifest — **never** the raw secret value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternDetectionEvent {
+    /// Session identifier (origin host).
+    pub session_id: String,
+    /// Neutral placeholder token minted for the detected value. Safe to record.
+    pub secret_name: String,
+    /// Detector that fired (signature name or `high-entropy`).
+    pub detector: String,
+    /// Occurrences tokenized in this body.
+    pub occurrences: usize,
+}
+
+impl PatternDetectionEvent {
+    /// Build a promotable detection event from a backstop [`PatternHit`].
+    pub fn from_hit(session_id: &str, hit: &PatternHit) -> Self {
+        PatternDetectionEvent {
+            session_id: session_id.to_string(),
+            secret_name: hit.placeholder.clone(),
+            detector: hit.detector.clone(),
+            occurrences: hit.occurrences,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_config_types::secret_shielding::{
-        SecretShieldMode, SecretShieldingConfig, SecretSource,
-    };
+    use ah_config_types::secret_shielding::{SecretShieldingConfig, SecretSource};
 
     fn resolved_with_values(values: &[&str]) -> ResolvedSecrets {
         let config = SecretShieldingConfig {
@@ -503,5 +708,144 @@ mod tests {
         let mut body = serde_json::json!({ "messages": [ { "content": long } ] });
         shielder.shield_json(&mut body);
         assert_eq!(body["messages"][0]["content"].as_str().unwrap(), token_long);
+    }
+
+    /// Build a [`RequestShieldRuntime`] with the given mode, declared known
+    /// values, and pattern-backstop flag.
+    fn runtime(mode: SecretShieldMode, known: &[&str], patterns: bool) -> RequestShieldRuntime {
+        let config = SecretShieldingConfig {
+            mode: Some(mode),
+            patterns: Some(patterns),
+            secrets: vec![SecretSource {
+                values: known.iter().map(|v| v.to_string()).collect(),
+                min_length: Some(4),
+                ..Default::default()
+            }],
+        };
+        let resolved = ResolvedSecrets::resolve(&config);
+        RequestShieldRuntime::from_resolved(&resolved)
+    }
+
+    /// M3: the pattern/entropy backstop detects an undeclared secret-shaped value
+    /// that is NOT in the known-value manifest, tokenizes it with a placeholder,
+    /// records the value↔placeholder pair in the shared session map (so
+    /// `value_for(placeholder)` returns it), and the raw secret is absent from the
+    /// shielded outbound body.
+    #[test]
+    fn test_pattern_backstop_detects_undeclared_secret() {
+        // A GitHub token (ghp_ + 36 chars) that the operator did NOT declare in
+        // the manifest.
+        let undeclared = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+        // The runtime has one unrelated declared known value, plus the backstop on.
+        let rt = runtime(SecretShieldMode::On, &["unrelated-declared-secret"], true);
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-test",
+            "messages": [
+                { "role": "user", "content": format!("please use {undeclared} to auth") }
+            ]
+        }))
+        .unwrap();
+
+        let decision = rt.shield_outbound(&body);
+        let (bytes, backstop) = match decision {
+            ShieldDecision::Forward {
+                bytes, backstop, ..
+            } => (bytes, backstop),
+            ShieldDecision::Blocked { reason } => panic!("unexpected block: {reason}"),
+        };
+
+        // The backstop fired exactly once for the undeclared value.
+        assert_eq!(backstop.hits.len(), 1, "expected one undeclared-secret hit");
+        let hit = &backstop.hits[0];
+        assert_eq!(hit.detector, "github-token");
+        assert_eq!(hit.occurrences, 1);
+
+        // The placeholder round-trips through the SHARED session map: the
+        // pattern-minted value reverses to the exact original secret.
+        assert_eq!(rt.value_for(&hit.placeholder).as_deref(), Some(undeclared));
+
+        // The raw undeclared secret is absent from the outbound body; the
+        // neutral placeholder is present in its place.
+        let outbound = String::from_utf8(bytes).unwrap();
+        assert!(
+            !outbound.contains(undeclared),
+            "undeclared secret leaked to outbound body: {outbound}"
+        );
+        assert!(
+            outbound.contains(&hit.placeholder),
+            "placeholder missing from outbound body: {outbound}"
+        );
+    }
+
+    /// M3 false-positive guard: with the backstop enabled, an ordinary
+    /// natural-language body (no secret-shaped values) is forwarded unchanged and
+    /// produces no detections.
+    #[test]
+    fn pattern_backstop_no_false_positive_on_prose() {
+        let rt = runtime(SecretShieldMode::On, &[], true);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "system": "You are a helpful assistant. Refactor the function cleanly.",
+            "messages": [ { "role": "user", "content": "Please bump version 1.2.3 today." } ]
+        }))
+        .unwrap();
+        let decision = rt.shield_outbound(&body);
+        match decision {
+            ShieldDecision::Forward {
+                backstop,
+                known,
+                degraded,
+                bytes,
+            } => {
+                assert!(backstop.is_empty(), "false positive: {backstop:?}");
+                assert!(known.is_empty());
+                assert!(!degraded);
+                // Body forwarded byte-for-byte (no rewrite happened).
+                assert_eq!(bytes, body);
+            }
+            ShieldDecision::Blocked { reason } => panic!("unexpected block: {reason}"),
+        }
+    }
+
+    /// M3 strict mode fail-closed: an unscannable (non-JSON) outbound inference
+    /// body is BLOCKED in `strict` mode (not relayed unshielded), and the SAME
+    /// body is forwarded (degraded) in `on` mode — proving the mode distinction.
+    #[test]
+    fn test_strict_mode_fail_closed_on_unscannable_body() {
+        // A body that is NOT parseable as the JSON we expect to walk. A secret
+        // could be hiding in here and we cannot scan it.
+        let unscannable: &[u8] = b"\x00\x01not-json-at-all binary garbage ghp_secretishlooking";
+
+        // strict: the request is blocked rather than forwarded unshielded.
+        let strict_rt = runtime(SecretShieldMode::Strict, &["a-declared-secret"], false);
+        match strict_rt.shield_outbound(unscannable) {
+            ShieldDecision::Blocked { reason } => {
+                assert!(!reason.is_empty(), "block reason should be descriptive");
+                // The fail-closed signal must never carry secret material.
+                assert!(!reason.contains("ghp_secretishlooking"));
+            }
+            ShieldDecision::Forward { .. } => {
+                panic!("strict mode must block an unscannable outbound body");
+            }
+        }
+
+        // on: the SAME body is forwarded unchanged, flagged degraded.
+        let on_rt = runtime(SecretShieldMode::On, &["a-declared-secret"], false);
+        match on_rt.shield_outbound(unscannable) {
+            ShieldDecision::Forward {
+                bytes,
+                degraded,
+                known,
+                backstop,
+            } => {
+                assert_eq!(bytes, unscannable, "on mode must forward the body verbatim");
+                assert!(degraded, "on mode must record a degraded signal");
+                assert!(known.is_empty());
+                assert!(backstop.is_empty());
+            }
+            ShieldDecision::Blocked { reason } => {
+                panic!("on mode must NOT block; got block: {reason}");
+            }
+        }
     }
 }

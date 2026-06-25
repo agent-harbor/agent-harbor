@@ -22,7 +22,7 @@ use llm_api_proxy::notification_socket::{
 };
 use llm_api_proxy::proxy::ProxyResponse;
 use llm_api_proxy::proxy::{ExtendedProviderDefinition, ModelMapping};
-use llm_api_proxy::request_shield::RequestShielder;
+use llm_api_proxy::request_shield::RequestShieldRuntime;
 use llm_api_proxy::response_rehydrate::ResponseRehydrator;
 use llm_api_proxy::secret_shielding::ResolvedSecrets;
 use llm_api_proxy::{ExpectedEventData, LlmApiProxy, ProxyConfig};
@@ -602,6 +602,11 @@ enum Commands {
         #[arg(long = "shield-env", value_name = "NAME", action = clap::ArgAction::Append)]
         shield_env: Vec<String>,
 
+        /// Enable the pattern/entropy backstop that detects undeclared secrets
+        /// in outbound bodies (M3). Off by default.
+        #[arg(long = "shield-patterns", default_value_t = false)]
+        shield_patterns: bool,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -748,6 +753,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shield_secret,
             shield_from,
             shield_env,
+            shield_patterns,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -770,6 +776,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     secrets: shield_secret,
                     from: shield_from,
                     env: shield_env,
+                    patterns: shield_patterns,
                 },
                 command,
             )
@@ -842,20 +849,24 @@ struct SecretShieldingCliArgs {
     secrets: Vec<String>,
     from: Vec<String>,
     env: Vec<String>,
+    /// Enable the M3 pattern/entropy backstop for undeclared secrets.
+    patterns: bool,
 }
 
-/// The active shielding components for a session: a request-path tokenizer and a
-/// response-path rehydrator built from a SINGLE shared value↔placeholder map, so
-/// a placeholder minted on the request reverses exactly on the response.
+/// The active shielding components for a session: a request-path runtime (M1
+/// known-value tokenizer + M3 backstop + strict gate) and a response-path
+/// rehydrator built from a SINGLE shared value↔placeholder map, so a placeholder
+/// minted on the request reverses exactly on the response.
 struct ShieldingComponents {
-    request_shielder: Arc<RequestShielder>,
+    request_shield_runtime: Arc<RequestShieldRuntime>,
     response_rehydrator: Arc<ResponseRehydrator>,
 }
 
 /// Build the shielding components from the launch CLI flags. Returns `None` when
-/// shielding is disabled (mode `off`/unset) or no known values resolved — the
-/// MITM then runs with both shielding hooks unset (`None`), matching the spec's
-/// `off` mode.
+/// shielding is disabled (mode `off`/unset), or when `on` mode resolves no known
+/// values and the pattern backstop is off (nothing to do). In `strict` mode, or
+/// whenever the pattern backstop is enabled, the runtime is built even with no
+/// known values so the strict fail-closed gate and the backstop still run.
 fn build_shielding_components(args: &SecretShieldingCliArgs) -> Option<ShieldingComponents> {
     use ah_config_types::secret_shielding::{
         SecretShieldMode, SecretShieldingConfig, SecretSource,
@@ -870,7 +881,7 @@ fn build_shielding_components(args: &SecretShieldingCliArgs) -> Option<Shielding
 
     let config = SecretShieldingConfig {
         mode: Some(mode),
-        patterns: None,
+        patterns: Some(args.patterns),
         secrets: vec![SecretSource {
             from_files: args.from.clone(),
             from_env: args.env.clone(),
@@ -880,29 +891,29 @@ fn build_shielding_components(args: &SecretShieldingCliArgs) -> Option<Shielding
     };
 
     // Resolve known values and pre-assign each a stable placeholder in a single
-    // shared PlaceholderMap. Both the request shielder (M1) and the response
+    // shared PlaceholderMap. Both the request runtime (M1+M3) and the response
     // rehydrator (M2) are derived from this same ResolvedSecrets, so the maps
     // are identical and reversible.
     let resolved = ResolvedSecrets::resolve(&config);
-    if resolved.known_values().is_empty() {
-        // Mode is on/strict but nothing to shield (e.g. declared files absent in
-        // this environment). Nothing to do; run without the transform.
+    if resolved.known_values().is_empty() && mode != SecretShieldMode::Strict && !args.patterns {
+        // `on` mode with nothing to shield and no backstop: nothing to do.
         tracing::info!(
             mode = ?resolved.mode(),
-            "secret-shielding: mode active but no known values resolved; transform inactive"
+            "secret-shielding: mode active but no known values, no backstop; transform inactive"
         );
         return None;
     }
 
-    let request_shielder = Arc::new(RequestShielder::from_resolved(&resolved));
+    let request_shield_runtime = Arc::new(RequestShieldRuntime::from_resolved(&resolved));
     let response_rehydrator = Arc::new(ResponseRehydrator::from_resolved(&resolved));
     tracing::info!(
         mode = ?resolved.mode(),
         secrets = resolved.known_values().len(),
-        "secret-shielding: request tokenizer + response rehydrator active"
+        patterns = resolved.patterns_enabled(),
+        "secret-shielding: request runtime (known values + backstop) + response rehydrator active"
     );
     Some(ShieldingComponents {
-        request_shielder,
+        request_shield_runtime,
         response_rehydrator,
     })
 }
@@ -1042,16 +1053,16 @@ async fn run_raw_tls_mitm_launch(
     // surfaces as `transparent_request_capture_ahr_matrix_records_llm_requests`
     // intermittently observing zero LLM events for one of the matrix cases.
     let mitm_connection_tracker = TaskTracker::new();
-    // Outbound Secret Shielding (M1 request path + M2 response path): when the
-    // launcher passes `--secret-shield-mode on|strict` with declared secrets,
-    // build the request tokenizer and response rehydrator from one shared
+    // Outbound Secret Shielding (M1 request path + M2 response path + M3 backstop
+    // / strict gate): when the launcher passes `--secret-shield-mode on|strict`,
+    // build the request runtime and response rehydrator from one shared
     // value↔placeholder map and activate both ends of the transform. When mode
     // is `off`/unset both hooks stay `None`, so a real session activates
     // shielding end-to-end only when configured.
     let shielding = build_shielding_components(&secret_shielding);
-    let (request_shielder, response_rehydrator) = match shielding {
+    let (request_shield_runtime, response_rehydrator) = match shielding {
         Some(components) => (
-            Some(components.request_shielder),
+            Some(components.request_shield_runtime),
             Some(components.response_rehydrator),
         ),
         None => (None, None),
@@ -1064,9 +1075,10 @@ async fn run_raw_tls_mitm_launch(
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: Some(capture_tx.clone()),
         event_tx: notification_event_tx,
-        request_shielder,
+        request_shield_runtime,
         response_rehydrator,
         shield_event_tx: None,
+        pattern_event_tx: None,
         plaintext_dir: Some(plaintext_dir.clone()),
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
@@ -1567,9 +1579,10 @@ async fn run_raw_tls_mitm(
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: None,
         event_tx: notification_event_tx,
-        request_shielder: None,
+        request_shield_runtime: None,
         response_rehydrator: None,
         shield_event_tx: None,
+        pattern_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -5680,11 +5693,13 @@ mod tests {
 
     /// The real config path activates the shielding transform only when
     /// `mode != off` and known values resolve: `off`/unset → both hooks stay
-    /// inactive; `on`/`strict` with a declared secret → request shielder +
+    /// inactive; `on`/`strict` with a declared secret → request runtime +
     /// response rehydrator are built from one shared map (so the placeholder a
     /// value tokenizes to reverses to the same value).
     #[test]
     fn secret_shielding_activation_gated_on_mode() {
+        use llm_api_proxy::request_shield::ShieldDecision;
+
         // off / unset: no components.
         assert!(build_shielding_components(&SecretShieldingCliArgs::default()).is_none());
         assert!(
@@ -5695,7 +5710,7 @@ mod tests {
             })
             .is_none()
         );
-        // on but nothing declared: nothing to shield → inactive.
+        // on but nothing declared and no backstop: nothing to shield → inactive.
         assert!(
             build_shielding_components(&SecretShieldingCliArgs {
                 mode: Some("on".to_string()),
@@ -5715,10 +5730,15 @@ mod tests {
             .unwrap_or_else(|| panic!("mode {mode} must activate shielding"));
 
             // Request side tokenizes the real secret to a placeholder.
-            let (shielded, req_outcome) =
-                components.request_shielder.shield_body_bytes(
-                    format!("{{\"messages\":[{{\"content\":\"use {secret}\"}}]}}").as_bytes(),
-                );
+            let decision = components.request_shield_runtime.shield_outbound(
+                format!("{{\"messages\":[{{\"content\":\"use {secret}\"}}]}}").as_bytes(),
+            );
+            let (shielded, req_outcome) = match decision {
+                ShieldDecision::Forward { bytes, known, .. } => (bytes, known),
+                ShieldDecision::Blocked { reason } => {
+                    panic!("mode {mode}: unexpected block: {reason}")
+                }
+            };
             assert_eq!(req_outcome.total_occurrences(), 1, "mode {mode}");
             let shielded_text = String::from_utf8(shielded).unwrap();
             assert!(!shielded_text.contains(secret), "mode {mode}: secret leaked");
