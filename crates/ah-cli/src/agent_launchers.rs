@@ -76,19 +76,29 @@ fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
 ///
 /// Returns `(program, args)` suitable for `RecordArgs`.
 fn build_no_record_command() -> (String, Vec<String>) {
-    let mut env_args: Vec<String> = std::env::args().collect();
+    build_no_record_command_from_args(std::env::args().collect(), std::env::var_os("AH_BIN"))
+}
 
-    // The first element is the program name (the `ah` binary).
-    let program = if let Some(ah_bin) = std::env::var_os("AH_BIN") {
+fn build_no_record_command_from_args(
+    mut env_args: Vec<String>,
+    ah_bin: Option<std::ffi::OsString>,
+) -> (String, Vec<String>) {
+    let argv0 = if env_args.is_empty() {
+        None
+    } else {
+        Some(env_args.remove(0))
+    };
+
+    let program = if let Some(ah_bin) = ah_bin {
         ah_bin.to_string_lossy().to_string()
-    } else if env_args.is_empty() {
+    } else if let Some(argv0) = argv0 {
+        argv0
+    } else {
         // Fallback: resolve from current exe
         std::env::current_exe()
             .ok()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "ah".to_string())
-    } else {
-        env_args.remove(0)
     };
 
     // Insert --no-record right after the subcommand name.
@@ -906,6 +916,44 @@ mod tests {
             .expect("current test executable")
             .to_string_lossy()
             .to_string()
+    }
+
+    #[test]
+    fn no_record_command_with_ah_bin_drops_original_argv0() {
+        let log = write_test_log(
+            "no-record-command-ah-bin-argv0",
+            "verifies AH_BIN overrides the child program without becoming a subcommand\n",
+        );
+
+        let (program, args) = build_no_record_command_from_args(
+            vec![
+                "/workspace/target/debug/ah".to_string(),
+                "codex".to_string(),
+                "--prompt-file".to_string(),
+                "/tmp/review.prompt.md".to_string(),
+            ],
+            Some(std::ffi::OsString::from(
+                "/tmp/ah-review/run/recording-daemon/ah",
+            )),
+        );
+
+        assert_eq!(
+            program,
+            "/tmp/ah-review/run/recording-daemon/ah",
+            "AH_BIN should select the child program; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            args,
+            vec![
+                "codex".to_string(),
+                "--no-record".to_string(),
+                "--prompt-file".to_string(),
+                "/tmp/review.prompt.md".to_string(),
+            ],
+            "argv0 must be removed before inserting --no-record; {}",
+            log_failure_hint(&log)
+        );
     }
 
     #[test]
