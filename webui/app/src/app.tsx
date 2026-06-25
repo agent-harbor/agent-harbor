@@ -20,7 +20,7 @@ import { TokenUsageProvider } from './contexts/TokenUsageContext';
 import './app.css';
 
 export default function App() {
-  let initialUrl = '';
+  let initialUrl: string | undefined;
   if (isServer) {
     const event = getRequestEvent();
     if (event) {
@@ -57,7 +57,7 @@ export default function App() {
                   <BreadcrumbProvider>
                     <TokenUsageProvider>
                       <Router
-                        url={initialUrl}
+                        {...(initialUrl ? { url: initialUrl } : {})}
                         root={props => <Suspense>{props.children}</Suspense>}
                       >
                         <FileRoutes />
