@@ -260,6 +260,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         script.contains("ah_linux_vm_systemd_override_root")
             && script.contains("ah_linux_vm_install_local_ah_systemd_overrides")
             && script.contains("ah_linux_vm_install_agentfs_daemon_systemd_override")
+            && script.contains("local build_policy=\"${1:-build}\"")
+            && script.contains("deferring in-VM build until after nix develop warmup")
             && script.contains("/etc/systemd/system.control")
             && script.contains("/etc/systemd/system")
             && script.contains("/run/systemd/system")
@@ -293,6 +295,25 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
             && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge authorized and usable"
+    );
+    let early_agentfs_repair = script
+        .find("ah_linux_vm_install_agentfs_daemon_systemd_override no-build")
+        .expect("Linux VM bootstrap must repair agentfs-daemon before expensive nix warmup");
+    let warm_nix_develop = script
+        .find("    ah_project_warm_nix_develop \"$PROJECT_ROOT\"")
+        .expect("Linux VM bootstrap must warm the configured nix devshell");
+    let fallback_agentfs_repair = script
+        .rfind("    ah_linux_vm_install_agentfs_daemon_systemd_override\n")
+        .expect(
+            "Linux VM bootstrap must keep the build-capable agentfs-daemon repair after nix warmup",
+        );
+    assert!(
+        early_agentfs_repair < warm_nix_develop,
+        "Linux VM bootstrap must repair stale agentfs-daemon.service before nix develop warmup so the service does not crash-loop during slow image materialization"
+    );
+    assert!(
+        warm_nix_develop < fallback_agentfs_repair,
+        "Linux VM bootstrap must keep a build-capable agentfs-daemon repair after nix develop warmup when no host binary was injected"
     );
     assert!(
         !script.contains("/etc/systemd/system/agentfs-daemon.service.d"),

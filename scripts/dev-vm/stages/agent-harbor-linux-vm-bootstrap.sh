@@ -138,6 +138,7 @@ UNIT
 }
 
 ah_linux_vm_install_agentfs_daemon_systemd_override() {
+  local build_policy="${1:-build}"
   if [[ "$BASE_FLAVOR" != "nixos" ]]; then
     return 0
   fi
@@ -155,6 +156,10 @@ ah_linux_vm_install_agentfs_daemon_systemd_override() {
   fi
 
   if [[ ! -x "$daemon_source" ]]; then
+    if [[ "$build_policy" == "no-build" ]]; then
+      echo ">>> host-built agentfs-daemon missing; deferring in-VM build until after nix develop warmup" >&2
+      return 0
+    fi
     echo ">>> building agentfs-daemon for in-VM service repair" >&2
     ah_project_run_devshell_command cargo build -p agentfs-daemon --locked
     daemon_source="$PROJECT_ROOT/target/debug/agentfs-daemon"
@@ -232,6 +237,7 @@ if [[ -x "$HOST_AH" ]]; then
 else
   echo "WARN: host-built ah missing; keeping base-image binary" >&2
 fi
+ah_linux_vm_install_agentfs_daemon_systemd_override no-build
 
 if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
   if ! command -v nix >/dev/null 2>&1; then

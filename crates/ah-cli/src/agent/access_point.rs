@@ -796,7 +796,11 @@ impl EnrolledExecutor {
     /// this, and MUST have bound `hello.executor_id` to the verified SVID
     /// `vm_id`. `authoritative_tenant_id` is the server-side authoritative
     /// tenant (NOT the cleartext Hello claim) — it is what gets stored.
-    fn from_hello(hello: &Hello, authoritative_tenant_id: &str, connection: quinn::Connection) -> Self {
+    fn from_hello(
+        hello: &Hello,
+        authoritative_tenant_id: &str,
+        connection: quinn::Connection,
+    ) -> Self {
         Self {
             executor_id: hello.executor_id.clone(),
             tenant_id: authoritative_tenant_id.to_string(),
@@ -3205,9 +3209,7 @@ fn executor_identity_from_peer_cert(
     let certs = identity
         .downcast_ref::<Vec<CertificateDer<'static>>>()
         .context("peer identity is not an X.509 certificate chain")?;
-    let leaf = certs
-        .first()
-        .context("verified peer certificate chain is empty")?;
+    let leaf = certs.first().context("verified peer certificate chain is empty")?;
 
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(leaf.as_ref())
         .map_err(|e| anyhow::anyhow!("failed to parse peer end-entity certificate: {e}"))?;
@@ -3257,11 +3259,10 @@ fn parse_executor_spiffe_id(spiffe_id: &str) -> Result<(String, String)> {
         .next()
         .filter(|s| !s.is_empty())
         .with_context(|| format!("SPIFFE ID '{spiffe_id}' has no path component"))?;
-    let vm_id = path
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .with_context(|| format!("SPIFFE ID '{spiffe_id}' has an empty trailing path segment"))?;
+    let vm_id =
+        path.rsplit('/').next().filter(|s| !s.is_empty()).with_context(|| {
+            format!("SPIFFE ID '{spiffe_id}' has an empty trailing path segment")
+        })?;
     Ok((trust_domain.to_string(), vm_id.to_string()))
 }
 

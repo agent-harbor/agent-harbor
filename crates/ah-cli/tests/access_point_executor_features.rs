@@ -140,9 +140,9 @@ fn issue_spiffe_leaf(
     } else {
         ExtendedKeyUsagePurpose::ServerAuth
     }];
-    params
-        .subject_alt_names
-        .push(SanType::URI(spiffe_id.to_string().try_into().expect("spiffe URI SAN")));
+    params.subject_alt_names.push(SanType::URI(
+        spiffe_id.to_string().try_into().expect("spiffe URI SAN"),
+    ));
     let leaf_key = KeyPair::generate().expect("generate leaf key");
     let cert = params.signed_by(&leaf_key, &ca.cert, &ca.key).expect("sign leaf");
     (cert.der().to_vec(), leaf_key.serialize_der())
@@ -239,8 +239,9 @@ fn gen_test_server_config(ca: &TestCa) -> ServerConfig {
     };
 
     let roots = Arc::new(materials.ca_roots.clone());
-    let base_verifier =
-        WebPkiClientVerifier::builder(roots).build().expect("build client cert verifier");
+    let base_verifier = WebPkiClientVerifier::builder(roots)
+        .build()
+        .expect("build client cert verifier");
     let verifier = Arc::new(TestPeerPolicyClientVerifier {
         inner: base_verifier,
         policy,
@@ -434,8 +435,9 @@ async fn hello_features_persisted_and_cleared_via_access_point() {
 
     // The client presents a real SVID whose SAN vm_id == "executor-1",
     // so the access-point's cert→executor_id binding accepts the Hello.
-    let (connection, mut send, mut recv) =
-        connect_executor_as(&ca, server_addr, "executor-1").await.expect("connect executor");
+    let (connection, mut send, mut recv) = connect_executor_as(&ca, server_addr, "executor-1")
+        .await
+        .expect("connect executor");
     write_one_message(&mut send, &ControlMessage::Hello(hello))
         .await
         .expect("send Hello");
@@ -600,8 +602,9 @@ async fn router_route_is_forgotten_when_executor_disconnects() {
     // 4. Send a Hello as the matching executor_id, presenting an SVID
     // whose SAN vm_id == "executor-disc-1".
     let hello = Hello::new("executor-disc-1", AuthzContext::new(TEST_TENANT_ID));
-    let (connection, mut send, mut recv) =
-        connect_executor_as(&ca, server_addr, "executor-disc-1").await.expect("connect executor");
+    let (connection, mut send, mut recv) = connect_executor_as(&ca, server_addr, "executor-disc-1")
+        .await
+        .expect("connect executor");
     write_one_message(&mut send, &ControlMessage::Hello(hello))
         .await
         .expect("send Hello");
@@ -658,8 +661,9 @@ async fn hello_matching_svid_identity_is_accepted_and_registered() {
 
     // SVID vm_id == Hello.executor_id == "vm-legit".
     let hello = Hello::new("vm-legit", AuthzContext::new(TEST_TENANT_ID));
-    let (connection, mut send, mut recv) =
-        connect_executor_as(&ca, server_addr, "vm-legit").await.expect("connect executor");
+    let (connection, mut send, mut recv) = connect_executor_as(&ca, server_addr, "vm-legit")
+        .await
+        .expect("connect executor");
     write_one_message(&mut send, &ControlMessage::Hello(hello))
         .await
         .expect("send Hello");
@@ -717,8 +721,9 @@ async fn hello_mismatched_svid_identity_is_rejected_not_registered() {
     // Attacker holds a VALID SVID for "vm-attacker" (passes the mTLS
     // chain + SAN-prefix allowlist) but claims the victim's id in Hello.
     let hello = Hello::new("vm-victim", AuthzContext::new(TEST_TENANT_ID));
-    let (connection, mut send, mut recv) =
-        connect_executor_as(&ca, server_addr, "vm-attacker").await.expect("connect executor");
+    let (connection, mut send, mut recv) = connect_executor_as(&ca, server_addr, "vm-attacker")
+        .await
+        .expect("connect executor");
     write_one_message(&mut send, &ControlMessage::Hello(hello))
         .await
         .expect("send Hello");
@@ -783,8 +788,7 @@ async fn connection_without_client_cert_is_rejected() {
     // binding (`executor_identity_from_peer_cert` -> Err -> bail) still refuses it.
     // The load-bearing SECURITY property either way: NO executor is registered.
     let client_config = gen_test_client_config(&ca, Vec::new(), Vec::new());
-    if let Ok((connection, mut send, mut recv)) =
-        connect_executor(server_addr, client_config).await
+    if let Ok((connection, mut send, mut recv)) = connect_executor(server_addr, client_config).await
     {
         // Handshake formed despite no cert: drive the handler and confirm it
         // refuses (no verifiable SVID identity), registering nothing.
