@@ -1,0 +1,32 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-remote-session"
+description = "Client-side orchestrator for SSH remote sessions: connect, deploy + launch the remote-session daemon, and forward its sockets (SSH-Remote-Sessions.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+ah-remote-exec = { workspace = true }
+ah-remote-session-daemon = { workspace = true }
+anyhow = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+agentfs-client = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-remote-exec = { workspace = true, features = ["test-support"] }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }

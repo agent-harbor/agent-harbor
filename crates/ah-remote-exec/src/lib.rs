@@ -196,6 +196,12 @@ pub mod events;
 pub mod executor;
 pub mod mock;
 pub mod ssh;
+pub mod streamlocal;
+
+/// Reusable test fixtures (local sshd, …). Compiled only when the
+/// `test-support` feature is enabled.
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 // Re-export commonly used types at the crate root for convenience.
 pub use config::{AuthMethod, RemoteHost, RetryConfig, SshConfig};
@@ -205,6 +211,7 @@ pub use events::RemoteExecEvent;
 pub use executor::{ExecOptions, ExecOutput, RemoteExecutor};
 pub use mock::{MockRemoteExecutor, ScriptedResponse};
 pub use ssh::SshRemoteExecutor;
+pub use streamlocal::{StreamLocalForward, build_streamlocal_forward_argv};
 
 // Re-export domain types that are part of our public API.
 pub use ah_domain_types::{OperatingSystem, Tag};

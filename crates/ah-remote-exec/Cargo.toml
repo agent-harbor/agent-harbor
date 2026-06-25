@@ -39,6 +39,10 @@ tracing-subscriber = { workspace = true }
 # Additional dependencies for SSH execution
 uuid = { workspace = true }
 
+# Optional: only pulled in when the `test-support` feature is enabled, so the
+# reusable local-sshd fixture can create temp dirs at runtime.
+tempfile = { workspace = true, optional = true }
+
 [dev-dependencies]
 rstest = { workspace = true }
 serial_test = { workspace = true }
@@ -48,3 +52,6 @@ tracing-subscriber = { workspace = true }
 
 [features]
 default = []
+# Compiles the reusable test fixtures in `test_support` (local sshd, …) so
+# downstream test crates can depend on them.
+test-support = ["dep:tempfile"]

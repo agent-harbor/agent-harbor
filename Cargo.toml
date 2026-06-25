@@ -145,6 +145,8 @@ members = [
   "crates/ah-recorder",
   "crates/ah-remote-build",
   "crates/ah-remote-exec",
+  # SSH Remote Sessions — client-side session orchestrator (SSH-Remote-Sessions.md, M1)
+  "crates/ah-remote-session",
   # SSH Remote Sessions — remote-session daemon (SSH-Remote-Sessions.md, M0)
   "crates/ah-remote-session-daemon",
   "crates/ah-repo",
@@ -377,6 +379,7 @@ ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
+ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }

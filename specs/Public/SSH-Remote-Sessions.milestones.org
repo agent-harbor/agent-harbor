@@ -61,17 +61,20 @@
 *** Verification
     - test_name: remote_session_daemon_starts_and_reports_ready
       description: Daemon binds FS + command-exec sockets, prints the ready line with both paths, and removes them on shutdown
+      file: crates/ah-remote-session-daemon/tests/m0_remote_session_daemon.rs
       status: passed
     - test_name: remote_handshake_advertises_remote_capability
       description: A client handshake against the daemon receives the remote/FD-less capability flag; a non-remote shim handshake is rejected with a typed error
+      file: crates/ah-remote-session-daemon/tests/m0_remote_session_daemon.rs
       status: passed
     - test_name: remote_daemon_peercred_rejects_other_uid
       description: A connection from a different uid is refused
+      file: crates/ah-remote-session-daemon/tests/m0_remote_session_daemon.rs
       status: passed
 
 ** M1: SSH transport — deploy, launch, and socket forwarding
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Make the M0 daemon reachable over SSH: deploy the binary, launch it remotely,
@@ -79,31 +82,36 @@
    over the existing ControlMaster, so a local client connects to a local socket.
 
 *** Deliverables
-    - [ ] OS/arch probe over ~ah-remote-exec~ (~uname -sm~ / Windows equivalents) to select the daemon artifact.
-    - [ ] Deploy step: ~RemoteExecutor::copy_to~ the matching ~ah-remote-session-daemon~ into a remote scratch dir; verify checksum after upload; skip re-upload when checksum matches.
-    - [ ] Launch step: start the daemon over ~ah-remote-exec~ (detached), capture its ready line, and obtain the remote FS + command-exec socket paths.
-    - [ ] Unix-socket forward helper: add ~StreamLocalForward~ (AF_UNIX ~ssh -L~) support layered on ~ah-remote-exec~/~ah-ssh-bridge~ (~SshSession::open_tunnel~), reusing the ControlMaster; expose local forwarded socket paths.
-    - [ ] A ~RemoteSession~ orchestrator type that ties connect → deploy → launch → forward → teardown into one lifecycle object with explicit ~close()~.
-    - [ ] Teardown: drop forwards, signal the remote daemon, drop the ControlMaster; idempotent and disconnect-safe.
-    - [ ] *(Layer 1)* Mock-driven unit tests of the ~StreamLocalForward~ helper via ~MockRemoteExecutor~/~MockSshBridge~: assert emitted ~ssh~ argv, forward lifecycle, and teardown with no real connection.
-    - [ ] *(Test prerequisite)* Reusable **local sshd fixture**: spawn a throwaway ~sshd~ on a dynamic port, generate an ephemeral keypair into a temp dir, write ~authorized_keys~, and yield a ~RemoteHost~ pointed at it. No such fixture exists today (existing real-SSH tests assume an external server gated by ~AH_SSH_TESTS=1~); this fixture is the foundation for all loopback tests and for Test A (M8).
+    - [X] OS/arch probe over ~ah-remote-exec~ (~uname -sm~ / Windows equivalents) to select the daemon artifact.
+    - [X] Deploy step: ~RemoteExecutor::copy_to~ the matching ~ah-remote-session-daemon~ into a remote scratch dir; verify checksum after upload; skip re-upload when checksum matches.
+    - [X] Launch step: start the daemon over ~ah-remote-exec~ (detached), capture its ready line, and obtain the remote FS + command-exec socket paths.
+    - [X] Unix-socket forward helper: add ~StreamLocalForward~ (AF_UNIX ~ssh -L~) support layered on ~ah-remote-exec~/~ah-ssh-bridge~ (~SshSession::open_tunnel~), reusing the ControlMaster; expose local forwarded socket paths.
+    - [X] A ~RemoteSession~ orchestrator type that ties connect → deploy → launch → forward → teardown into one lifecycle object with explicit ~close()~.
+    - [X] Teardown: drop forwards, signal the remote daemon, drop the ControlMaster; idempotent and disconnect-safe.
+    - [X] *(Layer 1)* Mock-driven unit tests of the ~StreamLocalForward~ helper via ~MockRemoteExecutor~/~MockSshBridge~: assert emitted ~ssh~ argv, forward lifecycle, and teardown with no real connection.
+    - [X] *(Test prerequisite)* Reusable **local sshd fixture**: spawn a throwaway ~sshd~ on a dynamic port, generate an ephemeral keypair into a temp dir, write ~authorized_keys~, and yield a ~RemoteHost~ pointed at it. No such fixture exists today (existing real-SSH tests assume an external server gated by ~AH_SSH_TESTS=1~); this fixture is the foundation for all loopback tests and for Test A (M8).
 
 *** Verification
     - test_name: remote_streamlocal_forward_argv_unit
       description: (Layer 1) The forward helper emits the expected ssh StreamLocalForward argv and lifecycle calls against MockRemoteExecutor, with no real SSH
-      status: pending
+      file: crates/ah-remote-exec/tests/streamlocal_forward.rs
+      status: passed
     - test_name: local_sshd_fixture_accepts_key_auth
       description: The new local sshd fixture starts on a dynamic port and accepts a connection with the generated ephemeral key
-      status: pending
+      file: crates/ah-remote-exec/tests/local_sshd_fixture.rs
+      status: passed
     - test_name: remote_deploy_uploads_and_checksum_matches
       description: Daemon binary uploads via SCP and the remote checksum equals the local; a second deploy with an unchanged binary skips re-upload
-      status: pending
+      file: crates/ah-remote-session/tests/loopback_remote_session.rs
+      status: passed
     - test_name: remote_streamlocal_forward_roundtrip
       description: (Layer 2) Over real ssh localhost (fixture), a local client connects through the forwarded AF_UNIX socket to the remote daemon and completes a handshake
-      status: pending
+      file: crates/ah-remote-session/tests/loopback_remote_session.rs
+      status: passed
     - test_name: remote_session_lifecycle_teardown
       description: RemoteSession.close() removes forwards, stops the remote daemon, and leaves no scratch dir or orphan process
-      status: pending
+      file: crates/ah-remote-session/tests/loopback_remote_session.rs
+      status: passed
 
 ** M2: FD-less filesystem forwarding (Linux)
    :PROPERTIES:

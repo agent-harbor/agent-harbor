@@ -1,0 +1,191 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Launch step: start the deployed daemon detached and capture its ready line.
+//!
+//! The daemon prints a single machine-readable ready line on stdout once both
+//! listeners are bound (`ah-remote-session-daemon ready fs=… command-exec=…`,
+//! see `ah_remote_session_daemon::READY_LINE_PREFIX`). Because the daemon then
+//! blocks serving, we cannot capture stdout from a foreground `exec`. Instead
+//! we launch it **detached** with stdout redirected to a per-session file on
+//! the remote, capture the daemon PID, then poll that file for the ready line
+//! and parse the two socket paths out of it.
+
+use ah_remote_exec::{RemoteExecutor, Result};
+use ah_remote_session_daemon::READY_LINE_PREFIX;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tracing::{debug, info};
+
+/// A launched remote daemon: its PID and the remote socket paths parsed from
+/// the ready line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedDaemon {
+    /// PID of the detached daemon process on the remote host.
+    pub pid: u32,
+    /// Remote AgentFS (filesystem) socket path.
+    pub fs_socket: PathBuf,
+    /// Remote command-exec socket path.
+    pub command_exec_socket: PathBuf,
+    /// Remote path of the daemon's captured stdout (ready line).
+    pub ready_file: String,
+    /// Remote path of the daemon's captured stderr log.
+    pub log_file: String,
+}
+
+/// Parse the `fs=…` / `command-exec=…` tokens out of a ready line. Returns
+/// `None` if the line is not a ready line or is missing a token.
+pub fn parse_ready_line(line: &str) -> Option<(PathBuf, PathBuf)> {
+    if !line.starts_with(READY_LINE_PREFIX) {
+        return None;
+    }
+    let mut fs = None;
+    let mut cmd = None;
+    for tok in line.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("fs=") {
+            fs = Some(PathBuf::from(rest));
+        } else if let Some(rest) = tok.strip_prefix("command-exec=") {
+            cmd = Some(PathBuf::from(rest));
+        }
+    }
+    Some((fs?, cmd?))
+}
+
+/// Options for [`launch_daemon`].
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    /// Remote path of the deployed daemon binary.
+    pub remote_binary: String,
+    /// Per-session remote scratch directory (must already exist).
+    pub scratch_dir: String,
+    /// Remote FS socket path the daemon should bind.
+    pub fs_socket: String,
+    /// Remote command-exec socket path the daemon should bind.
+    pub command_exec_socket: String,
+    /// Optional idle timeout in seconds (forwarded to `--idle-timeout`).
+    pub idle_timeout_secs: Option<u64>,
+    /// How long to wait for the ready line to appear.
+    pub ready_timeout: Duration,
+}
+
+/// Launch the daemon detached on the remote and capture its ready line.
+///
+/// Runs (roughly):
+///
+/// ```sh
+/// nohup <binary> <fs_socket> --command-exec-socket <cmd_socket> \
+///       [--idle-timeout N] > <ready_file> 2> <log_file> &
+/// echo $!
+/// ```
+///
+/// then polls `<ready_file>` (via `cat` over the executor) until the ready line
+/// is present, parses the two socket paths, and returns a [`LaunchedDaemon`].
+pub async fn launch_daemon(
+    executor: &dyn RemoteExecutor,
+    opts: &LaunchOptions,
+) -> Result<LaunchedDaemon> {
+    let ready_file = format!("{}/daemon.ready", opts.scratch_dir.trim_end_matches('/'));
+    let log_file = format!("{}/daemon.log", opts.scratch_dir.trim_end_matches('/'));
+
+    let mut daemon_cmd = format!(
+        "{} {} --command-exec-socket {}",
+        shell_quote(&opts.remote_binary),
+        shell_quote(&opts.fs_socket),
+        shell_quote(&opts.command_exec_socket),
+    );
+    if let Some(secs) = opts.idle_timeout_secs {
+        daemon_cmd.push_str(&format!(" --idle-timeout {}", secs));
+    }
+
+    // Detach: nohup + background, redirect stdout (ready line) and stderr (log),
+    // print the PID. `setsid` fully detaches from the SSH session's controlling
+    // terminal so the daemon survives the launch command returning.
+    let launch = format!(
+        "setsid nohup {cmd} > {ready} 2> {log} < /dev/null & echo $!",
+        cmd = daemon_cmd,
+        ready = shell_quote(&ready_file),
+        log = shell_quote(&log_file),
+    );
+
+    debug!(launch = %launch, "launching remote daemon detached");
+    let out = executor.exec(&launch, Duration::from_secs(30)).await?;
+    let pid: u32 = out
+        .stdout_trimmed()
+        .lines()
+        .next_back()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| {
+            ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
+                "could not parse daemon PID from launch output: {:?}",
+                out.stdout
+            ))
+        })?;
+
+    // Poll the ready file until the ready line shows up.
+    let deadline = Instant::now() + opts.ready_timeout;
+    loop {
+        let cat = executor
+            .exec(
+                &format!("cat {} 2>/dev/null || true", shell_quote(&ready_file)),
+                Duration::from_secs(15),
+            )
+            .await?;
+        for line in cat.stdout.lines() {
+            if let Some((fs_socket, command_exec_socket)) = parse_ready_line(line.trim()) {
+                info!(pid, "remote daemon ready");
+                return Ok(LaunchedDaemon {
+                    pid,
+                    fs_socket,
+                    command_exec_socket,
+                    ready_file,
+                    log_file,
+                });
+            }
+        }
+
+        if Instant::now() >= deadline {
+            // Surface the daemon log to make a startup failure debuggable.
+            let log = executor
+                .exec(
+                    &format!("cat {} 2>/dev/null || true", shell_quote(&log_file)),
+                    Duration::from_secs(15),
+                )
+                .await
+                .map(|o| o.stdout)
+                .unwrap_or_default();
+            return Err(ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
+                "timed out waiting for remote daemon ready line (pid {}); daemon log:\n{}",
+                pid,
+                log.trim()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Minimal single-quote shell escaping for paths embedded in remote commands.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// @tag ah-remote-session ssh-remote-sessions m1 launch
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn parses_ready_line_paths() {
+        let line = "ah-remote-session-daemon ready fs=/run/s/fs.sock command-exec=/run/s/cmd.sock";
+        let (fs, cmd) = parse_ready_line(line).unwrap();
+        assert_eq!(fs, PathBuf::from("/run/s/fs.sock"));
+        assert_eq!(cmd, PathBuf::from("/run/s/cmd.sock"));
+    }
+
+    /// @tag ah-remote-session ssh-remote-sessions m1 launch
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn rejects_non_ready_line() {
+        assert!(parse_ready_line("some other log line").is_none());
+    }
+}

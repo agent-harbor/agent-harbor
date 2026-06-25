@@ -2384,6 +2384,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-remote-session"
+version = "0.4.0"
+dependencies = [
+ "agentfs-client",
+ "ah-domain-types",
+ "ah-remote-exec",
+ "ah-remote-session-daemon",
+ "anyhow",
+ "async-trait",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ah-remote-session-daemon"
 version = "0.4.0"
 dependencies = [
