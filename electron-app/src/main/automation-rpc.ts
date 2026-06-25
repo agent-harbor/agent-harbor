@@ -13,7 +13,14 @@
  * @module automation-rpc
  */
 
-import { app, BrowserWindow, session as electronSession, type Session } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  session as electronSession,
+  type NativeImage,
+  type Rectangle,
+  type Session,
+} from 'electron';
 import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'fs';
@@ -363,6 +370,8 @@ interface BrowserAutomationInstance {
   chromiumProfilePath: string;
   electronSession: Session;
   window: BrowserWindow;
+  /** Playwright Page attached over CDP for script-level page operations. */
+  page?: Page;
   startedAt: Date;
   timeout: number;
   timeoutHandle?: ReturnType<typeof setTimeout>;
@@ -1110,25 +1119,54 @@ export class AutomationRpcServer {
         name: string,
         opts?: { fullPage?: boolean; selector?: string; type?: string; quality?: number },
       ) => {
-        const bounds = instance.window.getBounds();
-        if (opts?.fullPage) {
-          const size = await runInPage<{ width: number; height: number }>(
-            `(() => ({
-              width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0, ${bounds.width}),
-              height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0, ${bounds.height})
-            }))()`,
+        if (!opts?.selector && webContents.isOffscreen()) {
+          const image = await this.captureBrowserWindowPng(
+            instance,
+            opts?.fullPage === true,
+            runInPage,
           );
-          instance.window.setSize(
-            Math.max(bounds.width, Math.min(size.width, 4096)),
-            Math.max(bounds.height, Math.min(size.height, 20000)),
+          return recordArtifact(name, image, 'image/png');
+        }
+
+        try {
+          const page =
+            instance.page ??
+            (await this.attachPlaywrightToBrowserInstance(instance, instance.timeout));
+          instance.page = page;
+          await page
+            .waitForLoadState('domcontentloaded', {
+              timeout: Math.min(instance.timeout, 10000),
+            })
+            .catch(() => undefined);
+
+          const image = opts?.selector
+            ? await (async () => {
+                const element = await page.$(opts.selector!);
+                if (!element) {
+                  throw browserError('SELECTOR_NOT_FOUND', `selector not found: ${opts.selector}`);
+                }
+                return element.screenshot({ type: 'png' });
+              })()
+            : await page.screenshot({ fullPage: opts?.fullPage === true, type: 'png' });
+          return recordArtifact(name, Buffer.from(image), 'image/png');
+        } catch (error) {
+          if (!opts?.selector) {
+            try {
+              const image = await this.captureBrowserWindowPng(
+                instance,
+                opts?.fullPage === true,
+                runInPage,
+              );
+              return recordArtifact(name, image, 'image/png');
+            } catch {
+              // Preserve the primary Playwright/CDP error below.
+            }
+          }
+          throw browserError(
+            errorCodeFromMessage(error, 'INTERNAL'),
+            error instanceof Error ? error.message : String(error),
           );
-          await new Promise(resolve => setTimeout(resolve, 50));
         }
-        const image = await webContents.capturePage();
-        if (opts?.fullPage) {
-          instance.window.setBounds(bounds);
-        }
-        return recordArtifact(name, image.toPNG(), 'image/png');
       },
       evaluate: async (
         jsExprOrFn: string | ((...args: unknown[]) => unknown),
@@ -1212,6 +1250,87 @@ export class AutomationRpcServer {
         root: profile.root ?? instance.profile,
       }),
       dispose: async () => undefined,
+    });
+  }
+
+  private async captureBrowserWindowPng(
+    instance: BrowserAutomationInstance,
+    fullPage: boolean,
+    runInPage: <T>(script: string) => Promise<T>,
+  ): Promise<Buffer> {
+    const { window } = instance;
+    const webContents = window.webContents;
+    const bounds = window.getBounds();
+    try {
+      if (fullPage) {
+        const size = await runInPage<{ width: number; height: number }>(
+          `(() => ({
+            width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0, ${bounds.width}),
+            height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0, ${bounds.height})
+          }))()`,
+        );
+        window.setSize(
+          Math.max(bounds.width, Math.min(size.width, 4096)),
+          Math.max(bounds.height, Math.min(size.height, 20000)),
+        );
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+
+      if (webContents.isOffscreen()) {
+        return this.captureOffscreenPaintPng(instance);
+      }
+      const image = await webContents.capturePage();
+      return image.toPNG();
+    } finally {
+      if (fullPage) {
+        window.setBounds(bounds);
+      }
+    }
+  }
+
+  private async captureOffscreenPaintPng(instance: BrowserAutomationInstance): Promise<Buffer> {
+    const webContents = instance.window.webContents;
+    return await new Promise<Buffer>((resolve, reject) => {
+      let settled = false;
+      let retryHandle: ReturnType<typeof setTimeout> | undefined;
+      let timeout: ReturnType<typeof setTimeout>;
+      const cleanup = (): void => {
+        settled = true;
+        clearTimeout(timeout);
+        if (retryHandle !== undefined) {
+          clearTimeout(retryHandle);
+        }
+        webContents.removeListener('paint', onPaint);
+      };
+      const requestPaint = (): void => {
+        if (settled) {
+          return;
+        }
+        if (!webContents.isPainting()) {
+          webContents.startPainting();
+        }
+        webContents.invalidate();
+      };
+      timeout = setTimeout(
+        () => {
+          cleanup();
+          reject(browserError('TIMEOUT', 'screenshot paint timed out'));
+        },
+        Math.min(instance.timeout, 5000),
+      );
+
+      const onPaint = (_event: unknown, _dirtyRect: Rectangle, image: NativeImage): void => {
+        const png = image.toPNG();
+        if (png.length > 0) {
+          cleanup();
+          resolve(png);
+          return;
+        }
+        retryHandle = setTimeout(requestPaint, 50);
+      };
+
+      webContents.on('paint', onPaint);
+      requestPaint();
     });
   }
 

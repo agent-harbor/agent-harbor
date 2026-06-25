@@ -32,7 +32,7 @@ impl LocalDaemonEnsureMode {
     fn payload_version_match(self) -> ah_daemon::client::PayloadVersionMatch {
         match self {
             Self::Strict => ah_daemon::client::PayloadVersionMatch::Exact,
-            Self::Observer => ah_daemon::client::PayloadVersionMatch::AllowRuntimeToolDrift,
+            Self::Observer => ah_daemon::client::PayloadVersionMatch::AllowAny,
         }
     }
 
@@ -753,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn observer_local_daemon_discovery_allows_runtime_tool_drift() {
+    fn observer_local_daemon_discovery_reuses_any_reachable_payload() {
         let opts = local_daemon_ensure_options_with(
             PathBuf::from("/opt/agent-harbor/bin/ah"),
             PathBuf::from("/tmp/ah-daemon.log"),
@@ -765,7 +765,7 @@ mod tests {
 
         assert_eq!(
             opts.version_match,
-            ah_daemon::client::PayloadVersionMatch::AllowRuntimeToolDrift
+            ah_daemon::client::PayloadVersionMatch::AllowAny
         );
     }
 

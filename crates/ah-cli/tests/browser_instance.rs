@@ -938,8 +938,11 @@ fn e2e_browser_screenshot_full_page() {
         envelope["result"]["height"].as_u64().unwrap() > 900,
         "full-page screenshot should exceed viewport height: {envelope}"
     );
-    let (_, height) = png_dimensions(&fs::read(&output_file).expect("screenshot png"));
+    let png = fs::read(&output_file).expect("screenshot png");
+    let (_, height) = png_dimensions(&png);
     assert!(height > 900, "PNG height should exceed viewport");
+    #[cfg(unix)]
+    assert_png_has_visible_pixels(&png);
 }
 
 #[test]
@@ -1414,6 +1417,42 @@ fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     (width, height)
+}
+
+#[cfg(unix)]
+fn assert_png_has_visible_pixels(bytes: &[u8]) {
+    use flate2::read::ZlibDecoder;
+
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let mut offset = 8usize;
+    let mut idat = Vec::new();
+    while offset + 12 <= bytes.len() {
+        let length = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let data_start = offset + 8;
+        let data_end = data_start + length;
+        assert!(
+            data_end + 4 <= bytes.len(),
+            "PNG chunk overruns file: offset={offset} length={length}"
+        );
+        if chunk_type == b"IDAT" {
+            idat.extend_from_slice(&bytes[data_start..data_end]);
+        }
+        offset = data_end + 4;
+    }
+
+    let mut raw = Vec::new();
+    let mut decoder = ZlibDecoder::new(&idat[..]);
+    decoder.read_to_end(&mut raw).expect("inflate PNG IDAT");
+    assert!(
+        raw.iter().any(|byte| *byte > 8),
+        "screenshot PNG should contain visible non-black pixels"
+    );
 }
 
 fn contains_accessibility_node(node: &Value, role: &str, name: &str) -> bool {

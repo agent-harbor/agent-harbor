@@ -163,6 +163,9 @@ interface AutomationRpcTestState {
     stopCount: number;
     closed: boolean;
   }>;
+  capturePageCalls: number;
+  paintInvalidations: number;
+  paintFrameQueue: Buffer[];
   launchPersistentContextCalls: unknown[][];
 }
 
@@ -182,6 +185,9 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     fromPathCalls: [],
     sessions: [],
     browserWindows: [],
+    capturePageCalls: 0,
+    paintInvalidations: 0,
+    paintFrameQueue: [],
     launchPersistentContextCalls: [],
   };
 }
@@ -235,10 +241,30 @@ export class BrowserWindow {
     this.options = options;
     this.loadedUrls = [];
     this.contentSizeCalls = [];
+    this.painting = false;
+    this.paintListeners = [];
     this.closed = false;
     this.visible = options.show === true;
     this.webContents = {
-      on: () => undefined,
+      on: (event, listener) => {
+        if (event === 'paint') {
+          this.paintListeners.push(listener);
+        }
+      },
+      once: (event, listener) => {
+        if (event === 'paint') {
+          const onceListener = (...args) => {
+            this.paintListeners = this.paintListeners.filter(candidate => candidate !== onceListener);
+            listener(...args);
+          };
+          this.paintListeners.push(onceListener);
+        }
+      },
+      removeListener: (event, listener) => {
+        if (event === 'paint') {
+          this.paintListeners = this.paintListeners.filter(candidate => candidate !== listener);
+        }
+      },
       setWindowOpenHandler: () => undefined,
       executeJavaScript: async () => undefined,
       getURL: () => this.loadedUrls.at(-1) || 'about:blank',
@@ -247,7 +273,24 @@ export class BrowserWindow {
       },
       sendInputEvent: () => undefined,
       insertText: async () => undefined,
-      capturePage: async () => ({ toPNG: () => Buffer.from('') }),
+      isOffscreen: () => this.options.webPreferences?.offscreen === true,
+      isPainting: () => this.painting,
+      startPainting: () => {
+        this.painting = true;
+      },
+      invalidate: () => {
+        state().paintInvalidations += 1;
+        const listeners = [...this.paintListeners];
+        const frame = state().paintFrameQueue.shift() ?? Buffer.from('offscreen-paint-frame');
+        const image = { toPNG: () => frame };
+        for (const listener of listeners) {
+          listener({}, { x: 0, y: 0, width: this.options.width, height: this.options.height }, image);
+        }
+      },
+      capturePage: async () => {
+        state().capturePageCalls += 1;
+        return { toPNG: () => Buffer.from('native-capture-must-not-be-used') };
+      },
     };
     this.stopCount = 0;
     state().browserWindows.push(this);
@@ -733,6 +776,70 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  test('sessionEvalScript captures offscreen screenshots from paint frames', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('screenshot-profile');
+      const screenshotBytes = Buffer.from('offscreen-paint-frame');
+      state.paintFrameQueue.push(Buffer.alloc(0), screenshotBytes);
+      (
+        server as {
+          attachPlaywrightToBrowserInstance: () => Promise<unknown>;
+        }
+      ).attachPlaywrightToBrowserInstance = async () => {
+        throw new Error('normal offscreen screenshots must not attach Playwright');
+      };
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          109,
+        );
+        const openResponse = rpcResponse(openMessages, 109);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'screenshot-profile', root: profilePath },
+            script: 'const shot = await browser.screenshot("shot.png"); return shot.path;',
+            options: { timeoutMs: 1000 },
+          },
+          110,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 110);
+        expect(evalResponse.result).toMatchObject({
+          result: 'shot.png',
+          artifacts: [
+            {
+              path: 'shot.png',
+              mime: 'image/png',
+              bytes: screenshotBytes.length,
+              body_base64: screenshotBytes.toString('base64'),
+            },
+          ],
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.paintInvalidations).toBe(2);
+      expect(state.capturePageCalls).toBe(0);
+    });
+  });
+
   test('sessionEvalScript memory cap applies to script growth, not host baseline RSS', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, _state) => {
       const server = new AutomationRpcServer();
@@ -751,9 +858,9 @@ test.describe('modern browser automation path', () => {
               timeout: 300000,
             },
           },
-          109,
+          111,
         );
-        const openResponse = rpcResponse(openMessages, 109);
+        const openResponse = rpcResponse(openMessages, 111);
         expect(openResponse.result).toEqual(expect.any(String));
 
         const fakeMemoryUsage = (() => ({
@@ -775,10 +882,10 @@ test.describe('modern browser automation path', () => {
             script: 'return "ok";',
             options: { timeoutMs: 1000, memoryCapBytes: 1 },
           },
-          110,
+          112,
         );
 
-        const evalResponse = rpcResponse(evalMessages, 110);
+        const evalResponse = rpcResponse(evalMessages, 112);
         expect(evalResponse.result).toMatchObject({
           result: 'ok',
         });
