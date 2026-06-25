@@ -105,7 +105,7 @@ retention = { keep_count = 3 }
 
 [output.env]
 AH_NIX_DEVSHELL = "vm-review"
-AH_AGENT_NIX_DEVELOP = "auto"
+AH_AGENT_NIX_DEVELOP = "always"
 
 [shutdown]
 graceful_timeout_secs = 30

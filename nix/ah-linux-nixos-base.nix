@@ -51,7 +51,9 @@ let
   # The unified `agent-harbor` package contains `ah`, the FUSE host,
   # AI tools, sandbox-tools etc. Falling back to `pkgs.ah` keeps this
   # module composable in test contexts that overlay a minimal `ah`
-  # binary (the SC15 harness's `common.nix` does this).
+  # binary (the SC15 harness's `common.nix` does this). The AgentFS daemon
+  # is intentionally resolved separately below; a CLI package is not a valid
+  # substitute for `bin/agentfs-daemon`.
   ahPackage = pkgs.agent-harbor or pkgs.ah;
 in
 {
@@ -192,7 +194,7 @@ in
   # runtime userland.
   services.agentfs-daemon = {
     enable = true;
-    package = pkgs.agentfs-daemon or ahPackage;
+    package = pkgs.agentfs-daemon;
   };
 
   # The dormant-module's default state dir is

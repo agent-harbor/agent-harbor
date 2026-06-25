@@ -38,13 +38,11 @@
       mkConfig =
         system: substrateModules:
         # `withSystem` reaches into the perSystem outputs so the image's
-        # `pkgs` can be overlaid with the flake's own `ah` derivation.
-        # `nix/ah-linux-nixos-base.nix` resolves the binary via
-        # `pkgs.agent-harbor or pkgs.ah`; the bare `inputs.nixpkgs` used
-        # to build the nixosSystem has neither attribute, so without this
-        # overlay the toplevel fails to evaluate ("attribute 'ah'
-        # missing"). Providing only `ah` (not the full `agent-harbor`
-        # bundle) keeps the base image lean — the `or` falls through.
+        # `pkgs` can be overlaid with the flake-built AH binaries. The bare
+        # `inputs.nixpkgs` used to build the nixosSystem has neither `ah` nor
+        # `agentfs-daemon`; both are required by `ah-linux-nixos-base.nix`.
+        # Providing the split daemon package keeps the base image lean while
+        # avoiding a systemd unit that points at a CLI-only package.
         withSystem system (
           { self', ... }:
           nixpkgs.lib.nixosSystem {
@@ -57,6 +55,7 @@
                   nixpkgs.overlays = [
                     (_final: _prev: {
                       ah = self'.packages.ah;
+                      agentfs-daemon = self'.packages.agentfs-daemon;
                     })
                   ];
                 }

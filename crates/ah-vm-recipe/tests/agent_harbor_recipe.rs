@@ -205,8 +205,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert_eq!(
         stage.env.0.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
-        Some("auto"),
-        "Linux VM recipe must tell runtime agent launches to enter the cached review devshell"
+        Some("always"),
+        "Linux VM recipe must require runtime agent launches to enter the cached review devshell"
     );
     assert_eq!(
         stage.env.0.get("AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT").map(String::as_str),
@@ -390,8 +390,8 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             );
             assert_eq!(
                 recipe.output.env.0.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
-                Some("auto"),
-                "Nix devcontainer recipe must persist runtime agent launches through the cached review devshell"
+                Some("always"),
+                "Nix devcontainer recipe must require runtime agent launches through the cached review devshell"
             );
         }
 
@@ -467,6 +467,12 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         "starting-point stage must honor the configured Nix devshell warmed by the Layer-3 recipe"
     );
     assert!(
+        common.contains("ah_project_verify_cached_devshell_agent_clis")
+            && common.contains("cached review devshell cannot resolve $cmd")
+            && common.contains("for cmd in codex"),
+        "shared project helper must fail image materialization when the cached review devshell cannot resolve reviewer agent CLIs"
+    );
+    assert!(
         common.contains("ah_project_run_devshell_command")
             && common.contains("ah-agent-devshell-exec"),
         "shared project helper must expose cached devshell command execution"
@@ -478,6 +484,10 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     assert!(
         stage.contains("ah_project_run_devshell_command bash -c"),
         "starting-point build and verify commands must run in a non-login shell so the cached devshell PATH survives"
+    );
+    assert!(
+        stage.contains("ah_project_verify_cached_devshell_agent_clis"),
+        "starting-point stage must validate the cached review shell before handing it to runtime review agents"
     );
     assert!(
         !stage.contains("ah_project_run_devshell_command bash -lc"),
@@ -849,6 +859,74 @@ AH_NIX_DEVSHELL=lean ah_project_run_devshell_command bash -lc 'cargo check --wor
     assert!(
         !log.contains("nix\n") && !log.contains("sudo\n"),
         "cached devshell execution must not call nix or sudo; log={log:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_cached_devshell_without_codex() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+
+    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &devshell_script,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
+  shift 2
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
+"#,
+    )
+    .expect("write fake devshell wrapper");
+    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake devshell wrapper");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_verify_cached_devshell_agent_clis
+printf 'unexpected success\n'
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", "/bin:/usr/bin")
+        .output()
+        .expect("run helper with fake devshell wrapper");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "cached devshell verification must fail when codex is missing; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("cached review devshell cannot resolve codex"),
+        "failure should name the missing agent CLI; stderr={stderr:?}"
+    );
+    assert!(
+        !stdout.contains("unexpected success"),
+        "caller must stop after the verifier failure; stdout={stdout:?}"
     );
 }
 
@@ -1913,6 +1991,27 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         nix_base.contains("pkgs.git"),
         "NixOS VM base must include git because project recipes clone from the mounted source share before devshell warmup"
     );
+    assert!(
+        nix_base.contains("package = pkgs.agentfs-daemon;")
+            && !nix_base.contains("package = pkgs.agentfs-daemon or ahPackage;"),
+        "NixOS VM base must use the split agentfs-daemon package and must not fall back \
+         to the CLI package, which does not provide bin/agentfs-daemon"
+    );
+    let sc27_base_images =
+        fs::read_to_string(repo.join("nix/sc27-base-images.nix")).expect("read SC27 image wiring");
+    assert!(
+        sc27_base_images.contains("agentfs-daemon = self'.packages.agentfs-daemon;"),
+        "SC27 NixOS image overlay must provide the split agentfs-daemon package so the \
+         in-VM AgentFS systemd unit has an executable ExecStart"
+    );
+    let agentfs_module = fs::read_to_string(repo.join("nix/nixos-modules/agentfs-daemon.nix"))
+        .expect("read AgentFS daemon module");
+    assert!(
+        agentfs_module.contains("requires a package providing bin/agentfs-daemon")
+            && !agentfs_module.contains("pkgs.agent-harbor or pkgs.ah"),
+        "AgentFS daemon NixOS module must fail loudly when the daemon package is missing \
+         instead of silently selecting an AH CLI package"
+    );
     for env in [
         "\"HOME=/var/lib/ah/bootstrap\"",
         "\"XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share\"",
@@ -2036,7 +2135,9 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         devcontainer_stage.contains("NoNewPrivileges=false")
-            && devcontainer_stage.contains("Environment=AH_AGENT_NIX_DEVELOP=auto")
+            && devcontainer_stage.contains("RUNTIME_NIX_DEVELOP=\"${AH_AGENT_NIX_DEVELOP:-auto}\"")
+            && devcontainer_stage.contains("Environment=AH_AGENT_NIX_DEVELOP=$RUNTIME_NIX_DEVELOP")
+            && devcontainer_stage.contains("Environment=AH_AGENT_NIX_DEVSHELL=%s")
             && devcontainer_stage.contains("ProtectHome=tmpfs")
             && devcontainer_stage
                 .contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")

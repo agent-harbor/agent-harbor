@@ -196,6 +196,7 @@ if [[ "$NIX_REQUIRED" == "1" && "${AH_SKIP_DEVSHELL_WARMUP:-0}" != "1" ]]; then
   if [[ -f flake.nix ]]; then
     ah_project_warm_nix_develop "$PROJECT_ROOT"
     ah_project_install_cached_devshell "$PROJECT_ROOT"
+    ah_project_verify_cached_devshell_agent_clis
   else
     echo "FAIL: no flake.nix at $PROJECT_ROOT" >&2
     exit 5
@@ -215,6 +216,7 @@ if [[ "$NIX_REQUIRED" == "1" ]]; then
   # nix-develop must produce a usable bash that can run `true`.
   ah_project_run_nix_develop true >/dev/null
   echo "    nix develop: usable" >&2
+  ah_project_verify_cached_devshell_agent_clis
 fi
 if [[ -f package.json && -f yarn.lock ]]; then
   if [[ ! -f node_modules/.yarn-state.yml ]]; then

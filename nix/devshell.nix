@@ -329,7 +329,8 @@
       # pulling browser automation, Electron, package publishing, and
       # desktop-test closures into every VM. Agent CLIs are included because
       # `ah review --sandbox-type vm` executes the selected reviewer inside
-      # this cached shell when a project image sets AH_AGENT_NIX_DEVELOP=auto.
+      # this cached shell when a project image sets AH_AGENT_NIX_DEVELOP to
+      # `always` or when `auto` detects a flake workspace.
       vmReviewPackages = [
         rustToolchain
         pkgs.git

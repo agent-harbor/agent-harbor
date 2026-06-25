@@ -3651,6 +3651,34 @@ mod tests {
         assert_eq!(args, vec!["exec".to_string()]);
     }
 
+    #[test]
+    fn nix_develop_wrapper_always_uses_cached_shell_without_flake_marker() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+
+        let (program, args) = maybe_wrap_agent_command_in_nix_develop(
+            Some(workspace.path()),
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "codex --version".to_string()],
+            |key| match key {
+                "AH_AGENT_NIX_DEVELOP" => Some("always".to_string()),
+                "AH_AGENT_NIX_DEVSHELL" => Some("vm-review".to_string()),
+                _ => None,
+            },
+            None,
+            Some("/usr/local/bin/ah-agent-devshell-exec".to_string()),
+        );
+
+        assert_eq!(program, "/usr/local/bin/ah-agent-devshell-exec");
+        assert_eq!(
+            args,
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "codex --version".to_string()
+            ]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
         let log_path = create_test_log("execute-agent-nonzero-pty-tail");

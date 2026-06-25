@@ -48,6 +48,23 @@ set -euo pipefail
 SHARE_ROOT="${AH_HOST_SHARE_ROOT:-/mnt/host-ah}"
 AH_BIN_REL="${AH_BIN_SOURCE:-target/release/ah}"
 PID_1_STRATEGY="${AH_PID_1_STRATEGY:-tini}"
+RUNTIME_NIX_DEVSHELL="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-}}"
+RUNTIME_NIX_DEVELOP="${AH_AGENT_NIX_DEVELOP:-auto}"
+
+case "$RUNTIME_NIX_DEVSHELL" in
+"" | *[!A-Za-z0-9_.:-]*)
+  if [[ -n "$RUNTIME_NIX_DEVSHELL" ]]; then
+    echo "devcontainer-install-ah-daemon: invalid AH_AGENT_NIX_DEVSHELL/AH_NIX_DEVSHELL='$RUNTIME_NIX_DEVSHELL'" >&2
+    exit 2
+  fi
+  ;;
+esac
+case "$RUNTIME_NIX_DEVELOP" in
+"" | *[!A-Za-z0-9_.:-]*)
+  echo "devcontainer-install-ah-daemon: invalid AH_AGENT_NIX_DEVELOP='$RUNTIME_NIX_DEVELOP'" >&2
+  exit 2
+  ;;
+esac
 
 AH_BIN_SRC="$SHARE_ROOT/$AH_BIN_REL"
 AH_BIN_DEST="/usr/local/bin/ah"
@@ -134,7 +151,8 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 UNIT
 
-  install -D -m 0644 /dev/stdin /etc/systemd/system/ah-enrollment-daemon.service <<'UNIT'
+  {
+    cat <<UNIT
 [Unit]
 Description=Agent Harbor enrollment daemon (SC10)
 After=ah-bootstrap.service
@@ -143,7 +161,13 @@ Requires=ah-bootstrap.service
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
-Environment=AH_AGENT_NIX_DEVELOP=auto
+Environment=AH_AGENT_NIX_DEVELOP=$RUNTIME_NIX_DEVELOP
+UNIT
+    if [[ -n "$RUNTIME_NIX_DEVSHELL" ]]; then
+      printf 'Environment=AH_NIX_DEVSHELL=%s\n' "$RUNTIME_NIX_DEVSHELL"
+      printf 'Environment=AH_AGENT_NIX_DEVSHELL=%s\n' "$RUNTIME_NIX_DEVSHELL"
+    fi
+    cat <<'UNIT'
 User=ah-enroll
 Group=ah-enroll
 SupplementaryGroups=ah-enroll-admin ah-enroll-client
@@ -164,6 +188,7 @@ AmbientCapabilities=CAP_CHOWN
 [Install]
 WantedBy=multi-user.target
 UNIT
+  } | install -D -m 0644 /dev/stdin /etc/systemd/system/ah-enrollment-daemon.service
 
   systemctl enable ah-bootstrap.service ah-enrollment-daemon.service || true
   ;;

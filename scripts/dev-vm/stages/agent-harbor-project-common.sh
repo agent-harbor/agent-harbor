@@ -138,7 +138,7 @@ ah_project_run_devshell_command() {
 
 ah_project_install_cached_devshell() {
   local build_root="$1"
-  local shell_name="${AH_NIX_DEVSHELL:-default}"
+  local shell_name="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-default}}"
   local safe_name out_dir env_tmp wrapper_tmp
 
   if [[ ! -f "$build_root/flake.nix" ]]; then
@@ -194,6 +194,25 @@ EOF
   fi
 
   rm -f "$env_tmp" "$wrapper_tmp"
+}
+
+ah_project_verify_cached_devshell_agent_clis() {
+  if ! command -v ah-agent-devshell-exec >/dev/null 2>&1; then
+    return 0
+  fi
+
+  ah_project_log "verifying cached review devshell agent CLIs"
+  ah_project_run_devshell_command bash -c '
+    set -euo pipefail
+    missing=0
+    for cmd in codex; do
+      if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "FAIL: cached review devshell cannot resolve $cmd" >&2
+        missing=1
+      fi
+    done
+    exit "$missing"
+  '
 }
 
 ah_project_source_nix_profiles() {

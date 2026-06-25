@@ -260,6 +260,7 @@ if [[ -f flake.nix && -n "${VERIFY_COMMAND//[[:space:]]/}" ]]; then
 fi
 if [[ -f flake.nix ]]; then
   ah_project_install_cached_devshell "$PROJECT_ROOT"
+  ah_project_verify_cached_devshell_agent_clis
 fi
 
 CURRENT_SHA="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"

@@ -42,7 +42,9 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.agentfs-daemon or (pkgs.agent-harbor or pkgs.ah);
+      default =
+        pkgs.agentfs-daemon
+          or (throw "services.agentfs-daemon.package requires a package providing bin/agentfs-daemon");
       defaultText = lib.literalExpression "pkgs.agentfs-daemon";
       description = ''
         Package providing the `agentfs-daemon` binary. The systemd
