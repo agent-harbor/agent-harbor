@@ -383,7 +383,84 @@ fn secret_shielding_launch_args() -> Vec<String> {
             }
         }
     }
+    // The pattern/entropy backstop (M3) is a boolean proxy flag; enable it when
+    // `AH_SHIELD_PATTERNS=on` (the recorder export honors the resolved
+    // `[secret-shielding].patterns` / `--shield-patterns on`).
+    if std::env::var("AH_SHIELD_PATTERNS")
+        .map(|v| {
+            v.trim().eq_ignore_ascii_case("on")
+                || v.trim() == "1"
+                || v.trim().eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+    {
+        args.push("--shield-patterns".to_string());
+    }
     args
+}
+
+/// Export the resolved Outbound Secret Shielding config as the
+/// `AH_SECRET_SHIELD_*` environment pairs the recorder session carries and that
+/// [`secret_shielding_launch_args`] reads back to build the proxy launch flags.
+///
+/// This closes the M0→activation seam: the layered `[secret-shielding]` config
+/// merged with the per-invocation CLI overrides (`--secret-shield` /
+/// `--shield-secret` / `--shield-from` / `--shield-patterns`, resolved by
+/// [`CommonAgentFlags::secret_shielding_override`](crate::common_agent_flags::CommonAgentFlags::secret_shielding_override))
+/// is turned into the `AH_SECRET_SHIELD_*` env here, so a user running a direct
+/// launcher (`ah codex '…' --secret-shield on …`) activates shielding through
+/// the wrapped `raw-tls-mitm-launch` proxy WITHOUT an operator hand-setting the
+/// env. Returns an empty vector when the effective mode is `off` (spec `off`
+/// mode: no flags, proxy runs without the transform).
+///
+/// Multi-valued lists (`AH_SHIELD_SECRET` / `AH_SHIELD_FROM` / `AH_SHIELD_ENV`)
+/// are joined with the ASCII unit separator (`\x1f`) so values containing commas
+/// or spaces survive intact — the exact encoding [`secret_shielding_launch_args`]
+/// splits on.
+pub(crate) fn secret_shielding_env_exports(
+    config: &ah_config_types::secret_shielding::SecretShieldingConfig,
+) -> Vec<(String, String)> {
+    use ah_config_types::secret_shielding::SecretShieldMode;
+
+    let mode = config.effective_mode();
+    if mode == SecretShieldMode::Off {
+        return Vec::new();
+    }
+
+    let mut exports = vec![("AH_SECRET_SHIELD_MODE".to_string(), mode.to_string())];
+
+    // Accumulate declared known-value sources across every source group.
+    let mut secrets = Vec::new();
+    let mut from_files = Vec::new();
+    let mut from_env = Vec::new();
+    for source in &config.secrets {
+        secrets.extend(source.values.iter().cloned());
+        from_files.extend(source.from_files.iter().cloned());
+        from_env.extend(source.from_env.iter().cloned());
+    }
+
+    let unit = '\u{1f}'.to_string();
+    let mut push_list = |var: &str, items: &[String]| {
+        let joined: Vec<&str> =
+            items.iter().map(String::as_str).filter(|e| !e.is_empty()).collect();
+        if !joined.is_empty() {
+            exports.push((var.to_string(), joined.join(&unit)));
+        }
+    };
+    push_list("AH_SHIELD_SECRET", &secrets);
+    push_list("AH_SHIELD_FROM", &from_files);
+    push_list("AH_SHIELD_ENV", &from_env);
+
+    // The backstop toggle is a single `on`/`off`; only export when explicitly
+    // requested so the proxy default (off) is preserved otherwise.
+    if let Some(patterns) = config.patterns {
+        exports.push((
+            "AH_SHIELD_PATTERNS".to_string(),
+            if patterns { "on" } else { "off" }.to_string(),
+        ));
+    }
+
+    exports
 }
 
 fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
@@ -795,6 +872,19 @@ macro_rules! define_agent_launcher {
                     env_vars.push(format!("AH_NOTIFICATION_SOCKET={socket}"));
                 }
 
+                // Outbound Secret Shielding activation seam (M6): turn the M0
+                // CLI flags / resolved `[secret-shielding]` config into the
+                // `AH_SECRET_SHIELD_*` env the recorder session carries, so the
+                // wrapped `raw-tls-mitm-launch` proxy runs with the matching
+                // `--secret-shield-*` flags. Before M6 this env had to be set by
+                // an operator; now `ah <agent> --secret-shield on …` activates
+                // shielding end-to-end through the real launcher path.
+                if let Some(shield_config) = self.common.secret_shielding_override()? {
+                    for (key, value) in secret_shielding_env_exports(&shield_config) {
+                        env_vars.push(format!("{key}={value}"));
+                    }
+                }
+
                 let record_args = ah_tui::record::RecordArgs {
                     command,
                     args,
@@ -910,7 +1000,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct EnvGuard {
-        key: &'static str,
+        key: std::borrow::Cow<'static, str>,
         old: Option<String>,
     }
 
@@ -921,7 +1011,22 @@ mod tests {
             {
                 std::env::set_var(key, value);
             }
-            Self { key, old }
+            Self {
+                key: std::borrow::Cow::Borrowed(key),
+                old,
+            }
+        }
+
+        fn set_owned(key: String, value: String) -> Self {
+            let old = std::env::var(&key).ok();
+            #[allow(unused_unsafe)]
+            {
+                std::env::set_var(&key, &value);
+            }
+            Self {
+                key: std::borrow::Cow::Owned(key),
+                old,
+            }
         }
 
         fn unset(key: &'static str) -> Self {
@@ -930,7 +1035,10 @@ mod tests {
             {
                 std::env::remove_var(key);
             }
-            Self { key, old }
+            Self {
+                key: std::borrow::Cow::Borrowed(key),
+                old,
+            }
         }
     }
 
@@ -939,9 +1047,9 @@ mod tests {
             #[allow(unused_unsafe)]
             {
                 if let Some(value) = &self.old {
-                    std::env::set_var(self.key, value);
+                    std::env::set_var(self.key.as_ref(), value);
                 } else {
-                    std::env::remove_var(self.key);
+                    std::env::remove_var(self.key.as_ref());
                 }
             }
         }
@@ -1358,6 +1466,84 @@ mod tests {
         assert!(secret_shielding_launch_args().is_empty());
         let _off = EnvGuard::set("AH_SECRET_SHIELD_MODE", "off");
         assert!(secret_shielding_launch_args().is_empty());
+    }
+
+    // M6 activation seam: a resolved `[secret-shielding]` config (mode/secrets/
+    // env/files/patterns) is exported to `AH_SECRET_SHIELD_*` by
+    // `secret_shielding_env_exports`, and reading those back through
+    // `secret_shielding_launch_args` reproduces the proxy `--secret-shield-*`
+    // flags. This is the exact env the recorder session carries from the M0 CLI
+    // flags down to the wrapped `raw-tls-mitm-launch` proxy.
+    #[test]
+    #[serial_test::serial(env)]
+    fn secret_shielding_config_exports_round_trip_to_launch_args() {
+        use ah_config_types::secret_shielding::{
+            SecretShieldMode, SecretShieldingConfig, SecretSource,
+        };
+
+        // `off` exports nothing.
+        let off = SecretShieldingConfig {
+            mode: Some(SecretShieldMode::Off),
+            ..Default::default()
+        };
+        assert!(secret_shielding_env_exports(&off).is_empty());
+
+        let config = SecretShieldingConfig {
+            mode: Some(SecretShieldMode::Strict),
+            patterns: Some(true),
+            secrets: vec![
+                SecretSource {
+                    values: vec!["super,secret value".to_string()],
+                    from_env: vec!["DATABASE_URL".to_string()],
+                    ..Default::default()
+                },
+                SecretSource {
+                    from_files: vec![".env".to_string(), "**/*.pem".to_string()],
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let exports = secret_shielding_env_exports(&config);
+
+        // Set the exported env, then read it back through the launcher path.
+        let _guards: Vec<EnvGuard> =
+            exports.iter().map(|(k, v)| EnvGuard::set_owned(k.clone(), v.clone())).collect();
+        // Ensure no stale list vars from a prior test leak in.
+        let _mode_present = EnvGuard::set("AH_SECRET_SHIELD_MODE", "strict");
+
+        let args = secret_shielding_launch_args();
+
+        // Mode threads through.
+        assert!(
+            args.windows(2).any(|p| p[0] == "--secret-shield-mode" && p[1] == "strict"),
+            "mode flag missing: {args:?}"
+        );
+        // The value with an embedded comma+space survives intact (unit-separator
+        // encoding, not comma-split).
+        assert!(
+            args.windows(2)
+                .any(|p| p[0] == "--shield-secret" && p[1] == "super,secret value"),
+            "shield-secret value mangled: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
+            "shield-env flag missing: {args:?}"
+        );
+        // Both file sources accumulate across the two source groups.
+        assert!(
+            args.windows(2).any(|p| p[0] == "--shield-from" && p[1] == ".env"),
+            "shield-from .env missing: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|p| p[0] == "--shield-from" && p[1] == "**/*.pem"),
+            "shield-from glob missing: {args:?}"
+        );
+        // Backstop enabled → the boolean proxy flag is present.
+        assert!(
+            args.iter().any(|a| a == "--shield-patterns"),
+            "shield-patterns flag missing: {args:?}"
+        );
     }
 
     #[test]

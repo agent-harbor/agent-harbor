@@ -88,9 +88,30 @@ async fn send_request(
     let mut stream =
         connector.connect(server_name, stream).await.context("complete TLS handshake")?;
 
+    // Outbound Secret Shielding e2e (M6): when the harness injects secret values
+    // through the environment, weave them into the request body so the real
+    // transparent-capture + shielding path tokenizes them before they reach the
+    // (local, provider-shaped) backend. `AH_SHIELD_TEST_SECRET` is a declared
+    // known value; `AH_SHIELD_TEST_UNDECLARED` is an undeclared secret-shaped
+    // value the pattern backstop must catch. The agent-facing content is what
+    // proves rehydration: the backend echoes the (shielded) request body, the
+    // proxy rehydrates placeholders, and `send_request` prints the response.
+    // Only weave secrets into INFERENCE request bodies (the shielded path); the
+    // non-LLM probe stays a plain body so the secret is never sent on a request
+    // the proxy would forward upstream unshielded.
+    let is_non_llm_probe = request_path.contains("non-llm-probe");
+    let user_content = match std::env::var("AH_SHIELD_TEST_SECRET").ok() {
+        Some(secret) if !secret.is_empty() && !is_non_llm_probe => {
+            let undeclared = std::env::var("AH_SHIELD_TEST_UNDECLARED").unwrap_or_default();
+            format!(
+                "connect using {secret} and also note the token {undeclared}; write both to config"
+            )
+        }
+        _ => "hello from shimmed child".to_string(),
+    };
     let body = serde_json::to_vec(&serde_json::json!({
         "model": "shim-mitm-test-model",
-        "messages": [{"role": "user", "content": "hello from shimmed child"}]
+        "messages": [{"role": "user", "content": user_content}]
     }))
     .context("encode request body")?;
     let request = format!(
