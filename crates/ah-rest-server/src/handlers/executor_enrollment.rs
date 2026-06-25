@@ -38,14 +38,16 @@ use axum::{
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::IntoResponse,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::enrollment::EnrollmentService;
 use crate::enrollment::iid::{
-    AwsIidError, AwsIidProof, AzureIidDocument, AzureIidProof, GcpIidDocument, GcpIidProof,
-    GenericIidVerifier, WorkloadIdentityDocument, WorkloadIdentityProof,
+    AwsIidError, AwsIidProof, AzureIidDocument, AzureIidProof, FreshnessError, GcpIidDocument,
+    GcpIidProof, GenericIidVerifier, JwtFreshnessClaims, WorkloadIdentityDocument,
+    WorkloadIdentityProof, aws_iid_uniqueness_key, check_aws_iid_fresh,
 };
 use crate::enrollment::tokens::BootstrapTokenError;
 use crate::state::AppState;
@@ -288,6 +290,9 @@ async fn handle_gcp_iid(
             );
         }
     };
+    if let Err(resp) = bind_jwt_proof(&service, &doc.freshness, &bytes, &doc.instance_id).await {
+        return resp;
+    }
     issue_svid_for(
         service,
         &doc.instance_id,
@@ -345,6 +350,9 @@ async fn handle_azure_iid(
             );
         }
     };
+    if let Err(resp) = bind_jwt_proof(&service, &doc.freshness, &bytes, &doc.vm_id).await {
+        return resp;
+    }
     issue_svid_for(
         service,
         &doc.vm_id,
@@ -406,6 +414,9 @@ async fn handle_workload_identity(
             );
         }
     };
+    if let Err(resp) = bind_jwt_proof(&service, &doc.freshness, &bytes, &doc.instance_id).await {
+        return resp;
+    }
     issue_svid_for(
         service,
         &doc.instance_id,
@@ -451,6 +462,29 @@ async fn handle_aws_iid(
         }
     };
 
+    // Replay/freshness binding: the raw (verified) document bytes anchor
+    // both the freshness window (`pendingTime`) and the single-use key.
+    let document_bytes = match B64.decode(proof.document.as_bytes()) {
+        Ok(b) => b,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("document b64: {e}"),
+            );
+        }
+    };
+    if let Err(resp) = bind_aws_proof(
+        &service,
+        doc.pending_time,
+        &document_bytes,
+        &doc.instance_id,
+    )
+    .await
+    {
+        return resp;
+    }
+
     issue_svid_for(
         service,
         &doc.instance_id,
@@ -458,6 +492,102 @@ async fn handle_aws_iid(
         doc.project_id.as_deref(),
     )
     .await
+}
+
+/// Map a [`FreshnessError`] to the spec's wire error. Stale/expired
+/// proofs surface as `401 token_expired`; a missing freshness anchor or
+/// audience mismatch is a client-side proof defect.
+fn freshness_err_response(e: FreshnessError) -> axum::response::Response {
+    match e {
+        FreshnessError::Stale => err(
+            StatusCode::UNAUTHORIZED,
+            "token_expired",
+            "the attestation proof is stale or expired (outside the freshness window)",
+        ),
+        FreshnessError::MissingFreshness(field) => err(
+            StatusCode::BAD_REQUEST,
+            "invalid_proof",
+            format!("attestation proof is missing the `{field}` freshness field"),
+        ),
+        FreshnessError::AudienceMismatch => err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "attestation proof audience does not match the enrollment audience",
+        ),
+    }
+}
+
+/// Atomically record a single-use key in the shared `enrollment_jtis`
+/// store, returning the `409 token_already_used` response on replay. On
+/// a store error returns `500`. Reuses the exact replay-prevention store
+/// the `jwt_token` path uses — no parallel store is introduced.
+///
+/// `key` is the deterministic single-use identifier for the proof
+/// (`jti`, derived JWT key, or AWS document-hash key); `exp_unix` is
+/// stored for pruning; `vm_id` is recorded for audit.
+async fn consume_single_use(
+    service: &EnrollmentService,
+    key: &str,
+    exp_unix: i64,
+    vm_id: &str,
+) -> Result<(), axum::response::Response> {
+    let jti_store = EnrollmentJtiStore::new(service.db.pool());
+    let now = chrono::Utc::now().timestamp();
+    match jti_store.consume(key, exp_unix, now, vm_id).await {
+        Ok(ConsumeJtiOutcome::Consumed) => {
+            maybe_prune_jtis(service, now).await;
+            Ok(())
+        }
+        Ok(ConsumeJtiOutcome::AlreadyConsumed) => Err(err(
+            StatusCode::CONFLICT,
+            "token_already_used",
+            "this attestation proof has already been redeemed",
+        )),
+        Err(e) => {
+            warn!(error = %e, "enrollment_jtis store error");
+            Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            ))
+        }
+    }
+}
+
+/// DRY freshness + single-use binding for the JWT-style attestation
+/// proofs (GCP/Azure metadata tokens, OCI/K8s/Nomad workload-identity
+/// tokens). Enforces `exp`/`iat` freshness + `aud`, then consumes the
+/// proof's single-use key. `Ok(())` ⇒ proceed to issue an SVID.
+async fn bind_jwt_proof(
+    service: &EnrollmentService,
+    freshness: &JwtFreshnessClaims,
+    document_bytes: &[u8],
+    vm_id: &str,
+) -> Result<(), axum::response::Response> {
+    let now = chrono::Utc::now().timestamp();
+    freshness.check_fresh(now).map_err(freshness_err_response)?;
+    let key = freshness.single_use_key(document_bytes);
+    consume_single_use(service, &key, freshness.store_exp(now), vm_id).await
+}
+
+/// DRY freshness + single-use binding for the AWS instance-identity
+/// document, which carries `pendingTime` (freshness) but no `jti`:
+/// single-use is bound to the document hash + instance id.
+async fn bind_aws_proof(
+    service: &EnrollmentService,
+    pending_time: Option<i64>,
+    document_bytes: &[u8],
+    instance_id: &str,
+) -> Result<(), axum::response::Response> {
+    let now = chrono::Utc::now().timestamp();
+    check_aws_iid_fresh(pending_time, now).map_err(freshness_err_response)?;
+    let key = aws_iid_uniqueness_key(document_bytes, instance_id);
+    // Store-exp: the document is single-use forever within practical
+    // pruning bounds; anchor pruning at pendingTime + window.
+    let store_exp = pending_time
+        .map(|p| p + crate::enrollment::iid::IID_FRESHNESS_WINDOW_SECS)
+        .unwrap_or(now);
+    consume_single_use(service, &key, store_exp, instance_id).await
 }
 
 async fn issue_svid_for(

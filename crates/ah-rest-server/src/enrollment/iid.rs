@@ -56,6 +56,16 @@ pub struct AwsIidDocument {
     /// Optional project identifier.
     #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
+    /// Real AWS instance-identity-documents carry a `pendingTime`
+    /// (RFC-3339 in production; a unix timestamp here) marking when the
+    /// instance entered the pending state. We treat it as the
+    /// document's freshness anchor: a signed IID older than
+    /// [`IID_FRESHNESS_WINDOW_SECS`] is rejected so a captured document
+    /// can't be replayed indefinitely. The AWS IID has no `jti`, so
+    /// single-use is enforced via a document-hash uniqueness key (see
+    /// [`aws_iid_uniqueness_key`]).
+    #[serde(rename = "pendingTime", default)]
+    pub pending_time: Option<i64>,
 }
 
 /// JSON shape the daemon POSTs in the `proof` field for `method=iid_aws`.
@@ -78,6 +88,155 @@ pub enum AwsIidError {
     UntrustedSigner(String),
     #[error("signature verification failed")]
     BadSignature,
+}
+
+// ===========================================================================
+// Replay / freshness binding (shared across every IID + workload path)
+// ===========================================================================
+
+/// Maximum age, in seconds, of a signed IID / workload-identity proof.
+///
+/// A proof whose freshness anchor (`iat` for JWT-style tokens,
+/// `pendingTime` for the AWS IID) is older than this is rejected so a
+/// captured attestation can't be replayed indefinitely. Five minutes
+/// gives ample headroom for provisioner→server clock skew and network
+/// latency while keeping the replay window tight.
+pub const IID_FRESHNESS_WINDOW_SECS: i64 = 5 * 60;
+
+/// Allowed clock skew, in seconds, for `iat` values that sit slightly in
+/// the future relative to the verifying server's wall clock.
+pub const IID_FRESHNESS_SKEW_SECS: i64 = 30;
+
+/// JWT-style freshness + replay claims carried by the GCP/Azure metadata
+/// tokens and the OCI/K8s/Nomad workload-identity tokens.
+///
+/// In production these are standard registered JWT claims; the
+/// simplified detached-signature wire shape inlines them into the signed
+/// document so the same freshness window + single-use binding applies
+/// regardless of which transport carries them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JwtFreshnessClaims {
+    /// Issued-at (unix seconds). Anchors the freshness window.
+    #[serde(default)]
+    pub iat: Option<i64>,
+    /// Expiry (unix seconds). A token past its `exp` is rejected.
+    #[serde(default)]
+    pub exp: Option<i64>,
+    /// JWT id — the single-use replay key when present.
+    #[serde(default)]
+    pub jti: Option<String>,
+    /// Subject (workload identity). Used as a fallback uniqueness
+    /// component when no `jti` is supplied.
+    #[serde(default)]
+    pub sub: Option<String>,
+    /// Audience. When present, must equal the AH enrollment audience.
+    #[serde(default)]
+    pub aud: Option<String>,
+}
+
+/// The audience an AH enrollment proof's `aud` claim must carry (when it
+/// carries one at all). Mirrors the bootstrap-token issuer's audience.
+pub const AH_ENROLLMENT_AUDIENCE: &str = "ah-enrollment";
+
+/// Why a freshness/replay check rejected a proof. The REST handler maps
+/// each variant to the spec's wire error (`401 token_expired` for stale
+/// proofs, `400 invalid_proof` for missing freshness fields, `401
+/// invalid_token` for an audience mismatch).
+#[derive(Debug, thiserror::Error)]
+pub enum FreshnessError {
+    /// The proof carried no usable freshness anchor (no `iat` /
+    /// `pendingTime`). We fail closed rather than issue an SVID off an
+    /// unbounded document.
+    #[error("proof is missing a freshness field ({0})")]
+    MissingFreshness(&'static str),
+    /// The proof's freshness anchor is older than the allowed window, or
+    /// its `exp` is in the past.
+    #[error("proof is stale or expired")]
+    Stale,
+    /// The proof's `aud` claim did not match the AH enrollment audience.
+    #[error("proof audience mismatch")]
+    AudienceMismatch,
+}
+
+impl JwtFreshnessClaims {
+    /// Validate `exp` (must be in the future), the freshness window on
+    /// `iat` (must be present and within [`IID_FRESHNESS_WINDOW_SECS`]
+    /// of `now_unix`, allowing [`IID_FRESHNESS_SKEW_SECS`] of forward
+    /// skew), and `aud` (must equal [`AH_ENROLLMENT_AUDIENCE`] when
+    /// present). Fails closed.
+    pub fn check_fresh(&self, now_unix: i64) -> Result<(), FreshnessError> {
+        if let Some(aud) = &self.aud {
+            if aud != AH_ENROLLMENT_AUDIENCE {
+                return Err(FreshnessError::AudienceMismatch);
+            }
+        }
+        if let Some(exp) = self.exp {
+            if exp < now_unix {
+                return Err(FreshnessError::Stale);
+            }
+        }
+        let iat = self.iat.ok_or(FreshnessError::MissingFreshness("iat"))?;
+        if iat > now_unix + IID_FRESHNESS_SKEW_SECS {
+            // Issued implausibly far in the future — reject.
+            return Err(FreshnessError::Stale);
+        }
+        if now_unix - iat > IID_FRESHNESS_WINDOW_SECS {
+            return Err(FreshnessError::Stale);
+        }
+        Ok(())
+    }
+
+    /// Deterministic single-use key for this proof. Prefers the explicit
+    /// `jti`; otherwise derives a stable key from `sub` + `iat` + `aud`
+    /// so the same token can only be redeemed once even without a `jti`.
+    /// `document_bytes` is folded in as a last-resort uniqueness source
+    /// so two distinct-but-claim-identical documents never collide.
+    pub fn single_use_key(&self, document_bytes: &[u8]) -> String {
+        if let Some(jti) = &self.jti {
+            return format!("jwtjti:{jti}");
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(self.sub.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"|");
+        hasher.update(self.iat.unwrap_or(0).to_le_bytes());
+        hasher.update(b"|");
+        hasher.update(self.aud.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"|");
+        hasher.update(document_bytes);
+        format!("jwtdoc:{}", hex_encode(&hasher.finalize()))
+    }
+
+    /// The `exp` to record in the jti store (so the row can be pruned).
+    /// Falls back to `iat + window` when no explicit `exp` is present.
+    pub fn store_exp(&self, now_unix: i64) -> i64 {
+        self.exp
+            .or_else(|| self.iat.map(|iat| iat + IID_FRESHNESS_WINDOW_SECS))
+            .unwrap_or(now_unix + IID_FRESHNESS_WINDOW_SECS)
+    }
+}
+
+/// Freshness check for the AWS IID, which has no `jti`/`exp` — only a
+/// `pendingTime`. Rejects a document older than the freshness window (or
+/// implausibly far in the future). Single-use is enforced separately via
+/// [`aws_iid_uniqueness_key`].
+pub fn check_aws_iid_fresh(pending_time: Option<i64>, now_unix: i64) -> Result<(), FreshnessError> {
+    let pending = pending_time.ok_or(FreshnessError::MissingFreshness("pendingTime"))?;
+    if pending > now_unix + IID_FRESHNESS_SKEW_SECS {
+        return Err(FreshnessError::Stale);
+    }
+    if now_unix - pending > IID_FRESHNESS_WINDOW_SECS {
+        return Err(FreshnessError::Stale);
+    }
+    Ok(())
+}
+
+/// Deterministic single-use key for an AWS IID: `hash(document) +
+/// instanceId`. Binds replay prevention to the exact signed bytes so the
+/// same document can't be redeemed twice, even inside the freshness
+/// window.
+pub fn aws_iid_uniqueness_key(document_bytes: &[u8], instance_id: &str) -> String {
+    let digest = Sha256::digest(document_bytes);
+    format!("awsiid:{}:{}", hex_encode(&digest), instance_id)
 }
 
 /// Verifier for AWS IIDs. Holds a map of trusted Ed25519 verifying
@@ -172,6 +331,13 @@ pub struct GcpIidDocument {
     /// Optional project identifier.
     #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
+    /// JWT-style freshness/replay claims (see [`JwtFreshnessClaims`]).
+    /// In production the GCP metadata token is a real JWT carrying
+    /// `iat`/`exp`/`jti`/`aud`; the simplified detached-signature shape
+    /// inlines them here so the same freshness + single-use binding
+    /// applies.
+    #[serde(flatten)]
+    pub freshness: JwtFreshnessClaims,
 }
 
 /// JSON shape the daemon POSTs in `proof` for `method=iid_gcp`.
@@ -203,6 +369,10 @@ pub struct AzureIidDocument {
     /// Optional project identifier.
     #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
+    /// JWT-style freshness/replay claims (see [`JwtFreshnessClaims`]).
+    /// The Azure IMDS attestation document is a real JWT in production.
+    #[serde(flatten)]
+    pub freshness: JwtFreshnessClaims,
 }
 
 /// JSON shape the daemon POSTs in `proof` for `method=iid_azure`.
@@ -235,6 +405,12 @@ pub struct WorkloadIdentityDocument {
     /// Optional project identifier.
     #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
+    /// JWT-style freshness/replay claims (see [`JwtFreshnessClaims`]).
+    /// The OCI instance-principal token, the K8s projected
+    /// service-account token, and the Nomad workload-identity JWT all
+    /// carry `iat`/`exp`/`jti`/`aud` in production.
+    #[serde(flatten)]
+    pub freshness: JwtFreshnessClaims,
 }
 
 /// JSON shape the daemon POSTs in `proof` for the workload-identity
@@ -337,6 +513,7 @@ mod tests {
             account_id: "123456789012".to_string(),
             tenant_id: "tenant-1".to_string(),
             project_id: None,
+            pending_time: Some(0),
         })
         .unwrap()
     }
@@ -394,5 +571,106 @@ mod tests {
             Err(AwsIidError::BadSignature) | Err(AwsIidError::Malformed(_)) => {}
             other => panic!("expected BadSignature, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn jwt_freshness_accepts_fresh_rejects_stale_and_expired() {
+        let now = 1_000_000i64;
+        // Fresh: iat == now, no exp.
+        let fresh = JwtFreshnessClaims {
+            iat: Some(now),
+            ..Default::default()
+        };
+        assert!(fresh.check_fresh(now).is_ok());
+
+        // Stale: iat older than the window.
+        let stale = JwtFreshnessClaims {
+            iat: Some(now - IID_FRESHNESS_WINDOW_SECS - 1),
+            ..Default::default()
+        };
+        assert!(matches!(stale.check_fresh(now), Err(FreshnessError::Stale)));
+
+        // Expired: exp in the past, even with a fresh iat.
+        let expired = JwtFreshnessClaims {
+            iat: Some(now),
+            exp: Some(now - 1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            expired.check_fresh(now),
+            Err(FreshnessError::Stale)
+        ));
+
+        // Missing iat fails closed.
+        let missing = JwtFreshnessClaims::default();
+        assert!(matches!(
+            missing.check_fresh(now),
+            Err(FreshnessError::MissingFreshness("iat"))
+        ));
+    }
+
+    #[test]
+    fn jwt_freshness_audience_mismatch_rejected() {
+        let now = 1_000_000i64;
+        let wrong_aud = JwtFreshnessClaims {
+            iat: Some(now),
+            aud: Some("someone-else".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            wrong_aud.check_fresh(now),
+            Err(FreshnessError::AudienceMismatch)
+        ));
+        let right_aud = JwtFreshnessClaims {
+            iat: Some(now),
+            aud: Some(AH_ENROLLMENT_AUDIENCE.to_string()),
+            ..Default::default()
+        };
+        assert!(right_aud.check_fresh(now).is_ok());
+    }
+
+    #[test]
+    fn jwt_single_use_key_prefers_jti_else_derives() {
+        let with_jti = JwtFreshnessClaims {
+            iat: Some(1),
+            jti: Some("abc".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(with_jti.single_use_key(b"doc"), "jwtjti:abc");
+
+        // Without jti, the key is deterministic for identical claims+doc
+        // and differs when the document differs.
+        let no_jti = JwtFreshnessClaims {
+            iat: Some(1),
+            sub: Some("workload".to_string()),
+            ..Default::default()
+        };
+        let k1 = no_jti.single_use_key(b"doc-a");
+        let k2 = no_jti.single_use_key(b"doc-a");
+        let k3 = no_jti.single_use_key(b"doc-b");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(k1.starts_with("jwtdoc:"));
+    }
+
+    #[test]
+    fn aws_iid_freshness_and_uniqueness_key() {
+        let now = 1_000_000i64;
+        assert!(check_aws_iid_fresh(Some(now), now).is_ok());
+        assert!(matches!(
+            check_aws_iid_fresh(Some(now - IID_FRESHNESS_WINDOW_SECS - 1), now),
+            Err(FreshnessError::Stale)
+        ));
+        assert!(matches!(
+            check_aws_iid_fresh(None, now),
+            Err(FreshnessError::MissingFreshness("pendingTime"))
+        ));
+
+        let k1 = aws_iid_uniqueness_key(b"doc", "i-123");
+        let k2 = aws_iid_uniqueness_key(b"doc", "i-123");
+        let k3 = aws_iid_uniqueness_key(b"other", "i-123");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(k1.starts_with("awsiid:"));
     }
 }

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_local_db::BootstrapPickupStore;
-use ah_rest_server::enrollment::iid::{AwsIidDocument, AwsIidProof};
+use ah_rest_server::enrollment::iid::{AwsIidDocument, AwsIidProof, JwtFreshnessClaims};
 use ah_rest_server::enrollment::pickup::PickupTokenIssuer;
 use ah_rest_server::enrollment::svid::SvidIssuer;
 use ah_rest_server::enrollment::tokens::{BootstrapTokenIssuer, BootstrapTokenScope};
@@ -119,6 +119,20 @@ fn scope(vm: &str, tenant: &str) -> BootstrapTokenScope {
         project_id: Some("proj".to_string()),
         feature_set_hint: vec![],
         expires_at: None,
+    }
+}
+
+/// A fresh JWT-style freshness/replay claim block: `iat == now`, a
+/// future `exp`, and a random `jti` so each minted proof is single-use
+/// and within the freshness window.
+fn fresh_claims() -> JwtFreshnessClaims {
+    let now = chrono::Utc::now().timestamp();
+    JwtFreshnessClaims {
+        iat: Some(now),
+        exp: Some(now + 300),
+        jti: Some(uuid::Uuid::new_v4().to_string()),
+        sub: None,
+        aud: None,
     }
 }
 
@@ -281,6 +295,7 @@ async fn enroll_aws_iid_validates_against_signing_keys() {
         account_id: "123456789012".to_string(),
         tenant_id: "tenant-iid".to_string(),
         project_id: Some("proj".to_string()),
+        pending_time: Some(chrono::Utc::now().timestamp()),
     };
     let doc_bytes = serde_json::to_vec(&doc).expect("serialize doc");
     let sig = sk.sign(&doc_bytes);
@@ -470,6 +485,7 @@ async fn enroll_gcp_iid_validates_against_signing_keys() {
         project_number: "1234567890".to_string(),
         tenant_id: "tenant-gcp".to_string(),
         project_id: Some("ah-prod".to_string()),
+        freshness: fresh_claims(),
     };
     let doc_bytes = serde_json::to_vec(&doc).expect("serialize doc");
     let sig = sk.sign(&doc_bytes);
@@ -545,6 +561,7 @@ async fn enroll_workload_identity_methods_validate_and_issue_svids() {
             instance_id: instance.to_string(),
             tenant_id: "tenant-wi".to_string(),
             project_id: Some("ah-prod".to_string()),
+            freshness: fresh_claims(),
         };
         let doc_bytes = serde_json::to_vec(&doc).unwrap();
         let sig = sk.sign(&doc_bytes);
@@ -580,6 +597,7 @@ async fn enroll_workload_identity_methods_validate_and_issue_svids() {
         instance_id: "x".into(),
         tenant_id: "t".into(),
         project_id: None,
+        freshness: fresh_claims(),
     };
     let doc_bytes = serde_json::to_vec(&doc).unwrap();
     let sig = sk.sign(&doc_bytes);
@@ -623,6 +641,7 @@ async fn enroll_azure_iid_validates_against_signing_keys() {
         resource_group_name: "rg-ah".to_string(),
         tenant_id: "tenant-azure".to_string(),
         project_id: Some("ah-prod".to_string()),
+        freshness: fresh_claims(),
     };
     let doc_bytes = serde_json::to_vec(&doc).expect("serialize doc");
     let sig = sk.sign(&doc_bytes);
@@ -652,6 +671,219 @@ async fn enroll_azure_iid_validates_against_signing_keys() {
         Some("spiffe://ah.local/ah/executor/ah-vm-azure-01")
     );
     assert_eq!(body["tenant_id"].as_str(), Some("tenant-azure"));
+
+    handle.abort();
+}
+
+// =============================================================================
+// SECURITY: replay/freshness binding for the IID / workload-identity paths.
+//
+// Each signed attestation document is now bound to (1) a freshness window
+// and (2) a single-use key consumed via the shared `enrollment_jtis`
+// store, so a captured proof cannot be re-POSTed to mint fresh SVIDs.
+// These tests assert: a fresh proof enrolls once; the SAME proof replayed
+// is rejected (409 token_already_used); an out-of-window proof is rejected
+// (401 token_expired); and a proof with no freshness anchor fails closed.
+// =============================================================================
+
+/// Build a signed workload-identity proof JSON value for `method`, using
+/// `verifier`'s trusted key, with the given freshness claims.
+fn signed_wi_proof(
+    verifier: &ah_rest_server::enrollment::iid::GenericIidVerifier,
+    instance: &str,
+    freshness: JwtFreshnessClaims,
+) -> serde_json::Value {
+    use ah_rest_server::enrollment::iid::{WorkloadIdentityDocument, WorkloadIdentityProof};
+    let sk = SigningKey::generate(&mut OsRng);
+    let key_id = verifier.add_trusted_key(sk.verifying_key());
+    let doc = WorkloadIdentityDocument {
+        instance_id: instance.to_string(),
+        tenant_id: "tenant-replay".to_string(),
+        project_id: None,
+        freshness,
+    };
+    let doc_bytes = serde_json::to_vec(&doc).unwrap();
+    let sig = sk.sign(&doc_bytes);
+    let proof = WorkloadIdentityProof {
+        document: B64.encode(&doc_bytes),
+        signature: B64.encode(sig.to_bytes()),
+        key_id,
+    };
+    serde_json::to_value(proof).unwrap()
+}
+
+#[tokio::test]
+#[serial(m13_api_test)]
+async fn enroll_workload_identity_replay_rejected() {
+    let (base, handle, service) = spawn_test_server().await;
+    let client = Client::new();
+
+    // One representative arm per shared verifier type. Each uses a fresh
+    // proof carrying a unique jti; the same proof replayed is rejected.
+    let cases: [(
+        &str,
+        &ah_rest_server::enrollment::iid::GenericIidVerifier,
+        &str,
+    ); 3] = [
+        ("iid_oci", &service.oci_iid_verifier, "ocid-replay-1"),
+        (
+            "k8s_projected_token",
+            &service.k8s_token_verifier,
+            "pod-replay-1",
+        ),
+        (
+            "nomad_workload_identity",
+            &service.nomad_workload_verifier,
+            "alloc-replay-1",
+        ),
+    ];
+
+    for (method, verifier, instance) in cases {
+        let proof = signed_wi_proof(verifier, instance, fresh_claims());
+        let body = json!({ "method": method, "proof": proof });
+
+        let r1 = client
+            .post(format!("{}/api/v1/executors/enroll", base))
+            .json(&body)
+            .send()
+            .await
+            .expect("first POST");
+        assert_eq!(r1.status().as_u16(), 200, "method {method}: first enroll");
+
+        // Replay the identical proof → 409 token_already_used.
+        let r2 = client
+            .post(format!("{}/api/v1/executors/enroll", base))
+            .json(&body)
+            .send()
+            .await
+            .expect("replay POST");
+        assert_eq!(
+            r2.status().as_u16(),
+            409,
+            "method {method}: replay must be rejected"
+        );
+        let err: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(err["error"].as_str(), Some("token_already_used"));
+    }
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(m13_api_test)]
+async fn enroll_workload_identity_stale_iat_rejected() {
+    let (base, handle, service) = spawn_test_server().await;
+    let client = Client::new();
+
+    let now = chrono::Utc::now().timestamp();
+    let stale = JwtFreshnessClaims {
+        iat: Some(now - 60 * 60), // an hour old — well outside the window
+        exp: Some(now + 300),
+        jti: Some(uuid::Uuid::new_v4().to_string()),
+        sub: None,
+        aud: None,
+    };
+    let proof = signed_wi_proof(&service.oci_iid_verifier, "ocid-stale", stale);
+    let r = client
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&json!({ "method": "iid_oci", "proof": proof }))
+        .send()
+        .await
+        .expect("POST stale");
+    assert_eq!(r.status().as_u16(), 401, "stale iat must be rejected");
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(err["error"].as_str(), Some("token_expired"));
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(m13_api_test)]
+async fn enroll_workload_identity_missing_freshness_rejected() {
+    let (base, handle, service) = spawn_test_server().await;
+    let client = Client::new();
+
+    // No `iat` at all → fail closed (400 invalid_proof).
+    let no_freshness = JwtFreshnessClaims::default();
+    let proof = signed_wi_proof(&service.k8s_token_verifier, "pod-no-fresh", no_freshness);
+    let r = client
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&json!({ "method": "k8s_projected_token", "proof": proof }))
+        .send()
+        .await
+        .expect("POST no-freshness");
+    assert_eq!(
+        r.status().as_u16(),
+        400,
+        "missing freshness must fail closed"
+    );
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(err["error"].as_str(), Some("invalid_proof"));
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(m13_api_test)]
+async fn enroll_aws_iid_replay_and_stale_rejected() {
+    let (base, handle, service) = spawn_test_server().await;
+    let client = Client::new();
+
+    let sk = SigningKey::generate(&mut OsRng);
+    let key_id = service.aws_iid_verifier.add_trusted_key(sk.verifying_key());
+    let now = chrono::Utc::now().timestamp();
+
+    let make_proof = |instance: &str, pending: i64| {
+        let doc = AwsIidDocument {
+            instance_id: instance.to_string(),
+            region: "us-east-1".to_string(),
+            account_id: "123456789012".to_string(),
+            tenant_id: "tenant-aws-replay".to_string(),
+            project_id: None,
+            pending_time: Some(pending),
+        };
+        let doc_bytes = serde_json::to_vec(&doc).unwrap();
+        let sig = sk.sign(&doc_bytes);
+        AwsIidProof {
+            document: B64.encode(&doc_bytes),
+            signature: B64.encode(sig.to_bytes()),
+            key_id: key_id.clone(),
+        }
+    };
+
+    // Fresh document enrolls once.
+    let fresh = make_proof("i-aws-replay", now);
+    let body = json!({ "method": "iid_aws", "proof": fresh });
+    let r1 = client
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&body)
+        .send()
+        .await
+        .expect("first POST");
+    assert_eq!(r1.status().as_u16(), 200, "fresh AWS IID enrolls");
+
+    // Same document replayed → 409 token_already_used.
+    let r2 = client
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&body)
+        .send()
+        .await
+        .expect("replay POST");
+    assert_eq!(r2.status().as_u16(), 409, "AWS IID replay rejected");
+    let err: serde_json::Value = r2.json().await.unwrap();
+    assert_eq!(err["error"].as_str(), Some("token_already_used"));
+
+    // A document with an old `pendingTime` → 401 token_expired.
+    let stale = make_proof("i-aws-stale", now - 60 * 60);
+    let r3 = client
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&json!({ "method": "iid_aws", "proof": stale }))
+        .send()
+        .await
+        .expect("stale POST");
+    assert_eq!(r3.status().as_u16(), 401, "stale AWS IID rejected");
+    let err3: serde_json::Value = r3.json().await.unwrap();
+    assert_eq!(err3["error"].as_str(), Some("token_expired"));
 
     handle.abort();
 }
