@@ -4538,6 +4538,8 @@ pub async fn stream_session_events(
 
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
+    let history_len = history.len();
+    let history_is_terminal = history_has_terminal_status(&history);
 
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
@@ -4571,6 +4573,25 @@ pub async fn stream_session_events(
             async move { item }
         });
         Box::pin(history_stream.chain(live_stream))
+    } else if !history_is_terminal {
+        if let Some(ref recordings_dir) = state.config.recordings_dir {
+            tracing::info!(
+                session_id = %session_id,
+                "SSE: no live broadcaster, tailing recording-backed AHR events"
+            );
+            let tail_stream = legacy_ahr_tail_stream(
+                recordings_dir.clone(),
+                session_id.clone(),
+                history_len,
+            );
+            Box::pin(history_stream.chain(tail_stream))
+        } else {
+            tracing::info!(
+                session_id = %session_id,
+                "SSE: no live broadcaster or recordings directory, serving historical events only"
+            );
+            Box::pin(history_stream)
+        }
     } else {
         tracing::info!(
             session_id = %session_id,
@@ -4654,22 +4675,63 @@ pub async fn stream_session_pty(
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
 }
 
+fn legacy_ahr_tail_stream(
+    recordings_dir: PathBuf,
+    session_id: String,
+    next_cursor: usize,
+) -> SessionSseStream {
+    Box::pin(stream::unfold(
+        (recordings_dir, session_id, next_cursor, false),
+        |(recordings_dir, session_id, mut next_cursor, terminal_seen)| async move {
+            if terminal_seen {
+                return None;
+            }
+
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let events_path = ahr_events::events_ahr_path(&recordings_dir, &session_id);
+                match ahr_events::reconstruct_session_events(&events_path) {
+                    Ok(events) if next_cursor < events.len() => {
+                        let cursor = next_cursor + 1;
+                        let event = events[next_cursor].clone();
+                        next_cursor += 1;
+                        let terminal_seen = session_event_is_terminal(&event);
+                        return Some((
+                            session_event_to_sse_with_id(cursor, event),
+                            (recordings_dir, session_id, next_cursor, terminal_seen),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            error = %err,
+                            "SSE: waiting for readable recording-backed AHR events"
+                        );
+                    }
+                }
+            }
+        },
+    ))
+}
+
 /// Check if the history contains a terminal status event (completed, failed, cancelled, stopped).
-#[allow(dead_code)]
 fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
-    history.iter().any(|event| {
-        if let SessionEvent::Status(ref status_event) = event {
-            matches!(
-                status_event.status,
-                SessionStatus::Completed
-                    | SessionStatus::Failed
-                    | SessionStatus::Cancelled
-                    | SessionStatus::Stopped
-            )
-        } else {
-            false
-        }
-    })
+    history.iter().any(session_event_is_terminal)
+}
+
+fn session_event_is_terminal(event: &SessionEvent) -> bool {
+    if let SessionEvent::Status(ref status_event) = event {
+        matches!(
+            status_event.status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Stopped
+        )
+    } else {
+        false
+    }
 }
 
 fn session_event_to_sse(event: SessionEvent) -> Result<Event, Infallible> {
@@ -5107,6 +5169,41 @@ mod tests {
         assert!(
             !consume_history_replay(&mut filter, &live_log),
             "new live events must continue through the SSE stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_ahr_tail_stream_emits_appended_recording_events() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-session";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+
+        let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+        registry
+            .write_event(session_id, &running, 0)
+            .expect("seed initial AHR event");
+
+        let mut tail =
+            legacy_ahr_tail_stream(tmp.path().to_path_buf(), session_id.to_string(), 1);
+        let appended = SessionEvent::log(
+            SessionLogLevel::Info,
+            "recording-backed live event".to_string(),
+            None,
+            1_700_000_001,
+        );
+        registry
+            .write_event(session_id, &appended, 1)
+            .expect("append live AHR event");
+
+        let item = tokio::time::timeout(Duration::from_secs(2), tail.next())
+            .await
+            .expect("tail stream should not close or stall");
+        assert!(
+            item.is_some(),
+            "recording-backed SSE tail should emit appended AHR events"
         );
     }
 
