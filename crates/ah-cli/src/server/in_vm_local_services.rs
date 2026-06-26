@@ -2795,8 +2795,13 @@ async fn run_git_workspace_output_with_env(
     command_output_with_timeout(command, label, GIT_WORKSPACE_INSPECTION_TIMEOUT).await
 }
 
+enum IntentToAddIndexScratch {
+    File { _file: tempfile::NamedTempFile },
+    Dir { _dir: tempfile::TempDir },
+}
+
 struct IntentToAddIndex {
-    _file: tempfile::NamedTempFile,
+    _scratch: IntentToAddIndexScratch,
     path_string: String,
 }
 
@@ -2822,7 +2827,7 @@ impl IntentToAddIndex {
                 // non-writable or non-readable `.git/index`; the monitoring
                 // API should still report the filesystem delta instead of
                 // failing because its scratch index lives inside `.git`.
-                let path_string = file.path().to_string_lossy().to_string();
+                let (scratch, path_string) = Self::new_seed_index_scratch()?;
                 let env = [("GIT_INDEX_FILE", path_string.as_str())];
                 let out = run_git_workspace_output_with_env(
                     cwd,
@@ -2838,7 +2843,7 @@ impl IntentToAddIndex {
                         String::from_utf8_lossy(&out.stderr).trim()
                     ));
                 }
-                return Self::finish_prepare(cwd, file, path_string).await;
+                return Self::finish_prepare(cwd, scratch, path_string).await;
             }
             Err(err) => {
                 return Err(format!(
@@ -2850,16 +2855,33 @@ impl IntentToAddIndex {
         }
 
         let path_string = file.path().to_string_lossy().to_string();
-        Self::finish_prepare(cwd, file, path_string).await
+        Self::finish_prepare(
+            cwd,
+            IntentToAddIndexScratch::File { _file: file },
+            path_string,
+        )
+        .await
+    }
+
+    fn new_seed_index_scratch() -> Result<(IntentToAddIndexScratch, String), String> {
+        let dir = tempfile::Builder::new()
+            .prefix("ah-in-vm-diff-index.")
+            .tempdir()
+            .map_err(|err| format!("create temp git diff index directory: {err}"))?;
+        if git_inspection_drops_privileges() {
+            allow_dropped_git_user_to_create_index(dir.path())?;
+        }
+        let path_string = dir.path().join("index").to_string_lossy().to_string();
+        Ok((IntentToAddIndexScratch::Dir { _dir: dir }, path_string))
     }
 
     async fn finish_prepare(
         cwd: &Path,
-        file: tempfile::NamedTempFile,
+        scratch: IntentToAddIndexScratch,
         path_string: String,
     ) -> Result<Self, String> {
         let index = Self {
-            _file: file,
+            _scratch: scratch,
             path_string,
         };
         let env = [("GIT_INDEX_FILE", index.path_str())];
@@ -2878,6 +2900,43 @@ impl IntentToAddIndex {
     fn path_str(&self) -> &str {
         &self.path_string
     }
+}
+
+fn git_inspection_drops_privileges() -> bool {
+    should_drop_to_agent().is_some()
+}
+
+fn allow_dropped_git_user_to_create_index(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = fs::metadata(path)
+            .map_err(|err| {
+                format!(
+                    "stat temp git diff index directory '{}': {err}",
+                    path.display()
+                )
+            })?
+            .permissions();
+        // The executor service may run as `ah-enroll` or root while the
+        // git inspection command is dropped to `agent`. The directory name
+        // is random and not listable by other users, but the dropped user
+        // needs write+execute permission so Git can create and rename its
+        // `$GIT_INDEX_FILE.lock` into place.
+        permissions.set_mode(0o733);
+        fs::set_permissions(path, permissions).map_err(|err| {
+            format!(
+                "chmod temp git diff index directory '{}' for dropped git user: {err}",
+                path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 async fn git_index_path(cwd: &Path) -> Result<PathBuf, String> {
@@ -4959,6 +5018,82 @@ diff --git a/y b/y
         assert!(
             !leaked_index,
             "session diff inspection must not create scratch index files in .git"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_session_diff_seeds_external_index_when_real_index_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _log = create_test_log("get-session-diff-unreadable-real-index");
+        let (_keep, cwd) = make_repo().expect("git must be available for in-VM diff tests");
+        std::fs::write(cwd.join("README.md"), "changed with unreadable index\n")
+            .expect("modify readme");
+
+        struct ModeGuard {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+
+        let index = cwd.join(".git/index");
+        let original_mode =
+            std::fs::metadata(&index).expect("stat .git/index").permissions().mode();
+        let _guard = ModeGuard {
+            path: index.clone(),
+            mode: original_mode,
+        };
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o000))
+            .expect("make .git/index unreadable");
+
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc9-unreadable-real-index";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), cwd.clone());
+
+        let payload = services.get_session_diff(session_id).await.expect("diff ok");
+        assert!(
+            payload.diff.contains("README.md"),
+            "diff should mention modified README.md; got:\n{}",
+            payload.diff
+        );
+        assert!(
+            payload.diff.contains("+changed with unreadable index"),
+            "diff should include modified content; got:\n{}",
+            payload.diff
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_git_user_scratch_dir_is_writable_without_listing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _log = create_test_log("git-diff-dropped-user-scratch-dir-mode");
+        let dir = tempfile::Builder::new()
+            .prefix("ah-in-vm-diff-index-test.")
+            .tempdir()
+            .expect("create scratch dir");
+
+        allow_dropped_git_user_to_create_index(dir.path())
+            .expect("make scratch dir usable by dropped git user");
+
+        let mode =
+            std::fs::metadata(dir.path()).expect("stat scratch dir").permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o733,
+            "dropped git user needs write+execute but not list access"
         );
     }
 
