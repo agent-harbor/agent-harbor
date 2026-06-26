@@ -1773,24 +1773,21 @@ impl LocalServices for InVmLocalServices {
         })?;
         let rel = safe_in_vm_workspace_relative_path(path)?;
         let path_for_git = relative_path_for_git(&rel);
-        let diff =
-            run_git_command(&cwd, &["diff", "HEAD", "--", &path_for_git])
-                .await
-                .map_err(|err| {
-                    warn!(
-                        component = "in-vm-local-services",
-                        session_id,
-                        cwd = %cwd.display(),
-                        path = %path_for_git,
-                        error = %err,
-                        "SC21: path-scoped `git diff` failed; reporting executor inspection failure"
-                    );
-                    PullRpcError::internal(format!(
-                        "in-VM path diff failed for workspace '{}' path '{}': {err}",
-                        cwd.display(),
-                        path_for_git
-                    ))
-                })?;
+        let diff = run_git_diff_path(&cwd, &path_for_git).await.map_err(|err| {
+            warn!(
+                component = "in-vm-local-services",
+                session_id,
+                cwd = %cwd.display(),
+                path = %path_for_git,
+                error = %err,
+                "SC21: path-scoped `git diff` failed; reporting executor inspection failure"
+            );
+            PullRpcError::internal(format!(
+                "in-VM path diff failed for workspace '{}' path '{}': {err}",
+                cwd.display(),
+                path_for_git
+            ))
+        })?;
         Ok(SessionDiffPathPayload {
             session_id: session_id.to_string(),
             path: path_for_git,
@@ -2781,28 +2778,160 @@ async fn run_git_workspace_output(
     args: &[&str],
     label: &str,
 ) -> Result<std::process::Output, String> {
+    run_git_workspace_output_with_env(cwd, args, label, &[]).await
+}
+
+async fn run_git_workspace_output_with_env(
+    cwd: &Path,
+    args: &[&str],
+    label: &str,
+    env: &[(&str, &str)],
+) -> Result<std::process::Output, String> {
     let mut command = git_command_for_workspace(cwd);
     command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
     command_output_with_timeout(command, label, GIT_WORKSPACE_INSPECTION_TIMEOUT).await
+}
+
+struct IntentToAddIndex {
+    _file: tempfile::NamedTempFile,
+    path_string: String,
+}
+
+impl IntentToAddIndex {
+    async fn prepare(cwd: &Path) -> Result<Self, String> {
+        let index_path = git_index_path(cwd).await?;
+        let index_dir = index_path.parent().ok_or_else(|| {
+            format!(
+                "`git rev-parse --git-path index` returned path '{}' without a parent",
+                index_path.display()
+            )
+        })?;
+        let index_dir_display = index_dir.display();
+        let file =
+            match tempfile::Builder::new().prefix("index.ah-in-vm-diff.").tempfile_in(index_dir) {
+                Ok(file) => file,
+                Err(err) => {
+                    return Err(format!(
+                        "create temp git diff index in {index_dir_display}: {err}"
+                    ));
+                }
+            };
+        match fs::copy(&index_path, file.path()) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Extremely small repositories can have a born HEAD without
+                // an on-disk index. Seed the overlay index from HEAD instead
+                // of mutating the real worktree index.
+                let path_string = file.path().to_string_lossy().to_string();
+                let env = [("GIT_INDEX_FILE", path_string.as_str())];
+                let out = run_git_workspace_output_with_env(
+                    cwd,
+                    &["read-tree", "HEAD"],
+                    "git read-tree HEAD",
+                    &env,
+                )
+                .await?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "`git read-tree HEAD` failed (status={:?}): {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                return Self::finish_prepare(cwd, file, path_string).await;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to copy git index '{}' to '{}': {err}",
+                    index_path.display(),
+                    file.path().display()
+                ));
+            }
+        }
+
+        let path_string = file.path().to_string_lossy().to_string();
+        Self::finish_prepare(cwd, file, path_string).await
+    }
+
+    async fn finish_prepare(
+        cwd: &Path,
+        file: tempfile::NamedTempFile,
+        path_string: String,
+    ) -> Result<Self, String> {
+        let index = Self {
+            _file: file,
+            path_string,
+        };
+        let env = [("GIT_INDEX_FILE", index.path_str())];
+        let out = run_git_workspace_output_with_env(cwd, &["add", "-N", "."], "git add -N .", &env)
+            .await?;
+        if !out.status.success() {
+            return Err(format!(
+                "`git add -N .` failed (status={:?}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(index)
+    }
+
+    fn path_str(&self) -> &str {
+        &self.path_string
+    }
+}
+
+async fn git_index_path(cwd: &Path) -> Result<PathBuf, String> {
+    let out = run_git_workspace_output(
+        cwd,
+        &["rev-parse", "--git-path", "index"],
+        "git rev-parse --git-path index",
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git rev-parse --git-path index` failed (status={:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let path = PathBuf::from(raw.trim());
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    })
+}
+
+async fn git_head_present(cwd: &Path) -> Result<bool, String> {
+    run_git_workspace_output(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        "git rev-parse --verify --quiet HEAD",
+    )
+    .await
+    .map(|out| out.status.success())
 }
 
 /// Run `git -C <cwd> diff HEAD` and return the captured stdout.
 ///
 /// When `HEAD` is unborn (a brand-new `git init` with no commits) we
 /// fall back to `git diff` against an empty tree so a session that
-/// just made its first change still produces a meaningful diff.
+/// just made its first change still produces a meaningful diff. For
+/// born-HEAD repositories we run through an overlay index with
+/// `git add -N .` so untracked, non-ignored files appear in monitoring
+/// APIs without mutating the agent workspace's real index.
 async fn run_git_diff(cwd: &Path) -> Result<String, String> {
-    // Probe HEAD: rev-parse exits non-zero on unborn HEAD.
-    let head_present = run_git_workspace_output(
-        cwd,
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        "git rev-parse --verify --quiet HEAD",
-    )
-    .await
-    .map(|out| out.status.success())?;
+    let head_present = git_head_present(cwd).await?;
 
     if head_present {
-        let out = run_git_workspace_output(cwd, &["diff", "HEAD"], "git diff HEAD").await?;
+        let index = IntentToAddIndex::prepare(cwd).await?;
+        let env = [("GIT_INDEX_FILE", index.path_str())];
+        let out = run_git_workspace_output_with_env(cwd, &["diff", "HEAD"], "git diff HEAD", &env)
+            .await?;
         if !out.status.success() {
             return Err(format!(
                 "`git diff HEAD` failed (status={:?}): {}",
@@ -2855,13 +2984,59 @@ async fn run_git_diff(cwd: &Path) -> Result<String, String> {
 
 /// Run `git -C <cwd> diff --stat HEAD` to produce the summary line.
 async fn run_git_diff_stat(cwd: &Path) -> Result<String, String> {
-    let out =
-        run_git_workspace_output(cwd, &["diff", "--stat", "HEAD"], "git diff --stat HEAD").await?;
-    if !out.status.success() {
-        // Unborn HEAD or other benign case — return empty rather than
-        // bubbling the error; the diff text itself is the source of
-        // truth.
+    if !git_head_present(cwd).await? {
         return Ok(String::new());
+    }
+    let index = IntentToAddIndex::prepare(cwd).await?;
+    let env = [("GIT_INDEX_FILE", index.path_str())];
+    let out = run_git_workspace_output_with_env(
+        cwd,
+        &["diff", "--stat", "HEAD"],
+        "git diff --stat HEAD",
+        &env,
+    )
+    .await?;
+    if !out.status.success() {
+        return Ok(String::new());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+async fn run_git_diff_path(cwd: &Path, path: &str) -> Result<String, String> {
+    if git_head_present(cwd).await? {
+        let index = IntentToAddIndex::prepare(cwd).await?;
+        let env = [("GIT_INDEX_FILE", index.path_str())];
+        let out = run_git_workspace_output_with_env(
+            cwd,
+            &["diff", "HEAD", "--", path],
+            &format!("git diff HEAD -- {path}"),
+            &env,
+        )
+        .await?;
+        if !out.status.success() {
+            return Err(format!(
+                "`git diff HEAD -- {path}` failed (status={:?}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+    }
+
+    if !cwd.join(path).is_file() {
+        return Ok(String::new());
+    }
+    let out = run_git_workspace_output(
+        cwd,
+        &["diff", "--no-index", "--", "/dev/null", path],
+        &format!("git diff --no-index -- /dev/null {path}"),
+    )
+    .await?;
+    if out.status.code().unwrap_or(0) > 1 {
+        return Err(format!(
+            "`git diff --no-index -- /dev/null {path}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -4678,6 +4853,57 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    async fn get_session_diff_reports_untracked_files_without_touching_index() {
+        let (_keep, cwd) = make_repo().expect("git must be available for in-VM diff tests");
+        let new_rel = "tests/untracked_regression.rs";
+        std::fs::create_dir_all(cwd.join("tests")).expect("create tests dir");
+        std::fs::write(cwd.join(new_rel), "fn regression() {}\n").expect("write untracked file");
+
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc9-untracked";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), cwd.clone());
+
+        let payload = services.get_session_diff(session_id).await.expect("diff ok");
+        assert!(
+            payload.diff.contains(new_rel),
+            "diff should mention the untracked path; got:\n{}",
+            payload.diff
+        );
+        assert!(
+            payload.diff.contains("+fn regression() {}"),
+            "diff should include untracked file content; got:\n{}",
+            payload.diff
+        );
+        assert_eq!(payload.files_changed, 1);
+        assert_eq!(payload.lines_added, 1);
+        assert_eq!(payload.lines_removed, 0);
+        assert_eq!(payload.files.len(), 1);
+        assert_eq!(payload.files[0]["path"], new_rel);
+        assert_eq!(payload.files[0]["status"], "added");
+
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["status", "--porcelain", "--", new_rel])
+            .output()
+            .expect("git status");
+        assert!(
+            status.status.success(),
+            "git status failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout),
+            format!("?? {new_rel}\n"),
+            "session diff inspection must not leave intent-to-add state in the real index"
+        );
+    }
+
+    #[tokio::test]
     async fn get_session_diff_reports_git_failure_instead_of_empty_payload() {
         let _log = create_test_log("get-session-diff-git-failure");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5066,6 +5292,53 @@ diff --git a/y b/y
         );
         assert_eq!(payload.session_id, session_id);
         assert_eq!(payload.path, "README.md");
+    }
+
+    #[tokio::test]
+    async fn sc21_get_session_diff_path_reports_untracked_file_without_touching_index() {
+        let (_keep, cwd) = make_repo().expect("git must be available for in-VM diff tests");
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc21-untracked-path";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), cwd.clone());
+        let new_rel = "docs/new-security-test.md";
+        std::fs::create_dir_all(cwd.join("docs")).expect("create docs dir");
+        std::fs::write(cwd.join(new_rel), "tenant isolation regression\n")
+            .expect("write untracked file");
+
+        let payload = services.get_session_diff_path(session_id, new_rel).await.expect("diff");
+        assert_eq!(payload.session_id, session_id);
+        assert_eq!(payload.path, new_rel);
+        assert!(
+            payload.diff.contains(new_rel),
+            "path-scoped diff should mention the untracked file; got:\n{}",
+            payload.diff
+        );
+        assert!(
+            payload.diff.contains("+tenant isolation regression"),
+            "path-scoped diff should include untracked content; got:\n{}",
+            payload.diff
+        );
+
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["status", "--porcelain", "--", new_rel])
+            .output()
+            .expect("git status");
+        assert!(
+            status.status.success(),
+            "git status failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout),
+            format!("?? {new_rel}\n"),
+            "path-scoped diff inspection must not leave intent-to-add state in the real index"
+        );
     }
 
     #[tokio::test]
