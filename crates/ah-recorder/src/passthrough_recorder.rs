@@ -1346,6 +1346,8 @@ impl PassthroughRecorder {
 
         let mut exit_status = ExitStatus { code: None };
         let mut stats = RecordingStats::new();
+        let mut inject_rx_open = true;
+        let mut resize_rx_open = true;
 
         // Main event loop - process PTY events, injected input, and resize events
         loop {
@@ -1370,20 +1372,32 @@ impl PassthroughRecorder {
                 }
 
                 // Handle injected input from followers
-                injected = self.inject_rx.recv() => {
-                    if let Some(bytes) = injected {
-                        debug!("Processing injected input ({} bytes)", bytes.len());
-                        let _ = session.write_input(&bytes);
+                injected = self.inject_rx.recv(), if inject_rx_open => {
+                    match injected {
+                        Some(bytes) => {
+                            debug!("Processing injected input ({} bytes)", bytes.len());
+                            let _ = session.write_input(&bytes);
+                        }
+                        None => {
+                            inject_rx_open = false;
+                            debug!("Follower input channel closed; disabling injected-input branch");
+                        }
                     }
                 }
 
                 // Handle resize events from followers
-                resize = self.resize_rx.recv() => {
-                    if let Some((cols, rows)) = resize {
-                        debug!("Processing resize event: {}x{}", cols, rows);
-                        // PTY resize would be handled here if we had pty_control
-                        // For now, just log it
-                        warn!("PTY resize requested but not yet implemented");
+                resize = self.resize_rx.recv(), if resize_rx_open => {
+                    match resize {
+                        Some((cols, rows)) => {
+                            debug!("Processing resize event: {}x{}", cols, rows);
+                            // PTY resize would be handled here if we had pty_control
+                            // For now, just log it
+                            warn!("PTY resize requested but not yet implemented");
+                        }
+                        None => {
+                            resize_rx_open = false;
+                            debug!("Follower resize channel closed; disabling resize branch");
+                        }
                     }
                 }
 
@@ -1471,6 +1485,8 @@ impl PassthroughRecorder {
         let mut exit_status = ExitStatus { code: None };
         let mut stats = RecordingStats::new();
         let mut read_buf = [0u8; 4096];
+        let mut inject_rx_open = true;
+        let mut resize_rx_open = true;
 
         loop {
             trace!("External PTY event loop tick");
@@ -1488,27 +1504,39 @@ impl PassthroughRecorder {
                 }
 
                 // Handle injected input from followers
-                injected = self.inject_rx.recv() => {
-                    if let Some(bytes) = injected {
-                        debug!("Processing injected input ({} bytes)", bytes.len());
-                        let mut w = writer.lock().await;
-                        if let Err(e) = w.write_all(&bytes).await {
-                            error!(error = %e, "Failed to write to PTY");
+                injected = self.inject_rx.recv(), if inject_rx_open => {
+                    match injected {
+                        Some(bytes) => {
+                            debug!("Processing injected input ({} bytes)", bytes.len());
+                            let mut w = writer.lock().await;
+                            if let Err(e) = w.write_all(&bytes).await {
+                                error!(error = %e, "Failed to write to PTY");
+                            }
+                            let _ = w.flush().await;
                         }
-                        let _ = w.flush().await;
+                        None => {
+                            inject_rx_open = false;
+                            debug!("Follower input channel closed; disabling injected-input branch");
+                        }
                     }
                 }
 
                 // Handle resize events from followers
-                resize = self.resize_rx.recv() => {
-                    if let Some((cols, rows)) = resize {
-                        debug!("Processing resize event: {}x{}", cols, rows);
-                        if let Err(e) = reader.resize(cols, rows) {
-                            error!(error = %e, "Failed to resize PTY");
+                resize = self.resize_rx.recv(), if resize_rx_open => {
+                    match resize {
+                        Some((cols, rows)) => {
+                            debug!("Processing resize event: {}x{}", cols, rows);
+                            if let Err(e) = reader.resize(cols, rows) {
+                                error!(error = %e, "Failed to resize PTY");
+                            }
+                            // Broadcast resize to other followers
+                            if let Some(sock) = self.session_socket.as_ref() {
+                                sock.broadcast_resize(cols, rows);
+                            }
                         }
-                        // Broadcast resize to other followers
-                        if let Some(sock) = self.session_socket.as_ref() {
-                            sock.broadcast_resize(cols, rows);
+                        None => {
+                            resize_rx_open = false;
+                            debug!("Follower resize channel closed; disabling resize branch");
                         }
                     }
                 }
@@ -1681,6 +1709,46 @@ mod tests {
         let captured = buffer.lock().expect("output buffer lock").clone();
         log.record(format!("captured={:?}", String::from_utf8_lossy(&captured)));
         assert_eq!(captured, b"ijklmnop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_socket_recorder_yields_while_child_is_quiet() {
+        use std::sync::atomic::Ordering;
+
+        let mut log = TestLog::new("no-socket-recorder-yields-while-child-is-quiet");
+        let timer_fired = Arc::new(AtomicBool::new(false));
+        let timer_flag = Arc::clone(&timer_fired);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            timer_flag.store(true, Ordering::SeqCst);
+        });
+
+        let config = PassthroughRecorderConfig {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 0.2".to_string()],
+            session_socket_path: None,
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        };
+        let mut recorder =
+            PassthroughRecorder::start(config).await.expect("start no-socket recorder");
+        let result = tokio::time::timeout(Duration::from_secs(3), recorder.run())
+            .await
+            .expect("recorder run timed out")
+            .expect("recorder run");
+
+        log.record(format!("exit_status={:?}", result.exit_status.code));
+        log.record(format!(
+            "timer_fired={}",
+            timer_fired.load(Ordering::SeqCst)
+        ));
+        assert_eq!(result.exit_status.code, Some(0));
+        assert!(
+            timer_fired.load(Ordering::SeqCst),
+            "recorder monopolized the current-thread runtime while follower channels were closed"
+        );
     }
 
     // Note: Full integration tests for PassthroughRecorder are in
