@@ -5367,14 +5367,15 @@ OPTIONS
 
 BEHAVIOR
   - Dirty VM/container starting points are provisioned by computing an
-    `ah-workspace-delta` on the host and applying it inside the target
-    environment through `POST /api/v1/delta/apply`. The command fails
-    closed until that delta application path is wired into
-    `ah vm starting-point --dirty`.
+    `ah-workspace-delta` on the host, copying the serialized payload as
+    a recipe host file, and applying it inside the target environment
+    with `ah workspace delta apply`. Only tracked committed, staged, and
+    unstaged source changes are included; untracked host files are not
+    copied into cross-OS VM/container starting points.
   - The in-container starting-point stage receives mode + ref via
     `AH_STARTING_POINT_MODE` and `AH_STARTING_POINT_REF` env vars.
-    Dirty mode also requires `AH_WORKSPACE_DELTA_APPLIED=1` after the
-    delta has been applied in the target environment.
+    Dirty mode receives `AH_WORKSPACE_DELTA_FILE`; callers that apply a
+    delta out of band may set `AH_WORKSPACE_DELTA_APPLIED=1`.
   - When `--dry-run` is set, prints the recipe path, base image,
     base kind (`devcontainer` or `vm`), mode, ref, short SHA, and
     derived tag.
@@ -5795,6 +5796,18 @@ DESCRIPTION
 
 OPTIONS
   --name <NAME>              Friendly name for the workspace
+```
+
+#### ah workspace delta apply
+
+```text
+ah workspace delta apply --workspace <PATH> --file <DELTA_JSON>
+
+DESCRIPTION
+  Apply a serialized `ah-workspace-delta` payload to a git workspace.
+  This is used by VM/devcontainer Layer-4 dirty starting-point stages
+  and is also useful for debugging cross-environment workspace
+  provisioning.
 ```
 
 ### 20) Direct Agent Launchers (`ah codex`, `ah claude`, …)

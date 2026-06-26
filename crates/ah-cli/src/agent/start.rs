@@ -84,12 +84,7 @@ where
 
     match starting_point {
         None | Some(StartingPointMode::Auto) => Ok(image_ref),
-        Some(StartingPointMode::Clean) => materialize_clean().await,
-        Some(StartingPointMode::Dirty) => anyhow::bail!(
-            "remote devcontainer --starting-point dirty requires cross-environment \
-             ah-workspace-delta application inside the target container before image \
-             materialization"
-        ),
+        Some(StartingPointMode::Clean | StartingPointMode::Dirty) => materialize_clean().await,
         Some(StartingPointMode::Specific(id)) => anyhow::bail!(
             "remote devcontainer --starting-point {id} is not wired to in-container \
              starting-point restoration yet"
@@ -97,7 +92,10 @@ where
     }
 }
 
-fn materialize_clean_devcontainer_starting_point_image(start_dir: &Path) -> anyhow::Result<String> {
+fn materialize_devcontainer_starting_point_image(
+    start_dir: &Path,
+    dirty: bool,
+) -> anyhow::Result<String> {
     let recipe_path = discover_devcontainer_recipe(start_dir)?;
     let orch = ah_vm::backends::docker::DockerOrchestrator::detect().ok_or_else(|| {
         anyhow::anyhow!(
@@ -113,8 +111,8 @@ fn materialize_clean_devcontainer_starting_point_image(start_dir: &Path) -> anyh
 
     let args = crate::vm::recipe::VmStartingPointArgs {
         from_recipe: Some(recipe_path),
-        clean: true,
-        dirty: false,
+        clean: !dirty,
+        dirty,
         r#ref: None,
         backend: Some(orch.runtime_bin().to_string()),
         dry_run: false,
@@ -154,10 +152,10 @@ where
 
     match starting_point {
         None | Some(StartingPointMode::Auto) => Ok(None),
-        Some(StartingPointMode::Clean) => {
+        Some(StartingPointMode::Clean | StartingPointMode::Dirty) => {
             if let Some(name) = vm_name {
                 anyhow::bail!(
-                    "remote VM --starting-point clean cannot be combined with \
+                    "remote VM --starting-point clean/dirty cannot be combined with \
                      --vm-name '{name}' yet, because --vm-name selects an existing \
                      VM rather than a base image. Omit --vm-name so Agent Harbor \
                      can create a temporary VM from the materialized Layer-4 image."
@@ -165,11 +163,6 @@ where
             }
             materialize_clean().await.map(Some)
         }
-        Some(StartingPointMode::Dirty) => anyhow::bail!(
-            "remote VM --starting-point dirty requires cross-environment \
-             ah-workspace-delta application inside the target VM before image \
-             materialization"
-        ),
         Some(StartingPointMode::Specific(id)) => anyhow::bail!(
             "remote VM --starting-point {id} is not wired to in-VM starting-point \
              restoration yet"
@@ -177,16 +170,17 @@ where
     }
 }
 
-fn materialize_clean_vm_starting_point_image(
+fn materialize_vm_starting_point_image(
     start_dir: &Path,
     orch: Arc<dyn VmOrchestrator>,
     backend: Option<String>,
+    dirty: bool,
 ) -> anyhow::Result<String> {
     let recipe_path = discover_linux_vm_recipe(start_dir)?;
     let args = crate::vm::recipe::VmStartingPointArgs {
         from_recipe: Some(recipe_path),
-        clean: true,
-        dirty: false,
+        clean: !dirty,
+        dirty,
         r#ref: None,
         backend,
         dry_run: false,
@@ -5249,6 +5243,7 @@ impl AgentStartArgs {
         image_ref: String,
         working_dir: &Path,
     ) -> anyhow::Result<String> {
+        let dirty = matches!(self.starting_point.as_ref(), Some(StartingPointMode::Dirty));
         resolve_devcontainer_starting_point_image_with(
             self.from_snapshot.as_deref(),
             self.starting_point.as_ref(),
@@ -5257,12 +5252,13 @@ impl AgentStartArgs {
                 let start_dir = working_dir.to_path_buf();
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        materialize_clean_devcontainer_starting_point_image(&start_dir)
+                        materialize_devcontainer_starting_point_image(&start_dir, dirty)
                     })
                     .await
                     .map_err(|err| {
                         anyhow::anyhow!(
-                            "clean devcontainer starting-point materialization task panicked: {err}"
+                            "{} devcontainer starting-point materialization task panicked: {err}",
+                            if dirty { "dirty" } else { "clean" }
                         )
                     })?
                 }
@@ -5275,6 +5271,7 @@ impl AgentStartArgs {
         &self,
         working_dir: &Path,
     ) -> anyhow::Result<Option<String>> {
+        let dirty = matches!(self.starting_point.as_ref(), Some(StartingPointMode::Dirty));
         resolve_vm_starting_point_image_with(
             self.from_snapshot.as_deref(),
             self.starting_point.as_ref(),
@@ -5287,12 +5284,13 @@ impl AgentStartArgs {
                         let orch = args.create_vm_orchestrator()?;
                         let backend = Some(orch.id().to_string());
                         let orch: Arc<dyn VmOrchestrator> = orch.into();
-                        materialize_clean_vm_starting_point_image(&start_dir, orch, backend)
+                        materialize_vm_starting_point_image(&start_dir, orch, backend, dirty)
                     })
                     .await
                     .map_err(|err| {
                         anyhow::anyhow!(
-                            "clean VM starting-point materialization task panicked: {err}"
+                            "{} VM starting-point materialization task panicked: {err}",
+                            if dirty { "dirty" } else { "clean" }
                         )
                     })?
                 }
@@ -10487,19 +10485,19 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn devcontainer_dirty_starting_point_fails_closed_until_delta_is_wired() {
-        let error = super::resolve_devcontainer_starting_point_image_with(
+    async fn devcontainer_dirty_starting_point_materializes_launch_image() {
+        let image = super::resolve_devcontainer_starting_point_image_with(
             None,
             Some(&StartingPointMode::Dirty),
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
-            || async { anyhow::bail!("dirty must not materialize through clean path") },
+            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string()) },
         )
         .await
-        .expect_err("dirty remote starting points require delta plumbing");
+        .expect("dirty starting point should materialize");
 
-        assert!(
-            error.to_string().contains("ah-workspace-delta"),
-            "diagnostic should point at the missing delta path, got: {error:#}"
+        assert_eq!(
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123",
+            "devcontainer dirty starting points must launch the Layer-4 image"
         );
     }
 
@@ -10570,19 +10568,20 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn vm_dirty_starting_point_fails_closed_until_delta_is_wired() {
-        let error = super::resolve_vm_starting_point_image_with(
+    async fn vm_dirty_starting_point_materializes_temporary_vm_image() {
+        let image = super::resolve_vm_starting_point_image_with(
             None,
             Some(&StartingPointMode::Dirty),
             None,
-            || async { anyhow::bail!("dirty must not materialize through clean path") },
+            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string()) },
         )
         .await
-        .expect_err("dirty remote VM starting points require delta plumbing");
+        .expect("dirty VM starting point should materialize");
 
-        assert!(
-            error.to_string().contains("ah-workspace-delta"),
-            "diagnostic should point at the missing delta path, got: {error:#}"
+        assert_eq!(
+            image.as_deref(),
+            Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123"),
+            "VM dirty starting points must create temporary VMs from the Layer-4 image"
         );
     }
 

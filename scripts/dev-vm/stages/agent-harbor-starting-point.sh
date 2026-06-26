@@ -28,6 +28,8 @@
 #   AH_WORKSPACE_DELTA_APPLIED — must be `1` for dirty mode, set only
 #                                after applying an ah-workspace-delta
 #                                payload inside this environment.
+#   AH_WORKSPACE_DELTA_FILE    — serialized ah-workspace-delta JSON payload
+#                                copied into the VM/container for dirty mode.
 
 set -euo pipefail
 
@@ -44,6 +46,7 @@ BUILD_COMMAND="${AH_STARTING_POINT_BUILD_COMMAND:-cargo check --workspace --all-
 VERIFY_COMMAND="${AH_STARTING_POINT_VERIFY_COMMAND:-cargo check --workspace --quiet}"
 BUNDLE_MANIFEST="${AH_STARTING_POINT_BUNDLE_MANIFEST:-/tmp/ah-vm-build/git-bundles/manifest.tsv}"
 SUPERPROJECT_BUNDLE="${AH_STARTING_POINT_SUPERPROJECT_BUNDLE:-/tmp/ah-vm-build/git-bundles/superproject.bundle}"
+WORKSPACE_DELTA_FILE="${AH_WORKSPACE_DELTA_FILE:-/tmp/ah-vm-build/workspace-delta/dirty.json}"
 
 ah_starting_point_reset_submodules_to_gitlinks() {
   if [[ ! -f .gitmodules ]]; then
@@ -204,13 +207,23 @@ clean)
   ;;
 dirty)
   if [[ "${AH_WORKSPACE_DELTA_APPLIED:-0}" != "1" ]]; then
-    cat >&2 <<'ERR'
+    if [[ ! -r "$WORKSPACE_DELTA_FILE" ]]; then
+      cat >&2 <<ERR
 FAIL: dirty VM/container starting points must be materialized with ah-workspace-delta.
       This stage intentionally refuses to copy a host share into the guest workspace.
-      Apply the delta through the target environment's POST /api/v1/delta/apply
-      endpoint, then run this stage with AH_WORKSPACE_DELTA_APPLIED=1.
+      Expected a serialized delta payload at:
+        $WORKSPACE_DELTA_FILE
 ERR
-    exit 4
+      exit 4
+    fi
+    if ! command -v ah >/dev/null 2>&1; then
+      echo "FAIL: dirty starting point needs 'ah' on PATH to apply $WORKSPACE_DELTA_FILE" >&2
+      exit 4
+    fi
+    echo ">>> dirty mode: applying tracked workspace delta from $WORKSPACE_DELTA_FILE" >&2
+    ah_starting_point_run_logged "workspace delta apply" \
+      ah workspace delta apply --workspace "$PROJECT_ROOT" --file "$WORKSPACE_DELTA_FILE"
+    export AH_WORKSPACE_DELTA_APPLIED=1
   fi
   echo ">>> dirty mode: using pre-applied ah-workspace-delta state" >&2
   if [[ -d .git || -f .git ]]; then

@@ -496,12 +496,12 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", common_path.display()));
 
     assert!(
-        stage.contains("AH_WORKSPACE_DELTA_APPLIED"),
-        "dirty starting-point stage must require explicit delta application"
+        stage.contains("AH_WORKSPACE_DELTA_FILE") && stage.contains("ah workspace delta apply"),
+        "dirty starting-point stage must apply the generated workspace delta inside the guest"
     );
     assert!(
-        stage.contains("POST /api/v1/delta/apply"),
-        "dirty starting-point stage must point operators at the REST delta endpoint"
+        stage.contains("refuses to copy a host share"),
+        "dirty starting-point stage must keep rejecting host-share dirty-state copying"
     );
     assert!(
         common.contains("AH_NIX_DEVSHELL") && common.contains("--accept-flake-config"),

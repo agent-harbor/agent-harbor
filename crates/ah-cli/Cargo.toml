@@ -242,6 +242,7 @@ ah-repo = { workspace = true }
 ah-repo-providers = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
+ah-workspace-delta = { workspace = true }
 
 # Mock REST client for testing
 ah-rest-mock-client = { workspace = true }

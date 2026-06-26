@@ -41,6 +41,8 @@ const STARTING_POINT_BUNDLE_DIR: &str = "target/ah-vm-starting-point/git-bundles
 const STARTING_POINT_BUNDLE_MANIFEST_DEST: &str = "/tmp/ah-vm-build/git-bundles/manifest.tsv";
 const STARTING_POINT_SUPERPROJECT_BUNDLE_DEST: &str =
     "/tmp/ah-vm-build/git-bundles/superproject.bundle";
+const STARTING_POINT_DELTA_DIR: &str = "target/ah-vm-starting-point/workspace-deltas";
+const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.json";
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
 
@@ -1216,9 +1218,10 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                     "AH_STARTING_POINT_BUILD_COMMAND": recipe_stage_env_value(&recipe, "AH_STARTING_POINT_BUILD_COMMAND")
                         .unwrap_or_else(|| "cargo check --workspace --all-targets --locked".to_string()),
                     "AH_STARTING_POINT_BUNDLE_MANIFEST": STARTING_POINT_BUNDLE_MANIFEST_DEST,
-                    "AH_WORKSPACE_DELTA_APPLIED": "<required for dirty mode after POST /api/v1/delta/apply>",
+                    "AH_WORKSPACE_DELTA_FILE": STARTING_POINT_DELTA_DEST,
+                    "AH_WORKSPACE_DELTA_APPLIED": "<optional dirty-mode override when the delta was already applied>",
                 },
-                "dirty_source_provisioning": "ah-workspace-delta via the target environment REST API; direct host-share rsync is not supported",
+                "dirty_source_provisioning": "tracked-source ah-workspace-delta payload copied as a stage host_file and applied inside the target environment; direct host-share rsync is not supported",
             }))? + "\n");
         }
 
@@ -1237,19 +1240,11 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             "\nIn-guest stage that would be invoked: \
              scripts/dev-vm/stages/agent-harbor-starting-point.sh\n\
              with AH_STARTING_POINT_MODE=<mode> AH_STARTING_POINT_REF=<ref>.\n\
-             Dirty mode requires prior ah-workspace-delta application through \
-             POST /api/v1/delta/apply; direct host-share rsync is not supported.\n",
+             Dirty mode copies a serialized tracked-source ah-workspace-delta \
+             payload into the target environment and applies it there; direct \
+             host-share rsync is not supported.\n",
         );
         return Ok(out);
-    }
-
-    if mode == "dirty" {
-        bail!(
-            "dirty VM/container starting points require the cross-environment \
-             ah-workspace-delta application path before image materialization; \
-             direct host-share rsync was removed. Use --clean for this command \
-             until `ah vm starting-point --dirty` is wired to POST /api/v1/delta/apply."
-        );
     }
 
     if recipe.base.kind == BaseKind::Vm && !recipe.base.family.starts_with("linux-") {
@@ -1262,13 +1257,20 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     }
     let resolved_commit = resolved_commit.with_context(|| {
         format!(
-            "resolve clean starting-point ref '{}' in {}",
+            "resolve {mode} starting-point ref '{}' in {}",
             target_ref,
             workdir.display()
         )
     })?;
-    let git_bundle_host_files =
+    let mut starting_point_host_files =
         prepare_starting_point_git_bundles(&recipe_root, &resolved_commit, &sha_output)?;
+    if mode == "dirty" {
+        starting_point_host_files.extend(prepare_starting_point_dirty_delta(
+            &recipe_root,
+            &workdir,
+            &resolved_commit,
+        )?);
+    }
 
     // 4. Ensure the Layer-3 project image exists. This is intentionally
     // a normal recipe build/cache lookup against the original recipe.
@@ -1304,7 +1306,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             sha_output: &sha_output,
             layer3_fingerprint: Some(layer3_fingerprint),
             ah_digest: &ah_digest,
-            additional_host_files: &git_bundle_host_files,
+            additional_host_files: &starting_point_host_files,
         });
     let tag_suffix = starting_point_tag_suffix(mode, &sha_output, &materialization_key);
 
@@ -1326,7 +1328,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         &recipe,
         mode,
         &resolved_commit,
-        git_bundle_host_files,
+        starting_point_host_files,
     )];
     let sp_recipe_bytes = toml::to_string(&sp_recipe)
         .context("serialize derived starting-point recipe")?
@@ -1590,6 +1592,61 @@ fn starting_point_host_files_from_manifest(
         optional: false,
     });
     host_files
+}
+
+fn prepare_starting_point_dirty_delta(
+    recipe_root: &Path,
+    workdir: &Path,
+    ancestor_commit: &str,
+) -> Result<Vec<StageHostFile>> {
+    let repo = ah_repo::VcsRepo::new(workdir)
+        .with_context(|| format!("open workspace repo {}", workdir.display()))?;
+    let delta = ah_workspace_delta::compute_workspace_delta(
+        &repo,
+        ancestor_commit,
+        &ah_workspace_delta::DeltaConfig {
+            include_untracked: false,
+            max_file_size: None,
+        },
+    )
+    .with_context(|| {
+        format!(
+            "compute dirty starting-point workspace delta from {} in {}",
+            ancestor_commit,
+            workdir.display()
+        )
+    })?;
+    let delta_bytes =
+        serde_json::to_vec_pretty(&delta).context("serialize dirty starting-point delta")?;
+
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&delta_bytes);
+    let digest_hex = hex::encode(&digest[..6]);
+    let ancestor_component: String = ancestor_commit.chars().take(12).collect();
+    let delta_rel = PathBuf::from(STARTING_POINT_DELTA_DIR).join(format!(
+        "{}-{}.json",
+        sanitize_bundle_component(&ancestor_component),
+        digest_hex
+    ));
+    let recipe_root_abs = recipe_root
+        .canonicalize()
+        .with_context(|| format!("canonicalize recipe root {}", recipe_root.display()))?;
+    let delta_abs = recipe_root_abs.join(&delta_rel);
+    if let Some(parent) = delta_abs.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create dirty delta dir {}", parent.display()))?;
+    }
+    std::fs::write(&delta_abs, &delta_bytes)
+        .with_context(|| format!("write dirty starting-point delta {}", delta_abs.display()))?;
+
+    Ok(vec![StageHostFile {
+        source: delta_rel.display().to_string(),
+        dest: STARTING_POINT_DELTA_DEST.to_string(),
+        mode: "0644".to_string(),
+        strip: false,
+        cache_key: HostFileCacheKeyMode::Content,
+        optional: false,
+    }])
 }
 
 struct BundleDirLock {
@@ -1875,6 +1932,12 @@ fn derived_starting_point_stage_env(
         "AH_STARTING_POINT_BUNDLE_MANIFEST".to_string(),
         STARTING_POINT_BUNDLE_MANIFEST_DEST.to_string(),
     );
+    if mode == "dirty" {
+        env.insert(
+            "AH_WORKSPACE_DELTA_FILE".to_string(),
+            STARTING_POINT_DELTA_DEST.to_string(),
+        );
+    }
     env
 }
 
@@ -2132,11 +2195,15 @@ tags = ["latest"]
             parsed["stage"],
             "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
         );
+        assert_eq!(
+            parsed["env"]["AH_WORKSPACE_DELTA_FILE"],
+            STARTING_POINT_DELTA_DEST
+        );
         assert!(
             parsed["env"]["AH_WORKSPACE_DELTA_APPLIED"]
                 .as_str()
                 .unwrap()
-                .contains("POST /api/v1/delta/apply")
+                .contains("already applied")
         );
         assert_eq!(
             parsed["env"]["AH_STARTING_POINT_BUILD_COMMAND"],
@@ -2444,13 +2511,42 @@ tags = ["latest"]
     }
 
     #[test]
-    fn run_vm_starting_point_dirty_requires_workspace_delta_plumbing() {
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn run_vm_starting_point_dirty_linux_vm_recipe_runs_delta_stage() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        write_file(
+            &root.join(".ah").join("vm-recipe-linux.toml"),
+            LINUX_VM_RECIPE,
+        );
+        write_file(&root.join("bootstrap.sh"), "#!/bin/sh\necho bootstrap\n");
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/bin/sh\necho starting-point\n",
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/bin/sh\n",
+        );
+        write_file(&root.join("README.md"), "clean\n");
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "init"]);
+        write_file(&root.join("README.md"), "dirty tracked change\n");
 
         let args = VmStartingPointArgs {
-            from_recipe: Some(root.join(".ah").join("vm-recipe.toml")),
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
             clean: false,
             dirty: true,
             r#ref: None,
@@ -2459,13 +2555,31 @@ tags = ["latest"]
         };
         let mock = Arc::new(MockOrchestrator::new());
 
-        let err = run_vm_starting_point(mock, &args, Some(root), false)
-            .expect_err("dirty starting points must not fall back to host-share copying");
-        let msg = err.to_string();
-        assert!(msg.contains("ah-workspace-delta"), "got: {msg}");
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("dirty Linux VM starting point");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["mode"], "dirty");
         assert!(
-            msg.contains("direct host-share rsync was removed"),
-            "got: {msg}"
+            parsed["tag"].as_str().unwrap().contains("-dirty-"),
+            "dirty starting-point tag must include the mode: {parsed}"
+        );
+        assert_eq!(
+            parsed["build"]["stages"][0]["name"],
+            "agent-harbor-starting-point"
+        );
+        let delta_dir = root
+            .join(STARTING_POINT_DELTA_DIR)
+            .read_dir()
+            .expect("dirty delta dir should exist")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("read dirty delta entries");
+        assert_eq!(delta_dir.len(), 1, "expected one dirty delta payload");
+        let delta_payload =
+            std::fs::read_to_string(delta_dir[0].path()).expect("read dirty delta payload");
+        assert!(
+            delta_payload.contains("dirty tracked change"),
+            "dirty delta payload should contain tracked workspace changes: {delta_payload}"
         );
     }
 
