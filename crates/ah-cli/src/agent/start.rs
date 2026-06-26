@@ -1594,6 +1594,9 @@ impl AgentStartArgs {
             Some(cwd) => cwd.clone(),
             None => std::env::current_dir().context("failed to resolve current directory")?,
         };
+        let base = tokio::fs::canonicalize(&base)
+            .await
+            .with_context(|| format!("failed to canonicalize cwd '{}'", base.display()))?;
 
         for output_file in output_files {
             let relative = match Self::collect_output_file_wire_path(Path::new(&output_file.path)) {
@@ -1624,17 +1627,8 @@ impl AgentStartArgs {
                     )
                 })?;
             let target = base.join(&relative);
-            if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent).await.with_context(|| {
-                    format!(
-                        "failed to create collected output directory '{}'",
-                        parent.display()
-                    )
-                })?;
-            }
-            tokio::fs::write(&target, bytes).await.with_context(|| {
-                format!("failed to write collected output '{}'", target.display())
-            })?;
+            Self::ensure_collected_output_parent_dir(&base, &relative).await?;
+            Self::write_collected_output_file(target.clone(), bytes).await?;
             tracing::info!(
                 path = %target.display(),
                 "SC33: persisted collected remote output file"
@@ -1642,6 +1636,134 @@ impl AgentStartArgs {
         }
 
         Ok(())
+    }
+
+    async fn ensure_collected_output_parent_dir(
+        base: &Path,
+        relative: &Path,
+    ) -> anyhow::Result<()> {
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let mut current = base.to_path_buf();
+
+        for component in parent.components() {
+            let Component::Normal(part) = component else {
+                anyhow::bail!(
+                    "collected output parent '{}' must stay inside '{}'",
+                    relative.display(),
+                    base.display()
+                );
+            };
+            current.push(part);
+
+            match tokio::fs::symlink_metadata(&current).await {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        anyhow::bail!(
+                            "refusing to write collected output through symlinked directory '{}'",
+                            current.display()
+                        );
+                    }
+                    if !metadata.is_dir() {
+                        anyhow::bail!(
+                            "collected output parent '{}' is not a directory",
+                            current.display()
+                        );
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    match tokio::fs::create_dir(&current).await {
+                        Ok(()) => {}
+                        Err(create_err)
+                            if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(create_err) => {
+                            return Err(create_err).with_context(|| {
+                                format!(
+                                    "failed to create collected output directory '{}'",
+                                    current.display()
+                                )
+                            });
+                        }
+                    }
+                    let metadata =
+                        tokio::fs::symlink_metadata(&current).await.with_context(|| {
+                            format!(
+                                "failed to inspect collected output directory '{}'",
+                                current.display()
+                            )
+                        })?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        anyhow::bail!(
+                            "refusing to write collected output through non-directory '{}'",
+                            current.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to inspect collected output directory '{}'",
+                            current.display()
+                        )
+                    });
+                }
+            }
+
+            let canonical = tokio::fs::canonicalize(&current).await.with_context(|| {
+                format!(
+                    "failed to canonicalize collected output directory '{}'",
+                    current.display()
+                )
+            })?;
+            if !canonical.starts_with(base) {
+                anyhow::bail!(
+                    "refusing to write collected output outside cwd: '{}' resolved to '{}'",
+                    current.display(),
+                    canonical.display()
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn write_collected_output_file(target: PathBuf, bytes: Vec<u8>) -> anyhow::Result<()> {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            if let Ok(metadata) = fs::symlink_metadata(&target) {
+                if metadata.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "refusing to overwrite symlinked collected output '{}'",
+                        target.display()
+                    );
+                }
+                if metadata.is_dir() {
+                    anyhow::bail!(
+                        "refusing to overwrite collected output directory '{}'",
+                        target.display()
+                    );
+                }
+            }
+
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+
+            let mut file = options.open(&target).with_context(|| {
+                format!("failed to open collected output '{}'", target.display())
+            })?;
+            use std::io::Write as _;
+            file.write_all(&bytes).with_context(|| {
+                format!("failed to write collected output '{}'", target.display())
+            })?;
+            Ok(())
+        })
+        .await
+        .context("collected output writer task panicked")?
     }
 
     async fn persist_vm_session_launch_output_files(
@@ -10624,6 +10746,83 @@ trust_level = "trusted"
         let written = std::fs::read_to_string(tmp.path().join("target/ah-review/report.json"))
             .expect("read persisted output");
         assert_eq!(written, r#"{"reviewer":"security","findings":[]}"#);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persist_collected_output_files_refuses_symlinked_leaf() {
+        use base64::Engine as _;
+
+        let _log = create_test_log("persist-collected-output-file-symlink-leaf");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_report = outside.path().join("report.json");
+        std::fs::write(&outside_report, "outside").expect("write outside report");
+        std::fs::create_dir_all(tmp.path().join("target/ah-review")).expect("create parent");
+        std::os::unix::fs::symlink(
+            &outside_report,
+            tmp.path().join("target/ah-review/report.json"),
+        )
+        .expect("create symlinked report");
+
+        let mut args = vm_orch_test_args("devcontainer", "devcontainer", "linux");
+        args.cwd = Some(tmp.path().to_path_buf());
+        let output = AgentOutputFile {
+            path: "target/ah-review/report.json".to_string(),
+            content_base64: base64::engine::general_purpose::STANDARD.encode(b"host overwrite"),
+            error: None,
+        };
+
+        let err = args
+            .persist_collected_output_files(&[output])
+            .await
+            .expect_err("symlinked output target must be rejected");
+
+        assert!(
+            err.to_string().contains("symlinked collected output"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_report).expect("read outside report"),
+            "outside",
+            "collected output must not follow a workspace symlink into host files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persist_collected_output_files_refuses_symlinked_parent() {
+        use base64::Engine as _;
+
+        let _log = create_test_log("persist-collected-output-file-symlink-parent");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(tmp.path().join("target")).expect("create target");
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("target/ah-review"))
+            .expect("create symlinked parent");
+
+        let mut args = vm_orch_test_args("devcontainer", "devcontainer", "linux");
+        args.cwd = Some(tmp.path().to_path_buf());
+        let output = AgentOutputFile {
+            path: "target/ah-review/report.json".to_string(),
+            content_base64: base64::engine::general_purpose::STANDARD.encode(b"host overwrite"),
+            error: None,
+        };
+
+        let err = args
+            .persist_collected_output_files(&[output])
+            .await
+            .expect_err("symlinked output parent must be rejected");
+
+        assert!(
+            err.to_string().contains("symlinked directory '")
+                || err.to_string().contains("non-directory '"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !outside.path().join("report.json").exists(),
+            "collected output must not follow a workspace directory symlink into host files"
+        );
     }
 
     #[tokio::test]
