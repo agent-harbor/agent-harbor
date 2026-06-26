@@ -1300,3 +1300,130 @@ async fn chat_bindings_list_and_revoke_across_networks() {
 
     serve.abort();
 }
+
+/// `start_token_rejects_cross_tenant_mint` — security regression for the
+/// cross-tenant identity-injection gap.  An authenticated caller (the
+/// default tenant, per `TenantContext::default()` test auth) that asks
+/// for a user-bind start token with an explicit foreign `tenant_id` must
+/// get 403 and have NO token minted / NO binding created — across every
+/// user-bind network.  Requests that omit `tenant_id` (default to the
+/// authed tenant) or pass the authed tenant explicitly still succeed.
+///
+/// Mirrors the cross-tenant guard precedent in `chat_projects.rs`
+/// (`create_project_token`) and `chat_rooms.rs` (`create_room_token`).
+#[tokio::test(flavor = "multi_thread")]
+async fn start_token_rejects_cross_tenant_mint() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    // A tenant that is NOT the authed (default) tenant.
+    const VICTIM_TENANT: &str = "22222222-2222-2222-2222-222222222222";
+    let authed_tenant = TenantContext::default().tenant_id().as_str().to_string();
+    assert_ne!(authed_tenant, VICTIM_TENANT, "victim must differ from authed");
+
+    let mock = Arc::new(MockTelegramApiClient::new());
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        // Populate enough OAuth config that the per-network mint
+        // functions reach (and fail) the tenant guard rather than
+        // bailing earlier on missing config.
+        slack_client_id: Some("slack-cid".to_string()),
+        github_oauth_client_id: Some("gh-cid".to_string()),
+        linear_oauth_client_id: Some("ln-cid".to_string()),
+        ..ServerConfig::default()
+    };
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    state.platform_telegram_client = Some(mock.clone() as Arc<dyn TelegramApiClient>);
+    let bindings = state.chat_bindings.clone();
+
+    let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr();
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/api/v1/chat/start-tokens");
+
+    // (1) Every user-bind network rejects a foreign-tenant mint with 403
+    //     and returns no token.  The guard runs before any install /
+    //     config lookup, so even networks that would otherwise need an
+    //     install row reject up-front.
+    let networks = [
+        "slack", "github", "gitlab", "linear", "email", "whatsapp", "irc", "zulip", "matrix",
+    ];
+    for network in networks {
+        let resp = client
+            .post(&url)
+            .json(&serde_json::json!({ "network": network, "tenant_id": VICTIM_TENANT }))
+            .send()
+            .await
+            .expect("POST start-tokens cross-tenant");
+        assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "network '{network}' must reject a cross-tenant mint with 403; got {}",
+            resp.status()
+        );
+        let body: serde_json::Value = resp.json().await.expect("json");
+        assert!(
+            body.get("token").is_none(),
+            "network '{network}' must not mint a token on a rejected cross-tenant request; got {body}"
+        );
+    }
+
+    // (2) A request that omits tenant_id defaults to the authed tenant
+    //     and succeeds (telegram path returns a deep-link token).
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({ "network": "telegram" }))
+        .send()
+        .await
+        .expect("POST start-tokens telegram (no tenant_id)");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "omitting tenant_id must default to the authed tenant and succeed; got {}",
+        resp.status()
+    );
+    let body: serde_json::Value = resp.json().await.expect("json");
+    assert!(
+        body.get("token").and_then(|v| v.as_str()).is_some(),
+        "successful mint must carry a token; got {body}"
+    );
+
+    // (3) An explicit tenant_id equal to the authed tenant also succeeds
+    //     (slack path returns an authorize_url token).
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({ "network": "slack", "tenant_id": authed_tenant }))
+        .send()
+        .await
+        .expect("POST start-tokens slack (self tenant_id)");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "explicit self-tenant mint must succeed; got {}",
+        resp.status()
+    );
+    let body: serde_json::Value = resp.json().await.expect("json");
+    assert!(
+        body.get("token").and_then(|v| v.as_str()).is_some(),
+        "self-tenant slack mint must carry a token; got {body}"
+    );
+
+    // (4) No chat-user binding was ever created for the victim tenant —
+    //     the 403s above produced no side effects.
+    let victim_bindings = bindings
+        .list_for_user(VICTIM_TENANT, None, Some(VICTIM_TENANT))
+        .await
+        .expect("list victim bindings");
+    assert!(
+        victim_bindings.is_empty(),
+        "no binding may be created for the victim tenant; got {victim_bindings:?}"
+    );
+
+    serve.abort();
+}

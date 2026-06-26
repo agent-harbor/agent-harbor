@@ -65,11 +65,13 @@ pub struct CreateStartTokenRequest {
     /// requested `network`.
     #[serde(default)]
     pub channel_id: Option<String>,
-    /// Slack-Chat M2: optional tenant override for the OIDC user-bind
-    /// flow.  When the caller is a multi-tenant admin minting a token
-    /// for another tenant, the `tenant_id` claim baked into the JWT
-    /// uses this value rather than the caller's TenantContext.
-    /// Telegram path ignores this field.
+    /// Optional tenant override for the user-bind flow.  When `None`,
+    /// defaults to the authed [`TenantContext`]'s tenant id.  When
+    /// `Some` it must equal the authed tenant id — cross-tenant
+    /// user-bind mints are rejected 403 (there is no cross-tenant admin
+    /// role on this request path; see [`resolve_target_tenant`]).  This
+    /// mirrors the guard the project-token and room-token mint handlers
+    /// already enforce.  Telegram path ignores this field.
     #[serde(default)]
     pub tenant_id: Option<String>,
 }
@@ -117,6 +119,33 @@ pub struct CreateStartTokenResponse {
 
 const MAX_TTL_SECS: i64 = 60 * 60;
 const DEFAULT_TTL_SECS: i64 = 15 * 60;
+
+/// Resolve the tenant a user-bind start token is minted for, enforcing
+/// the cross-tenant authorization boundary.
+///
+/// The `tenant_id` claim baked into a user-bind JWT scopes the resulting
+/// chat-identity binding to that tenant.  An authenticated caller must
+/// only ever mint tokens for their own tenant: there is no cross-tenant
+/// admin role wired into this request path (the only `is_platform_admin`
+/// concept lives on the separate hosted-platform auth surface and is not
+/// available here).  When `req.tenant_id` is `Some(t)` and `t` differs
+/// from the authed tenant we reject with 403 — mirroring the guard the
+/// sibling project-token (`chat_projects.rs`) and room-token
+/// (`chat_rooms.rs`) mint handlers already enforce.  When it is `None`
+/// we default to the authed tenant.
+fn resolve_target_tenant(
+    tenant: &TenantContext,
+    req: &CreateStartTokenRequest,
+) -> Result<String, ServerError> {
+    let authed_tenant_id = tenant.tenant_id().as_str().to_string();
+    let target_tenant_id = req.tenant_id.clone().unwrap_or_else(|| authed_tenant_id.clone());
+    if target_tenant_id != authed_tenant_id {
+        return Err(ServerError::Forbidden(format!(
+            "cannot mint a start-token for tenant '{target_tenant_id}' from authed tenant '{authed_tenant_id}'"
+        )));
+    }
+    Ok(target_tenant_id)
+}
 
 /// `POST /api/v1/chat/start-tokens`.
 pub async fn create_start_token(
@@ -316,8 +345,7 @@ async fn create_slack_start_token(
         })?;
 
     let ah_user_id = tenant.tenant_id().as_str().to_string();
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
@@ -376,8 +404,7 @@ async fn create_github_start_token(
     })?;
 
     let ah_user_id = tenant.tenant_id().as_str().to_string();
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
@@ -429,8 +456,7 @@ async fn create_gitlab_start_token(
     req: &CreateStartTokenRequest,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
     let ah_user_id = tenant.tenant_id().as_str().to_string();
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let installs = state
         .chat_org_installs
@@ -511,8 +537,7 @@ async fn create_linear_start_token(
     })?;
 
     let ah_user_id = tenant.tenant_id().as_str().to_string();
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
@@ -571,8 +596,7 @@ async fn create_email_start_token(
     tenant: &TenantContext,
     req: &CreateStartTokenRequest,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     // Resolve the bot's mailbox address from the tenant's install row.
     let installs = state
@@ -662,8 +686,7 @@ async fn create_whatsapp_start_token(
     tenant: &TenantContext,
     req: &CreateStartTokenRequest,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let installs = state
         .chat_org_installs
@@ -748,8 +771,7 @@ async fn create_irc_start_token(
     tenant: &TenantContext,
     req: &CreateStartTokenRequest,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let installs = state
         .chat_org_installs
@@ -824,8 +846,7 @@ async fn create_zulip_start_token(
     tenant: &TenantContext,
     req: &CreateStartTokenRequest,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let installs = state
         .chat_org_installs
@@ -898,8 +919,7 @@ async fn create_matrix_start_token(
     tenant: &TenantContext,
     req: &CreateStartTokenRequest,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
-    let target_tenant_id =
-        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+    let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let installs = state
         .chat_org_installs
