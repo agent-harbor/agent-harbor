@@ -4,14 +4,19 @@
 //! Workspace management endpoints
 
 use crate::ServerResult;
+use crate::config::DeploymentMode;
 use crate::error::ServerError;
+use crate::state::AppState;
 use ah_core::task_manager_wire::socket_dir;
 use ah_core::workspace_prep::{
     CleanupWorkspaceRequestPayload, HostHandle, PrepareWorkspaceRequestPayload, PreparedWorkspace,
     cleanup_workspace_local, prepare_workspace_local,
 };
 use ah_rest_api_contract::Workspace;
-use axum::{Json, extract::Path};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
 use uuid::Uuid;
 
 /// List workspaces
@@ -31,8 +36,22 @@ pub async fn get_workspace(Path(_workspace_id): Path<String>) -> ServerResult<Js
 /// This is the REST peer of the daemon control-plane `PrepareWorkspace`
 /// RPC. The request/response bodies reuse `ah_core::workspace_prep` so
 /// the local RPC and remote REST path agree on JSON structure.
+///
+/// This endpoint is daemon orchestration surface, not tenant-facing
+/// API surface: its payload contains server-side filesystem paths and
+/// causes workspace preparation on the REST server's executor side.
+/// Multi-tenant deployments reject it so authenticated tenants cannot
+/// probe or mutate arbitrary server-side workspaces.
 pub async fn prepare_workspace(
+    State(state): State<AppState>,
     Json(payload): Json<PrepareWorkspaceRequestPayload>,
+) -> ServerResult<Json<PreparedWorkspace>> {
+    reject_daemon_workspace_endpoint_in_multi_tenant(&state, "workspaces/prepare")?;
+    prepare_workspace_impl(payload).await
+}
+
+async fn prepare_workspace_impl(
+    payload: PrepareWorkspaceRequestPayload,
 ) -> ServerResult<Json<PreparedWorkspace>> {
     let mut prepared = prepare_workspace_local(&payload)
         .await
@@ -47,13 +66,39 @@ pub async fn prepare_workspace(
 }
 
 /// Clean up a workspace previously created by [`prepare_workspace`].
+///
+/// Like [`prepare_workspace`], this endpoint shells out against
+/// server-side filesystem paths and is only available in single-user
+/// daemon/executor topologies.
 pub async fn cleanup_workspace(
+    State(state): State<AppState>,
     Json(payload): Json<CleanupWorkspaceRequestPayload>,
 ) -> ServerResult<Json<()>> {
+    reject_daemon_workspace_endpoint_in_multi_tenant(&state, "workspaces/cleanup")?;
+    cleanup_workspace_impl(payload).await
+}
+
+async fn cleanup_workspace_impl(payload: CleanupWorkspaceRequestPayload) -> ServerResult<Json<()>> {
     cleanup_workspace_local(&payload.cleanup_token, &payload.exec_path)
         .await
         .map_err(|err| ServerError::BadRequest(format!("cleanup workspace failed: {err}")))?;
     Ok(Json(()))
+}
+
+fn reject_daemon_workspace_endpoint_in_multi_tenant(
+    state: &AppState,
+    endpoint: &str,
+) -> ServerResult<()> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        tracing::warn!(
+            endpoint,
+            "rejected tenant-facing call to daemon workspace endpoint in multi-tenant mode"
+        );
+        return Err(ServerError::Forbidden(format!(
+            "{endpoint} is a daemon-only endpoint and is not exposed to tenants in multi-tenant mode"
+        )));
+    }
+    Ok(())
 }
 
 fn remote_executor_id() -> String {
@@ -103,7 +148,7 @@ mod tests {
             task_id: Some("task/with spaces".to_string()),
         };
 
-        let Json(prepared) = prepare_workspace(Json(payload)).await.expect("prepare workspace");
+        let Json(prepared) = prepare_workspace_impl(payload).await.expect("prepare workspace");
 
         assert_eq!(prepared.path, tmp.path());
         match prepared.host_handle {
@@ -125,6 +170,6 @@ mod tests {
             exec_path: std::env::temp_dir(),
         };
 
-        let _ = cleanup_workspace(Json(payload)).await.expect("cleanup workspace");
+        let _ = cleanup_workspace_impl(payload).await.expect("cleanup workspace");
     }
 }
