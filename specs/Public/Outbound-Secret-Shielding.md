@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-06-24
 ---
 
-<!-- cspell:words aidlp Skyflow Protecto bijective Corasick Deanonymize unscannable -->
+<!-- cspell:words aidlp Skyflow Protecto bijective Corasick Deanonymize unscannable rehydrator bakeoff undecompressible -->
 
 # Outbound Secret Shielding
 
