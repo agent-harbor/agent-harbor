@@ -228,6 +228,149 @@ async fn webhook_endpoint_routes_to_dispatcher() {
 }
 
 // ---------------------------------------------------------------------------
+// webhook_secret_token_header_required
+// ---------------------------------------------------------------------------
+
+/// When a Telegram channel has a configured
+/// `X-Telegram-Bot-Api-Secret-Token` (stored in `config`), the inbound
+/// webhook handler MUST reject a delivery whose header is absent or
+/// mismatched (401) and accept one that matches (200 + dispatched).
+/// This is the real per-delivery authentication: the URL-path secret is
+/// exposed by any TLS-terminating proxy or access log.
+#[tokio::test(flavor = "multi_thread")]
+async fn webhook_secret_token_header_required() {
+    use std::collections::HashMap;
+
+    let mock = Arc::new(MockTelegramApiClient::new());
+    let resolver: Arc<dyn ChannelRowApiClientResolver> = Arc::new(SingleMockResolver(mock.clone()));
+
+    let (handler, _seen_rx) = ScriptedHandler::new(
+        std::iter::repeat_with(|| Some(HandlerReply::text("secret-token-ok"))).take(8),
+    );
+    let (store, webhook_inboxes, notifier, base_url, _serve) = bring_up_server(
+        resolver,
+        handler.clone() as Arc<dyn ah_rest_server::channel_inbound::MessageHandler>,
+        Some("https://example.test".to_string()),
+    )
+    .await;
+
+    let tenant = default_tenant();
+    let row = store
+        .create(&tenant, &telegram_params("100", "tok-wh-st"))
+        .await
+        .expect("create row");
+    let row_id = row.record.id.clone();
+    let secret = "feedfacefeedfacefeedfacefeedface";
+    let secret_token = "tg-secret-token-abc123";
+    let mut config_merge = HashMap::new();
+    config_merge.insert(
+        "telegram_secret_token".to_string(),
+        secret_token.to_string(),
+    );
+    store
+        .update(
+            &tenant,
+            &row_id,
+            &ChannelUpdate {
+                transport: Some("webhook".to_string()),
+                webhook_secret: Some(Some(secret.to_string())),
+                webhook_url: Some(Some(format!(
+                    "https://example.test/api/v1/chat/telegram/webhook/{secret}"
+                ))),
+                config_merge,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("flip to webhook + set secret token");
+
+    let _ = notifier
+        .publish(ah_bot_manager::ChannelChangeEvent::Inserted {
+            channel_id: row_id.clone(),
+            tenant_id: tenant.tenant_id().as_str().to_string(),
+        })
+        .await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if webhook_inboxes.channel_ids().await.iter().any(|id| id == &row_id) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("webhook worker never registered inbox");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let client = reqwest::Client::new();
+    let webhook_url = format!("{base_url}/api/v1/chat/telegram/webhook/{secret}");
+
+    // (1) Absent header → 401, no dispatch.
+    let resp = client
+        .post(&webhook_url)
+        .json(&make_update(1, 100, 9001, "no-header"))
+        .send()
+        .await
+        .expect("post without header");
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "missing secret-token header must be rejected"
+    );
+
+    // (2) Wrong header → 401, no dispatch.
+    let resp = client
+        .post(&webhook_url)
+        .header("X-Telegram-Bot-Api-Secret-Token", "wrong-token")
+        .json(&make_update(2, 100, 9001, "wrong-header"))
+        .send()
+        .await
+        .expect("post wrong header");
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "mismatched secret-token header must be rejected"
+    );
+
+    // Neither rejected delivery should have produced an outbound reply.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        mock.outbox().is_empty(),
+        "rejected deliveries must not dispatch; outbox={:?}",
+        mock.outbox()
+    );
+
+    // (3) Correct header → 200 + dispatched.
+    let resp = client
+        .post(&webhook_url)
+        .header("X-Telegram-Bot-Api-Secret-Token", secret_token)
+        .json(&make_update(3, 100, 9001, "good-header"))
+        .send()
+        .await
+        .expect("post correct header");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "matching secret-token header must be accepted"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !mock.outbox().is_empty() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("no outbound reply after authenticated webhook POST");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        mock.outbox()[0].text.contains("secret-token-ok"),
+        "authenticated delivery dispatched to the handler"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // webhook_secret_unguessable_url
 // ---------------------------------------------------------------------------
 
@@ -475,7 +618,7 @@ async fn switch_transport_webhook_to_long_poll() {
         .await
         .expect("seed flip to webhook");
     // Pre-seed the mock so its `webhook_url()` reflects the seeded state.
-    mock.set_webhook(&seed_url).await.expect("seed mock setWebhook");
+    mock.set_webhook(&seed_url, None).await.expect("seed mock setWebhook");
 
     let _ = notifier
         .publish(ah_bot_manager::ChannelChangeEvent::Inserted {

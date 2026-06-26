@@ -216,10 +216,14 @@ async fn gitlab_oauth_install_gitlab_com() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // Tests point the install at a loopback wiremock; relax the
+        // SSRF guard so the install endpoint accepts it.
+        allow_insecure_platform_urls: true,
         ..ServerConfig::default()
     };
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
     let installs = state.chat_org_installs.clone();
+    let data_key_manager = state.data_key_manager.clone();
 
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -297,18 +301,58 @@ async fn gitlab_oauth_install_gitlab_com() {
     );
     assert_eq!(row.platform_org_id, ORG_USERNAME);
     let metadata = row.metadata_json();
-    assert_eq!(
-        metadata.get("oauth_access_token").and_then(|v| v.as_str()),
-        Some("gloas_test_access")
+
+    // Security: the OAuth tokens + client secret must NOT be stored as
+    // plaintext.  The plaintext field names are absent; only the
+    // envelope-encrypted `*_enc_*` pairs remain.
+    let raw_metadata = row.install_metadata.clone().unwrap_or_default();
+    assert!(
+        !raw_metadata.contains("gloas_test_access"),
+        "access token leaked as plaintext in install_metadata: {raw_metadata}"
     );
-    assert_eq!(
-        metadata.get("oauth_refresh_token").and_then(|v| v.as_str()),
-        Some("gloar_test_refresh")
+    assert!(
+        !raw_metadata.contains("gloar_test_refresh"),
+        "refresh token leaked as plaintext in install_metadata"
     );
+    assert!(
+        !raw_metadata.contains(GL_OAUTH_CLIENT_SECRET),
+        "client secret leaked as plaintext in install_metadata"
+    );
+    assert!(metadata.get("oauth_access_token").is_none());
+    assert!(metadata.get("oauth_refresh_token").is_none());
+    assert!(metadata.get("oauth_client_secret").is_none());
+    assert!(metadata.get("oauth_access_token_enc_ciphertext").is_some());
+    // The non-sensitive client id stays readable.
     assert_eq!(
         metadata.get("oauth_client_id").and_then(|v| v.as_str()),
         Some(GL_OAUTH_CLIENT_ID)
     );
+
+    // `access_token_enc` is encrypted, not plaintext bytes.
+    assert_ne!(
+        row.access_token_enc, b"gloas_test_access",
+        "access_token_enc must be ciphertext, not plaintext"
+    );
+
+    // Decrypt round-trips back to the original tokens under the tenant DEK.
+    let tenant_ctx =
+        TenantContext::new(ah_local_db::TenantId::new(DEFAULT_TENANT_ID).expect("tenant"));
+
+    fn decode_b64(v: &serde_json::Value, key: &str) -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(v.get(key).and_then(|x| x.as_str()).unwrap_or(""))
+            .expect("b64")
+    }
+    let wrapped = ah_bot_manager::WrappedSecret {
+        nonce: decode_b64(&metadata, "oauth_access_token_enc_nonce"),
+        ciphertext: decode_b64(&metadata, "oauth_access_token_enc_ciphertext"),
+    };
+    let plain = data_key_manager
+        .decrypt_for_tenant(&tenant_ctx, &wrapped)
+        .await
+        .expect("decrypt access token");
+    assert_eq!(String::from_utf8(plain).unwrap(), "gloas_test_access");
 
     serve.abort();
 }
@@ -349,6 +393,9 @@ async fn gitlab_oauth_install_self_hosted() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // Tests point the install at a loopback wiremock; relax the
+        // SSRF guard so the install endpoint accepts it.
+        allow_insecure_platform_urls: true,
         ..ServerConfig::default()
     };
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
@@ -419,6 +466,18 @@ async fn gitlab_oauth_install_self_hosted() {
         Some("sh-per-instance-client"),
         "self-hosted install carries the per-instance client_id (not a shared default)"
     );
+    // The per-instance client secret + tokens must be encrypted, not
+    // stored in plaintext.
+    let raw_metadata = row.install_metadata.clone().unwrap_or_default();
+    assert!(
+        !raw_metadata.contains("sh-per-instance-secret"),
+        "self-hosted client secret leaked as plaintext: {raw_metadata}"
+    );
+    assert!(
+        !raw_metadata.contains("sh_access") && !raw_metadata.contains("sh_refresh"),
+        "self-hosted tokens leaked as plaintext"
+    );
+    assert!(metadata.get("oauth_client_secret_enc_ciphertext").is_some());
 
     serve.abort();
 }
@@ -469,10 +528,14 @@ async fn gitlab_gat_validation() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // Tests point the install at a loopback wiremock; relax the
+        // SSRF guard so the install endpoint accepts it.
+        allow_insecure_platform_urls: true,
         ..ServerConfig::default()
     };
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
     let installs = state.chat_org_installs.clone();
+    let data_key_manager = state.data_key_manager.clone();
 
     // Pre-seed an install row so we have an id to POST against.
     seed_gitlab_install(
@@ -553,13 +616,48 @@ async fn gitlab_gat_validation() {
     );
 
     let row = installs.get_by_id(install_id).await.expect("get install").expect("install row");
+    // The valid GAT is persisted ENCRYPTED — no plaintext, only the
+    // envelope-encrypted pair, which decrypts back to "good-gat".
+    let raw_metadata = row.install_metadata.clone().unwrap_or_default();
+    assert!(
+        !raw_metadata.contains("good-gat"),
+        "GAT leaked as plaintext in install_metadata: {raw_metadata}"
+    );
+    let metadata = row.metadata_json();
+    assert!(metadata.get("group_access_token").is_none());
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let wrapped = ah_bot_manager::WrappedSecret {
+        nonce: b64
+            .decode(
+                metadata
+                    .get("group_access_token_enc_nonce")
+                    .and_then(|v| v.as_str())
+                    .expect("nonce"),
+            )
+            .expect("b64 nonce"),
+        ciphertext: b64
+            .decode(
+                metadata
+                    .get("group_access_token_enc_ciphertext")
+                    .and_then(|v| v.as_str())
+                    .expect("ciphertext"),
+            )
+            .expect("b64 ct"),
+    };
+    let tenant_ctx =
+        TenantContext::new(ah_local_db::TenantId::new(DEFAULT_TENANT_ID).expect("tenant"));
+    let plain = data_key_manager
+        .decrypt_for_tenant(&tenant_ctx, &wrapped)
+        .await
+        .expect("decrypt GAT");
     assert_eq!(
-        row.metadata_json().get("group_access_token").and_then(|v| v.as_str()),
-        Some("good-gat"),
-        "valid GAT is persisted"
+        String::from_utf8(plain).unwrap(),
+        "good-gat",
+        "GAT decrypts back"
     );
     assert_eq!(
-        row.metadata_json().get("webhook_scope").and_then(|v| v.as_str()),
+        metadata.get("webhook_scope").and_then(|v| v.as_str()),
         Some("project"),
         "Free-tier fallback sets webhook_scope=project"
     );
@@ -580,6 +678,9 @@ async fn gitlab_project_flow_a_token_bind() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // Tests point the install at a loopback wiremock; relax the
+        // SSRF guard so the install endpoint accepts it.
+        allow_insecure_platform_urls: true,
         ..ServerConfig::default()
     };
     let mut state =
@@ -778,6 +879,9 @@ async fn gitlab_project_flow_b_workspace_picker() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // Tests point the install at a loopback wiremock; relax the
+        // SSRF guard so the install endpoint accepts it.
+        allow_insecure_platform_urls: true,
         ..ServerConfig::default()
     };
     let mut state =
@@ -964,6 +1068,9 @@ async fn gitlab_group_level_webhook_registration() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // Tests point the install at a loopback wiremock; relax the
+        // SSRF guard so the install endpoint accepts it.
+        allow_insecure_platform_urls: true,
         ..ServerConfig::default()
     };
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
@@ -1073,6 +1180,9 @@ async fn gitlab_project_renamed() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // Tests point the install at a loopback wiremock; relax the
+        // SSRF guard so the install endpoint accepts it.
+        allow_insecure_platform_urls: true,
         ..ServerConfig::default()
     };
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
@@ -1164,6 +1274,9 @@ async fn gitlab_epic_note_routing() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // Tests point the install at a loopback wiremock; relax the
+        // SSRF guard so the install endpoint accepts it.
+        allow_insecure_platform_urls: true,
         ..ServerConfig::default()
     };
     let mut state =
@@ -1268,6 +1381,133 @@ async fn gitlab_epic_note_routing() {
         "epic outbound uses group_id as owner"
     );
     assert_eq!(call.project_id, 0, "epic outbound has no project_id");
+
+    serve.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Security: dedup write must follow signature verification
+// ---------------------------------------------------------------------------
+
+/// `gitlab_dedup_after_signature_verify` — a delivery whose signature
+/// does NOT verify must not create a `chat_webhook_deliveries` row.
+/// Otherwise a caller who only knows the URL secret could pre-insert a
+/// chosen `webhook-id` to suppress (200-dedup, no dispatch) a later
+/// LEGITIMATE delivery carrying the same id.  After the fix, the
+/// unsigned attempt is rejected (401) with no dedup row, and a
+/// subsequent correctly-signed delivery with the same id is still
+/// dispatched.
+#[tokio::test(flavor = "multi_thread")]
+async fn gitlab_dedup_after_signature_verify() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        allow_insecure_platform_urls: true,
+        ..ServerConfig::default()
+    };
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+
+    seed_gitlab_install(
+        state.channel_store.as_ref(),
+        state.chat_org_installs.as_ref(),
+        WEBHOOK_SECRET,
+        "https://gitlab.example.com",
+        ORG_USERNAME,
+        serde_json::json!({}),
+    )
+    .await;
+
+    // Bind the project so a verified delivery actually dispatches.
+    seed_project_binding(
+        state.chat_project_bindings.as_ref(),
+        PROJECT_ID,
+        PROJECT_PATH,
+        WORKSPACE_ID,
+    )
+    .await;
+
+    let mock_client = Arc::new(MockGitLabApiClient::new());
+    let dispatcher = ScriptedGitLabDispatcher::new("agent reply");
+    state.gitlab_dispatcher = Some(dispatcher.clone());
+    state.gitlab_api_per_row = Some(Arc::new(SingleGitLabClientResolver {
+        client: mock_client.clone(),
+    }));
+    let deliveries = state.chat_webhook_deliveries.clone();
+
+    let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr();
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let http = reqwest::Client::new();
+    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    let delivery_id = "40000000-bbbb-4000-8000-00000000dedup";
+
+    // (1) Attacker-controlled, INVALID-signature delivery with a chosen
+    // delivery id.  Must be rejected and must NOT create a dedup row.
+    let envelope = note_hook_envelope("@ah-bot hi", "mallory", 6_6_6);
+    let body_bytes = serde_json::to_vec(&envelope).expect("serialize");
+    let resp = http
+        .post(&url)
+        .header(GITLAB_SIGNATURE_HEADER, "not-a-valid-signature")
+        .header(GITLAB_DELIVERY_HEADER, delivery_id)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes)
+        .send()
+        .await
+        .expect("post unsigned");
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "invalid signature must be rejected"
+    );
+    assert!(
+        !deliveries.exists(delivery_id).await.expect("exists check"),
+        "an unverified delivery must NOT create a dedup row"
+    );
+
+    // (2) Legitimate, correctly-signed delivery with the SAME id is
+    // still processed (not pre-suppressed by the attacker's attempt).
+    let envelope = note_hook_envelope("@ah-bot real", "alice", HUMAN_COMMENTER_ID);
+    let body_bytes = serde_json::to_vec(&envelope).expect("serialize");
+    let now = chrono::Utc::now().timestamp();
+    let sig = sign_for_test(&body_bytes, now);
+    let resp = http
+        .post(&url)
+        .header(GITLAB_SIGNATURE_HEADER, &sig)
+        .header(GITLAB_DELIVERY_HEADER, delivery_id)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes)
+        .send()
+        .await
+        .expect("post signed");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "legitimate signed delivery with the same id must still be accepted"
+    );
+    assert!(
+        deliveries.exists(delivery_id).await.expect("exists check"),
+        "the verified delivery records its dedup row"
+    );
+
+    // The verified delivery dispatched to the scripted dispatcher.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if !dispatcher.seen().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        !dispatcher.seen().is_empty(),
+        "the legitimate delivery must reach the dispatcher"
+    );
 
     serve.abort();
 }

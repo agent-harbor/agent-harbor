@@ -274,7 +274,17 @@ pub trait TelegramApiClient: Send + Sync {
     async fn send_message(&self, msg: &SendMessage) -> Result<i64, TelegramApiError>;
 
     /// Configure a webhook URL.  Returns `Ok(())` when Telegram accepts.
-    async fn set_webhook(&self, url: &str) -> Result<(), TelegramApiError>;
+    ///
+    /// When `secret_token` is `Some`, it is passed as the `secret_token`
+    /// parameter to `setWebhook`; Telegram then echoes it back on every
+    /// delivery in the `X-Telegram-Bot-Api-Secret-Token` header so the
+    /// inbound handler can authenticate the request body itself (the
+    /// URL-path secret alone is leaked by any TLS-terminating proxy / log).
+    async fn set_webhook(
+        &self,
+        url: &str,
+        secret_token: Option<&str>,
+    ) -> Result<(), TelegramApiError>;
 
     /// Clear an active webhook.
     async fn delete_webhook(&self) -> Result<(), TelegramApiError>;
@@ -439,14 +449,17 @@ impl TelegramApiClient for RealTelegramApiClient {
         Ok(message_id)
     }
 
-    async fn set_webhook(&self, url: &str) -> Result<(), TelegramApiError> {
+    async fn set_webhook(
+        &self,
+        url: &str,
+        secret_token: Option<&str>,
+    ) -> Result<(), TelegramApiError> {
         let endpoint = self.endpoint("setWebhook");
-        let resp = self
-            .client
-            .post(&endpoint)
-            .json(&serde_json::json!({ "url": url }))
-            .send()
-            .await?;
+        let mut body = serde_json::json!({ "url": url });
+        if let Some(token) = secret_token {
+            body["secret_token"] = serde_json::Value::String(token.to_string());
+        }
+        let resp = self.client.post(&endpoint).json(&body).send().await?;
         let _: serde_json::Value = Self::decode_response(resp).await?;
         Ok(())
     }
@@ -683,6 +696,9 @@ struct MockState {
     inbox: Mutex<Vec<Update>>,
     outbox: Mutex<Vec<SendMessage>>,
     webhook_url: Mutex<Option<String>>,
+    /// Last `secret_token` passed to `set_webhook` (echoed by Telegram
+    /// in the `X-Telegram-Bot-Api-Secret-Token` header on deliveries).
+    webhook_secret_token: Mutex<Option<String>>,
     identity: Mutex<Option<BotIdentity>>,
     commands: Mutex<Vec<(String, String)>>,
     /// Scripted errors to return from the next `get_updates` calls.  Tests
@@ -732,6 +748,16 @@ impl MockTelegramApiClient {
     /// Current webhook URL (None if no webhook configured).
     pub fn webhook_url(&self) -> Option<String> {
         self.inner.webhook_url.lock().expect("mock webhook lock").clone()
+    }
+
+    /// Last `secret_token` passed to `set_webhook` (None if unset or
+    /// after a `delete_webhook`).
+    pub fn webhook_secret_token(&self) -> Option<String> {
+        self.inner
+            .webhook_secret_token
+            .lock()
+            .expect("mock webhook secret lock")
+            .clone()
     }
 
     /// Override what `get_me()` returns.
@@ -884,13 +910,20 @@ impl TelegramApiClient for MockTelegramApiClient {
         Ok(id)
     }
 
-    async fn set_webhook(&self, url: &str) -> Result<(), TelegramApiError> {
+    async fn set_webhook(
+        &self,
+        url: &str,
+        secret_token: Option<&str>,
+    ) -> Result<(), TelegramApiError> {
         *self.inner.webhook_url.lock().expect("mock webhook lock") = Some(url.to_string());
+        *self.inner.webhook_secret_token.lock().expect("mock webhook secret lock") =
+            secret_token.map(str::to_string);
         Ok(())
     }
 
     async fn delete_webhook(&self) -> Result<(), TelegramApiError> {
         *self.inner.webhook_url.lock().expect("mock webhook lock") = None;
+        *self.inner.webhook_secret_token.lock().expect("mock webhook secret lock") = None;
         Ok(())
     }
 
@@ -1124,7 +1157,7 @@ mod tests {
 
         // Webhook set/clear round-trip.
         assert!(mock.webhook_url().is_none());
-        mock.set_webhook("https://example.test/wh").await.expect("set_webhook");
+        mock.set_webhook("https://example.test/wh", None).await.expect("set_webhook");
         assert_eq!(
             mock.webhook_url().as_deref(),
             Some("https://example.test/wh")

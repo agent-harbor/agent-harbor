@@ -688,6 +688,7 @@ async fn gitlab_gat_tier_gating_message() {
     .await;
 
     let installs = state.chat_org_installs.clone();
+    let data_key_manager = state.data_key_manager.clone();
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
     let addr = bound.local_addr();
@@ -712,11 +713,47 @@ async fn gitlab_gat_tier_gating_message() {
         resp.status()
     );
     let row = installs.get_by_id(install_id).await.expect("get").expect("row");
-    assert_eq!(
-        row.metadata_json().get("group_access_token").and_then(|v| v.as_str()),
-        Some("self-hosted-gat"),
-        "self-hosted install stores the GAT regardless of (irrelevant) plan field"
+    // The GAT is stored ENCRYPTED (no plaintext), and decrypts back.
+    let raw_metadata = row.install_metadata.clone().unwrap_or_default();
+    assert!(
+        !raw_metadata.contains("self-hosted-gat"),
+        "self-hosted GAT leaked as plaintext: {raw_metadata}"
     );
+    let metadata = row.metadata_json();
+    assert!(metadata.get("group_access_token").is_none());
+    {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let wrapped = ah_bot_manager::WrappedSecret {
+            nonce: b64
+                .decode(
+                    metadata
+                        .get("group_access_token_enc_nonce")
+                        .and_then(|v| v.as_str())
+                        .expect("nonce"),
+                )
+                .expect("b64 nonce"),
+            ciphertext: b64
+                .decode(
+                    metadata
+                        .get("group_access_token_enc_ciphertext")
+                        .and_then(|v| v.as_str())
+                        .expect("ciphertext"),
+                )
+                .expect("b64 ct"),
+        };
+        let tenant_ctx =
+            TenantContext::new(ah_local_db::TenantId::new(DEFAULT_TENANT_ID).expect("tenant"));
+        let plain = data_key_manager
+            .decrypt_for_tenant(&tenant_ctx, &wrapped)
+            .await
+            .expect("decrypt GAT");
+        assert_eq!(
+            String::from_utf8(plain).unwrap(),
+            "self-hosted-gat",
+            "self-hosted install stores the GAT (encrypted) regardless of plan field"
+        );
+    }
 
     serve.abort();
     drop(sh_mock);

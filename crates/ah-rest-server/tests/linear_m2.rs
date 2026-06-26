@@ -210,6 +210,7 @@ async fn linear_oauth_install_with_actor_app() {
     };
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
     let installs = state.chat_org_installs.clone();
+    let data_key_manager = state.data_key_manager.clone();
 
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -284,10 +285,54 @@ async fn linear_oauth_install_with_actor_app() {
     assert_eq!(row.channel_type, "linear");
     assert_eq!(row.platform_org_id, WORKSPACE_ID);
     let metadata = row.metadata_json();
-    assert_eq!(
-        metadata.get("access_token").and_then(|v| v.as_str()),
-        Some("lin_oauth_access_with_actor_app")
+    // Security: the OAuth access + refresh tokens must NOT be stored as
+    // plaintext.  Only the envelope-encrypted `*_enc_*` pairs remain,
+    // and the access token decrypts back to the original under the DEK.
+    let raw_metadata = row.install_metadata.clone().unwrap_or_default();
+    assert!(
+        !raw_metadata.contains("lin_oauth_access_with_actor_app"),
+        "access token leaked as plaintext in install_metadata: {raw_metadata}"
     );
+    assert!(
+        !raw_metadata.contains("lin_oauth_refresh"),
+        "refresh token leaked as plaintext in install_metadata"
+    );
+    assert!(metadata.get("access_token").is_none());
+    assert!(metadata.get("refresh_token").is_none());
+    assert_ne!(
+        row.access_token_enc, b"lin_oauth_access_with_actor_app",
+        "access_token_enc must be ciphertext, not plaintext"
+    );
+    {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let wrapped = ah_bot_manager::WrappedSecret {
+            nonce: b64
+                .decode(
+                    metadata.get("access_token_enc_nonce").and_then(|v| v.as_str()).expect("nonce"),
+                )
+                .expect("b64 nonce"),
+            ciphertext: b64
+                .decode(
+                    metadata
+                        .get("access_token_enc_ciphertext")
+                        .and_then(|v| v.as_str())
+                        .expect("ciphertext"),
+                )
+                .expect("b64 ct"),
+        };
+        let tenant_ctx =
+            TenantContext::new(ah_local_db::TenantId::new(DEFAULT_TENANT_ID).expect("tenant"));
+        let plain = data_key_manager
+            .decrypt_for_tenant(&tenant_ctx, &wrapped)
+            .await
+            .expect("decrypt access token");
+        assert_eq!(
+            String::from_utf8(plain).unwrap(),
+            "lin_oauth_access_with_actor_app",
+            "access token decrypts back"
+        );
+    }
     let scopes = metadata.get("scopes").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
         scopes.contains("actor=app"),

@@ -299,7 +299,18 @@ pub async fn install_callback(
         None
     });
 
+    // Create the tombstone `channels` row + the `chat_org_installs`
+    // row.  Mirrors the GitHub + GitLab handler pattern.
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(&install_state.tenant_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id in state: {e}")))?,
+    );
+
+    // Envelope-encrypt the OAuth access + refresh tokens under the
+    // tenant DEK before persisting them in `install_metadata`.
     let install_metadata = build_install_metadata(
+        &state,
+        &tenant_ctx,
         &webhook_secret,
         &signing_secret,
         &access_token,
@@ -308,14 +319,11 @@ pub async fn install_callback(
         &returned_scope,
         &workspace_info,
         webhook_id.as_deref(),
-    );
-
-    // Create the tombstone `channels` row + the `chat_org_installs`
-    // row.  Mirrors the GitHub + GitLab handler pattern.
-    let tenant_ctx = TenantContext::new(
-        TenantId::new(&install_state.tenant_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id in state: {e}")))?,
-    );
+    )
+    .await?;
+    let access_token_enc =
+        crate::oauth_token_crypto::encrypt_access_token_enc(&state, &tenant_ctx, &access_token)
+            .await?;
     let channel = state
         .channel_store
         .create(
@@ -344,7 +352,7 @@ pub async fn install_callback(
             channel_type: LINEAR_CHANNEL_TYPE.to_string(),
             platform_org_id: workspace_info.organization_id.clone(),
             platform_base_url: None,
-            access_token_enc: access_token.clone().into_bytes(),
+            access_token_enc,
             tenant_id: install_state.tenant_id.clone(),
             installed_by_ah_user_id: workspace_info.viewer_id.clone(),
             install_metadata: Some(install_metadata),
@@ -705,7 +713,9 @@ async fn create_app_user_notification_webhook(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_install_metadata(
+async fn build_install_metadata(
+    state: &AppState,
+    tenant: &TenantContext,
     webhook_secret: &str,
     signing_secret: &str,
     access_token: &str,
@@ -714,7 +724,7 @@ fn build_install_metadata(
     scopes: &str,
     workspace: &WorkspaceInfo,
     webhook_id: Option<&str>,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, ServerError> {
     let mut json = serde_json::Map::new();
     json.insert(
         "webhook_secret".to_string(),
@@ -724,14 +734,25 @@ fn build_install_metadata(
         "signing_secret".to_string(),
         serde_json::Value::String(signing_secret.to_string()),
     );
-    json.insert(
-        "access_token".to_string(),
-        serde_json::Value::String(access_token.to_string()),
-    );
-    json.insert(
-        "refresh_token".to_string(),
-        serde_json::Value::String(refresh_token.to_string()),
-    );
+    // OAuth access + refresh tokens are envelope-encrypted under the
+    // tenant DEK; the HMAC signing/webhook secrets above stay readable
+    // for inbound verification + routing.
+    crate::oauth_token_crypto::encrypt_token_field(
+        state,
+        tenant,
+        &mut json,
+        "access_token",
+        access_token,
+    )
+    .await?;
+    crate::oauth_token_crypto::encrypt_token_field(
+        state,
+        tenant,
+        &mut json,
+        "refresh_token",
+        refresh_token,
+    )
+    .await?;
     json.insert(
         "expires_at".to_string(),
         serde_json::Value::Number(expires_at.into()),
@@ -786,7 +807,7 @@ fn build_install_metadata(
             serde_json::Value::String(id.to_string()),
         );
     }
-    serde_json::Value::Object(json)
+    Ok(serde_json::Value::Object(json))
 }
 
 #[allow(dead_code)]

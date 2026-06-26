@@ -27,6 +27,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use utoipa::ToSchema;
 
+/// `config` map key under which a Telegram channel's
+/// `X-Telegram-Bot-Api-Secret-Token` value is stored.  Set when the
+/// transport flips to `webhook`; read by the inbound webhook handler to
+/// authenticate each delivery.  Stored in the non-sensitive `config`
+/// map (it is a verification secret, not a credential that grants API
+/// access) so no schema migration is required.
+pub const TELEGRAM_SECRET_TOKEN_KEY: &str = "telegram_secret_token";
+
 // =============================================================================
 // Response / request types
 // =============================================================================
@@ -508,11 +516,22 @@ async fn handle_transport_flip(
                         .to_string(),
                 )
             })?;
-            api.set_webhook(&url)
+            // Mint (or reuse) Telegram's `X-Telegram-Bot-Api-Secret-Token`
+            // value.  Unlike the URL-path secret, this is never exposed by
+            // a TLS-terminating proxy or access log, so the inbound handler
+            // uses it as the real authentication of each delivery body.
+            let secret_token = pre_record
+                .config
+                .get(TELEGRAM_SECRET_TOKEN_KEY)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(generate_webhook_secret);
+            api.set_webhook(&url, Some(&secret_token))
                 .await
                 .map_err(|e| ServerError::Internal(format!("setWebhook failed: {e}")))?;
             update.webhook_secret = Some(Some(secret));
             update.webhook_url = Some(Some(url));
+            update.config_merge.insert(TELEGRAM_SECRET_TOKEN_KEY.to_string(), secret_token);
         }
         "long_poll" => {
             api.delete_webhook()

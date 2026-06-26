@@ -330,6 +330,13 @@ pub struct ServerConfig {
     /// to distinct handlers.
     pub gitlab_user_oauth_redirect_uri: String,
 
+    /// GitLab-Channel: when `true`, the install flow's SSRF guard on the
+    /// admin-supplied `platform_base_url` is relaxed to permit non-https
+    /// and loopback/private targets.  Defaults to `false`; only tests
+    /// (which point the install at a loopback wiremock) set this true.
+    /// Production deployments MUST leave this `false`.
+    pub allow_insecure_platform_urls: bool,
+
     /// Linear-Channel M2: OAuth client id of the registered AH Linear
     /// app.  `None` disables the install + user-binding OAuth flows
     /// (the install handler returns 501).
@@ -543,6 +550,7 @@ impl Default for ServerConfig {
                 .to_string(),
             gitlab_user_oauth_redirect_uri:
                 "https://example.test/api/v1/chat/gitlab/user-oauth-callback".to_string(),
+            allow_insecure_platform_urls: false,
             // Linear-Channel M2.
             linear_oauth_client_id: Some("test-linear-client-id".to_string()),
             linear_oauth_client_secret: Some("test-linear-client-secret".to_string()),

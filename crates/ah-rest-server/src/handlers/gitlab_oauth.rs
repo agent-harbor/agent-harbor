@@ -39,7 +39,6 @@
 //! `POST /chat/start-tokens` for `network=gitlab`).
 
 use crate::error::ServerError;
-use crate::gitlab_inbound::install_to_org;
 use crate::state::AppState;
 use ah_bot_manager::{
     CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams, JtiSeenSet,
@@ -150,6 +149,14 @@ pub async fn install_redirect(
         ));
     }
 
+    // SSRF guard: the callback will perform server-side fetches against
+    // `platform_base_url`.  Reject internal/non-https targets up-front so
+    // a mis-scoped admin can't point the install at an internal host.
+    validate_platform_base_url(
+        query.platform_base_url.trim(),
+        state.config.allow_insecure_platform_urls,
+    )?;
+
     // Mint a fresh JTI used as the `state` parameter.  We mark it as
     // used BEFORE the redirect so a replay of the same state from the
     // callback path can be detected via `start_token_seen.mark_used`
@@ -253,6 +260,13 @@ pub async fn install_callback(
         ServerError::BadRequest("OAuth install state not found (expired or unknown)".to_string())
     })?;
 
+    // SSRF guard (defence-in-depth): re-validate the base URL
+    // immediately before the server-side token + user fetches.
+    validate_platform_base_url(
+        &install_state.platform_base_url,
+        state.config.allow_insecure_platform_urls,
+    )?;
+
     // Exchange `code` at the per-tenant `/oauth/token` endpoint.  The
     // body is `application/x-www-form-urlencoded` per RFC 6749.
     let redirect_uri = state.config.gitlab_oauth_redirect_uri.clone();
@@ -308,7 +322,18 @@ pub async fn install_callback(
     let webhook_secret = fresh_jti();
     let signing_secret = fresh_jti();
 
+    // Create a tombstone `channels` row + the `chat_org_installs` row.
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(&install_state.tenant_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id in state: {e}")))?,
+    );
+
+    // Envelope-encrypt the OAuth tokens + client secret under the
+    // tenant DEK before persisting them in `install_metadata` (mirrors
+    // the Slack adapter's token storage).
     let install_metadata = build_install_metadata(
+        &state,
+        &tenant_ctx,
         &install_state,
         &webhook_secret,
         &signing_secret,
@@ -316,13 +341,13 @@ pub async fn install_callback(
         &refresh_token,
         expires_at,
         &user,
-    );
-
-    // Create a tombstone `channels` row + the `chat_org_installs` row.
-    let tenant_ctx = TenantContext::new(
-        TenantId::new(&install_state.tenant_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id in state: {e}")))?,
-    );
+    )
+    .await?;
+    // `access_token_enc` carries the encrypted access token, not the
+    // plaintext bytes the column name implies.
+    let access_token_enc =
+        crate::oauth_token_crypto::encrypt_access_token_enc(&state, &tenant_ctx, &access_token)
+            .await?;
     let channel = state
         .channel_store
         .create(
@@ -351,7 +376,7 @@ pub async fn install_callback(
             channel_type: GITLAB_CHANNEL_TYPE.to_string(),
             platform_org_id: user.username.clone(),
             platform_base_url: Some(install_state.platform_base_url.clone()),
-            access_token_enc: access_token.clone().into_bytes(),
+            access_token_enc,
             tenant_id: install_state.tenant_id.clone(),
             installed_by_ah_user_id: user.username.clone(),
             install_metadata: Some(install_metadata),
@@ -510,15 +535,29 @@ pub async fn install_gat(
         // tier and we let the install proceed.
     }
 
-    // Persist the GAT into `install_metadata.group_access_token`.
+    // Persist the GAT into `install_metadata` — envelope-encrypted
+    // under the tenant DEK (same mechanism as the OAuth tokens).
     let mut metadata = install.metadata_json();
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(&install.tenant_id)
+            .map_err(|e| ServerError::Internal(format!("invalid tenant_id on install: {e}")))?,
+    );
+    {
+        let map = metadata.as_object_mut().ok_or_else(|| {
+            ServerError::Internal("install_metadata is not a JSON object".to_string())
+        })?;
+        crate::oauth_token_crypto::encrypt_token_field(
+            &state,
+            &tenant_ctx,
+            map,
+            "group_access_token",
+            &req.group_access_token,
+        )
+        .await?;
+    }
     let map = metadata.as_object_mut().ok_or_else(|| {
         ServerError::Internal("install_metadata is not a JSON object".to_string())
     })?;
-    map.insert(
-        "group_access_token".to_string(),
-        serde_json::Value::String(req.group_access_token.clone()),
-    );
 
     // Attempt group-level webhook registration.  On a Premium+ tier
     // success, record the webhook id + scope = "group".  On Free-tier
@@ -765,7 +804,17 @@ pub async fn user_oauth_callback(
         .platform_base_url
         .clone()
         .unwrap_or_else(|| ah_bot_manager::adapters::gitlab::DEFAULT_GITLAB_BASE_URL.to_string());
-    let metadata = install.metadata_json();
+    // Decrypt the envelope-encrypted OAuth secrets before reading them.
+    let install_tenant = TenantContext::new(
+        TenantId::new(&install.tenant_id)
+            .map_err(|e| ServerError::Internal(format!("invalid tenant_id on install: {e}")))?,
+    );
+    let metadata = crate::oauth_token_crypto::decrypt_metadata_tokens(
+        &state,
+        &install_tenant,
+        &install.metadata_json(),
+    )
+    .await;
     let client_id = metadata
         .get("oauth_client_id")
         .and_then(|v| v.as_str())
@@ -876,7 +925,121 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn build_install_metadata(
+/// SSRF guard for the admin-supplied `platform_base_url`.
+///
+/// The install flow performs server-side `POST {platform_base_url}/oauth/token`
+/// and `GET /api/v4/user` against this URL.  Although the endpoint is
+/// admin-gated, a mis-scoped admin could point it at an internal host
+/// (cloud metadata service, loopback, RFC1918 range, …) to make the
+/// server fetch internal resources.  This guard enforces:
+///
+/// - the scheme is `https`;
+/// - a host is present and is not an obvious internal name; and
+/// - every IP literal / resolved address is globally routable (not
+///   loopback, private, link-local, unspecified, or the cloud-metadata
+///   address `169.254.169.254`).
+///
+/// Hostnames are resolved via the system resolver and EVERY resolved
+/// address must pass (a host that resolves to a public AND a private
+/// address is rejected — defence against DNS-rebinding-style abuse at
+/// install time).
+fn validate_platform_base_url(raw: &str, allow_insecure: bool) -> Result<(), ServerError> {
+    // Tests point the install at a loopback wiremock; the flag relaxes
+    // the guard for those. Production never sets it.
+    if allow_insecure {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(raw).map_err(|e| {
+        ServerError::BadRequest(format!("platform_base_url is not a valid URL: {e}"))
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(ServerError::BadRequest(
+            "platform_base_url must use https".to_string(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        ServerError::BadRequest("platform_base_url must include a host".to_string())
+    })?;
+
+    // Reject obvious internal hostnames outright (before any resolution).
+    let host_lower = host.to_ascii_lowercase();
+    const BLOCKED_HOSTS: &[&str] = &[
+        "localhost",
+        "ip6-localhost",
+        "metadata",
+        "metadata.google.internal",
+    ];
+    if BLOCKED_HOSTS.contains(&host_lower.as_str()) || host_lower.ends_with(".localhost") {
+        return Err(ServerError::BadRequest(
+            "platform_base_url resolves to a disallowed internal host".to_string(),
+        ));
+    }
+
+    // Collect the candidate IPs: a literal in the URL, or every address
+    // the host resolves to.
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => {
+            use std::net::ToSocketAddrs;
+            let resolved = (host, port).to_socket_addrs().map_err(|e| {
+                ServerError::BadRequest(format!("platform_base_url host does not resolve: {e}"))
+            })?;
+            let ips: Vec<std::net::IpAddr> = resolved.map(|sa| sa.ip()).collect();
+            if ips.is_empty() {
+                return Err(ServerError::BadRequest(
+                    "platform_base_url host resolved to no addresses".to_string(),
+                ));
+            }
+            ips
+        }
+    };
+    for ip in addrs {
+        if is_disallowed_ip(ip) {
+            return Err(ServerError::BadRequest(
+                "platform_base_url resolves to a private, loopback, link-local, or metadata address"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Return `true` when `ip` is an address the install flow must never
+/// fetch from: loopback, unspecified, private (RFC1918 / ULA),
+/// link-local (including the cloud-metadata `169.254.169.254`), or
+/// other non-globally-routable ranges.
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                // Carrier-grade NAT 100.64.0.0/10.
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 0x40)
+                // Benchmarking 198.18.0.0/15.
+                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // Unique-local fc00::/7.
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10.
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // IPv4-mapped — re-check the embedded v4.
+                || v6.to_ipv4_mapped().is_some_and(|m| is_disallowed_ip(std::net::IpAddr::V4(m)))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_install_metadata(
+    state: &AppState,
+    tenant: &TenantContext,
     install_state: &GitLabInstallState,
     webhook_secret: &str,
     signing_secret: &str,
@@ -884,7 +1047,7 @@ fn build_install_metadata(
     oauth_refresh_token: &str,
     oauth_expires_at: i64,
     user: &GitLabUserResponse,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, ServerError> {
     let mut json = serde_json::Map::new();
     json.insert(
         "webhook_secret".to_string(),
@@ -894,14 +1057,25 @@ fn build_install_metadata(
         "signing_secret".to_string(),
         serde_json::Value::String(signing_secret.to_string()),
     );
-    json.insert(
-        "oauth_access_token".to_string(),
-        serde_json::Value::String(oauth_access_token.to_string()),
-    );
-    json.insert(
-        "oauth_refresh_token".to_string(),
-        serde_json::Value::String(oauth_refresh_token.to_string()),
-    );
+    // OAuth access + refresh tokens and the OAuth-app client secret are
+    // envelope-encrypted under the tenant DEK; the HMAC signing/webhook
+    // secrets above stay readable for inbound verification + routing.
+    crate::oauth_token_crypto::encrypt_token_field(
+        state,
+        tenant,
+        &mut json,
+        "oauth_access_token",
+        oauth_access_token,
+    )
+    .await?;
+    crate::oauth_token_crypto::encrypt_token_field(
+        state,
+        tenant,
+        &mut json,
+        "oauth_refresh_token",
+        oauth_refresh_token,
+    )
+    .await?;
     json.insert(
         "oauth_expires_at".to_string(),
         serde_json::Value::Number(oauth_expires_at.into()),
@@ -910,10 +1084,14 @@ fn build_install_metadata(
         "oauth_client_id".to_string(),
         serde_json::Value::String(install_state.client_id.clone()),
     );
-    json.insert(
-        "oauth_client_secret".to_string(),
-        serde_json::Value::String(install_state.client_secret.clone()),
-    );
+    crate::oauth_token_crypto::encrypt_token_field(
+        state,
+        tenant,
+        &mut json,
+        "oauth_client_secret",
+        &install_state.client_secret,
+    )
+    .await?;
     json.insert(
         "platform_base_url".to_string(),
         serde_json::Value::String(install_state.platform_base_url.clone()),
@@ -936,7 +1114,7 @@ fn build_install_metadata(
         "signature_scheme".to_string(),
         serde_json::Value::String("modern".to_string()),
     );
-    serde_json::Value::Object(json)
+    Ok(serde_json::Value::Object(json))
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,10 +1198,19 @@ pub async fn webhook_rescue(
         };
 
     // We need the GAT in the OrgInstall extras for the rescue calls.
+    // The GAT is envelope-encrypted in metadata, so decrypt it first.
     // The rescue rotates the signing_secret on the AH side BEFORE
     // calling create_group_webhook so the new GitLab hook gets the
     // fresh secret in the same call.
-    let mut org = install_to_org(&install);
+    let install_tenant = TenantContext::new(
+        TenantId::new(&install.tenant_id)
+            .map_err(|e| ServerError::Internal(format!("invalid tenant_id on install: {e}")))?,
+    );
+    let decrypted_metadata =
+        crate::oauth_token_crypto::decrypt_metadata_tokens(&state, &install_tenant, &metadata)
+            .await;
+    let mut org =
+        crate::gitlab_inbound::install_to_org_with_metadata(&install, &decrypted_metadata);
     // Override signing/webhook secret in extras so create_group_webhook
     // carries the rotated values.
     let _ = org.extra.insert(

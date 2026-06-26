@@ -85,7 +85,7 @@ pub async fn handle_webhook(
         return generic_404();
     }
     match network.as_str() {
-        "telegram" => handle_telegram(state, secret, body).await,
+        "telegram" => handle_telegram(state, secret, headers, body).await,
         "slack" => handle_slack(state, secret, headers, body).await,
         "github" => handle_github(state, secret, headers, body).await,
         "gitlab" => handle_gitlab(state, secret, headers, body).await,
@@ -153,7 +153,18 @@ async fn handle_email(
 // Telegram branch (M6 path, body-as-Update reconstructed from raw bytes)
 // ---------------------------------------------------------------------------
 
-async fn handle_telegram(state: AppState, secret: String, body: Bytes) -> Response {
+/// Telegram's per-webhook secret-token header.  Telegram echoes the
+/// `secret_token` configured at `setWebhook` time on every delivery so
+/// the receiver can authenticate the request body itself (the URL-path
+/// secret alone is exposed to any TLS-terminating proxy / access log).
+const TELEGRAM_SECRET_TOKEN_HEADER: &str = "x-telegram-bot-api-secret-token";
+
+async fn handle_telegram(
+    state: AppState,
+    secret: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     // Parse the body as a Telegram Update.  Malformed JSON → 400.
     let update: Update = match serde_json::from_slice(&body) {
         Ok(u) => u,
@@ -182,6 +193,30 @@ async fn handle_telegram(state: AppState, secret: String, body: Bytes) -> Respon
             "chat_webhook/telegram: channel_type mismatch; returning 404"
         );
         return generic_404();
+    }
+
+    // Verify Telegram's secret-token header against the value stamped
+    // into `config` at `setWebhook` time.  The URL-path `{secret}`
+    // authenticated routing, but it is exposed by any proxy/log; the
+    // secret-token header is the real per-delivery authentication.  When
+    // the channel has a configured token, a missing or mismatched header
+    // is rejected (constant-time compare) BEFORE the Update is delivered.
+    if let Some(expected) = row
+        .config
+        .get(crate::handlers::manager_channels::TELEGRAM_SECRET_TOKEN_KEY)
+        .filter(|s| !s.is_empty())
+    {
+        let provided = headers
+            .get(TELEGRAM_SECRET_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !constant_time_str_eq(provided, expected) {
+            tracing::warn!(
+                channel_id = %row.id,
+                "chat_webhook/telegram: secret-token header missing or mismatched; rejecting"
+            );
+            return (StatusCode::UNAUTHORIZED, "").into_response();
+        }
     }
 
     match state.webhook_inboxes.deliver(&row.id, update).await {
@@ -668,6 +703,21 @@ fn generic_404() -> Response {
     (StatusCode::NOT_FOUND, "").into_response()
 }
 
+/// Constant-time string comparison.  Used to compare attacker-supplied
+/// webhook secrets against the configured value without leaking length
+/// or content via timing.
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 // ---------------------------------------------------------------------------
 // GitHub-Channel M1
 // ---------------------------------------------------------------------------
@@ -713,8 +763,42 @@ async fn handle_github(
         }
     };
 
-    // Step 3: INSERT OR IGNORE into chat_webhook_deliveries.  When the
-    // row already exists this is a retry — return 200 immediately.
+    // Step 3: verify HMAC-SHA256 signature against the install's
+    // webhook secret BEFORE the dedup write.  GitHub publishes the
+    // signing secret separately from the URL-routing secret (the App's
+    // "Webhook secret" config); we store it under
+    // `install_metadata.signing_secret`.  The dedup `delivery_id` is
+    // attacker-influenced, so recording it before verifying the
+    // signature would let a caller who only knows the URL secret
+    // pre-insert a chosen id and suppress a later legitimate delivery.
+    let metadata = install.metadata_json();
+    let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            tracing::warn!(
+                install_id = install.id,
+                "chat_webhook/github: install_metadata missing signing_secret"
+            );
+            return generic_404();
+        }
+    };
+
+    let sig_header = headers
+        .get(github_sig::GITHUB_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if let Err(err) = github_sig::verify_signature(signing_secret.as_bytes(), &body, sig_header) {
+        tracing::warn!(
+            install_id = install.id,
+            error = ?err,
+            "chat_webhook/github: signature verification failed; returning 401"
+        );
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Step 4: INSERT OR IGNORE into chat_webhook_deliveries (AFTER the
+    // signature check).  When the row already exists this is a retry —
+    // return 200 immediately.
     match state
         .chat_webhook_deliveries
         .record_if_new(
@@ -741,35 +825,6 @@ async fn handle_github(
             );
             return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
         }
-    }
-
-    // Step 4: verify HMAC-SHA256 signature against the install's
-    // webhook secret.  GitHub publishes the signing secret separately
-    // from the URL-routing secret (the App's "Webhook secret" config);
-    // we store it under `install_metadata.signing_secret`.
-    let metadata = install.metadata_json();
-    let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => {
-            tracing::warn!(
-                install_id = install.id,
-                "chat_webhook/github: install_metadata missing signing_secret"
-            );
-            return generic_404();
-        }
-    };
-
-    let sig_header = headers
-        .get(github_sig::GITHUB_SIGNATURE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if let Err(err) = github_sig::verify_signature(signing_secret.as_bytes(), &body, sig_header) {
-        tracing::warn!(
-            install_id = install.id,
-            error = ?err,
-            "chat_webhook/github: signature verification failed; returning 401"
-        );
-        return (StatusCode::UNAUTHORIZED, "").into_response();
     }
 
     // Step 5: parse the envelope.  Malformed JSON → 400.
@@ -1505,6 +1560,32 @@ fn resolve_github_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn 
 // GitLab branch (GitLab-Channel M1)
 // ---------------------------------------------------------------------------
 
+/// Return a copy of `install` whose `install_metadata` has its
+/// envelope-encrypted OAuth token fields decrypted in place (the
+/// plaintext field names the `install_to_org` helpers read are
+/// re-populated under the tenant DEK).  Used by the GitLab + Linear
+/// dispatch paths so the outbound API client sees usable bearer tokens
+/// while the persisted row keeps ciphertext only.  Best-effort: a row
+/// with an invalid `tenant_id` is returned unchanged.
+async fn install_with_decrypted_tokens(
+    state: &AppState,
+    install: &ChatOrgInstall,
+) -> ChatOrgInstall {
+    let Ok(tenant_id) = ah_local_db::TenantId::new(&install.tenant_id) else {
+        return install.clone();
+    };
+    let tenant = ah_local_db::TenantContext::new(tenant_id);
+    let decrypted = crate::oauth_token_crypto::decrypt_metadata_tokens(
+        state,
+        &tenant,
+        &install.metadata_json(),
+    )
+    .await;
+    let mut out = install.clone();
+    out.install_metadata = Some(decrypted.to_string());
+    out
+}
+
 async fn handle_gitlab(
     state: AppState,
     secret: String,
@@ -1537,35 +1618,13 @@ async fn handle_gitlab(
         }
     };
 
-    // Step 3: INSERT OR IGNORE into chat_webhook_deliveries.  When the
-    // row already exists this is a retry — return 200 immediately.
-    match state
-        .chat_webhook_deliveries
-        .record_if_new(&delivery_id, "gitlab", Some(install.id), None)
-        .await
-    {
-        Ok(true) => { /* fresh delivery — proceed */ }
-        Ok(false) => {
-            tracing::info!(
-                install_id = install.id,
-                delivery_id = %delivery_id,
-                "chat_webhook/gitlab: duplicate delivery; returning 200 immediately"
-            );
-            return ok_empty_json();
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "chat_webhook/gitlab: record_if_new failed; surfacing 500 so GitLab retries"
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
-        }
-    }
-
-    // Step 4: verify the signature.  The tenant configures
-    // `signature_scheme = "modern" | "legacy"` per install; "modern"
-    // uses the `webhook-signature` header, "legacy" uses
-    // `X-Gitlab-Token` (direct shared-secret compare).
+    // Step 3: verify the signature BEFORE the dedup write.  The
+    // `webhook-id` delivery key is attacker-influenced, so recording it
+    // before verifying would let a caller who only knows the URL secret
+    // pre-insert a chosen id and suppress a later legitimate delivery.
+    // The tenant configures `signature_scheme = "modern" | "legacy"`
+    // per install; "modern" uses the `webhook-signature` header,
+    // "legacy" uses `X-Gitlab-Token` (direct shared-secret compare).
     let metadata = install.metadata_json();
     let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
@@ -1598,6 +1657,37 @@ async fn handle_gitlab(
         );
         return (StatusCode::UNAUTHORIZED, "").into_response();
     }
+
+    // Step 4: INSERT OR IGNORE into chat_webhook_deliveries (AFTER the
+    // signature check).  When the row already exists this is a retry —
+    // return 200 immediately.
+    match state
+        .chat_webhook_deliveries
+        .record_if_new(&delivery_id, "gitlab", Some(install.id), None)
+        .await
+    {
+        Ok(true) => { /* fresh delivery — proceed */ }
+        Ok(false) => {
+            tracing::info!(
+                install_id = install.id,
+                delivery_id = %delivery_id,
+                "chat_webhook/gitlab: duplicate delivery; returning 200 immediately"
+            );
+            return ok_empty_json();
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/gitlab: record_if_new failed; surfacing 500 so GitLab retries"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+        }
+    }
+
+    // Signature verified — decrypt the install's envelope-encrypted
+    // OAuth tokens so the outbound API client (connect-flow replies +
+    // dispatch) sees usable bearer credentials.
+    let install = install_with_decrypted_tokens(&state, &install).await;
 
     // Step 5: parse the envelope.  Malformed JSON → 400.
     let envelope: serde_json::Value = match serde_json::from_slice(&body) {
@@ -2289,35 +2379,13 @@ async fn handle_linear(
         }
     };
 
-    // Step 3: INSERT OR IGNORE into chat_webhook_deliveries.  When the
-    // row already exists this is a retry — return 200 immediately so
-    // Linear suppresses further retries.
-    match state
-        .chat_webhook_deliveries
-        .record_if_new(&delivery_id, "linear", Some(install.id), None)
-        .await
-    {
-        Ok(true) => { /* fresh delivery — proceed */ }
-        Ok(false) => {
-            tracing::info!(
-                install_id = install.id,
-                delivery_id = %delivery_id,
-                "chat_webhook/linear: duplicate delivery; returning 200 immediately"
-            );
-            return ok_empty_json();
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "chat_webhook/linear: record_if_new failed; surfacing 500 so Linear retries"
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
-        }
-    }
-
-    // Step 4: verify signature.  Linear signs the raw body with
-    // HMAC-SHA256 and publishes the hex digest in `Linear-Signature`.
-    // The webhookTimestamp (ms) in the body gates replay protection.
+    // Step 3: verify signature BEFORE the dedup write.  The
+    // `webhookId` delivery key is attacker-influenced, so recording it
+    // before verifying would let a caller who only knows the URL secret
+    // pre-insert a chosen id and suppress a later legitimate delivery.
+    // Linear signs the raw body with HMAC-SHA256 and publishes the hex
+    // digest in `Linear-Signature`.  The webhookTimestamp (ms) in the
+    // body gates replay protection.
     let metadata = install.metadata_json();
     let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
@@ -2349,6 +2417,36 @@ async fn handle_linear(
         );
         return (StatusCode::UNAUTHORIZED, "").into_response();
     }
+
+    // Step 4: INSERT OR IGNORE into chat_webhook_deliveries (AFTER the
+    // signature check).  When the row already exists this is a retry —
+    // return 200 immediately so Linear suppresses further retries.
+    match state
+        .chat_webhook_deliveries
+        .record_if_new(&delivery_id, "linear", Some(install.id), None)
+        .await
+    {
+        Ok(true) => { /* fresh delivery — proceed */ }
+        Ok(false) => {
+            tracing::info!(
+                install_id = install.id,
+                delivery_id = %delivery_id,
+                "chat_webhook/linear: duplicate delivery; returning 200 immediately"
+            );
+            return ok_empty_json();
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/linear: record_if_new failed; surfacing 500 so Linear retries"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+        }
+    }
+
+    // Signature verified — decrypt the install's envelope-encrypted
+    // OAuth tokens so the outbound API client sees usable credentials.
+    let install = install_with_decrypted_tokens(&state, &install).await;
 
     // Step 5: parse the typed envelope.  Unknown action / type pairs
     // 200-ack so Linear doesn't retry.

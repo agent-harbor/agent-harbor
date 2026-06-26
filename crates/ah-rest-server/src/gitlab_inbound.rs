@@ -234,8 +234,19 @@ impl GitLabApiClientResolver for SingleGitLabClientResolver {
 /// override into the `extra` map so the adapter can authenticate +
 /// route requests correctly.
 pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
-    let mut extra = std::collections::HashMap::new();
     let metadata = install.metadata_json();
+    install_to_org_with_metadata(install, &metadata)
+}
+
+/// Same as [`install_to_org`] but accepts an already-decoded metadata
+/// JSON.  Used by the decrypt-on-read dispatch path which decrypts the
+/// envelope-encrypted OAuth tokens into the plaintext field names this
+/// helper reads, before constructing the [`ah_bot_manager::OrgInstall`].
+pub fn install_to_org_with_metadata(
+    install: &ChatOrgInstall,
+    metadata: &serde_json::Value,
+) -> ah_bot_manager::OrgInstall {
+    let mut extra = std::collections::HashMap::new();
 
     if let Some(token) = metadata.get("group_access_token").and_then(|v| v.as_str()) {
         if !token.is_empty() {
