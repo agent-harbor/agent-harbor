@@ -1463,55 +1463,68 @@ impl AgentStartArgs {
         Ok((credential_files, credential_env))
     }
 
-    fn codex_native_config_path_for_remote_model(config: &AgentLaunchConfig) -> PathBuf {
-        let using_custom_home = std::env::var("HOME")
-            .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
-            .unwrap_or(true);
+    fn codex_native_config_paths_for_remote_model(config: &AgentLaunchConfig) -> Vec<PathBuf> {
+        let mut paths = vec![config.home_dir.join(".codex/config.toml")];
 
-        if !using_custom_home {
-            if let Ok(codex_home) = std::env::var("CODEX_HOME") {
-                let codex_home = codex_home.trim();
-                if !codex_home.is_empty() {
-                    return PathBuf::from(codex_home).join("config.toml");
-                }
+        if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+            let codex_home = codex_home.trim();
+            if !codex_home.is_empty() {
+                paths.push(PathBuf::from(codex_home).join("config.toml"));
             }
         }
 
-        config.home_dir.join(".codex/config.toml")
+        if let Ok(home) = std::env::var("HOME") {
+            let home = home.trim();
+            if !home.is_empty() {
+                paths.push(PathBuf::from(home).join(".codex/config.toml"));
+            }
+        }
+
+        let mut unique_paths = Vec::new();
+        for path in paths {
+            if !unique_paths.iter().any(|seen| seen == &path) {
+                unique_paths.push(path);
+            }
+        }
+        unique_paths
     }
 
     async fn codex_native_model_for_remote_launch(
         config: &AgentLaunchConfig,
     ) -> anyhow::Result<Option<String>> {
-        let path = Self::codex_native_config_path_for_remote_model(config);
-        let content = match tokio::fs::read_to_string(&path).await {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to read Codex config '{}'", path.display()));
-            }
-        };
+        for path in Self::codex_native_config_paths_for_remote_model(config) {
+            let content = match tokio::fs::read_to_string(&path).await {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed to read Codex config '{}'", path.display())
+                    });
+                }
+            };
 
-        let value: toml::Value = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse Codex config '{}'", path.display()))?;
-        let Some(model) = value.get("model") else {
-            return Ok(None);
-        };
-        let Some(model) = model.as_str() else {
-            anyhow::bail!(
-                "Codex config '{}' has a non-string top-level model value",
-                path.display()
-            );
-        };
-        let model = model.trim();
-        if model.is_empty() {
-            return Ok(None);
+            let value: toml::Value = toml::from_str(&content)
+                .with_context(|| format!("Failed to parse Codex config '{}'", path.display()))?;
+            let Some(model) = value.get("model") else {
+                continue;
+            };
+            let Some(model) = model.as_str() else {
+                anyhow::bail!(
+                    "Codex config '{}' has a non-string top-level model value",
+                    path.display()
+                );
+            };
+            let model = model.trim();
+            if model.is_empty() {
+                continue;
+            }
+
+            return Ok(Some(
+                ah_agents::codex::normalize_model_id_for_launch(model).to_string(),
+            ));
         }
 
-        Ok(Some(
-            ah_agents::codex::normalize_model_id_for_launch(model).to_string(),
-        ))
+        Ok(None)
     }
 
     async fn remote_model_for_config(
@@ -8577,6 +8590,46 @@ trust_level = "trusted"
             .expect("remote model should resolve from native config");
 
         assert_eq!(model.as_deref(), Some("gpt-5.2-codex"));
+    }
+
+    /// Verifies VM/devcontainer launches with AH-managed HOME still inherit the
+    /// caller's account-compatible Codex model without projecting host-specific
+    /// project trust entries into the remote executor.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn remote_model_for_config_falls_back_to_host_codex_model_for_isolated_home() {
+        let _log = create_test_log("remote-model-host-codex-fallback");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _home = EnvVarGuard::set_path("HOME", host_home.path());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+
+        let codex_config = host_home.path().join(".codex/config.toml");
+        tokio::fs::create_dir_all(codex_config.parent().unwrap())
+            .await
+            .expect("codex config parent should be created");
+        tokio::fs::write(
+            &codex_config,
+            r#"
+model = "gpt-5.5"
+
+[projects."/host/private/source/path"]
+trust_level = "trusted"
+"#,
+        )
+        .await
+        .expect("host Codex config should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path());
+        let model = AgentStartArgs::remote_model_for_config(AgentSoftware::Codex, &config)
+            .await
+            .expect("remote model should fall back to host Codex config");
+
+        assert_eq!(model.as_deref(), Some("gpt-5.5"));
+        assert!(
+            !agent_home.path().join(".codex/config.toml").exists(),
+            "remote model resolution must not copy the host Codex config"
+        );
     }
 
     /// Verifies an agent-refreshed subscription credential in AH's persistent

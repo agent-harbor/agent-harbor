@@ -1318,7 +1318,10 @@ async fn start_token_rejects_cross_tenant_mint() {
     // A tenant that is NOT the authed (default) tenant.
     const VICTIM_TENANT: &str = "22222222-2222-2222-2222-222222222222";
     let authed_tenant = TenantContext::default().tenant_id().as_str().to_string();
-    assert_ne!(authed_tenant, VICTIM_TENANT, "victim must differ from authed");
+    assert_ne!(
+        authed_tenant, VICTIM_TENANT,
+        "victim must differ from authed"
+    );
 
     let mock = Arc::new(MockTelegramApiClient::new());
     let config = ServerConfig {
