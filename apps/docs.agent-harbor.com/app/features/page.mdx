@@ -39,6 +39,17 @@ Every session is captured for later analysis:
 
 [Learn more about Recording →](/features/session-recording)
 
+## Secret Shielding
+
+Keep your local secrets out of LLM provider traffic without breaking the agent:
+
+- Real secrets (`.env`, cloud creds, private keys) are swapped for placeholders before reaching the model
+- The model only ever sees neutral placeholders — never your keys
+- Placeholders are restored to real values on the response, so the agent keeps working
+- Declared known values plus an optional detector for undeclared secret-shaped strings
+
+[Learn more about Secret Shielding →](/features/secret-shielding)
+
 ## Parallel Agent Execution
 
 Launch multiple agents on the same task:

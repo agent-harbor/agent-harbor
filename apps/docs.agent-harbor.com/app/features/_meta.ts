@@ -16,4 +16,7 @@ export default {
   'session-recording': {
     title: 'Recording & Replay',
   },
+  'secret-shielding': {
+    title: 'Secret Shielding',
+  },
 };
