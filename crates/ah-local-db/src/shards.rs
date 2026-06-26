@@ -29,8 +29,8 @@
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::db_now;
-use crate::dialect::portable;
+use crate::db_time::{backend_is_postgres, db_now};
+use crate::dialect::{portable, to_pg_placeholders};
 
 /// The default cell id for single-cell deployments (§4: `cell_id` rides on
 /// every fencing tuple so the move to a cell-based topology — M9 — needs no
@@ -347,9 +347,62 @@ impl<'a> ShardStore<'a> {
         // NOT bump (it is a renewal — see `renew`), so we only bump when the
         // shard is genuinely (re)claimed: unowned/expired/owned-by-someone-else
         // -that-expired. Owned-by-us-and-live is handled by `renew`.
-        let sql = portable(
-            self.pool,
-            r#"
+        //
+        // Fix #7: the reported `epoch`/`owner_node` come from THIS update, not a
+        // separate `get()`. On PostgreSQL we use `RETURNING` so the values are
+        // the row this UPDATE produced even under a racing concurrent claim; on
+        // SQLite (serialized single writer) we read inside the SAME transaction
+        // so a sibling claim cannot interleave between the write and the read.
+        // Only the reported epoch/owner were racy — the `claimed` bool (rows
+        // affected by the conditional update) was already sound.
+        if backend_is_postgres(self.pool).await? {
+            let sql = to_pg_placeholders(
+                r#"
+                UPDATE shards
+                   SET owner_node = ?,
+                       epoch = epoch + 1,
+                       lease_deadline = ?
+                 WHERE cell_id = ? AND shard_id = ?
+                   AND ( owner_node IS NULL
+                         OR lease_deadline IS NULL
+                         OR lease_deadline < ? )
+                RETURNING epoch, owner_node
+                "#,
+            );
+            let returned = sqlx::query(&sql)
+                .bind(node_id)
+                .bind(&deadline)
+                .bind(cell_id)
+                .bind(shard_id)
+                .bind(&now)
+                .fetch_optional(self.pool)
+                .await?;
+            return match returned {
+                // The update applied: epoch/owner are exactly this claim's.
+                Some(row) => Ok(ClaimOutcome {
+                    claimed: true,
+                    epoch: row.try_get("epoch")?,
+                    owner_node: row.try_get("owner_node")?,
+                }),
+                // Not claimable (a live peer owns it): report the current row.
+                None => {
+                    let shard = self
+                        .get(cell_id, shard_id)
+                        .await?
+                        .ok_or_else(|| ShardError::NotFound(shard_id.to_string()))?;
+                    Ok(ClaimOutcome {
+                        claimed: false,
+                        epoch: shard.epoch,
+                        owner_node: shard.owner_node,
+                    })
+                }
+            };
+        }
+
+        // SQLite: serialized writers. Do the conditional update and the read of
+        // the resulting epoch/owner in ONE transaction so no sibling claim can
+        // interleave between them.
+        let update_sql = r#"
             UPDATE shards
                SET owner_node = ?,
                    epoch = epoch + 1,
@@ -358,27 +411,31 @@ impl<'a> ShardStore<'a> {
                AND ( owner_node IS NULL
                      OR lease_deadline IS NULL
                      OR lease_deadline < ? )
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
+            "#;
+        let read_sql = "SELECT epoch, owner_node FROM shards WHERE cell_id = ? AND shard_id = ?";
+        let mut tx = self.pool.begin().await?;
+        let affected = sqlx::query(update_sql)
             .bind(node_id)
             .bind(&deadline)
             .bind(cell_id)
             .bind(shard_id)
             .bind(&now)
-            .execute(self.pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
-
-        let shard = self
-            .get(cell_id, shard_id)
+        let row = sqlx::query(read_sql)
+            .bind(cell_id)
+            .bind(shard_id)
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ShardError::NotFound(shard_id.to_string()))?;
+        let epoch: i64 = row.try_get("epoch")?;
+        let owner_node: Option<String> = row.try_get("owner_node")?;
+        tx.commit().await?;
         Ok(ClaimOutcome {
             claimed: affected > 0,
-            epoch: shard.epoch,
-            owner_node: shard.owner_node,
+            epoch,
+            owner_node,
         })
     }
 

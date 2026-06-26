@@ -24,6 +24,7 @@
 
 use sqlx::{AnyPool, Row};
 
+use crate::dialect::portable;
 use crate::instance_leases::{LeaseError, LeaseResult};
 
 /// A durable quarantine record for one discovered-but-unleased resource.
@@ -83,7 +84,8 @@ impl<'a> QuarantineStore<'a> {
         // this is a new scan (last_seen_at differs from scan_id), so the
         // ">= 2 distinct scans" rule is enforced regardless of pagination /
         // repeated observation within one pass.
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO unknown_resource_quarantine
                 (orchestrator, vm_id, owner, lease_id, cloud_resource_uri,
@@ -103,16 +105,18 @@ impl<'a> QuarantineStore<'a> {
                 deleted_at = NULL
             "#,
         )
-        .bind(&obs.orchestrator)
-        .bind(&obs.vm_id)
-        .bind(&obs.owner)
-        .bind(&obs.lease_id)
-        .bind(&obs.cloud_resource_uri)
-        .bind(&obs.session_group_id)
-        .bind(scan_id)
-        .bind(scan_id)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(&obs.orchestrator)
+            .bind(&obs.vm_id)
+            .bind(&obs.owner)
+            .bind(&obs.lease_id)
+            .bind(&obs.cloud_resource_uri)
+            .bind(&obs.session_group_id)
+            .bind(scan_id)
+            .bind(scan_id)
+            .execute(self.pool)
+            .await?;
         self.get(&obs.orchestrator, &obs.vm_id)
             .await?
             .ok_or_else(|| LeaseError::NotFound(format!("{}:{}", obs.orchestrator, obs.vm_id)))
@@ -124,7 +128,8 @@ impl<'a> QuarantineStore<'a> {
         orchestrator: &str,
         vm_id: &str,
     ) -> LeaseResult<Option<QuarantineRecord>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT orchestrator, vm_id, owner, lease_id, cloud_resource_uri,
                    session_group_id, scan_count, first_seen_at, last_seen_at,
@@ -133,10 +138,12 @@ impl<'a> QuarantineStore<'a> {
              WHERE orchestrator = ? AND vm_id = ?
             "#,
         )
-        .bind(orchestrator)
-        .bind(vm_id)
-        .fetch_optional(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(orchestrator)
+            .bind(vm_id)
+            .fetch_optional(self.pool)
+            .await?;
         Ok(row.map(|r| row_to_record(&r)))
     }
 
@@ -144,18 +151,21 @@ impl<'a> QuarantineStore<'a> {
     /// the reconciler does not re-alert on every scan). Idempotent.
     pub async fn mark_alerted(&self, orchestrator: &str, vm_id: &str) -> LeaseResult<()> {
         let now = crate::instance_leases::now_iso8601_pub();
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE unknown_resource_quarantine
                SET alerted_at = COALESCE(alerted_at, ?)
              WHERE orchestrator = ? AND vm_id = ?
             "#,
         )
-        .bind(&now)
-        .bind(orchestrator)
-        .bind(vm_id)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(&now)
+            .bind(orchestrator)
+            .bind(vm_id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -163,18 +173,21 @@ impl<'a> QuarantineStore<'a> {
     /// threshold). Idempotent.
     pub async fn mark_deleted(&self, orchestrator: &str, vm_id: &str) -> LeaseResult<()> {
         let now = crate::instance_leases::now_iso8601_pub();
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE unknown_resource_quarantine
                SET deleted_at = ?
              WHERE orchestrator = ? AND vm_id = ?
             "#,
         )
-        .bind(&now)
-        .bind(orchestrator)
-        .bind(vm_id)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(&now)
+            .bind(orchestrator)
+            .bind(vm_id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 }

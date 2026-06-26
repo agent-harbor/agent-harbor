@@ -201,7 +201,7 @@ async fn run() -> anyhow::Result<()> {
             // The redelivered command runs exactly once (executor-side dedupe is
             // proven by the unit suite); here we record the single completion.
             store.mark_sent(&claimed.command_id, &node).await?;
-            store.mark_succeeded(&claimed.command_id, Some(r#"{"exit":0}"#)).await?;
+            store.mark_succeeded(&claimed.command_id, Some(r#"{"exit":0}"#), &node).await?;
             say(&format!(
                 "takeover {node}: shard epoch advanced to {}; gateway reclaimed; command redelivered + completed once",
                 claim.epoch

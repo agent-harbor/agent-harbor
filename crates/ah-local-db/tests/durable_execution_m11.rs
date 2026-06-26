@@ -234,8 +234,16 @@ async fn actor_failover_no_double_write() {
         Some(2)
     );
 
-    // ---- (3) The dead owner's late write is FENCED at the stale epoch 1. ----
-    let late = owner.submit(SessionWrite::new(session.clone(), "dead-owner-late", None)).await;
+    // ---- (3+4) Drive BOTH writes CONCURRENTLY (no hand-sequencing of the
+    //            fence vs the append): the dead owner's write at the stale epoch
+    //            1 and the peer's write at epoch 2 race. Fix #5 makes the fence +
+    //            append a SINGLE atomic operation, so the stale one is rejected
+    //            by the append guard itself (`Fenced`) and the current-epoch one
+    //            commits — exactly one durable write for the contended position,
+    //            no double write across the cutover. ----
+    let late_fut = owner.submit(SessionWrite::new(session.clone(), "dead-owner-late", None));
+    let peer_fut = peer.submit(SessionWrite::new(session.clone(), "peer-write", None));
+    let (late, peer_res) = tokio::join!(late_fut, peer_fut);
     match late {
         Err(CoordinatorError::Fenced {
             attempted, current, ..
@@ -245,13 +253,7 @@ async fn actor_failover_no_double_write() {
         }
         other => panic!("the dead owner's late write MUST be fenced, got {other:?}"),
     }
-
-    // ---- (4) The peer at epoch 2 writes successfully; the stream contains the
-    //          owner's write and the peer's write but NOT the fenced one. ----
-    let seq2 = peer
-        .submit(SessionWrite::new(session.clone(), "peer-write", None))
-        .await
-        .expect("the new owner writes at epoch 2");
+    let seq2 = peer_res.expect("the new owner writes at epoch 2");
     assert_eq!(
         seq2, 2,
         "no double write: the fenced attempt did not consume a seq"

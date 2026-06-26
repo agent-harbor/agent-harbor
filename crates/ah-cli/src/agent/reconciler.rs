@@ -935,12 +935,17 @@ impl Reconciler {
             match lease.state {
                 // Adopted-by-tag / live: the ambiguous create did take effect.
                 LeaseState::Running | LeaseState::Stopping | LeaseState::Stopped => {
-                    if let Err(e) = ops.mark_succeeded(
-                        &op.operation_id,
-                        lease.vm_id.as_deref(),
-                        Some(r#"{"resolved":"lease reconciled running (adopt-by-tag)"}"#),
-                    )
-                    .await
+                    // Unfenced (owner = None): the reconciler resolves an
+                    // `uncertain` op (not `running`, no live claim), so the
+                    // claim-owner fence must NOT apply here.
+                    if let Err(e) = ops
+                        .mark_succeeded(
+                            &op.operation_id,
+                            lease.vm_id.as_deref(),
+                            Some(r#"{"resolved":"lease reconciled running (adopt-by-tag)"}"#),
+                            None,
+                        )
+                        .await
                     {
                         warn!(operation_id = %op.operation_id, lease_id = %lease_id, error = %e, "M4: failed to mark uncertain op succeeded");
                     } else {
@@ -951,11 +956,14 @@ impl Reconciler {
                 // Reconciled to a terminal failure: the create did not yield a
                 // live, adopted resource.
                 LeaseState::Failed | LeaseState::Terminated => {
-                    if let Err(e) = ops.mark_failed(
-                        &op.operation_id,
-                        Some(r#"{"resolved":"lease reconciled terminal failure"}"#),
-                    )
-                    .await
+                    // Unfenced (owner = None): resolving an `uncertain` op.
+                    if let Err(e) = ops
+                        .mark_failed(
+                            &op.operation_id,
+                            Some(r#"{"resolved":"lease reconciled terminal failure"}"#),
+                            None,
+                        )
+                        .await
                     {
                         warn!(operation_id = %op.operation_id, lease_id = %lease_id, error = %e, "M4: failed to mark uncertain op failed");
                     } else {

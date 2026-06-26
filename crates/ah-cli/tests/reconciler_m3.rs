@@ -796,9 +796,13 @@ async fn seed_uncertain_op(ops: &OperationsStore<'_>, op_id: &str, lease_id: &st
     .await
     .expect("enqueue op");
     ops.claim_next("worker-m3", 60).await.expect("claim").expect("claimed op");
-    ops.mark_uncertain(op_id, Some(r#"{"reason":"ambiguous create timeout"}"#))
-        .await
-        .expect("mark uncertain");
+    ops.mark_uncertain(
+        op_id,
+        Some(r#"{"reason":"ambiguous create timeout"}"#),
+        Some("worker-m3"),
+    )
+    .await
+    .expect("mark uncertain");
 }
 
 /// §4/§5: an `uncertain` create op whose lease then reconciles to `running`
@@ -937,9 +941,13 @@ async fn seed_create_op_and_name(ops: &OperationsStore<'_>, op_id: &str, lease_i
     .await
     .expect("enqueue create op");
     ops.claim_next("worker-m3", 60).await.expect("claim").expect("claimed op");
-    ops.mark_uncertain(op_id, Some(r#"{"reason":"ambiguous create timeout"}"#))
-        .await
-        .expect("mark uncertain");
+    ops.mark_uncertain(
+        op_id,
+        Some(r#"{"reason":"ambiguous create timeout"}"#),
+        Some("worker-m3"),
+    )
+    .await
+    .expect("mark uncertain");
     deterministic_vm_name(&provider_idempotency_key(op_id))
 }
 

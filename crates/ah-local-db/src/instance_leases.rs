@@ -282,7 +282,7 @@ impl<'a> LeaseStore<'a> {
     /// Idempotent on `lease_id`: a repeat call with the same id is a no-op
     /// (the existing row is left untouched), never a duplicate.
     pub async fn intend(&self, params: &IntendParams) -> LeaseResult<()> {
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         // `INSERT ... ON CONFLICT DO NOTHING` makes the write idempotent on
         // the `lease_id` primary key, on both SQLite and PostgreSQL. A single
         // statement is its own (committed) transaction, satisfying I1 — there
@@ -328,7 +328,7 @@ impl<'a> LeaseStore<'a> {
         vm_id: Option<&str>,
         cloud_resource_uri: Option<&str>,
     ) -> LeaseResult<()> {
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -359,7 +359,7 @@ impl<'a> LeaseStore<'a> {
     /// links the enrolled `executor_id`. Idempotent: a lease already in a
     /// terminal state is not regressed.
     pub async fn mark_running(&self, lease_id: &str, executor_id: Option<&str>) -> LeaseResult<()> {
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -395,7 +395,7 @@ impl<'a> LeaseStore<'a> {
     /// and only then does [`mark_terminated`] move `state` terminal (I3).
     /// Idempotent.
     pub async fn mark_desired_terminated(&self, lease_id: &str) -> LeaseResult<()> {
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -431,7 +431,7 @@ impl<'a> LeaseStore<'a> {
                 lease_id: lease_id.to_string(),
             });
         }
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -464,7 +464,7 @@ impl<'a> LeaseStore<'a> {
                 lease_id: lease_id.to_string(),
             });
         }
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -493,7 +493,7 @@ impl<'a> LeaseStore<'a> {
     /// matching resource; the operations ledger reported the create `failed`).
     /// Idempotent; does not regress an already-`terminated` lease.
     pub async fn mark_failed(&self, lease_id: &str) -> LeaseResult<()> {
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -547,7 +547,7 @@ impl<'a> LeaseStore<'a> {
                 lease_id: lease_id.to_string(),
             });
         }
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -572,7 +572,7 @@ impl<'a> LeaseStore<'a> {
     /// (re)assert the goal for a `session_instance`). Idempotent; does not
     /// touch the observed `state` — the reconciler drives `state→running`.
     pub async fn mark_desired_running(&self, lease_id: &str) -> LeaseResult<()> {
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -599,7 +599,7 @@ impl<'a> LeaseStore<'a> {
     /// (the resource is present and its session/executor is live, §3). Does
     /// not change `state`/`desired`. Idempotent.
     pub async fn set_last_seen(&self, lease_id: &str) -> LeaseResult<()> {
-        let now = now_iso8601();
+        let now = crate::db_time::db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
@@ -771,8 +771,15 @@ fn row_to_lease(row: &sqlx::any::AnyRow) -> LeaseResult<InstanceLease> {
     })
 }
 
-/// ISO-8601 millisecond UTC timestamp matching the column convention used
-/// across the schema (`strftime('%Y-%m-%dT%H:%M:%fZ','now')`).
+/// Host-clock ISO-8601 millisecond UTC timestamp matching the column
+/// convention used across the schema (`strftime('%Y-%m-%dT%H:%M:%fZ','now')`).
+///
+/// NOTE: the [`LeaseStore`] mutators stamp `created_at`/`last_seen_at`/
+/// `updated_at` with **database time** ([`crate::db_time::db_now`]) instead, so
+/// those columns stay comparable against the reconciler's DB-time TTL checks
+/// under replica clock skew (Durable-Execution-State-and-HA §4). This
+/// host-clock helper is retained only for the sibling [`crate::quarantine`]
+/// store, whose timestamps are not compared against `db_now`.
 fn now_iso8601() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
@@ -1046,6 +1053,54 @@ mod tests {
         assert_eq!(
             owner.get(AH_OWNER_TAG).map(String::as_str),
             Some("deploy-xyz")
+        );
+    }
+
+    /// §4 DB-time discipline: `intend()` stamps `created_at` in **database
+    /// time** ([`crate::db_time::db_now`]), not the host clock, so the
+    /// reconciler's create-TTL check (which compares `created_at` against a
+    /// DB-time cutoff) cannot prematurely reap a fresh `creating` lease under
+    /// host/replica clock skew.
+    ///
+    /// We simulate the reconciler check directly: a fresh `creating` lease is
+    /// compared against the DB-time create-TTL cutoff `db_now - ttl`. Because
+    /// `created_at` was stamped in DB time, it is strictly newer than the
+    /// cutoff and the lease is NOT past-TTL — regardless of any skew between the
+    /// host clock and DB time (mirrors the M4 `lease_expiry_uses_db_time_not_
+    /// host_clock` pattern). A back-dated `created_at` (DB-time) is correctly
+    /// detected as past-TTL, proving the comparison is sound.
+    #[tokio::test]
+    async fn create_ttl_uses_db_time_not_host_clock() {
+        let db = fresh_db().await;
+        let store = LeaseStore::new(db.pool());
+        let lease_id = "lease-ttl-skew";
+        store
+            .intend(&intend_params(lease_id, LeaseKind::SessionInstance))
+            .await
+            .unwrap();
+
+        let created_at = store.get(lease_id).await.unwrap().unwrap().created_at;
+
+        // The reconciler's create-TTL cutoff in DB time: a lease is past-TTL
+        // when `created_at < db_now - create_ttl`. Compute it ON THE DATABASE so
+        // the comparison is host-clock independent.
+        let create_ttl_secs = 300;
+        let cutoff = crate::db_time::db_now_plus(db.pool(), -create_ttl_secs).await.unwrap();
+        // A freshly-stamped (DB-time) `created_at` is newer than the cutoff, so
+        // the lease is NOT past-TTL — even if the host wall clock is skewed.
+        assert!(
+            created_at >= cutoff,
+            "a fresh DB-time `created_at` ({created_at}) must NOT be past the DB-time create-TTL cutoff ({cutoff})"
+        );
+
+        // Now back-date the lease in DB time well past the TTL: the SAME DB-time
+        // comparison correctly flags it as past-TTL (the check itself is sound).
+        store.set_created_at_for_test(lease_id, -(create_ttl_secs + 60)).await.unwrap();
+        let aged = store.get(lease_id).await.unwrap().unwrap().created_at;
+        let cutoff2 = crate::db_time::db_now_plus(db.pool(), -create_ttl_secs).await.unwrap();
+        assert!(
+            aged < cutoff2,
+            "a back-dated (DB-time) `created_at` ({aged}) is correctly past the create-TTL cutoff ({cutoff2})"
         );
     }
 }

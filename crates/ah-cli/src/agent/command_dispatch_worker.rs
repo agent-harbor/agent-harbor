@@ -128,6 +128,7 @@ async fn dispatch_command(
                 ah_local_db::DEFAULT_MAX_ATTEMPTS,
                 RETRY_BACKOFF_SECS,
                 Some(r#"{"reason":"connection gone before dispatch"}"#),
+                gateway_node,
             )
             .await;
         return;
@@ -148,6 +149,7 @@ async fn dispatch_command(
                     ah_local_db::DEFAULT_MAX_ATTEMPTS,
                     RETRY_BACKOFF_SECS,
                     Some(r#"{"error":"unsupported command verb"}"#),
+                    gateway_node,
                 )
                 .await;
             return;
@@ -194,6 +196,7 @@ async fn dispatch_command(
                     ah_local_db::DEFAULT_MAX_ATTEMPTS,
                     RETRY_BACKOFF_SECS,
                     Some(r#"{"error":"stale_shard_epoch"}"#),
+                    gateway_node,
                 )
                 .await;
         }
@@ -213,6 +216,7 @@ async fn dispatch_command(
                     Some(
                         &serde_json::json!({"error": err.code, "message": err.message}).to_string(),
                     ),
+                    gateway_node,
                 )
                 .await;
             warn!(
@@ -237,7 +241,7 @@ async fn dispatch_command(
                 "message": message,
             })
             .to_string();
-            let _ = store.mark_outcome_unknown(&cmd.command_id, Some(&result)).await;
+            let _ = store.mark_outcome_unknown(&cmd.command_id, Some(&result), gateway_node).await;
             warn!(
                 command_id = %cmd.command_id,
                 "M5: command reported outcome_unknown by executor (non-idempotent crash window); surfaced upstream, not re-executed"
@@ -245,7 +249,7 @@ async fn dispatch_command(
         }
         Ok(resp) => {
             let result = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-            let _ = store.mark_succeeded(&cmd.command_id, Some(&result)).await;
+            let _ = store.mark_succeeded(&cmd.command_id, Some(&result), gateway_node).await;
             info!(command_id = %cmd.command_id, "M5: command succeeded");
         }
         Err(err) => {
@@ -263,6 +267,7 @@ async fn dispatch_command(
                     ah_local_db::DEFAULT_MAX_ATTEMPTS,
                     RETRY_BACKOFF_SECS,
                     Some(r#"{"reason":"transport error"}"#),
+                    gateway_node,
                 )
                 .await;
         }

@@ -176,6 +176,14 @@ pub enum CommandError {
     Db(#[from] sqlx::Error),
     #[error("no command with id {0:?}")]
     NotFound(String),
+    /// A claim-fenced result transition lost the fence: the command is no longer
+    /// `claimed`/`sent` under the caller's `claim_owner` (a peer reclaimed it
+    /// after the claim expired and re-claimed). The update mutated nothing — the
+    /// caller is the stale gateway and must treat this as a no-op, never an
+    /// error that clobbers the peer's in-flight state (§4 lost-update /
+    /// double-apply).
+    #[error("command {0:?} is not owned by the caller at state claimed/sent (claim fence lost)")]
+    NotOwner(String),
 }
 
 /// Result alias.
@@ -446,30 +454,63 @@ impl<'a> CommandStore<'a> {
 
     /// Mark a command `succeeded`, recording the JSON result and `completed_at`
     /// (DB time). Clears the claim.
+    ///
+    /// `gateway_node` is the `claim_owner` the gateway claimed the command
+    /// under. The transition is **fenced** on it: it applies only while the
+    /// command is still `claimed`/`sent` under that owner, so a slow gateway
+    /// whose claim already expired (and was reclaimed + re-claimed by a peer)
+    /// cannot clobber the peer's in-flight state — it gets
+    /// [`CommandError::NotOwner`] and is a no-op (§4).
     pub async fn mark_succeeded(
         &self,
         command_id: &str,
         result: Option<&str>,
+        gateway_node: &str,
     ) -> CommandResult<()> {
-        self.set_terminal(command_id, CommandState::Succeeded, result, None, true).await
+        self.set_terminal(
+            command_id,
+            CommandState::Succeeded,
+            result,
+            None,
+            true,
+            Some(gateway_node),
+        )
+        .await
     }
 
     /// Mark a command `outcome_unknown` — a non-idempotent command whose side
     /// effect may have happened (executor crashed in `started`). Surfaced
-    /// upstream; never auto-re-executed.
+    /// upstream; never auto-re-executed. Fenced on `claim_owner` (see
+    /// [`mark_succeeded`](Self::mark_succeeded)).
     pub async fn mark_outcome_unknown(
         &self,
         command_id: &str,
         result: Option<&str>,
+        gateway_node: &str,
     ) -> CommandResult<()> {
-        self.set_terminal(command_id, CommandState::OutcomeUnknown, result, None, true)
-            .await
+        self.set_terminal(
+            command_id,
+            CommandState::OutcomeUnknown,
+            result,
+            None,
+            true,
+            Some(gateway_node),
+        )
+        .await
     }
 
     /// Record a delivery failure (§4 "Poison/dead-letter"). A `Terminal`
-    /// `error_class`, or attempt-exhaustion (`attempt_count >= max_attempts`),
+    /// `error_class`, or attempt-exhaustion (`attempt_count + 1 >= max_attempts`),
     /// moves the command to `dead_letter` with an alert; a `Retryable` failure
     /// requeues it behind a DB-time backoff. Returns the resulting state.
+    ///
+    /// The dead-letter-vs-requeue decision and the write are a SINGLE conditional
+    /// `UPDATE` (no read-then-write race), **fenced** on `gateway_node` +
+    /// `state IN ('claimed','sent')`: a stale gateway whose claim was already
+    /// reclaimed cannot decide on a stale `attempt_count`, double-count an
+    /// attempt, or clobber the peer's state — it is a [`CommandError::NotOwner`]
+    /// no-op (§3/#4). The resulting state is read back from the row the fenced
+    /// UPDATE produced.
     pub async fn record_failure(
         &self,
         command_id: &str,
@@ -477,59 +518,73 @@ impl<'a> CommandStore<'a> {
         max_attempts: i64,
         backoff_secs: i64,
         result: Option<&str>,
+        gateway_node: &str,
     ) -> CommandResult<CommandState> {
         let now = db_now(self.pool).await?;
-        let attempt_sql = portable(
+        let next = add_secs_iso(&now, backoff_secs);
+        // ONE conditional UPDATE folds the dead-letter-vs-requeue decision (so a
+        // concurrent reclaim cannot make us act on a stale attempt_count) AND the
+        // claim-owner fence. A `Terminal` error always dead-letters; a retryable
+        // error dead-letters iff this attempt (attempt_count + 1, since
+        // attempt_count was bumped at claim time) reaches max_attempts, else it
+        // requeues behind the DB-time backoff. `completed_at` is set only on the
+        // terminal branch.
+        let terminal = matches!(error_class, ErrorClass::Terminal);
+        let sql = portable(
             self.pool,
-            "SELECT attempt_count FROM commands WHERE command_id = ?",
+            r#"
+            UPDATE commands SET
+                state = CASE
+                    WHEN ? OR attempt_count >= ? THEN 'dead_letter'
+                    ELSE 'queued' END,
+                next_attempt_at = CASE
+                    WHEN ? OR attempt_count >= ? THEN next_attempt_at
+                    ELSE ? END,
+                completed_at = CASE
+                    WHEN ? OR attempt_count >= ? THEN ?
+                    ELSE completed_at END,
+                claim_owner = NULL,
+                claim_deadline = NULL,
+                error_class = ?,
+                result = COALESCE(?, result)
+             WHERE command_id = ? AND claim_owner = ?
+               AND state IN ('claimed', 'sent')
+            "#,
         )
         .await?;
-        let attempt: i64 = sqlx::query(&attempt_sql)
+        let affected = sqlx::query(&sql)
+            .bind(terminal)
+            .bind(max_attempts)
+            .bind(terminal)
+            .bind(max_attempts)
+            .bind(&next)
+            .bind(terminal)
+            .bind(max_attempts)
+            .bind(&now)
+            .bind(error_class.as_str())
+            .bind(result)
             .bind(command_id)
-            .fetch_optional(self.pool)
+            .bind(gateway_node)
+            .execute(self.pool)
             .await?
-            .map(|r| r.try_get::<i64, _>("attempt_count"))
-            .transpose()?
+            .rows_affected();
+        if affected == 0 {
+            return Err(CommandError::NotOwner(command_id.to_string()));
+        }
+        // Read back the state the single UPDATE produced (dead_letter | queued).
+        let state = self
+            .state_of(command_id)
+            .await?
             .ok_or_else(|| CommandError::NotFound(command_id.to_string()))?;
-
-        let dead = matches!(error_class, ErrorClass::Terminal) || attempt >= max_attempts;
-        if dead {
-            self.set_terminal(
-                command_id,
-                CommandState::DeadLetter,
-                result,
-                Some(error_class),
-                true,
-            )
-            .await?;
+        if state == CommandState::DeadLetter {
             tracing::error!(
                 component = "command-store",
                 command_id = %command_id,
                 error_class = %error_class.as_str(),
-                attempt_count = attempt,
                 "M5 ALERT: command dead-lettered (terminal error_class or attempts exhausted); not retried"
             );
-            Ok(CommandState::DeadLetter)
-        } else {
-            let next = add_secs_iso(&now, backoff_secs);
-            let sql = portable(
-                self.pool,
-                r#"
-                UPDATE commands SET
-                    state = 'queued', next_attempt_at = ?, claim_owner = NULL,
-                    claim_deadline = NULL, error_class = ?
-                 WHERE command_id = ?
-                "#,
-            )
-            .await?;
-            sqlx::query(&sql)
-                .bind(&next)
-                .bind(error_class.as_str())
-                .bind(command_id)
-                .execute(self.pool)
-                .await?;
-            Ok(CommandState::Queued)
         }
+        Ok(state)
     }
 
     /// **Cancellation vs delivery (§4).** Cancel a `queued`/`claimed` command
@@ -624,10 +679,20 @@ impl<'a> CommandStore<'a> {
         result: Option<&str>,
         error_class: Option<ErrorClass>,
         clear_claim: bool,
+        owner: Option<&str>,
     ) -> CommandResult<()> {
         let now = db_now(self.pool).await?;
         let claim_clause = if clear_claim {
             ", claim_owner = NULL, claim_deadline = NULL"
+        } else {
+            ""
+        };
+        // When an owner is given, fence the transition on the claim: only the
+        // gateway that still holds the `claimed`/`sent` command may take it
+        // terminal, so a stale gateway's late mark cannot clobber a peer that
+        // reclaimed and re-claimed the command (§4 lost-update / double-apply).
+        let fence = if owner.is_some() {
+            " AND claim_owner = ? AND state IN ('claimed', 'sent')"
         } else {
             ""
         };
@@ -640,22 +705,27 @@ impl<'a> CommandStore<'a> {
                    result = COALESCE(?, result),
                    error_class = COALESCE(?, error_class),
                    completed_at = ?{claim_clause}
-             WHERE command_id = ?
+             WHERE command_id = ?{fence}
             "#
             ),
         )
         .await?;
-        let affected = sqlx::query(&sql)
+        let mut q = sqlx::query(&sql)
             .bind(state.as_str())
             .bind(result)
             .bind(error_class.map(|e| e.as_str()))
             .bind(&now)
-            .bind(command_id)
-            .execute(self.pool)
-            .await?
-            .rows_affected();
+            .bind(command_id);
+        if let Some(o) = owner {
+            q = q.bind(o);
+        }
+        let affected = q.execute(self.pool).await?.rows_affected();
         if affected == 0 {
-            return Err(CommandError::NotFound(command_id.to_string()));
+            return Err(if owner.is_some() {
+                CommandError::NotOwner(command_id.to_string())
+            } else {
+                CommandError::NotFound(command_id.to_string())
+            });
         }
         Ok(())
     }
@@ -845,7 +915,7 @@ mod tests {
         assert!(store.claim_next_for("g1", &["e1".into()], 60).await.unwrap().is_none());
 
         assert!(store.mark_sent("k1", "g1").await.unwrap());
-        store.mark_succeeded("k1", Some(r#"{"ok":true}"#)).await.unwrap();
+        store.mark_succeeded("k1", Some(r#"{"ok":true}"#), "g1").await.unwrap();
         assert_eq!(
             store.state_of("k1").await.unwrap(),
             Some(CommandState::Succeeded)
@@ -898,7 +968,14 @@ mod tests {
         store.enqueue(&cmd("t", "e1")).await.unwrap();
         store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
         let st = store
-            .record_failure("t", ErrorClass::Terminal, 5, 1, Some(r#"{"e":"bad"}"#))
+            .record_failure(
+                "t",
+                ErrorClass::Terminal,
+                5,
+                1,
+                Some(r#"{"e":"bad"}"#),
+                "g1",
+            )
             .await
             .unwrap();
         assert_eq!(st, CommandState::DeadLetter);
@@ -911,11 +988,17 @@ mod tests {
         store.enqueue(&cmd("r", "e1")).await.unwrap();
         // Attempt 1.
         store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
-        let st = store.record_failure("r", ErrorClass::Retryable, 2, 0, None).await.unwrap();
+        let st = store
+            .record_failure("r", ErrorClass::Retryable, 2, 0, None, "g1")
+            .await
+            .unwrap();
         assert_eq!(st, CommandState::Queued, "retryable requeues");
         // Attempt 2 reaches max_attempts → dead-letter.
         store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
-        let st = store.record_failure("r", ErrorClass::Retryable, 2, 0, None).await.unwrap();
+        let st = store
+            .record_failure("r", ErrorClass::Retryable, 2, 0, None, "g1")
+            .await
+            .unwrap();
         assert_eq!(
             st,
             CommandState::DeadLetter,
@@ -941,5 +1024,98 @@ mod tests {
             "a peer reclaims the dead gateway's expired claim"
         );
         assert_eq!(c.unwrap().attempt_count, 2, "attempt bumped on redelivery");
+    }
+
+    /// Fix #3: after a peer reclaims + re-claims an expired-claim command, the
+    /// original (stale) gateway's late `mark_succeeded` is fenced (NotOwner /
+    /// no-op) and the row reflects the PEER's state, never the loser's.
+    #[tokio::test]
+    async fn terminal_transition_is_claim_fenced() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("cf", "e1")).await.unwrap();
+        // Gateway A claims with an already-expired TTL (slow/dead gateway), sends.
+        store.claim_next_for("A", &["e1".into()], -10).await.unwrap().expect("A claims");
+        assert!(store.mark_sent("cf", "A").await.unwrap());
+        // Peer B reclaims the expired claim and re-claims it.
+        let b = store
+            .claim_next_for("B", &["e1".into()], 60)
+            .await
+            .unwrap()
+            .expect("B re-claims");
+        assert_eq!(b.command_id, "cf");
+
+        // A's late terminal write is fenced — it is the stale owner now.
+        let stale = store.mark_succeeded("cf", Some(r#"{"by":"A"}"#), "A").await;
+        assert!(
+            matches!(stale, Err(CommandError::NotOwner(_))),
+            "got {stale:?}"
+        );
+        assert_eq!(
+            store.state_of("cf").await.unwrap(),
+            Some(CommandState::Claimed)
+        );
+
+        // B's terminal write (it holds the live claim) applies.
+        store.mark_succeeded("cf", Some(r#"{"by":"B"}"#), "B").await.unwrap();
+        assert_eq!(
+            store.state_of("cf").await.unwrap(),
+            Some(CommandState::Succeeded)
+        );
+        assert_eq!(
+            store.result_of("cf").await.unwrap().as_deref(),
+            Some(r#"{"by":"B"}"#)
+        );
+    }
+
+    /// Fix #4: `record_failure` is fenced on the claim too — a stale gateway's
+    /// late failure cannot double-count an attempt or dead-letter the peer's
+    /// re-claimed command. The single conditional UPDATE dead-letters exactly
+    /// once when the (already-claimed) attempt reaches max.
+    #[tokio::test]
+    async fn record_failure_is_claim_fenced_and_atomic() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("rf", "e1")).await.unwrap();
+        // A claims with expired TTL; B reclaims + re-claims.
+        store.claim_next_for("A", &["e1".into()], -10).await.unwrap().expect("A claims");
+        let b = store
+            .claim_next_for("B", &["e1".into()], 60)
+            .await
+            .unwrap()
+            .expect("B re-claims");
+        assert_eq!(b.attempt_count, 2, "attempt bumped once per actual claim");
+
+        // A's stale failure is a fenced no-op (does NOT touch attempt/state).
+        let stale = store.record_failure("rf", ErrorClass::Retryable, 5, 0, None, "A").await;
+        assert!(
+            matches!(stale, Err(CommandError::NotOwner(_))),
+            "got {stale:?}"
+        );
+        assert_eq!(
+            store.attempt_count_of("rf").await.unwrap(),
+            Some(2),
+            "no double-count"
+        );
+        assert_eq!(
+            store.state_of("rf").await.unwrap(),
+            Some(CommandState::Claimed)
+        );
+
+        // B's failure with max_attempts=2 and the already-bumped attempt_count=2
+        // dead-letters exactly once via the single conditional UPDATE.
+        let st = store
+            .record_failure("rf", ErrorClass::Retryable, 2, 0, None, "B")
+            .await
+            .unwrap();
+        assert_eq!(
+            st,
+            CommandState::DeadLetter,
+            "attempts exhausted → dead-letter once"
+        );
+        assert_eq!(
+            store.state_of("rf").await.unwrap(),
+            Some(CommandState::DeadLetter)
+        );
     }
 }

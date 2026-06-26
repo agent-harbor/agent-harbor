@@ -163,6 +163,13 @@ pub enum OpError {
     Db(#[from] sqlx::Error),
     #[error("no operation with id {0:?}")]
     NotFound(String),
+    /// A claim-fenced terminal/requeue transition lost the fence: the op is no
+    /// longer `running` under the caller's `claim_owner` (a peer reclaimed it
+    /// after the claim expired and re-claimed). The update mutated nothing — the
+    /// caller is the stale owner and must treat this as a no-op, never an error
+    /// that clobbers the peer's in-flight state (§4 lost-update/double-apply).
+    #[error("operation {0:?} is not owned by the caller at state=running (claim fence lost)")]
+    NotOwner(String),
 }
 
 /// Result alias for operations-store calls.
@@ -317,6 +324,13 @@ impl<'a> OperationsStore<'a> {
         // the fair ordering. Computed in DB time so it is host-clock independent.
         let starve_cutoff = db_now_plus(self.pool, -antistarve_secs()).await?;
 
+        // Reclaim ops whose worker claim has expired (a dead/crashed worker):
+        // flip them back to `queued` so this (or any) worker can re-claim them.
+        // Without this an op a crashed worker took stays `running` forever (its
+        // `creating` lease wedged with it). Mirrors `commands.rs::
+        // reclaim_expired_claims` + its call at the top of `claim_next_for`.
+        self.reclaim_expired_claims(&now).await?;
+
         if backend_is_postgres(self.pool).await? {
             {
                 // Leaderless claim with weighted-fair + anti-starvation ordering.
@@ -426,13 +440,55 @@ impl<'a> OperationsStore<'a> {
         }
     }
 
+    /// Reclaim ops whose worker claim has expired in DB time (a dead/crashed
+    /// worker): flip `running` rows whose `claim_deadline` is in the past back
+    /// to `queued` and clear the claim columns, so a peer can re-claim and
+    /// re-run them. The stable provider idempotency token makes a duplicate
+    /// provider call from the re-run a no-op, so redelivery is safe.
+    ///
+    /// `attempt` is NOT bumped here — the subsequent re-claim in
+    /// [`claim_next`](Self::claim_next) bumps it, exactly once per actual claim,
+    /// so the attempt count still tracks delivery attempts.
+    ///
+    /// This is the operations analogue of
+    /// [`crate::commands::CommandStore::reclaim_expired_claims`]; it is called
+    /// at the top of `claim_next` so a crashed worker's op never wedges in
+    /// `running` (with its `creating` lease) forever. Returns the count.
+    pub async fn reclaim_expired_claims(&self, now: &str) -> OpResult<u64> {
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE operations
+               SET state = 'queued', claim_owner = NULL,
+                   claim_deadline = NULL, updated_at = ?
+             WHERE state = 'running'
+               AND claim_deadline IS NOT NULL AND claim_deadline < ?
+            "#,
+        )
+        .await?;
+        let affected =
+            sqlx::query(&sql).bind(now).bind(now).execute(self.pool).await?.rows_affected();
+        Ok(affected)
+    }
+
     /// Mark a claimed op `succeeded`, recording the provider handle (vm id /
     /// resource uri) and an optional JSON result.
+    ///
+    /// `owner` is the `claim_owner` the worker claimed the op under. When
+    /// `Some`, the terminal transition is **fenced**: it applies only while the
+    /// op is still `running` under that owner, so a stale owner whose claim
+    /// already expired (and was reclaimed + re-claimed by a peer) cannot clobber
+    /// the peer's in-flight state — it gets [`OpError::NotOwner`] and is a no-op
+    /// (§4). The worker passes `Some(worker_node)`; callers resolving an op they
+    /// did NOT claim through the worker (e.g. the reconciler adopting an
+    /// `uncertain` op, or the safety controller reflecting an already-performed
+    /// effect) pass `None` for the unfenced transition.
     pub async fn mark_succeeded(
         &self,
         operation_id: &str,
         provider_handle: Option<&str>,
         result: Option<&str>,
+        owner: Option<&str>,
     ) -> OpResult<()> {
         let now = db_now(self.pool).await?;
         self.set_terminal(
@@ -441,48 +497,81 @@ impl<'a> OperationsStore<'a> {
             provider_handle,
             result,
             &now,
+            owner,
         )
         .await
     }
 
     /// Mark a claimed op [`OpState::Uncertain`] — an ambiguous timeout where
     /// the provider call may or may not have taken effect. The reconciler
-    /// resolves it (adopt-by-tag), NEVER a blind re-create.
-    pub async fn mark_uncertain(&self, operation_id: &str, result: Option<&str>) -> OpResult<()> {
+    /// resolves it (adopt-by-tag), NEVER a blind re-create. `owner` fences the
+    /// transition on `claim_owner` (see [`mark_succeeded`](Self::mark_succeeded)).
+    pub async fn mark_uncertain(
+        &self,
+        operation_id: &str,
+        result: Option<&str>,
+        owner: Option<&str>,
+    ) -> OpResult<()> {
         let now = db_now(self.pool).await?;
-        self.set_terminal(operation_id, OpState::Uncertain, None, result, &now).await
+        self.set_terminal(operation_id, OpState::Uncertain, None, result, &now, owner)
+            .await
     }
 
     /// Mark a claimed op `failed` (a terminal provider rejection / fence).
-    pub async fn mark_failed(&self, operation_id: &str, result: Option<&str>) -> OpResult<()> {
+    /// `owner` fences the transition on `claim_owner` (see
+    /// [`mark_succeeded`](Self::mark_succeeded)).
+    pub async fn mark_failed(
+        &self,
+        operation_id: &str,
+        result: Option<&str>,
+        owner: Option<&str>,
+    ) -> OpResult<()> {
         let now = db_now(self.pool).await?;
-        self.set_terminal(operation_id, OpState::Failed, None, result, &now).await
+        self.set_terminal(operation_id, OpState::Failed, None, result, &now, owner)
+            .await
     }
 
     /// Requeue a `running` op for a later retry (transient failure), gating it
-    /// behind `next_attempt_at = db_now + backoff_secs`.
-    pub async fn requeue(&self, operation_id: &str, backoff_secs: i64) -> OpResult<()> {
+    /// behind `next_attempt_at = db_now + backoff_secs`. `owner` fences the
+    /// transition on `claim_owner` + `state='running'` (see
+    /// [`mark_succeeded`](Self::mark_succeeded)): a stale owner's late requeue is
+    /// a [`OpError::NotOwner`] no-op rather than re-queueing the peer's claim.
+    pub async fn requeue(
+        &self,
+        operation_id: &str,
+        backoff_secs: i64,
+        owner: Option<&str>,
+    ) -> OpResult<()> {
         let now = db_now(self.pool).await?;
         let next = db_now_plus(self.pool, backoff_secs).await?;
+        let fence = if owner.is_some() {
+            " AND claim_owner = ? AND state = 'running'"
+        } else {
+            ""
+        };
         let sql = portable(
             self.pool,
-            r#"
+            &format!(
+                r#"
             UPDATE operations
                SET state = 'queued', next_attempt_at = ?, claim_owner = NULL,
                    claim_deadline = NULL, updated_at = ?
-             WHERE operation_id = ?
-            "#,
+             WHERE operation_id = ?{fence}
+            "#
+            ),
         )
         .await?;
-        let affected = sqlx::query(&sql)
-            .bind(&next)
-            .bind(&now)
-            .bind(operation_id)
-            .execute(self.pool)
-            .await?
-            .rows_affected();
+        let mut q = sqlx::query(&sql).bind(&next).bind(&now).bind(operation_id);
+        if let Some(o) = owner {
+            q = q.bind(o);
+        }
+        let affected = q.execute(self.pool).await?.rows_affected();
         if affected == 0 {
-            return Err(OpError::NotFound(operation_id.to_string()));
+            return Err(if owner.is_some() {
+                OpError::NotOwner(operation_id.to_string())
+            } else {
+                OpError::NotFound(operation_id.to_string())
+            });
         }
         Ok(())
     }
@@ -494,31 +583,48 @@ impl<'a> OperationsStore<'a> {
         provider_handle: Option<&str>,
         result: Option<&str>,
         now: &str,
+        owner: Option<&str>,
     ) -> OpResult<()> {
+        // When an owner is given, fence the transition on the claim: only the
+        // worker that still holds the `running` claim may take the op terminal,
+        // so a stale owner's late mark cannot clobber a peer that reclaimed and
+        // re-claimed the op (§4 lost-update / double-apply).
+        let fence = if owner.is_some() {
+            " AND claim_owner = ? AND state = 'running'"
+        } else {
+            ""
+        };
         let sql = portable(
             self.pool,
-            r#"
+            &format!(
+                r#"
             UPDATE operations
                SET state = ?,
                    provider_handle = COALESCE(?, provider_handle),
                    result = COALESCE(?, result),
                    claim_owner = NULL, claim_deadline = NULL,
                    updated_at = ?
-             WHERE operation_id = ?
-            "#,
+             WHERE operation_id = ?{fence}
+            "#
+            ),
         )
         .await?;
-        let affected = sqlx::query(&sql)
+        let mut q = sqlx::query(&sql)
             .bind(state.as_str())
             .bind(provider_handle)
             .bind(result)
             .bind(now)
-            .bind(operation_id)
-            .execute(self.pool)
-            .await?
-            .rows_affected();
+            .bind(operation_id);
+        if let Some(o) = owner {
+            q = q.bind(o);
+        }
+        let affected = q.execute(self.pool).await?.rows_affected();
         if affected == 0 {
-            return Err(OpError::NotFound(operation_id.to_string()));
+            return Err(if owner.is_some() {
+                OpError::NotOwner(operation_id.to_string())
+            } else {
+                OpError::NotFound(operation_id.to_string())
+            });
         }
         Ok(())
     }
@@ -681,7 +787,7 @@ mod tests {
         // No second claim while running.
         assert!(store.claim_next("worker", 60).await.unwrap().is_none());
 
-        store.mark_succeeded("op-1", Some("vm-1"), None).await.unwrap();
+        store.mark_succeeded("op-1", Some("vm-1"), None, Some("worker")).await.unwrap();
         assert_eq!(
             store.state_of("op-1").await.unwrap(),
             Some(OpState::Succeeded)
@@ -706,9 +812,120 @@ mod tests {
             .await
             .unwrap();
         store.claim_next("w", 60).await.unwrap().unwrap();
-        store.mark_uncertain("op-u", None).await.unwrap();
+        store.mark_uncertain("op-u", None, Some("w")).await.unwrap();
         let uncertain = store.list_uncertain().await.unwrap();
         assert_eq!(uncertain.len(), 1);
         assert_eq!(uncertain[0].operation_id, "op-u");
+    }
+
+    /// Fix #2: a crashed worker's `running` op (its claim expired in DB time) is
+    /// reclaimed back to `queued` at the top of the next `claim_next`, then a
+    /// fresh claim from a peer succeeds — the op never wedges in `running`.
+    #[tokio::test]
+    async fn expired_claim_is_reclaimed() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = OperationsStore::new(db.pool());
+        store
+            .enqueue(&EnqueueOp {
+                identity: ident("op-stuck"),
+                lease_id: Some("lease-stuck".to_string()),
+                op_type: "create".to_string(),
+                payload: None,
+            })
+            .await
+            .unwrap();
+        // A worker claims it with a negative TTL so the claim is already expired
+        // in DB time (modelling a crash right after the claim).
+        let first = store.claim_next("worker-dead", -10).await.unwrap().expect("claim");
+        assert_eq!(first.operation_id, "op-stuck");
+        assert_eq!(
+            store.state_of("op-stuck").await.unwrap(),
+            Some(OpState::Running)
+        );
+
+        // A peer's claim pass first reclaims the expired claim, then takes it.
+        let second = store.claim_next("worker-new", 60).await.unwrap();
+        assert!(
+            second.is_some(),
+            "a peer reclaims the dead worker's expired-claim op"
+        );
+        let second = second.unwrap();
+        assert_eq!(second.operation_id, "op-stuck");
+        // The reclaim does not bump attempt; only the two real claims do.
+        assert_eq!(second.attempt, 2, "attempt bumped once per actual claim");
+        assert_eq!(
+            store.state_of("op-stuck").await.unwrap(),
+            Some(OpState::Running)
+        );
+    }
+
+    /// Fix #3: the terminal transition is fenced on `claim_owner` + state. After
+    /// a peer reclaims + re-claims an expired-claim op, the original (stale)
+    /// worker's late `mark_succeeded` is a no-op (NotOwner) and the row reflects
+    /// the PEER's terminal write, never the loser's.
+    #[tokio::test]
+    async fn terminal_transition_is_claim_fenced() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = OperationsStore::new(db.pool());
+        store
+            .enqueue(&EnqueueOp {
+                identity: ident("op-fence"),
+                lease_id: Some("lease-fence".to_string()),
+                op_type: "create".to_string(),
+                payload: None,
+            })
+            .await
+            .unwrap();
+        // Worker A claims with an already-expired TTL (a dead/slow worker).
+        store.claim_next("A", -10).await.unwrap().expect("A claims");
+        // A peer (B) reclaims the expired claim and re-claims it.
+        let b = store.claim_next("B", 60).await.unwrap().expect("B re-claims");
+        assert_eq!(b.operation_id, "op-fence");
+
+        // A's late terminal write is fenced — it is the stale owner now.
+        let stale = store.mark_succeeded("op-fence", Some("vm-A"), None, Some("A")).await;
+        assert!(matches!(stale, Err(OpError::NotOwner(_))), "got {stale:?}");
+        assert_eq!(
+            store.state_of("op-fence").await.unwrap(),
+            Some(OpState::Running),
+            "the stale owner's mark did not move the op"
+        );
+
+        // B's terminal write (it holds the live claim) applies.
+        store.mark_succeeded("op-fence", Some("vm-B"), None, Some("B")).await.unwrap();
+        assert_eq!(
+            store.state_of("op-fence").await.unwrap(),
+            Some(OpState::Succeeded)
+        );
+        assert_eq!(
+            store.provider_handle_of("op-fence").await.unwrap().as_deref(),
+            Some("vm-B")
+        );
+    }
+
+    /// The unfenced (owner = `None`) path keeps working for the reconciler /
+    /// safety-controller callers that legitimately resolve an op they did not
+    /// claim through the worker (e.g. an `uncertain` op, or a freshly-enqueued
+    /// `queued` op) — they are NOT fenced on `state='running'`.
+    #[tokio::test]
+    async fn unfenced_terminal_resolves_non_running_op() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = OperationsStore::new(db.pool());
+        store
+            .enqueue(&EnqueueOp {
+                identity: ident("op-unf"),
+                lease_id: Some("lease-unf".to_string()),
+                op_type: "delete".to_string(),
+                payload: None,
+            })
+            .await
+            .unwrap();
+        // Never claimed → still `queued`. The unfenced mark resolves it (the
+        // safety-controller import path enqueues then immediately marks).
+        store.mark_succeeded("op-unf", None, None, None).await.unwrap();
+        assert_eq!(
+            store.state_of("op-unf").await.unwrap(),
+            Some(OpState::Succeeded)
+        );
     }
 }

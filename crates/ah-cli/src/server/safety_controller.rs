@@ -804,14 +804,21 @@ impl SafetyController {
         // otherwise (the reconciler then resolves the lease).
         let succeeded = rec.result.as_ref().map(|res| res.provider_succeeded).unwrap_or(false);
         let handle = rec.result.as_ref().and_then(|res| res.provider_handle.clone());
+        // Unfenced (owner = None): this import path enqueues the op then
+        // immediately reflects the already-performed effect; the op is `queued`
+        // (never worker-claimed), so the claim-owner fence must NOT apply.
         if succeeded {
-            ops.mark_succeeded(&rec.action_id, handle.as_deref(), None)
+            ops.mark_succeeded(&rec.action_id, handle.as_deref(), None, None)
                 .await
                 .map_err(|e| SafetyError::Provider(format!("ledger import succeed: {e}")))?;
         } else {
-            ops.mark_failed(&rec.action_id, Some(r#"{"source":"safety_action_store"}"#))
-                .await
-                .map_err(|e| SafetyError::Provider(format!("ledger import fail: {e}")))?;
+            ops.mark_failed(
+                &rec.action_id,
+                Some(r#"{"source":"safety_action_store"}"#),
+                None,
+            )
+            .await
+            .map_err(|e| SafetyError::Provider(format!("ledger import fail: {e}")))?;
         }
 
         // Drive the lease's desired state toward terminated/stopped so the

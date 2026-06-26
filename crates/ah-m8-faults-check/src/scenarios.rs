@@ -151,7 +151,12 @@ pub async fn ha_gates_run_on_postgres_not_sqlite(url: &str) -> anyhow::Result<()
             break;
         };
         let this = claimed.operation_id.clone();
-        ops.mark_failed(&this, Some("{\"gate\":\"pg-only\"}")).await?;
+        ops.mark_failed(
+            &this,
+            Some("{\"gate\":\"pg-only\"}"),
+            Some("pg-gate-worker"),
+        )
+        .await?;
         if this == op_id {
             claimed_mine = true;
             break;
@@ -333,7 +338,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
 
         // A redundant worker re-run (a recovered owner / racing replica) is a
         // provider NO-OP via the idempotency token: still exactly one instance.
-        ops.requeue(&op_id, 0).await.ok(); // make the op claimable again
+        ops.requeue(&op_id, 0, None).await.ok(); // make the op claimable again (unfenced)
         let _ = drain_once(&pool, &orch, "worker-2", DEPLOYMENT).await;
         anyhow::ensure!(
             cloud.live_count() == 1 && cloud.create_count() == 1,
@@ -523,7 +528,7 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
 
     // The command is resolved on the queue exactly once (no double-action), with
     // the gateway now owned by the peer and no leaked claims.
-    store.mark_succeeded(&command, Some("{\"exit\":0}")).await?;
+    store.mark_succeeded(&command, Some("{\"exit\":0}"), "gw-2").await?;
     let g = gw.get(CELL, &executor).await?.expect("gateway row");
     anyhow::ensure!(
         g.owner_node.as_deref() == Some("gw-2"),
@@ -867,7 +872,7 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
         "the same in-flight command resumes"
     );
     store.mark_sent(&claimed.command_id, "fo-node").await?;
-    store.mark_succeeded(&command, Some("{\"exit\":0}")).await?;
+    store.mark_succeeded(&command, Some("{\"exit\":0}"), "fo-node").await?;
     anyhow::ensure!(
         store.state_of(&command).await? == Some(CommandState::Succeeded),
         "the resumed command completes exactly once"
@@ -1263,7 +1268,12 @@ pub async fn capacity_envelope_slos_measured_under_load(url: &str) -> anyhow::Re
         let dt = t.elapsed();
         if let Some(op) = c {
             latencies.push(dt);
-            ops.mark_failed(&op.operation_id, Some("{\"drained\":true}")).await?;
+            ops.mark_failed(
+                &op.operation_id,
+                Some("{\"drained\":true}"),
+                Some("cap-worker"),
+            )
+            .await?;
             claimed_count += 1;
         } else {
             break;
@@ -1351,7 +1361,7 @@ pub async fn capacity_envelope_slos_measured_under_load(url: &str) -> anyhow::Re
     );
     // Release the in-flight ops.
     for op_id in claimed_ops {
-        ops.mark_failed(&op_id, Some("{}")).await?;
+        ops.mark_failed(&op_id, Some("{}"), Some("fair-worker")).await?;
     }
 
     // ---- Dimension 4: event-backlog recovery. Append a backlog of events,

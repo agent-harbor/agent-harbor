@@ -104,7 +104,7 @@ pub async fn drain_once_budgeted(
                 break;
             }
         };
-        process_op(pool, orchestrators, &claimed, deployment_id).await;
+        process_op(pool, orchestrators, &claimed, deployment_id, worker_node).await;
         processed += 1;
     }
     processed
@@ -117,6 +117,7 @@ async fn process_op(
     orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
     op: &ClaimedOp,
     deployment_id: &str,
+    worker_node: &str,
 ) {
     let ops = OperationsStore::new(pool);
     let shards = ShardStore::new(pool);
@@ -135,25 +136,33 @@ async fn process_op(
                 "M4: fencing stale-owner operation (op epoch != current shard epoch); not touching provider"
             );
             let _ = ops
-                .mark_failed(&op.operation_id, Some(r#"{"fenced":"stale shard epoch"}"#))
+                .mark_failed(
+                    &op.operation_id,
+                    Some(r#"{"fenced":"stale shard epoch"}"#),
+                    Some(worker_node),
+                )
                 .await;
             return;
         }
         Ok(_) => { /* current (or no shard row → unfenced single-node) */ }
         Err(e) => {
             warn!(operation_id = %op.operation_id, error = %e, "M4: shard epoch lookup failed; requeueing op");
-            let _ = ops.requeue(&op.operation_id, 5).await;
+            let _ = ops.requeue(&op.operation_id, 5, Some(worker_node)).await;
             return;
         }
     }
 
     match op.op_type.as_str() {
-        "create" => process_create(pool, orchestrators, op, deployment_id).await,
-        "delete" => process_delete(pool, orchestrators, op).await,
+        "create" => process_create(pool, orchestrators, op, deployment_id, worker_node).await,
+        "delete" => process_delete(pool, orchestrators, op, worker_node).await,
         other => {
             warn!(operation_id = %op.operation_id, op_type = %other, "M4: unsupported op_type; failing op");
             let _ = ops
-                .mark_failed(&op.operation_id, Some(r#"{"error":"unsupported op_type"}"#))
+                .mark_failed(
+                    &op.operation_id,
+                    Some(r#"{"error":"unsupported op_type"}"#),
+                    Some(worker_node),
+                )
                 .await;
         }
     }
@@ -164,6 +173,7 @@ async fn process_create(
     orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
     op: &ClaimedOp,
     deployment_id: &str,
+    worker_node: &str,
 ) {
     let ops = OperationsStore::new(pool);
     let store = LeaseStore::new(pool);
@@ -173,17 +183,24 @@ async fn process_create(
             .mark_failed(
                 &op.operation_id,
                 Some(r#"{"error":"create op has no lease_id"}"#),
+                Some(worker_node),
             )
             .await;
         return;
     };
     let Ok(Some(lease)) = store.get(&lease_id).await else {
-        let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"lease not found"}"#)).await;
+        let _ = ops
+            .mark_failed(
+                &op.operation_id,
+                Some(r#"{"error":"lease not found"}"#),
+                Some(worker_node),
+            )
+            .await;
         return;
     };
     let Some(adapter) = orchestrators.get(&lease.orchestrator).cloned() else {
         warn!(operation_id = %op.operation_id, orchestrator = %lease.orchestrator, "M4: no adapter for orchestrator; requeueing");
-        let _ = ops.requeue(&op.operation_id, 30).await;
+        let _ = ops.requeue(&op.operation_id, 30, Some(worker_node)).await;
         return;
     };
 
@@ -248,7 +265,9 @@ async fn process_create(
     match outcome {
         CreateOutcome::Created(vm_id) => {
             let _ = store.record_substrate_id(&lease_id, Some(&vm_id), None).await;
-            let _ = ops.mark_succeeded(&op.operation_id, Some(&vm_id), None).await;
+            let _ = ops
+                .mark_succeeded(&op.operation_id, Some(&vm_id), None, Some(worker_node))
+                .await;
             info!(
                 operation_id = %op.operation_id,
                 lease_id = %lease_id,
@@ -267,12 +286,19 @@ async fn process_create(
                 .mark_uncertain(
                     &op.operation_id,
                     Some(r#"{"reason":"ambiguous create timeout"}"#),
+                    Some(worker_node),
                 )
                 .await;
         }
         CreateOutcome::Failed(msg) => {
             warn!(operation_id = %op.operation_id, lease_id = %lease_id, error = %msg, "M4: create op failed");
-            let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"create failed"}"#)).await;
+            let _ = ops
+                .mark_failed(
+                    &op.operation_id,
+                    Some(r#"{"error":"create failed"}"#),
+                    Some(worker_node),
+                )
+                .await;
             let _ = store.mark_failed(&lease_id).await;
         }
     }
@@ -282,6 +308,7 @@ async fn process_delete(
     pool: &AnyPool,
     orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
     op: &ClaimedOp,
+    worker_node: &str,
 ) {
     let ops = OperationsStore::new(pool);
     let store = LeaseStore::new(pool);
@@ -290,22 +317,29 @@ async fn process_delete(
             .mark_failed(
                 &op.operation_id,
                 Some(r#"{"error":"delete op has no lease_id"}"#),
+                Some(worker_node),
             )
             .await;
         return;
     };
     let Ok(Some(lease)) = store.get(&lease_id).await else {
-        let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"lease not found"}"#)).await;
+        let _ = ops
+            .mark_failed(
+                &op.operation_id,
+                Some(r#"{"error":"lease not found"}"#),
+                Some(worker_node),
+            )
+            .await;
         return;
     };
     let Some(adapter) = orchestrators.get(&lease.orchestrator).cloned() else {
-        let _ = ops.requeue(&op.operation_id, 30).await;
+        let _ = ops.requeue(&op.operation_id, 30, Some(worker_node)).await;
         return;
     };
     let vm_id = lease.vm_id.clone().unwrap_or_default();
     if vm_id.is_empty() {
         // Nothing to delete on the substrate; the reconciler resolves by tag.
-        let _ = ops.mark_succeeded(&op.operation_id, None, None).await;
+        let _ = ops.mark_succeeded(&op.operation_id, None, None, Some(worker_node)).await;
         return;
     }
     let adapter_for_blocking = adapter.clone();
@@ -325,22 +359,25 @@ async fn process_delete(
     match confirmed {
         Ok(true) => {
             let _ = store.mark_terminated(&lease_id, true).await;
-            let _ = ops.mark_succeeded(&op.operation_id, Some(&vm_id), None).await;
+            let _ = ops
+                .mark_succeeded(&op.operation_id, Some(&vm_id), None, Some(worker_node))
+                .await;
         }
         Ok(false) => {
             // Not confirmed gone — leave the lease non-terminal, requeue.
-            let _ = ops.requeue(&op.operation_id, 15).await;
+            let _ = ops.requeue(&op.operation_id, 15, Some(worker_node)).await;
         }
         Err(VmError::StateUnknown(_)) => {
             let _ = ops
                 .mark_uncertain(
                     &op.operation_id,
                     Some(r#"{"reason":"ambiguous delete timeout"}"#),
+                    Some(worker_node),
                 )
                 .await;
         }
         Err(_) => {
-            let _ = ops.requeue(&op.operation_id, 15).await;
+            let _ = ops.requeue(&op.operation_id, 15, Some(worker_node)).await;
         }
     }
 }

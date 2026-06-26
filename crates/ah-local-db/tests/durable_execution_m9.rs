@@ -160,7 +160,7 @@ async fn populate_org_in_cell(
     })
     .await
     .unwrap();
-    ops.mark_uncertain(&op_id, Some(r#"{"in_flight":true}"#)).await.unwrap();
+    ops.mark_uncertain(&op_id, Some(r#"{"in_flight":true}"#), None).await.unwrap();
 
     // M5: an in-flight command in this cell.
     let commands = CommandStore::new(pool);

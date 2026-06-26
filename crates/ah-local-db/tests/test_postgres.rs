@@ -520,9 +520,14 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     assert_eq!(ops.state_of(&op_id).await.unwrap(), Some(OpState::Queued));
     let claimed_op = ops.claim_next(&node_a, 60).await.unwrap().expect("claim op");
     assert_eq!(claimed_op.operation_id, op_id);
-    ops.mark_succeeded(&op_id, Some("vm-pg-1"), Some(r#"{"ok":true}"#))
-        .await
-        .unwrap();
+    ops.mark_succeeded(
+        &op_id,
+        Some("vm-pg-1"),
+        Some(r#"{"ok":true}"#),
+        Some(&node_a),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         ops.state_of(&op_id).await.unwrap(),
         Some(OpState::Succeeded)
@@ -578,7 +583,10 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
         .expect("claim command via PG IN-list");
     assert_eq!(claimed_cmd.command_id, cmd_id);
     assert!(commands.mark_sent(&cmd_id, &node_a).await.unwrap());
-    commands.mark_succeeded(&cmd_id, Some(r#"{"done":true}"#)).await.unwrap();
+    commands
+        .mark_succeeded(&cmd_id, Some(r#"{"done":true}"#), &node_a)
+        .await
+        .unwrap();
     assert_eq!(
         commands.state_of(&cmd_id).await.unwrap(),
         Some(CommandState::Succeeded)
@@ -628,6 +636,81 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     assert!(members.is_member("tenant-pg", &team, &uid).await.unwrap());
     members.revoke_member_for_test(&team, &uid).await.unwrap();
     assert!(!members.is_member("tenant-pg", &team, &uid).await.unwrap());
+
+    db.close().await;
+}
+
+/// **Regression guard for the M3 quarantine placeholder-dialect defect (Fix #1).**
+///
+/// `quarantine.rs` previously issued its SQL with raw `?` placeholders and never
+/// routed through `dialect::portable`, so `record_seen`/`get`/`mark_alerted`/
+/// `mark_deleted` threw `syntax error at or near "?"` on PostgreSQL — the M3
+/// unknown-resource-quarantine SAFETY path was dead on the hosted Postgres
+/// fleet. This drives the full quarantine flow against REAL Postgres so the
+/// defect cannot regress silently. (The SQLite path is covered by the M3
+/// reconciler suite.)
+#[tokio::test]
+async fn quarantine_store_roundtrip_on_real_postgres() {
+    use ah_local_db::{ObservedUnknown, QuarantineStore};
+
+    skip_if_no_postgres!();
+    let Some(db) = open_durable_ha_pg().await else {
+        return;
+    };
+    let pool = db.pool();
+    let store = QuarantineStore::new(pool);
+
+    // Per-run-unique identity so reruns against the reused container do not
+    // collide on the (orchestrator, vm_id) primary key.
+    let orchestrator = format!("aws-ec2-{}", uniq());
+    let vm_id = format!("vm-q-{}", uniq());
+    let obs = ObservedUnknown {
+        orchestrator: orchestrator.clone(),
+        vm_id: vm_id.clone(),
+        owner: "deploy-pg".to_string(),
+        lease_id: None,
+        cloud_resource_uri: Some("arn:vm-q".to_string()),
+        session_group_id: None,
+    };
+
+    // record_seen: the INSERT-or-bump multi-bind statement that failed on PG.
+    let scan1 = format!("2026-06-26T00:00:00.000Z-{}", uniq());
+    let rec = store
+        .record_seen(&obs, &scan1)
+        .await
+        .expect("M3 quarantine record_seen must succeed on Postgres (?->$n fix)");
+    assert_eq!(rec.scan_count, 1, "first sight counts once");
+
+    // A repeat within the SAME scan does NOT double-count (gated on last_seen_at).
+    let same = store.record_seen(&obs, &scan1).await.expect("repeat same-scan record_seen");
+    assert_eq!(same.scan_count, 1, "same-scan repeat does not bump");
+
+    // A DISTINCT scan bumps the count.
+    let scan2 = format!("2026-06-26T00:05:00.000Z-{}", uniq());
+    let bumped = store.record_seen(&obs, &scan2).await.expect("distinct-scan record_seen");
+    assert_eq!(bumped.scan_count, 2, "a distinct scan bumps scan_count");
+
+    // get: the SELECT with `?` placeholders.
+    let got = store
+        .get(&orchestrator, &vm_id)
+        .await
+        .expect("quarantine get must succeed on Postgres")
+        .expect("the row exists");
+    assert_eq!(got.scan_count, 2);
+    assert!(got.alerted_at.is_none() && got.deleted_at.is_none());
+
+    // mark_alerted / mark_deleted: the UPDATE statements with `?` placeholders.
+    store
+        .mark_alerted(&orchestrator, &vm_id)
+        .await
+        .expect("mark_alerted on Postgres");
+    store
+        .mark_deleted(&orchestrator, &vm_id)
+        .await
+        .expect("mark_deleted on Postgres");
+    let after = store.get(&orchestrator, &vm_id).await.unwrap().unwrap();
+    assert!(after.alerted_at.is_some(), "alert timestamp recorded");
+    assert!(after.deleted_at.is_some(), "delete timestamp recorded");
 
     db.close().await;
 }

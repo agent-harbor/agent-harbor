@@ -23,8 +23,8 @@
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::db_now;
-use crate::dialect::portable;
+use crate::db_time::{conn_is_postgres, db_now};
+use crate::dialect::{portable, portable_conn};
 
 /// A durable session event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +131,120 @@ impl<'a> SessionEventStore<'a> {
             .execute(self.pool)
             .await?;
         Ok(next)
+    }
+
+    /// **Atomic epoch-fenced append (M11, §4 "no double write across cutover").**
+    ///
+    /// Append an event guarded by the shard epoch in a SINGLE transaction, so the
+    /// fence (read of `shards.epoch` for `(cell_id, shard_id)`) and the durable
+    /// append commit together. This closes the read-then-append TOCTOU that let a
+    /// dead owner at epoch `e` and a fresh peer at `e+1` BOTH append across an
+    /// actor cutover: the epoch read and the insert can no longer be split by a
+    /// concurrent `ShardStore::claim` epoch bump.
+    ///
+    /// Returns:
+    /// - `Ok(Some(seq))` — the shard is at `expected_epoch` (or has no `shards`
+    ///   row — the unfenced single-node case, exactly as the M4 operations worker
+    ///   treats it); the event was appended at the returned monotonic per-session
+    ///   `seq`.
+    /// - `Ok(None)` — **fenced**: a `shards` row exists and its live epoch is not
+    ///   `expected_epoch`, so the caller no longer owns the shard; NOTHING was
+    ///   appended. The caller surfaces this as `Fenced`.
+    ///
+    /// On PostgreSQL the in-tx `SELECT … FOR UPDATE` on the `shards` row makes a
+    /// concurrent claim's epoch-bump `UPDATE` serialize against this append, so
+    /// the two cannot interleave. On SQLite the single-writer serialization gives
+    /// the same atomicity without the row lock.
+    pub async fn append_fenced(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        expected_epoch: i64,
+        session_id: &str,
+        kind: &str,
+        payload: Option<&str>,
+    ) -> SessionEventResult<Option<i64>> {
+        let now = db_now(self.pool).await?;
+        // Bounded retry on a PK collision (two replicas racing the same next seq),
+        // mirroring `append`. Each attempt is ONE atomic fence+append tx. The
+        // final attempt (`last`) propagates the real insert error instead of
+        // swallowing it as a retry.
+        const ATTEMPTS: usize = 16;
+        for attempt in 0..ATTEMPTS {
+            let last = attempt + 1 == ATTEMPTS;
+            let mut tx = self.pool.begin().await?;
+            let is_pg = conn_is_postgres(&mut tx);
+
+            // Fence: read the live shard epoch in-tx. On PG, lock the row so a
+            // concurrent claim's epoch bump serializes against this append.
+            let epoch_sql = portable_conn(
+                &mut tx,
+                if is_pg {
+                    "SELECT epoch FROM shards WHERE cell_id = ? AND shard_id = ? FOR UPDATE"
+                } else {
+                    "SELECT epoch FROM shards WHERE cell_id = ? AND shard_id = ?"
+                },
+            );
+            let shard_row = sqlx::query(&epoch_sql)
+                .bind(cell_id)
+                .bind(shard_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(row) = &shard_row {
+                let current: i64 = row.try_get("epoch")?;
+                if current != expected_epoch {
+                    // Fenced: a peer owns the shard at a different epoch. Nothing
+                    // is appended.
+                    let _ = tx.rollback().await;
+                    return Ok(None);
+                }
+            }
+            // Current epoch, or no shard row (unfenced single-node): append.
+            let next_sql = portable_conn(
+                &mut tx,
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
+            );
+            let next: i64 = sqlx::query(&next_sql)
+                .bind(session_id)
+                .fetch_one(&mut *tx)
+                .await?
+                .try_get("next")?;
+            let insert_sql = portable_conn(
+                &mut tx,
+                r#"
+                INSERT INTO session_events (session_id, seq, kind, payload, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                "#,
+            );
+            let res = sqlx::query(&insert_sql)
+                .bind(session_id)
+                .bind(next)
+                .bind(kind)
+                .bind(payload)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await;
+            match res {
+                Ok(_) => {
+                    tx.commit().await?;
+                    return Ok(Some(next));
+                }
+                Err(e) => {
+                    // PK collision (raced) — roll back and retry with a fresh max,
+                    // unless this was the final attempt, in which case surface the
+                    // real error.
+                    let _ = tx.rollback().await;
+                    if last {
+                        return Err(SessionEventError::Db(e));
+                    }
+                    continue;
+                }
+            }
+        }
+        // The loop above always returns within ATTEMPTS iterations (the final
+        // attempt either commits or propagates the error), so this is
+        // unreachable; keep the function total without an `unwrap`.
+        unreachable!("append_fenced retry loop always returns within ATTEMPTS")
     }
 
     /// **Resume from a durable cursor (§4).** Return every event for the session

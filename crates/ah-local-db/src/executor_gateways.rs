@@ -34,8 +34,8 @@
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::{db_now, db_now_plus};
-use crate::dialect::portable;
+use crate::db_time::{backend_is_postgres, db_now, db_now_plus};
+use crate::dialect::{portable, to_pg_placeholders};
 
 /// A `executor_gateways` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,9 +127,58 @@ impl<'a> ExecutorGatewayStore<'a> {
         let now = db_now(self.pool).await?;
         let deadline = db_now_plus(self.pool, ttl_secs).await?;
 
-        let sql = portable(
-            self.pool,
-            r#"
+        // Fix #7: report the epoch/owner produced by THIS claim, not a separate
+        // `get()`. On PostgreSQL use `RETURNING`; on SQLite read inside the same
+        // transaction as the conditional update so a racing peer claim cannot
+        // interleave between the write and the read. The `claimed` bool (rows
+        // affected) was already sound — only the reported epoch/owner were racy.
+        if backend_is_postgres(self.pool).await? {
+            let sql = to_pg_placeholders(
+                r#"
+                UPDATE executor_gateways
+                   SET owner_node = ?,
+                       epoch = epoch + 1,
+                       lease_deadline = ?
+                 WHERE cell_id = ? AND executor_id = ?
+                   AND ( owner_node IS NULL
+                         OR owner_node = ?
+                         OR lease_deadline IS NULL
+                         OR lease_deadline < ? )
+                RETURNING epoch, owner_node
+                "#,
+            );
+            let returned = sqlx::query(&sql)
+                .bind(node_id)
+                .bind(&deadline)
+                .bind(cell_id)
+                .bind(executor_id)
+                .bind(node_id)
+                .bind(&now)
+                .fetch_optional(self.pool)
+                .await?;
+            return match returned {
+                Some(row) => Ok(GatewayClaim {
+                    claimed: true,
+                    epoch: row.try_get("epoch")?,
+                    owner_node: row.try_get("owner_node")?,
+                }),
+                None => {
+                    let g = self
+                        .get(cell_id, executor_id)
+                        .await?
+                        .ok_or_else(|| GatewayError::NotFound(executor_id.to_string()))?;
+                    Ok(GatewayClaim {
+                        claimed: false,
+                        epoch: g.epoch,
+                        owner_node: g.owner_node,
+                    })
+                }
+            };
+        }
+
+        // SQLite: serialized writers. Conditional update + read of the resulting
+        // epoch/owner in ONE transaction so no sibling claim can interleave.
+        let update_sql = r#"
             UPDATE executor_gateways
                SET owner_node = ?,
                    epoch = epoch + 1,
@@ -139,28 +188,33 @@ impl<'a> ExecutorGatewayStore<'a> {
                      OR owner_node = ?
                      OR lease_deadline IS NULL
                      OR lease_deadline < ? )
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
+            "#;
+        let read_sql =
+            "SELECT epoch, owner_node FROM executor_gateways WHERE cell_id = ? AND executor_id = ?";
+        let mut tx = self.pool.begin().await?;
+        let affected = sqlx::query(update_sql)
             .bind(node_id)
             .bind(&deadline)
             .bind(cell_id)
             .bind(executor_id)
             .bind(node_id)
             .bind(&now)
-            .execute(self.pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
-
-        let row = self
-            .get(cell_id, executor_id)
+        let row = sqlx::query(read_sql)
+            .bind(cell_id)
+            .bind(executor_id)
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| GatewayError::NotFound(executor_id.to_string()))?;
+        let epoch: i64 = row.try_get("epoch")?;
+        let owner_node: Option<String> = row.try_get("owner_node")?;
+        tx.commit().await?;
         Ok(GatewayClaim {
             claimed: affected > 0,
-            epoch: row.epoch,
-            owner_node: row.owner_node,
+            epoch,
+            owner_node,
         })
     }
 

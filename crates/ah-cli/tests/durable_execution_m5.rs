@@ -449,7 +449,7 @@ async fn gateway_reconnect_storm() {
                 }
                 // Complete it (models a successful dispatch).
                 store.mark_sent(&c.command_id, "gateway-b").await.unwrap();
-                store.mark_succeeded(&c.command_id, Some("{}")).await.unwrap();
+                store.mark_succeeded(&c.command_id, Some("{}"), "gateway-b").await.unwrap();
             }
             None => break,
         }
@@ -1114,6 +1114,7 @@ async fn command_dead_letters_after_exhausted_attempts() {
                 max_attempts,
                 0,
                 Some(r#"{"e":"boom"}"#),
+                "g1",
             )
             .await
             .unwrap();

@@ -152,22 +152,40 @@ async fn apply_fenced_write(
     expected_epoch: i64,
     write: &SessionWrite,
 ) -> CoordinatorResult<i64> {
-    let shards = ShardStore::new(pool);
-    match shards.current_epoch(cell_id, shard_id).await? {
-        Some(current) if current != expected_epoch => {
-            return Err(CoordinatorError::Fenced {
+    // Fix #5: the epoch fence and the durable append are now ONE atomic
+    // operation (`SessionEventStore::append_fenced` runs the epoch read and the
+    // INSERT in a single transaction, locking the `shards` row on PG). This
+    // closes the read-then-append TOCTOU that previously let a dead owner at
+    // epoch `e` and a fresh peer at `e+1` BOTH append across a cutover — the
+    // §4 "no double write" guarantee. `Ok(None)` means the write was fenced at a
+    // stale epoch; we re-read the live epoch only to populate the error.
+    let events = SessionEventStore::new(pool);
+    match events
+        .append_fenced(
+            cell_id,
+            shard_id,
+            expected_epoch,
+            &write.session_id,
+            &write.kind,
+            write.payload.as_deref(),
+        )
+        .await?
+    {
+        Some(seq) => Ok(seq),
+        None => {
+            // Fenced: report the live epoch the append guard rejected against.
+            let current = ShardStore::new(pool)
+                .current_epoch(cell_id, shard_id)
+                .await?
+                .unwrap_or(expected_epoch);
+            Err(CoordinatorError::Fenced {
                 cell_id: cell_id.to_string(),
                 shard_id: shard_id.to_string(),
                 attempted: expected_epoch,
                 current,
-            });
+            })
         }
-        // Current epoch, or no shard row (unfenced single-node): apply.
-        _ => {}
     }
-    let events = SessionEventStore::new(pool);
-    let seq = events.append(&write.session_id, &write.kind, write.payload.as_deref()).await?;
-    Ok(seq)
 }
 
 /// The **default / M4** execution owner: DB-claimed workflows with optimistic
@@ -675,6 +693,63 @@ mod tests {
 
         // The peer at epoch 2 writes fine — exactly one owner applied.
         peer.submit(SessionWrite::new("s", "e2", None)).await.unwrap();
+    }
+
+    /// Fix #5: the fence + append is atomic, so a stale-epoch write is rejected
+    /// by the append guard ITSELF (not a separate read-then-append). We drive
+    /// the two writes WITHOUT hand-sequencing the epoch read against the append:
+    /// after the peer claims at e+1, the dead owner's write at e and the peer's
+    /// write at e+1 are submitted concurrently; only the current-epoch write
+    /// commits and the stale one is `Fenced` — exactly one durable event lands
+    /// for the contended position (no double write).
+    #[tokio::test]
+    async fn concurrent_appends_only_current_epoch_commits() {
+        let db = Database::open_in_memory().await.unwrap();
+        let nodes = ServerNodeStore::new(db.pool());
+        nodes.register("n1", "v", "e").await.unwrap();
+        nodes.register("n2", "v", "e").await.unwrap();
+        let sid = shard_id_for("org", "session", "0");
+        ShardStore::new(db.pool()).ensure("c", &sid, "org", "0").await.unwrap();
+
+        let c1 = PostgresShardCoordinator::new(db.pool().clone(), CoordinatorConfig::new("n1"));
+        let c2 = PostgresShardCoordinator::new(db.pool().clone(), CoordinatorConfig::new("n2"));
+
+        let owner = c1.enable_actor_ownership("c", &sid, "org", "0").await.unwrap();
+        assert_eq!(owner.owned_epoch(), 1);
+
+        // Peer fails the shard over to epoch 2 (owner's lease expired in DB time).
+        ShardStore::new(db.pool()).set_deadline_for_test("c", &sid, -10).await.unwrap();
+        let peer = c2.failover_shard("c", &sid).await.unwrap().expect("peer claims");
+        assert_eq!(peer.owned_epoch(), 2);
+
+        // Submit BOTH concurrently — no hand-sequencing of the fence vs append.
+        let stale = owner.submit(SessionWrite::new("s", "dead-owner-late", None));
+        let fresh = peer.submit(SessionWrite::new("s", "peer-write", None));
+        let (stale_res, fresh_res) = tokio::join!(stale, fresh);
+
+        assert!(
+            matches!(
+                stale_res,
+                Err(CoordinatorError::Fenced {
+                    attempted: 1,
+                    current: 2,
+                    ..
+                })
+            ),
+            "stale-epoch write must be fenced by the atomic append guard, got {stale_res:?}"
+        );
+        let seq = fresh_res.expect("current-epoch write commits");
+
+        // Exactly one durable event for the contended position; the fenced
+        // attempt consumed no seq.
+        let stream = SessionEventStore::new(db.pool()).read_after("s", 0).await.unwrap();
+        assert_eq!(
+            stream.len(),
+            1,
+            "no double write: only the current-epoch append survives"
+        );
+        assert_eq!(stream[0].kind, "peer-write");
+        assert_eq!(seq, 1);
     }
 
     #[test]
