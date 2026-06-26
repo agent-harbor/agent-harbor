@@ -12,6 +12,7 @@ use ah_config_types::rendezvous::RendezvousConfig;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
 use ah_config_types::sandbox::SandboxConfig;
+use ah_config_types::secret_shielding::SecretShieldingConfig;
 use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::task_config::TaskConfig;
 use ah_fs_snapshots::fs_snapshots_config::FsSnapshotsConfig;
@@ -64,6 +65,11 @@ pub struct Config {
     /// Sandbox configuration for Linux local sandboxing.
     /// See specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md
     pub sandbox: Option<SandboxConfig>,
+
+    /// Outbound Secret Shielding manifest (`[secret-shielding]`).
+    /// See specs/Public/Outbound-Secret-Shielding.md
+    #[serde(rename = "secret-shielding")]
+    pub secret_shielding: Option<SecretShieldingConfig>,
 
     /// Research/ask-expert configuration.
     /// See `ah agent ask-expert --help` for usage details.
@@ -256,6 +262,13 @@ impl Config {
         self.sandbox.as_ref()
     }
 
+    /// Get the layered Outbound Secret Shielding configuration
+    /// (`[secret-shielding]`), merged across the user/project/org layers by
+    /// `config-core`.
+    pub fn secret_shielding(&self) -> Option<&SecretShieldingConfig> {
+        self.secret_shielding.as_ref()
+    }
+
     /// Get research/ask-expert configuration
     pub fn research(&self) -> Option<&ResearchConfig> {
         self.research.as_ref()
@@ -398,6 +411,7 @@ mod tests {
                 ..LoggingConfig::default()
             },
             sandbox: None,
+            secret_shielding: None,
             research: Some(ResearchConfig {
                 service: Some(ah_config_types::research::ResearchService::Claude),
                 browser_profile: Some("research-profile".to_string()),

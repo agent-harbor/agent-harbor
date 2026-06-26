@@ -971,6 +971,26 @@ impl AgentStartArgs {
             .clone()
             .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
 
+        // Outbound Secret Shielding activation for `ah agent start`: resolve the
+        // EFFECTIVE config (the layered `[secret-shielding]` manifest; `ah agent
+        // start` carries no per-invocation shield CLI flags so the CLI override
+        // is `None`) into `AH_SECRET_SHIELD_*` env. These are read back by
+        // `wrap_command_with_transparent_request_capture` →
+        // `secret_shielding_launch_args` to emit the proxy `--secret-shield-*`
+        // flags, so a user who declares secrets in config gets shielding here too
+        // — without an operator hand-setting the env. Set on the current process
+        // env before the wrap call so the proxy flags are baked into `proxy_args`,
+        // and re-applied to the wrapper command below.
+        let secret_shield_exports =
+            crate::agent_launchers::secret_shielding_env_exports_for_launch(
+                None,
+                self.cwd.as_ref().map(|cwd| cwd.to_string_lossy().to_string()).as_deref(),
+            )
+            .unwrap_or_default();
+        for (key, value) in &secret_shield_exports {
+            std::env::set_var(key, value);
+        }
+
         let Some((proxy_program, proxy_args, notification_socket)) =
             crate::agent_launchers::wrap_command_with_transparent_request_capture(
                 agent_software,
@@ -1005,6 +1025,12 @@ impl AgentStartArgs {
         }
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             wrapper.env(ah_logging::AH_LOG_FILE_ENV, log_path);
+        }
+        // Carry the resolved secret-shielding env onto the wrapper so the proxy
+        // subprocess sees the same `AH_SECRET_SHIELD_*` values used to build its
+        // launch flags, even if the parent env was scrubbed in between.
+        for (key, value) in &secret_shield_exports {
+            wrapper.env(key, value);
         }
         wrapper.env("AH_REQUEST_CAPTURE_ACTIVE", "1");
 

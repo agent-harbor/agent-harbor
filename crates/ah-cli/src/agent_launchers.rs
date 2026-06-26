@@ -463,6 +463,80 @@ pub(crate) fn secret_shielding_env_exports(
     exports
 }
 
+/// Compute the EFFECTIVE Outbound Secret Shielding config for a launch by
+/// layering the per-invocation CLI override on top of the resolved
+/// `[secret-shielding]` config (user/project/org), then turn it into the
+/// `AH_SECRET_SHIELD_*` env pairs via [`secret_shielding_env_exports`].
+///
+/// This is the single resolution+export entry point shared by BOTH the direct
+/// launchers (`ah codex`, `ah claude`, …) and `ah agent start`, so a user who
+/// declares secrets in the layered `[secret-shielding]` manifest activates
+/// shielding with NO CLI flags (the central config-manifest-driven design).
+///
+/// Precedence: the layered config is the base; `cli_override`
+/// (`--secret-shield` / `--shield-secret` / `--shield-from` /
+/// `--shield-patterns`) is merged on top via
+/// [`SecretShieldingConfig::merge`](ah_config_types::secret_shielding::SecretShieldingConfig::merge),
+/// so the CLI wins per scalar (mode/patterns) while secret sources from both the
+/// config and the CLI accumulate. When neither side requests shielding (effective
+/// `mode == off`) the returned vector is empty and nothing is activated.
+///
+/// The layered config is loaded exactly like the sibling subsystems
+/// (`config-core` `load_all` over the discovered paths), so this does not invent
+/// a bespoke config-reading path.
+pub(crate) fn secret_shielding_env_exports_for_launch(
+    cli_override: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
+    repo_path: Option<&str>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    match resolve_effective_secret_shielding(cli_override, repo_path)? {
+        Some(effective) => Ok(secret_shielding_env_exports(&effective)),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Resolve the effective `[secret-shielding]` config: the layered config from
+/// the config hierarchy merged with the per-invocation CLI override (CLI wins
+/// per scalar; secret sources accumulate). Returns `None` when neither side
+/// requests shielding so callers keep behavior identical when shielding is off.
+pub(crate) fn resolve_effective_secret_shielding(
+    cli_override: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
+    repo_path: Option<&str>,
+) -> anyhow::Result<Option<ah_config_types::secret_shielding::SecretShieldingConfig>> {
+    // Mirror how sibling sections (e.g. `[sandbox]`, `[credentials]`) are
+    // consumed: load the merged config via config-core and read the typed view.
+    let layered = match crate::config::load_config(repo_path, None, None) {
+        Ok(result) => result.config.secret_shielding().cloned(),
+        Err(error) => {
+            // A malformed/unreadable config must not crash the launcher; fall
+            // back to the CLI override alone (matching pre-config behavior).
+            tracing::warn!(
+                error = %error,
+                "Failed to load layered [secret-shielding] config; using CLI override only"
+            );
+            None
+        }
+    };
+
+    let mut effective = match (layered, cli_override) {
+        (Some(mut base), Some(over)) => {
+            base.merge(&over);
+            base
+        }
+        (Some(base), None) => base,
+        (None, Some(over)) => over,
+        (None, None) => return Ok(None),
+    };
+
+    // Drop empty CLI-declared sources that carry no values (defensive; merge
+    // already filters empties from the override side).
+    effective.secrets.retain(|source| !source.is_empty());
+
+    if effective.is_noop() {
+        return Ok(None);
+    }
+    Ok(Some(effective))
+}
+
 fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
     match agent {
         AgentSoftware::Claude | AgentSoftware::Gemini => (true, false, false),
@@ -872,17 +946,20 @@ macro_rules! define_agent_launcher {
                     env_vars.push(format!("AH_NOTIFICATION_SOCKET={socket}"));
                 }
 
-                // Outbound Secret Shielding activation seam (M6): turn the M0
-                // CLI flags / resolved `[secret-shielding]` config into the
+                // Outbound Secret Shielding activation: turn the EFFECTIVE
+                // config (the layered `[secret-shielding]` manifest merged with
+                // the per-invocation `--secret-shield*` CLI override) into the
                 // `AH_SECRET_SHIELD_*` env the recorder session carries, so the
                 // wrapped `raw-tls-mitm-launch` proxy runs with the matching
-                // `--secret-shield-*` flags. Before M6 this env had to be set by
-                // an operator; now `ah <agent> --secret-shield on …` activates
-                // shielding end-to-end through the real launcher path.
-                if let Some(shield_config) = self.common.secret_shielding_override()? {
-                    for (key, value) in secret_shielding_env_exports(&shield_config) {
-                        env_vars.push(format!("{key}={value}"));
-                    }
+                // `--secret-shield-*` flags. This is config-manifest-driven:
+                // declaring secrets in `[secret-shielding]` activates shielding
+                // with NO CLI flags; CLI flags merge on top (CLI wins per scalar,
+                // sources accumulate).
+                for (key, value) in secret_shielding_env_exports_for_launch(
+                    self.common.secret_shielding_override()?,
+                    self.common.cwd.as_ref().map(|cwd| cwd.to_string_lossy().to_string()).as_deref(),
+                )? {
+                    env_vars.push(format!("{key}={value}"));
                 }
 
                 let record_args = ah_tui::record::RecordArgs {
@@ -1789,6 +1866,204 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--upstream-ca-cert" && pair[1] == upstream_ca })
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Config-manifest-driven activation (corrective fix): shielding must
+    // activate from the LAYERED `[secret-shielding]` config, not only from CLI
+    // flags. These exercise the shared resolve+export entry point that BOTH the
+    // direct launchers and `ah agent start` now call.
+    // -----------------------------------------------------------------------
+
+    /// Point the user/system config layers at an empty temp dir so a host's real
+    /// config can't leak a `[secret-shielding]` table into these tests.
+    fn isolated_config_home() -> (tempfile::TempDir, EnvGuard) {
+        let home = tempfile::tempdir().expect("temp AH_HOME");
+        // An empty config file keeps the user layer well-defined and empty.
+        std::fs::write(home.path().join("config.toml"), "").expect("write empty user config");
+        let guard = EnvGuard::set_owned(
+            "AH_HOME".to_string(),
+            home.path().to_string_lossy().to_string(),
+        );
+        (home, guard)
+    }
+
+    /// Write a repo-scoped `[secret-shielding]` manifest under
+    /// `<repo>/.agents/config.toml` (the project layer `config-core` discovers).
+    fn write_repo_secret_shielding(toml_body: &str) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("temp repo");
+        let agents_dir = repo.path().join(".agents");
+        std::fs::create_dir_all(&agents_dir).expect("create .agents");
+        std::fs::write(agents_dir.join("config.toml"), toml_body).expect("write repo config");
+        repo
+    }
+
+    /// Config-file-only (NO CLI flags) must activate shielding: a project-level
+    /// `[secret-shielding]` manifest yields the `AH_SECRET_SHIELD_*` exports /
+    /// an active effective config. This is the headline config-manifest-driven
+    /// UX the corrective fix restores.
+    #[test]
+    #[serial_test::serial(env)]
+    fn secret_shielding_effective_config_activates_from_layered_config() {
+        use ah_config_types::secret_shielding::SecretShieldMode;
+
+        let (_home, _home_guard) = isolated_config_home();
+        let repo = write_repo_secret_shielding(
+            r#"
+[secret-shielding]
+mode = "on"
+patterns = true
+
+[[secret-shielding.secrets]]
+values = ["config-declared-secret"]
+from-files = [".env"]
+"#,
+        );
+        let repo_path = repo.path().to_string_lossy().to_string();
+
+        // No CLI override at all — pure config-file activation.
+        let effective = resolve_effective_secret_shielding(None, Some(&repo_path))
+            .expect("resolution succeeds")
+            .expect("config-file-only config must activate shielding");
+        assert_eq!(effective.effective_mode(), SecretShieldMode::On);
+        assert!(effective.effective_patterns());
+        assert!(
+            effective
+                .secrets
+                .iter()
+                .any(|s| s.values.contains(&"config-declared-secret".to_string())),
+            "config-declared secret value must be present: {effective:?}"
+        );
+
+        // And it produces the AH_SECRET_SHIELD_* exports the proxy reads.
+        let exports = secret_shielding_env_exports_for_launch(None, Some(&repo_path))
+            .expect("export resolution succeeds");
+        assert!(
+            exports.iter().any(|(k, v)| k == "AH_SECRET_SHIELD_MODE" && v == "on"),
+            "config-only activation must export AH_SECRET_SHIELD_MODE=on: {exports:?}"
+        );
+        assert!(
+            exports
+                .iter()
+                .any(|(k, v)| k == "AH_SHIELD_SECRET" && v == "config-declared-secret"),
+            "config-declared secret must be exported: {exports:?}"
+        );
+        assert!(
+            exports.iter().any(|(k, v)| k == "AH_SHIELD_PATTERNS" && v == "on"),
+            "config patterns=true must be exported: {exports:?}"
+        );
+    }
+
+    /// A per-invocation CLI flag must OVERRIDE the config-file value for a scalar
+    /// (mode/patterns), while secret sources from BOTH the config and the CLI are
+    /// present (CLI wins per scalar; sources accumulate).
+    #[test]
+    #[serial_test::serial(env)]
+    fn secret_shielding_cli_override_wins_scalar_and_accumulates_sources() {
+        use ah_config_types::secret_shielding::{
+            SecretShieldMode, SecretShieldingConfig, SecretSource,
+        };
+
+        let (_home, _home_guard) = isolated_config_home();
+        let repo = write_repo_secret_shielding(
+            r#"
+[secret-shielding]
+mode = "on"
+patterns = false
+
+[[secret-shielding.secrets]]
+values = ["from-config"]
+"#,
+        );
+        let repo_path = repo.path().to_string_lossy().to_string();
+
+        // CLI override flips mode on→strict and patterns false→true, and adds its
+        // own secret source.
+        let cli_override = SecretShieldingConfig {
+            mode: Some(SecretShieldMode::Strict),
+            patterns: Some(true),
+            secrets: vec![SecretSource {
+                values: vec!["from-cli".to_string()],
+                ..Default::default()
+            }],
+        };
+
+        let effective = resolve_effective_secret_shielding(Some(cli_override), Some(&repo_path))
+            .expect("resolution succeeds")
+            .expect("merged config must activate");
+
+        // CLI wins per scalar.
+        assert_eq!(
+            effective.effective_mode(),
+            SecretShieldMode::Strict,
+            "CLI mode must override config mode"
+        );
+        assert!(
+            effective.effective_patterns(),
+            "CLI patterns must override config patterns"
+        );
+
+        // Sources from BOTH layers accumulate.
+        let all_values: Vec<&str> = effective
+            .secrets
+            .iter()
+            .flat_map(|s| s.values.iter().map(String::as_str))
+            .collect();
+        assert!(
+            all_values.contains(&"from-config"),
+            "config-declared source must accumulate: {effective:?}"
+        );
+        assert!(
+            all_values.contains(&"from-cli"),
+            "CLI-declared source must accumulate: {effective:?}"
+        );
+    }
+
+    /// `ah agent start`'s path resolves the EFFECTIVE config (no per-invocation
+    /// shield CLI flags) into the same `AH_SECRET_SHIELD_*` exports via the
+    /// shared `secret_shielding_env_exports_for_launch` it now calls. This is a
+    /// focused test of the shared resolution+export function the start path
+    /// invokes (CLI override `None`, mirroring `AgentStartArgs`).
+    #[test]
+    #[serial_test::serial(env)]
+    fn secret_shielding_agent_start_path_exports_from_config() {
+        let (_home, _home_guard) = isolated_config_home();
+        let repo = write_repo_secret_shielding(
+            r#"
+[secret-shielding]
+mode = "strict"
+
+[[secret-shielding.secrets]]
+from-env = ["DATABASE_URL"]
+"#,
+        );
+        let repo_path = repo.path().to_string_lossy().to_string();
+
+        // `ah agent start` carries no shield CLI flags → override is None.
+        let exports = secret_shielding_env_exports_for_launch(None, Some(&repo_path))
+            .expect("export resolution succeeds");
+        assert!(
+            exports.iter().any(|(k, v)| k == "AH_SECRET_SHIELD_MODE" && v == "strict"),
+            "start path must export strict mode from config: {exports:?}"
+        );
+        assert!(
+            exports.iter().any(|(k, v)| k == "AH_SHIELD_ENV" && v == "DATABASE_URL"),
+            "start path must export env-declared source from config: {exports:?}"
+        );
+
+        // Reading those back through the proxy arg builder reproduces the flags,
+        // proving the start path's env is honored end-to-end.
+        let _restore: Vec<EnvGuard> =
+            exports.iter().map(|(k, v)| EnvGuard::set_owned(k.clone(), v.clone())).collect();
+        let args = secret_shielding_launch_args();
+        assert!(
+            args.windows(2).any(|p| p[0] == "--secret-shield-mode" && p[1] == "strict"),
+            "proxy mode flag missing: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
+            "proxy shield-env flag missing: {args:?}"
         );
     }
 }
