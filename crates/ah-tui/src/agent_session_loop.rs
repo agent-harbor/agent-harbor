@@ -247,6 +247,29 @@ fn run_agent_activity_loop_sync(
 
     let mut needs_redraw = true;
 
+    // Sudo-broker auto-raise (M4): when a broker is armed in-process and
+    // escalates a privileged command, it registers a pending
+    // `SudoApprovalRequest` on `sudo_registry` and BLOCKS on
+    // `PendingRegistry::decide`. The blocking `chan::select_biased!` below would
+    // never notice that without a wakeup, so a lightweight ticker thread feeds a
+    // periodic signal into the select; on each tick we poll `list_pending()` and
+    // open the approval dialog when one is pending and none is currently shown.
+    // The ticker only runs when a registry is present (broker armed), so the
+    // disarmed default path adds no work and never wakes. A modest cadence keeps
+    // the dialog snappy without busy-looping.
+    let (tx_sudo_tick, rx_sudo_tick) = chan::unbounded::<()>();
+    if sudo_registry.is_some() {
+        let tx_sudo_tick = tx_sudo_tick.clone();
+        thread::spawn(move || {
+            while tx_sudo_tick.send(()).is_ok() {
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
+    // Keep the original sender alive (so the receiver never disconnects) even
+    // when no ticker thread runs; dropping it here would close the channel.
+    let _sudo_tick_keepalive = tx_sudo_tick;
+
     // Main event loop using blocking crossbeam select (like the dashboard).
     loop {
         // Redraw before waiting if needed
@@ -377,11 +400,48 @@ fn run_agent_activity_loop_sync(
                     }
                 }
             }
+
+            recv(rx_sudo_tick) -> _ => {
+                // Poll the broker's pending-request registry and auto-raise the
+                // approval dialog when a request is pending and none is shown.
+                if let Some(registry) = sudo_registry.as_ref() {
+                    if maybe_open_pending_sudo(&mut view_model, registry) {
+                        needs_redraw = true;
+                    }
+                }
+            }
         }
     }
 
     crate::terminal::cleanup_terminal();
     Ok(())
+}
+
+/// Auto-raise the sudo approval dialog for the next pending broker request.
+///
+/// Polls `registry.list_pending()` and, when at least one request is pending
+/// AND no approval dialog is currently shown, opens the dialog for the
+/// lowest-id (oldest) pending request via `open_sudo_approval`. Returns `true`
+/// when a dialog was opened (the caller should redraw).
+///
+/// This enforces the M4 contract: only one dialog is shown at a time; if
+/// multiple requests are pending they are surfaced one after another (each is
+/// resolved and dismissed before the next is raised, because a shown dialog
+/// short-circuits this poll). Already-shown requests are not re-opened.
+pub(crate) fn maybe_open_pending_sudo(
+    view_model: &mut AgentSessionViewModel,
+    registry: &ah_sudo_broker::PendingRegistry,
+) -> bool {
+    // A dialog is already up — surface requests one at a time.
+    if view_model.sudo_approval().is_some() {
+        return false;
+    }
+    // `list_pending` is ordered by id (request order); take the oldest.
+    if let Some(request) = registry.list_pending().into_iter().next() {
+        view_model.open_sudo_approval(request);
+        return true;
+    }
+    false
 }
 
 /// Simplified loop for the Agent Activity mock UI (async version for AgentSessionDependencies).
@@ -448,7 +508,134 @@ async fn run_agent_activity_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `decide` is provided by the `ApprovalDecider` trait; bring it into scope so
+    // the tests can drive the real blocking decider on `PendingRegistry`.
+    use ah_sudo_broker::ApprovalDecider as _;
     use tokio::time;
+
+    fn sudo_request(id: u64) -> ah_sudo_broker::SudoApprovalRequest {
+        ah_sudo_broker::SudoApprovalRequest {
+            id,
+            session_id: "sess".to_string(),
+            requester: ah_sudo_broker::PeerIdentity {
+                uid: Some(1000),
+                gid: Some(1000),
+                sid: None,
+            },
+            command: format!("systemctl restart svc{id}"),
+            reason: Some("needs a restart".to_string()),
+            cwd: "/work".to_string(),
+            run_as: "root".to_string(),
+            armed: true,
+        }
+    }
+
+    fn empty_view_model() -> AgentSessionViewModel {
+        AgentSessionViewModel::new(
+            "test session",
+            Vec::new(),
+            10,
+            crate::settings::Settings::default(),
+            None,
+            Theme::default(),
+        )
+    }
+
+    /// M4 auto-raise: a request registered on the `PendingRegistry` is detected
+    /// by the loop's poll (`maybe_open_pending_sudo`) and the approval dialog is
+    /// opened with the matching request. Drives the REAL blocking
+    /// `PendingRegistry::decide` from a background thread (exactly what the armed
+    /// broker does) so the polling path is exercised end to end, then resolves
+    /// the decision through the same `resolve` seam the loop uses and asserts the
+    /// blocked decider returns it.
+    #[test]
+    fn auto_raises_dialog_for_pending_sudo_request() {
+        let registry = ah_sudo_broker::PendingRegistry::new();
+        let mut view_model = empty_view_model();
+
+        // Nothing pending yet → no dialog is raised.
+        assert!(!maybe_open_pending_sudo(&mut view_model, &registry));
+        assert!(view_model.sudo_approval().is_none());
+
+        // The broker (a background thread here) escalates a command: it blocks
+        // on the real decider, which registers the request as pending.
+        let reg2 = registry.clone();
+        let decider = thread::spawn(move || reg2.decide(&sudo_request(1)));
+
+        // Wait until the request is registered as pending.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while registry.list_pending().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // The poll auto-opens the dialog for the pending request.
+        assert!(maybe_open_pending_sudo(&mut view_model, &registry));
+        let dialog = view_model.sudo_approval().expect("dialog must be open");
+        assert_eq!(dialog.request().id, 1);
+        assert_eq!(dialog.request().command, "systemctl restart svc1");
+
+        // A second poll while the dialog is shown must NOT re-open / stack it
+        // (one dialog at a time).
+        assert!(!maybe_open_pending_sudo(&mut view_model, &registry));
+
+        // Resolving through the same seam the loop uses unblocks the decider.
+        assert!(registry.resolve(1, ah_sudo_broker::ApprovalOutcome::allow()));
+        let outcome = decider.join().unwrap().unwrap();
+        assert_eq!(outcome.decision, ah_sudo_broker::Decision::Allow);
+    }
+
+    /// M4 auto-raise: multiple pending requests are surfaced one after another.
+    /// While a dialog is shown the poll is a no-op; after it is dismissed the
+    /// next-oldest pending request is raised.
+    #[test]
+    fn surfaces_multiple_pending_requests_one_at_a_time() {
+        let registry = ah_sudo_broker::PendingRegistry::new();
+        let mut view_model = empty_view_model();
+
+        // Two escalations block on the decider, registering two pending requests.
+        let r1 = registry.clone();
+        let d1 = thread::spawn(move || r1.decide(&sudo_request(1)));
+        let r2 = registry.clone();
+        let d2 = thread::spawn(move || r2.decide(&sudo_request(2)));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while registry.list_pending().len() < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(registry.list_pending().len(), 2);
+
+        // First poll raises the oldest (id 1).
+        assert!(maybe_open_pending_sudo(&mut view_model, &registry));
+        assert_eq!(view_model.sudo_approval().unwrap().request().id, 1);
+
+        // Simulate the loop posting the decision for the shown dialog: the view
+        // model dismisses it, then the loop resolves it against the registry.
+        let (id, outcome) = view_model
+            .handle_sudo_approval_key(ratatui::crossterm::event::KeyEvent::new(
+                ratatui::crossterm::event::KeyCode::Enter,
+                ratatui::crossterm::event::KeyModifiers::empty(),
+            ))
+            .expect("approve decision");
+        assert_eq!(id, 1);
+        assert!(registry.resolve(id, outcome));
+        d1.join().unwrap().unwrap();
+        assert!(view_model.sudo_approval().is_none());
+
+        // The next poll raises the second pending request (id 2).
+        assert!(maybe_open_pending_sudo(&mut view_model, &registry));
+        assert_eq!(view_model.sudo_approval().unwrap().request().id, 2);
+
+        // Resolve it too so the second decider thread can finish.
+        let (id, outcome) = view_model
+            .handle_sudo_approval_key(ratatui::crossterm::event::KeyEvent::new(
+                ratatui::crossterm::event::KeyCode::Enter,
+                ratatui::crossterm::event::KeyModifiers::empty(),
+            ))
+            .expect("approve decision");
+        assert_eq!(id, 2);
+        assert!(registry.resolve(id, outcome));
+        d2.join().unwrap().unwrap();
+    }
 
     /// Verifies activity scheduler delivers events at correct times in order.
     #[tokio::test(start_paused = true)]

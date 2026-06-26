@@ -80,6 +80,8 @@ import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../../hooks/useManagerFollowup';
 import { timelineMomentsToSessionEvents } from '../../../lib/session-timeline-events';
+import { useSudoApprovals } from '../../../hooks/useSudoApprovals';
+import { SudoApprovalCard } from '../../../components/task-details/cards/SudoApprovalCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/timeline-vm';
@@ -906,6 +908,11 @@ export default function TaskDetailsPage() {
   // Manager-follow-up: live agents row + chevron + popup at the breadcrumb tail.
   const managerFollowup = useManagerFollowup({ taskId: taskScopedId });
 
+  // Sudo-broker approval (M5 auto-mount): polls the focused session's pending
+  // privileged-command requests and surfaces the `SudoApprovalCard` whenever one
+  // is live, removing it once every request is resolved.
+  const sudoApprovals = useSudoApprovals({ sessionId: focusedSessionId });
+
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskScopedId() ? taskSessionsData() : null;
     if (!resp) return [];
@@ -1414,6 +1421,11 @@ export default function TaskDetailsPage() {
                 onHeroStop={handleStopFocusedSession}
                 onBranch={handleTimelineBranch}
               />
+              <Show when={sudoApprovals.hasPending()}>
+                <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
+                  <SudoApprovalCard vm={sudoApprovals.vm} onResolved={() => sudoApprovals.sync()} />
+                </div>
+              </Show>
               <div class="border-t border-bdr">
                 <InstructionsCard
                   onSubmit={text => void handleSubmitPrompt(text)}

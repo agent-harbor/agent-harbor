@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 complete (privileged-daemon backend + interception hardening): `ah-fs-snapshots-daemon` gains `RegisterDecisionToken`/`RunElevated` requests + `ElevatedResult` (appended SSZ-union variants, byte-stable) and a `handle_run_elevated` that mirrors the macOS launcher's three stdio modes + `Signal`/`PtyResize`/`ExitStatus` session-socket relay WITHOUT the privilege-drop (it `setuid`s to the requested identity only when it differs from the daemon's own euid). Open Question 2 is RESOLVED → an in-daemon single-use capability table (`DecisionTokenTable`): the broker mints a 32-byte token, `RegisterDecisionToken`s it bound to (canonical command, identity), and the daemon `validate_and_consume`s it on `RunElevated` (replay-proof; no shared secret). The broker routes through the daemon when reachable + `use_daemon` (else `sudo -n`), both funneling through the shared `pty_exec` (`ah-pty-exec`) helper so the terminal illusion is identical; the daemon backend passes the shim's stdio FDs (mode 1) and a broker-owned session socket for the relayed exit status. The `ah-command-trace-shim` `SudoInterceptConfig` rewrites an `exec*`/`posix_spawn*` of `sudo` at ANY absolute path to the broker client when armed, closing the PATH-shim bypass. A daemon `recvmsg` retry fix makes SCM_RIGHTS FD capture reliable under load. Next: M8 — Windows support (`sudo.exe`/`runas` PATH shims, named-pipe transport, per-session elevated helper via a single UAC prompt, ConPTY relay, Detours `CreateProcess`/`ShellExecuteEx` hardening, token-SID peer verification). Still outstanding (a separate follow-up pass right after M7): the M4 TUI auto-raise and M5 WebUI auto-mount end-to-end wiring — both expose their pending-stream seams (`PendingRegistry::list_pending` / `fetchApprovals`) but do not yet auto-open the dialog on a pending broker request.
+  :next_steps: M7 complete (privileged-daemon backend + interception hardening): `ah-fs-snapshots-daemon` gains `RegisterDecisionToken`/`RunElevated` requests + `ElevatedResult` (appended SSZ-union variants, byte-stable) and a `handle_run_elevated` that mirrors the macOS launcher's three stdio modes + `Signal`/`PtyResize`/`ExitStatus` session-socket relay WITHOUT the privilege-drop (it `setuid`s to the requested identity only when it differs from the daemon's own euid). Open Question 2 is RESOLVED → an in-daemon single-use capability table (`DecisionTokenTable`): the broker mints a 32-byte token, `RegisterDecisionToken`s it bound to (canonical command, identity), and the daemon `validate_and_consume`s it on `RunElevated` (replay-proof; no shared secret). The broker routes through the daemon when reachable + `use_daemon` (else `sudo -n`), both funneling through the shared `pty_exec` (`ah-pty-exec`) helper so the terminal illusion is identical; the daemon backend passes the shim's stdio FDs (mode 1) and a broker-owned session socket for the relayed exit status. The `ah-command-trace-shim` `SudoInterceptConfig` rewrites an `exec*`/`posix_spawn*` of `sudo` at ANY absolute path to the broker client when armed, closing the PATH-shim bypass. A daemon `recvmsg` retry fix makes SCM_RIGHTS FD capture reliable under load. Next: M8 — Windows support (`sudo.exe`/`runas` PATH shims, named-pipe transport, per-session elevated helper via a single UAC prompt, ConPTY relay, Detours `CreateProcess`/`ShellExecuteEx` hardening, token-SID peer verification). DONE (follow-up pass after M7): the M4 TUI auto-raise and M5 WebUI auto-mount end-to-end wiring — the TUI agent-session loop now ticker-polls `PendingRegistry::list_pending` and auto-opens the approval dialog (`maybe_open_pending_sudo`), and the WebUI `useSudoApprovals` host hook polls `listSudoApprovals` into `SudoApprovalVM` and mounts `SudoApprovalCard` under `<Show when={hasPending()}>`. Both surface a pending broker request automatically and dismiss it on resolve; each has a new verification test.
   :last_updated: 2026-06-26
   :current_milestone: M8
   :executive_summary: M0 (policy engine), M1 (per-session PATH-shim broker), M2 (approval-bus integration), and M3 (CLI/config/prompt integration) complete and green. M2 adds an `ApprovalDecider` seam (the blocking request→decision contract M4-M6 implement) with a real in-broker `PendingRegistry` (id-keyed pending queue an out-of-process surface lists + resolves) and a programmable `MockDecider` for tests. When the policy engine escalates a non-allowlisted command (dynamic enabled), the broker raises a `SudoApprovalRequest` and BLOCKS the invocation until a `Decision` arrives; Allow/AllowPersist runs it via M1's `run_approved`, Deny refuses with 126, and any decider/transport error fails closed. Persistence: session/user-scoped stores short-circuit the prompt; every allow/deny/escalate is JSONL-audited. M3 surfaces all of this to users: the four launch flags arm a per-session broker on the agent-launch path (ArmedBroker creates the shim, prepends it to PATH, exports AH_SUDO_SOCKET/AH_SUDO_*, injects the privileged-commands prompt preamble, and disarms on session end); a `[sudo]` config section + `AH_SUDO_*` env vars resolve with CLI>env>config precedence; `ah agent request-sudo` GRANTS permission (grant-only request, records a session allow, does not run) so the agent's own `sudo <cmd>` then succeeds; and `ah agent audit --sudo` reads the M2 JSONL sink. Disarmed by default — no behavior change without a flag/config. M4 adds the TUI decider surface: a `SudoApprovalViewModel` + `render_sudo_approval` overlay (mirroring the existing per-session `OutputModal` pattern) shows the request framing, the three actions, and a masked password field when unarmed; the entered password rides out-of-band as the `ApprovalOutcome` credential (never persisted/logged). Keystrokes drive the view model to an outcome; the agent-session loop posts it through an in-process `PendingRegistry::resolve` bridge, unblocking the broker. The broker core is unchanged. M6 (REST, built before M5 since the WebUI consumes it) adds the optional `sudo` field on `SandboxConfig`/`CreateTaskRequest` (folded to `sandbox.sudo`; the launch path exports `AH_SUDO_CONFIG_JSON` to arm the per-session broker) and a process-local `SudoApprovalBridge` (`AppState.sudo_approvals`) mapping a session id to the broker's M2 `PendingRegistry`, surfaced by `GET /api/v1/sessions/{id}/sudo-approvals` (lists pending) + `POST .../{rid}/decision` (resolves via `PendingRegistry::resolve` with a `Decision` + optional out-of-band transient credential). Disarmed by default; the broker core stays unchanged. M5 adds the WebUI decider surface consuming the M6 endpoints: new `@agent-harbor/rest-client` `SudoApproval`/`SudoDecision`/`Resolve*` contract types + `listSudoApprovals`/`resolveSudoApproval` wrappers; a pure `SudoApprovalVM` (pending list, transient per-request password, submission state machine) that maps Approve/Approve-for-session/Deny to `allow`/`allow-persist{session}`/`deny` and carries the typed password as the decision's out-of-band transient `credential` only when unarmed (scrubbed after resolve, never persisted/logged); and a SolidJS `SudoApprovalCard` rendering the spec framing, the secure password field, and the three actions, bound to the VM — the two verification tests drive the real component + VM in jsdom and assert the exact decision POST + dismissal. Next: M7 (privileged-daemon backend + interception hardening) and M8 (Windows).
@@ -368,6 +368,14 @@
       file: crates/ah-tui/src/view/sudo_approval_view.rs
       description: Entering a password in the unarmed dialog arms the broker and approves
       status: passing
+    - test_name: auto_raises_dialog_for_pending_sudo_request
+      file: crates/ah-tui/src/agent_session_loop.rs
+      description: A request registered on the PendingRegistry (driving the real blocking decider) is detected by the loop poll and the approval dialog is auto-opened with the matching request; resolving via the same seam unblocks the decider
+      status: passing
+    - test_name: surfaces_multiple_pending_requests_one_at_a_time
+      file: crates/ah-tui/src/agent_session_loop.rs
+      description: With two pending requests the poll raises the oldest, is a no-op while it is shown, and raises the next after the first is resolved and dismissed
+      status: passing
 
 *** Implementation Details
     M4 surfaces the M2 approval seam in the terminal UI, mirroring the existing
@@ -408,10 +416,16 @@
     `PendingRegistry::decide`, which registers the request as pending and BLOCKS
     on a condvar. The agent-session loop owns an optional
     `sudo_registry: Option<PendingRegistry>` (new field on `AgentActivityParams`
-    / `run_agent_activity_loop_sync`, `None` when disarmed). The dialog is
-    opened via `AgentSessionViewModel::open_sudo_approval` (the auto-raise poll
-    of `PendingRegistry::list_pending` from the loop is an Outstanding Task);
-    keystrokes route into `handle_sudo_approval_key`, which on a final decision
+    / `run_agent_activity_loop_sync`, `None` when disarmed). The loop AUTO-RAISES
+    the dialog: when a registry is present a lightweight ticker thread feeds a
+    periodic wakeup into the blocking `chan::select_biased!`, and on each tick the
+    loop polls `PendingRegistry::list_pending` and, when a request is pending and
+    no dialog is currently shown, calls `AgentSessionViewModel::open_sudo_approval`
+    for the oldest pending request (`maybe_open_pending_sudo`). Only one dialog is
+    shown at a time; multiple pending requests are surfaced one after another (a
+    shown dialog short-circuits the poll until it is resolved and dismissed). The
+    ticker only runs when a broker is armed, so the disarmed default adds no work.
+    Keystrokes route into `handle_sudo_approval_key`, which on a final decision
     dismisses the dialog and emits `AgentSessionMsg::SudoDecision { id, outcome }`.
     The loop then calls `registry.resolve(id, outcome)` — exactly the M2
     `list_pending`/`resolve` seam — unblocking the parked `decide` and returning
@@ -425,17 +439,20 @@
     - crates/ah-tui/src/view/sudo_approval_view.rs - render_sudo_approval (TestBackend-renderable overlay) + the two M4 verification tests
     - crates/ah-tui/src/view_model/agent_session_model.rs - sudo_approval field + open_sudo_approval/handle_sudo_approval_key, AgentSessionMsg::SudoDecision, key routing priority
     - crates/ah-tui/src/view/agent_session_view.rs - sudo approval overlay rendered at end of render_agent_session
-    - crates/ah-tui/src/agent_session_loop.rs - sudo_registry bridge: posts SudoDecision back via PendingRegistry::resolve
+    - crates/ah-tui/src/agent_session_loop.rs - sudo_registry bridge: ticker-driven poll of PendingRegistry::list_pending auto-raises the dialog (maybe_open_pending_sudo) + posts SudoDecision back via PendingRegistry::resolve; auto_raises_dialog_for_pending_sudo_request + surfaces_multiple_pending_requests_one_at_a_time tests
     - crates/ah-tui/Cargo.toml - adds the ah-sudo-broker workspace dependency
 
 *** Outstanding Tasks
-    - [ ] Wire the request-surfacing half end-to-end: the agent-session event
-      loop must poll `PendingRegistry::list_pending` (or receive a notification)
-      to AUTO-RAISE the dialog when the broker escalates a request. M4 wired the
-      decision-return half (`resolve`) and the dialog render/actions/password
-      (all tested), but the loop does not yet auto-open the dialog on a pending
-      request. Complete this when the broker↔UI process integration is finalized
-      (alongside M7's end-to-end wiring).
+    - [x] Wire the request-surfacing half end-to-end: the agent-session event
+      loop now polls `PendingRegistry::list_pending` to AUTO-RAISE the dialog when
+      the broker escalates a request. A ticker thread (only spawned when a broker
+      is armed) feeds a periodic wakeup into the blocking `chan::select_biased!`;
+      each tick runs `maybe_open_pending_sudo`, which opens the dialog for the
+      oldest pending request when none is shown (one dialog at a time, surfaced
+      sequentially). Verified by `auto_raises_dialog_for_pending_sudo_request`
+      and `surfaces_multiple_pending_requests_one_at_a_time`
+      (`crates/ah-tui/src/agent_session_loop.rs`). The decision-return half
+      (`resolve`) and the dialog render/actions/password remain as in M4.
 
 ** M5: WebUI Approval Dialog
    :PROPERTIES:
@@ -457,6 +474,10 @@
     - test_name: e2e_webui_deny_sudo_request
       file: webui/app/src/components/task-details/cards/__tests__/SudoApprovalCard.test.tsx
       description: Denying in the WebUI returns a denial to the agent
+      status: passing
+    - test_name: e2e_webui_auto_mount_sudo_card
+      file: webui/app/src/hooks/__tests__/useSudoApprovals.test.tsx
+      description: The host (useSudoApprovals + SudoApprovalCard) auto-mounts the card when the pending-approval fetch returns a request, and removes it after the request is resolved
       status: passing
 
 *** Implementation Details
@@ -508,6 +529,23 @@
     `webui/app/src/components/task-details/cards/SudoApprovalCard.tsx`), matching
     the `FeedbackRequestCard` convention.
 
+    Auto-mount host hook (`webui/app/src/hooks/useSudoApprovals.ts`):
+    `useSudoApprovals` is the live-card host that AUTO-MOUNTS the dialog,
+    mirroring `useManagerFollowup` (the established WebUI polling idiom — a pure
+    VM bound to reactive signals). It polls `apiClient.listSudoApprovals(sessionId)`
+    on a fixed cadence (2s by default; `pollMs:0` disables it for tests) for the
+    focused session, feeds the results into `SudoApprovalVM` through the
+    `fetchApprovals`/`refresh` seam, and exposes a reactive `hasPending` accessor.
+    The task-details route (`webui/app/src/routes/(app)/tasks/[id].tsx`) mounts
+    `<SudoApprovalCard vm={sudoApprovals.vm} />` inside a `<Show
+    when={sudoApprovals.hasPending()}>` above the InstructionsCard, so the card
+    appears whenever a privileged-command request is live and is removed once the
+    VM dismisses the request after a resolve. The hook's fetch and resolve seams
+    target the LIVE focused session (`opts.sessionId()` read at call time, like
+    `useManagerFollowup`'s submitter), and a focus change clears the previous
+    session's pending list so a stale card never lingers. A single VM is kept
+    across polls so transient per-request password/submission state survives.
+
     Tests: the two M5 verification tests render the REAL component driving the
     REAL VM in jsdom (`@solidjs/testing-library`) and assert the exact decision
     POST (recorded through a resolver spy standing in for
@@ -528,16 +566,23 @@
     - webui/app/src/viewmodel/sudo-approval-vm.ts - app subpath re-export of the shared VM
     - webui/app/src/components/task-details/cards/SudoApprovalCard.tsx - app subpath re-export of the shared component
     - webui/app/src/components/task-details/cards/__tests__/SudoApprovalCard.test.tsx - e2e_webui_approve_sudo_request + e2e_webui_deny_sudo_request (real component + VM, jsdom)
+    - webui/app/src/hooks/useSudoApprovals.ts - host hook: polls listSudoApprovals into SudoApprovalVM, exposes reactive hasPending, binds resolveSudoApproval (auto-mount, mirrors useManagerFollowup)
+    - webui/app/src/routes/(app)/tasks/[id].tsx - mounts SudoApprovalCard under <Show when={sudoApprovals.hasPending()}> for the focused session
+    - webui/app/src/hooks/__tests__/useSudoApprovals.test.tsx - e2e_webui_auto_mount_sudo_card (real hook + card auto-mounts on pending fetch, unmounts after resolve)
 
 *** Outstanding Tasks
-    - [ ] Auto-raise the dialog from a live pending-request stream: a host hook
-      must poll `apiClient.listSudoApprovals` (or subscribe to the session SSE)
-      and feed results into `SudoApprovalVM` via the `fetchApprovals`/`refresh`
-      seam, mounting `SudoApprovalCard` whenever a request is pending. M5 wired
-      the decision-return half (`resolveSudoApproval`) and the dialog
-      render/actions/password (all tested) and exposes the fetch seam, but the
-      auto-raise trigger is deferred to the broker↔UI end-to-end integration
-      (alongside M7), mirroring M4's analogous TUI Outstanding Task.
+    - [x] Auto-raise the dialog from a live pending-request stream: the
+      `useSudoApprovals` host hook now polls `apiClient.listSudoApprovals` for the
+      focused session and feeds results into `SudoApprovalVM` via the
+      `fetchApprovals`/`refresh` seam; the task-details route mounts
+      `SudoApprovalCard` under `<Show when={sudoApprovals.hasPending()}>`, so the
+      card appears whenever a request is pending and is removed once the VM
+      dismisses it after a resolve. Mirrors `useManagerFollowup`'s polling idiom
+      (SSE can later replace the poll without changing the hook's shape). Verified
+      by `e2e_webui_auto_mount_sudo_card`
+      (`webui/app/src/hooks/__tests__/useSudoApprovals.test.tsx`). The
+      decision-return half (`resolveSudoApproval`) and the dialog
+      render/actions/password remain as in M5.
 
 ** M6: REST Integration
    :PROPERTIES:
