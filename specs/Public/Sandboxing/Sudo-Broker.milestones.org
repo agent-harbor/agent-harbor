@@ -408,8 +408,9 @@
     `PendingRegistry::decide`, which registers the request as pending and BLOCKS
     on a condvar. The agent-session loop owns an optional
     `sudo_registry: Option<PendingRegistry>` (new field on `AgentActivityParams`
-    / `run_agent_activity_loop_sync`, `None` when disarmed). When a request is
-    pending the loop opens the dialog via `AgentSessionViewModel::open_sudo_approval`;
+    / `run_agent_activity_loop_sync`, `None` when disarmed). The dialog is
+    opened via `AgentSessionViewModel::open_sudo_approval` (the auto-raise poll
+    of `PendingRegistry::list_pending` from the loop is an Outstanding Task);
     keystrokes route into `handle_sudo_approval_key`, which on a final decision
     dismisses the dialog and emits `AgentSessionMsg::SudoDecision { id, outcome }`.
     The loop then calls `registry.resolve(id, outcome)` — exactly the M2
@@ -426,6 +427,15 @@
     - crates/ah-tui/src/view/agent_session_view.rs - sudo approval overlay rendered at end of render_agent_session
     - crates/ah-tui/src/agent_session_loop.rs - sudo_registry bridge: posts SudoDecision back via PendingRegistry::resolve
     - crates/ah-tui/Cargo.toml - adds the ah-sudo-broker workspace dependency
+
+*** Outstanding Tasks
+    - [ ] Wire the request-surfacing half end-to-end: the agent-session event
+      loop must poll `PendingRegistry::list_pending` (or receive a notification)
+      to AUTO-RAISE the dialog when the broker escalates a request. M4 wired the
+      decision-return half (`resolve`) and the dialog render/actions/password
+      (all tested), but the loop does not yet auto-open the dialog on a pending
+      request. Complete this when the broker↔UI process integration is finalized
+      (alongside M7's end-to-end wiring).
 
 ** M5: WebUI Approval Dialog
    :PROPERTIES:
