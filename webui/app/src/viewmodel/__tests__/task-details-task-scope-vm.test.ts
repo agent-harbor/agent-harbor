@@ -5,7 +5,10 @@
 
 import { describe, expect, it } from 'vitest';
 import type { TaskSessionsResponse } from '~/lib/api';
-import { resolveTaskScopedRouteId } from '../task-details-task-scope-vm';
+import {
+  isTaskDetailsRouteResolving,
+  resolveTaskScopedRouteId,
+} from '../task-details-task-scope-vm';
 
 function taskSessions(sessions: TaskSessionsResponse['sessions']): TaskSessionsResponse {
   return {
@@ -58,5 +61,71 @@ describe('resolveTaskScopedRouteId', () => {
         taskSessionsLoading: false,
       }),
     ).toBe('task-1');
+  });
+});
+
+describe('isTaskDetailsRouteResolving', () => {
+  it('keeps standalone session routes in loading state until session fallback settles', () => {
+    expect(
+      isTaskDetailsRouteResolving({
+        hasResolvedTask: false,
+        clientMounted: true,
+        taskSessionsLoading: false,
+        standaloneSessionId: 'standalone-session',
+        standaloneSessionLoading: false,
+        standaloneSessionSettled: false,
+        focusedSessionId: undefined,
+        focusedSessionLoading: false,
+        focusedSessionSettled: false,
+      }),
+    ).toBe(true);
+  });
+
+  it('renders not found only after task and standalone session lookups settle empty', () => {
+    expect(
+      isTaskDetailsRouteResolving({
+        hasResolvedTask: false,
+        clientMounted: true,
+        taskSessionsLoading: false,
+        standaloneSessionId: 'missing-session',
+        standaloneSessionLoading: false,
+        standaloneSessionSettled: true,
+        focusedSessionId: undefined,
+        focusedSessionLoading: false,
+        focusedSessionSettled: false,
+      }),
+    ).toBe(false);
+  });
+
+  it('stops reporting loading once task details are available', () => {
+    expect(
+      isTaskDetailsRouteResolving({
+        hasResolvedTask: true,
+        clientMounted: true,
+        taskSessionsLoading: true,
+        standaloneSessionId: 'standalone-session',
+        standaloneSessionLoading: true,
+        standaloneSessionSettled: false,
+        focusedSessionId: 'standalone-session',
+        focusedSessionLoading: true,
+        focusedSessionSettled: false,
+      }),
+    ).toBe(false);
+  });
+
+  it('keeps SSR and first hydration render on the non-terminal loading fallback', () => {
+    expect(
+      isTaskDetailsRouteResolving({
+        hasResolvedTask: false,
+        clientMounted: false,
+        taskSessionsLoading: true,
+        standaloneSessionId: 'standalone-session',
+        standaloneSessionLoading: true,
+        standaloneSessionSettled: false,
+        focusedSessionId: undefined,
+        focusedSessionLoading: false,
+        focusedSessionSettled: false,
+      }),
+    ).toBe(true);
   });
 });

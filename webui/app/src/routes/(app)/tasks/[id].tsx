@@ -101,7 +101,10 @@ import type {
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
 import { resolveSelectedLeafSessionId } from '../../../viewmodel/task-details-session-resolution-vm';
-import { resolveTaskScopedRouteId } from '../../../viewmodel/task-details-task-scope-vm';
+import {
+  isTaskDetailsRouteResolving,
+  resolveTaskScopedRouteId,
+} from '../../../viewmodel/task-details-task-scope-vm';
 import { getRepoName, promptDisplayTitle } from '../../../viewmodel/session-card-vm';
 import { buildTaskDetailsRouteBreadcrumbLabels } from '../../../viewmodel/task-details-route-breadcrumbs-vm';
 
@@ -185,6 +188,31 @@ function ExportButton(props: {
   );
 }
 
+function TaskDetailsLoadingState(): JSX.Element {
+  return (
+    <div
+      class="flex min-h-screen items-center justify-center bg-surface-page"
+      data-testid="task-details-loading"
+    >
+      <div class="inline-flex items-center gap-3 text-secondary">
+        <span class="size-4 animate-spin rounded-full border-2 border-bdr border-t-brand" />
+        <span>Loading task details...</span>
+      </div>
+    </div>
+  );
+}
+
+function TaskDetailsNotFoundState(): JSX.Element {
+  return (
+    <div class="flex min-h-screen items-center justify-center bg-surface-page">
+      <div class="text-center">
+        <h2 class="mb-2 text-xl font-semibold text-heading">Task not found</h2>
+        <p class="text-secondary">The requested task could not be loaded.</p>
+      </div>
+    </div>
+  );
+}
+
 export default function TaskDetailsPage() {
   const params = useParams();
   const navigate = useNavigate();
@@ -202,6 +230,7 @@ export default function TaskDetailsPage() {
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
+  const [clientMounted, setClientMounted] = createSignal(false);
   const [exportingFormat, setExportingFormat] =
     createSignal<ConversationExportDownloadFormat | null>(null);
   const [exportError, setExportError] = createSignal<string | null>(null);
@@ -243,10 +272,12 @@ export default function TaskDetailsPage() {
   );
 
   const standaloneSessionId = createMemo(() => {
+    const id = browserTaskId();
+    if (!id) return undefined;
     if (taskSessionsData.loading) return undefined;
     const taskSessions = taskSessionsData();
     if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
-    return taskId();
+    return id;
   });
 
   const taskScopedId = createMemo(() =>
@@ -305,6 +336,19 @@ export default function TaskDetailsPage() {
     }
   });
   const task = () => taskData() ?? standaloneSessionData();
+  const taskDetailsResolving = createMemo(() =>
+    isTaskDetailsRouteResolving({
+      hasResolvedTask: task() != null,
+      clientMounted: clientMounted(),
+      taskSessionsLoading: taskSessionsData.loading,
+      standaloneSessionId: standaloneSessionId(),
+      standaloneSessionLoading: standaloneSessionData.loading,
+      standaloneSessionSettled: standaloneSessionData() !== undefined,
+      focusedSessionId: focusedSessionId(),
+      focusedSessionLoading: taskData.loading,
+      focusedSessionSettled: taskData() !== undefined,
+    }),
+  );
 
   let lastFocusedSessionId: string | undefined;
   createEffect(() => {
@@ -319,6 +363,10 @@ export default function TaskDetailsPage() {
   });
 
   const sessionOptions = createMemo(() => taskSessionsData()?.sessions ?? []);
+
+  onMount(() => {
+    setClientMounted(true);
+  });
 
   const [branchData] = createResource(focusedSessionId, async sessionId => {
     if (!sessionId) return null;
@@ -1112,12 +1160,9 @@ export default function TaskDetailsPage() {
     <Show
       when={task()}
       fallback={
-        <div class="flex min-h-screen items-center justify-center bg-surface-page">
-          <div class="text-center">
-            <h2 class="mb-2 text-xl font-semibold text-heading">Task not found</h2>
-            <p class="text-secondary">The requested task could not be loaded.</p>
-          </div>
-        </div>
+        <Show when={!taskDetailsResolving()} fallback={<TaskDetailsLoadingState />}>
+          <TaskDetailsNotFoundState />
+        </Show>
       }
     >
       <div class="flex h-full min-h-0 flex-col bg-surface-page" data-testid="task-details">

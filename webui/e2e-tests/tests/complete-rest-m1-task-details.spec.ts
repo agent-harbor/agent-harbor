@@ -52,6 +52,86 @@ test.describe('Complete REST M1 Task Details', () => {
     }
   });
 
+  test('e2e_complete_rest_m1_task_details_hides_not_found_while_standalone_session_fallback_pending', async ({
+    page,
+  }) => {
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('complete-rest-m1-standalone-session-loading');
+    const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
+    const sessionId = 'standalone-review-session-loading';
+    const prompt = 'ah review security-auth reviewer';
+    let releaseSessionResponse: (() => void) | undefined;
+    const sessionResponseReady = new Promise<void>(resolve => {
+      releaseSessionResponse = resolve;
+    });
+
+    await context.setSessionsState([]);
+    await defaultContext.setSessionsState([]);
+
+    await page.route(`**/api/v1/tasks/${sessionId}/sessions`, async route => {
+      await route.fulfill({
+        status: 404,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'task not found' }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${sessionId}`, async route => {
+      await sessionResponseReady;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: sessionId,
+          status: 'failed',
+          task: { prompt },
+          agent: {
+            agent: { software: 'Claude', version: 'latest' },
+            model: 'default',
+            count: 1,
+          },
+          runtime: { type: 'local' },
+          workspace: {
+            snapshotProvider: 'remote-vm',
+            mountPath: '/workspaces/agent-harbor',
+          },
+          vcs: {},
+          started_at: '2026-06-26T10:18:58Z',
+          ended_at: '2026-06-26T10:48:58Z',
+        }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${sessionId}/events`, async route => {
+      await route.fulfill({
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+        body: '',
+      });
+    });
+
+    try {
+      const params = new URLSearchParams(context.getQueryParams());
+      const sessionRequest = page.waitForRequest(
+        request => request.url().includes(`/api/v1/sessions/${sessionId}`),
+        { timeout: 8000 },
+      );
+      await page.goto(`/tasks/${sessionId}?${params.toString()}`, {
+        waitUntil: 'domcontentloaded',
+      });
+
+      await sessionRequest;
+      await expect(page.getByText('Task not found').first()).toBeHidden();
+
+      releaseSessionResponse?.();
+      await expect(page.getByTestId('task-details')).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByTestId(`breadcrumb-dropdown-${sessionId}`)).toHaveText(prompt);
+      await expect(page.getByRole('button', { name: `Failed ${prompt}` })).toBeVisible();
+    } finally {
+      releaseSessionResponse?.();
+      await context.cleanup();
+      await defaultContext.cleanup();
+    }
+  });
+
   test('e2e_complete_rest_m1_task_details_prompt_and_stop', async ({ page }) => {
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('complete-rest-m1-task-details');
