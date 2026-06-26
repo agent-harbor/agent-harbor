@@ -304,7 +304,7 @@ export default function TaskDetailsPage() {
       return null;
     }
   });
-  const task = () => taskData();
+  const task = () => taskData() ?? standaloneSessionData();
 
   let lastFocusedSessionId: string | undefined;
   createEffect(() => {

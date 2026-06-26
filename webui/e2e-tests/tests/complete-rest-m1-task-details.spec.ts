@@ -7,6 +7,51 @@ import { expect, test } from '@playwright/test';
 import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
 
 test.describe('Complete REST M1 Task Details', () => {
+  test('e2e_complete_rest_m1_task_details_renders_standalone_session_route', async ({ page }) => {
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('complete-rest-m1-standalone-session');
+    const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
+    const sessionId = 'standalone-review-session';
+    const prompt = 'ah review security-auth reviewer';
+
+    const sessions = [
+      {
+        id: sessionId,
+        status: 'running',
+        prompt,
+        startedAt: '2026-06-26T10:18:58Z',
+        agent: { type: 'claude', version: 'latest' },
+        runtime: { type: 'local' },
+        workspace: {
+          snapshotProvider: 'remote-vm',
+          mountPath: '/workspaces/agent-harbor',
+        },
+      },
+    ];
+    await context.setSessionsState(sessions);
+    await defaultContext.setSessionsState(sessions);
+
+    await page.route(`**/api/v1/tasks/${sessionId}/sessions`, async route => {
+      await route.fulfill({
+        status: 404,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'task not found' }),
+      });
+    });
+
+    try {
+      await context.gotoWithMockData(page, `/tasks/${sessionId}`, '[data-testid="task-details"]');
+
+      await expect(page.getByTestId('task-details')).toBeVisible();
+      await expect(page.getByText('Task not found')).toHaveCount(0);
+      await expect(page.getByTestId(`breadcrumb-dropdown-${sessionId}`)).toHaveText(prompt);
+      await expect(page.getByRole('button', { name: `Running ${prompt}` })).toBeVisible();
+    } finally {
+      await context.cleanup();
+      await defaultContext.cleanup();
+    }
+  });
+
   test('e2e_complete_rest_m1_task_details_prompt_and_stop', async ({ page }) => {
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('complete-rest-m1-task-details');
