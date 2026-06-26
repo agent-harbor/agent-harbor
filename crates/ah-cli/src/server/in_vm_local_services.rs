@@ -49,6 +49,7 @@ use std::fs;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Context as _;
@@ -71,17 +72,24 @@ use ah_fs_snapshots_traits::{
 };
 
 use ah_daemon::uploader::{AhrUploader, EncodedFrame};
+use ah_domain_types::AgentSoftware;
 use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, AgentOutputFile, BranchDiffPayload,
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchSummary,
     BranchesPayload, PullRpcError, SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload,
     SessionLogEntry, SessionLogsPayload,
 };
+use ah_recorder::format::{
+    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_SESSION_INFO,
+    EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent, Record,
+};
 use ah_recorder::passthrough_recorder::{
     PassthroughRecorder, PassthroughRecorderConfig, PassthroughRecorderShutdown,
     default_mitm_proxy_env,
 };
 use ah_recorder::reader::AhrReader;
+use ah_recorder::writer::now_ns;
+use ah_rest_api_contract::{SessionEvent as RestSessionEvent, SessionLogLevel, SessionToolStatus};
 use base64::Engine as _;
 
 // SC21 A2: command-trace shim socket plumbing + sidecar AHR writer.
@@ -1407,6 +1415,7 @@ async fn upload_ahr_to_host(
     uploader: &AhrUploader,
     session_id: &str,
     ahr_path: &std::path::Path,
+    upload_seq: &AtomicU64,
 ) -> Result<u64, String> {
     let mut reader = AhrReader::new(ahr_path)
         .map_err(|e| format!("open AHR file {}: {e}", ahr_path.display()))?;
@@ -1422,9 +1431,10 @@ async fn upload_ahr_to_host(
         "SC8: uploading recorded AHR records to host"
     );
 
-    let mut seq: u64 = 0;
+    let mut last_seq: u64 = 0;
     for record in records {
-        seq += 1;
+        let seq = next_upload_seq(upload_seq);
+        last_seq = seq;
         match EncodedFrame::from_record(seq, &record) {
             Ok(frame) => uploader.enqueue(session_id, frame),
             Err(err) => {
@@ -1438,19 +1448,403 @@ async fn upload_ahr_to_host(
             }
         }
     }
-    if seq > 0
+    if last_seq > 0
         && !uploader
-            .wait_until_observed_seq(session_id, seq, std::time::Duration::from_secs(5))
+            .wait_until_observed_seq(session_id, last_seq, std::time::Duration::from_secs(5))
             .await
     {
         warn!(
             component = "in-vm-local-services",
             session_id,
-            seq,
+            seq = last_seq,
             "SC8: timed out waiting for AHR uploader ingest task to observe enqueued records"
         );
     }
+    Ok(last_seq)
+}
+
+fn next_upload_seq(upload_seq: &AtomicU64) -> u64 {
+    upload_seq.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+struct NativeSessionUploadGuard {
+    stop: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl NativeSessionUploadGuard {
+    async fn stop(self) {
+        // Let file watchers pick up transcript writes flushed as the agent exits.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.handle).await;
+    }
+}
+
+fn spawn_native_session_event_uploader(
+    session_id: String,
+    binary: &str,
+    agent_home: PathBuf,
+    uploader: Arc<AhrUploader>,
+    upload_seq: Arc<AtomicU64>,
+) -> Option<NativeSessionUploadGuard> {
+    let agent = agent_software_from_binary(binary)?;
+    let session_root = vm_native_session_watch_root(&agent_home, agent)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_task = stop.clone();
+    let handle = tokio::spawn(async move {
+        run_native_session_event_uploader(
+            session_id,
+            agent,
+            session_root,
+            uploader,
+            upload_seq,
+            stop_for_task,
+        )
+        .await;
+    });
+    Some(NativeSessionUploadGuard { stop, handle })
+}
+
+async fn run_native_session_event_uploader(
+    session_id: String,
+    agent: AgentSoftware,
+    session_root: PathBuf,
+    uploader: Arc<AhrUploader>,
+    upload_seq: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) {
+    use ah_agents::session_watchers::SessionFileWatcher;
+    use std::collections::HashSet;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !stop.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        if session_root.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    if !session_root.exists() {
+        debug!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            agent = ?agent,
+            session_root = %session_root.display(),
+            "SC8: native session uploader stopped before session root appeared"
+        );
+        return;
+    }
+
+    let mut watched = HashSet::new();
+    let mut watcher_tasks = Vec::new();
+    while !stop.load(Ordering::SeqCst) {
+        for path in find_vm_native_session_files(&session_root, agent) {
+            if !watched.insert(path.clone()) {
+                continue;
+            }
+
+            let mut watcher: Box<dyn SessionFileWatcher> =
+                match native_session_watcher(agent, path.clone()) {
+                    Some(watcher) => watcher,
+                    None => continue,
+                };
+            let mut rx = match watcher.start(false).await {
+                Ok(rx) => rx,
+                Err(err) => {
+                    warn!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        agent = ?agent,
+                        path = %path.display(),
+                        error = %err,
+                        "SC8: failed to start native session watcher"
+                    );
+                    continue;
+                }
+            };
+
+            info!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                agent = ?agent,
+                path = %path.display(),
+                "SC8: native session watcher uploading live AHR events"
+            );
+            let session_id_for_events = session_id.clone();
+            let uploader_for_events = uploader.clone();
+            let upload_seq_for_events = upload_seq.clone();
+            let stop_for_events = stop.clone();
+            watcher_tasks.push(tokio::spawn(async move {
+                while !stop_for_events.load(Ordering::SeqCst) {
+                    match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+                        .await
+                    {
+                        Ok(Some(session_file_event)) => {
+                            if let Err(err) = upload_native_session_file_event(
+                                &uploader_for_events,
+                                &session_id_for_events,
+                                &upload_seq_for_events,
+                                &session_file_event,
+                            ) {
+                                warn!(
+                                    component = "in-vm-local-services",
+                                    session_id = %session_id_for_events,
+                                    error = %err,
+                                    "SC8: failed to encode native session event for live upload"
+                                );
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {}
+                    }
+                }
+                drop(watcher);
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    for task in watcher_tasks {
+        task.abort();
+    }
+}
+
+fn agent_software_from_binary(binary: &str) -> Option<AgentSoftware> {
+    let file_name = Path::new(binary)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(binary)
+        .to_ascii_lowercase();
+    match file_name.as_str() {
+        "claude" => Some(AgentSoftware::Claude),
+        "codex" => Some(AgentSoftware::Codex),
+        "goose" => Some(AgentSoftware::Goose),
+        "opencode" => Some(AgentSoftware::Opencode),
+        _ => None,
+    }
+}
+
+fn vm_native_session_watch_root(agent_home: &Path, agent: AgentSoftware) -> Option<PathBuf> {
+    match agent {
+        AgentSoftware::Claude => Some(agent_home.join(".claude").join("projects")),
+        AgentSoftware::Codex => Some(agent_home.join(".codex").join("sessions")),
+        AgentSoftware::Goose => {
+            Some(agent_home.join(".local").join("share").join("goose").join("sessions"))
+        }
+        AgentSoftware::Opencode => Some(agent_home.join(".local").join("share").join("opencode")),
+        _ => None,
+    }
+}
+
+fn native_session_watcher(
+    agent: AgentSoftware,
+    path: PathBuf,
+) -> Option<Box<dyn ah_agents::session_watchers::SessionFileWatcher>> {
+    match agent {
+        AgentSoftware::Claude => Some(Box::new(
+            ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(path),
+        )),
+        AgentSoftware::Codex => Some(Box::new(
+            ah_agents::session_watchers::CodexSessionWatcher::new(path),
+        )),
+        AgentSoftware::Goose => Some(Box::new(
+            ah_agents::session_watchers::GooseSessionWatcher::new(path),
+        )),
+        AgentSoftware::Opencode => Some(Box::new(
+            ah_agents::session_watchers::OpenCodeSessionWatcher::new(path),
+        )),
+        _ => None,
+    }
+}
+
+fn find_vm_native_session_files(root: &Path, agent: AgentSoftware) -> Vec<PathBuf> {
+    fn visit(dir: &Path, agent: AgentSoftware, files: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                visit(&path, agent, files);
+                continue;
+            }
+            if is_vm_native_session_file(&path, agent) {
+                files.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    visit(root, agent, &mut files);
+    files.sort();
+    files
+}
+
+fn is_vm_native_session_file(path: &Path, agent: AgentSoftware) -> bool {
+    let path_str = path.to_string_lossy();
+    match agent {
+        AgentSoftware::Claude | AgentSoftware::Goose => {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+        }
+        AgentSoftware::Codex => {
+            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                (name.starts_with("rollout-") && name.ends_with(".jsonl"))
+                    || name.ends_with(".rollout.jsonl")
+            })
+        }
+        AgentSoftware::Opencode => {
+            path.extension().is_some_and(|ext| ext == "db")
+                || (path.extension().is_some_and(|ext| ext == "json")
+                    && path_str.replace('\\', "/").contains("/storage/session/"))
+        }
+        _ => false,
+    }
+}
+
+fn upload_native_session_file_event(
+    uploader: &AhrUploader,
+    session_id: &str,
+    upload_seq: &AtomicU64,
+    event: &ah_agents::session_watchers::SessionFileEvent,
+) -> std::io::Result<u64> {
+    let seq = next_upload_seq(upload_seq);
+    let record = native_session_file_event_to_ahr_record(event, seq)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let frame = EncodedFrame::from_record(seq, &record)?;
+    uploader.enqueue(session_id, frame);
     Ok(seq)
+}
+
+fn native_session_file_event_to_ahr_record(
+    event: &ah_agents::session_watchers::SessionFileEvent,
+    seq: u64,
+) -> Result<Record, serde_json::Error> {
+    let rest_event = native_session_file_event_to_rest_event(event);
+    let payload = serde_json::to_vec(&rest_event)?;
+    Ok(Record::AgentEvent(RecAgentEvent::new(
+        now_ns(),
+        seq.min(u32::MAX as u64) as u32,
+        rest_session_event_kind_tag(&rest_event),
+        payload,
+    )))
+}
+
+fn native_session_file_event_to_rest_event(
+    event: &ah_agents::session_watchers::SessionFileEvent,
+) -> RestSessionEvent {
+    use ah_agents::session_watchers::SessionEntryType;
+
+    let ts = event.detected_at.timestamp_millis() as u64;
+    match &event.entry_type {
+        SessionEntryType::UserMessage { content } => RestSessionEvent::user_input(
+            content.clone(),
+            "text",
+            None,
+            Some("native-session".into()),
+            ts,
+        ),
+        SessionEntryType::ToolUse {
+            tool_name,
+            tool_id,
+            args,
+        } => RestSessionEvent::tool_use(
+            tool_name.clone(),
+            args.to_string(),
+            tool_id.clone().unwrap_or_else(|| event.event_id.clone()),
+            SessionToolStatus::Started,
+            ts,
+        ),
+        SessionEntryType::ToolResult {
+            tool_id,
+            content,
+            is_error,
+        } => {
+            let (tool_name, execution_id) = split_native_tool_result_id(tool_id);
+            let status = if *is_error {
+                SessionToolStatus::Failed
+            } else {
+                SessionToolStatus::Completed
+            };
+            RestSessionEvent::tool_result(tool_name, content.clone(), execution_id, status, ts)
+        }
+        SessionEntryType::AgentMessage {
+            content,
+            is_thinking,
+        } => {
+            let prefix = if *is_thinking {
+                "[session-file:thinking]"
+            } else {
+                "[session-file:agent]"
+            };
+            RestSessionEvent::log(
+                SessionLogLevel::Info,
+                format!("{prefix} {}", truncate_native_session_text(content, 200)),
+                None,
+                ts,
+            )
+        }
+        SessionEntryType::SessionHeader {
+            session_id,
+            cwd: _,
+            metadata: _,
+        } => RestSessionEvent::log(
+            SessionLogLevel::Info,
+            format!("[session-file:header] session_id={session_id}"),
+            None,
+            ts,
+        ),
+        SessionEntryType::Unknown { description } => RestSessionEvent::log(
+            SessionLogLevel::Info,
+            format!("[session-file:unknown] {description}"),
+            None,
+            ts,
+        ),
+    }
+}
+
+fn split_native_tool_result_id(tool_id: &str) -> (String, String) {
+    if let Some((tool_name, execution_id)) = tool_id.split_once(':') {
+        if !tool_name.is_empty() && !execution_id.is_empty() {
+            return (tool_name.to_string(), execution_id.to_string());
+        }
+    }
+    ("unknown".to_string(), tool_id.to_string())
+}
+
+fn truncate_native_session_text(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
+    match event {
+        RestSessionEvent::ToolUse(_) | RestSessionEvent::ToolResult(_) => EVENT_TAG_TOOL_EXECUTION,
+        RestSessionEvent::FileEdit(_)
+        | RestSessionEvent::FileRead(_)
+        | RestSessionEvent::Diff(_) => EVENT_TAG_FILE_MODIFICATION,
+        RestSessionEvent::UserInput(_) => EVENT_TAG_USER_MESSAGE,
+        RestSessionEvent::Status(_)
+        | RestSessionEvent::Workspace(_)
+        | RestSessionEvent::TurnComplete(_)
+        | RestSessionEvent::Orchestration(_)
+        | RestSessionEvent::FleetFence(_)
+        | RestSessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
+        RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
+        RestSessionEvent::Log(_)
+        | RestSessionEvent::Error(_)
+        | RestSessionEvent::Thought(_)
+        | RestSessionEvent::Plan(_)
+        | RestSessionEvent::LlmRequest(_)
+        | RestSessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
+    }
 }
 
 #[async_trait]
@@ -2024,6 +2418,29 @@ impl LocalServices for InVmLocalServices {
         // ones get explicit values.
         let recordings_dir = pick_recordings_dir(&session_id);
         let ahr_path = recordings_dir.join("events.ahr");
+        let recordings_root = recordings_dir.parent().unwrap_or(&recordings_dir).to_path_buf();
+        let upload_seq = Arc::new(AtomicU64::new(0));
+        let (live_uploader, uploader_init_error): (Option<Arc<AhrUploader>>, Option<String>) =
+            if let Some(ref url) = self.server_url {
+                match AhrUploader::new(url, recordings_root) {
+                    Ok(uploader) => (Some(Arc::new(uploader)), None),
+                    Err(err) => {
+                        warn!(
+                            component = "in-vm-local-services",
+                            session_id = %session_id,
+                            server_url = %url,
+                            error = %err,
+                            "SC8: failed to construct AhrUploader; recording stays VM-local only"
+                        );
+                        (
+                            None,
+                            Some(format!("AhrUploader construction failed for {url}: {err}")),
+                        )
+                    }
+                }
+            } else {
+                (None, None)
+            };
 
         // The recorder's PTY is created in its own thread — match the
         // host terminal size if we can sniff it, otherwise fall back
@@ -2388,6 +2805,15 @@ impl LocalServices for InVmLocalServices {
             trace_shim_path,
             ..Default::default()
         };
+        let native_session_upload = live_uploader.as_ref().and_then(|uploader| {
+            spawn_native_session_event_uploader(
+                session_id.clone(),
+                &binary,
+                agent_home.clone(),
+                uploader.clone(),
+                upload_seq.clone(),
+            )
+        });
 
         // SC8: PassthroughRecorder is !Send (its event_fusion
         // pipeline holds Rc<RefCell<TerminalState>>), so we drive it
@@ -2460,6 +2886,9 @@ impl LocalServices for InVmLocalServices {
             ahr_path = %ahr_path.display(),
             "SC8: recorder finished; agent process exited"
         );
+        if let Some(guard) = native_session_upload {
+            guard.stop().await;
+        }
 
         // SC21 A2: signal the cmdtrace server to shut down and wait
         // briefly so any in-flight shim events land in the sidecar
@@ -2488,77 +2917,68 @@ impl LocalServices for InVmLocalServices {
         // SC8: stream the recorded AHR file to the host via the same
         // AhrUploader machinery the local `ah serve` daemon uses for
         // upstream AHR replication.
-        let upload_summary = if let Some(ref url) = self.server_url {
-            match AhrUploader::new(url, recordings_dir.clone()) {
-                Ok(uploader) => {
-                    let uploader = Arc::new(uploader);
-                    let last_seq = match upload_ahr_to_host(&uploader, &session_id, &ahr_path).await
-                    {
-                        Ok(seq) => seq,
-                        Err(err) => {
-                            warn!(
-                                component = "in-vm-local-services",
-                                session_id = %session_id,
-                                error = %err,
-                                "SC8: AHR upload preparation failed"
-                            );
-                            0
-                        }
-                    };
-                    // SC21 A2: also upload the cmdtrace sidecar AHR
-                    // (best-effort — missing sidecar is fine on
-                    // images that don't ship the shim).
-                    if sidecar_ahr_path.exists() {
-                        match upload_ahr_to_host(&uploader, &session_id, &sidecar_ahr_path).await {
-                            Ok(extra) => debug!(
-                                component = "in-vm-local-services",
-                                session_id = %session_id,
-                                sidecar = %sidecar_ahr_path.display(),
-                                records = extra,
-                                "SC21 A2: cmdtrace sidecar AHR uploaded"
-                            ),
-                            Err(err) => warn!(
-                                component = "in-vm-local-services",
-                                session_id = %session_id,
-                                sidecar = %sidecar_ahr_path.display(),
-                                error = %err,
-                                "SC21 A2: cmdtrace sidecar AHR upload failed"
-                            ),
-                        }
+        let upload_summary = if let (Some(url), Some(uploader)) =
+            (self.server_url.as_ref(), live_uploader.as_ref())
+        {
+            let last_seq =
+                match upload_ahr_to_host(uploader, &session_id, &ahr_path, &upload_seq).await {
+                    Ok(seq) => seq,
+                    Err(err) => {
+                        warn!(
+                            component = "in-vm-local-services",
+                            session_id = %session_id,
+                            error = %err,
+                            "SC8: AHR upload preparation failed"
+                        );
+                        upload_seq.load(Ordering::SeqCst)
                     }
-                    // Block until every queued frame is acked or 30 s
-                    // elapse — whichever comes first — so the host has
-                    // the full session in its DB by the time we
-                    // return.
-                    uploader.flush_all_for_shutdown(std::time::Duration::from_secs(30)).await;
-                    if last_seq > 0 {
-                        let acknowledged_seq = uploader.acknowledged_seq(&session_id).await;
-                        if let Err(err) = uploader.finalize(&session_id, acknowledged_seq).await {
-                            warn!(
-                                component = "in-vm-local-services",
-                                session_id = %session_id,
-                                enqueued_seq = last_seq,
-                                acknowledged_seq,
-                                error = %err,
-                                "SC8: finalize POST failed"
-                            );
-                        }
-                    }
-                    Some(format!(
-                        "uploaded {last_seq} AHR records to {url} session {session_id}"
-                    ))
+                };
+            // SC21 A2: also upload the cmdtrace sidecar AHR
+            // (best-effort — missing sidecar is fine on images that don't ship
+            // the shim).
+            if sidecar_ahr_path.exists() {
+                match upload_ahr_to_host(uploader, &session_id, &sidecar_ahr_path, &upload_seq)
+                    .await
+                {
+                    Ok(extra) => debug!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        sidecar = %sidecar_ahr_path.display(),
+                        last_seq = extra,
+                        "SC21 A2: cmdtrace sidecar AHR uploaded"
+                    ),
+                    Err(err) => warn!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        sidecar = %sidecar_ahr_path.display(),
+                        error = %err,
+                        "SC21 A2: cmdtrace sidecar AHR upload failed"
+                    ),
                 }
-                Err(err) => {
+            }
+            // Block until every queued frame is acked or 30 s elapse — whichever
+            // comes first — so the host has the full session in its DB by the
+            // time we return.
+            uploader.flush_all_for_shutdown(std::time::Duration::from_secs(30)).await;
+            let final_seq = upload_seq.load(Ordering::SeqCst);
+            if final_seq > 0 {
+                let acknowledged_seq = uploader.acknowledged_seq(&session_id).await;
+                if let Err(err) = uploader.finalize(&session_id, acknowledged_seq).await {
                     warn!(
                         component = "in-vm-local-services",
                         session_id = %session_id,
-                        server_url = %url,
+                        enqueued_seq = final_seq,
+                        acknowledged_seq,
                         error = %err,
-                        "SC8: failed to construct AhrUploader; recording stays VM-local only"
+                        "SC8: finalize POST failed"
                     );
-                    Some(format!("AhrUploader construction failed for {url}: {err}"))
                 }
             }
+            Some(format!(
+                "uploaded {last_seq} final AHR sequence to {url} session {session_id}"
+            ))
+        } else if let Some(error) = uploader_init_error {
+            Some(error)
         } else {
             warn!(
                 component = "in-vm-local-services",
@@ -4081,6 +4501,58 @@ mod tests {
         // Either /usr/local/bin/codex (when present in the sandbox)
         // or just "codex" (CI / macOS dev box).
         assert!(resolved.ends_with("codex"));
+    }
+
+    #[test]
+    fn vm_native_session_watch_root_uses_actual_agent_home() {
+        let root = vm_native_session_watch_root(Path::new("/home/agent"), AgentSoftware::Claude)
+            .expect("Claude should have a VM native session root");
+
+        assert_eq!(root, PathBuf::from("/home/agent/.claude/projects"));
+        assert!(
+            !root.to_string_lossy().contains(".agent-harbor/agents"),
+            "in-VM direct launches must watch the HOME the agent actually writes"
+        );
+    }
+
+    #[test]
+    fn native_session_file_event_encodes_reconstructable_ahr_payload() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+        use ah_core::observed_events::AgentType;
+
+        let event = SessionFileEvent::new(
+            "tool-event".to_string(),
+            SessionEntryType::ToolUse {
+                tool_name: "Bash".to_string(),
+                tool_id: Some("toolu-123".to_string()),
+                args: serde_json::json!({"command": "cargo test"}),
+            },
+            0,
+            AgentType::ClaudeCode,
+        );
+
+        let record = native_session_file_event_to_ahr_record(&event, 42)
+            .expect("native event should encode as AHR");
+
+        let Record::AgentEvent(agent_event) = record else {
+            panic!("native session events must be encoded as AHR AgentEvent records");
+        };
+        assert_eq!(agent_event.event_idx, 42);
+        assert_eq!(agent_event.event_kind_tag, EVENT_TAG_TOOL_EXECUTION);
+
+        let decoded: RestSessionEvent =
+            serde_json::from_slice(&agent_event.payload).expect("decode REST session event");
+        match decoded {
+            RestSessionEvent::ToolUse(tool) => {
+                assert_eq!(String::from_utf8(tool.tool_name).unwrap(), "Bash");
+                assert_eq!(
+                    String::from_utf8(tool.tool_execution_id).unwrap(),
+                    "toolu-123"
+                );
+                assert_eq!(tool.status, SessionToolStatus::Started);
+            }
+            other => panic!("expected ToolUse event, got {other:?}"),
+        }
     }
 
     #[test]
