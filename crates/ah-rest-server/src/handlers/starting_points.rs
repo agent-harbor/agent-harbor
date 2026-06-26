@@ -166,6 +166,16 @@ fn allow_unregistered_starting_points(state: &AppState) -> bool {
     matches!(state.config.deployment_mode, DeploymentMode::SingleUser)
 }
 
+fn tenant_supplied_build_command_forbidden(
+    state: &AppState,
+    kind: StartingPointKind,
+    build_command: Option<&str>,
+) -> bool {
+    matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+        && matches!(kind, StartingPointKind::CleanBuild)
+        && build_command.is_some_and(|command| !command.trim().is_empty())
+}
+
 // ---------------------------------------------------------------------------
 // Query parameters
 // ---------------------------------------------------------------------------
@@ -195,6 +205,15 @@ pub async fn create_starting_point(
 ) -> ServerResult<Json<StartingPointResponse>> {
     let provider = get_provider(&state)?;
     let kind = parse_kind(&request.kind)?;
+    if tenant_supplied_build_command_forbidden(&state, kind, request.build_command.as_deref()) {
+        tracing::warn!(
+            "rejected tenant-supplied starting-point build command in multi-tenant mode"
+        );
+        return Err(ServerError::BadRequest(
+            "tenant-supplied starting-point build commands are not allowed in multi-tenant mode"
+                .to_string(),
+        ));
+    }
 
     info!(
         repo_url = %request.repo_url,

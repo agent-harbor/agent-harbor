@@ -404,6 +404,8 @@ fn build_agent_arg_plan(
     }
     if is_claude && non_interactive {
         args.push("--print".to_string());
+        args.push("--permission-mode".to_string());
+        args.push("bypassPermissions".to_string());
     }
     if let Some(model) = model {
         args.push("--model".to_string());
@@ -3875,7 +3877,10 @@ mod tests {
     #[test]
     fn build_agent_args_claude_non_interactive_uses_print_and_stdin_prompt() {
         let plan = build_agent_arg_plan("claude", None, Some("hello"), true);
-        assert_eq!(plan.args, vec!["--print"]);
+        assert_eq!(
+            plan.args,
+            vec!["--print", "--permission-mode", "bypassPermissions"]
+        );
         assert_eq!(plan.stdin_prompt.as_deref(), Some("hello"));
         assert_eq!(plan.prompt_dir, Some(".claude/agent-harbor-prompts"));
     }
@@ -3891,7 +3896,11 @@ mod tests {
     fn wrap_agent_command_with_prompt_stdin_keeps_prompt_out_of_argv() {
         let (program, args) = wrap_agent_command_with_prompt_stdin(
             "claude".to_string(),
-            vec!["--print".to_string()],
+            vec![
+                "--print".to_string(),
+                "--permission-mode".to_string(),
+                "bypassPermissions".to_string(),
+            ],
             Path::new("/home/agent/.claude/agent-harbor-prompts/prompt-1"),
         );
         assert_eq!(program, "/bin/sh");

@@ -3027,20 +3027,42 @@ async fn run_reviewer_process(
         status = child.wait() => {
             status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?
         }
-        interrupt = tokio::signal::ctrl_c() => {
-            if let Err(err) = interrupt {
-                tracing::debug!(reviewer, error = %err, "failed to listen for reviewer interrupt");
-            }
+        interrupt = reviewer_shutdown_signal() => {
+            let signal_name = match interrupt {
+                Ok(signal_name) => signal_name,
+                Err(err) => {
+                    tracing::debug!(reviewer, error = %err, "failed to listen for reviewer interrupt");
+                    "unknown shutdown signal"
+                }
+            };
             #[cfg(unix)]
             cleanup_reviewer_process_group_after_exit(process_group_id).await;
             await_reviewer_output(output_tasks).await;
-            anyhow::bail!("{reviewer} reviewer interrupted");
+            anyhow::bail!("{reviewer} reviewer interrupted by {signal_name}");
         }
     };
     await_reviewer_output(output_tasks).await;
     #[cfg(unix)]
     cleanup_reviewer_process_group_after_exit(process_group_id).await;
     Ok(ReviewerProcessStatus::Exited(status))
+}
+
+#[cfg(unix)]
+async fn reviewer_shutdown_signal() -> std::io::Result<&'static str> {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        interrupt = tokio::signal::ctrl_c() => {
+            interrupt?;
+            Ok("SIGINT")
+        }
+        _ = sigterm.recv() => Ok("SIGTERM"),
+    }
+}
+
+#[cfg(not(unix))]
+async fn reviewer_shutdown_signal() -> std::io::Result<&'static str> {
+    tokio::signal::ctrl_c().await?;
+    Ok("SIGINT")
 }
 
 fn configure_reviewer_stdio(command: &mut Command) {
@@ -7427,6 +7449,64 @@ mod tests {
         let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
         panic!(
             "successful reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
+            log_file.display(),
+            size
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(review_process_sigterm)]
+    async fn reviewer_process_sigterm_cleans_up_child_process_tree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let child_pid_file = dir.path().join("sigterm-reviewer-child.pid");
+        let log_file = dir.path().join(format!(
+            "reviewer-process-sigterm-cleanup-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&log_file, "starting SIGTERM reviewer cleanup regression\n").expect("write log");
+
+        let script = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; kill -TERM {}; wait \"$child\"",
+            shell_escape(&child_pid_file.display().to_string()),
+            std::process::id()
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let err = run_reviewer_process(&mut command, "process-tree-sigterm")
+            .await
+            .expect_err("SIGTERM should interrupt the reviewer process");
+        assert!(
+            err.to_string().contains("interrupted by SIGTERM"),
+            "unexpected interrupt error: {err:#}"
+        );
+
+        let child_pid_text = fs::read_to_string(&child_pid_file).unwrap_or_else(|err| {
+            let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+            panic!(
+                "child pid file was not written: {err}. full log: {} ({} bytes)",
+                log_file.display(),
+                size
+            );
+        });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().expect("child pid should parse");
+
+        for _ in 0..50 {
+            if !process_is_live(child_pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let _ = unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+        panic!(
+            "SIGTERM-interrupted reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
             log_file.display(),
             size
         );

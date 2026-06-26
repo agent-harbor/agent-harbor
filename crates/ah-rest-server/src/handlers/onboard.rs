@@ -6,9 +6,9 @@
 //! These endpoints expose the shared onboarding logic from ah-core via REST API,
 //! allowing the Electron GUI to use the same backend as the CLI wizard.
 
-use crate::ServerResult;
+use crate::{ServerError, ServerResult, config::DeploymentMode, state::AppState};
 use ah_core::onboard::{OnboardingState, UserSelections};
-use axum::extract::Json;
+use axum::extract::{Json, State};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -246,6 +246,17 @@ pub struct EnableFskitResponse {
     pub error: Option<String>,
 }
 
+fn ensure_local_browser_profile_onboarding(state: &AppState) -> ServerResult<()> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return Err(ServerError::Forbidden(
+            "server-local browser profile onboarding is only available in single-user mode"
+                .to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// GET /api/onboard/status - Get comprehensive onboarding status
 ///
 /// Returns all information needed to initialize the onboarding wizard, including
@@ -458,7 +469,10 @@ pub async fn import_credentials(
     ),
     tag = "onboarding"
 )]
-pub async fn get_browser_profiles() -> ServerResult<Json<BrowserProfilesResponse>> {
+pub async fn get_browser_profiles(
+    State(state): State<AppState>,
+) -> ServerResult<Json<BrowserProfilesResponse>> {
+    ensure_local_browser_profile_onboarding(&state)?;
     let detected = ah_core::onboard::detect_browser_profiles();
 
     let profiles = detected
@@ -496,8 +510,10 @@ pub async fn get_browser_profiles() -> ServerResult<Json<BrowserProfilesResponse
     tag = "onboarding"
 )]
 pub async fn migrate_cookies(
+    State(state): State<AppState>,
     Json(req): Json<MigrateCookiesRequest>,
 ) -> ServerResult<Json<MigrateCookiesResponse>> {
+    ensure_local_browser_profile_onboarding(&state)?;
     let mut results = Vec::new();
 
     for path_str in &req.profile_paths {

@@ -26,6 +26,7 @@ use ah_core::EventStoragePolicy;
 use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild, OperatingSystem,
 };
+use ah_fs_snapshots::GitProvider;
 use ah_local_db::DEFAULT_TENANT_ID;
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_rest_api_contract::{
@@ -45,11 +46,14 @@ use ah_rest_server::{
     tray_metrics::TokenRateAggregator,
 };
 use ah_semantic_index::{DocType, DocumentMeta, SemanticIndex, SqliteSemanticIndex};
-use ah_starting_point::{InMemoryStartingPointProvider, StartingPointProvider};
+use ah_starting_point::{
+    HostFsStartingPointProvider, InMemoryStartingPointProvider, StartingPointProvider,
+};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serial_test::serial;
+use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
 /// JWT claims structure matching auth.rs
@@ -279,6 +283,33 @@ async fn wait_for_health(base_url: &str) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+fn create_starting_point_test_repo() -> (TempDir, String) {
+    let dir = TempDir::new().expect("create starting point test repo");
+    let repo = dir.path();
+    run_git(repo, &["init"]);
+    run_git(repo, &["config", "user.email", "test@test.com"]);
+    run_git(repo, &["config", "user.name", "Test"]);
+    run_git(repo, &["config", "commit.gpgSign", "false"]);
+
+    fs::write(repo.join("README.md"), "# starting point security test\n")
+        .expect("write test repo file");
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "initial commit"]);
+
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .expect("git rev-parse");
+    assert!(
+        output.status.success(),
+        "git rev-parse failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let commit = String::from_utf8(output.stdout).expect("utf8 commit").trim().to_string();
+    (dir, commit)
 }
 
 async fn read_first_sse_frame(
@@ -945,6 +976,122 @@ async fn test_multi_tenant_rejects_tenant_supplied_acp_launch_command() {
     assert!(
         !marker.exists(),
         "tenant-supplied ACP launch command must not execute on the server host"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_multi_tenant_rejects_tenant_supplied_starting_point_build_command() {
+    let mut log = TestLog::new("tenant-supplied-starting-point-build-command");
+    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let temp = tempfile::tempdir().expect("starting point attack tempdir");
+    let marker = temp.path().join("tenant-starting-point-command-executed");
+    let (repo_dir, commit) = create_starting_point_test_repo();
+    let repo_url = repo_dir.path().to_string_lossy().to_string();
+    let work_dir = tempfile::tempdir().expect("starting point provider work dir");
+    let git_provider = GitProvider::with_config(
+        work_dir.path().join("shadows"),
+        work_dir.path().join("worktrees"),
+        false,
+    );
+    let provider = Arc::new(HostFsStartingPointProvider::new(Box::new(git_provider)))
+        as Arc<dyn StartingPointProvider>;
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+    let (base_url, handle) = spawn_server_with_starting_point_provider(config, provider).await;
+    let client = Client::new();
+    let token = create_jwt_token(Some(tenant_id));
+
+    let response = client
+        .post(format!("{}/api/v1/starting-points", base_url))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "repo_url": repo_url,
+            "commit": commit,
+            "build_command": format!("printf pwned > {}", marker.display()),
+            "kind": "clean-build"
+        }))
+        .send()
+        .await
+        .expect("create starting point with custom build command");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!(
+        "custom starting-point build command status={status} body={body}"
+    ));
+
+    assert_eq!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "multi-tenant starting-point creation must reject tenant-supplied build commands before spawning; body={body}"
+    );
+    assert!(
+        !marker.exists(),
+        "tenant-supplied starting-point build command must not execute on the server host"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_multi_tenant_rejects_server_local_browser_profile_onboarding() {
+    let mut log = TestLog::new("server-local-browser-profile-onboarding");
+    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let token = create_jwt_token(Some(tenant_id));
+    let auth = format!("Bearer {}", token);
+
+    let list_response = client
+        .get(format!("{}/api/onboard/browser-profiles", base_url))
+        .header("Authorization", auth.as_str())
+        .send()
+        .await
+        .expect("list browser profiles in multi-tenant mode");
+    let list_status = list_response.status();
+    let list_body = list_response.text().await.unwrap_or_default();
+    log.record(format!(
+        "browser profile discovery status={list_status} body={list_body}"
+    ));
+    assert_eq!(
+        list_status,
+        reqwest::StatusCode::FORBIDDEN,
+        "multi-tenant browser profile discovery must not enumerate server-local profiles; body={list_body}"
+    );
+
+    let arbitrary_profile = tempfile::tempdir()
+        .expect("arbitrary profile tempdir")
+        .path()
+        .join("tenant-supplied-profile-path");
+    let migrate_response = client
+        .post(format!("{}/api/onboard/migrate-cookies", base_url))
+        .header("Authorization", auth.as_str())
+        .json(&serde_json::json!({
+            "profile_paths": [arbitrary_profile.to_string_lossy()]
+        }))
+        .send()
+        .await
+        .expect("migrate browser cookies in multi-tenant mode");
+    let migrate_status = migrate_response.status();
+    let migrate_body = migrate_response.text().await.unwrap_or_default();
+    log.record(format!(
+        "browser cookie migration status={migrate_status} body={migrate_body}"
+    ));
+    assert_eq!(
+        migrate_status,
+        reqwest::StatusCode::FORBIDDEN,
+        "multi-tenant browser cookie migration must reject tenant-supplied server paths; body={migrate_body}"
     );
 
     handle.abort();

@@ -111,7 +111,7 @@ fn checkout_workspace_commit(cwd: &std::path::Path, commit: &str) -> Result<()> 
         return Ok(());
     }
 
-    let output = run_git_command(cwd, &["checkout", commit], "checkout")?;
+    let output = run_git_command(cwd, &["checkout", "--", commit], "checkout")?;
     ensure_git_success(output, "checkout").map(|_| ())
 }
 
@@ -742,6 +742,89 @@ mod tests {
     use std::collections::HashMap;
 
     use ah_domain_types::fs_snapshots::SnapshotProviderKind;
+
+    #[cfg(unix)]
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn set_os(key: &'static str, value: std::ffi::OsString) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.previous {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(host_fs_git_path)]
+    fn checkout_workspace_commit_terminates_git_options_before_commit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake git bin");
+        let git_path = fake_bin.join("git");
+        let log_path = temp.path().join("git-argv.log");
+        std::fs::write(
+            &git_path,
+            r#"#!/bin/sh
+printf '%s' "$#" >> "$AH_FAKE_GIT_ARGV_LOG"
+for arg in "$@"; do
+  printf '\t%s' "$arg" >> "$AH_FAKE_GIT_ARGV_LOG"
+done
+printf '\n' >> "$AH_FAKE_GIT_ARGV_LOG"
+if [ "$1" = "rev-parse" ]; then
+  printf 'current-head\n'
+  exit 0
+fi
+if [ "$1" = "checkout" ]; then
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .expect("write fake git");
+        let mut permissions =
+            std::fs::metadata(&git_path).expect("fake git metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&git_path, permissions).expect("chmod fake git");
+
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_GIT_ARGV_LOG", &log_path);
+
+        checkout_workspace_commit(temp.path(), "--orphan=pwn")
+            .expect("fake checkout should succeed");
+
+        let log = std::fs::read_to_string(&log_path).expect("read fake git argv log");
+        assert!(
+            log.lines().any(|line| line == "3\tcheckout\t--\t--orphan=pwn"),
+            "checkout must pass -- before attacker-controlled commit names; log:\n{log}"
+        );
+    }
 
     /// Verify that `starting_point_snapshot_id` correctly extracts the
     /// snapshot ID from a `StorageBackend::FsSnapshot` variant.
