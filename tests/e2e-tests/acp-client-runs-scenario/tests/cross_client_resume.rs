@@ -503,6 +503,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
         secret_shielding: None,
+        sudo: None,
         agents: vec![agent],
         llm_provider: None,
         statistics: None,

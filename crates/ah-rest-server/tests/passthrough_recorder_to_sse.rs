@@ -248,6 +248,7 @@ impl PassthroughRecorderTestHarness {
             vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
             admission: None,
             safety_controller: None,
+            sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
@@ -282,6 +283,7 @@ impl PassthroughRecorderTestHarness {
                 branch: None,
                 commit: None,
             },
+            sudo: None,
             agents: vec![ah_domain_types::AgentChoice {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: ah_domain_types::AgentSoftware::Claude,

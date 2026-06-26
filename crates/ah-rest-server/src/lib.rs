@@ -59,6 +59,7 @@ pub mod service_activator;
 pub mod services;
 pub mod slack_inbound;
 pub mod state;
+pub mod sudo_approvals;
 pub mod task_socket;
 pub mod tray_metrics;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`

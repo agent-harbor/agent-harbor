@@ -696,6 +696,7 @@ impl DefaultServerDependencies {
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             admission: None,
             safety_controller: None,
+            sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
         };
 
         // Best-effort: pick up adapter manifests from

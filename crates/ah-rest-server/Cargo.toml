@@ -55,6 +55,10 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 ah-executor-control-proto = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-ipc = { workspace = true }
+# Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
+# in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
+# PolicyScope vocabulary the sudo-approval endpoints bridge to.
+ah-sudo-broker = { workspace = true }
 
 # Database
 ah-auth = { path = "../../platform/crates/ah-auth" }

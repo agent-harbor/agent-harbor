@@ -862,6 +862,17 @@ impl Server {
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route("/sessions/:id", put(handlers::sessions::update_session))
             .route("/sessions/:id", delete(handlers::sessions::delete_session))
+            // Configurable Sudo Broker (M6): list a session's pending sudo
+            // approvals and resolve one with a Decision (+ optional transient
+            // credential) via the broker's PendingRegistry seam.
+            .route(
+                "/sessions/:id/sudo-approvals",
+                get(handlers::sudo_approvals::list_sudo_approvals),
+            )
+            .route(
+                "/sessions/:id/sudo-approvals/:rid/decision",
+                post(handlers::sudo_approvals::resolve_sudo_approval),
+            )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
             .route(

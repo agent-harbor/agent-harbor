@@ -310,6 +310,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
         admission: None,
         safety_controller: None,
+        sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

@@ -146,6 +146,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         working_copy_mode: None,
         sandbox: None,
         secret_shielding: None,
+        sudo: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Acp,

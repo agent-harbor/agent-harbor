@@ -308,6 +308,21 @@ pub async fn create_task(
         ));
     }
 
+    // Configurable Sudo Broker (M6): fold a top-level `sudo` config into the
+    // session's `sandbox.sudo` so a single source of truth flows to the session
+    // record and the launch path. The top-level field wins over any embedded
+    // `sandbox.sudo`. This makes `request.sudo` behave exactly like the
+    // `[sudo]` config section while keeping the field optional (absent = no
+    // change). The merge happens before sandbox-default resolution so the
+    // resolved sandbox carries the effective sudo config.
+    if let Some(top_level_sudo) = request.sudo.clone() {
+        let mut sandbox = request.sandbox.take().unwrap_or_default();
+        let mut sudo = sandbox.sudo.clone().unwrap_or_default();
+        sudo.merge(&top_level_sudo);
+        sandbox.sudo = Some(sudo);
+        request.sandbox = Some(sandbox);
+    }
+
     if let Some(sandbox) = request.sandbox.take() {
         let capacity = state.sandbox_host_capacity.host_capacity();
         let sandbox = resolve_sandbox_defaults_for_host(sandbox, capacity);
@@ -961,6 +976,28 @@ pub async fn create_task(
                 }
             }
         }
+    }
+
+    // Configurable Sudo Broker (M6): when the task is created with an armed
+    // `[sudo]` config (either top-level `sudo` or `sandbox.sudo`), arm a
+    // per-session broker bridge so the agent's privileged invocations are
+    // policy-checked and dynamic requests surface via the
+    // `GET/POST /api/v1/sessions/{id}/sudo-approvals` endpoints. Registering a
+    // `PendingRegistry` per session makes the armed state observable and wires
+    // the REST decision endpoint to the broker's M2 `list_pending`/`resolve`
+    // seam. When no sudo config is present (the default), nothing is registered
+    // and behavior is unchanged.
+    if request.sudo_armed() {
+        for sid in &session_ids {
+            state
+                .sudo_approvals
+                .register(sid.clone(), ah_sudo_broker::PendingRegistry::new());
+        }
+        tracing::info!(
+            task_id = %task_id,
+            session_count = session_ids.len(),
+            "Armed per-session sudo broker bridge for task"
+        );
     }
 
     Ok(Json(CreateTaskResponse {

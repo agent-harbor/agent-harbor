@@ -154,6 +154,7 @@ mod tests {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -207,6 +208,7 @@ mod tests {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -309,6 +311,7 @@ mod tests {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -600,6 +603,7 @@ mod tests {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,

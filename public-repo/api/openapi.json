@@ -2014,6 +2014,17 @@
               }
             ]
           },
+          "sudo": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SudoConfig",
+                "description": "Configurable sudo broker settings for the task's session(s).\n\nMirrors the CLI `--allowed-sudo-commands` / `--allow-dynamic-sudo` /\n`--sudo-run-as` / `--no-sudo-daemon` launch flags (and the `[sudo]`\nconfig section): when present and armed (either `allow-dynamic = true`\nor a non-empty `allowed-commands`), a per-session sudo broker is armed so\nprivileged `sudo` invocations are policy-checked and, when dynamic\nrequests are enabled, surfaced for human approval via the\n`GET/POST /api/v1/sessions/{id}/sudo-approvals` endpoints.\n\nAll fields are optional and default to \"sudo disabled\", so omitting this\nfield preserves the current behavior. When both this top-level `sudo`\nfield and `sandbox.sudo` are supplied, this top-level value wins.\n\nSee `specs/Public/Sandboxing/Sudo-Broker.md` \"REST integration\".\n\nExample:\n```json\n{\n  \"sudo\": {\n    \"allow-dynamic\": true,\n    \"allowed-commands\": \"apt-get *, npm i -g *\",\n    \"run-as\": \"root\"\n  }\n}\n```"
+              }
+            ]
+          },
           "taskContextFiles": {
             "type": [
               "array",
@@ -4746,6 +4757,46 @@
           }
         }
       },
+      "ResolveSudoApprovalRequest": {
+        "type": "object",
+        "description": "Request body for\n`POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision`.\n\nCarries the [`SudoDecision`] to apply and, when the broker is unarmed and the\ndecision is an approval, an OPTIONAL transient credential (e.g. a password)\nused to arm the fallback `sudo -v` backend. The credential is NEVER persisted,\nlogged, or audited — it rides out-of-band of the decision exactly as the M2\n`ApprovalOutcome.credential` slot defines.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "credential": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional transient credential to arm the fallback backend. `None` when\nalready armed or running via the root daemon. Never persisted/logged."
+          },
+          "decision": {
+            "$ref": "#/components/schemas/SudoDecision",
+            "description": "The decision to apply (allow/deny, optionally persisted)."
+          }
+        }
+      },
+      "ResolveSudoApprovalResponse": {
+        "type": "object",
+        "description": "Response body for the sudo-approval decision endpoint.",
+        "required": [
+          "id",
+          "resolved"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request id that was resolved.",
+            "minimum": 0
+          },
+          "resolved": {
+            "type": "boolean",
+            "description": "Whether a pending request with this id was found and resolved. `false`\nwhen the id was unknown or already resolved."
+          }
+        }
+      },
       "ResourceLimits": {
         "type": "object",
         "description": "Resource limits for runtime execution",
@@ -5005,6 +5056,17 @@
               "type": "string"
             },
             "description": "List of read-write path carve-outs.\n\nThese paths are bind-mounted read-write into the sandbox, bypassing\nthe default read-only sealing. Use for project directories and caches.\n\nCLI: `--rw <PATH>` (repeatable)\nEnv: `AH_SANDBOX_RW_PATHS` (colon-separated)\n\nDefault: [working directory, standard cache directories]"
+          },
+          "sudo": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SudoConfig",
+                "description": "Configurable sudo broker settings for this session.\n\nWhen present and armed (either `allow-dynamic = true` or a non-empty\n`allowed-commands`), a per-session sudo broker is armed for the agent so\nprivileged `sudo` invocations are policy-checked and (optionally)\nsurfaced for human approval. See\n`specs/Public/Sandboxing/Sudo-Broker.md`.\n\nAll fields are optional and default to \"sudo disabled\", preserving the\ncurrent behavior when the section is absent."
+              }
+            ]
           },
           "tmpfs-size": {
             "type": [
@@ -8430,6 +8492,233 @@
           "logLlmRequests": {
             "type": "boolean",
             "description": "Enable request/response logging for debugging.\n\nWhen enabled, full LLM request/response payloads are logged.\nThis is useful for debugging but may generate large log volumes."
+          }
+        }
+      },
+      "SudoApproval": {
+        "type": "object",
+        "description": "A pending sudo approval surfaced to REST clients.\n\nMirrors the broker's `SudoApprovalRequest`. The `requester` is the verified\npeer identity captured by the broker transport, never anything the agent\nreports.",
+        "required": [
+          "id",
+          "sessionId",
+          "requester",
+          "command",
+          "cwd",
+          "runAs",
+          "armed"
+        ],
+        "properties": {
+          "armed": {
+            "type": "boolean",
+            "description": "Whether the broker is already armed (no password needed). When `false`,\nthe surface should collect a password that arms the fallback backend."
+          },
+          "command": {
+            "type": "string",
+            "description": "Canonical target command string (program + args, shell-quoted)."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory of the requesting process."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Broker-assigned request id, unique within the session.",
+            "minimum": 0
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-supplied reason (from `request-sudo --reason`)."
+          },
+          "requester": {
+            "$ref": "#/components/schemas/SudoRequester",
+            "description": "Verified credentials of the requesting peer."
+          },
+          "runAs": {
+            "type": "string",
+            "description": "Identity the command would run as (\"root\" / user name)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "Session identifier for the broker instance."
+          }
+        }
+      },
+      "SudoApprovalListResponse": {
+        "type": "object",
+        "description": "Response body for `GET /api/v1/sessions/{id}/sudo-approvals`.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SudoApproval"
+            },
+            "description": "Currently-pending (unresolved) sudo approvals, ordered by request id."
+          }
+        }
+      },
+      "SudoConfig": {
+        "type": "object",
+        "description": "Configuration for the per-session sudo broker.\n\nAll fields are optional so the section can be partially specified and merged\nacross config layers; a fully-absent `[sudo]` section leaves the broker\ndisabled.",
+        "properties": {
+          "allow-dynamic": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Permit runtime dynamic requests via `ah agent request-sudo`. Arms the\nbroker when `true`.\n\nCLI: `--allow-dynamic-sudo`\nEnv: `AH_SUDO_ALLOW_DYNAMIC`\n\nDefault: false"
+          },
+          "allowed-commands": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Comma-separated allowlist of pre-approved privileged commands (glob\npatterns over the canonical command string). A non-empty value arms the\nbroker.\n\nCLI: `--allowed-sudo-commands <pats>`\nEnv: `AH_SUDO_ALLOWED_COMMANDS`\n\nDefault: \"\" (nothing pre-approved)"
+          },
+          "keepalive-secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Keepalive interval (seconds) for the fallback `sudo -n -v` backend.\n\nEnv: `AH_SUDO_KEEPALIVE_SECS`\n\nDefault: 60",
+            "minimum": 0
+          },
+          "run-as": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Default elevation identity for approved commands.\n\nCLI: `--sudo-run-as <user>`\nEnv: `AH_SUDO_RUN_AS`\n\nDefault: \"root\" (`Administrator` on Windows)"
+          },
+          "use-daemon": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether to use the privileged daemon backend when available. When\n`false`, force the per-session `sudo -v` backend (the `--no-sudo-daemon`\nflag sets this to `false`).\n\nCLI: `--no-sudo-daemon` (sets this to false)\nEnv: `AH_SUDO_USE_DAEMON`\n\nDefault: true"
+          }
+        }
+      },
+      "SudoDecision": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Allow this exact invocation once; do not persist.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "allow"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Refuse this invocation once; do not persist.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "deny"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Allow and persist the approval at the given scope.",
+            "required": [
+              "scope",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "allow-persist"
+                ]
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SudoPolicyScope",
+                "description": "Scope at which to persist this approval."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Deny and persist the refusal at the given scope.",
+            "required": [
+              "scope",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "deny-persist"
+                ]
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SudoPolicyScope",
+                "description": "Scope at which to persist this refusal."
+              }
+            }
+          }
+        ],
+        "description": "A decision about a pending sudo approval. Mirrors the broker's `Decision`.\n\nSerialized as an internally-tagged object with an `action` discriminator,\ne.g. `{\"action\":\"allow\"}` or `{\"action\":\"allow-persist\",\"scope\":\"session\"}`."
+      },
+      "SudoPolicyScope": {
+        "type": "string",
+        "description": "The scope at which a sudo decision is persisted. Mirrors the broker's\n`PolicyScope` (and the sandbox supervisor proto vocabulary).",
+        "enum": [
+          "session",
+          "user",
+          "project",
+          "organization"
+        ]
+      },
+      "SudoRequester": {
+        "type": "object",
+        "description": "Verified credentials of the requesting peer, surfaced read-only to the\napproval UI. Mirrors the broker's `PeerIdentity`.",
+        "properties": {
+          "gid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "POSIX gid of the requesting process, when known.",
+            "minimum": 0
+          },
+          "sid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Windows token SID string, when applicable."
+          },
+          "uid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "POSIX uid of the requesting process, when known.",
+            "minimum": 0
           }
         }
       },

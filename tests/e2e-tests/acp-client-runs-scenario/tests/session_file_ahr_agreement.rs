@@ -1666,6 +1666,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
         secret_shielding: None,
+        sudo: None,
         agents: vec![agent],
         llm_provider: Some(llm_provider),
         statistics: None,

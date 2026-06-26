@@ -10,6 +10,7 @@
 pub mod error;
 pub mod fleet;
 pub mod recording;
+pub mod sudo;
 pub mod types;
 pub mod validation;
 
@@ -17,6 +18,7 @@ pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMeta
 pub use error::*;
 pub use fleet::*;
 pub use recording::*;
+pub use sudo::*;
 pub use types::*;
 
 /// Generate OpenAPI schema for the API contract types
@@ -298,7 +300,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             VoiceScreenContextModePreference,
             UserVoicePreferences,
             UserPreferences,
-            UpdatePreferencesRequest
+            UpdatePreferencesRequest,
+            // Sudo Broker M6 — REST integration
+            SudoPolicyScope,
+            SudoDecision,
+            SudoRequester,
+            SudoApproval,
+            SudoApprovalListResponse,
+            ResolveSudoApprovalRequest,
+            ResolveSudoApprovalResponse
         ))
     )]
     struct ApiDoc;

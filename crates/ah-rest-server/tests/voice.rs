@@ -2334,6 +2334,7 @@ fn seed_session_request(workspace_path: &str) -> CreateTaskRequest {
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
         secret_shielding: None,
+        sudo: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Claude,

@@ -211,6 +211,7 @@ async fn create_task_with_scenario(
         working_copy_mode: None,
         sandbox: None,
         secret_shielding: None,
+        sudo: None,
         agents: vec![agent],
         llm_provider: None,
         statistics: None,

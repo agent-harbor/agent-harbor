@@ -115,6 +115,7 @@ fn task_request_with_context(
         working_copy_mode: None,
         sandbox: None,
         secret_shielding: None,
+        sudo: None,
         agents: vec![agent_choice()],
         llm_provider: None,
         statistics: None,

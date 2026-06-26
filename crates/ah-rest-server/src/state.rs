@@ -2920,6 +2920,17 @@ pub struct AppState {
     /// fallback, so a stop simply surfaces the underlying error. Installed by the
     /// daemon runtime wiring alongside the admission gate + workers.
     pub safety_controller: Option<std::sync::Arc<dyn crate::safety_fallback::SessionStopFallback>>,
+
+    /// Configurable Sudo Broker (Sudo-Broker M6 — REST integration): the
+    /// process-local broker↔REST bridge. Maps a `session_id` to the broker's
+    /// `PendingRegistry` (the M2 approval seam) so the
+    /// `GET/POST /api/v1/sessions/{id}/sudo-approvals` endpoints can list a
+    /// session's pending sudo approvals and post a `Decision` (plus an optional
+    /// transient credential) back to the parked broker invocation via
+    /// `PendingRegistry::resolve`. Empty by default (no broker armed); the
+    /// task-launch path registers a per-session registry when a task is created
+    /// with an armed `[sudo]` config. Cloned cheaply (`Arc` inside).
+    pub sudo_approvals: crate::sudo_approvals::SudoApprovalBridge,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

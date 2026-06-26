@@ -390,6 +390,7 @@ async fn record_ahr_session(
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
         secret_shielding: None,
+        sudo: None,
         agents: vec![agent],
         llm_provider: None,
         statistics: None,

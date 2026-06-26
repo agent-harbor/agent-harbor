@@ -574,6 +574,7 @@ where
             working_copy_mode: None,
             sandbox,
             secret_shielding: None,
+            sudo: None,
             agents,
             llm_provider: None,
             statistics: None,

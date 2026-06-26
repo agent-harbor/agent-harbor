@@ -7,6 +7,7 @@ pub use ah_config_types::sandbox::{MmapExecPolicy, SandboxConfig, SandboxLimits,
 pub use ah_config_types::secret_shielding::{
     SecretShieldMode, SecretShieldingConfig, SecretSource,
 };
+pub use ah_config_types::sudo::SudoConfig;
 use ah_domain_types::{AgentChoice, LogLevel};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -784,6 +785,34 @@ pub struct CreateTaskRequest {
     /// See `specs/Public/Outbound-Secret-Shielding.md`.
     #[serde(rename = "secretShielding", skip_serializing_if = "Option::is_none")]
     pub secret_shielding: Option<SecretShieldingConfig>,
+    /// Configurable sudo broker settings for the task's session(s).
+    ///
+    /// Mirrors the CLI `--allowed-sudo-commands` / `--allow-dynamic-sudo` /
+    /// `--sudo-run-as` / `--no-sudo-daemon` launch flags (and the `[sudo]`
+    /// config section): when present and armed (either `allow-dynamic = true`
+    /// or a non-empty `allowed-commands`), a per-session sudo broker is armed so
+    /// privileged `sudo` invocations are policy-checked and, when dynamic
+    /// requests are enabled, surfaced for human approval via the
+    /// `GET/POST /api/v1/sessions/{id}/sudo-approvals` endpoints.
+    ///
+    /// All fields are optional and default to "sudo disabled", so omitting this
+    /// field preserves the current behavior. When both this top-level `sudo`
+    /// field and `sandbox.sudo` are supplied, this top-level value wins.
+    ///
+    /// See `specs/Public/Sandboxing/Sudo-Broker.md` "REST integration".
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "sudo": {
+    ///     "allow-dynamic": true,
+    ///     "allowed-commands": "apt-get *, npm i -g *",
+    ///     "run-as": "root"
+    ///   }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sudo: Option<SudoConfig>,
     #[validate(length(min = 1, message = "At least one agent must be specified"))]
     pub agents: Vec<AgentChoice>,
     /// LLM provider configuration for agent execution.
@@ -993,6 +1022,21 @@ impl CreateTaskRequest {
         }
 
         false
+    }
+
+    /// Resolve the effective sudo-broker config for this request.
+    ///
+    /// The top-level `sudo` field takes precedence over an embedded
+    /// `sandbox.sudo`; returns `None` when neither is set (broker disabled).
+    pub fn effective_sudo(&self) -> Option<&SudoConfig> {
+        self.sudo
+            .as_ref()
+            .or_else(|| self.sandbox.as_ref().and_then(|s| s.sudo.as_ref()))
+    }
+
+    /// Whether this request arms the sudo broker (either sudo source is armed).
+    pub fn sudo_armed(&self) -> bool {
+        self.effective_sudo().is_some_and(|s| s.is_armed())
     }
 }
 

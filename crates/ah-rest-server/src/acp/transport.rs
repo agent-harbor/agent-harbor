@@ -2896,6 +2896,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         working_copy_mode: None,
         sandbox: None,
         secret_shielding: None,
+        sudo: None,
         agents: vec![agent],
         llm_provider: None,
         statistics: None,

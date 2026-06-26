@@ -1139,6 +1139,36 @@ impl TaskExecutor {
             );
         }
 
+        // Configurable Sudo Broker (M6): when the session's sandbox carries an
+        // armed `[sudo]` config, export it as `AH_SUDO_CONFIG_JSON` so the
+        // launched agent process's arm path (`AgentStartArgs::arm_sudo_broker`,
+        // which reads this var) arms the per-session broker — the same effect as
+        // passing the CLI `--allowed-sudo-commands` / `--allow-dynamic-sudo`
+        // flags. When no sudo config is present, nothing is exported and the
+        // launch is unchanged.
+        if let Some(sudo_cfg) =
+            internal_session.session.sandbox.as_ref().and_then(|s| s.sudo.as_ref())
+        {
+            if sudo_cfg.is_armed() {
+                match serde_json::to_string(sudo_cfg) {
+                    Ok(json) => {
+                        env_vars.push(("AH_SUDO_CONFIG_JSON".to_string(), json));
+                        info!(
+                            session_id = %session_id,
+                            "Armed sudo broker for session via AH_SUDO_CONFIG_JSON"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            session_id = %session_id,
+                            error = %e,
+                            "Failed to serialize sudo config; broker not armed for session"
+                        );
+                    }
+                }
+            }
+        }
+
         // Determine the agent type to use for spawning.
         // If an ACP launch command is specified, use the ACP agent type to enable
         // the ACP bridge for communication with the external agent.
@@ -3739,6 +3769,7 @@ mod tests {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -3838,6 +3869,7 @@ mod tests {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -4082,6 +4114,7 @@ mod tests {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -5726,6 +5759,7 @@ mod tests {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,

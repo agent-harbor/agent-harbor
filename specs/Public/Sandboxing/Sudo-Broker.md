@@ -470,9 +470,12 @@ It is routed exactly like a filesystem `AccessRequest`:
 - **WebUI**: rendered in the notification inbox / approval dialog (M5) with the
   same actions; password entry uses a secure field and is sent over the
   authenticated channel, never persisted.
-- **REST**: surfaced through the pending-approvals stream and resolved via the
-  approval response endpoint (M6), the same endpoints used for FS-access
-  approvals.
+- **REST**: surfaced through the session-scoped sudo-approval endpoints (M6):
+  `GET /api/v1/sessions/{id}/sudo-approvals` lists the pending requests and
+  `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` resolves one,
+  bridging to the broker's in-process `PendingRegistry` (`list_pending` /
+  `resolve`). The decision body carries a `Decision` plus an optional transient
+  credential for the fallback backend.
 
 The response carries a `Decision` and, when arming, the (transient) credential
 material needed by the fallback backend. With a privileged root daemon, no
@@ -490,16 +493,36 @@ credential is transmitted — approval alone authorizes the daemon run.
 
 ## REST integration
 
-- `CreateTaskRequest` / `SandboxConfig` (`ah-config-types`) gain optional
-  fields mirroring the flags: `sudo: Option<SudoConfig>` with
-  `allowed_commands`, `allow_dynamic`, `run_as`, `use_daemon`. This lets a
-  task be launched with the broker armed via the REST API, same as a CLI flag.
-- The interactive approval flow reuses the existing approval endpoints
-  (pending-request stream + decision POST). A sudo request appears as a typed
-  variant in that stream; the decision body accepts the `Decision` plus optional
-  transient credential for the fallback backend.
+- `CreateTaskRequest` / `SandboxConfig` (`ah-config-types`) gain an optional
+  `sudo: Option<SudoConfig>` field mirroring the flags (`allowed_commands`,
+  `allow_dynamic`, `run_as`, `use_daemon`, `keepalive_secs`). This lets a task
+  be launched with the broker armed via the REST API, same as a CLI flag. The
+  field is accepted both at the top level of `CreateTaskRequest` and embedded
+  under `sandbox.sudo`; the top-level value wins when both are supplied, and the
+  resolved config is folded into the session's `sandbox.sudo` so it flows to the
+  session record and the launch path. When the launched agent process starts,
+  the server exports the effective config as `AH_SUDO_CONFIG_JSON` so the agent
+  launcher arms the per-session broker (the same path the CLI flags drive).
+- The interactive approval flow is surfaced through a pair of session-scoped
+  endpoints that bridge to the broker's in-process `PendingRegistry`
+  (`list_pending` / `resolve`) — the same M2 seam the TUI uses:
+  - `GET  /api/v1/sessions/{id}/sudo-approvals` — lists the session's pending
+    `SudoApprovalRequest`s (`SudoApproval` items: id, command, reason, cwd,
+    run-as, verified requester, and the `armed` flag).
+  - `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` — resolves a
+    pending approval; the body carries a `SudoDecision`
+    (`{"action":"allow"}` / `{"action":"deny"}` /
+    `{"action":"allow-persist","scope":"session|user"}` / `deny-persist`) plus an
+    OPTIONAL transient `credential` for the fallback backend. The credential is
+    moved out-of-band straight into the broker outcome and is never persisted,
+    logged, or audited. With a privileged root daemon, no credential is sent —
+    approval alone authorizes the daemon run.
+    Both endpoints are tenant-scoped (the caller must own the session). When no
+    broker is armed for the session, the list endpoint returns an empty list and
+    the decision endpoint returns `404`.
 - All new fields are optional and default to "sudo disabled", preserving
-  current behavior.
+  current behavior (no `[sudo]` config ⇒ no env/PATH/prompt change and no
+  approval endpoints active for the session).
 
 ## Configuration
 

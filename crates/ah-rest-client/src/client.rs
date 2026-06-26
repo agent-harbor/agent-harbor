@@ -1377,6 +1377,7 @@ impl RestClient {
             working_copy_mode: None,
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             llm_provider: None,
             statistics: None,
             delivery: None,

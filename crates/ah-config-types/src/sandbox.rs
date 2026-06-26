@@ -330,6 +330,19 @@ pub struct SandboxConfig {
     /// See: <https://man7.org/linux/man-pages/man2/prctl.2.html> (PR_SET_NO_NEW_PRIVS)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_escape: Option<bool>,
+
+    /// Configurable sudo broker settings for this session.
+    ///
+    /// When present and armed (either `allow-dynamic = true` or a non-empty
+    /// `allowed-commands`), a per-session sudo broker is armed for the agent so
+    /// privileged `sudo` invocations are policy-checked and (optionally)
+    /// surfaced for human approval. See
+    /// `specs/Public/Sandboxing/Sudo-Broker.md`.
+    ///
+    /// All fields are optional and default to "sudo disabled", preserving the
+    /// current behavior when the section is absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sudo: Option<crate::sudo::SudoConfig>,
 }
 
 impl SandboxConfig {
@@ -396,6 +409,12 @@ impl SandboxConfig {
         self.mmap_exec_allowlist.clone()
     }
 
+    /// Whether the embedded sudo broker config arms the broker. Returns `false`
+    /// when no `[sudo]` section is present or it is disarmed.
+    pub fn sudo_armed(&self) -> bool {
+        self.sudo.as_ref().is_some_and(|s| s.is_armed())
+    }
+
     /// Merge another config into this one, with the other config taking precedence.
     ///
     /// Only non-None values from `other` are applied. This is used for config
@@ -458,6 +477,11 @@ impl SandboxConfig {
         }
         if other.allow_escape.is_some() {
             self.allow_escape = other.allow_escape;
+        }
+        if let Some(ref other_sudo) = other.sudo {
+            let mut sudo = self.sudo.clone().unwrap_or_default();
+            sudo.merge(other_sudo);
+            self.sudo = Some(sudo);
         }
     }
 
@@ -553,6 +577,7 @@ pub fn stable_test_sandbox_config() -> SandboxConfig {
         mmap_exec_policy: Some(MmapExecPolicy::Allow),
         mmap_exec_allowlist: Vec::new(),
         allow_escape: Some(true),
+        sudo: None,
     }
 }
 
@@ -928,6 +953,7 @@ mod tests {
                 io_max: Some("8:0 rbps=1048576".to_string()),
             }),
             allow_escape: Some(true),
+            sudo: None,
         };
 
         let json = serde_json::to_string_pretty(&config).unwrap();
@@ -1077,6 +1103,66 @@ mod tests {
         let toml_str = r#"allow-escape = true"#;
         let parsed: SandboxConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(parsed.allow_escape, Some(true));
+    }
+
+    /// Verifies that an embedded `[sudo]` section round-trips through JSON with
+    /// kebab-case keys and is omitted when absent.
+    #[test]
+    fn test_sandbox_config_embeds_sudo_section() {
+        use crate::sudo::SudoConfig;
+
+        // Absent by default and omitted from serialization.
+        let bare = SandboxConfig::default();
+        assert!(bare.sudo.is_none());
+        assert!(!bare.sudo_armed());
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(!json.contains("sudo"), "None sudo omitted: {json}");
+
+        // Present and armed round-trips.
+        let config = SandboxConfig {
+            sudo: Some(SudoConfig {
+                allow_dynamic: Some(true),
+                allowed_commands: Some("apt-get *".to_string()),
+                run_as: Some("root".to_string()),
+                use_daemon: Some(false),
+                keepalive_secs: None,
+            }),
+            ..Default::default()
+        };
+        assert!(config.sudo_armed());
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"sudo\""), "sudo present: {json}");
+        assert!(json.contains("\"allow-dynamic\""), "kebab-case: {json}");
+        let parsed: SandboxConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, config);
+    }
+
+    /// Verifies that merging applies the overlay's `[sudo]` section field-by-field.
+    #[test]
+    fn test_sandbox_config_merge_sudo() {
+        use crate::sudo::SudoConfig;
+
+        let mut base = SandboxConfig {
+            sudo: Some(SudoConfig {
+                allowed_commands: Some("apt-get *".to_string()),
+                use_daemon: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let overlay = SandboxConfig {
+            sudo: Some(SudoConfig {
+                allow_dynamic: Some(true),
+                use_daemon: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        base.merge(&overlay);
+        let sudo = base.sudo.expect("merged sudo");
+        assert_eq!(sudo.allow_dynamic, Some(true)); // added
+        assert_eq!(sudo.allowed_commands, Some("apt-get *".to_string())); // kept
+        assert_eq!(sudo.use_daemon, Some(false)); // overridden
     }
 
     /// Verifies that allow_escape=None is omitted from JSON serialization.

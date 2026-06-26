@@ -454,6 +454,7 @@ impl MockServerDependencies {
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             admission: None,
             safety_controller: None,
+            sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
         };
 
         Ok(Self {
@@ -1821,6 +1822,7 @@ impl RealAgentDependencies {
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             admission: None,
             safety_controller: None,
+            sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
         };
 
         Ok(Self {

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 complete (TUI approval dialog: a `SudoApprovalViewModel` decider surface renders the spec framing "The agent requested to run `<cmd>` as <run_as> in order to: '<reason>'" with [ Approve ] [ Approve for session ] [ Deny ] and a masked password field shown only when `armed == false`; `render_sudo_approval` draws it as a centered overlay on the agent session view; keystrokes route through the view model into an `ApprovalOutcome`, and the agent-session loop posts it to the broker via `PendingRegistry::resolve` — the in-process bridge to the M2 seam — carrying the entered password as the transient credential, never persisted/logged). Next: M5 — WebUI approval dialog: an approval viewmodel + component surfaced via the pending-request stream (SSE/long-poll), a secure transient password field for arming, and a decision POST that resolves the request.
+  :next_steps: M6 complete (REST integration, built before M5 because the WebUI consumes it): `SandboxConfig`/`CreateTaskRequest` gain an optional `sudo: Option<SudoConfig>` field (top-level folded into `sandbox.sudo`, top-level wins) so a task launches with the broker armed via REST; the launch path exports `AH_SUDO_CONFIG_JSON` for an armed session so the agent process arms the per-session broker. A process-local `SudoApprovalBridge` (`AppState.sudo_approvals`) maps a session id to the broker's M2 `PendingRegistry`, surfaced by two tenant-scoped endpoints: `GET /api/v1/sessions/{id}/sudo-approvals` (lists pending `SudoApproval`s from `list_pending`) and `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` (resolves via `PendingRegistry::resolve` with a `SudoDecision` + optional out-of-band transient credential, never persisted/logged). All fields optional; default = sudo disabled. Next: M5 — WebUI approval dialog: an approval viewmodel + component consuming the M6 `GET/POST /sessions/{id}/sudo-approvals` endpoints, a secure transient password field for arming, and a decision POST that resolves the request.
   :last_updated: 2026-06-26
   :current_milestone: M5
-  :executive_summary: M0 (policy engine), M1 (per-session PATH-shim broker), M2 (approval-bus integration), and M3 (CLI/config/prompt integration) complete and green. M2 adds an `ApprovalDecider` seam (the blocking request→decision contract M4-M6 implement) with a real in-broker `PendingRegistry` (id-keyed pending queue an out-of-process surface lists + resolves) and a programmable `MockDecider` for tests. When the policy engine escalates a non-allowlisted command (dynamic enabled), the broker raises a `SudoApprovalRequest` and BLOCKS the invocation until a `Decision` arrives; Allow/AllowPersist runs it via M1's `run_approved`, Deny refuses with 126, and any decider/transport error fails closed. Persistence: session/user-scoped stores short-circuit the prompt; every allow/deny/escalate is JSONL-audited. M3 surfaces all of this to users: the four launch flags arm a per-session broker on the agent-launch path (ArmedBroker creates the shim, prepends it to PATH, exports AH_SUDO_SOCKET/AH_SUDO_*, injects the privileged-commands prompt preamble, and disarms on session end); a `[sudo]` config section + `AH_SUDO_*` env vars resolve with CLI>env>config precedence; `ah agent request-sudo` GRANTS permission (grant-only request, records a session allow, does not run) so the agent's own `sudo <cmd>` then succeeds; and `ah agent audit --sudo` reads the M2 JSONL sink. Disarmed by default — no behavior change without a flag/config. M4 adds the TUI decider surface: a `SudoApprovalViewModel` + `render_sudo_approval` overlay (mirroring the existing per-session `OutputModal` pattern) shows the request framing, the three actions, and a masked password field when unarmed; the entered password rides out-of-band as the `ApprovalOutcome` credential (never persisted/logged). Keystrokes drive the view model to an outcome; the agent-session loop posts it through an in-process `PendingRegistry::resolve` bridge, unblocking the broker. The broker core is unchanged. Next: M5 WebUI approval dialog.
+  :executive_summary: M0 (policy engine), M1 (per-session PATH-shim broker), M2 (approval-bus integration), and M3 (CLI/config/prompt integration) complete and green. M2 adds an `ApprovalDecider` seam (the blocking request→decision contract M4-M6 implement) with a real in-broker `PendingRegistry` (id-keyed pending queue an out-of-process surface lists + resolves) and a programmable `MockDecider` for tests. When the policy engine escalates a non-allowlisted command (dynamic enabled), the broker raises a `SudoApprovalRequest` and BLOCKS the invocation until a `Decision` arrives; Allow/AllowPersist runs it via M1's `run_approved`, Deny refuses with 126, and any decider/transport error fails closed. Persistence: session/user-scoped stores short-circuit the prompt; every allow/deny/escalate is JSONL-audited. M3 surfaces all of this to users: the four launch flags arm a per-session broker on the agent-launch path (ArmedBroker creates the shim, prepends it to PATH, exports AH_SUDO_SOCKET/AH_SUDO_*, injects the privileged-commands prompt preamble, and disarms on session end); a `[sudo]` config section + `AH_SUDO_*` env vars resolve with CLI>env>config precedence; `ah agent request-sudo` GRANTS permission (grant-only request, records a session allow, does not run) so the agent's own `sudo <cmd>` then succeeds; and `ah agent audit --sudo` reads the M2 JSONL sink. Disarmed by default — no behavior change without a flag/config. M4 adds the TUI decider surface: a `SudoApprovalViewModel` + `render_sudo_approval` overlay (mirroring the existing per-session `OutputModal` pattern) shows the request framing, the three actions, and a masked password field when unarmed; the entered password rides out-of-band as the `ApprovalOutcome` credential (never persisted/logged). Keystrokes drive the view model to an outcome; the agent-session loop posts it through an in-process `PendingRegistry::resolve` bridge, unblocking the broker. The broker core is unchanged. M6 (REST, built before M5 since the WebUI consumes it) adds the optional `sudo` field on `SandboxConfig`/`CreateTaskRequest` (folded to `sandbox.sudo`; the launch path exports `AH_SUDO_CONFIG_JSON` to arm the per-session broker) and a process-local `SudoApprovalBridge` (`AppState.sudo_approvals`) mapping a session id to the broker's M2 `PendingRegistry`, surfaced by `GET /api/v1/sessions/{id}/sudo-approvals` (lists pending) + `POST .../{rid}/decision` (resolves via `PendingRegistry::resolve` with a `Decision` + optional out-of-band transient credential). Disarmed by default; the broker core stays unchanged. Next: M5 WebUI approval dialog (consumes the M6 endpoints).
   :END:
 
 * Introduction
@@ -459,23 +459,98 @@
 
 ** M6: REST Integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] `SudoConfig` fields on `CreateTaskRequest`/`SandboxConfig` (allowed_commands, allow_dynamic, run_as, use_daemon).
-    - [ ] Sudo requests appear as a typed variant in the pending-approvals stream.
-    - [ ] Decision endpoint accepts `Decision` + optional transient credential.
-    - [ ] All fields optional; default = sudo disabled (no behavior change).
+    - [x] `SudoConfig` fields on `CreateTaskRequest`/`SandboxConfig` (allowed_commands, allow_dynamic, run_as, use_daemon).
+    - [x] Sudo requests appear as a typed variant in the pending-approvals stream.
+    - [x] Decision endpoint accepts `Decision` + optional transient credential.
+    - [x] All fields optional; default = sudo disabled (no behavior change).
 
 *** Verification
     - test_name: e2e_rest_launch_task_with_sudo_armed
+      file: crates/ah-rest-server/tests/sudo_broker_rest.rs
       description: A task created via REST with sudo config launches with the broker armed
-      status: pending
+      status: passing
     - test_name: e2e_rest_resolve_sudo_approval
+      file: crates/ah-rest-server/tests/sudo_broker_rest.rs
       description: A pending sudo approval is resolvable via the REST decision endpoint
-      status: pending
+      status: passing
+
+*** Implementation Details
+    M6 surfaces the M0–M3 broker to REST clients without touching the broker
+    core. (Investigation found the REST server had no pre-existing dynamic
+    FS-access / ACP `requestPermission` *interactive* pending-stream to reuse —
+    the only request/decision surface is the DB-backed human-feedback flow,
+    which is keyed by feedback rows, not the in-broker `PendingRegistry`. So the
+    sudo surface follows the server's session-scoped endpoint conventions and
+    bridges directly to the M2 `PendingRegistry` seam.)
+
+    Task-creation sudo config: `SandboxConfig` (`ah-config-types`) gains an
+    optional `sudo: Option<SudoConfig>` field (the M3 `[sudo]` section:
+    `allow-dynamic`, `allowed-commands`, `run-as`, `use-daemon`,
+    `keepalive-secs`), merged across config layers and round-tripping through
+    JSON/TOML with kebab-case keys; omitted = broker disabled (no behavior
+    change). `CreateTaskRequest` also gains a top-level `sudo` field for
+    parity with the CLI flags. `create_task` folds a top-level `sudo` into
+    `sandbox.sudo` (top-level wins), so a single source of truth flows to the
+    persisted session and the launch path. When the REST executor launches the
+    agent process for a session whose sandbox carries an armed sudo config, it
+    exports the effective config as `AH_SUDO_CONFIG_JSON` — the same env var
+    `AgentStartArgs::arm_sudo_broker` reads — so the per-session broker arms
+    exactly as the CLI flags would. `CreateTaskRequest::effective_sudo()` /
+    `sudo_armed()` and `SandboxConfig::sudo_armed()` are the accessors.
+
+    Pending surfacing + decision: a process-local `SudoApprovalBridge` (new
+    `AppState.sudo_approvals` field) maps a `session_id` to the broker's
+    `PendingRegistry`. `create_task` registers a per-session registry when the
+    task is created with an armed sudo config (the in-process bridge the broker
+    resolves through, mirroring how M4 wires the TUI). Two tenant-scoped
+    endpoints expose it:
+    - `GET  /api/v1/sessions/{id}/sudo-approvals` → `SudoApprovalListResponse`
+      (maps `PendingRegistry::list_pending()` into REST `SudoApproval` items).
+    - `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` ← a
+      `ResolveSudoApprovalRequest` carrying a `SudoDecision`
+      (`allow`/`deny`/`allow-persist{scope}`/`deny-persist{scope}`, an
+      internally-`action`-tagged enum) plus an OPTIONAL transient `credential`
+      for the fallback backend. The handler calls `PendingRegistry::resolve`,
+      unblocking the parked broker invocation; the credential is moved
+      out-of-band straight into `ApprovalOutcome.credential` and is never
+      persisted, logged, or audited. A `404` is returned when no broker is armed
+      for the session or the request id is unknown / already resolved.
+
+    The REST contract types (`SudoPolicyScope`, `SudoDecision`, `SudoRequester`,
+    `SudoApproval`, `SudoApprovalListResponse`, `ResolveSudoApprovalRequest`,
+    `ResolveSudoApprovalResponse`) live in `ah-rest-api-contract::sudo`, mirror
+    the broker `Decision`/`PolicyScope`/`PeerIdentity` vocabulary, derive
+    `utoipa::ToSchema`, and are registered in the contract OpenAPI component
+    list. The broker↔REST conversions (`broker_request_to_contract`,
+    `contract_decision_to_broker`, `contract_scope_to_broker`) live in the
+    bridge module. The broker core (`approval.rs` et al.) is unchanged — only the
+    REST server gained an `ah-sudo-broker` dependency and the bridge a thin
+    `list_pending`/`resolve` call, preserving all M0–M2 security guarantees
+    (deny-by-default, peer verification, fail-closed, no-credential-persist).
+
+*** Implementation Notes
+    Build order: M6 (REST) was implemented before M5 (WebUI) because the WebUI
+    consumes these endpoints. The `:current_milestone:` is set to M5 (the
+    remaining UI milestone), which builds its approval viewmodel/component atop
+    the M6 `GET/POST /sessions/{id}/sudo-approvals` contract.
+
+*** Key Source Files
+    - crates/ah-config-types/src/sandbox.rs - SandboxConfig gains `sudo: Option<SudoConfig>` + merge + sudo_armed(); embed/merge/serialize tests
+    - crates/ah-rest-api-contract/src/sudo.rs - REST sudo contract types (SudoDecision/SudoApproval/Resolve* + conversions) and serde tests
+    - crates/ah-rest-api-contract/src/types.rs - CreateTaskRequest.sudo field + effective_sudo()/sudo_armed(); SudoConfig re-export
+    - crates/ah-rest-api-contract/src/lib.rs - module registration + OpenAPI schema components for the sudo types
+    - crates/ah-rest-server/src/sudo_approvals.rs - SudoApprovalBridge (session→PendingRegistry), broker↔REST conversions, bridge unit tests
+    - crates/ah-rest-server/src/handlers/sudo_approvals.rs - list_sudo_approvals + resolve_sudo_approval handlers (tenant-scoped)
+    - crates/ah-rest-server/src/handlers/tasks.rs - fold top-level sudo into sandbox.sudo; register per-session bridge when armed
+    - crates/ah-rest-server/src/executor.rs - export AH_SUDO_CONFIG_JSON for a session whose sandbox carries an armed sudo config
+    - crates/ah-rest-server/src/state.rs - AppState.sudo_approvals bridge field
+    - crates/ah-rest-server/src/server.rs - routes for GET/POST /sessions/:id/sudo-approvals[/:rid/decision]
+    - crates/ah-rest-server/tests/sudo_broker_rest.rs - e2e_rest_launch_task_with_sudo_armed + e2e_rest_resolve_sudo_approval (real HTTP handlers)
 
 ** M7: Privileged-Daemon Backend + Interception Hardening
    :PROPERTIES:
