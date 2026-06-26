@@ -13,7 +13,10 @@ use super::{
     CookieReader, CookieValue, CookieWriter, SameSite,
 };
 use rusqlite::{Connection, OpenFlags, params};
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use tracing::{debug, warn};
 
 // ---------------------------------------------------------------------------
@@ -96,10 +99,10 @@ impl ChromiumCookieStore {
 
         // Ensure the parent directory exists.
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)?;
         }
 
-        let needs_init = !db_path.exists();
+        let needs_init = prepare_cookie_db_file_for_write(&db_path)?;
 
         let conn = Connection::open_with_flags(
             &db_path,
@@ -112,6 +115,7 @@ impl ChromiumCookieStore {
             self.initialize_schema(&conn)?;
         }
 
+        harden_cookie_storage_permissions(&db_path)?;
         Ok(conn)
     }
 
@@ -341,8 +345,91 @@ impl CookieWriter for ChromiumCookieStore {
             total = cookies.len(),
             "Wrote cookies to Chromium store"
         );
+        harden_cookie_storage_permissions(&self.cookie_db_path())?;
         Ok(written)
     }
+}
+
+/// Prepare a Chromium Cookies database for writing.
+///
+/// Cookie databases contain bearer tokens and session material. On Unix, create
+/// new stores with an owner-only mode before SQLite opens them so permissive
+/// process umasks cannot leave a world-readable secret store behind.
+fn prepare_cookie_db_file_for_write(db_path: &Path) -> Result<bool, CookieError> {
+    if db_path.exists() {
+        harden_cookie_storage_permissions(db_path)?;
+        return Ok(false);
+    }
+
+    create_cookie_db_file_owner_only(db_path)
+}
+
+#[cfg(unix)]
+fn create_cookie_db_file_owner_only(db_path: &Path) -> Result<bool, CookieError> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(db_path)
+    {
+        Ok(file) => {
+            drop(file);
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            harden_cookie_storage_permissions(db_path)?;
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_cookie_db_file_owner_only(_db_path: &Path) -> Result<bool, CookieError> {
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn harden_cookie_storage_permissions(db_path: &Path) -> Result<(), CookieError> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn sidecar_path(db_path: &Path, suffix: &str) -> Option<PathBuf> {
+        let mut file_name: OsString = db_path.file_name()?.to_os_string();
+        file_name.push(suffix);
+        Some(db_path.with_file_name(file_name))
+    }
+
+    let mut paths = vec![db_path.to_path_buf()];
+    paths.extend(
+        ["-journal", "-wal", "-shm"]
+            .into_iter()
+            .filter_map(|suffix| sidecar_path(db_path, suffix)),
+    );
+
+    for path in paths {
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(0o600);
+                fs::set_permissions(&path, permissions)?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn harden_cookie_storage_permissions(_db_path: &Path) -> Result<(), CookieError> {
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -488,7 +575,24 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
+
+    fn sample_cookie() -> Cookie {
+        Cookie {
+            domain: ".example.com".to_string(),
+            name: "session".to_string(),
+            path: "/".to_string(),
+            value: CookieValue::Plaintext("abc123".to_string()),
+            expires: CookieExpiry::AtUnixSeconds(1700000000),
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Lax,
+            created: 1690000000,
+            last_accessed: 1690000000,
+        }
+    }
 
     fn make_store_with_cookies(dir: &Path) -> ChromiumCookieStore {
         let store = ChromiumCookieStore::new(dir);
@@ -618,18 +722,7 @@ mod tests {
 
         assert!(!store.is_accessible());
 
-        let cookies = vec![Cookie {
-            domain: ".example.com".to_string(),
-            name: "session".to_string(),
-            path: "/".to_string(),
-            value: CookieValue::Plaintext("abc123".to_string()),
-            expires: CookieExpiry::AtUnixSeconds(1700000000),
-            secure: true,
-            http_only: true,
-            same_site: SameSite::Lax,
-            created: 1690000000,
-            last_accessed: 1690000000,
-        }];
+        let cookies = vec![sample_cookie()];
 
         let written = store.write_cookies(&cookies).unwrap();
         assert_eq!(written, 1);
@@ -640,6 +733,47 @@ mod tests {
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].name, "session");
         assert!(matches!(read[0].value, CookieValue::Plaintext(ref v) if v == "abc123"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cookies_db_is_not_group_or_world_accessible_after_create() {
+        let dir = TempDir::new().unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+
+        let written = store.write_cookies(&[sample_cookie()]).unwrap();
+        assert_eq!(written, 1);
+
+        let mode = store
+            .cookie_db_path()
+            .metadata()
+            .expect("created Cookies DB metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "Cookies DB must be owner-only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_cookies_db_permissions_are_hardened_before_write() {
+        let dir = TempDir::new().unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+        let db_path = store.cookie_db_path();
+
+        let conn = Connection::open(&db_path).unwrap();
+        store.initialize_schema(&conn).unwrap();
+        drop(conn);
+
+        let mut permissions = db_path.metadata().unwrap().permissions();
+        permissions.set_mode(0o666);
+        fs::set_permissions(&db_path, permissions).unwrap();
+
+        let written = store.write_cookies(&[sample_cookie()]).unwrap();
+        assert_eq!(written, 1);
+
+        let mode = db_path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing Cookies DB must be hardened");
     }
 
     #[test]
