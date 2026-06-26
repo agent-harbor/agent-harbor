@@ -129,12 +129,36 @@ impl DisplaySession {
     /// `WAYLAND_DISPLAY` and `XDG_SESSION_TYPE=wayland` on the command,
     /// and removes `DISPLAY` to ensure Wayland is used.
     pub(crate) fn apply_env(&self, _cmd: &mut Command) {
-        #[cfg(target_os = "linux")]
-        if let Some(ref socket) = self.wayland_display {
-            _cmd.env("WAYLAND_DISPLAY", socket);
-            _cmd.env("XDG_SESSION_TYPE", "wayland");
-            _cmd.env_remove("DISPLAY");
+        for (key, val) in self.env_overrides() {
+            match val {
+                Some(v) => {
+                    _cmd.env(key, v);
+                }
+                None => {
+                    _cmd.env_remove(key);
+                }
+            }
         }
+    }
+
+    /// Environment overrides this session imposes on child processes:
+    /// `(key, Some(value))` sets the variable, `(key, None)` unsets it. On
+    /// headless Linux this points children at the nested compositor's Wayland
+    /// socket. Exposed separately from [`apply_env`] so callers using a command
+    /// type other than [`std::process::Command`] (e.g. `tokio::process::Command`)
+    /// can apply the same overrides.
+    pub(crate) fn env_overrides(&self) -> Vec<(&'static str, Option<String>)> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ref socket) = self.wayland_display {
+                return vec![
+                    ("WAYLAND_DISPLAY", Some(socket.clone())),
+                    ("XDG_SESSION_TYPE", Some("wayland".to_string())),
+                    ("DISPLAY", None),
+                ];
+            }
+        }
+        Vec::new()
     }
 
     /// Check whether this session launched a nested compositor (vs. using
@@ -148,6 +172,43 @@ impl DisplaySession {
         #[cfg(not(target_os = "linux"))]
         {
             false
+        }
+    }
+
+    /// Chromium/Electron command-line flags appropriate for the detected
+    /// environment.
+    ///
+    /// On headless hosts (where we launched a nested compositor) or hosts
+    /// without a usable GPU (no DRM render node under `/dev/dri/renderD*`),
+    /// Electron's GPU process and Chromium zygote hang during startup, freezing
+    /// the main thread *before* `app.whenReady()` resolves — so the automation
+    /// RPC server never reports ready. These flags force software rendering and
+    /// skip the zygote/sandbox so the host comes up. `--no-zygote` is the
+    /// critical one. This matches the project's known-good NixOS CI arguments
+    /// (see `electron-app/tests/fixtures/electron-app.fixture.ts`).
+    ///
+    /// Returns an empty list on a normal hardware-accelerated desktop, so we do
+    /// not degrade rendering or weaken the sandbox when it is not necessary.
+    pub(crate) fn chromium_flags(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut flags = Vec::new();
+            if self.is_nested() || !has_usable_gpu() {
+                flags.push("--disable-gpu".to_string());
+                flags.push("--disable-dev-shm-usage".to_string());
+                flags.push("--no-zygote".to_string());
+                flags.push("--no-sandbox".to_string());
+            }
+            // When we launched a nested Wayland compositor, point Electron at it
+            // deterministically rather than letting Chromium probe for X11.
+            if self.wayland_display.is_some() {
+                flags.push("--ozone-platform=wayland".to_string());
+            }
+            flags
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
         }
     }
 
@@ -369,6 +430,23 @@ impl DisplaySession {
             socket_path.display()
         );
     }
+}
+
+/// Whether the host exposes a usable GPU render node (`/dev/dri/renderD*`).
+///
+/// Absence means there is no hardware-accelerated rendering path available to
+/// Chromium/Electron, so we must fall back to software rendering. Used both for
+/// [`DisplaySession::chromium_flags`] and for capability reporting in
+/// `ah health`.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_usable_gpu() -> bool {
+    std::fs::read_dir("/dev/dri")
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+        })
+        .unwrap_or(false)
 }
 
 impl Drop for DisplaySession {

@@ -516,8 +516,20 @@ async fn cmd_login(profile: &str, url: Option<&str>, services: Option<&[String]>
     // Build Chromium launch args using the profile's user data dir
     let user_data_dir = profile_dir.join("browsers").join("chromium");
 
+    // Ensure a display is available. On a headless host (no DISPLAY /
+    // WAYLAND_DISPLAY) this launches a nested Wayland compositor so the login
+    // browser can render; it is held alive for the browser's lifetime.
+    let display_session = crate::display_session::DisplaySession::ensure()
+        .context("Failed to ensure a display session for the login browser")?;
+
     println!("Opening browser for profile \"{}\"...", profile.green());
     println!("Log in to any AI services you need, then close the browser window.");
+    if display_session.is_nested() {
+        println!(
+            "Headless host detected: the browser runs inside a nested compositor. \
+             View and drive it remotely with `ah desktop remote-view-start` or via the WebUI."
+        );
+    }
     println!();
 
     let browser_binary = find_chromium_binary();
@@ -525,6 +537,23 @@ async fn cmd_login(profile: &str, url: Option<&str>, services: Option<&[String]>
     cmd.arg(format!("--user-data-dir={}", user_data_dir.display()));
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
+
+    // Point the browser at the (possibly nested) display and, on headless /
+    // GPU-less hosts, force software rendering so Chromium starts instead of
+    // failing with "Missing X server" or hanging on GPU/zygote init.
+    for (key, val) in display_session.env_overrides() {
+        match val {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    for flag in display_session.chromium_flags() {
+        cmd.arg(flag);
+    }
 
     for u in &urls {
         cmd.arg(u);

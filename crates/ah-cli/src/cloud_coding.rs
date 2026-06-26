@@ -1037,6 +1037,15 @@ impl ElectronRpcClient {
         // compositor was launched for headless operation).
         display_session.apply_env(&mut cmd);
 
+        // On headless / GPU-less hosts, pass software-rendering and
+        // headless-safe Chromium flags (e.g. --disable-gpu, --no-zygote) so
+        // Electron's startup does not hang before `app.whenReady()`. This is a
+        // no-op on hardware-accelerated desktops. See
+        // `DisplaySession::chromium_flags`.
+        for flag in display_session.chromium_flags() {
+            cmd.arg(flag);
+        }
+
         // Tell the TypeScript PlaywrightManager where to find the Electron
         // binary and app entry for launching the automation BrowserWindow.
         // In nix devshells there's no node_modules/electron, so the binary

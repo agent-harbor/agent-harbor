@@ -9,6 +9,7 @@ mod browser_profiles;
 mod caches;
 pub(crate) use agent_browser_profiles_utils::cookie_check;
 mod credentials;
+mod environment;
 mod formatters;
 mod fs_snapshot;
 mod self_test;
@@ -164,6 +165,11 @@ impl HealthArgs {
         // FUSE-dependent tests, so `ah health` and the suite agree.
         let fuse_preflight = agentfs_proto::fuse_preflight::probe();
 
+        // Detect display/GPU capabilities (display server, GPU render node,
+        // software-vs-hardware render mode, nested compositor) — these drive
+        // how browser/desktop automation launches on this host.
+        let environment_caps = environment::collect();
+
         // Collect terminal environment info with versions
         let environments = terminal::get_terminal_environments_with_versions();
 
@@ -243,6 +249,10 @@ impl HealthArgs {
                         "remediation": fuse_preflight.remediation,
                     }),
                 );
+                map.insert(
+                    "environment".to_string(),
+                    serde_json::to_value(&environment_caps).unwrap_or_default(),
+                );
                 if let Some(doctor_health) = &browser_doctor_health {
                     map.insert(
                         "browser_doctor".to_string(),
@@ -284,6 +294,7 @@ impl HealthArgs {
                     println!("  remediation: {fix}");
                 }
             }
+            print!("{}", environment::format_human(&environment_caps));
             if let Some(doctor_health) = &browser_doctor_health {
                 print!(
                     "{}",
