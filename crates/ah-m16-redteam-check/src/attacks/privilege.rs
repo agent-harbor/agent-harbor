@@ -268,5 +268,9 @@ async fn cell_state(
         // mirroring how the platform's own test constructors initialise them.
         billing: ah_platform_api::billing_proxy::BillingRuntime::default(),
         maintenance_pool: None,
+        // M15-G2 SSO runtime: the dev-default (fixed dev/test KEK + system SSRF
+        // guard). The red-team harness exercises no SSO path, so the default
+        // suffices — the access-point installs the real KEK-backed runtime.
+        sso: Default::default(),
     })
 }
