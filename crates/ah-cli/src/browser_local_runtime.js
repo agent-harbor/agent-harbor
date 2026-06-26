@@ -454,6 +454,8 @@ async function main() {
       window: {},
       console: pageConsole,
       __args: args,
+      setTimeout,
+      clearTimeout,
     });
     pageContext.window = pageContext;
     const source =

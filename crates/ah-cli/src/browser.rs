@@ -13,6 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ah_automation_sessions::{
@@ -368,7 +369,7 @@ pub struct ScreenshotArgs {
     #[arg(long)]
     pub full_page: bool,
 
-    /// Wait for a selector before capturing
+    /// Wait for a CSS selector, or text=<literal>, before capturing
     #[arg(long)]
     pub wait_for: Option<String>,
 
@@ -415,7 +416,7 @@ pub struct DomArgs {
     #[arg(long)]
     pub selector: Option<String>,
 
-    /// Wait for a selector before dumping DOM
+    /// Wait for a CSS selector, or text=<literal>, before dumping DOM
     #[arg(long)]
     pub wait_for: Option<String>,
 
@@ -458,7 +459,7 @@ pub struct EvalArgs {
     #[arg(long)]
     pub js: String,
 
-    /// Wait for a selector before evaluating
+    /// Wait for a CSS selector, or text=<literal>, before evaluating
     #[arg(long)]
     pub wait_for: Option<String>,
 
@@ -893,7 +894,7 @@ impl ScreenshotArgs {
         ensure_output_can_be_created(&self.output)?;
         let output_dir = output_parent_dir(&self.output)?;
         let artifact_name = output_file_name(&self.output)?;
-        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let wait = packaged_wait_for(self.wait_for.as_deref(), timeout)?;
         let script = format!(
             r#"
 await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
@@ -963,7 +964,7 @@ impl DomArgs {
             ensure_output_can_be_created(output)?;
         }
         let kind = if self.html { "html" } else { "accessibility" };
-        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let wait = packaged_wait_for(self.wait_for.as_deref(), timeout)?;
         let selector = option_js_string(self.selector.as_deref())?;
         let script = format!(
             r#"
@@ -1021,7 +1022,7 @@ return {{
 impl EvalArgs {
     async fn run(self) -> Result<()> {
         let timeout = validate_command_timeout(self.timeout)?;
-        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let wait = packaged_wait_for(self.wait_for.as_deref(), timeout)?;
         let js = eval_expression_script(&self.js)?;
         let script = format!(
             r#"
@@ -1178,6 +1179,15 @@ struct BrowserCommandRun {
 struct BrowserScriptOptions {
     include_body: bool,
     memory_cap_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ElectronBrowserScriptRequest {
+    profile_name: String,
+    profile_path: PathBuf,
+    script: String,
+    timeout: Duration,
+    options: BrowserScriptOptions,
 }
 
 impl Default for BrowserScriptOptions {
@@ -1347,6 +1357,30 @@ impl BrowserScriptExecution {
             }),
         }
     }
+
+    fn timeout(timeout: Duration) -> Self {
+        Self {
+            result: None,
+            artifacts: Vec::new(),
+            events: Vec::new(),
+            error: Some(BrowserScriptError {
+                code: "TIMEOUT".to_string(),
+                message: format!(
+                    "browser script exceeded {} timeout",
+                    format_duration(timeout)
+                ),
+            }),
+        }
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis.is_multiple_of(1000) {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{millis}ms")
+    }
 }
 
 async fn execute_browser_script(
@@ -1425,15 +1459,7 @@ fn execute_browser_script_local(
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(BrowserScriptExecution {
-                result: None,
-                artifacts: Vec::new(),
-                events: Vec::new(),
-                error: Some(BrowserScriptError {
-                    code: "TIMEOUT".to_string(),
-                    message: format!("browser script exceeded {}s timeout", run.timeout.as_secs()),
-                }),
-            });
+            return Ok(BrowserScriptExecution::timeout(run.timeout));
         }
     };
 
@@ -1461,41 +1487,95 @@ async fn execute_browser_script_electron(
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
+    let request = ElectronBrowserScriptRequest {
+        profile_name: run.profile.name.clone(),
+        profile_path: run.profile.path.clone(),
+        script: script.to_string(),
+        timeout: run.timeout,
+        options,
+    };
+    execute_browser_script_electron_with_timeout(request)
+}
+
+fn execute_browser_script_electron_with_timeout(
+    request: ElectronBrowserScriptRequest,
+) -> Result<BrowserScriptExecution> {
+    let timeout = request.timeout;
+    let (result_tx, result_rx) = mpsc::channel();
+    let (pid_tx, pid_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("ah-browser-electron-script".to_string())
+        .spawn(move || {
+            let result = execute_browser_script_electron_blocking(request, pid_tx);
+            let _ = result_tx.send(result);
+        })
+        .context("spawning Electron browser script worker")?;
+
+    receive_electron_browser_worker_result(result_rx, pid_rx, timeout)
+}
+
+fn receive_electron_browser_worker_result(
+    result_rx: mpsc::Receiver<Result<BrowserScriptExecution>>,
+    pid_rx: mpsc::Receiver<u32>,
+    timeout: Duration,
+) -> Result<BrowserScriptExecution> {
+    match result_rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            match pid_rx.try_recv().or_else(|_| pid_rx.recv_timeout(Duration::from_millis(250))) {
+                Ok(pid) => terminate_electron_process_group(pid),
+                Err(err) => {
+                    tracing::debug!(error = %err, "Electron browser worker timed out before reporting a child pid");
+                }
+            }
+            Ok(BrowserScriptExecution::timeout(timeout))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
+            "Electron browser script worker exited before returning a result"
+        )),
+    }
+}
+
+fn execute_browser_script_electron_blocking(
+    request: ElectronBrowserScriptRequest,
+    pid_tx: mpsc::Sender<u32>,
+) -> Result<BrowserScriptExecution> {
     let electron_config = ah_core::nodejs_interpreter::find_electron_for_automation()
         .context("finding Electron automation host")?;
     let display_session = crate::display_session::DisplaySession::ensure()
         .context("ensuring display session for Electron")?;
     let mut client = crate::cloud_coding::ElectronRpcClient::spawn(
         &electron_config,
-        &run.profile.path,
+        &request.profile_path,
         &display_session,
     )?;
-    if let Err(err) = client.wait_for_ready(run.timeout.min(Duration::from_secs(30))) {
+    let _ = pid_tx.send(client.process_id());
+    if let Err(err) = client.wait_for_ready(request.timeout.min(Duration::from_secs(30))) {
         let _ = client.shutdown();
         return Err(err);
     }
     let result = client.call_session_eval_script(
-        &run.profile.path,
+        &request.profile_path,
         json!({
             "headless": true,
             "startUrl": "about:blank",
-            "timeout": run.timeout.as_millis() as u64,
+            "timeout": request.timeout.as_millis() as u64,
             "width": 1280,
             "height": 900,
         }),
         json!({
-            "script": script,
+            "script": request.script,
             "profile": {
-                "name": run.profile.name,
-                "root": run.profile.path,
+                "name": request.profile_name,
+                "root": request.profile_path.display().to_string(),
             },
             "options": {
-                "timeoutMs": run.timeout.as_millis() as u64,
-                "includeBody": options.include_body,
-                "memoryCapBytes": options.memory_cap_bytes,
+                "timeoutMs": request.timeout.as_millis() as u64,
+                "includeBody": request.options.include_body,
+                "memoryCapBytes": request.options.memory_cap_bytes,
             }
         }),
-        run.timeout,
+        request.timeout,
     );
     let shutdown_result = client.shutdown();
     if let Err(err) = shutdown_result {
@@ -1510,6 +1590,23 @@ async fn execute_browser_script_electron(
         events: value.get("events").and_then(Value::as_array).cloned().unwrap_or_default(),
         error: value.get("error").cloned().map(serde_json::from_value).transpose()?,
     })
+}
+
+#[cfg(unix)]
+fn terminate_electron_process_group(pid: u32) {
+    let pgid = pid as libc::pid_t;
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_electron_process_group(pid: u32) {
+    terminate_process(pid);
 }
 
 fn read_user_script(path: Option<&Path>) -> Result<String> {
@@ -1666,9 +1763,27 @@ fn with_payload_fields(payload: Value) -> Value {
     }
 }
 
-fn packaged_wait_for(selector: Option<&str>) -> Result<String> {
+fn packaged_wait_for(selector: Option<&str>, timeout: Duration) -> Result<String> {
     Ok(match selector {
-        Some(selector) => format!("await browser.waitFor({});", js_string(selector)?),
+        Some(selector) => match selector.strip_prefix("text=") {
+            Some(text) => format!(
+                r#"
+await browser.evaluate(async (needle, timeoutMs) => {{
+  const deadline = Date.now() + Number(timeoutMs);
+  while (Date.now() <= deadline) {{
+    const body = document.body;
+    const pageText = body ? (body.innerText || body.textContent || "") : "";
+    if (pageText.includes(needle)) return true;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }}
+  throw new Error(`text not found before timeout: ${{needle}}`);
+}}, {needle}, {timeout_ms});
+"#,
+                needle = js_string(text)?,
+                timeout_ms = timeout.as_millis(),
+            ),
+            None => format!("await browser.waitFor({});", js_string(selector)?),
+        },
         None => String::new(),
     })
 }
@@ -2627,6 +2742,95 @@ mod tests {
         assert!(
             error.to_string().contains("invalid dimensions"),
             "unexpected error: {error:#}; {}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn packaged_wait_for_uses_browser_selector_wait_for_css() {
+        let mut log = TestLog::new("packaged_wait_for_uses_browser_selector_wait_for_css");
+
+        let script = packaged_wait_for(Some("#task-card"), Duration::from_secs(5))
+            .expect("package CSS wait script");
+        log.record(&script);
+
+        assert!(
+            script.contains("browser.waitFor"),
+            "CSS selectors should use browser.waitFor; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("\"#task-card\""),
+            "CSS selector should be string-escaped; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            !script.contains("browser.evaluate"),
+            "CSS selectors should not use the text wait path; {} script={script}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn packaged_wait_for_text_selector_uses_text_polling() {
+        let mut log = TestLog::new("packaged_wait_for_text_selector_uses_text_polling");
+
+        let script = packaged_wait_for(Some("text=Agent Harbor"), Duration::from_secs(7))
+            .expect("package text wait script");
+        log.record(&script);
+
+        assert!(
+            script.contains("browser.evaluate"),
+            "text selectors should evaluate page text; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("\"Agent Harbor\""),
+            "text selector should preserve the literal needle; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("7000"),
+            "text selector should use the command timeout budget; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            !script.contains("browser.waitFor(\"text=Agent Harbor\")"),
+            "text selectors must not be passed to querySelector-backed waitFor; {} script={script}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn electron_browser_worker_timeout_returns_timeout_execution() {
+        let mut log = TestLog::new("electron_browser_worker_timeout_returns_timeout_execution");
+        let (_result_tx, result_rx) = mpsc::channel();
+        let (_pid_tx, pid_rx) = mpsc::channel();
+
+        let started = Instant::now();
+        let execution =
+            receive_electron_browser_worker_result(result_rx, pid_rx, Duration::from_millis(25))
+                .expect("worker timeout should return a browser execution envelope");
+        let elapsed = started.elapsed();
+        log.record(format!("elapsed_ms={}", elapsed.as_millis()));
+        log.record(format!("execution={execution:?}"));
+
+        let error = execution.error.expect("timeout execution should have an error");
+        assert_eq!(
+            error.code,
+            "TIMEOUT",
+            "unexpected error code; {}",
+            log.failure_context()
+        );
+        assert!(
+            error.message.contains("25ms timeout"),
+            "timeout message should include the command budget; {} message={}",
+            log.failure_context(),
+            error.message
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "worker timeout should not hang the CLI; {} elapsed={elapsed:?}",
             log.failure_context()
         );
     }

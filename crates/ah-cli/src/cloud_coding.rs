@@ -1054,6 +1054,23 @@ impl ElectronRpcClient {
         // Electron instance via connectOverCDP() — no second Electron needed.
         cmd.arg("--remote-debugging-port=0");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+
+            // Electron can leave Chromium helper children behind when the RPC
+            // path wedges. A dedicated process group lets CLI command timeouts
+            // terminate the whole automation host instead of only the parent.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
         let mut child = cmd
             .arg("--automation-mode")
             .arg(format!("--profile-path={}", profile_path.display()))
@@ -1090,6 +1107,10 @@ impl ElectronRpcClient {
             next_id: AtomicU64::new(1),
             stdout_rx,
         })
+    }
+
+    pub(crate) fn process_id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Wait for the "ready" notification from the RPC server.
