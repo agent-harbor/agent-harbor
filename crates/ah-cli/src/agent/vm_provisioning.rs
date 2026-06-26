@@ -827,6 +827,13 @@ pub struct VmSessionLaunchRestRequest<'a> {
     pub agent: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<&'a str>,
+    /// Concise task label used only by session monitoring surfaces.
+    ///
+    /// `prompt` remains the full execution prompt that is sent to the
+    /// remote agent. This lets callers such as `ah review` keep CLI/WebUI
+    /// session lists readable without weakening the agent's context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_label: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -959,6 +966,7 @@ mod tests {
             disk_gb: Some(96),
             agent: "claude",
             prompt: Some("review"),
+            task_label: Some("ah review security reviewer"),
             cwd: Some("/home/agent/agent-harbor"),
             model: Some("claude-sonnet-4"),
             fs_snapshots: Some("agentfs"),
@@ -977,6 +985,8 @@ mod tests {
         let encoded = serde_json::to_value(&request).expect("serialize launch request");
 
         assert_eq!(encoded["fs_snapshots"], "agentfs");
+        assert_eq!(encoded["prompt"], "review");
+        assert_eq!(encoded["task_label"], "ah review security reviewer");
         assert_eq!(encoded["owner_rest_base_url"], "http://127.0.0.1:3001");
         assert_eq!(encoded["cpus"], 6);
         assert_eq!(encoded["memory_mb"], 12_288);

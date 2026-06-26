@@ -52,6 +52,7 @@ const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
 const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
+const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
 const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -62,6 +63,13 @@ fn clean_guest_cwd(value: Option<&str>) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+fn remote_session_task_label_from_env() -> Option<String> {
+    std::env::var(RECORD_TASK_PROMPT_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 async fn resolve_devcontainer_starting_point_image_with<F, Fut>(
@@ -5545,6 +5553,7 @@ impl AgentStartArgs {
             // sessions enroll without requiring caller-side env vars.
             let tenant_id_env = std::env::var("AH_VM_SESSION_TENANT_ID").ok();
             let project_id_env = std::env::var("AH_VM_SESSION_PROJECT_ID").ok();
+            let task_label = remote_session_task_label_from_env();
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
@@ -5554,6 +5563,7 @@ impl AgentStartArgs {
                 disk_gb: None,
                 agent: &agent_label,
                 prompt: args.prompt.as_deref(),
+                task_label: task_label.as_deref(),
                 cwd: cwd_owned.as_deref(),
                 model: remote_model.as_deref(),
                 fs_snapshots: Some(args.fs_snapshots.as_config_str()),
@@ -7763,6 +7773,32 @@ mod tests {
         assert_eq!(
             guest_callback_url_for_vm_session("http://127.0.0.1:46395", &args).unwrap(),
             "http://127.0.0.1:46395"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(remote_session_task_label_env)]
+    fn remote_session_task_label_uses_recorder_task_prompt_env() {
+        let _log = create_test_log("remote-session-task-label-env");
+        let _guard = EnvVarGuard::set(RECORD_TASK_PROMPT_ENV, "  ah review security reviewer  ");
+
+        assert_eq!(
+            remote_session_task_label_from_env().as_deref(),
+            Some("ah review security reviewer"),
+            "remote VM/devcontainer session metadata should reuse the concise recorder task label"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(remote_session_task_label_env)]
+    fn remote_session_task_label_omits_blank_recorder_task_prompt_env() {
+        let _log = create_test_log("remote-session-task-label-blank-env");
+        let _guard = EnvVarGuard::set(RECORD_TASK_PROMPT_ENV, "   \n\t  ");
+
+        assert_eq!(
+            remote_session_task_label_from_env(),
+            None,
+            "blank recorder task labels must not override the real execution prompt"
         );
     }
 

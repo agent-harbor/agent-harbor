@@ -110,6 +110,12 @@ pub struct VmSessionLaunchRequest {
     /// Natural-language prompt. Forwarded to the agent invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Concise label for CLI/WebUI session monitoring.
+    ///
+    /// This is metadata only. The full `prompt` field remains the value
+    /// forwarded to `ExecuteAgent` and persisted in task launch params.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_label: Option<String>,
     /// Working directory inside the VM. `None` lets the in-VM agent
     /// pick its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,6 +567,7 @@ async fn record_vm_session_state(
             existing.session.tenant_id = tenant_id_for_session_metadata(tenant_id);
             existing.session.project_id = project_id.map(ToString::to_string);
             existing.session.task.labels = task_labels_for_request(req);
+            existing.session.task.prompt = session_task_prompt_for_request(req);
             existing.session.agent = agent_choice_for_request(req);
             existing.session.runtime = runtime_config_for_request(req);
             existing.session.workspace = workspace_info_for_request(req);
@@ -593,10 +600,7 @@ async fn record_vm_session_state(
                     tenant_id: tenant_id_for_session_metadata(tenant_id),
                     project_id: project_id.map(ToString::to_string),
                     task: TaskInfo {
-                        prompt: req
-                            .prompt
-                            .clone()
-                            .unwrap_or_else(|| format!("VM session: {}", req.agent)),
+                        prompt: session_task_prompt_for_request(req),
                         attachments: HashMap::new(),
                         labels: task_labels_for_request(req),
                     },
@@ -664,6 +668,20 @@ async fn record_vm_session_state(
             }
         }
     }
+}
+
+fn non_blank_string(value: &Option<String>) -> Option<String> {
+    value
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn session_task_prompt_for_request(req: &VmSessionLaunchRequest) -> String {
+    non_blank_string(&req.task_label)
+        .or_else(|| req.prompt.clone())
+        .unwrap_or_else(|| format!("VM session: {}", req.agent))
 }
 
 fn vm_session_log_event(message: &str, timestamp: u64) -> Option<SessionEvent> {
@@ -1000,6 +1018,7 @@ mod tests {
             disk_gb: None,
             agent: "claude".to_string(),
             prompt: prompt.map(ToString::to_string),
+            task_label: None,
             cwd: Some("/home/agent/agent-harbor".to_string()),
             model: Some("default".to_string()),
             fs_snapshots: Some("auto".to_string()),
@@ -1018,10 +1037,11 @@ mod tests {
 
     #[test]
     fn task_launch_params_preserve_vm_session_prompt() {
-        let params =
-            task_launch_params_for_request("vm-session-1", &sample_request(Some("review focus")));
+        let mut request = sample_request(Some("full review prompt"));
+        request.task_label = Some("ah review security reviewer".to_string());
+        let params = task_launch_params_for_request("vm-session-1", &request);
         assert_eq!(params.session_id, "vm-session-1");
-        assert_eq!(params.prompt, "review focus");
+        assert_eq!(params.prompt, "full review prompt");
         let labels: HashMap<String, String> =
             serde_json::from_str(params.labels.as_deref().expect("labels json"))
                 .expect("labels should be structured JSON");
@@ -1032,6 +1052,29 @@ mod tests {
 
         let fallback = task_launch_params_for_request("vm-session-2", &sample_request(None));
         assert_eq!(fallback.prompt, "VM session: claude");
+    }
+
+    #[test]
+    fn session_task_prompt_uses_task_label_without_changing_execution_prompt() {
+        let mut request = sample_request(Some("full review prompt with generated context"));
+        request.task_label = Some(" ah review security reviewer ".to_string());
+
+        assert_eq!(
+            session_task_prompt_for_request(&request),
+            "ah review security reviewer",
+            "monitoring metadata should use the concise label"
+        );
+
+        let PullRpcRequest::ExecuteAgent { prompt, .. } =
+            execute_agent_request_for_launch(&request, "vm-session-review")
+        else {
+            panic!("expected ExecuteAgent request");
+        };
+        assert_eq!(
+            prompt.as_deref(),
+            Some("full review prompt with generated context"),
+            "the remote agent must still receive the full execution prompt"
+        );
     }
 
     #[test]

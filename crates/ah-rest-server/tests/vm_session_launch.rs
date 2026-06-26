@@ -785,6 +785,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         disk_gb: None,
         agent: "claude".to_string(),
         prompt: Some("never runs — shed before launch".to_string()),
+        task_label: None,
         cwd: None,
         model: None,
         fs_snapshots: None,
