@@ -540,8 +540,19 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     assert!(
         common.contains("ah_project_verify_cached_devshell_agent_clis")
             && common.contains("cached review devshell cannot resolve $cmd")
-            && common.contains("for cmd in codex"),
-        "shared project helper must fail image materialization when the cached review devshell cannot resolve reviewer agent CLIs"
+            && common.contains("for cmd in codex cargo-nextest"),
+        "shared project helper must fail image materialization when the cached review devshell cannot resolve reviewer agent CLIs and test-runner tools"
+    );
+    let devshell = std::fs::read_to_string(repo.join("nix").join("devshell.nix"))
+        .expect("read nix/devshell.nix");
+    let vm_review_start = devshell.find("vmReviewPackages = [").expect("vmReviewPackages section");
+    let vm_review_end = devshell[vm_review_start..]
+        .find("]\n      ++ aiCodingAgents")
+        .expect("vmReviewPackages package list end");
+    let vm_review_packages = &devshell[vm_review_start..vm_review_start + vm_review_end];
+    assert!(
+        vm_review_packages.contains("pkgs.cargo-nextest"),
+        "VM review devshell must include cargo-nextest so documented just test-rust-* targets work inside review VMs"
     );
     assert!(
         common.contains("ah_project_run_devshell_command")
@@ -1105,6 +1116,85 @@ printf 'unexpected success\n'
     assert!(
         stderr.contains("cached review devshell cannot resolve codex"),
         "failure should name the missing agent CLI; stderr={stderr:?}"
+    );
+    assert!(
+        !stdout.contains("unexpected success"),
+        "caller must stop after the verifier failure; stdout={stdout:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_cached_devshell_without_cargo_nextest() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+
+    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &devshell_script,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
+  shift 2
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
+"#,
+    )
+    .expect("write fake devshell wrapper");
+    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake devshell wrapper");
+
+    let codex_script = devshell_bin_dir.join("codex");
+    fs::write(&codex_script, "#!/bin/sh\nexit 0\n").expect("write fake codex");
+    fs::set_permissions(&codex_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake codex");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_verify_cached_devshell_agent_clis
+printf 'unexpected success\n'
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .output()
+        .expect("run helper with fake devshell wrapper");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "cached devshell verification must fail when cargo-nextest is missing; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("cached review devshell cannot resolve cargo-nextest"),
+        "failure should name the missing cargo-nextest test runner; stderr={stderr:?}"
+    );
+    assert!(
+        !stderr.contains("cached review devshell cannot resolve codex"),
+        "fake codex should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
     );
     assert!(
         !stdout.contains("unexpected success"),

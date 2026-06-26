@@ -88,8 +88,9 @@ pub enum AuthMethod {
     /// authentication. It's suitable for legacy VMs or initial provisioning
     /// where SSH keys haven't been configured yet.
     ///
-    /// **Warning**: The password may be visible in process listings.
-    /// Use SSH keys where possible.
+    /// The SSH implementation passes the password over an inherited file
+    /// descriptor so it is not placed in process argv or explicit environment
+    /// overrides. Use SSH keys where possible.
     Password {
         /// The password for authentication.
         password: String,

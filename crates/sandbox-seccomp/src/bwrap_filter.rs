@@ -245,7 +245,7 @@ mod tests {
                 // an environment that cannot run seccomp at all.
                 let msg = e.to_string();
                 if msg.contains("-13") || msg.contains("EACCES") || msg.contains("ENOSYS") {
-                    eprintln!("seccomp unavailable in this environment: {msg}");
+                    tracing::debug!("seccomp unavailable in this environment: {msg}");
                     return;
                 }
                 panic!("build_bwrap_seccomp_program failed unexpectedly: {e}");

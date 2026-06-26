@@ -333,6 +333,7 @@
       # `always` or when `auto` detects a flake workspace.
       vmReviewPackages = [
         rustToolchain
+        pkgs.cargo-nextest
         pkgs.git
         pkgs.just
         pkgs.pkg-config

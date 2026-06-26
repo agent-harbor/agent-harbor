@@ -37,7 +37,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{sleep, timeout};
@@ -52,6 +52,14 @@ pub(crate) fn ssh_binary() -> OsString {
 
 fn scp_binary() -> OsString {
     std::env::var_os(SCP_BINARY_ENV).unwrap_or_else(|| OsString::from("scp"))
+}
+
+fn configure_sshpass_password(cmd: &mut Command) {
+    // `sshpass -p` exposes the password through process listings, and
+    // `SSHPASS` exposes it through process environments. Feed the secret
+    // through fd 0 after spawning instead.
+    cmd.args(["-d", "0"]);
+    cmd.stdin(Stdio::piped());
 }
 
 /// SSH-based remote executor implementation.
@@ -205,22 +213,23 @@ impl SshRemoteExecutor {
     }
 
     /// Build the base SSH command with authentication and options.
-    async fn build_ssh_command(&self) -> Command {
-        let mut cmd = self.build_base_command().await;
+    async fn build_ssh_command(&self) -> Result<Command> {
+        let mut cmd = self.build_base_command().await?;
 
         // Add the connection string (user@host).
         cmd.arg(self.host.connection_string());
 
-        cmd
+        Ok(cmd)
     }
 
     /// Build the base command (ssh or sshpass + ssh) with options.
-    async fn build_base_command(&self) -> Command {
+    async fn build_base_command(&self) -> Result<Command> {
         // Start with ssh or sshpass depending on auth method.
         let mut cmd = match &self.host.auth {
-            AuthMethod::Password { password } => {
+            AuthMethod::Password { .. } => {
                 let mut c = Command::new("sshpass");
-                c.args(["-p", password, "ssh"]);
+                configure_sshpass_password(&mut c);
+                c.arg("ssh");
                 c
             }
             _ => Command::new(ssh_binary()),
@@ -279,16 +288,17 @@ impl SshRemoteExecutor {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        cmd
+        Ok(cmd)
     }
 
     /// Build an SCP command for file transfer.
-    async fn build_scp_command(&self) -> Command {
+    async fn build_scp_command(&self) -> Result<Command> {
         // Start with scp or sshpass + scp depending on auth method.
         let mut cmd = match &self.host.auth {
-            AuthMethod::Password { password } => {
+            AuthMethod::Password { .. } => {
                 let mut c = Command::new("sshpass");
-                c.args(["-p", password, "scp"]);
+                configure_sshpass_password(&mut c);
+                c.arg("scp");
                 c
             }
             _ => Command::new(scp_binary()),
@@ -337,7 +347,24 @@ impl SshRemoteExecutor {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        cmd
+        Ok(cmd)
+    }
+
+    async fn feed_sshpass_password_stdin(&self, child: &mut tokio::process::Child) -> Result<()> {
+        let AuthMethod::Password { password } = &self.host.auth else {
+            return Ok(());
+        };
+
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            RemoteExecError::connection_failed(
+                self.host.host.clone(),
+                "sshpass password auth was configured without piped stdin",
+            )
+        })?;
+        stdin.write_all(password.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.shutdown().await?;
+        Ok(())
     }
 
     /// Execute a command with retry logic for transient errors.
@@ -453,7 +480,7 @@ impl SshRemoteExecutor {
             },
         );
 
-        let mut cmd = self.build_ssh_command().await;
+        let mut cmd = self.build_ssh_command().await?;
         cmd.arg(&wrapped_command);
 
         emit(
@@ -472,6 +499,10 @@ impl SshRemoteExecutor {
             host: self.host.host.clone(),
             message: format!("Failed to spawn SSH command: {}", e),
         })?;
+        if let Err(error) = self.feed_sshpass_password_stdin(&mut child).await {
+            let _ = child.kill().await;
+            return Err(error);
+        }
 
         // Take stdio handles so we can stream line-by-line.
         let stdout = child.stdout.take().expect("stdout was piped in build_base_command");
@@ -571,7 +602,7 @@ impl SshRemoteExecutor {
         let wrapped_command = self.wrap_command_for_os(command);
 
         // Build the SSH command.
-        let mut cmd = self.build_ssh_command().await;
+        let mut cmd = self.build_ssh_command().await?;
         cmd.arg(&wrapped_command);
 
         debug!(
@@ -579,13 +610,22 @@ impl SshRemoteExecutor {
             self.host.host, command, wrapped_command
         );
 
+        let mut child = cmd.spawn().map_err(|e| RemoteExecError::ConnectionFailed {
+            host: self.host.host.clone(),
+            message: format!("Failed to spawn SSH command: {}", e),
+        })?;
+        if let Err(error) = self.feed_sshpass_password_stdin(&mut child).await {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+
         // Execute with timeout.
-        let output = timeout(timeout_duration, cmd.output())
+        let output = timeout(timeout_duration, child.wait_with_output())
             .await
             .map_err(|_| RemoteExecError::CommandTimeout(timeout_duration))?
             .map_err(|e| RemoteExecError::ConnectionFailed {
                 host: self.host.host.clone(),
-                message: format!("Failed to execute SSH command: {}", e),
+                message: format!("Failed to wait for SSH command: {}", e),
             })?;
 
         let duration = start.elapsed();
@@ -693,13 +733,29 @@ impl RemoteExecutor for SshRemoteExecutor {
             ));
         }
 
-        let mut cmd = self.build_scp_command().await;
+        let mut cmd = self.build_scp_command().await?;
 
         // Add source (local) and destination (remote).
         cmd.arg(local);
         cmd.arg(format!("{}:{}", self.host.connection_string(), remote));
 
-        let output = timeout(self.config.command_timeout, cmd.output())
+        let mut child = cmd.spawn().map_err(|e| {
+            RemoteExecError::file_copy_failed(
+                local.display().to_string(),
+                remote.to_string(),
+                format!("Failed to spawn SCP command: {}", e),
+            )
+        })?;
+        if let Err(error) = self.feed_sshpass_password_stdin(&mut child).await {
+            let _ = child.kill().await;
+            return Err(RemoteExecError::file_copy_failed(
+                local.display().to_string(),
+                remote.to_string(),
+                error.to_string(),
+            ));
+        }
+
+        let output = timeout(self.config.command_timeout, child.wait_with_output())
             .await
             .map_err(|_| {
                 RemoteExecError::file_copy_failed(
@@ -712,7 +768,7 @@ impl RemoteExecutor for SshRemoteExecutor {
                 RemoteExecError::file_copy_failed(
                     local.display().to_string(),
                     remote.to_string(),
-                    format!("SCP command failed: {}", e),
+                    format!("Failed to wait for SCP command: {}", e),
                 )
             })?;
 
@@ -736,13 +792,29 @@ impl RemoteExecutor for SshRemoteExecutor {
             local.display()
         );
 
-        let mut cmd = self.build_scp_command().await;
+        let mut cmd = self.build_scp_command().await?;
 
         // Add source (remote) and destination (local).
         cmd.arg(format!("{}:{}", self.host.connection_string(), remote));
         cmd.arg(local);
 
-        let output = timeout(self.config.command_timeout, cmd.output())
+        let mut child = cmd.spawn().map_err(|e| {
+            RemoteExecError::file_copy_failed(
+                remote.to_string(),
+                local.display().to_string(),
+                format!("Failed to spawn SCP command: {}", e),
+            )
+        })?;
+        if let Err(error) = self.feed_sshpass_password_stdin(&mut child).await {
+            let _ = child.kill().await;
+            return Err(RemoteExecError::file_copy_failed(
+                remote.to_string(),
+                local.display().to_string(),
+                error.to_string(),
+            ));
+        }
+
+        let output = timeout(self.config.command_timeout, child.wait_with_output())
             .await
             .map_err(|_| {
                 RemoteExecError::file_copy_failed(
@@ -755,7 +827,7 @@ impl RemoteExecutor for SshRemoteExecutor {
                 RemoteExecError::file_copy_failed(
                     remote.to_string(),
                     local.display().to_string(),
-                    format!("SCP command failed: {}", e),
+                    format!("Failed to wait for SCP command: {}", e),
                 )
             })?;
 
@@ -862,6 +934,63 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    fn write_command_inspection_log(label: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::path::Path::new("target").join("test-logs").join("ah-remote-exec");
+        std::fs::create_dir_all(&dir).expect("create command inspection log dir");
+        let path = dir.join(format!("{label}-{}.log", std::process::id()));
+        std::fs::write(&path, body).expect("write command inspection log");
+        path
+    }
+
+    fn assert_password_command_is_fd_backed(cmd: &Command, subcommand: &str, secret: &str) {
+        let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let envs: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let log = write_command_inspection_log(
+            "build_password_auth_commands_keep_password_out_of_argv_and_env",
+            &format!("program={program:?}\nargs={args:?}\nenvs={envs:?}\n"),
+        );
+
+        assert_eq!(
+            program,
+            "sshpass",
+            "unexpected program; log={}",
+            log.display()
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["-d".to_string(), "0".to_string()]),
+            "sshpass must read the password from piped stdin; log={}",
+            log.display()
+        );
+        assert!(
+            args.iter().any(|arg| arg == subcommand),
+            "sshpass must invoke {subcommand}; log={}",
+            log.display()
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "-p" || arg == secret),
+            "password auth must not put the password in argv; log={}",
+            log.display()
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(key, value)| key == "SSHPASS" || value.as_deref() == Some(secret)),
+            "password auth must not put the password in explicit env overrides; log={}",
+            log.display()
+        );
+    }
+
     #[cfg(unix)]
     fn process_exists(pid: i32) -> bool {
         ["/bin/kill", "/usr/bin/kill"].iter().any(|kill| {
@@ -961,6 +1090,91 @@ mod tests {
         let desc = executor.description();
         assert!(desc.contains("admin@server.example.com:2222"));
         assert!(desc.contains("Linux"));
+    }
+
+    #[tokio::test]
+    async fn build_password_auth_commands_keep_password_out_of_argv_and_env() {
+        let secret = "correct-horse-battery-staple";
+        let host = RemoteHost::with_password(
+            "server.example.com",
+            "admin",
+            secret,
+            OperatingSystem::Linux,
+        );
+        let executor =
+            SshRemoteExecutor::without_control_master(host, SshConfig::for_testing()).unwrap();
+
+        let ssh_cmd = executor.build_base_command().await.expect("build password SSH command");
+        assert_password_command_is_fd_backed(&ssh_cmd, "ssh", secret);
+
+        let scp_cmd = executor.build_scp_command().await.expect("build password SCP command");
+        assert_password_command_is_fd_backed(&scp_cmd, "scp", secret);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn password_auth_exec_feeds_secret_over_stdin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let log_path = tmp.path().join("fake-sshpass.log");
+        let sshpass_path = bin_dir.join("sshpass");
+        std::fs::write(
+            &sshpass_path,
+            r#"#!/bin/sh
+set -eu
+printf 'args=%s\n' "$*" > "$AH_TEST_SSHPASS_LOG"
+printf 'env=%s\n' "${SSHPASS-unset}" >> "$AH_TEST_SSHPASS_LOG"
+IFS= read -r password
+printf 'stdin=%s\n' "$password" >> "$AH_TEST_SSHPASS_LOG"
+printf 'ok\n'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&sshpass_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _path_guard = EnvVarGuard::set("PATH", path);
+        let _log_guard = EnvVarGuard::set("AH_TEST_SSHPASS_LOG", &log_path);
+
+        let secret = "stdin-only-password";
+        let host = RemoteHost::with_password(
+            "server.example.com",
+            "admin",
+            secret,
+            OperatingSystem::Linux,
+        );
+        let executor =
+            SshRemoteExecutor::without_control_master(host, SshConfig::for_testing()).unwrap();
+
+        let output = executor.exec_once("echo remote", Duration::from_secs(5)).await.unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "ok\n");
+
+        let log = std::fs::read_to_string(&log_path).expect("read fake sshpass log");
+        let log_copy =
+            write_command_inspection_log("password_auth_exec_feeds_secret_over_stdin", &log);
+        let args_line = log.lines().find(|line| line.starts_with("args=")).expect("args line");
+        assert!(
+            !args_line.contains(secret),
+            "sshpass argv must not include the password; log={}",
+            log_copy.display()
+        );
+        assert!(
+            log.lines().any(|line| line == "env=unset"),
+            "sshpass env must not include SSHPASS; log={}",
+            log_copy.display()
+        );
+        assert!(
+            log.lines().any(|line| line == format!("stdin={secret}")),
+            "sshpass must receive the password through stdin; log={}",
+            log_copy.display()
+        );
     }
 
     #[cfg(unix)]

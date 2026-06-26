@@ -113,7 +113,7 @@ impl LaunchArgs {
 
         loop {
             if let Ok(apps) = list_apps_from_target(&target).await {
-                if let Some(found) = apps.iter().find(|a| app_name_matches(&a.name, &search_name)) {
+                if let Some(found) = apps.iter().find(|app| app_matches(app, &search_name)) {
                     if self.json {
                         let dr = DesktopResult {
                             session_id: target.entity.id.clone(),
@@ -125,6 +125,7 @@ impl LaunchArgs {
                                 "pid": launched.pid,
                                 "launch_method": launched.method,
                                 "app_name": found.name,
+                                "app_id": found.app_id.as_deref(),
                                 "app_role": found.role,
                             })),
                             error: None,
@@ -420,11 +421,22 @@ fn normalize_app_name(value: &str) -> String {
     value.chars().filter(|ch| ch.is_alphanumeric()).collect()
 }
 
+#[cfg(target_os = "linux")]
+fn app_matches(app: &AppInfo, command_name: &str) -> bool {
+    app_name_matches(&app.name, command_name)
+        || app
+            .app_id
+            .as_deref()
+            .is_some_and(|app_id| app_name_matches(app_id, command_name))
+}
+
 /// A summary of a running application from the tree.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     pub role: String,
     pub states: Vec<String>,
     pub child_count: usize,
@@ -439,6 +451,7 @@ async fn list_apps_from_target(
         let tree = super::session::mock_tree(target);
         return Ok(vec![AppInfo {
             name: tree.name,
+            app_id: None,
             role: tree.role,
             states: tree.states,
             child_count: tree.children.len(),
@@ -488,6 +501,7 @@ async fn list_apps_from_appium(
     if tree.role.eq_ignore_ascii_case("application") {
         apps.push(AppInfo {
             name: tree.name.clone(),
+            app_id: None,
             role: tree.role.clone(),
             states: tree.states.clone(),
             child_count: tree.children.len(),
@@ -502,6 +516,7 @@ async fn list_apps_from_appium(
         {
             apps.push(AppInfo {
                 name: child.name.clone(),
+                app_id: None,
                 role: child.role.clone(),
                 states: child.states.clone(),
                 child_count: child.children.len(),
@@ -561,6 +576,11 @@ fn collect_sway_apps(node: &serde_json::Value, apps: &mut Vec<AppInfo>) {
                     app_id.to_string()
                 } else {
                     name.to_string()
+                },
+                app_id: if app_id.is_empty() {
+                    None
+                } else {
+                    Some(app_id.to_string())
                 },
                 role: "application".to_string(),
                 states,

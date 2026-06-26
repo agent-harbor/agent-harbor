@@ -794,7 +794,7 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
     );
     write_executable(
         &fake_bin.join("swaymsg"),
-        "#!/bin/sh\nset -eu\nprintf 'swaysock=%s\\nargs=%s\\n' \"${SWAYSOCK-unset}\" \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\nif [ \"$*\" = '-t get_tree' ]; then\n  printf '{\"nodes\":[{\"type\":\"output\",\"nodes\":[{\"type\":\"workspace\",\"nodes\":[{\"type\":\"con\",\"name\":\"Fake App\",\"app_id\":\"fake-app\",\"pid\":123,\"focused\":true,\"visible\":true,\"nodes\":[]}]}]}]}'\n  exit 0\nfi\nif [ \"${1-}\" = exec ]; then\n  shift\n  sh -c \"$1\" >/dev/null 2>&1 &\nfi\nprintf '[{\"success\":true}]\\n'\n",
+        "#!/bin/sh\nset -eu\nprintf 'swaysock=%s\\nargs=%s\\n' \"${SWAYSOCK-unset}\" \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\nif [ \"$*\" = '-t get_tree' ]; then\n  printf '{\"nodes\":[{\"type\":\"output\",\"nodes\":[{\"type\":\"workspace\",\"nodes\":[{\"type\":\"con\",\"name\":\"Agent Harbor\",\"app_id\":\"fake-app\",\"pid\":123,\"focused\":true,\"visible\":true,\"nodes\":[]}]}]}]}'\n  exit 0\nfi\nif [ \"${1-}\" = exec ]; then\n  shift\n  sh -c \"$1\" >/dev/null 2>&1 &\nfi\nprintf '[{\"success\":true}]\\n'\n",
     );
 
     let (session_id, mut session_host) =
@@ -873,7 +873,8 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
     assert_eq!(report["success"], true);
     assert_eq!(report["data"]["launch_method"], "swaymsg");
     assert_eq!(report["data"]["pid"], Value::Null);
-    assert_eq!(report["data"]["app_name"], "Fake App");
+    assert_eq!(report["data"]["app_name"], "Agent Harbor");
+    assert_eq!(report["data"]["app_id"], "fake-app");
     assert_eq!(report["data"]["app_role"], "application");
 
     assert!(
