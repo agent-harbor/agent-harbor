@@ -45,6 +45,35 @@ ah_linux_vm_systemd_override_root() {
   printf '%s\n' "$override_root"
 }
 
+ah_linux_vm_agentfs_systemctl() {
+  local build_policy="$1"
+  local label="$2"
+  shift 2
+
+  local status=0
+  local attempt=1
+  while [[ "$attempt" -le 3 ]]; do
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 45 sudo -n systemctl "$@" && return 0
+      status=$?
+    else
+      sudo -n systemctl "$@" && return 0
+      status=$?
+    fi
+    echo "WARN: agentfs-daemon $label failed (attempt $attempt/3, status $status)" >&2
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+
+  if [[ "$build_policy" == "no-build" ]]; then
+    echo "WARN: deferring strict agentfs-daemon verification until after nix develop warmup" >&2
+    return 0
+  fi
+
+  echo "FAIL: agentfs-daemon $label failed after service repair" >&2
+  return "$status"
+}
+
 ah_linux_vm_install_local_ah_systemd_overrides() {
   if [[ "$BASE_FLAVOR" != "nixos" ]]; then
     return 0
@@ -173,24 +202,45 @@ ah_linux_vm_install_agentfs_daemon_systemd_override() {
   echo ">>> installing agentfs-daemon from $daemon_source" >&2
   local override_root=""
   if ! override_root="$(ah_linux_vm_systemd_override_root agentfs-daemon)"; then
-    return 0
+    if [[ "$build_policy" == "no-build" ]]; then
+      return 0
+    fi
+    echo "FAIL: no writable systemd override root for agentfs-daemon repair" >&2
+    return 6
+  fi
+
+  local agentfs_group=root
+  if getent group ah-enroll-client >/dev/null 2>&1; then
+    agentfs_group=ah-enroll-client
   fi
 
   sudo -n install -d -m 0755 /usr/local/bin
   sudo -n install -m 0755 "$daemon_source" /usr/local/bin/agentfs-daemon
-  sudo -n install -d -m 0750 /var/lib/agentfs-daemon /var/lib/agentfs-daemon/backstore
+  sudo -n install -d -o root -g "$agentfs_group" -m 2750 /var/lib/agentfs-daemon
+  sudo -n install -d -o root -g root -m 0750 /var/lib/agentfs-daemon/backstore
   sudo -n install -d -m 0755 "$override_root/agentfs-daemon.service.d"
   sudo -n tee "$override_root/agentfs-daemon.service.d/10-local-agentfs-daemon.conf" >/dev/null <<'UNIT'
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/agentfs-daemon /var/lib/agentfs-daemon/agentfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentfs-daemon/backstore
+UMask=0007
 UNIT
 
-  sudo -n systemctl daemon-reload || true
-  sudo -n systemctl reset-failed agentfs-daemon.service || true
-  if systemctl is-enabled --quiet agentfs-daemon.service; then
-    sudo -n systemctl restart agentfs-daemon.service
-    sudo -n systemctl is-active --quiet agentfs-daemon.service
+  ah_linux_vm_agentfs_systemctl "$build_policy" "daemon-reload" daemon-reload
+  ah_linux_vm_agentfs_systemctl "$build_policy" "reset-failed" reset-failed agentfs-daemon.service
+  ah_linux_vm_agentfs_systemctl "$build_policy" "enable/start" enable --now agentfs-daemon.service
+  ah_linux_vm_agentfs_systemctl "$build_policy" "active check" is-active --quiet agentfs-daemon.service
+
+  if [[ "$build_policy" == "no-build" ]]; then
+    if ! sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock 2>/dev/null; then
+      echo "WARN: deferring strict agentfs-daemon socket verification until after nix develop warmup" >&2
+    fi
+    return 0
+  fi
+
+  sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock
+  if id ah-enroll >/dev/null 2>&1; then
+    sudo -n -u ah-enroll test -w /var/lib/agentfs-daemon/agentfs.sock
   fi
 }
 

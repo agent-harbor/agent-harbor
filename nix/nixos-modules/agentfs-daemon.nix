@@ -64,6 +64,17 @@ in
       '';
     };
 
+    socketGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "ah-enroll-client";
+      description = ''
+        Unix group that can connect to the daemon socket. The socket
+        directory is setgid and the service uses a cooperative umask so
+        sockets created by the root daemon inherit this group and remain
+        writable by the in-VM enrollment client group.
+      '';
+    };
+
     backstoreRoot = lib.mkOption {
       type = lib.types.path;
       default = "/var/lib/agentfs-daemon/backstore";
@@ -106,8 +117,12 @@ in
       pkgs.fuse3
     ];
 
+    users.groups = lib.optionalAttrs (cfg.socketGroup != "root") {
+      ${cfg.socketGroup} = { };
+    };
+
     systemd.tmpfiles.rules = [
-      "d /var/lib/agentfs-daemon                 0750 root root -"
+      "d /var/lib/agentfs-daemon                 2750 root ${cfg.socketGroup} -"
       "d ${cfg.backstoreRoot}                    0750 root root -"
     ];
 
@@ -133,6 +148,7 @@ in
         ];
         Restart = "on-failure";
         RestartSec = 5;
+        UMask = "0007";
 
         # The daemon needs to issue mount(2) (FUSE adapter) and create
         # branch sockets readable by every UID that may host an agent

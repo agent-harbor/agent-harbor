@@ -2803,28 +2803,25 @@ struct IntentToAddIndex {
 impl IntentToAddIndex {
     async fn prepare(cwd: &Path) -> Result<Self, String> {
         let index_path = git_index_path(cwd).await?;
-        let index_dir = index_path.parent().ok_or_else(|| {
-            format!(
-                "`git rev-parse --git-path index` returned path '{}' without a parent",
-                index_path.display()
-            )
-        })?;
-        let index_dir_display = index_dir.display();
-        let file =
-            match tempfile::Builder::new().prefix("index.ah-in-vm-diff.").tempfile_in(index_dir) {
-                Ok(file) => file,
-                Err(err) => {
-                    return Err(format!(
-                        "create temp git diff index in {index_dir_display}: {err}"
-                    ));
-                }
-            };
+        let file = tempfile::Builder::new()
+            .prefix("index.ah-in-vm-diff.")
+            .tempfile()
+            .map_err(|err| format!("create temp git diff index: {err}"))?;
         match fs::copy(&index_path, file.path()) {
             Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 // Extremely small repositories can have a born HEAD without
                 // an on-disk index. Seed the overlay index from HEAD instead
-                // of mutating the real worktree index.
+                // of mutating the real worktree index. VM starting-point
+                // checkouts can also expose a readable worktree with a
+                // non-writable or non-readable `.git/index`; the monitoring
+                // API should still report the filesystem delta instead of
+                // failing because its scratch index lives inside `.git`.
                 let path_string = file.path().to_string_lossy().to_string();
                 let env = [("GIT_INDEX_FILE", path_string.as_str())];
                 let out = run_git_workspace_output_with_env(
@@ -4900,6 +4897,68 @@ diff --git a/y b/y
             String::from_utf8_lossy(&status.stdout),
             format!("?? {new_rel}\n"),
             "session diff inspection must not leave intent-to-add state in the real index"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_session_diff_uses_external_index_when_git_dir_is_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _log = create_test_log("get-session-diff-readonly-git-dir");
+        let (_keep, cwd) = make_repo().expect("git must be available for in-VM diff tests");
+        std::fs::write(cwd.join("README.md"), "changed under readonly git dir\n")
+            .expect("modify readme");
+
+        struct ModeGuard {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+
+        let git_dir = cwd.join(".git");
+        let original_mode = std::fs::metadata(&git_dir).expect("stat .git").permissions().mode();
+        let _guard = ModeGuard {
+            path: git_dir.clone(),
+            mode: original_mode,
+        };
+        std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("make .git readonly");
+
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc9-readonly-git-dir";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), cwd.clone());
+
+        let payload = services.get_session_diff(session_id).await.expect("diff ok");
+        assert!(
+            payload.diff.contains("README.md"),
+            "diff should mention modified README.md; got:\n{}",
+            payload.diff
+        );
+        assert!(
+            payload.diff.contains("+changed under readonly git dir"),
+            "diff should include modified content; got:\n{}",
+            payload.diff
+        );
+
+        let leaked_index = std::fs::read_dir(&git_dir)
+            .expect("read .git")
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("index.ah-in-vm-diff."));
+        assert!(
+            !leaked_index,
+            "session diff inspection must not create scratch index files in .git"
         );
     }
 

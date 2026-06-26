@@ -269,6 +269,13 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
             && script.contains("$override_root/agentfs-daemon.service.d")
             && script.contains("ExecStart=/usr/local/bin/agentfs-daemon")
+            && script.contains("UMask=0007")
+            && script.contains("agentfs_group=ah-enroll-client")
+            && script.contains("-m 2750 /var/lib/agentfs-daemon")
+            && script.contains("enable --now agentfs-daemon.service")
+            && script.contains("sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock")
+            && script.contains("sudo -n -u ah-enroll test -w /var/lib/agentfs-daemon/agentfs.sock")
+            && script.contains("deferring strict agentfs-daemon verification until after nix develop warmup")
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier")
@@ -2296,6 +2303,17 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         ),
         "AgentFS daemon NixOS service must skip cleanly when a cached base image carries \
          a stale daemon store path instead of restart-looping before project bootstrap can repair it"
+    );
+    assert!(
+        agentfs_module.contains("socketGroup = lib.mkOption")
+            && agentfs_module.contains("default = \"ah-enroll-client\"")
+            && agentfs_module.contains(
+                "\"d /var/lib/agentfs-daemon                 2750 root ${cfg.socketGroup} -\""
+            )
+            && agentfs_module.contains("UMask = \"0007\""),
+        "AgentFS daemon NixOS service must create a group-reachable socket directory \
+         and cooperative umask so in-VM enrollment clients can connect without falling \
+         back to raw workspace execution"
     );
     for env in [
         "\"HOME=/var/lib/ah/bootstrap\"",
