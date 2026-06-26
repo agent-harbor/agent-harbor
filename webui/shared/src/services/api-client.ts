@@ -32,6 +32,9 @@ import type {
   SemanticSearchResponse,
   TaskDiffResponse,
   SessionDiffResponse,
+  SudoApprovalListResponse,
+  ResolveSudoApprovalRequest,
+  ResolveSudoApprovalResponse,
   RestApiClient,
 } from '../api.js';
 
@@ -265,6 +268,29 @@ export interface ApiClient {
   ) => Effect.Effect<SessionBranchResponse, Error>;
 
   /**
+   * Lists pending sudo approvals for a session (M5/M6 sudo broker).
+   *
+   * @param sessionId - Session ID
+   * @returns Effect that yields the pending sudo approvals
+   */
+  readonly listSudoApprovals: (sessionId: string) => Effect.Effect<SudoApprovalListResponse, Error>;
+
+  /**
+   * Resolves a pending sudo approval with a decision (and optional transient
+   * credential that arms the fallback backend; never persisted/logged).
+   *
+   * @param sessionId - Session ID
+   * @param requestId - Broker-assigned approval request id
+   * @param request - Decision plus optional transient credential
+   * @returns Effect that yields whether the request was resolved
+   */
+  readonly resolveSudoApproval: (
+    sessionId: string,
+    requestId: number,
+    request: ResolveSudoApprovalRequest,
+  ) => Effect.Effect<ResolveSudoApprovalResponse, Error>;
+
+  /**
    * Gets the underlying REST client (for advanced use cases).
    *
    * @returns Effect that yields the raw REST client
@@ -442,6 +468,22 @@ export function createApiClientService(client: RestApiClient) {
     branchSession: (sessionId: string, request: SessionBranchRequest) =>
       Effect.tryPromise({
         try: () => client.branchSession(sessionId, request),
+        catch: error => error as Error,
+      }),
+
+    listSudoApprovals: (sessionId: string) =>
+      Effect.tryPromise({
+        try: () => client.listSudoApprovals(sessionId),
+        catch: error => error as Error,
+      }),
+
+    resolveSudoApproval: (
+      sessionId: string,
+      requestId: number,
+      request: ResolveSudoApprovalRequest,
+    ) =>
+      Effect.tryPromise({
+        try: () => client.resolveSudoApproval(sessionId, requestId, request),
         catch: error => error as Error,
       }),
 

@@ -236,6 +236,14 @@ export type {
   FeedbackContentFile,
   FeedbackContentListResponse,
   FeedbackContentPutResponse,
+  // Sudo broker approval types (M5/M6)
+  SudoPolicyScope,
+  SudoDecision,
+  SudoRequester,
+  SudoApproval,
+  SudoApprovalListResponse,
+  ResolveSudoApprovalRequest,
+  ResolveSudoApprovalResponse,
   // Feature catalog types
   FeatureEntry,
   FeatureStatusCounts,

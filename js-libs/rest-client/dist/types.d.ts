@@ -3328,6 +3328,109 @@ export interface RespondToFeedbackResponse {
     comment?: string;
 }
 /**
+ * Scope at which a sudo decision is persisted. Mirrors the broker's
+ * `PolicyScope` and the REST contract's `SudoPolicyScope`
+ * (`crates/ah-rest-api-contract/src/sudo.rs`).
+ */
+export type SudoPolicyScope = 'session' | 'user' | 'project' | 'organization';
+/**
+ * A decision about a pending sudo approval. Mirrors the broker's `Decision`
+ * and the REST contract's `SudoDecision`.
+ *
+ * Serialized as an internally-tagged object with an `action` discriminator,
+ * e.g. `{ "action": "allow" }` or
+ * `{ "action": "allow-persist", "scope": "session" }`.
+ */
+export type SudoDecision = {
+    action: 'allow';
+} | {
+    action: 'deny';
+} | {
+    action: 'allow-persist';
+    scope: SudoPolicyScope;
+} | {
+    action: 'deny-persist';
+    scope: SudoPolicyScope;
+};
+/**
+ * Verified credentials of the requesting peer, surfaced read-only to the
+ * approval UI. Mirrors the broker's `PeerIdentity` / contract `SudoRequester`.
+ */
+export interface SudoRequester {
+    /** POSIX uid of the requesting process, when known. */
+    uid?: number;
+    /** POSIX gid of the requesting process, when known. */
+    gid?: number;
+    /** Windows token SID string, when applicable. */
+    sid?: string;
+}
+/**
+ * A pending sudo approval surfaced to REST clients. Mirrors the broker's
+ * `SudoApprovalRequest` and the REST contract's `SudoApproval`.
+ *
+ * The `requester` is the verified peer identity captured by the broker
+ * transport, never anything the agent reports.
+ */
+export interface SudoApproval {
+    /** Broker-assigned request id, unique within the session. */
+    id: number;
+    /** Session identifier for the broker instance. */
+    sessionId: string;
+    /** Verified credentials of the requesting peer. */
+    requester: SudoRequester;
+    /** Canonical target command string (program + args, shell-quoted). */
+    command: string;
+    /** Optional human-supplied reason (from `request-sudo --reason`). */
+    reason?: string;
+    /** Working directory of the requesting process. */
+    cwd: string;
+    /** Identity the command would run as ("root" / user name). */
+    runAs: string;
+    /**
+     * Whether the broker is already armed (no password needed). When `false`,
+     * the surface should collect a password that arms the fallback backend.
+     */
+    armed: boolean;
+}
+/**
+ * Response body for `GET /api/v1/sessions/{id}/sudo-approvals`.
+ */
+export interface SudoApprovalListResponse {
+    /** Currently-pending (unresolved) sudo approvals, ordered by request id. */
+    items: SudoApproval[];
+}
+/**
+ * Request body for
+ * `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision`.
+ *
+ * Carries the {@link SudoDecision} to apply and, when the broker is unarmed and
+ * the decision is an approval, an OPTIONAL transient credential (e.g. a
+ * password) used to arm the fallback `sudo -v` backend. The credential is NEVER
+ * persisted, logged, or audited — it rides out-of-band of the decision exactly
+ * as the broker's `ApprovalOutcome.credential` slot defines.
+ */
+export interface ResolveSudoApprovalRequest {
+    /** The decision to apply (allow/deny, optionally persisted). */
+    decision: SudoDecision;
+    /**
+     * Optional transient credential to arm the fallback backend. `undefined` when
+     * already armed or running via the root daemon. Never persisted/logged.
+     */
+    credential?: string;
+}
+/**
+ * Response body for the sudo-approval decision endpoint.
+ */
+export interface ResolveSudoApprovalResponse {
+    /** The request id that was resolved. */
+    id: number;
+    /**
+     * Whether a pending request with this id was found and resolved. `false`
+     * when the id was unknown or already resolved.
+     */
+    resolved: boolean;
+}
+/**
  * Metadata for one feedback content file.
  */
 export interface FeedbackContentFile {

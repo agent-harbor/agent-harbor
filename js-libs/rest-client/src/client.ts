@@ -127,6 +127,8 @@ import type {
   RecordingFinalizeRequest,
   RecordingFinalizeResponse,
   ResearchThreadsResponse,
+  ResolveSudoApprovalRequest,
+  ResolveSudoApprovalResponse,
   RespondToFeedbackRequest,
   RespondToFeedbackResponse,
   RevenueMetrics,
@@ -135,6 +137,7 @@ import type {
   SemanticSearchRequest,
   SemanticSearchResponse,
   SemanticSearchStatusResponse,
+  SudoApprovalListResponse,
   SendInvitationRequest,
   Session,
   SandboxRetargetRequest,
@@ -855,10 +858,7 @@ export class ApiClient {
    * This is the ONLY auth path the web dashboard uses, ensuring browser JS never
    * holds a long-lived bearer token.
    */
-  private async requestWithCookies<T>(
-    endpoint: string,
-    options: RequestInit = {},
-  ): Promise<T> {
+  private async requestWithCookies<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
     const url = `${this.baseUrl}${endpoint}`;
 
     const method = (options.method ?? 'GET').toUpperCase();
@@ -3995,6 +3995,49 @@ export class ApiClient {
     return this.request('/user/preferences', {
       method: 'PUT',
       body: JSON.stringify(prefs),
+    });
+  }
+
+  // ===========================================================================
+  // Sudo Broker Approvals (M5/M6 — Configurable Sudo Broker)
+  // ===========================================================================
+
+  /**
+   * Lists pending sudo approvals for a session.
+   *
+   * Backed by the broker's in-process `PendingRegistry` via
+   * `GET /api/v1/sessions/{id}/sudo-approvals`. Returns an empty list when no
+   * broker is armed for the session.
+   *
+   * @param sessionId - Session ID
+   * @returns Pending sudo approvals (ordered by request id)
+   */
+  async listSudoApprovals(sessionId: string): Promise<SudoApprovalListResponse> {
+    return this.request(`/sessions/${sessionId}/sudo-approvals`);
+  }
+
+  /**
+   * Resolves a pending sudo approval with a decision.
+   *
+   * Posts to `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision`,
+   * unblocking the parked broker invocation. When the broker is unarmed and the
+   * decision is an approval, an optional transient `credential` arms the
+   * fallback backend — it is moved out-of-band straight into the broker's
+   * `ApprovalOutcome.credential` and is never persisted, logged, or audited.
+   *
+   * @param sessionId - Session ID
+   * @param requestId - Broker-assigned approval request id
+   * @param request - Decision plus optional transient credential
+   * @returns Whether the pending request was found and resolved
+   */
+  async resolveSudoApproval(
+    sessionId: string,
+    requestId: number,
+    request: ResolveSudoApprovalRequest,
+  ): Promise<ResolveSudoApprovalResponse> {
+    return this.request(`/sessions/${sessionId}/sudo-approvals/${requestId}/decision`, {
+      method: 'POST',
+      body: JSON.stringify(request),
     });
   }
 }
