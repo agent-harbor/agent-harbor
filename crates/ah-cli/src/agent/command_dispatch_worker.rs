@@ -320,6 +320,10 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
         "get_session_diff" => Some(PullRpcRequest::GetSessionDiff {
             session_id: s("session_id").unwrap_or_default(),
         }),
+        "read_session_file" => Some(PullRpcRequest::ReadSessionFile {
+            session_id: s("session_id").unwrap_or_default(),
+            path: s("path").unwrap_or_default(),
+        }),
         "read_branch_file" => Some(PullRpcRequest::ReadBranchFile {
             branch_id: s("branch_id").unwrap_or_default(),
             path: s("path").unwrap_or_default(),

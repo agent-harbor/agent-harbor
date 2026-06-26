@@ -236,10 +236,18 @@ fn read_file(repo_path: &Path, filename: &str) -> String {
 async fn spawn_delta_server() -> (String, tokio::task::JoinHandle<()>) {
     use axum::{Router, routing::post};
 
-    let app = Router::new().route(
-        "/api/v1/delta/apply",
-        post(ah_rest_server::handlers::delta::apply_delta_handler),
-    );
+    let config = ah_rest_server::ServerConfig::default();
+    let deps = ah_rest_server::mock_dependencies::MockServerDependencies::new(config)
+        .await
+        .expect("mock deps");
+    let state = deps.into_state();
+
+    let app = Router::new()
+        .route(
+            "/api/v1/delta/apply",
+            post(ah_rest_server::handlers::delta::apply_delta_handler),
+        )
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

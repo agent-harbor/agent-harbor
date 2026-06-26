@@ -106,6 +106,9 @@ pub enum PullRpcRequest {
     /// `GetSessionDiffPath(session_id, path)` → diff for a single path.
     GetSessionDiffPath { session_id: String, path: String },
 
+    /// `ReadSessionFile(session_id, path)` → current session workspace file content.
+    ReadSessionFile { session_id: String, path: String },
+
     /// `ListBranches(workspace_path?)` → list of branches the executor's
     /// AgentFS knows about, optionally scoped by workspace.
     ListBranches {
@@ -265,6 +268,7 @@ impl PullRpcRequest {
         match self {
             PullRpcRequest::GetSessionDiff { .. } => "get_session_diff",
             PullRpcRequest::GetSessionDiffPath { .. } => "get_session_diff_path",
+            PullRpcRequest::ReadSessionFile { .. } => "read_session_file",
             PullRpcRequest::ListBranches { .. } => "list_branches",
             PullRpcRequest::BranchStatus { .. } => "branch_status",
             PullRpcRequest::BranchDiff { .. } => "branch_diff",
@@ -291,6 +295,7 @@ impl PullRpcRequest {
 pub enum PullRpcResponse {
     SessionDiff(SessionDiffPayload),
     SessionDiffPath(SessionDiffPathPayload),
+    SessionFile(SessionFilePayload),
     Branches(BranchesPayload),
     BranchStatus(BranchStatusPayload),
     BranchDiff(BranchDiffPayload),
@@ -375,6 +380,18 @@ pub struct SessionDiffPathPayload {
     pub session_id: String,
     pub path: String,
     pub diff: String,
+}
+
+/// Result of `ReadSessionFile`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionFilePayload {
+    pub session_id: String,
+    pub path: String,
+    pub snapshot_id: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    /// Base64-STANDARD-encoded file content.
+    pub bytes_b64: String,
 }
 
 /// Result of `ListBranches`.

@@ -32,14 +32,17 @@
 //! - OWASP Path Traversal: https://owasp.org/www-community/attacks/Path_Traversal
 //! - CWE-22: Improper Limitation of a Pathname: https://cwe.mitre.org/data/definitions/22.html
 
+use std::fs::File;
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, config::ExecutionConfig,
     handlers::tasks::validate_workspace_path, mock_dependencies::MockServerDependencies,
 };
+use ah_workspace_delta::compute::WorkspaceDelta;
 use reqwest::Client;
 use serde_json::json;
 use serial_test::serial;
@@ -133,6 +136,65 @@ fn is_windows_symlink_privilege_error(err: &std::io::Error) -> bool {
     {
         let _ = err;
         false
+    }
+}
+
+fn create_test_log(test_name: &str) -> (PathBuf, File) {
+    let log_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-rest-server");
+    std::fs::create_dir_all(&log_dir).expect("create log directory");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX_EPOCH")
+        .as_nanos();
+    let path = log_dir.join(format!(
+        "{}-{}-{}.log",
+        test_name,
+        std::process::id(),
+        stamp
+    ));
+    let file = File::create(&path).expect("create test log");
+    (path, file)
+}
+
+fn git_cmd(repo_path: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo_path)
+        .output()
+        .expect("run git command");
+
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_git_repo(repo_path: &Path) -> String {
+    std::fs::create_dir_all(repo_path).expect("create repo dir");
+    git_cmd(repo_path, &["init"]);
+    git_cmd(repo_path, &["config", "user.email", "test@example.com"]);
+    git_cmd(repo_path, &["config", "user.name", "Test User"]);
+    git_cmd(repo_path, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo_path.join("README.md"), "initial\n").expect("write readme");
+    git_cmd(repo_path, &["add", "README.md"]);
+    git_cmd(repo_path, &["commit", "-m", "initial"]);
+    git_cmd(repo_path, &["rev-parse", "HEAD"])
+}
+
+fn empty_delta_at_head(head: String) -> WorkspaceDelta {
+    WorkspaceDelta {
+        ancestor_commit: head.clone(),
+        head_commit: head,
+        committed_patch: None,
+        staged_patch: None,
+        unstaged_patch: None,
+        untracked_files: Vec::new(),
+        binary_files: Vec::new(),
     }
 }
 
@@ -800,6 +862,70 @@ async fn test_api_sensitive_path_blocked() {
         response.status().as_u16(),
         400,
         "Request to sensitive path should return 400 Bad Request"
+    );
+
+    handle.abort();
+}
+
+/// Verifies that delta application cannot be aimed at an arbitrary repository.
+///
+/// The delta endpoint runs inside VM/devcontainer access points and accepts a
+/// caller-provided workspace path. Without the same execution-prefix validation
+/// used by task/session creation, a caller could apply a delta to any Git
+/// repository reachable by the access point process.
+///
+/// @tag security
+/// @tag rest-api
+/// @tag integration
+#[tokio::test]
+#[serial(api_test)]
+async fn test_api_delta_apply_rejects_workspace_path_outside_allowed_prefix() {
+    let (log_path, mut log) =
+        create_test_log("test_api_delta_apply_rejects_workspace_path_outside_allowed_prefix");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let allowed_root = temp.path().join("allowed");
+    let forbidden_repo = temp.path().join("forbidden-repo");
+    std::fs::create_dir_all(&allowed_root).expect("create allowed root");
+    let head = init_git_repo(&forbidden_repo);
+
+    writeln!(log, "allowed_root={}", allowed_root.display()).expect("write log");
+    writeln!(log, "forbidden_repo={}", forbidden_repo.display()).expect("write log");
+    writeln!(log, "head={head}").expect("write log");
+
+    let execution_config = ExecutionConfig {
+        allowed_workspace_prefixes: Some(vec![allowed_root]),
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_execution_config(execution_config).await;
+    let client = Client::new();
+    let request_body = json!({
+        "workspace_path": forbidden_repo.to_string_lossy(),
+        "delta": empty_delta_at_head(head),
+    });
+
+    let response = client
+        .post(format!("{}/api/v1/delta/apply", base_url))
+        .json(&request_body)
+        .send()
+        .await
+        .expect("request");
+
+    let status = response.status();
+    let body = response.text().await.expect("response body");
+    writeln!(log, "status={status}").expect("write log");
+    writeln!(log, "body={body}").expect("write log");
+
+    assert_eq!(
+        status.as_u16(),
+        400,
+        "delta apply must reject repositories outside allowed execution prefixes; log: {}",
+        log_path.display()
+    );
+    assert!(
+        body.contains("allowed prefixes") || body.contains("Workspace path"),
+        "delta apply rejection should describe workspace path validation; body={body}; log={}",
+        log_path.display()
     );
 
     handle.abort();

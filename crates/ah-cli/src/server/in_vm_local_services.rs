@@ -45,6 +45,8 @@
 //! the impl sits next to the dispatcher.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -72,8 +74,8 @@ use ah_daemon::uploader::{AhrUploader, EncodedFrame};
 use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, AgentOutputFile, BranchDiffPayload,
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchSummary,
-    BranchesPayload, PullRpcError, SessionDiffPathPayload, SessionDiffPayload, SessionLogEntry,
-    SessionLogsPayload,
+    BranchesPayload, PullRpcError, SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload,
+    SessionLogEntry, SessionLogsPayload,
 };
 use ah_recorder::passthrough_recorder::{
     PassthroughRecorder, PassthroughRecorderConfig, PassthroughRecorderShutdown,
@@ -1794,6 +1796,63 @@ impl LocalServices for InVmLocalServices {
         })
     }
 
+    async fn read_session_file(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<SessionFilePayload, PullRpcError> {
+        let cwd = {
+            let guard = self.session_workdirs.read().await;
+            guard.get(session_id).cloned()
+        }
+        .or_else(|| self.default_cwd.clone())
+        .ok_or_else(|| {
+            PullRpcError::not_found(format!(
+                "in-VM read_session_file: no working directory registered for \
+                 session_id={session_id}"
+            ))
+        })?;
+        let rel = safe_in_vm_workspace_relative_path(path)?;
+        let path_for_git = relative_path_for_git(&rel);
+        let bytes = read_regular_file_no_follow(&cwd, &rel).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                PullRpcError::not_found(format!(
+                    "in-VM read_session_file: '{}' was not found in {}",
+                    path_for_git,
+                    cwd.display()
+                ))
+            } else if is_symlink_follow_error(&err) {
+                PullRpcError::bad_request(format!(
+                    "in-VM read_session_file: '{}' is a symlink; refusing to follow it",
+                    path_for_git
+                ))
+            } else {
+                PullRpcError::internal(format!(
+                    "in-VM read_session_file: failed to read '{}' in {}: {err}",
+                    path_for_git,
+                    cwd.display()
+                ))
+            }
+        })?;
+        let head = run_git_rev_parse(&cwd, "HEAD").await.unwrap_or_else(|_| "git-worktree".into());
+        let size_bytes = bytes.len() as u64;
+        let content_type = if std::str::from_utf8(&bytes).is_ok() {
+            "text/plain; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        }
+        .to_string();
+        let bytes_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(SessionFilePayload {
+            session_id: session_id.to_string(),
+            path: path_for_git,
+            snapshot_id: head,
+            content_type,
+            size_bytes,
+            bytes_b64,
+        })
+    }
+
     /// SC21 D3: session logs surfaced from the in-VM recorder's AHR
     /// file. Each [`AhrEvent::AgentEvent`] becomes one
     /// [`SessionLogEntry`]; PTY data, snapshots, and resize records are
@@ -3215,6 +3274,102 @@ fn relative_path_for_git(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+fn read_regular_file_no_follow(workspace: &Path, relative_path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = open_regular_file_no_follow(workspace, relative_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "in-VM workspace path is not a regular file",
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn open_regular_file_no_follow(
+    workspace: &Path,
+    relative_path: &Path,
+) -> std::io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let mut dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(workspace)?;
+    let mut components = relative_path.components().peekable();
+
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "in-VM workspace file path must be relative",
+            ));
+        };
+        let name = CString::new(part.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "in-VM workspace file path contains an interior NUL byte",
+            )
+        })?;
+        let is_leaf = components.peek().is_none();
+        let flags = if is_leaf {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+        } else {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        let fd = unsafe {
+            // SAFETY: `dir` is an open directory file descriptor and `name` is a
+            // NUL-terminated component derived from a validated relative path.
+            libc::openat(dir.as_raw_fd(), name.as_ptr(), flags)
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let opened = unsafe {
+            // SAFETY: `fd` was returned by a successful `openat` call above and
+            // is transferred exactly once into `File` ownership here.
+            fs::File::from_raw_fd(fd)
+        };
+        if is_leaf {
+            return Ok(opened);
+        }
+        dir = opened;
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "in-VM workspace file path must name a file",
+    ))
+}
+
+#[cfg(not(unix))]
+fn open_regular_file_no_follow(
+    workspace: &Path,
+    relative_path: &Path,
+) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).open(workspace.join(relative_path))
+}
+
+fn is_symlink_follow_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 #[cfg(not(unix))]
 fn safe_in_vm_branch_write_target(cwd: &Path, rel: &Path) -> Result<PathBuf, PullRpcError> {
     let mut current = cwd.to_path_buf();
@@ -3745,6 +3900,52 @@ mod tests {
         assert!(
             !args.iter().any(|arg| arg.contains("secret prompt")),
             "prompt bodies must not be embedded in argv"
+        );
+    }
+
+    #[test]
+    fn read_regular_file_no_follow_reads_workspace_regular_file() {
+        let log_path = create_test_log("read_regular_file_no_follow_reads_workspace_regular_file");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let rel = PathBuf::from("src/lib.rs");
+        std::fs::create_dir_all(workspace.path().join("src")).expect("create src dir");
+        std::fs::write(workspace.path().join(&rel), "hello\n").expect("write test file");
+
+        let bytes = read_regular_file_no_follow(workspace.path(), &rel).unwrap_or_else(|err| {
+            panic!(
+                "regular file read failed; log={}: {err}",
+                log_path.display()
+            )
+        });
+
+        assert_eq!(
+            bytes,
+            b"hello\n",
+            "regular workspace file content should round-trip; log={}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_file_no_follow_rejects_leaf_symlink() {
+        let log_path = create_test_log("read_regular_file_no_follow_rejects_leaf_symlink");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").expect("write target");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            workspace.path().join("link.txt"),
+        )
+        .expect("create symlink");
+
+        let err = read_regular_file_no_follow(workspace.path(), Path::new("link.txt"))
+            .expect_err("leaf symlink must not be followed");
+
+        assert!(
+            is_symlink_follow_error(&err),
+            "expected ELOOP for leaf symlink, got {err}; log={}",
+            log_path.display()
         );
     }
 

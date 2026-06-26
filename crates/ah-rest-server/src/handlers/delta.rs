@@ -32,10 +32,12 @@
 
 use crate::ServerResult;
 use crate::error::ServerError;
+use crate::handlers::tasks::validate_workspace_path;
+use crate::state::AppState;
 use ah_repo::VcsRepo;
 use ah_workspace_delta::compute::WorkspaceDelta;
 use ah_workspace_delta::{DeltaApplyError, apply_delta};
-use axum::Json;
+use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use utoipa::ToSchema;
@@ -131,6 +133,7 @@ pub struct ApplyDeltaResponse {
     )
 )]
 pub async fn apply_delta_handler(
+    State(state): State<AppState>,
     Json(request): Json<ApplyDeltaRequest>,
 ) -> ServerResult<Json<ApplyDeltaResponse>> {
     let workspace_path = std::path::Path::new(&request.workspace_path);
@@ -141,6 +144,15 @@ pub async fn apply_delta_handler(
         head_commit = request.delta.head_commit.as_str(),
         "received delta application request"
     );
+
+    validate_workspace_path(&request.workspace_path, &state.config.execution).map_err(|err| {
+        warn!(
+            workspace_path = %workspace_path.display(),
+            error = %err,
+            "delta application rejected workspace path outside configured execution boundary"
+        );
+        ServerError::BadRequest(err)
+    })?;
 
     // Validate that the workspace path exists and is a directory.
     if !workspace_path.is_dir() {

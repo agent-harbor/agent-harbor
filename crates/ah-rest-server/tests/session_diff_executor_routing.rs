@@ -31,7 +31,8 @@ use std::{collections::HashMap, net::SocketAddr};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_executor_control_proto::{
-    PullRpcError, PullRpcRequest, PullRpcResponse, SessionDiffPayload,
+    PullRpcError, PullRpcRequest, PullRpcResponse, SessionDiffPathPayload, SessionDiffPayload,
+    SessionFilePayload,
 };
 use ah_local_db::test_insert_minimal_session_row;
 use ah_rest_api_contract::{
@@ -99,8 +100,25 @@ impl ExecutorPullClient for StubPullClient {
             PullRpcRequest::GetSessionDiff { .. } => {
                 Ok(PullRpcResponse::SessionDiff(self.diff.clone()))
             }
+            PullRpcRequest::GetSessionDiffPath { session_id, path } => {
+                Ok(PullRpcResponse::SessionDiffPath(SessionDiffPathPayload {
+                    session_id,
+                    path,
+                    diff: self.diff.diff.clone(),
+                }))
+            }
+            PullRpcRequest::ReadSessionFile { session_id, path } => {
+                Ok(PullRpcResponse::SessionFile(SessionFilePayload {
+                    session_id,
+                    path,
+                    snapshot_id: "git-worktree".to_string(),
+                    content_type: "text/plain; charset=utf-8".to_string(),
+                    size_bytes: 6,
+                    bytes_b64: "aGVsbG8K".to_string(),
+                }))
+            }
             _ => Ok(PullRpcResponse::Error(PullRpcError::not_implemented(
-                "stub: only get_session_diff is wired",
+                "stub: only session inspection methods are wired",
             ))),
         }
     }
@@ -399,6 +417,116 @@ async fn session_files_routes_to_executor_when_executor_resident() {
         calls,
         vec!["get_session_diff".to_string()],
         "GET /files should dispatch exactly one GetSessionDiff RPC"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_file_metadata_routes_to_executor_when_executor_resident() {
+    let session_id = "sess-file-metadata-routed";
+    let executor_id = "exec-file-metadata-routed";
+    let diff = fixture_diff(session_id);
+    let harness = spawn_server(session_id, executor_id, diff).await;
+
+    let client = Client::new();
+    let url = format!(
+        "{}/api/v1/sessions/{}/files/x",
+        harness.base_url, session_id
+    );
+    let response = client.get(&url).send().await.expect("send GET /files/x");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body: Value = response.json().await.expect("decode json body");
+    assert_eq!(body["path"], "x");
+    assert_eq!(body["status"], "modified");
+    assert_eq!(body["linesAdded"], 1);
+    assert_eq!(body["linesRemoved"], 1);
+    assert_eq!(body["sessionId"], session_id);
+    assert_eq!(body["baseSnapshot"]["id"], "snap-base");
+    assert_eq!(body["snapshot"]["id"], "snap-head");
+
+    let calls = harness.pull_client.calls().await;
+    assert_eq!(
+        calls,
+        vec!["get_session_diff".to_string()],
+        "GET /files/{{path}} should dispatch exactly one GetSessionDiff RPC"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_file_diff_routes_to_executor_when_executor_resident() {
+    let session_id = "sess-file-diff-routed";
+    let executor_id = "exec-file-diff-routed";
+    let diff = fixture_diff(session_id);
+    let harness = spawn_server(session_id, executor_id, diff.clone()).await;
+
+    let client = Client::new();
+    let url = format!(
+        "{}/api/v1/sessions/{}/diff/x?context=5",
+        harness.base_url, session_id
+    );
+    let response = client.get(&url).send().await.expect("send GET /diff/x");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body: Value = response.json().await.expect("decode json body");
+    assert_eq!(body["path"], "x");
+    assert_eq!(body["status"], "modified");
+    assert_eq!(body["diff"], diff.diff);
+    assert_eq!(body["linesAdded"], 1);
+    assert_eq!(body["linesRemoved"], 1);
+    assert_eq!(body["contextLines"], 5);
+    assert_eq!(body["sessionId"], session_id);
+    assert_eq!(body["baseSnapshot"]["id"], "snap-base");
+    assert_eq!(body["snapshot"]["id"], "snap-head");
+
+    let calls = harness.pull_client.calls().await;
+    assert_eq!(
+        calls,
+        vec![
+            "get_session_diff".to_string(),
+            "get_session_diff_path".to_string()
+        ],
+        "GET /diff/{{path}} should dispatch aggregate metadata and path-scoped diff RPCs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_file_content_routes_to_executor_when_executor_resident() {
+    let session_id = "sess-file-content-routed";
+    let executor_id = "exec-file-content-routed";
+    let diff = fixture_diff(session_id);
+    let harness = spawn_server(session_id, executor_id, diff).await;
+
+    let client = Client::new();
+    let url = format!(
+        "{}/api/v1/sessions/{}/files/content/x",
+        harness.base_url, session_id
+    );
+    let response = client.get(&url).send().await.expect("send GET /files/content/x");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("x-ah-session-id").and_then(|value| value.to_str().ok()),
+        Some(session_id)
+    );
+    assert_eq!(
+        response.headers().get("x-ah-snapshot-id").and_then(|value| value.to_str().ok()),
+        Some("git-worktree")
+    );
+    assert_eq!(
+        response.headers().get("x-ah-file-path").and_then(|value| value.to_str().ok()),
+        Some("x")
+    );
+
+    let body = response.bytes().await.expect("read body");
+    assert_eq!(body.as_ref(), b"hello\n");
+
+    let calls = harness.pull_client.calls().await;
+    assert_eq!(
+        calls,
+        vec![
+            "get_session_diff".to_string(),
+            "read_session_file".to_string()
+        ],
+        "GET /files/content/{{path}} should verify diff membership before reading remote content"
     );
 }
 

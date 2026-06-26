@@ -45,7 +45,7 @@ use std::sync::Arc;
 use ah_executor_control_proto::{
     BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload,
     BranchesPayload, CodecError, PullRpcError, PullRpcRequest, PullRpcResponse,
-    SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload,
+    SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload, SessionLogsPayload,
 };
 use async_trait::async_trait;
 use thiserror::Error;
@@ -212,6 +212,20 @@ impl<'a> TypedPullClient<'a> {
             PullRpcResponse::Error(e) => Err(e.into()),
             _ => Err(PullClientError::UnexpectedVariant {
                 method: "get_session_diff_path",
+            }),
+        }
+    }
+
+    pub async fn read_session_file(
+        &self,
+        session_id: String,
+        path: String,
+    ) -> Result<SessionFilePayload, PullClientError> {
+        match self.inner.call(PullRpcRequest::ReadSessionFile { session_id, path }).await? {
+            PullRpcResponse::SessionFile(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "read_session_file",
             }),
         }
     }

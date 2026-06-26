@@ -23,8 +23,8 @@ use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, BranchDiffPayload,
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchesPayload,
     FencedPullRpcRequest, PullRpcError, PullRpcRequest, PullRpcResponse, RpcFencing,
-    SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload, read_frame_bytes, read_message,
-    write_message,
+    SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload, SessionLogsPayload,
+    read_frame_bytes, read_message, write_message,
 };
 use ah_local_db::{
     AnyPool, CommandJournalStore, DeliveryDecision, EpochCheck, ExecutorEpochStore, JournalState,
@@ -254,6 +254,17 @@ pub trait LocalServices: Send + Sync {
         ))
     }
 
+    async fn read_session_file(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<SessionFilePayload, PullRpcError> {
+        let _ = (session_id, path);
+        Err(PullRpcError::not_implemented(
+            "read_session_file not implemented in this LocalServices",
+        ))
+    }
+
     async fn list_branches(
         &self,
         workspace_path: Option<&str>,
@@ -477,6 +488,12 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
         PullRpcRequest::GetSessionDiffPath { session_id, path } => {
             match services.get_session_diff_path(&session_id, &path).await {
                 Ok(p) => PullRpcResponse::SessionDiffPath(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::ReadSessionFile { session_id, path } => {
+            match services.read_session_file(&session_id, &path).await {
+                Ok(p) => PullRpcResponse::SessionFile(p),
                 Err(e) => PullRpcResponse::Error(e),
             }
         }
@@ -749,6 +766,7 @@ pub mod mock {
     #[derive(Default)]
     pub struct MockBranchService {
         pub session_diffs: RwLock<HashMap<String, SessionDiffPayload>>,
+        pub session_files: RwLock<HashMap<(String, String), SessionFilePayload>>,
         pub branch_files: RwLock<HashMap<(String, String), BranchFilePayload>>,
         pub branch_lists: RwLock<HashMap<Option<String>, BranchesPayload>>,
         pub writes: RwLock<Vec<(String, String, Vec<u8>)>>,
@@ -771,6 +789,18 @@ pub mod mock {
 
         pub async fn install_session_diff(&self, session_id: &str, payload: SessionDiffPayload) {
             self.session_diffs.write().await.insert(session_id.to_string(), payload);
+        }
+
+        pub async fn install_session_file(
+            &self,
+            session_id: &str,
+            path: &str,
+            payload: SessionFilePayload,
+        ) {
+            self.session_files
+                .write()
+                .await
+                .insert((session_id.to_string(), path.to_string()), payload);
         }
 
         pub async fn install_branch_file(
@@ -829,6 +859,23 @@ pub mod mock {
                     "mock: no session_diff registered for {session_id}"
                 ))
             })
+        }
+
+        async fn read_session_file(
+            &self,
+            session_id: &str,
+            path: &str,
+        ) -> Result<SessionFilePayload, PullRpcError> {
+            self.session_files
+                .read()
+                .await
+                .get(&(session_id.to_string(), path.to_string()))
+                .cloned()
+                .ok_or_else(|| {
+                    PullRpcError::not_found(format!(
+                        "mock: no session_file for ({session_id}, {path})"
+                    ))
+                })
         }
 
         async fn list_branches(
@@ -951,7 +998,7 @@ pub mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_executor_control_proto::{PullRpcError, SessionDiffPayload};
+    use ah_executor_control_proto::{PullRpcError, SessionDiffPayload, SessionFilePayload};
     use mock::MockBranchService;
     use tokio::sync::Notify;
 
@@ -1044,6 +1091,39 @@ mod tests {
         .await;
         match resp {
             PullRpcResponse::SessionDiff(p) => assert_eq!(p.diff, "diff body"),
+            other => panic!("unexpected response variant: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_read_session_file_returns_fixture() {
+        let svc = MockBranchService::new();
+        svc.install_session_file(
+            "s-1",
+            "src/lib.rs",
+            SessionFilePayload {
+                session_id: "s-1".into(),
+                path: "src/lib.rs".into(),
+                snapshot_id: "git-worktree".into(),
+                content_type: "text/plain; charset=utf-8".into(),
+                size_bytes: 6,
+                bytes_b64: "aGVsbG8K".into(),
+            },
+        )
+        .await;
+        let resp = dispatch(
+            &svc,
+            PullRpcRequest::ReadSessionFile {
+                session_id: "s-1".into(),
+                path: "src/lib.rs".into(),
+            },
+        )
+        .await;
+        match resp {
+            PullRpcResponse::SessionFile(p) => {
+                assert_eq!(p.path, "src/lib.rs");
+                assert_eq!(p.bytes_b64, "aGVsbG8K");
+            }
             other => panic!("unexpected response variant: {other:?}"),
         }
     }

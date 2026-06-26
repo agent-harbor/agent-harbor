@@ -2696,6 +2696,73 @@ async fn try_dispatch_session_files(
     route: &crate::executor_routing::ExecutorRoute,
     query: &ListSessionFilesQuery,
 ) -> ServerResult<Option<ListSessionFilesResponse>> {
+    let Some(decision) = resolve_session_file_dispatch(state, route).await? else {
+        return Ok(None);
+    };
+    let crate::executor_routing::DispatchDecision::Dispatch {
+        executor_id,
+        client,
+    } = decision
+    else {
+        unreachable!("resolve_session_file_dispatch only returns dispatch decisions");
+    };
+
+    let payload = client
+        .session_diff(session_id.to_string())
+        .await
+        .map_err(|err| map_pull_error("list_session_files", &executor_id, err))?;
+
+    let (base_snapshot, snapshot) = session_diff_payload_snapshots(&payload);
+    let status_filters = status_filters(query.status.as_deref());
+    let path_filter = query.path.as_deref();
+    let mut items = payload
+        .files
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<SnapshotDiffFileStat>(value).ok())
+        .filter(|file| {
+            status_filters
+                .as_ref()
+                .is_none_or(|filters| filters.iter().any(|status| status == &file.status))
+        })
+        .filter(|file| {
+            path_filter.is_none_or(|filter| {
+                path_matches_filter(&file.path, filter)
+                    || file
+                        .old_path
+                        .as_deref()
+                        .is_some_and(|old_path| path_matches_filter(old_path, filter))
+            })
+        })
+        .map(|file| remote_session_file_metadata(session_id, &base_snapshot, &snapshot, file))
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let total = items.len();
+    let page = query.page.unwrap_or(1).max(1);
+    let per_page = query
+        .per_page
+        .unwrap_or(SESSION_FILE_DEFAULT_PER_PAGE)
+        .clamp(1, SESSION_FILE_MAX_PER_PAGE);
+    let start = (page - 1).saturating_mul(per_page).min(total);
+    let end = start.saturating_add(per_page).min(total);
+    let next_page = (end < total).then_some(page + 1);
+    let paged_items = items[start..end].to_vec();
+
+    Ok(Some(ListSessionFilesResponse {
+        items: paged_items,
+        total,
+        page,
+        per_page,
+        next_page,
+        base_snapshot,
+        snapshot,
+    }))
+}
+
+async fn resolve_session_file_dispatch<'a>(
+    state: &AppState,
+    route: &'a crate::executor_routing::ExecutorRoute,
+) -> ServerResult<Option<crate::executor_routing::DispatchDecision<'a>>> {
     use crate::executor_routing::{
         DispatchDecision, current_presence, ensure_executor_available, resolve_executor_dispatch,
     };
@@ -2736,95 +2803,218 @@ async fn try_dispatch_session_files(
         Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
         None => None,
     };
-    let decision = resolve_executor_dispatch(route, presence.as_ref());
 
-    let (executor_id, client) = match decision {
-        DispatchDecision::LocalFallback => return Ok(None),
+    match resolve_executor_dispatch(route, presence.as_ref()) {
+        DispatchDecision::LocalFallback => Ok(None),
         DispatchDecision::Unreachable {
             executor_id,
             presence,
-        } => {
-            return Err(ServerError::ServiceUnavailable(format!(
-                "executor '{executor_id}' is unreachable: {presence}"
-            )));
-        }
-        DispatchDecision::Dispatch {
-            executor_id,
-            client,
-        } => (executor_id, client),
+        } => Err(ServerError::ServiceUnavailable(format!(
+            "executor '{executor_id}' is unreachable: {presence}"
+        ))),
+        dispatch @ DispatchDecision::Dispatch { .. } => Ok(Some(dispatch)),
+    }
+}
+
+fn session_diff_payload_snapshots(
+    payload: &ah_executor_control_proto::SessionDiffPayload,
+) -> (SnapshotReference, SnapshotReference) {
+    (
+        SnapshotReference {
+            kind: "snapshot".to_string(),
+            id: payload.from_snapshot_id.clone(),
+            content_id: payload.from_snapshot_id.clone(),
+        },
+        SnapshotReference {
+            kind: "snapshot".to_string(),
+            id: payload.to_snapshot_id.clone(),
+            content_id: payload.to_snapshot_id.clone(),
+        },
+    )
+}
+
+fn remote_session_file_metadata(
+    session_id: &str,
+    base_snapshot: &SnapshotReference,
+    snapshot: &SnapshotReference,
+    file: SnapshotDiffFileStat,
+) -> SessionFileMetadata {
+    SessionFileMetadata {
+        path: file.path,
+        old_path: file.old_path,
+        status: file.status,
+        lines_added: file.lines_added,
+        lines_removed: file.lines_removed,
+        binary: file.binary,
+        size_bytes: None,
+        content_type: None,
+        session_id: session_id.to_string(),
+        base_snapshot: base_snapshot.clone(),
+        snapshot: snapshot.clone(),
+    }
+}
+
+async fn try_dispatch_session_file_metadata(
+    state: &AppState,
+    session_id: &str,
+    requested_path: &str,
+    route: &crate::executor_routing::ExecutorRoute,
+) -> ServerResult<Option<SessionFileMetadata>> {
+    let Some(decision) = resolve_session_file_dispatch(state, route).await? else {
+        return Ok(None);
+    };
+    let crate::executor_routing::DispatchDecision::Dispatch {
+        executor_id,
+        client,
+    } = decision
+    else {
+        unreachable!("resolve_session_file_dispatch only returns dispatch decisions");
     };
 
     let payload = client
         .session_diff(session_id.to_string())
         .await
-        .map_err(|err| map_pull_error("list_session_files", &executor_id, err))?;
-
-    let base_snapshot = SnapshotReference {
-        kind: "snapshot".to_string(),
-        id: payload.from_snapshot_id.clone(),
-        content_id: payload.from_snapshot_id,
-    };
-    let snapshot = SnapshotReference {
-        kind: "snapshot".to_string(),
-        id: payload.to_snapshot_id.clone(),
-        content_id: payload.to_snapshot_id,
-    };
-    let status_filters = status_filters(query.status.as_deref());
-    let path_filter = query.path.as_deref();
-    let mut items = payload
+        .map_err(|err| map_pull_error("get_session_file_metadata", &executor_id, err))?;
+    let (base_snapshot, snapshot) = session_diff_payload_snapshots(&payload);
+    let files = payload
         .files
         .into_iter()
         .filter_map(|value| serde_json::from_value::<SnapshotDiffFileStat>(value).ok())
-        .filter(|file| {
-            status_filters
-                .as_ref()
-                .is_none_or(|filters| filters.iter().any(|status| status == &file.status))
-        })
-        .filter(|file| {
-            path_filter.is_none_or(|filter| {
-                path_matches_filter(&file.path, filter)
-                    || file
-                        .old_path
-                        .as_deref()
-                        .is_some_and(|old_path| path_matches_filter(old_path, filter))
-            })
-        })
-        .map(|file| SessionFileMetadata {
-            path: file.path,
-            old_path: file.old_path,
-            status: file.status,
-            lines_added: file.lines_added,
-            lines_removed: file.lines_removed,
-            binary: file.binary,
-            size_bytes: None,
-            content_type: None,
-            session_id: session_id.to_string(),
-            base_snapshot: base_snapshot.clone(),
-            snapshot: snapshot.clone(),
-        })
         .collect::<Vec<_>>();
-    items.sort_by(|left, right| left.path.cmp(&right.path));
+    let stat = find_session_diff_file(&files, requested_path).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' file '{}' was not modified in routed executor session",
+            session_id, requested_path
+        ))
+    })?;
 
-    let total = items.len();
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query
-        .per_page
-        .unwrap_or(SESSION_FILE_DEFAULT_PER_PAGE)
-        .clamp(1, SESSION_FILE_MAX_PER_PAGE);
-    let start = (page - 1).saturating_mul(per_page).min(total);
-    let end = start.saturating_add(per_page).min(total);
-    let next_page = (end < total).then_some(page + 1);
-    let paged_items = items[start..end].to_vec();
+    Ok(Some(remote_session_file_metadata(
+        session_id,
+        &base_snapshot,
+        &snapshot,
+        stat.clone(),
+    )))
+}
 
-    Ok(Some(ListSessionFilesResponse {
-        items: paged_items,
-        total,
-        page,
-        per_page,
-        next_page,
+async fn try_dispatch_session_file_diff(
+    state: &AppState,
+    session_id: &str,
+    requested_path: &str,
+    route: &crate::executor_routing::ExecutorRoute,
+    query: &SessionFileDiffQuery,
+) -> ServerResult<Option<SessionFileDiffResponse>> {
+    let Some(decision) = resolve_session_file_dispatch(state, route).await? else {
+        return Ok(None);
+    };
+    let crate::executor_routing::DispatchDecision::Dispatch {
+        executor_id,
+        client,
+    } = decision
+    else {
+        unreachable!("resolve_session_file_dispatch only returns dispatch decisions");
+    };
+
+    let payload = client
+        .session_diff(session_id.to_string())
+        .await
+        .map_err(|err| map_pull_error("get_session_file_diff", &executor_id, err))?;
+    let (base_snapshot, snapshot) = session_diff_payload_snapshots(&payload);
+    let files = payload
+        .files
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<SnapshotDiffFileStat>(value).ok())
+        .collect::<Vec<_>>();
+    let stat = find_session_diff_file(&files, requested_path).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' file '{}' was not modified in routed executor session",
+            session_id, requested_path
+        ))
+    })?;
+    let path_payload = client
+        .session_diff_path(session_id.to_string(), requested_path.to_string())
+        .await
+        .map_err(|err| map_pull_error("get_session_diff_path", &executor_id, err))?;
+
+    Ok(Some(SessionFileDiffResponse {
+        path: stat.path.clone(),
+        old_path: stat.old_path.clone(),
+        status: stat.status.clone(),
+        diff: path_payload.diff,
+        lines_added: stat.lines_added,
+        lines_removed: stat.lines_removed,
+        binary: stat.binary,
+        context_lines: query
+            .context
+            .unwrap_or(SESSION_FILE_DEFAULT_CONTEXT)
+            .min(SESSION_FILE_MAX_CONTEXT),
+        session_id: session_id.to_string(),
         base_snapshot,
         snapshot,
     }))
+}
+
+async fn try_dispatch_session_file_content(
+    state: &AppState,
+    session_id: &str,
+    requested_path: &str,
+    route: &crate::executor_routing::ExecutorRoute,
+    headers: HeaderMap,
+) -> ServerResult<Option<Response>> {
+    let Some(decision) = resolve_session_file_dispatch(state, route).await? else {
+        return Ok(None);
+    };
+    let crate::executor_routing::DispatchDecision::Dispatch {
+        executor_id,
+        client,
+    } = decision
+    else {
+        unreachable!("resolve_session_file_dispatch only returns dispatch decisions");
+    };
+
+    let payload = client
+        .session_diff(session_id.to_string())
+        .await
+        .map_err(|err| map_pull_error("read_session_file", &executor_id, err))?;
+    let files = payload
+        .files
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<SnapshotDiffFileStat>(value).ok())
+        .collect::<Vec<_>>();
+    let stat = find_session_diff_file(&files, requested_path).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' file '{}' was not modified in routed executor session",
+            session_id, requested_path
+        ))
+    })?;
+    if stat.status == "deleted" {
+        return Err(ServerError::NotFound(format!(
+            "session '{}' file '{}' was deleted in routed executor session",
+            session_id, requested_path
+        )));
+    }
+
+    let payload = client
+        .read_session_file(session_id.to_string(), stat.path.clone())
+        .await
+        .map_err(|err| map_pull_error("read_session_file", &executor_id, err))?;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    let bytes = B64.decode(&payload.bytes_b64).map_err(|err| {
+        ServerError::Internal(format!(
+            "executor {executor_id} returned non-base64 bytes for read_session_file: {err}"
+        ))
+    })?;
+
+    Ok(Some(raw_file_response(
+        &headers,
+        bytes,
+        &payload.content_type,
+        payload.size_bytes,
+        &[
+            ("x-ah-session-id", payload.session_id),
+            ("x-ah-snapshot-id", payload.snapshot_id),
+            ("x-ah-file-path", payload.path),
+        ],
+    )?))
 }
 
 /// Return metadata for one file modified in a session diff.
@@ -2835,6 +3025,20 @@ pub async fn get_session_file_metadata(
     Query(query): Query<SessionFileQuery>,
 ) -> ServerResult<Json<SessionFileMetadata>> {
     let requested_path = normalize_session_request_path(&path)?;
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    if query.snapshot_id.is_none() {
+        if let Some(router) = state.executor_session_router.as_ref() {
+            if let Some(route) = router.route_session(&session_id).await {
+                if let Some(metadata) =
+                    try_dispatch_session_file_metadata(&state, &session_id, &requested_path, &route)
+                        .await?
+                {
+                    return Ok(Json(metadata));
+                }
+            }
+        }
+    }
+
     let context = resolve_session_file_context(
         &state,
         &tenant_ctx,
@@ -2876,6 +3080,25 @@ pub async fn read_session_file_content(
     headers: HeaderMap,
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    if query.snapshot_id.is_none() {
+        if let Some(router) = state.executor_session_router.as_ref() {
+            if let Some(route) = router.route_session(&session_id).await {
+                if let Some(response) = try_dispatch_session_file_content(
+                    &state,
+                    &session_id,
+                    &requested_path,
+                    &route,
+                    headers.clone(),
+                )
+                .await?
+                {
+                    return Ok(response);
+                }
+            }
+        }
+    }
+
     let context = resolve_session_file_context(
         &state,
         &tenant_ctx,
@@ -2920,6 +3143,25 @@ pub async fn get_session_file_diff(
     Query(query): Query<SessionFileDiffQuery>,
 ) -> ServerResult<Json<SessionFileDiffResponse>> {
     let requested_path = normalize_session_request_path(&path)?;
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    if query.snapshot_id.is_none() {
+        if let Some(router) = state.executor_session_router.as_ref() {
+            if let Some(route) = router.route_session(&session_id).await {
+                if let Some(diff) = try_dispatch_session_file_diff(
+                    &state,
+                    &session_id,
+                    &requested_path,
+                    &route,
+                    &query,
+                )
+                .await?
+                {
+                    return Ok(Json(diff));
+                }
+            }
+        }
+    }
+
     let context = resolve_session_file_context(
         &state,
         &tenant_ctx,
