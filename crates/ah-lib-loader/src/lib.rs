@@ -16,7 +16,7 @@
 //!    no external paths are configured.
 
 use rust_embed::Embed;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Embedded ah-lib assets compiled into the binary.
 ///
@@ -74,6 +74,24 @@ impl AhLib {
             base_path,
             overlay_path,
         }
+    }
+
+    /// Return a loader that uses `overlay_path` only when this loader does not
+    /// already have an explicit overlay and the path exists.
+    ///
+    /// This supports project-local ah-lib conventions without letting them
+    /// override a CLI/config-specified `--ah-lib-overlay`.
+    pub fn with_default_overlay_if_exists(&self, overlay_path: impl AsRef<Path>) -> Self {
+        if self.overlay_path.is_some() {
+            return self.clone();
+        }
+
+        let overlay_path = overlay_path.as_ref();
+        if !overlay_path.exists() {
+            return self.clone();
+        }
+
+        Self::new(self.base_path.clone(), Some(overlay_path.to_path_buf()))
     }
 
     /// Load a review agent prompt by name.
@@ -277,6 +295,38 @@ mod tests {
         let ah_lib = AhLib::new(None, Some(overlay.to_path_buf()));
         let content = ah_lib.skill("Desktop-Automation").unwrap();
         assert_eq!(content, "# Custom overlay skill");
+    }
+
+    #[test]
+    fn default_overlay_is_used_only_without_explicit_overlay() {
+        let default_dir = tempfile::tempdir().unwrap();
+        let explicit_dir = tempfile::tempdir().unwrap();
+
+        std::fs::create_dir_all(default_dir.path().join("review-agents/fragments")).unwrap();
+        std::fs::write(
+            default_dir.path().join("review-agents/fragments/Project-Instructions.md"),
+            "default project instructions",
+        )
+        .unwrap();
+        std::fs::create_dir_all(explicit_dir.path().join("review-agents/fragments")).unwrap();
+        std::fs::write(
+            explicit_dir.path().join("review-agents/fragments/Project-Instructions.md"),
+            "explicit project instructions",
+        )
+        .unwrap();
+
+        let defaulted = AhLib::embedded().with_default_overlay_if_exists(default_dir.path());
+        assert_eq!(
+            defaulted.review_fragment("Project-Instructions").unwrap(),
+            "default project instructions"
+        );
+
+        let explicit = AhLib::new(None, Some(explicit_dir.path().to_path_buf()))
+            .with_default_overlay_if_exists(default_dir.path());
+        assert_eq!(
+            explicit.review_fragment("Project-Instructions").unwrap(),
+            "explicit project instructions"
+        );
     }
 
     #[test]

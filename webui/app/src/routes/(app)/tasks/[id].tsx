@@ -99,6 +99,7 @@ import type {
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
 import { resolveSelectedLeafSessionId } from '../../../viewmodel/task-details-session-resolution-vm';
+import { getRepoName, promptDisplayTitle } from '../../../viewmodel/session-card-vm';
 
 type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
@@ -398,10 +399,7 @@ export default function TaskDetailsPage() {
       return sessions.map((session, index) => {
         const item: TaskListItemProps = {
           sessionId: session.id,
-          prompt:
-            session.prompt?.split(/\r?\n/, 1)[0]?.slice(0, 90) ||
-            session.role ||
-            `Session ${index + 1}`,
+          prompt: promptDisplayTitle(session.prompt, session.role || `Session ${index + 1}`),
           status: toTaskHistoryStatus(session.status),
           isSelected: session.id === focused,
           onClick: id => setSelectedSessionId(id || null),
@@ -419,7 +417,7 @@ export default function TaskDetailsPage() {
     if (!currentTask || !currentTaskId) return [];
     const item: TaskListItemProps = {
       sessionId: currentTaskId,
-      prompt: currentTask.prompt?.split(/\r?\n/, 1)[0]?.slice(0, 90) || `Task ${currentTaskId}`,
+      prompt: promptDisplayTitle(currentTask.prompt, `Task ${currentTaskId}`),
       status: toTaskHistoryStatus(currentTask.status),
       isSelected: true,
       onClick: id => setSelectedSessionId(id || null),
@@ -492,6 +490,9 @@ export default function TaskDetailsPage() {
 
   // Derive workspace path from selected session metadata.
   const workspacePath = createMemo(() => task()?.workspace?.mountPath ?? '');
+  const workspaceName = createMemo(() =>
+    getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
+  );
 
   // Fetch semantic index status when workspace path is available
   createEffect(() => {
@@ -1126,11 +1127,11 @@ export default function TaskDetailsPage() {
           />
           <div class="flex-1 min-w-0">
             <SessionBreadcrumbs
-              workspaceName="workspace"
+              workspaceName={workspaceName()}
               sessionPath={[
                 {
                   id: taskId() ?? 'task',
-                  name: task()?.prompt?.split(/\r?\n/, 1)[0]?.slice(0, 80) || `Task ${taskId()}`,
+                  name: promptDisplayTitle(task()?.prompt, `Task ${taskId()}`, 80),
                   isActive: true,
                 },
               ]}

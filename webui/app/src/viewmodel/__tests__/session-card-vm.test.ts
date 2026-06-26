@@ -27,6 +27,7 @@ import {
   type SessionCardVMConfig,
   type SessionCardViewProps,
   truncatePrompt,
+  promptDisplayTitle,
   formatSessionDate,
   getRepoName,
   shouldShowActivity,
@@ -176,6 +177,31 @@ describe('SessionCard ViewModel Tests', () => {
     it('test_prompt_custom_max: respects custom max length', () => {
       const prompt = 'Hello World, this is a test prompt';
       expect(truncatePrompt(prompt, 10)).toBe('Hello Worl...');
+    });
+
+    it('test_prompt_display_title_first_meaningful_line: skips blank lines', () => {
+      expect(promptDisplayTitle('\n\nReview login security\nDetails follow', 'fallback')).toBe(
+        'Review login security',
+      );
+    });
+
+    it('test_prompt_display_title_skips_front_matter: avoids delimiter title', () => {
+      const prompt = [
+        '---',
+        'reviewer: security-execution-boundaries',
+        'scope: codebase',
+        '---',
+        '',
+        'Full codebase security review of Agent Harbor VM sessions.',
+      ].join('\n');
+
+      expect(promptDisplayTitle(prompt, 'fallback')).toBe(
+        'Full codebase security review of Agent Harbor VM sessions.',
+      );
+    });
+
+    it('test_prompt_display_title_fallback: handles front-matter-only prompts', () => {
+      expect(promptDisplayTitle('---\nreviewer: security\n---\n', 'Task abc')).toBe('Task abc');
     });
   });
 

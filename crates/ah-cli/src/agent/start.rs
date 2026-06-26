@@ -1644,6 +1644,13 @@ impl AgentStartArgs {
         Ok(())
     }
 
+    async fn persist_vm_session_launch_output_files(
+        &self,
+        response: &vm_provisioning::VmSessionLaunchRestResponse,
+    ) -> anyhow::Result<()> {
+        self.persist_collected_output_files(&response.output_files).await
+    }
+
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
         // Resolve credentials account if --account specified or defaults available
@@ -5429,6 +5436,7 @@ impl AgentStartArgs {
                 output_files,
             };
             let response = vm_provisioning::launch_vm_session_via_rest(&base_url, &req).await?;
+            args.persist_vm_session_launch_output_files(&response).await?;
             match response.status.as_str() {
                 "ready" => {
                     // Pre-SC7 server: the enrollment succeeded but the
@@ -5477,8 +5485,6 @@ impl AgentStartArgs {
                             )?;
                         }
                     }
-                    args.persist_collected_output_files(&response.output_files).await?;
-
                     // SC8: the in-VM recorder has streamed AHR records to
                     // the host's `recording/append` endpoint. Subscribe
                     // to the host's session-events SSE so any AgentEvent
@@ -10618,6 +10624,41 @@ trust_level = "trusted"
         let written = std::fs::read_to_string(tmp.path().join("target/ah-review/report.json"))
             .expect("read persisted output");
         assert_eq!(written, r#"{"reviewer":"security","findings":[]}"#);
+    }
+
+    #[tokio::test]
+    async fn vm_session_error_response_still_persists_collected_output_files() {
+        use base64::Engine as _;
+
+        let _log = create_test_log("persist-vm-session-error-output-files");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.cwd = Some(tmp.path().to_path_buf());
+
+        let response = vm_provisioning::VmSessionLaunchRestResponse {
+            session_id: "vm-session-review".to_string(),
+            executor_id: "review-vm".to_string(),
+            status: "error".to_string(),
+            bootstrap_jti: "review-jti".to_string(),
+            detail: "transport closed after agent finished".to_string(),
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            output_files: vec![AgentOutputFile {
+                path: "target/ah-review/report.json".to_string(),
+                content_base64: base64::engine::general_purpose::STANDARD
+                    .encode(br#"{"verdict":"pass","blocking_issues":[]}"#),
+                error: None,
+            }],
+        };
+
+        args.persist_vm_session_launch_output_files(&response)
+            .await
+            .expect("persist collected output from launch response");
+
+        let written = std::fs::read_to_string(tmp.path().join("target/ah-review/report.json"))
+            .expect("read persisted output");
+        assert_eq!(written, r#"{"verdict":"pass","blocking_issues":[]}"#);
     }
 
     #[test]

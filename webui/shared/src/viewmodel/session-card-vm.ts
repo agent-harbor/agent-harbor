@@ -68,6 +68,40 @@ export const truncatePrompt = (
 };
 
 /**
+ * Derives a compact prompt title from the first meaningful content line.
+ *
+ * Review prompts and generated task prompts often start with Markdown/YAML
+ * front matter. Displaying the `---` delimiter as the task title makes the
+ * Task Details breadcrumb useless, so this helper skips front matter and blank
+ * lines before truncating.
+ */
+export const promptDisplayTitle = (
+  prompt: string | null | undefined,
+  fallback: string,
+  maxLength = 90,
+): string => {
+  const lines = (prompt ?? '').split(/\r?\n/);
+  let inFrontMatter = false;
+  let sawContentBeforeFrontMatter = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (!sawContentBeforeFrontMatter && line === '---') {
+      inFrontMatter = !inFrontMatter;
+      continue;
+    }
+    if (inFrontMatter) continue;
+
+    sawContentBeforeFrontMatter = true;
+    return truncatePrompt(line, maxLength);
+  }
+
+  return fallback;
+};
+
+/**
  * Formats an ISO 8601 date string into a compact MM/DD/YYYY HH:MM display format.
  *
  * Falls back to returning the original string if parsing fails.

@@ -519,6 +519,7 @@ impl ReviewInvocation {
         validate_reviewers(&reviewers)?;
         let execution = resolve_review_execution(&self.common, reviewers.len())?;
         validate_review_configuration(&self.common, execution)?;
+        let review_ah_lib = review_ah_lib_for_repo(ah_lib, &repo_root);
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
@@ -545,13 +546,18 @@ impl ReviewInvocation {
         if execution.uses_prepared_workspaces() && !self.common.dry_run {
             return self
                 .run_prepared_reviewers(
-                    ah_lib, &subject, &reviewers, &run_dir, &repo_root, execution,
+                    &review_ah_lib,
+                    &subject,
+                    &reviewers,
+                    &run_dir,
+                    &repo_root,
+                    execution,
                 )
                 .await;
         }
 
         let prompt_package = build_prompt_package(
-            ah_lib,
+            &review_ah_lib,
             &subject,
             &self.common,
             &self.paths,
@@ -1105,6 +1111,10 @@ impl ReviewInvocation {
 
         Ok(())
     }
+}
+
+fn review_ah_lib_for_repo(ah_lib: &AhLib, repo_root: &Path) -> AhLib {
+    ah_lib.with_default_overlay_if_exists(repo_root.join(".ah/ah-lib-overlay"))
 }
 
 impl From<ReviewCommand> for ReviewInvocation {
@@ -6579,6 +6589,46 @@ mod tests {
         let prompt = &prompts[0].body;
         assert!(prompt.contains("# PROJECT-SPECIFIC REVIEW INSTRUCTIONS"));
         assert!(prompt.contains("Use `project-test --case scoped-auth`"));
+    }
+
+    #[test]
+    fn codebase_prompt_uses_repo_local_ah_lib_overlay_by_convention() {
+        let mut args = common_args();
+        args.security = true;
+
+        let repo = tempfile::tempdir().expect("temp repo");
+        let overlay = repo.path().join(".ah/ah-lib-overlay");
+        std::fs::create_dir_all(overlay.join("review-agents/fragments"))
+            .expect("create fragment dir");
+        std::fs::write(
+            overlay.join("review-agents/fragments/Project-Instructions.md"),
+            "Repo-local reviewers must run `just test-rust-single focused_case`.",
+        )
+        .expect("write project fragment");
+
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over services/api\nTracked files: 1".to_string(),
+            file_list: vec!["services/api/src/lib.rs".to_string()],
+            diff: None,
+        };
+        let run_dir = tempfile::tempdir().expect("temp run dir");
+        let paths = vec![PathBuf::from("services/api")];
+        let ah_lib = review_ah_lib_for_repo(&AhLib::embedded(), repo.path());
+
+        let prompts = build_prompt_package(
+            &ah_lib,
+            &subject,
+            &args,
+            &paths,
+            run_dir.path(),
+            &resolve_reviewers(&args),
+        )
+        .expect("build prompt package");
+
+        let prompt = &prompts[0].body;
+        assert!(prompt.contains("# PROJECT-SPECIFIC REVIEW INSTRUCTIONS"));
+        assert!(prompt.contains("Repo-local reviewers must run `just test-rust-single"));
     }
 
     #[test]

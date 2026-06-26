@@ -24,6 +24,16 @@
   - Overridable via ~--ah-lib~ (full replacement) and ~--ah-lib-overlay~ (selective patching)
   - Published to the ~agent-harbor/agent-harbor~ public repository
 
+  For ~ah review~, the built-in review prompts remain general-purpose and
+  project-agnostic. Projects that need local review conventions may place an
+  ah-lib overlay at ~.ah/ah-lib-overlay/~ in the repository root. The review
+  command automatically uses that overlay when neither ~--ah-lib-overlay~ nor
+  ~ah-lib.overlay-path~ is configured. Explicit CLI/config overlays take
+  precedence over the repo-local convention. Project-specific guidance should be
+  expressed as normal ah-lib files such as
+  ~review-agents/fragments/Project-Instructions.md~ rather than by editing the
+  shared prompt templates.
+
   In parallel, we retire the CLI/GUI package split (browser-use and computer-use
   depend on Electron/Playwright), audit for unpackaged components, and redirect
   release artifacts to the public repository.
@@ -86,6 +96,8 @@
     - [X] Update supervisor prompt to load from ah-lib
     - [X] Update implementation agent prompt to load from ah-lib
     - [X] Add ah-lib path to configuration schema (config key: ~ah-lib.path~, ~ah-lib.overlay-path~)
+    - [X] Document and implement the ~ah review~ repo-local overlay convention:
+          ~.ah/ah-lib-overlay/~ is used only when no explicit overlay is configured
 
 *** Verification
     - test_name: ah_review_uses_ahlib_prompts
@@ -93,6 +105,9 @@
       status: passed
     - test_name: desktop_skill_from_ahlib
       description: Desktop automation skill file is loaded from ah-lib
+      status: passed
+    - test_name: codebase_prompt_uses_repo_local_ah_lib_overlay_by_convention
+      description: ah review includes project review fragments from .ah/ah-lib-overlay when no explicit overlay is configured
       status: passed
 
 ** M2: Package consolidation — retire CLI/GUI split
