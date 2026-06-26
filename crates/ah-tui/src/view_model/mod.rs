@@ -68,6 +68,7 @@ pub mod plan_modal;
 pub mod repository_selector_model;
 pub mod session_viewer_model;
 pub mod settings_dialog;
+pub mod sudo_approval_model;
 pub mod task_entry;
 pub mod task_execution;
 pub mod task_title;
@@ -108,6 +109,7 @@ pub use settings_dialog::{
     ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, GeneralTabState,
     KeyboardShortcutsTabState, SettingsDialogState, SettingsTab, ShortcutEditingState,
 };
+pub use sudo_approval_model::{SudoApprovalAction, SudoApprovalFocus, SudoApprovalViewModel};
 pub use task_entry::{SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel};
 pub use task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,

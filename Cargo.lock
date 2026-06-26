@@ -2970,6 +2970,7 @@ dependencies = [
  "ah-rest-mock-client",
  "ah-rest-server",
  "ah-scenario-format",
+ "ah-sudo-broker",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
  "ah-workflows",

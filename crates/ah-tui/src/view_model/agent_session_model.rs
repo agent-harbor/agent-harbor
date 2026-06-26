@@ -29,9 +29,21 @@ pub struct ContextFileInfo {
 pub enum AgentSessionMsg {
     QuitRequested,
     RedrawRequested,
-    ActivateControl { index: usize, action: ControlAction },
+    ActivateControl {
+        index: usize,
+        action: ControlAction,
+    },
     ForkAt(usize),
     TaskEntry(KeyboardOperation),
+    /// A sudo-broker approval decision was made in the approval dialog. The
+    /// agent-session loop posts `(id, outcome)` to the broker's
+    /// `PendingRegistry::resolve`, unblocking the escalated invocation.
+    SudoDecision {
+        /// The escalated request's id.
+        id: u64,
+        /// The decision plus optional transient credential.
+        outcome: ah_sudo_broker::ApprovalOutcome,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +121,11 @@ pub struct AgentSessionViewModel {
     /// Used to restore the original selection when search is cancelled with Esc.
     pre_search_selected: Option<usize>,
     output_modal: Option<OutputModal>,
+    /// Active sudo-broker approval dialog (M4), if the broker has escalated a
+    /// privileged command and is blocked awaiting a human decision. Rendered as
+    /// a centered overlay (like `output_modal`); takes priority over all other
+    /// input while present.
+    sudo_approval: Option<crate::view_model::sudo_approval_model::SudoApprovalViewModel>,
     /// Whether to show the task entry card. When false (non-interactive mode),
     /// the task entry is hidden and only agent activity rows are displayed.
     show_task_entry: bool,
@@ -207,6 +224,7 @@ impl AgentSessionViewModel {
             pre_search_scroll: None,
             pre_search_selected: None,
             output_modal: None,
+            sudo_approval: None,
             show_task_entry: true, // Default to showing task entry
             is_hero_docked: false, // Hero card starts undocked
             context_sidebar_visible: false,
@@ -767,6 +785,44 @@ impl AgentSessionViewModel {
         self.output_modal = None;
     }
 
+    /// The active sudo approval dialog, if any.
+    pub fn sudo_approval(
+        &self,
+    ) -> Option<&crate::view_model::sudo_approval_model::SudoApprovalViewModel> {
+        self.sudo_approval.as_ref()
+    }
+
+    /// Raise the sudo approval dialog for an escalated [`SudoApprovalRequest`].
+    ///
+    /// The broker (running in-process via M3's `ArmedBroker`) blocks on its
+    /// `PendingRegistry::decide` until a decision is posted back; the loop that
+    /// surfaces the request calls this to render the dialog.
+    pub fn open_sudo_approval(&mut self, request: ah_sudo_broker::SudoApprovalRequest) {
+        self.sudo_approval =
+            Some(crate::view_model::sudo_approval_model::SudoApprovalViewModel::new(request));
+    }
+
+    /// Feed a key into the active sudo approval dialog.
+    ///
+    /// Returns `Some((request_id, outcome))` once the user makes a final
+    /// decision; the caller is responsible for posting it to the broker via
+    /// `PendingRegistry::resolve(request_id, outcome)` and the dialog is then
+    /// dismissed. Returns `None` while the dialog stays open (or when no dialog
+    /// is active).
+    pub fn handle_sudo_approval_key(
+        &mut self,
+        key: ratatui::crossterm::event::KeyEvent,
+    ) -> Option<(u64, ah_sudo_broker::ApprovalOutcome)> {
+        let dialog = self.sudo_approval.as_mut()?;
+        let id = dialog.request().id;
+        if let Some(outcome) = dialog.handle_key(key) {
+            self.sudo_approval = None;
+            Some((id, outcome))
+        } else {
+            None
+        }
+    }
+
     pub fn task_entry(&self) -> &TaskEntryViewModel {
         &self.task_entry
     }
@@ -937,6 +993,17 @@ impl AgentSessionViewModel {
         key: ratatui::crossterm::event::KeyEvent,
     ) -> Option<AgentSessionMsg> {
         use ratatui::crossterm::event::KeyCode;
+
+        // The sudo approval dialog (M4) takes priority over all other input
+        // while present: route every key into it. A final decision emits a
+        // SudoDecision message for the loop to post back to the broker; until
+        // then we just request a redraw.
+        if self.sudo_approval.is_some() {
+            return match self.handle_sudo_approval_key(key) {
+                Some((id, outcome)) => Some(AgentSessionMsg::SudoDecision { id, outcome }),
+                None => Some(AgentSessionMsg::RedrawRequested),
+            };
+        }
 
         // Handle search mode character input first
         // When search is active, typing adds characters to the search query

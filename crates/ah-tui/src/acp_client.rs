@@ -2266,6 +2266,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             },
             show_task_entry,
             shutdown_tx: Some(shutdown_tx),
+            // M4 sudo approval bridge is wired by the launch path when the
+            // broker is armed (M3 `ArmedBroker`); the ACP replay/viewer path
+            // does not arm a broker, so no registry is provided here.
+            sudo_registry: None,
         })
     } else {
         None

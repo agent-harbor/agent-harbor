@@ -1813,6 +1813,11 @@ pub fn render_agent_session(
         frame.render_widget(modal_block, modal_area);
         frame.render_widget(Paragraph::new(lines).style(body_style), modal_area);
     }
+
+    // Sudo-broker approval dialog (M4) — highest-priority overlay.
+    if let Some(sudo_vm) = vm.sudo_approval() {
+        crate::view::sudo_approval_view::render_sudo_approval(frame, sudo_vm, area, theme);
+    }
 }
 
 #[cfg(test)]

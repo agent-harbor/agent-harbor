@@ -113,6 +113,13 @@ pub struct AgentActivityParams {
     /// Optional sender to notify when the TUI exits.
     /// When the TUI quits (ESC pressed), it sends `()` on this channel to signal shutdown.
     pub shutdown_tx: Option<chan::Sender<()>>,
+    /// Optional in-process bridge to the sudo broker's pending-request registry
+    /// (M4). When the broker (armed in the same process via M3's `ArmedBroker`)
+    /// escalates a privileged command it raises a `SudoApprovalRequest` and
+    /// BLOCKS on `PendingRegistry::decide`; the TUI renders the approval dialog
+    /// and, on a decision, calls `resolve(id, outcome)` here to unblock it.
+    /// `None` when the broker is disarmed (the default) — no dialog ever shows.
+    pub sudo_registry: Option<ah_sudo_broker::PendingRegistry>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -131,6 +138,7 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.prompt_tx,
         params.show_task_entry,
         params.shutdown_tx,
+        params.sudo_registry,
     )
 }
 
@@ -169,6 +177,7 @@ fn run_agent_activity_loop_sync(
     prompt_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     show_task_entry: bool,
     shutdown_tx: Option<chan::Sender<()>>,
+    sudo_registry: Option<ah_sudo_broker::PendingRegistry>,
 ) -> anyhow::Result<()> {
     crate::terminal::setup_terminal(terminal_config)
         .map_err(|e| anyhow::anyhow!("failed to setup terminal: {e}"))?;
@@ -310,6 +319,24 @@ fn run_agent_activity_loop_sync(
                                 }
                                 AgentSessionMsg::ActivateControl { .. } => needs_redraw = true,
                                 AgentSessionMsg::ForkAt(_) => needs_redraw = true,
+                                AgentSessionMsg::SudoDecision { id, outcome } => {
+                                    // Post the human decision back to the blocked
+                                    // broker, unblocking the escalated invocation.
+                                    if let Some(registry) = sudo_registry.as_ref() {
+                                        let resolved = registry.resolve(id, outcome);
+                                        tracing::info!(
+                                            id,
+                                            resolved,
+                                            "agent_session_loop: posted sudo decision to broker"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            id,
+                                            "agent_session_loop: sudo decision with no broker registry"
+                                        );
+                                    }
+                                    needs_redraw = true;
+                                }
                             }
                         }
                     }
@@ -412,6 +439,7 @@ async fn run_agent_activity_loop(
             prompt_tx,
             show_task_entry,
             None, // No shutdown_tx for async version
+            None, // No sudo broker bridge for the async wrapper
         )
     })
     .await?
