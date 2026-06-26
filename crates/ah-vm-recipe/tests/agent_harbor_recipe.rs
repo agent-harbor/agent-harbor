@@ -495,9 +495,39 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     let common = std::fs::read_to_string(&common_path)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", common_path.display()));
 
+    let path_line = stage
+        .lines()
+        .find(|line| line.starts_with("export PATH="))
+        .expect("starting-point stage must define PATH");
+    let usr_local_pos = path_line
+        .find("/usr/local/bin")
+        .expect("starting-point PATH must include /usr/local/bin");
+    let system_profile_pos = path_line
+        .find("/run/current-system/sw/bin")
+        .expect("starting-point PATH must include the NixOS system profile");
     assert!(
-        stage.contains("AH_WORKSPACE_DELTA_FILE") && stage.contains("ah workspace delta apply"),
-        "dirty starting-point stage must apply the generated workspace delta inside the guest"
+        usr_local_pos < system_profile_pos,
+        "starting-point stage must prefer the freshly installed /usr/local/bin/ah over older base-image ah binaries"
+    );
+    assert!(
+        stage.contains("AH_WORKSPACE_DELTA_FILE")
+            && stage.contains("AH_WORKSPACE_DELTA_AH")
+            && stage.contains("ah_starting_point_materialize_vcs_baseline")
+            && stage.contains("workspace delta apply --help")
+            && stage.contains("\"$AH_DELTA_BIN\" workspace delta apply"),
+        "dirty starting-point stage must materialize the requested VCS baseline, then apply the generated workspace delta with a verified guest ah binary"
+    );
+    let dirty_baseline_pos = stage
+        .find(
+            "dirty)\n  if [[ \"${AH_WORKSPACE_DELTA_APPLIED:-0}\" != \"1\" ]]; then\n    ah_starting_point_materialize_vcs_baseline",
+        )
+        .expect("dirty mode must reset to the requested VCS baseline before applying a delta");
+    let dirty_apply_pos = stage
+        .find("\"$AH_DELTA_BIN\" workspace delta apply")
+        .expect("dirty mode must invoke the verified delta-capable ah binary");
+    assert!(
+        dirty_baseline_pos < dirty_apply_pos,
+        "dirty starting-point stage must not apply a workspace delta over stale project-image source state"
     );
     assert!(
         stage.contains("refuses to copy a host share"),

@@ -138,8 +138,9 @@ pub enum VmCommands {
     /// devcontainer recipe.
     ///
     /// Clean mode checks out the requested ref inside the target
-    /// environment. Dirty mode requires an ah-workspace-delta payload to
-    /// be applied inside that environment before materialization.
+    /// environment. Dirty mode materializes that same clean baseline first,
+    /// then applies an ah-workspace-delta payload inside the target
+    /// environment.
     StartingPoint(recipe::VmStartingPointArgs),
 }
 

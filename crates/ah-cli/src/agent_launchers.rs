@@ -190,6 +190,16 @@ fn recording_task_prompt(prompt: Option<String>) -> Option<String> {
 }
 
 fn non_blank_recording_task_prompt(value: String) -> Option<String> {
+    non_blank_recording_metadata(value)
+}
+
+fn recording_workspace_provider() -> Option<String> {
+    std::env::var("AH_RECORD_WORKSPACE_PROVIDER")
+        .ok()
+        .and_then(non_blank_recording_metadata)
+}
+
+fn non_blank_recording_metadata(value: String) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         None
@@ -725,6 +735,7 @@ macro_rules! define_agent_launcher {
             monitoring_enabled.then(|| recording_notification_socket(&session_id));
                 let agent_model = self.common.model.clone();
                 let task_prompt = recording_task_prompt(prompt);
+                let workspace_provider = recording_workspace_provider();
 
                 let mut env_vars = recording_env_vars_for_agent($agent);
                 env_vars.extend(recording_infrastructure_env_vars());
@@ -775,6 +786,7 @@ macro_rules! define_agent_launcher {
                         .and_then(|value| value.parse::<u64>().ok())
                         .unwrap_or(750),
                     task_prompt,
+                    workspace_provider,
                 };
 
                 if recording_backend == RecordingBackend::PassthroughApi {
@@ -1048,6 +1060,30 @@ mod tests {
             task_prompt,
             "ah review security-execution-boundaries reviewer",
             "metadata label should be trimmed and prefer AH_RECORD_TASK_PROMPT; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn recording_workspace_provider_reads_environment_label() {
+        let log = write_test_log(
+            "recording-workspace-provider-env",
+            "verifies review-provided workspace provider labels reach RecordArgs metadata\n",
+        );
+        let _provider = EnvGuard::set("AH_RECORD_WORKSPACE_PROVIDER", "  remote-devcontainer  ");
+
+        let workspace_provider = recording_workspace_provider().unwrap_or_else(|| {
+            panic!(
+                "workspace provider should resolve from env; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert_eq!(
+            workspace_provider,
+            "remote-devcontainer",
+            "workspace provider metadata should be trimmed; {}",
             log_failure_hint(&log)
         );
     }

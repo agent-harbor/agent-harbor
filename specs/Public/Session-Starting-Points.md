@@ -266,6 +266,8 @@ Instead, cross-environment scenarios use **delta application**, which operates e
 
 3. **Apply delta in target environment**:
    - Start from the cached ancestor starting point
+   - If the target is recipe-driven, reset/fetch the guest-local checkout to
+     the delta ancestor before applying any patch layers
    - Apply committed changes (cherry-pick or rebase equivalent)
    - Apply staged and unstaged changes as patches
    - Optionally copy untracked files (if `include-untracked` is enabled)
@@ -761,11 +763,13 @@ Current implementation notes:
   materialization path. It is not yet the full long-lived VM/container model
   where the target environment exposes its own REST access point and performs
   all `StartingPointProvider` operations internally.
-- Cross-environment dirty delta primitives exist in `ah-workspace-delta`, but
-  `ah vm starting-point --dirty` and remote VM/devcontainer
-  `--starting-point dirty` intentionally fail closed until the delta
-  application path is wired through the target environment REST API. Direct
-  host-share copying is not an acceptable fallback.
+- Cross-environment dirty delta primitives exist in `ah-workspace-delta`, and
+  recipe-driven `ah vm starting-point --dirty` materialization computes a
+  tracked-source payload on the host, copies it as a stage input, resets the
+  guest-local checkout to the resolved ancestor/ref, and applies the payload
+  inside the target environment. Long-lived VM/devcontainer targets still use
+  the target REST delta API for the same operation. Direct host-share copying
+  is not an acceptable fallback.
 - Recipe build contexts for VM/devcontainer Layer-3 images are VCS-filtered and
   may carry host-computed patches for tracked dirty files so a dirty local
   checkout can be reproduced inside an isolated guest-local workspace. Clean
@@ -808,10 +812,11 @@ Validation expectations for VM/devcontainer review sessions:
 - The warmed workspace should be verified by observing incremental build
   behavior in later agent-session logs, not just by confirming that the image
   exists.
-- Dirty cross-environment mode remains incomplete until a session can apply an
-  `ah-workspace-delta` payload through the target REST API, run the configured
-  post-delta build command inside the environment, and snapshot that state
-  without copying host build artifacts.
+- Dirty cross-environment validation must cover both recipe-driven
+  materialization and long-lived target REST application: apply an
+  `ah-workspace-delta` payload inside the target environment, run the
+  configured post-delta build command there, and snapshot that state without
+  copying host build artifacts.
 
 ## Related Specifications
 

@@ -441,8 +441,14 @@ fetch VCS objects from the read-only source share into a guest-local
 workspace. Runtime starting-point provisioning is owned by
 [Session-Starting-Points.md](Session-Starting-Points.md); dirty
 cross-environment state is transferred by `ah-workspace-delta` through
-the target environment's REST API, not by copying a mounted host
-checkout. The portable convention is:
+the target environment's delta application surface, not by copying a
+mounted host checkout. Recipe-driven Layer-4 materialization may copy
+the serialized delta as a stage input, while long-lived targets expose
+the same operation through REST. In all cases the target workspace MUST
+first be materialized at the delta ancestor/resolved starting-point ref
+before the delta is applied; applying a dirty delta over whatever source
+state happened to be present in the project image is invalid. The
+portable convention is:
 
 ```toml
 [stage.env]

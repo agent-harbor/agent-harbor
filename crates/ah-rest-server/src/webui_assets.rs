@@ -39,6 +39,26 @@ use tracing::info;
 /// a filesystem directory. Intended for webui development workflows.
 pub const AH_WEBUI_DIR_ENV: &str = "AH_WEBUI_DIR";
 
+/// Baseline browser policy for the embedded/local WebUI shell.
+///
+/// The generated CSR index currently contains a small inline hydration shim,
+/// so `script-src` allows inline scripts. It deliberately does not allow
+/// `unsafe-eval`, which keeps Electron from treating the page as an
+/// eval-capable renderer.
+const WEBUI_CONTENT_SECURITY_POLICY: &str = concat!(
+    "default-src 'self'; ",
+    "script-src 'self' 'unsafe-inline'; ",
+    "style-src 'self' 'unsafe-inline'; ",
+    "img-src 'self' data: blob:; ",
+    "font-src 'self' data:; ",
+    "connect-src 'self'; ",
+    "media-src 'self' blob:; ",
+    "object-src 'none'; ",
+    "base-uri 'none'; ",
+    "form-action 'self'; ",
+    "frame-ancestors 'none'"
+);
+
 /// Embedded webui static assets.
 ///
 /// The `folder` path is relative to the `ah-rest-server` crate root
@@ -172,7 +192,7 @@ fn embedded_file_response(path: &str, file: &rust_embed::EmbeddedFile) -> Respon
 
 fn file_response(path: &str, data: impl Into<Body>) -> Response<Body> {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    Response::builder()
+    webui_security_headers(Response::builder())
         .status(StatusCode::OK)
         .header(
             header::CONTENT_TYPE,
@@ -185,20 +205,38 @@ fn file_response(path: &str, data: impl Into<Body>) -> Response<Body> {
 
 /// Handler returned when no webui assets are available at all.
 async fn no_assets_handler() -> impl IntoResponse {
-    (
-        StatusCode::NOT_FOUND,
-        [(header::CONTENT_TYPE, "text/html")],
-        NO_ASSETS_HTML,
-    )
+    html_response(StatusCode::NOT_FOUND, NO_ASSETS_HTML)
 }
 
 /// Build a generic 404 response.
 fn not_found_response() -> Response<Body> {
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
+    html_response(StatusCode::NOT_FOUND, NOT_FOUND_HTML)
+}
+
+fn html_response(status: StatusCode, body: &'static str) -> Response<Body> {
+    webui_security_headers(Response::builder())
+        .status(status)
         .header(header::CONTENT_TYPE, HeaderValue::from_static("text/html"))
-        .body(Body::from(NOT_FOUND_HTML))
+        .body(Body::from(body))
         .expect("valid response")
+}
+
+fn webui_security_headers(builder: axum::http::response::Builder) -> axum::http::response::Builder {
+    builder
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(WEBUI_CONTENT_SECURITY_POLICY),
+        )
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"))
+        .header("referrer-policy", HeaderValue::from_static("same-origin"))
+        .header(
+            "permissions-policy",
+            HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+        )
 }
 
 /// HTML served when the webui has not been built and no `AH_WEBUI_DIR` is set.
@@ -275,6 +313,34 @@ mod tests {
         }
     }
 
+    fn assert_webui_security_headers(response: &Response<Body>) {
+        let csp = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            csp.contains("default-src 'self'"),
+            "webui response must set a self-only default-src, got {csp}"
+        );
+        assert!(
+            !csp.contains("unsafe-eval"),
+            "webui CSP must not allow unsafe-eval, got {csp}"
+        );
+        assert_eq!(
+            response.headers().get(header::X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("nosniff"))
+        );
+        assert_eq!(
+            response.headers().get(header::X_FRAME_OPTIONS),
+            Some(&HeaderValue::from_static("DENY"))
+        );
+        assert_eq!(
+            response.headers().get("referrer-policy"),
+            Some(&HeaderValue::from_static("same-origin"))
+        );
+    }
+
     /// When no embedded assets exist and `AH_WEBUI_DIR` is not set, the
     /// fallback handler should return a helpful "not available" page.
     #[tokio::test]
@@ -291,6 +357,7 @@ mod tests {
 
         let status = response.status();
         log.record(&format!("status: {}", status));
+        assert_webui_security_headers(&response);
 
         let body_bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8_lossy(&body_bytes);
@@ -339,6 +406,7 @@ mod tests {
         let request = Request::builder().uri("/").body(Body::empty()).unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_webui_security_headers(&response);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body_str = String::from_utf8_lossy(&body);
         log.record(&format!("root body: {}", body_str));
@@ -352,6 +420,7 @@ mod tests {
         let request = Request::builder().uri("/assets/style.css").body(Body::empty()).unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_webui_security_headers(&response);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body_str = String::from_utf8_lossy(&body);
         log.record(&format!("css body: {}", body_str));
@@ -365,6 +434,7 @@ mod tests {
         let request = Request::builder().uri("/some/client/route").body(Body::empty()).unwrap();
         let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_webui_security_headers(&response);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body_str = String::from_utf8_lossy(&body);
         log.record(&format!("spa fallback body: {}", body_str));
@@ -433,6 +503,7 @@ mod tests {
         let response = router.oneshot(request).await.unwrap();
         log.record(&format!("status: {}", response.status()));
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_webui_security_headers(&response);
 
         std::env::remove_var(AH_WEBUI_DIR_ENV);
     }

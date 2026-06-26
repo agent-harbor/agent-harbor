@@ -11,12 +11,11 @@
 # `nixpkgs#macfuse-stubs` build (FSKit is macOS-only).
 #
 # Modes (driven by AH_STARTING_POINT_MODE):
-#   clean (default) — check out HEAD, drop uncommitted changes
-#   dirty           — use an already-applied ah-workspace-delta state.
-#                     This stage never copies a host share over the
-#                     guest workspace; cross-environment dirty state
-#                     must be materialized through the starting-point
-#                     delta path described in Session-Starting-Points.md.
+#   clean (default) — check out the requested ref, drop uncommitted changes
+#   dirty           — check out the requested ref, then apply the serialized
+#                     ah-workspace-delta payload unless it was already applied
+#                     by an earlier bootstrap step. This stage never copies a
+#                     host share over the guest workspace.
 #
 # Expected env:
 #   AH_PROJECT_BUILD_ROOT — writable guest-local checkout. Defaults to
@@ -38,7 +37,7 @@ if [[ -z "$USER_HOME" ]]; then
   USER_HOME="$(cd ~ && pwd)"
 fi
 
-export PATH="$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin:/usr/local/bin:$PATH"
+export PATH="/usr/local/bin:$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin:$PATH"
 PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
 MODE="${AH_STARTING_POINT_MODE:-clean}"
 TARGET_REF="${AH_STARTING_POINT_REF:-HEAD}"
@@ -53,7 +52,7 @@ ah_starting_point_reset_submodules_to_gitlinks() {
     return 0
   fi
 
-  echo ">>> clean mode: resetting submodules to superproject gitlinks" >&2
+  echo ">>> baseline: resetting submodules to superproject gitlinks" >&2
   git submodule init 2>&1 | tail -10 || true
 
   local entries
@@ -131,15 +130,42 @@ ah_starting_point_run_logged() {
   return "$status"
 }
 
+ah_starting_point_workspace_delta_ah() {
+  local candidate="${AH_WORKSPACE_DELTA_AH:-}"
+
+  if [[ -n "$candidate" ]]; then
+    if [[ -x "$candidate" ]] && "$candidate" workspace delta apply --help >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    echo "WARN: AH_WORKSPACE_DELTA_AH='$candidate' is not a usable workspace-delta ah binary" >&2
+    return 1
+  fi
+
+  local previous=""
+  for candidate in /usr/local/bin/ah "$(command -v ah 2>/dev/null || true)"; do
+    [[ -n "$candidate" && "$candidate" != "$previous" ]] || continue
+    previous="$candidate"
+    [[ -x "$candidate" ]] || continue
+    if "$candidate" workspace delta apply --help >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    echo "WARN: ah candidate '$candidate' does not support 'workspace delta apply'" >&2
+  done
+
+  return 1
+}
+
 ah_starting_point_fetch_superproject() {
   if [[ -r "$SUPERPROJECT_BUNDLE" ]]; then
-    echo ">>> clean mode: fetching target commit from host git bundle" >&2
+    echo ">>> baseline: fetching target commit from host git bundle" >&2
     git fetch --no-tags "$SUPERPROJECT_BUNDLE" "$TARGET_REF" 2>&1 | tail -10
     git reset --hard FETCH_HEAD 2>&1 | tail -3
     return
   fi
 
-  echo ">>> clean mode: checking out $TARGET_REF" >&2
+  echo ">>> baseline: checking out $TARGET_REF" >&2
   git fetch --all 2>&1 | tail -3 || true
   git reset --hard "$TARGET_REF" 2>&1 | tail -3
 }
@@ -149,7 +175,7 @@ ah_starting_point_apply_submodule_bundles() {
     return 0
   fi
 
-  echo ">>> clean mode: fetching submodule gitlinks from host git bundles" >&2
+  echo ">>> baseline: fetching submodule gitlinks from host git bundles" >&2
   local path bundle commit
   while IFS=$'\t' read -r path bundle commit; do
     [[ -n "${path:-}" && -n "${bundle:-}" && -n "${commit:-}" ]] || continue
@@ -170,6 +196,18 @@ ah_starting_point_apply_submodule_bundles() {
     git -C "$path" reset --hard "$commit" 2>&1 | tail -3
     git -C "$path" clean -fdx 2>&1 | tail -3 || true
   done <"$BUNDLE_MANIFEST"
+}
+
+ah_starting_point_materialize_vcs_baseline() {
+  if [[ -d .git || -f .git ]]; then
+    ah_starting_point_fetch_superproject
+    ah_starting_point_apply_submodule_bundles
+    ah_starting_point_reset_submodules_to_gitlinks
+    git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
+    git clean -fdx -e target/ -e node_modules/ -e .direnv/ 2>&1 | tail -3 || true
+  else
+    echo "WARN: no .git at $PROJECT_ROOT; VCS baseline materialization is a no-op" >&2
+  fi
 }
 
 echo "==> [SC11 starting-point] mode=$MODE ref=$TARGET_REF" >&2
@@ -195,18 +233,11 @@ source "$COMMON"
 # 1. Update the in-container worktree per the mode.
 case "$MODE" in
 clean)
-  if [[ -d .git || -f .git ]]; then
-    ah_starting_point_fetch_superproject
-    ah_starting_point_apply_submodule_bundles
-    ah_starting_point_reset_submodules_to_gitlinks
-    git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
-    git clean -fdx -e target/ -e node_modules/ -e .direnv/ 2>&1 | tail -3 || true
-  else
-    echo "WARN: no .git at $PROJECT_ROOT; clean mode is a no-op" >&2
-  fi
+  ah_starting_point_materialize_vcs_baseline
   ;;
 dirty)
   if [[ "${AH_WORKSPACE_DELTA_APPLIED:-0}" != "1" ]]; then
+    ah_starting_point_materialize_vcs_baseline
     if [[ ! -r "$WORKSPACE_DELTA_FILE" ]]; then
       cat >&2 <<ERR
 FAIL: dirty VM/container starting points must be materialized with ah-workspace-delta.
@@ -216,13 +247,18 @@ FAIL: dirty VM/container starting points must be materialized with ah-workspace-
 ERR
       exit 4
     fi
-    if ! command -v ah >/dev/null 2>&1; then
-      echo "FAIL: dirty starting point needs 'ah' on PATH to apply $WORKSPACE_DELTA_FILE" >&2
+    AH_DELTA_BIN="$(ah_starting_point_workspace_delta_ah)" || {
+      cat >&2 <<ERR
+FAIL: dirty starting point needs a delta-capable ah binary to apply $WORKSPACE_DELTA_FILE.
+      The VM/container bootstrap should install the freshly built host binary at /usr/local/bin/ah.
+      The selected binary must support:
+        ah workspace delta apply
+ERR
       exit 4
-    fi
+    }
     echo ">>> dirty mode: applying tracked workspace delta from $WORKSPACE_DELTA_FILE" >&2
     ah_starting_point_run_logged "workspace delta apply" \
-      ah workspace delta apply --workspace "$PROJECT_ROOT" --file "$WORKSPACE_DELTA_FILE"
+      "$AH_DELTA_BIN" workspace delta apply --workspace "$PROJECT_ROOT" --file "$WORKSPACE_DELTA_FILE"
     export AH_WORKSPACE_DELTA_APPLIED=1
   fi
   echo ">>> dirty mode: using pre-applied ah-workspace-delta state" >&2

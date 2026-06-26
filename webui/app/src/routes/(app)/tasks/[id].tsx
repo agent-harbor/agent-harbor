@@ -99,6 +99,7 @@ import type {
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
 import { resolveSelectedLeafSessionId } from '../../../viewmodel/task-details-session-resolution-vm';
+import { resolveTaskScopedRouteId } from '../../../viewmodel/task-details-task-scope-vm';
 import { getRepoName, promptDisplayTitle } from '../../../viewmodel/session-card-vm';
 import { buildTaskDetailsRouteBreadcrumbLabels } from '../../../viewmodel/task-details-route-breadcrumbs-vm';
 
@@ -246,6 +247,14 @@ export default function TaskDetailsPage() {
     return taskId();
   });
 
+  const taskScopedId = createMemo(() =>
+    resolveTaskScopedRouteId({
+      routeId: taskId(),
+      taskSessions: taskSessionsData(),
+      taskSessionsLoading: taskSessionsData.loading,
+    }),
+  );
+
   const [standaloneSessionData] = createResource(standaloneSessionId, async id => {
     if (!id) return null;
     try {
@@ -354,7 +363,7 @@ export default function TaskDetailsPage() {
   });
 
   // Fetch milestone progress from the REST API
-  const [milestoneData] = createResource(browserTaskId, async id => {
+  const [milestoneData] = createResource(taskScopedId, async id => {
     if (!id) return null;
     try {
       return await apiClient.getTaskMilestones(id);
@@ -364,7 +373,7 @@ export default function TaskDetailsPage() {
   });
 
   // Fetch pending feedback from the REST API
-  const [feedbackData, { refetch: refetchFeedback }] = createResource(browserTaskId, async id => {
+  const [feedbackData, { refetch: refetchFeedback }] = createResource(taskScopedId, async id => {
     if (!id) return null;
     try {
       return await apiClient.listFeedback(id, { status: 'pending' });
@@ -699,7 +708,7 @@ export default function TaskDetailsPage() {
   });
 
   const handleFeedbackRespond = async (feedbackId: string, response: unknown) => {
-    const id = taskId();
+    const id = taskScopedId();
     if (!id) return;
     try {
       await apiClient.respondToFeedback(id, feedbackId, { response });
@@ -895,24 +904,10 @@ export default function TaskDetailsPage() {
   });
 
   // Manager-follow-up: live agents row + chevron + popup at the breadcrumb tail.
-  const managerFollowup = useManagerFollowup({ taskId });
-
-  // Fetch the full task session DAG for the SessionBreadcrumbs path + graph.
-  // `useManagerFollowup` already polls this endpoint internally for the
-  // live-agents row, but the breadcrumb path needs the *full* topology
-  // including completed sessions; we keep an independent createResource so
-  // the two surfaces don't get coupled.
-  const [taskSessions] = createResource(browserTaskId, async id => {
-    if (!id) return null;
-    try {
-      return await apiClient.getTaskSessions(id);
-    } catch {
-      return null;
-    }
-  });
+  const managerFollowup = useManagerFollowup({ taskId: taskScopedId });
 
   const sessionInfos = createMemo((): SessionInfo[] => {
-    const resp = taskSessions();
+    const resp = taskScopedId() ? taskSessionsData() : null;
     if (!resp) return [];
     return resp.sessions.map((s, idx): SessionInfo => {
       const base: SessionInfo = {

@@ -398,6 +398,11 @@ struct LegacySessionMetadataPayload {
     /// event-only session.
     #[serde(default)]
     workspace_path: Option<String>,
+    /// Optional workspace provider emitted by foreground launchers. This lets
+    /// legacy/event-only sessions report VM/devcontainer/worktree execution
+    /// accurately instead of falling back to `in_place`.
+    #[serde(default)]
+    workspace_provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -409,6 +414,7 @@ struct LegacySessionEventSummary {
     agent: Option<AgentChoice>,
     task_prompt: Option<String>,
     workspace_path: Option<String>,
+    workspace_provider: Option<String>,
 }
 
 impl LegacySessionEventSummary {
@@ -440,6 +446,11 @@ impl LegacySessionEventSummary {
                         }
                         if let Some(workspace_path) = metadata.workspace_path {
                             self.workspace_path = Some(workspace_path);
+                        }
+                        if let Some(workspace_provider) =
+                            non_blank_legacy_metadata_value(metadata.workspace_provider)
+                        {
+                            self.workspace_provider = Some(workspace_provider);
                         }
                     }
                 }
@@ -619,7 +630,9 @@ fn legacy_internal_session_from_summary(
                 resources: None,
             },
             workspace: WorkspaceInfo {
-                snapshot_provider: "in_place".to_string(),
+                snapshot_provider: summary
+                    .workspace_provider
+                    .unwrap_or_else(|| "in_place".to_string()),
                 mount_path: summary.workspace_path.unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
@@ -4603,6 +4616,49 @@ mod session_logs_tests {
             session.task.prompt,
             "ah review security-execution-boundaries reviewer",
             "session.task.prompt must reflect recorded task metadata; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn legacy_session_metadata_reflects_workspace_provider() {
+        let log = write_test_log(
+            "legacy-session-metadata-workspace-provider",
+            "verifies session_metadata.workspace_provider becomes Session.workspace.snapshot_provider for WebUI/session inspection\n",
+        );
+        let tenant = TenantContext::default();
+        let payload = serde_json::json!({
+            "workspace_path": "/home/me/agent-harbor",
+            "workspace_provider": "  remote-vm  ",
+        });
+        let session = legacy_internal_session_from_events(
+            &tenant,
+            "reviewer-session",
+            &[
+                SessionEvent::Orchestration(
+                    ah_rest_api_contract::types::SessionOrchestrationEvent {
+                        kind: b"session_metadata".to_vec(),
+                        target_session_id: Some(b"reviewer-session".to_vec()),
+                        description: None,
+                        payload: Some(serde_json::to_vec(&payload).unwrap()),
+                        timestamp: 1_700_000_000,
+                    },
+                ),
+                SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+            ],
+        )
+        .session;
+
+        assert_eq!(
+            session.workspace.snapshot_provider,
+            "remote-vm",
+            "session.workspace.snapshot_provider must reflect recorded provider metadata; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            session.workspace.mount_path,
+            "/home/me/agent-harbor",
+            "workspace path must still be preserved with provider metadata; {}",
             log_failure_hint(&log)
         );
     }

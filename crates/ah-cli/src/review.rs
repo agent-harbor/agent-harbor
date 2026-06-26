@@ -675,14 +675,19 @@ impl ReviewInvocation {
         println!("\n--- {} reviewer ---", run.reviewer);
         println!("{}", format_command_for_display(&args));
 
+        let workspace_provider = review_recording_workspace_provider(&self.common, working_copy);
         let recording_env =
-            review_recording_daemon_reviewer_env_for_output(&run.output_file, &run.reviewer)
-                .with_context(|| {
-                    format!(
-                        "building review recording daemon environment for {}",
-                        run.output_file.display()
-                    )
-                })?;
+            review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
+                &run.output_file,
+                &run.reviewer,
+                workspace_provider.as_deref(),
+            )
+            .with_context(|| {
+                format!(
+                    "building review recording daemon environment for {}",
+                    run.output_file.display()
+                )
+            })?;
         let executable = review_launcher_executable(&recording_env)
             .context("failed to resolve review launcher ah binary")?;
         let mut command = Command::new(executable);
@@ -1085,7 +1090,11 @@ impl ReviewInvocation {
                 account_override,
             )?;
             let recording_env =
-                review_recording_daemon_reviewer_env_for_reviewer(run_dir, reviewer);
+                review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+                    run_dir,
+                    reviewer,
+                    Some(workspace.provider.as_str()),
+                );
             let command = build_review_shell_command(
                 &args,
                 &workspace.exec_path,
@@ -1505,6 +1514,19 @@ fn uses_remote_review_sandbox(common: &ReviewCommonArgs) -> bool {
     !common.no_sandbox && matches!(common.sandbox_type.as_str(), "vm" | "devcontainer")
 }
 
+fn review_recording_workspace_provider(
+    common: &ReviewCommonArgs,
+    working_copy: WorkingCopyMode,
+) -> Option<String> {
+    if uses_remote_review_sandbox(common) {
+        Some(format!("remote-{}", common.sandbox_type))
+    } else if !matches!(working_copy, WorkingCopyMode::InPlace) {
+        Some(working_copy.as_str().to_string())
+    } else {
+        None
+    }
+}
+
 fn reviewer_launcher_working_copy(
     common: &ReviewCommonArgs,
     requested: WorkingCopyMode,
@@ -1821,21 +1843,31 @@ fn review_recording_task_prompt(reviewer: &str) -> String {
     format!("ah review {reviewer} reviewer")
 }
 
-fn review_recording_daemon_reviewer_env_for_reviewer(
+fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
     run_dir: &Path,
     reviewer: &str,
+    workspace_provider: Option<&str>,
 ) -> Vec<(OsString, OsString)> {
     let mut env = review_recording_daemon_reviewer_env(run_dir);
     env.push((
         OsString::from("AH_RECORD_TASK_PROMPT"),
         OsString::from(review_recording_task_prompt(reviewer)),
     ));
+    if let Some(workspace_provider) =
+        workspace_provider.map(str::trim).filter(|value| !value.is_empty())
+    {
+        env.push((
+            OsString::from("AH_RECORD_WORKSPACE_PROVIDER"),
+            OsString::from(workspace_provider),
+        ));
+    }
     env
 }
 
-fn review_recording_daemon_reviewer_env_for_output(
+fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
     output_file: &Path,
     reviewer: &str,
+    workspace_provider: Option<&str>,
 ) -> anyhow::Result<Vec<(OsString, OsString)>> {
     let run_dir = output_file.parent().ok_or_else(|| {
         anyhow::anyhow!(
@@ -1843,9 +1875,13 @@ fn review_recording_daemon_reviewer_env_for_output(
             output_file.display()
         )
     })?;
-    Ok(review_recording_daemon_reviewer_env_for_reviewer(
-        run_dir, reviewer,
-    ))
+    Ok(
+        review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+            run_dir,
+            reviewer,
+            workspace_provider,
+        ),
+    )
 }
 
 fn apply_review_recording_daemon_reviewer_env(command: &mut Command, env: &[(OsString, OsString)]) {
@@ -6156,10 +6192,12 @@ mod tests {
         let run_dir = temp.path().join("target/ah-review/run-123");
         fs::create_dir_all(&run_dir).expect("create run dir");
 
-        let recording_env = review_recording_daemon_reviewer_env_for_reviewer(
-            &run_dir,
-            "security-execution-boundaries",
-        );
+        let recording_env =
+            review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+                &run_dir,
+                "security-execution-boundaries",
+                None,
+            );
         let task_prompt = recording_env
             .iter()
             .find(|(key, _)| key == OsStr::new("AH_RECORD_TASK_PROMPT"))
@@ -6180,6 +6218,41 @@ mod tests {
         assert!(
             !task_prompt.contains("Full codebase review"),
             "task prompt should be a concise label, not the generated prompt body; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn reviewer_process_env_sets_workspace_provider_when_known() {
+        let log = write_test_log(
+            "reviewer-recording-workspace-provider",
+            "verifies ah review labels VM/devcontainer reviewer sessions for recorder metadata\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("target/ah-review/run-123");
+        fs::create_dir_all(&run_dir).expect("create run dir");
+
+        let recording_env =
+            review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+                &run_dir,
+                "security-execution-boundaries",
+                Some(" remote-vm "),
+            );
+        let provider = recording_env
+            .iter()
+            .find(|(key, _)| key == OsStr::new("AH_RECORD_WORKSPACE_PROVIDER"))
+            .map(|(_, value)| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| {
+                panic!(
+                    "recording env must include AH_RECORD_WORKSPACE_PROVIDER; {}",
+                    log_failure_hint(&log)
+                )
+            });
+
+        assert_eq!(
+            provider,
+            "remote-vm",
+            "workspace provider should be trimmed and forwarded to the recorder; {}",
             log_failure_hint(&log)
         );
     }

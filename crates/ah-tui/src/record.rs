@@ -359,6 +359,11 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     {
         payload["task_prompt"] = serde_json::json!(task_prompt);
     }
+    if let Some(workspace_provider) =
+        args.workspace_provider.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        payload["workspace_provider"] = serde_json::json!(workspace_provider);
+    }
     Some(SessionEvent::Orchestration(
         ah_rest_api_contract::types::SessionOrchestrationEvent {
             kind: b"session_metadata".to_vec(),
@@ -420,6 +425,7 @@ mod session_metadata_tests {
             agent_software: None,
             agent_model: None,
             task_prompt: None,
+            workspace_provider: None,
             rows: None,
             headless: false,
             overlay_key: 2,
@@ -522,6 +528,41 @@ mod session_metadata_tests {
             payload["task_prompt"].as_str(),
             Some("Review VM session startup"),
             "payload must carry trimmed task_prompt: {payload}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn session_metadata_event_emits_workspace_provider_when_set() {
+        let log = write_test_log(
+            "session-metadata-workspace-provider",
+            "verifies review/session launchers can label remote workspace providers in recorder metadata\n",
+        );
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+        args.workspace_provider = Some("  remote-vm  ".to_string());
+
+        let event = session_metadata_event(&args).expect("metadata event must be emitted");
+        let SessionEvent::Orchestration(orchestration) = event else {
+            panic!(
+                "expected an Orchestration event; {}",
+                log_failure_hint(&log)
+            );
+        };
+        let raw = orchestration
+            .payload
+            .unwrap_or_else(|| panic!("payload must be set; {}", log_failure_hint(&log)));
+        let payload: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_else(|error| {
+            panic!(
+                "payload must be valid JSON: {error}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert_eq!(
+            payload["workspace_provider"].as_str(),
+            Some("remote-vm"),
+            "payload must carry trimmed workspace_provider: {payload}; {}",
             log_failure_hint(&log)
         );
     }
@@ -1787,6 +1828,20 @@ pub struct RecordArgs {
         env = "AH_RECORD_TASK_PROMPT"
     )]
     pub task_prompt: Option<String>,
+
+    /// Optional workspace provider metadata for daemon-recorded foreground
+    /// sessions.
+    ///
+    /// Hidden launchers use this to distinguish review/task sessions running
+    /// in prepared worktrees, devcontainers, or VMs from plain in-place
+    /// local sessions in REST/WebUI inspection.
+    #[arg(
+        long = "workspace-provider",
+        value_name = "PROVIDER",
+        hide = true,
+        env = "AH_RECORD_WORKSPACE_PROVIDER"
+    )]
+    pub workspace_provider: Option<String>,
 }
 
 /// Extract branch points from a recorded session

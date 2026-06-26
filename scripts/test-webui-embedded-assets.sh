@@ -73,6 +73,37 @@ warn() {
   echo -e "${YELLOW}[warn]${NC} $1"
 }
 
+read_base_url_from_pid_files() {
+  python3 - "$AH_PID_FILE" "$AH_TEST_HOME/webui.pid" "$AH_TEST_HOME/server.pid" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+seen = set()
+for raw_path in sys.argv[1:]:
+    if not raw_path or raw_path in seen:
+        continue
+    seen.add(raw_path)
+    path = Path(raw_path)
+    if not path.is_file():
+        continue
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    rest = payload.get("rest") or payload
+    host = rest.get("host")
+    port = rest.get("port")
+    if not host or not port:
+        continue
+    if host in {"0.0.0.0", "::"}:
+        host = "127.0.0.1"
+    print(f"http://{host}:{port}")
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 # ---------------------------------------------------------------------------
 # Prerequisite checks
 # ---------------------------------------------------------------------------
@@ -196,6 +227,9 @@ while [ $SECONDS -lt $deadline ]; do
       BASE_URL=$(echo "$url_line" | sed 's/.*Agent Harbor WebUI: //')
       BASE_URL="${BASE_URL%/}"
       info "Server URL: ${BASE_URL}"
+    elif BASE_URL_FROM_PID="$(read_base_url_from_pid_files 2>/dev/null)"; then
+      BASE_URL="${BASE_URL_FROM_PID%/}"
+      info "Server URL from PID file: ${BASE_URL}"
     fi
   fi
 
