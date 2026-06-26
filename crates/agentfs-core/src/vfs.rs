@@ -2099,6 +2099,34 @@ impl FsCore {
             }
         }
 
+        // SECURITY (interpose mode only): the lexical check above only
+        // covers the *link path* the agent named. In interpose
+        // (LD_PRELOAD) mode the kernel resolves symlinks against the REAL
+        // host filesystem, so an agent can create `link -> /etc/passwd`
+        // inside the workspace and then read `link` to exfiltrate a
+        // blacklisted host file — the lexical path `…/link` is not itself
+        // blacklisted. Treat the blacklist as covering symlink TARGETS:
+        // canonicalize the realpath of the requested path and re-check the
+        // (resolved) host path against the blacklist before classifying it
+        // as anything readable.
+        //
+        // FUSE mode is contained (the VFS resolves links itself within the
+        // overlay), so this realpath probe is scoped to interpose mode to
+        // avoid touching the host FS on the hot path otherwise.
+        if self.config.interpose.enabled {
+            if let Ok(resolved) = std::fs::canonicalize(&path) {
+                let resolved = Self::lexically_normalize_path(&resolved);
+                if resolved != path {
+                    for blacklisted in &policy.blacklisted_paths {
+                        let blacklisted = Self::lexically_normalize_path(blacklisted);
+                        if resolved == blacklisted || resolved.starts_with(&blacklisted) {
+                            return PathCategory::Blacklisted;
+                        }
+                    }
+                }
+            }
+        }
+
         // Interpose can receive relative paths from libc/shell syscalls
         // whose cwd is already inside the workspace. Treat simple relative
         // paths as workspace paths so creation flows such as
@@ -12855,6 +12883,91 @@ mod tests {
 
     fn create_test_pid(fs: &FsCore) -> PID {
         fs.register_process(12345, 12345, 1000, 1000)
+    }
+
+    /// SECURITY regression: in interpose mode the blacklist must cover
+    /// symlink TARGETS, not just the link path the agent named. An agent
+    /// that creates `link -> <blacklisted host file>` inside its workspace
+    /// and then reads `link` must be denied, because in interpose mode the
+    /// kernel resolves the link against the real host FS.
+    #[test]
+    fn interpose_symlink_to_blacklisted_target_is_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // The "blacklisted host path" — a real file outside the workspace.
+        let secret_dir = tmp.path().join("secret");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret_file = secret_dir.join("passwd");
+        std::fs::write(&secret_file, b"root:x:0:0").unwrap();
+
+        // A workspace area the agent controls, containing a symlink that
+        // points at the blacklisted target.
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let link = work.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+        #[cfg(not(unix))]
+        return; // symlink semantics differ; the probe is Unix-focused.
+
+        // Build an interpose-mode FsCore whose blacklist names the secret
+        // directory by its real path.
+        let mut config = crate::FsConfig {
+            case_sensitivity: crate::CaseSensitivity::Sensitive,
+            memory: crate::MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: crate::FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: crate::CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+                direct_io: false,
+                enable_passthrough: true,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: true,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: crate::config::BackstoreMode::InMemory,
+            overlay: crate::config::OverlayConfig::default(),
+            interpose: crate::config::InterposeConfig::default(),
+        };
+        config.interpose.enabled = true;
+        // Canonicalize the blacklist entry so it matches the realpath the
+        // classifier computes.
+        let canon_secret = std::fs::canonicalize(&secret_dir).unwrap();
+        config.overlay.path_policy.blacklisted_paths = vec![canon_secret];
+        config.overlay.path_policy.workspace_roots = vec![std::fs::canonicalize(&work).unwrap()];
+
+        let fs = FsCore::new(config).unwrap();
+
+        // The symlink path itself is NOT lexically blacklisted (it lives in
+        // the workspace), but its resolved target IS — so the classifier
+        // must return Blacklisted.
+        let category = fs.classify_path(BranchId::DEFAULT, &link);
+        assert_eq!(
+            category,
+            PathCategory::Blacklisted,
+            "symlink to blacklisted host target must classify as Blacklisted in interpose mode"
+        );
+
+        // A non-symlink workspace file must still be classified normally.
+        let normal = work.join("normal.txt");
+        std::fs::write(&normal, b"ok").unwrap();
+        let normal_cat = fs.classify_path(BranchId::DEFAULT, &normal);
+        assert_ne!(
+            normal_cat,
+            PathCategory::Blacklisted,
+            "a regular workspace file must not be blacklisted"
+        );
     }
 
     fn rw_create() -> crate::OpenOptions {

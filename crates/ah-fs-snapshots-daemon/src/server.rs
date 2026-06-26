@@ -270,14 +270,20 @@ impl DaemonServer {
                     let (uid, gid) = (dir_meta.uid(), dir_meta.gid());
                     let sock_meta = std::fs::metadata(&socket_path)?;
                     if sock_meta.uid() != uid || sock_meta.gid() != gid {
-                        use std::os::unix::ffi::OsStrExt;
-                        let c_path = std::ffi::CString::new(socket_path.as_os_str().as_bytes())
-                            .map_err(|e| {
-                                std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
-                            })?;
-                        // SAFETY: c_path is a valid NUL-terminated path for the
-                        // socket we just bound; uid/gid come from its parent dir.
-                        let rc = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
+                        // SECURITY: chown the bound socket via its file
+                        // descriptor (`fchown`), NOT by path (`chown`).
+                        // The privileged (often root) daemon must never
+                        // follow a symlink planted at `socket_path` and
+                        // chown an attacker-chosen file to the runtime-dir
+                        // owner. The listener fd refers to the exact inode
+                        // we just bound, so there is no TOCTOU/symlink
+                        // window.
+                        use std::os::fd::AsRawFd as _;
+                        let fd = listener.as_raw_fd();
+                        // SAFETY: `fd` is the live, bound listener socket
+                        // owned by `listener`; uid/gid come from its parent
+                        // dir. fchown does not follow symlinks.
+                        let rc = unsafe { libc::fchown(fd, uid, gid) };
                         if rc != 0 {
                             let err = std::io::Error::last_os_error();
                             warn!(operation = "server_socket_chown_failed", socket_path = %socket_path.display(), uid, gid, error = %err, "Failed to chown socket to runtime-dir owner; unprivileged clients may be unable to connect");
@@ -640,6 +646,17 @@ pub struct DaemonState {
     log_dir: std::path::PathBuf,
     allowed_zfs_datasets: Vec<String>,
     allowed_btrfs_paths: Vec<String>,
+    /// When true, snapshot/clone/destroy operations are permitted on any
+    /// dataset/path even with no allowlist configured. This is the
+    /// historic "default-open" behaviour and is only safe in dev mode
+    /// (where the socket ACL + per-user runtime dir is the boundary) or
+    /// when an operator has explicitly opted in with `--unrestricted`.
+    ///
+    /// In production (non-dev) mode WITHOUT this flag and WITHOUT an
+    /// allowlist, `validate_*` fails CLOSED: every operation is rejected
+    /// so a root daemon can never be coaxed into destroying/cloning an
+    /// arbitrary host dataset.
+    unrestricted: bool,
 }
 
 impl DaemonState {
@@ -649,6 +666,30 @@ impl DaemonState {
         log_dir: std::path::PathBuf,
         allowed_zfs_datasets: Vec<String>,
         allowed_btrfs_paths: Vec<String>,
+    ) -> Self {
+        // Preserve the historic signature: callers that don't thread the
+        // unrestricted flag get dev-mode-derived default-open behaviour
+        // (dev mode => unrestricted; production => fail closed unless an
+        // allowlist is configured). `new_with_options` is the explicit
+        // entry point for the daemon binary.
+        Self::new_with_options(
+            log_level,
+            log_to_file,
+            log_dir,
+            allowed_zfs_datasets,
+            allowed_btrfs_paths,
+            is_dev_mode_default_open(),
+        )
+    }
+
+    /// Like [`Self::new`] but with an explicit `unrestricted` opt-in.
+    pub fn new_with_options(
+        log_level: String,
+        log_to_file: bool,
+        log_dir: std::path::PathBuf,
+        allowed_zfs_datasets: Vec<String>,
+        allowed_btrfs_paths: Vec<String>,
+        unrestricted: bool,
     ) -> Self {
         // Normalize btrfs paths by stripping trailing slashes
         let allowed_btrfs_paths: Vec<String> = allowed_btrfs_paths
@@ -671,6 +712,15 @@ impl DaemonState {
             );
         }
 
+        if unrestricted && allowed_zfs_datasets.is_empty() && allowed_btrfs_paths.is_empty() {
+            warn!(
+                operation = "dataset_restriction",
+                "Daemon running UNRESTRICTED with no allowlist: snapshot/clone/destroy \
+                 operations are permitted on any dataset/path. Only safe behind a \
+                 trusted socket ACL (dev mode / explicit --unrestricted)."
+            );
+        }
+
         Self {
             fuse_manager: Arc::new(AgentfsFuseManager::with_log_level(log_level.clone())),
             interpose_manager: Arc::new(AgentfsInterposeManager::new()),
@@ -679,6 +729,7 @@ impl DaemonState {
             log_dir,
             allowed_zfs_datasets,
             allowed_btrfs_paths,
+            unrestricted,
         }
     }
 
@@ -708,8 +759,29 @@ impl DaemonState {
     /// allowed prefix followed by `@` (snapshot), `/` (child dataset), or `-`
     /// (clone/branch — the ZFS provider names clones as `{dataset}-ah_clone_{id}`).
     fn validate_zfs_dataset(&self, dataset: &str) -> Result<(), String> {
+        // ZFS dataset names are NOT filesystem paths, but they are
+        // structured by `/` components. A `..` component, an absolute
+        // leading `/`, or out-of-charset bytes have no legitimate meaning
+        // and are the lexical-bypass vector (e.g. `pool/ok/../../rpool`),
+        // so reject them outright BEFORE any prefix check — regardless of
+        // whether an allowlist is configured.
+        if let Err(msg) = validate_zfs_dataset_name(dataset) {
+            warn!(
+                operation = "dataset_name_rejected",
+                dataset = %dataset,
+                reason = %msg,
+                "Rejected malformed ZFS dataset name"
+            );
+            return Err(msg);
+        }
+
         if self.allowed_zfs_datasets.is_empty() {
-            return Ok(());
+            // No allowlist: fail closed in production unless explicitly
+            // opted into unrestricted mode.
+            if self.unrestricted {
+                return Ok(());
+            }
+            return Err(unrestricted_required_msg("ZFS dataset", dataset));
         }
 
         for allowed in &self.allowed_zfs_datasets {
@@ -749,12 +821,47 @@ impl DaemonState {
     /// A path is allowed if it equals an allowed prefix, or starts with an
     /// allowed prefix followed by `/`.
     fn validate_btrfs_path(&self, path: &str) -> Result<(), String> {
-        if self.allowed_btrfs_paths.is_empty() {
-            return Ok(());
+        // SECURITY: the previous lexical `starts_with` check let
+        // `/allowed/../../etc` slip through and then ran
+        // `btrfs subvolume delete/snapshot` (as root) on the traversed
+        // real path. Reject any `..` component outright, then canonicalize
+        // and re-check containment against the canonicalized allowed
+        // prefixes so a symlinked component cannot widen the boundary.
+        let requested = std::path::Path::new(path);
+        if requested.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            warn!(
+                operation = "btrfs_path_rejected",
+                path = %path,
+                reason = "contains '..' component",
+                "Rejected Btrfs path with parent-dir traversal"
+            );
+            return Err(format!(
+                "Btrfs path '{}' contains a '..' component; parent-directory traversal is not allowed.",
+                path
+            ));
         }
 
+        if self.allowed_btrfs_paths.is_empty() {
+            // No allowlist: fail closed in production unless explicitly
+            // opted into unrestricted mode.
+            if self.unrestricted {
+                return Ok(());
+            }
+            return Err(unrestricted_required_msg("Btrfs path", path));
+        }
+
+        // Canonicalize the requested path (resolving symlinks + `.`) and
+        // compare against canonicalized allowed prefixes. Fall back to the
+        // lexical value only when the target does not yet exist (e.g. a
+        // not-yet-created clone destination); in that case the `..`
+        // rejection above already blocks the traversal vector and we
+        // canonicalize the parent to re-anchor containment.
+        let canon_requested = canonicalize_best_effort(requested);
+
         for allowed in &self.allowed_btrfs_paths {
-            if path == allowed || path.starts_with(&format!("{}/", allowed)) {
+            let allowed_path = std::path::Path::new(allowed);
+            let canon_allowed = canonicalize_best_effort(allowed_path);
+            if canon_requested == canon_allowed || canon_requested.starts_with(&canon_allowed) {
                 return Ok(());
             }
         }
@@ -2072,6 +2179,102 @@ impl DaemonState {
     }
 }
 
+/// Whether, in the ABSENCE of an explicit `--unrestricted` flag and any
+/// allowlist, the daemon should fall back to default-open behaviour.
+///
+/// Only dev mode (`AH_DEV_MODE=1`, where the daemon runs as the developer
+/// behind a 0700 per-user runtime dir) gets default-open. In production the
+/// answer is `false`, so `validate_*` fails closed until an allowlist (or
+/// explicit `--unrestricted`) is supplied.
+fn is_dev_mode_default_open() -> bool {
+    ah_domain_types::workspace::is_dev_mode()
+}
+
+/// Validate a ZFS dataset name's structure independently of any allowlist.
+///
+/// Rejects the lexical-bypass vectors: an empty name, a leading `/`
+/// (absolute), any `..` component, and any byte outside the ZFS-legal
+/// charset. A snapshot suffix (`@name`) and clone suffix (`-name`) are
+/// permitted on the final component.
+fn validate_zfs_dataset_name(dataset: &str) -> Result<(), String> {
+    if dataset.is_empty() {
+        return Err("ZFS dataset name is empty".to_string());
+    }
+    if dataset.starts_with('/') {
+        return Err(format!(
+            "ZFS dataset '{}' must not start with '/'; dataset names are not absolute paths.",
+            dataset
+        ));
+    }
+    // Split off an optional snapshot component (`pool/ds@snap`) so the
+    // charset check covers both halves.
+    let core = dataset;
+    for component in core.split('/') {
+        if component == ".." || component == "." {
+            return Err(format!(
+                "ZFS dataset '{}' contains a '.'/'..' component; traversal is not allowed.",
+                dataset
+            ));
+        }
+        if component.is_empty() {
+            return Err(format!(
+                "ZFS dataset '{}' contains an empty component (double slash).",
+                dataset
+            ));
+        }
+    }
+    // ZFS legal charset: alphanumerics plus `_ - : . / @`.
+    // (`@` separates snapshots, `/` separates child datasets.)
+    for ch in dataset.chars() {
+        let ok = ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.' | '/' | '@');
+        if !ok {
+            return Err(format!(
+                "ZFS dataset '{}' contains an illegal character {:?}.",
+                dataset, ch
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize a path, falling back to canonicalizing the deepest
+/// existing ancestor and re-appending the remaining (already
+/// `..`-free) suffix. Used so containment checks work for not-yet-created
+/// clone destinations while still resolving symlinks in existing prefixes.
+fn canonicalize_best_effort(path: &std::path::Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut ancestor = path;
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = ancestor.parent() {
+        if let Some(name) = ancestor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(c) = std::fs::canonicalize(parent) {
+            let mut out = c;
+            for name in suffix.iter().rev() {
+                out.push(name);
+            }
+            return out;
+        }
+        ancestor = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Error message returned when a destroy/clone is attempted with no
+/// allowlist configured and the daemon is not in unrestricted mode.
+fn unrestricted_required_msg(kind: &str, target: &str) -> String {
+    format!(
+        "Refusing {kind} operation on '{target}': no allowlist is configured and the daemon is \
+         not running in unrestricted mode. In production the daemon fails closed — pass \
+         --allowed-zfs-dataset / --allowed-btrfs-path to confine operations to specific \
+         datasets/paths, or pass --unrestricted to explicitly opt into the legacy \
+         default-open behaviour (only safe behind a trusted socket ACL)."
+    )
+}
+
 impl Default for DaemonState {
     fn default() -> Self {
         Self::new(
@@ -2416,5 +2619,90 @@ mod security_regression_tests {
             "socket must not be world-writable (regression of 0o666 default)"
         );
         drop(server);
+    }
+
+    fn state_with_allowlist(
+        zfs: Vec<String>,
+        btrfs: Vec<String>,
+        unrestricted: bool,
+    ) -> DaemonState {
+        DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            std::env::temp_dir(),
+            zfs,
+            btrfs,
+            unrestricted,
+        )
+    }
+
+    /// `..` traversal that previously slipped through the lexical
+    /// `starts_with` check must be rejected, even though it lexically
+    /// "starts with" the allowed prefix after the `/allowed/` segment.
+    #[test]
+    fn btrfs_parent_traversal_is_rejected() {
+        let state = state_with_allowlist(vec![], vec!["/allowed".to_string()], false);
+        let err = state
+            .validate_btrfs_path("/allowed/../etc")
+            .expect_err("traversal must be rejected");
+        assert!(err.contains("'..'"), "error should mention '..': {err}");
+
+        // The deeper escape the audit called out must also fail.
+        assert!(state.validate_btrfs_path("/allowed/../../etc").is_err());
+    }
+
+    /// A legitimate in-allowlist btrfs path passes.
+    #[test]
+    fn btrfs_in_allowlist_path_passes() {
+        let dir = tempdir().expect("tempdir");
+        let allowed = dir.path().join("subvol");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let child = allowed.join("snap1");
+        let state =
+            state_with_allowlist(vec![], vec![allowed.to_string_lossy().into_owned()], false);
+        assert!(state.validate_btrfs_path(allowed.to_str().unwrap()).is_ok());
+        assert!(state.validate_btrfs_path(child.to_str().unwrap()).is_ok());
+    }
+
+    /// A ZFS dataset name containing a `..` component is rejected.
+    #[test]
+    fn zfs_parent_traversal_dataset_is_rejected() {
+        let state = state_with_allowlist(vec!["pool/ok".to_string()], vec![], false);
+        assert!(state.validate_zfs_dataset("pool/ok/../../rpool").is_err());
+        assert!(state.validate_zfs_dataset("../rpool").is_err());
+        // Absolute and illegal-charset names are rejected too.
+        assert!(state.validate_zfs_dataset("/rpool").is_err());
+        assert!(state.validate_zfs_dataset("pool/ok;rm").is_err());
+    }
+
+    /// A legitimate in-allowlist ZFS dataset (plus snapshot/clone
+    /// suffixes) passes.
+    #[test]
+    fn zfs_in_allowlist_dataset_passes() {
+        let state = state_with_allowlist(vec!["pool/ok".to_string()], vec![], false);
+        assert!(state.validate_zfs_dataset("pool/ok").is_ok());
+        assert!(state.validate_zfs_dataset("pool/ok@snap1").is_ok());
+        assert!(state.validate_zfs_dataset("pool/ok/child").is_ok());
+        assert!(state.validate_zfs_dataset("pool/ok-ah_clone_42").is_ok());
+    }
+
+    /// In non-dev / non-unrestricted mode with no allowlist, the daemon
+    /// fails CLOSED: every operation is rejected.
+    #[test]
+    fn no_allowlist_non_unrestricted_fails_closed() {
+        let state = state_with_allowlist(vec![], vec![], false);
+        assert!(state.validate_btrfs_path("/anything").is_err());
+        assert!(state.validate_zfs_dataset("pool/anything").is_err());
+    }
+
+    /// The explicit `--unrestricted` opt-in restores default-open.
+    #[test]
+    fn unrestricted_opt_in_allows_without_allowlist() {
+        let state = state_with_allowlist(vec![], vec![], true);
+        assert!(state.validate_btrfs_path("/anything").is_ok());
+        assert!(state.validate_zfs_dataset("pool/anything").is_ok());
+        // But a malformed name is still rejected even when unrestricted.
+        assert!(state.validate_zfs_dataset("pool/../etc").is_err());
+        assert!(state.validate_btrfs_path("/x/../etc").is_err());
     }
 }

@@ -70,6 +70,14 @@ struct Args {
     #[arg(long)]
     allowed_btrfs_path: Vec<String>,
 
+    /// Explicitly opt into the legacy "default-open" behaviour: permit
+    /// snapshot/clone/destroy on ANY dataset/path when no allowlist is
+    /// configured. Without this flag (and without an allowlist), the
+    /// daemon fails CLOSED in production, rejecting every operation. Only
+    /// safe behind a trusted socket ACL.
+    #[arg(long)]
+    unrestricted: bool,
+
     #[command(flatten)]
     logging: ah_logging::CliLoggingArgs,
 }
@@ -251,12 +259,16 @@ async fn main() -> Result<()> {
         "Daemon startup parameters"
     );
 
-    let daemon_state = Arc::new(DaemonState::new(
+    // Default-open is only acceptable in dev mode or when explicitly
+    // opted into with --unrestricted. Otherwise the validators fail closed.
+    let unrestricted = args.unrestricted || ah_fs_snapshots_daemon::client::is_dev_mode();
+    let daemon_state = Arc::new(DaemonState::new_with_options(
         log_level_str,
         should_log_to_file,
         log_dir_for_agentfs,
         args.allowed_zfs_dataset,
         args.allowed_btrfs_path,
+        unrestricted,
     ));
     debug!(
         operation = "daemon_state_init",

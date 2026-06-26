@@ -840,18 +840,12 @@ fn build_command_line(command: &str, args: &[&str]) -> String {
 /// Build a Windows environment block (null-terminated key=value pairs, double-null terminated).
 #[cfg(windows)]
 fn build_env_block(extra_vars: &[(String, String)]) -> Vec<u16> {
-    // Start with the current environment
-    let mut vars: Vec<(String, String)> = std::env::vars().collect();
-
-    // Add/override with extra vars
-    for (key, value) in extra_vars {
-        // Remove existing entry if present
-        vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-        vars.push((key.clone(), value.clone()));
-    }
-
-    // Sort by key (Windows convention)
-    vars.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
+    // SECURITY: do NOT inherit the full parent environment into the
+    // untrusted child. Mirror the Linux `--clearenv` behaviour by building
+    // the child env from an explicit allowlist (OS-essential vars +
+    // AH_SANDBOX_* control vars) plus the caller's extra vars. This keeps
+    // supervisor secrets (API keys, cloud creds) out of agent code.
+    let vars = crate::env_policy::build_child_env_from_current(extra_vars);
 
     // Build the block
     let mut block = Vec::new();

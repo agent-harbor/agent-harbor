@@ -36,6 +36,7 @@ pub mod conpty;
 pub mod device_map_per_process;
 #[cfg(windows)]
 pub mod drive_subst;
+pub mod env_policy;
 #[cfg(windows)]
 pub mod job_object;
 #[cfg(windows)]
@@ -730,29 +731,34 @@ impl SandboxProvider for WindowsSandboxProvider {
             let cwd_wide: Vec<u16> =
                 cwd.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
 
-            // Build environment block
-            let mut env_vars: Vec<(String, String)> = std::env::vars().collect();
-            for (key, value) in &config.env {
-                env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-                env_vars.push((key.clone(), value.clone()));
-            }
+            // Build the child environment from an explicit allowlist
+            // (NOT the full parent env). SECURITY: this mirrors the Linux
+            // `--clearenv` path so supervisor secrets never reach the
+            // untrusted agent. We assemble the caller's `config.env` plus
+            // the interpose control vars, then hand them to
+            // `env_policy::build_child_env` as the "extra vars" (which win
+            // over the allowlisted essentials).
+            let mut extra_vars: Vec<(String, String)> = config.env.clone();
             if interpose_dll.is_some() {
-                env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case("AH_SANDBOX_SESSION_ID"));
-                env_vars.push(("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()));
+                extra_vars.retain(|(k, _)| !k.eq_ignore_ascii_case("AH_SANDBOX_SESSION_ID"));
+                extra_vars.push(("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()));
 
-                if !env_vars.iter().any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_NET_POLICY")) {
-                    env_vars.push((
+                if !extra_vars.iter().any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_NET_POLICY"))
+                {
+                    extra_vars.push((
                         "AH_SANDBOX_NET_POLICY".to_string(),
                         "loopback_only".to_string(),
                     ));
                 }
 
-                if !env_vars.iter().any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_OVERLAY_DRIVE"))
+                if !extra_vars
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_OVERLAY_DRIVE"))
                 {
-                    env_vars.push(("AH_SANDBOX_OVERLAY_DRIVE".to_string(), String::new()));
+                    extra_vars.push(("AH_SANDBOX_OVERLAY_DRIVE".to_string(), String::new()));
                 }
             }
-            env_vars.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
+            let env_vars = crate::env_policy::build_child_env_from_current(&extra_vars);
 
             let mut env_block: Vec<u16> = Vec::new();
             for (key, value) in &env_vars {

@@ -40,7 +40,6 @@
 //!      Phase F spec's intent (the threat model is *write*
 //!      escalation, not metadata enumeration).
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use ah_sandbox::{Result, SandboxConfig, SandboxProvider, SandboxResult};
@@ -66,6 +65,16 @@ pub enum BwrapError {
     /// synthesized `/etc/hosts`).
     #[error("sandbox setup failed: {message}")]
     Setup {
+        /// Human-readable detail.
+        message: String,
+    },
+    /// The seccomp filter could not be compiled/exported.  This is a
+    /// **fail-closed** error: the sandbox is NOT launched without a
+    /// syscall filter, because doing so would expose the full kernel
+    /// syscall surface (keyctl/bpf/userfaultfd/io_uring/ptrace/…) to
+    /// untrusted agent code.
+    #[error("seccomp filter setup failed (refusing to launch unfiltered sandbox): {message}")]
+    Seccomp {
         /// Human-readable detail.
         message: String,
     },
@@ -333,8 +342,32 @@ impl BwrapSandboxProvider {
         cmd.arg("--unshare-pid");
         cmd.arg("--unshare-uts");
         cmd.arg("--unshare-ipc");
+        // Always unshare the user namespace so confinement does not
+        // depend on bwrap's compiled-in defaults, and drop every
+        // capability inside it: untrusted agent code runs with an empty
+        // capability set even as PID 1 of the new user+pid namespace.
+        // `--unshare-user-try` degrades gracefully on kernels without
+        // unprivileged userns (it still unshares everything else).
+        cmd.arg("--unshare-user-try");
+        cmd.arg("--cap-drop").arg("ALL");
         cmd.arg("--die-with-parent");
         cmd.arg("--new-session");
+
+        // --- Seccomp syscall filter (fail closed) -----------------
+        //
+        // Compile the deny-risky cBPF program and hand `bwrap` the fd it
+        // reads the program from.  `bwrap` installs the filter on the
+        // child with `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)`
+        // *after* dropping privileges, closing the kernel syscall
+        // surface (keyctl/bpf/userfaultfd/io_uring/ptrace/add_key/mount/
+        // module/kexec/…) for untrusted agent code.
+        //
+        // The fd is kept alive in `_seccomp_prog` until `cmd.output()`
+        // has forked; the underlying memfd is intentionally NOT
+        // CLOEXEC so it is inherited across `bwrap`'s exec by number.
+        // If the filter can't be built we refuse to launch — running an
+        // unfiltered sandbox would defeat the purpose of the boundary.
+        let _seccomp_prog = self.build_seccomp_arg(&mut cmd)?;
 
         // --- Working directory ------------------------------------
         if let Some(wd) = working_dir {
@@ -377,7 +410,50 @@ impl BwrapSandboxProvider {
             stderr: output.stderr,
         })
     }
+
+    /// Compile the seccomp program and append `--seccomp <fd>` to `cmd`.
+    ///
+    /// Returns an opaque handle that must be kept alive until after the
+    /// child is spawned (it owns the in-memory fd `bwrap` reads the
+    /// compiled cBPF from).  Fails **closed**: on any error — including
+    /// non-Linux targets where seccomp compilation is unavailable — the
+    /// sandbox is not launched.
+    #[cfg(target_os = "linux")]
+    fn build_seccomp_arg(
+        &self,
+        cmd: &mut Command,
+    ) -> std::result::Result<SeccompHandle, BwrapError> {
+        let prog =
+            sandbox_seccomp::build_bwrap_seccomp_program().map_err(|e| BwrapError::Seccomp {
+                message: format!("compile bwrap seccomp program: {e}"),
+            })?;
+        // bwrap reads the compiled program from this fd by number.
+        cmd.arg("--seccomp").arg(prog.as_raw_fd().to_string());
+        Ok(prog)
+    }
+
+    /// Non-Linux fail-closed stub: there is no in-process seccomp
+    /// compiler off Linux, so we refuse to launch a sandbox we cannot
+    /// filter rather than silently exposing the full syscall surface.
+    #[cfg(not(target_os = "linux"))]
+    fn build_seccomp_arg(
+        &self,
+        _cmd: &mut Command,
+    ) -> std::result::Result<SeccompHandle, BwrapError> {
+        Err(BwrapError::Seccomp {
+            message: "seccomp filtering is only available on Linux; refusing to launch \
+                      an unfiltered bwrap sandbox on this platform"
+                .into(),
+        })
+    }
 }
+
+/// Handle keeping the compiled seccomp program's fd alive across spawn.
+#[cfg(target_os = "linux")]
+type SeccompHandle = sandbox_seccomp::BwrapSeccompProgram;
+/// On non-Linux the seccomp path always errors before producing a handle.
+#[cfg(not(target_os = "linux"))]
+type SeccompHandle = std::convert::Infallible;
 
 /// Default read-only binary/library mounts seeded on every sandbox.
 ///
@@ -451,40 +527,25 @@ impl LinuxSandboxProvider {
 
 #[async_trait]
 impl SandboxProvider for LinuxSandboxProvider {
-    async fn execute(&self, config: &SandboxConfig) -> Result<SandboxResult> {
-        // Placeholder implementation
-        // In a real implementation, this would:
-        // 1. Set up Linux namespaces (user, mount, network, etc.)
-        // 2. Configure seccomp filters
-        // 3. Set up cgroups for resource limits
-        // 4. Execute the command in the sandbox
-
-        // For now, just execute the command directly
-        if config.command.is_empty() {
-            return Err(ah_sandbox::Error::execution("No command specified"));
-        }
-
-        let mut cmd = Command::new(&config.command[0]);
-        cmd.args(config.command[1..].iter().map(OsStr::new));
-
-        if let Some(workdir) = &config.working_dir {
-            cmd.current_dir(workdir);
-        }
-
-        for (key, value) in &config.env {
-            cmd.env(key, value);
-        }
-
-        let output = cmd.output().await?;
-
-        Ok(SandboxResult {
-            exit_code: output.status.code().unwrap_or(-1),
-            success: output.status.success(),
-        })
+    async fn execute(&self, _config: &SandboxConfig) -> Result<SandboxResult> {
+        // SECURITY: this legacy provider never grew real confinement —
+        // it used to `Command::new` the agent directly with inherited
+        // env and NO namespaces / seccomp / cgroups. Running untrusted
+        // agent code through it would be completely unconfined, so it
+        // MUST NOT execute. The production path is `BwrapSandboxProvider`
+        // (this file) which applies namespaces + a seccomp filter and
+        // fails closed. `default_provider()` already returns
+        // `NoAvailableProvider` and never hands out this provider; this
+        // error makes the fail-closed behaviour explicit if it is ever
+        // selected directly.
+        Err(ah_sandbox::Error::NoAvailableProvider)
     }
 
     fn is_available() -> bool {
-        Self::is_available()
+        // The placeholder provider offers no real isolation; report it
+        // as unavailable so selection logic skips it and falls through
+        // to the bwrap-backed production path.
+        false
     }
 }
 
@@ -531,6 +592,72 @@ mod tests {
         match err {
             BwrapError::Setup { message } => assert!(message.contains("empty command")),
             other => panic!("expected Setup error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_sandbox_provider_execute_returns_error_not_child() {
+        // The legacy provider must NEVER run agent code unconfined.
+        use ah_sandbox::{SandboxConfig, SandboxProvider};
+        let provider = LinuxSandboxProvider::new();
+        let config = SandboxConfig {
+            rootfs: PathBuf::from("/"),
+            working_dir: None,
+            env: vec![],
+            command: vec!["/bin/sh".into(), "-c".into(), "echo escaped".into()],
+        };
+        let err = provider.execute(&config).await.unwrap_err();
+        assert!(
+            matches!(err, ah_sandbox::Error::NoAvailableProvider),
+            "expected NoAvailableProvider, got {err:?}"
+        );
+        // And it must advertise itself as unavailable so selection skips it.
+        assert!(!<LinuxSandboxProvider as SandboxProvider>::is_available());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seccomp_arg_is_wired_into_bwrap_command_and_fails_closed() {
+        // The seccomp program must compile and the provider must append a
+        // `--seccomp <fd>` argument referencing the program's fd. If the
+        // program cannot be built, build_seccomp_arg must error (fail
+        // closed) rather than producing a command with no filter.
+        let prog = sandbox_seccomp::build_bwrap_seccomp_program();
+        match prog {
+            Ok(p) => {
+                // The exported fd must be a valid, readable fd.
+                assert!(p.as_raw_fd() >= 0);
+            }
+            Err(e) => {
+                // Acceptable only when the environment forbids seccomp
+                // entirely; in that case the sandbox refuses to launch.
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("-13")
+                        || msg.contains("EACCES")
+                        || msg.contains("ENOSYS")
+                        || msg.contains("seccomp"),
+                    "unexpected seccomp build error: {e}"
+                );
+            }
+        }
+
+        // Verify the argument wiring: build a Command and confirm the
+        // helper appends `--seccomp` followed by a numeric fd.
+        let provider = BwrapSandboxProvider::with_bwrap_path(PathBuf::from("/bin/true"));
+        let mut cmd = Command::new("/bin/true");
+        match provider.build_seccomp_arg(&mut cmd) {
+            Ok(_handle) => {
+                let dbg = format!("{:?}", cmd.as_std());
+                assert!(
+                    dbg.contains("--seccomp"),
+                    "bwrap command must carry --seccomp; got: {dbg}"
+                );
+            }
+            Err(BwrapError::Seccomp { .. }) => {
+                // Fail-closed path exercised: acceptable in restricted envs.
+            }
+            Err(other) => panic!("unexpected error from build_seccomp_arg: {other:?}"),
         }
     }
 
