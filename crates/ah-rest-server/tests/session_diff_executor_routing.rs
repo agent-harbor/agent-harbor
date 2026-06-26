@@ -217,6 +217,13 @@ struct UnroutedHarness {
 }
 
 async fn spawn_server_with_unrouted_vm_session(session_id: &str) -> UnroutedHarness {
+    spawn_server_with_unrouted_workspace_provider(session_id, "vm").await
+}
+
+async fn spawn_server_with_unrouted_workspace_provider(
+    session_id: &str,
+    workspace_provider: &str,
+) -> UnroutedHarness {
     let addr = ephemeral_addr();
     let config = ServerConfig {
         bind_addr: addr,
@@ -227,7 +234,7 @@ async fn spawn_server_with_unrouted_vm_session(session_id: &str) -> UnroutedHarn
         .expect("server deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
 
-    insert_vm_session(&state, session_id).await;
+    insert_vm_session(&state, session_id, workspace_provider).await;
 
     let server = Server::with_state(config, state).await.expect("server");
     let base_url = format!("http://{addr}");
@@ -242,7 +249,11 @@ async fn spawn_server_with_unrouted_vm_session(session_id: &str) -> UnroutedHarn
     UnroutedHarness { base_url }
 }
 
-async fn insert_vm_session(state: &ah_rest_server::state::AppState, session_id: &str) {
+async fn insert_vm_session(
+    state: &ah_rest_server::state::AppState,
+    session_id: &str,
+    workspace_provider: &str,
+) {
     let now = Utc::now();
     let session = Session {
         id: session_id.to_string(),
@@ -270,7 +281,7 @@ async fn insert_vm_session(state: &ah_rest_server::state::AppState, session_id: 
             resources: None,
         },
         workspace: WorkspaceInfo {
-            snapshot_provider: "vm".to_string(),
+            snapshot_provider: workspace_provider.to_string(),
             mount_path: "/home/agent/agent-harbor".to_string(),
             host: Some("ah-agent-test".to_string()),
             devcontainer_details: None,
@@ -658,9 +669,51 @@ async fn session_diff_returns_503_for_unrouted_vm_workspace() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn session_diff_returns_503_for_unrouted_remote_vm_workspace() {
+    let session_id = "sess-unrouted-remote-vm-diff";
+    let harness = spawn_server_with_unrouted_workspace_provider(session_id, "remote-vm").await;
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/diff", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /diff");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let body: Value = response.json().await.expect("decode 503 body");
+    assert_eq!(body["title"], "Service Unavailable");
+    assert!(
+        body["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("without a live executor route"),
+        "unexpected body: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn session_files_returns_503_for_unrouted_vm_workspace() {
     let session_id = "sess-unrouted-vm-files";
     let harness = spawn_server_with_unrouted_vm_session(session_id).await;
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/files", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /files");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let body: Value = response.json().await.expect("decode 503 body");
+    assert_eq!(body["title"], "Service Unavailable");
+    assert!(
+        body["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("without a live executor route"),
+        "unexpected body: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_files_returns_503_for_unrouted_remote_vm_workspace() {
+    let session_id = "sess-unrouted-remote-vm-files";
+    let harness = spawn_server_with_unrouted_workspace_provider(session_id, "remote-vm").await;
 
     let client = Client::new();
     let url = format!("{}/api/v1/sessions/{}/files", harness.base_url, session_id);

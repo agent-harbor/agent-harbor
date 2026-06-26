@@ -3674,7 +3674,7 @@ fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {
 fn session_requires_remote_executor(session: &Session) -> bool {
     matches!(
         session.workspace.snapshot_provider.as_str(),
-        "vm" | "devcontainer"
+        "vm" | "remote-vm" | "devcontainer" | "remote-devcontainer"
     )
 }
 
