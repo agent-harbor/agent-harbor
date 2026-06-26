@@ -171,27 +171,36 @@ silently forwarding secrets.
 - **Transformed copies.** Plain exact-match would miss a secret that appears
   base64-encoded, URL-/JSON-escaped, or line-wrapped. As of M5, the request path
   is **encoding-aware** for known values: each known value also registers its
-  base64 / base64url / URL-encoded / JSON-escaped / whitespace-collapsed variants
-  as additional patterns mapping to the SAME placeholder, so an encoded copy is
-  tokenized and round-trips to the raw value. The pattern backstop still covers
-  undeclared secrets. Arbitrary/compound transforms (e.g. gzip, custom encodings)
-  remain out of scope.
+  base64 / base64url / URL-encoded / JSON-escaped / whitespace-collapsed / **hex
+  (lower+upper)** variants as additional patterns mapping to the SAME placeholder,
+  so an encoded copy is tokenized and round-trips to the raw value. In addition,
+  an outbound request body carrying `Content-Encoding: gzip`/`deflate` is
+  **decompressed, scanned/tokenized, and re-compressed** before relay (in `strict`
+  mode an undecompressible body fails closed). The pattern backstop still covers
+  undeclared secrets. Truly arbitrary, nested, or custom codecs cannot be
+  exhaustively decoded and remain backstop-only.
 - **Placeholder mangling.** If the model does not echo a placeholder verbatim
   (reformats, splits, translates it), that instance cannot be restored. The
   placeholder format minimizes this; partial restoration is not attempted. As of
   M5 the response rehydrator is **map-driven** — it matches the generic
   `[AH_TKN_<hex>]` shape and counts every token-shaped fragment it cannot restore
   from the live map (`ShieldOutcome::unrestored_fragments`) so mangling is
-  observable. No surveyed tool publishes empirical mangling/streaming-fragmentation
-  rates, so this is measured in-house.
+  observable; in the streaming path each fragment is counted **exactly once**
+  (deferred until it drains past the carry-tail cut, so a fragment retained across
+  chunks is not double-counted). No surveyed tool publishes empirical
+  mangling/streaming-fragmentation rates, so this is measured in-house.
 - **Safety-filter refusals.** A token whose surrounding context still names the
   sensitive type can cause the model to refuse (observed at ~15–20% in one study);
   this is why the placeholder carries no sensitive label and why, if a secret is
   embedded in an obviously sensitive phrase, the phrase is neutralized alongside
   tokenization. The live safety-refusal-rate bake-off across candidate formats
   requires a real model and is therefore a **manual, out-of-CI** check (consistent
-  with the repo's live-provider-tests-are-manual policy); the already-validated
-  neutral `[AH_TKN_<hex>]` format is the chosen production token.
+  with the repo's live-provider-tests-are-manual policy). A harness ships for it:
+  `just test-shield-bakeoff` (an `#[ignore]`-by-default test that does real work
+  only when `AH_SHIELD_BAKEOFF_MODEL_URL` is set), which compares the neutral
+  `[AH_TKN_<hex>]` token against typed/labelled and Unicode-delimited candidates by
+  refusal and unrestored-fragment rate. The already-validated neutral
+  `[AH_TKN_<hex>]` format is the chosen production token.
 - **Semantic dependence.** A task that genuinely requires the model to reason
   about a secret's _content_ (rare for coding agents, which pass secrets through
   to tools) will not work while that secret is shielded.

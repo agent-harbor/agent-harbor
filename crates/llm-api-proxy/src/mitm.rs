@@ -52,6 +52,8 @@ use tokio_tungstenite::{
 };
 use tokio_util::task::TaskTracker;
 
+use ah_config_types::secret_shielding::SecretShieldMode;
+
 use crate::notification_socket::{ExpectedEventData, ExpectedEventRequest, LlmApiCallData};
 use crate::request_shield::{
     PatternDetectionEvent, RequestShieldRuntime, SecretShieldedEvent, ShieldDecision,
@@ -430,6 +432,7 @@ where
         inference_endpoint,
         &origin_host,
         &request.body,
+        header_value(&request.headers, "content-encoding"),
     ) {
         OutboundShieldResult::Forward(bytes) => bytes,
         OutboundShieldResult::Blocked(reason) => {
@@ -589,6 +592,7 @@ async fn handle_h2_request(
         inference_endpoint,
         &origin_host,
         &request_body,
+        header_value(&request_headers, "content-encoding"),
     ) {
         OutboundShieldResult::Forward(bytes) => bytes,
         OutboundShieldResult::Blocked(reason) => {
@@ -1929,6 +1933,70 @@ enum OutboundShieldResult {
     Blocked(String),
 }
 
+/// A content-encoding the outbound request body may carry that we can transcode
+/// (decompress → scan → recompress) so the shielding scan sees the plaintext
+/// while the provider still receives a validly-encoded body. Anything else
+/// (identity, unknown, or a compound list we do not recognize) is left as-is and
+/// scanned verbatim — the entropy backstop is the only line of defense there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyCodec {
+    Gzip,
+    Deflate,
+}
+
+impl BodyCodec {
+    /// Classify a `Content-Encoding` header value. Only the two single-step
+    /// codecs we can round-trip are recognized; `identity`, an empty header, a
+    /// compound list (e.g. `gzip, br`), or any unknown token returns `None` so
+    /// the body is scanned as-is.
+    fn from_header(value: Option<&str>) -> Option<Self> {
+        let raw = value?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        match raw.to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => Some(BodyCodec::Gzip),
+            "deflate" => Some(BodyCodec::Deflate),
+            _ => None,
+        }
+    }
+
+    /// Decompress `body`. Returns `None` when decompression fails (truncated /
+    /// corrupt stream), so the caller can decide (block in strict, scan-as-is in
+    /// `on`).
+    fn decode(self, body: &[u8]) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        let ok = match self {
+            BodyCodec::Gzip => flate2::read::GzDecoder::new(body).read_to_end(&mut out).is_ok(),
+            BodyCodec::Deflate => {
+                flate2::read::ZlibDecoder::new(body).read_to_end(&mut out).is_ok()
+            }
+        };
+        ok.then_some(out)
+    }
+
+    /// Recompress `body` for relay upstream so the provider receives a body that
+    /// still matches its declared `Content-Encoding`.
+    fn encode(self, body: &[u8]) -> std::io::Result<Vec<u8>> {
+        use std::io::Write as _;
+        match self {
+            BodyCodec::Gzip => {
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(body)?;
+                enc.finish()
+            }
+            BodyCodec::Deflate => {
+                let mut enc =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(body)?;
+                enc.finish()
+            }
+        }
+    }
+}
+
 /// Apply the request-path secret-shielding stage to an inference request body
 /// before relay: M1 known-value tokenization, the M3 pattern/entropy backstop
 /// for undeclared secrets, and the `strict`-mode fail-closed gate on unscannable
@@ -1939,18 +2007,131 @@ enum OutboundShieldResult {
 /// [`OutboundShieldResult::Blocked`] when `strict` mode refuses an unscannable
 /// body. When no runtime is configured or the body is not an inference endpoint,
 /// the original bytes are forwarded unchanged.
+///
+/// `content_encoding` is the request's `Content-Encoding` header value, if any.
+/// When it names a codec we can round-trip (`gzip`/`deflate`), the body is
+/// decompressed, the existing tokenization runs over the plaintext, and the
+/// result is re-compressed before relay so the provider still receives a validly
+/// encoded body — now with secrets tokenized. If decompression fails, in `strict`
+/// mode the request is blocked (fail-closed on an unscannable-after-decompress
+/// body); in `on` mode it falls back to scanning the raw (compressed) bytes
+/// as-is (best-effort) and is forwarded unchanged. An unknown/identity/compound
+/// encoding is always scanned as-is.
 fn shield_outbound_request_body(
     context: &MitmProxyContext,
     inference_endpoint: bool,
     session_id: &str,
     body: &[u8],
+    content_encoding: Option<&str>,
 ) -> OutboundShieldResult {
     let Some(runtime) = context.request_shield_runtime.as_ref().filter(|_| inference_endpoint)
     else {
         return OutboundShieldResult::Forward(body.to_vec());
     };
 
-    match runtime.shield_outbound(body) {
+    // Compound/gzip limitation handling (M5): if the body carries a codec we can
+    // round-trip, decompress it so the scan sees plaintext, then re-compress the
+    // shielded bytes for relay. Decompression failure is treated like any other
+    // unscannable body: strict blocks, `on` falls back to scanning as-is.
+    if let Some(codec) = BodyCodec::from_header(content_encoding) {
+        match codec.decode(body) {
+            Some(plaintext) => {
+                return shield_decoded_then_reencode(
+                    context, runtime, session_id, &plaintext, codec,
+                );
+            }
+            None => {
+                if runtime.mode() == SecretShieldMode::Strict {
+                    let reason = format!(
+                        "outbound inference body declared Content-Encoding: {} but could not be \
+                         decompressed for scanning; blocked in strict mode to avoid leaking an \
+                         unscanned secret",
+                        content_encoding.unwrap_or("").trim()
+                    );
+                    if let Some(tx) = context.event_tx.as_ref() {
+                        let _ = crate::notification_socket::send_shielding_event(
+                            tx,
+                            crate::request_shield::secret_leak_blocked_notification(
+                                session_id, &reason,
+                            ),
+                        );
+                    }
+                    return OutboundShieldResult::Blocked(reason);
+                }
+                // `on` mode: fall through and scan the compressed bytes as-is
+                // (best-effort). The JSON parse will fail and the runtime forwards
+                // the body unchanged, flagged degraded.
+            }
+        }
+    }
+
+    emit_shield_decision(context, session_id, runtime.shield_outbound(body))
+}
+
+/// Run the shielding scan over an already-decompressed body, then re-compress the
+/// shielded plaintext with `codec` so the provider receives a valid encoded body
+/// carrying the tokenized secrets. A strict-mode block on the plaintext
+/// propagates; a re-compression failure falls back to forwarding the original
+/// (now plaintext-shielded) bytes uncompressed is NOT done — instead we block in
+/// strict and forward the compressed-shielded bytes in `on` (re-encode never
+/// fails in practice for in-memory writers).
+fn shield_decoded_then_reencode(
+    context: &MitmProxyContext,
+    runtime: &crate::request_shield::RequestShieldRuntime,
+    session_id: &str,
+    plaintext: &[u8],
+    codec: BodyCodec,
+) -> OutboundShieldResult {
+    match emit_shield_decision(context, session_id, runtime.shield_outbound(plaintext)) {
+        OutboundShieldResult::Blocked(reason) => OutboundShieldResult::Blocked(reason),
+        OutboundShieldResult::Forward(shielded_plaintext) => {
+            match codec.encode(&shielded_plaintext) {
+                Ok(recompressed) => {
+                    tracing::debug!(
+                        ?codec,
+                        "secret-shielding: decompressed, scanned, and re-compressed outbound body"
+                    );
+                    OutboundShieldResult::Forward(recompressed)
+                }
+                Err(err) => {
+                    // Re-compression of in-memory bytes effectively never fails; if it
+                    // somehow does, fail closed in strict mode and otherwise forward
+                    // the shielded plaintext uncompressed (still no raw secret leaves;
+                    // the provider may reject the now-mislabeled encoding, which is a
+                    // visible error rather than a silent secret leak).
+                    tracing::warn!(%err, ?codec, "secret-shielding: re-compression failed");
+                    if runtime.mode() == SecretShieldMode::Strict {
+                        let reason =
+                            "outbound inference body could not be re-compressed after shielding; \
+                         blocked in strict mode"
+                                .to_string();
+                        if let Some(tx) = context.event_tx.as_ref() {
+                            let _ = crate::notification_socket::send_shielding_event(
+                                tx,
+                                crate::request_shield::secret_leak_blocked_notification(
+                                    session_id, &reason,
+                                ),
+                            );
+                        }
+                        OutboundShieldResult::Blocked(reason)
+                    } else {
+                        OutboundShieldResult::Forward(shielded_plaintext)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Emit the shielding observability events for a [`ShieldDecision`] and translate
+/// it into an [`OutboundShieldResult`]. Shared by the plain and the
+/// decompress-then-rescan request paths.
+fn emit_shield_decision(
+    context: &MitmProxyContext,
+    session_id: &str,
+    decision: ShieldDecision,
+) -> OutboundShieldResult {
+    match decision {
         ShieldDecision::Blocked { reason } => {
             tracing::warn!(
                 %reason,
@@ -3199,5 +3380,153 @@ data: [DONE]
             url.as_str(),
             "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
         );
+    }
+
+    // ---- M5 follow-up: gzip/deflate Content-Encoding handling -----------------
+
+    /// `BodyCodec::from_header` classifies only the round-trippable single-step
+    /// codecs; identity / unknown / compound encodings are scanned as-is.
+    #[test]
+    fn body_codec_classifies_content_encoding() {
+        assert_eq!(BodyCodec::from_header(Some("gzip")), Some(BodyCodec::Gzip));
+        assert_eq!(BodyCodec::from_header(Some("GZIP")), Some(BodyCodec::Gzip));
+        assert_eq!(
+            BodyCodec::from_header(Some(" x-gzip ")),
+            Some(BodyCodec::Gzip)
+        );
+        assert_eq!(
+            BodyCodec::from_header(Some("deflate")),
+            Some(BodyCodec::Deflate)
+        );
+        assert_eq!(BodyCodec::from_header(Some("identity")), None);
+        assert_eq!(BodyCodec::from_header(Some("br")), None);
+        // Compound list: not round-trippable, scan as-is.
+        assert_eq!(BodyCodec::from_header(Some("gzip, br")), None);
+        assert_eq!(BodyCodec::from_header(Some("")), None);
+        assert_eq!(BodyCodec::from_header(None), None);
+    }
+
+    /// gzip and deflate encode→decode round-trips losslessly.
+    #[test]
+    fn body_codec_encode_decode_round_trip() {
+        let payload = br#"{"messages":[{"role":"user","content":"hello world payload"}]}"#;
+        for codec in [BodyCodec::Gzip, BodyCodec::Deflate] {
+            let encoded = codec.encode(payload).unwrap();
+            assert_ne!(
+                encoded.as_slice(),
+                payload.as_slice(),
+                "{codec:?}: not compressed"
+            );
+            let decoded = codec.decode(&encoded).unwrap();
+            assert_eq!(decoded, payload, "{codec:?}: round-trip mismatch");
+        }
+        // Corrupt stream fails to decode (so strict can fail closed).
+        assert!(BodyCodec::Gzip.decode(b"\x00\x01not a gzip stream").is_none());
+    }
+
+    fn shield_context_with_runtime(
+        runtime: crate::request_shield::RequestShieldRuntime,
+    ) -> MitmProxyContext {
+        MitmProxyContext {
+            routes: Arc::new(HashMap::new()),
+            http_client: reqwest::Client::new(),
+            capture_tx: None,
+            event_tx: None,
+            request_shield_runtime: Some(Arc::new(runtime)),
+            response_rehydrator: None,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            expected_tools: Arc::new(Mutex::new(HashMap::new())),
+            completed_tools: Arc::new(Mutex::new(HashSet::new())),
+            plaintext_recorder: None,
+        }
+    }
+
+    fn runtime_with_secret(
+        mode: SecretShieldMode,
+        secret: &str,
+    ) -> crate::request_shield::RequestShieldRuntime {
+        use crate::secret_shielding::ResolvedSecrets;
+        use ah_config_types::secret_shielding::{SecretShieldingConfig, SecretSource};
+        let config = SecretShieldingConfig {
+            mode: Some(mode),
+            patterns: Some(false),
+            secrets: vec![SecretSource {
+                values: vec![secret.to_string()],
+                min_length: Some(4),
+                ..Default::default()
+            }],
+        };
+        crate::request_shield::RequestShieldRuntime::from_resolved(&ResolvedSecrets::resolve(
+            &config,
+        ))
+    }
+
+    /// M5 follow-up: a gzip `Content-Encoding` request body with an embedded known
+    /// secret is decompressed, tokenized, and re-compressed before relay. The
+    /// relayed (decompressed-and-rescanned) upstream body contains the placeholder
+    /// and NOT the raw secret or a fragment of it.
+    #[test]
+    fn gzip_request_body_secret_is_tokenized_and_recompressed() {
+        let secret = "supersecret-db-password-1234";
+        let runtime = runtime_with_secret(SecretShieldMode::On, secret);
+        let context = shield_context_with_runtime(runtime);
+
+        // The plaintext request body the agent would send, gzip-compressed (as a
+        // model/tool emitting a compressed payload would).
+        let plaintext =
+            format!(r#"{{"messages":[{{"role":"user","content":"connect with {secret}"}}]}}"#);
+        let gzipped = BodyCodec::Gzip.encode(plaintext.as_bytes()).unwrap();
+        // Sanity: the raw secret bytes are NOT literally present in the compressed
+        // stream (so a naive scan-as-is would miss them).
+        assert!(
+            !gzipped.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "secret bytes unexpectedly literal in the gzip stream"
+        );
+
+        let result =
+            shield_outbound_request_body(&context, true, "api.test.local", &gzipped, Some("gzip"));
+        let relayed = match result {
+            OutboundShieldResult::Forward(bytes) => bytes,
+            OutboundShieldResult::Blocked(reason) => panic!("unexpected block: {reason}"),
+        };
+
+        // The relayed body is still gzip (valid for the upstream's declared
+        // Content-Encoding) and decompresses to a body holding the placeholder and
+        // never the raw secret or a fragment of it.
+        let decompressed =
+            BodyCodec::Gzip.decode(&relayed).expect("relayed body must still be valid gzip");
+        let text = String::from_utf8(decompressed).unwrap();
+        assert!(
+            !text.contains(secret),
+            "raw secret leaked into the relayed (decompressed) body: {text}"
+        );
+        assert!(
+            !text.contains("supersecretpw") && !text.contains("password-1234"),
+            "secret fragment leaked: {text}"
+        );
+        assert!(
+            text.contains("[AH_TKN_"),
+            "placeholder missing from the relayed (decompressed) body: {text}"
+        );
+    }
+
+    /// M5 follow-up: in strict mode, a body that declares `Content-Encoding: gzip`
+    /// but is NOT actually decompressible is blocked (fail-closed on an
+    /// unscannable-after-decompress body) rather than relayed.
+    #[test]
+    fn strict_gzip_undecompressible_body_is_blocked() {
+        let runtime = runtime_with_secret(SecretShieldMode::Strict, "a-declared-secret");
+        let context = shield_context_with_runtime(runtime);
+        let bogus = b"\x00\x01 this is not a valid gzip stream at all";
+        match shield_outbound_request_body(&context, true, "api.test.local", bogus, Some("gzip")) {
+            OutboundShieldResult::Blocked(reason) => {
+                assert!(!reason.is_empty());
+                assert!(!reason.contains("declared-secret"));
+            }
+            OutboundShieldResult::Forward(_) => {
+                panic!("strict mode must block an undecompressible gzip body");
+            }
+        }
     }
 }

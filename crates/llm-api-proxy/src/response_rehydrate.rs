@@ -235,43 +235,45 @@ impl<'a> StreamingRehydrator<'a> {
         };
         self.pending.extend_from_slice(chunk);
 
-        // Apply every *complete* placeholder match found in the buffer (a fully
-        // matched fixed-length token will never grow, so it is always safe to
-        // rehydrate), and emit the non-placeholder bytes between matches — but
-        // hold back a carry tail of `TOKEN_LEN - 1` bytes at the very end,
-        // because those could be the prefix of a token that completes in the next
-        // chunk.
-        let keep = TOKEN_LEN.saturating_sub(1);
-        let safe_len = self.pending.len().saturating_sub(keep);
-
+        // Process every *complete* placeholder match in the buffer. A fully
+        // matched fixed-length token will never grow, and the live map is stable
+        // for the duration of a response stream (all request-minted placeholders
+        // already exist), so a complete token is final NOW: it is either restored
+        // from the map or it is an unmintable (model-fabricated/mangled) fragment
+        // that can never become restorable later. We therefore handle each
+        // complete token immediately — emit the restored value or the verbatim
+        // fragment, count it exactly once, and advance past it — so it is never
+        // re-scanned. Only a trailing *partial* prefix (the last `TOKEN_LEN - 1`
+        // bytes after the last complete token) is carried back, because that
+        // alone could be the start of a placeholder that completes next chunk.
         let guard = map.lock().unwrap();
         let mut out: Vec<u8> = Vec::new();
         let mut cursor = 0usize;
         for m in token_regex().find_iter(&self.pending) {
+            out.extend_from_slice(&self.pending[cursor..m.start()]);
             let token = std::str::from_utf8(&self.pending[m.start()..m.end()]).unwrap();
             match guard.value_for(token) {
                 Some(value) => {
-                    out.extend_from_slice(&self.pending[cursor..m.start()]);
                     out.extend_from_slice(value.as_bytes());
-                    cursor = m.end();
                     *self.counts.entry(token.to_string()).or_insert(0) += 1;
                 }
                 None => {
-                    // Unmintable token-shaped fragment: counted, left verbatim
-                    // (it stays in the non-placeholder span and is emitted below).
+                    // Unmintable token-shaped fragment: forward verbatim and count
+                    // once for the unrestored-fragment metric.
+                    out.extend_from_slice(&self.pending[m.start()..m.end()]);
                     self.unrestored += 1;
                 }
             }
+            cursor = m.end();
         }
         drop(guard);
-        // Emit raw (non-placeholder) bytes only up to the safe cut point; retain
-        // the tail (and anything after `cursor` past it) for the next chunk so a
-        // straddling placeholder can still complete.
-        let emit_upto = safe_len.max(cursor);
-        if cursor < emit_upto {
-            out.extend_from_slice(&self.pending[cursor..emit_upto]);
-            cursor = emit_upto;
-        }
+        // Carry back only a trailing partial-token prefix from the bytes after the
+        // last complete token; emit everything before it.
+        let keep = TOKEN_LEN.saturating_sub(1);
+        let rest_len = self.pending.len() - cursor;
+        let emit_extra = rest_len.saturating_sub(keep);
+        out.extend_from_slice(&self.pending[cursor..cursor + emit_extra]);
+        cursor += emit_extra;
         self.pending.drain(..cursor);
         out
     }
@@ -551,6 +553,57 @@ mod tests {
             outcome.unrestored_fragments(),
             1,
             "the fabricated token must be counted as unrestored"
+        );
+    }
+
+    /// M5 streaming metric regression: an unmintable token-shaped fragment that
+    /// arrives split across SSE chunk boundaries (so part of it lands in the
+    /// streaming rehydrator's retained carry tail and is re-scanned on the next
+    /// `push`) must be counted EXACTLY ONCE across the whole stream — not once per
+    /// `push` that re-scans the retained tail. Restoration correctness is
+    /// unchanged: the fragment is still forwarded verbatim.
+    #[test]
+    fn streaming_unrestored_fragment_counted_once_across_chunks() {
+        let secret = "supersecret-db-password-1234";
+        let resolved = resolved_with_values(&[secret]);
+        let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
+        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+
+        // A token-shaped fragment we never minted (no live-map entry), placed at
+        // the END of the stream so it spends multiple `push` calls sitting in the
+        // carry tail before `finish` drains it. A naive scanner that re-counted the
+        // retained tail on every `push` would report this fragment 2+ times.
+        let fabricated = "[AH_TKN_ffffffffffff]";
+        assert_ne!(&token, fabricated);
+        // Real token first (restored early), then a long run of prose, then the
+        // fabricated fragment last so its bytes linger in the tail.
+        let full = format!("start {token} middle.......................... end {fabricated}");
+
+        // Feed the stream one byte at a time: the worst case for re-scanning the
+        // retained tail, since the fabricated token sits fully matched in the tail
+        // for many consecutive `push` calls (each adding one byte) before EOF.
+        let mut stream = rehydrator.stream();
+        let mut emitted = Vec::new();
+        for b in full.as_bytes() {
+            emitted.extend_from_slice(&stream.push(&[*b]));
+        }
+        let (tail, outcome) = stream.finish();
+        emitted.extend_from_slice(&tail);
+
+        let restored = String::from_utf8(emitted).unwrap();
+        // Correctness: the real token restored, the fabricated one forwarded
+        // verbatim, framing intact.
+        assert_eq!(restored, full.replace(&token, secret));
+        assert!(
+            restored.contains(fabricated),
+            "fabricated fragment must survive verbatim: {restored}"
+        );
+        assert_eq!(outcome.total_occurrences(), 1, "one real restoration");
+        // The metric: counted exactly once, NOT once per re-scan of the tail.
+        assert_eq!(
+            outcome.unrestored_fragments(),
+            1,
+            "unmintable fragment in the carry tail must be counted exactly once"
         );
     }
 }

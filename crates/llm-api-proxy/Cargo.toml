@@ -40,8 +40,13 @@ clap = { version = "4.0", features = ["derive"] }
 
 # Configuration
 config = "0.15"
+# gzip/deflate Content-Encoding handling on the outbound request body (M5).
+flate2 = "1"
 futures = "0.3"
 h2 = "0.4"
+# Hex encoding of known values (encoding-aware matching, M5) and outbound body
+# decode/encode helpers.
+hex = { workspace = true }
 http = "1"
 hyper = "1.0"
 rcgen = { workspace = true, features = ["x509-parser"] }

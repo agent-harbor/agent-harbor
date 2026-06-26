@@ -1049,6 +1049,56 @@ mod tests {
         }
     }
 
+    /// M5 follow-up (encoding-aware matching — hex): a known secret that appears
+    /// in the outbound body **lowercase- or uppercase-hex-encoded** is tokenized
+    /// to the SAME placeholder as the raw value and round-trips back to the raw
+    /// secret. Keys, hashes, and binary key material are routinely re-emitted
+    /// hex-encoded, so the shield must catch both hex cases.
+    #[test]
+    fn test_hex_encoding_aware_known_value_matching() {
+        use crate::response_rehydrate::ResponseRehydrator;
+
+        let secret = "supersecret-db-password-1234";
+        let resolved = resolved_with_values(&[secret]);
+        let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
+        let shielder = RequestShielder::from_resolved(&resolved);
+
+        let hex_lower = hex::encode(secret.as_bytes());
+        let hex_upper = hex::encode_upper(secret.as_bytes());
+        assert_ne!(hex_lower, hex_upper);
+        assert_ne!(hex_lower, secret);
+
+        for (label, encoded) in [
+            ("hex-lower", hex_lower.as_str()),
+            ("hex-upper", hex_upper.as_str()),
+        ] {
+            let mut body =
+                serde_json::json!({ "messages": [ { "content": format!("k={encoded}") } ] });
+            let outcome = shielder.shield_json(&mut body);
+            let serialized = serde_json::to_string(&body).unwrap();
+            assert!(
+                !serialized.contains(encoded),
+                "{label}: hex-encoded secret leaked: {serialized}"
+            );
+            let content = body["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(
+                content,
+                format!("k={token}"),
+                "{label}: hex value not tokenized to the raw value's placeholder"
+            );
+            assert_eq!(outcome.total_occurrences(), 1, "{label}: occurrence count");
+
+            // Round-trip: the placeholder rehydrates to the RAW secret.
+            let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+            let (restored, _) = rehydrator.rehydrate_bytes(format!("got {token}").as_bytes());
+            assert_eq!(
+                String::from_utf8(restored).unwrap(),
+                format!("got {secret}"),
+                "{label}: round-trip did not recover the raw secret"
+            );
+        }
+    }
+
     /// M5 (prompt-cache stability): stable tokenization keeps the cacheable
     /// request prefix BYTE-IDENTICAL across turns. The same secret always maps to
     /// the same placeholder, so a request prefix that is unchanged between turns

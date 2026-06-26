@@ -389,6 +389,7 @@ fn url_encoded_variant(value: &str) -> Option<String> {
 /// SAME placeholder so the secret round-trips regardless of encoding (M5):
 ///
 /// - standard base64 and base64url (no padding) of the raw bytes,
+/// - lowercase and uppercase hex of the raw bytes (common for keys/hashes),
 /// - URL/percent-encoding,
 /// - JSON-escaped form (relevant for PEM/newline/quote-bearing values),
 /// - a single-line (whitespace-stripped) form for line-wrapped PEM-like
@@ -408,13 +409,23 @@ pub fn encoded_variants(value: &str) -> Vec<String> {
         }
     };
 
-    // base64 variants only for values long enough that their encoding is not
-    // generic noise.
+    // base64 / hex variants only for values long enough that their encoding is
+    // not generic noise.
     if value.len() >= DEFAULT_MIN_LENGTH {
         let std_b64 = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
         push(std_b64);
         let url_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes());
         push(url_b64);
+
+        // Lowercase and uppercase hex encodings of the raw bytes. Keys, hashes,
+        // and binary key material are commonly re-emitted hex-encoded (a model
+        // writing a checksum, a token in a hex column, etc.), so register both
+        // cases mapping to the same placeholder. Gated on the same length floor
+        // as base64 so short values do not spray over-generic hex patterns.
+        let hex_lower = hex::encode(value.as_bytes());
+        push(hex_lower);
+        let hex_upper = hex::encode_upper(value.as_bytes());
+        push(hex_upper);
 
         if let Some(url) = url_encoded_variant(value) {
             push(url);

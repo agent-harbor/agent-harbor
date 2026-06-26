@@ -3727,6 +3727,18 @@ test-mitm-cursor mode="ah":
 test-mitm-gemini mode="ah":
     just test-mitm-agent gemini "{{mode}}"
 
+# Manual Outbound Secret Shielding placeholder-format bake-off (needs a live model).
+# Compares candidate placeholder formats (neutral [AH_TKN_<hex>] vs typed vs
+# Unicode-delimited) for safety-filter refusal rate and placeholder-mangling
+# (unrestored-fragment) rate against a real model. NOT run in CI; it is
+# #[ignore]d and only does real work when AH_SHIELD_BAKEOFF_MODEL_URL is set.
+# Usage:
+#   AH_SHIELD_BAKEOFF_MODEL_URL=http://127.0.0.1:8000/v1/chat/completions \
+#     AH_SHIELD_BAKEOFF_MODEL=my-model AH_SHIELD_BAKEOFF_API_KEY=sk-... \
+#     just test-shield-bakeoff
+test-shield-bakeoff:
+    cargo test -p llm-api-proxy --test shield_placeholder_bakeoff -- --ignored --nocapture
+
 # Manual no-cost third-party agent credential reload probe.
 # Usage: just probe-agent-credential-reload codex
 #        just probe-agent-credential-reload codex 120 --auth-scenario chatgpt-subscription
