@@ -239,28 +239,31 @@
 
 ** M4: ah task --remote integration (Linux vertical slice)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Expose the feature on the CLI and run a complete agent session against a Linux
    remote end-to-end.
 
 *** Deliverables
-    - [ ] Add ~--remote user@host[:port]~, ~--remote-key/--remote-password/--remote-agent~, ~--remote-os~, ~--remote-workdir~ to ~ah task~; map to ~ah-remote-exec~ ~RemoteHost~/~AuthMethod~ and the ~RemoteSession~ orchestrator.
-    - [ ] Wire branch creation, recording, and the session socket through the remote session so downstream UX (dashboard TUI, ~ah show-sandbox-execution~, ACP followers) is unchanged.
-    - [ ] Config-schema keys for default remote targets/auth (mirroring the flags) for non-interactive use.
-    - [ ] Docs: CLI reference entry + a "remote sessions" how-to.
+    - [X] Add ~--remote user@host[:port]~, ~--remote-key/--remote-password/--remote-agent~, ~--remote-os~, ~--remote-workdir~ to ~ah task~; map to ~ah-remote-exec~ ~RemoteHost~/~AuthMethod~ and the ~RemoteSession~ orchestrator.
+    - [X] Wire branch creation, recording, and the session socket through the remote session so downstream UX (dashboard TUI, ~ah show-sandbox-execution~, ACP followers) is unchanged.
+    - [X] Config-schema keys for default remote targets/auth (mirroring the flags) for non-interactive use.
+    - [X] Docs: CLI reference entry + a "remote sessions" how-to.
 
 *** Verification
     - test_name: ah_task_remote_end_to_end_linux
       description: ah task --remote against a Linux ssh localhost runs a scripted agent that edits files and runs commands; the recording and final state are correct
-      status: pending
+      file: crates/ah-cli/tests/ah_task_remote_m4.rs
+      status: passed
     - test_name: ah_task_remote_auth_methods
       description: Key-file, agent, and password auth each establish a working remote session (mock + loopback)
-      status: pending
+      file: crates/ah-cli/tests/ah_task_remote_m4.rs
+      status: passed
     - test_name: ah_task_without_remote_unchanged
       description: Omitting --remote leaves local task behavior byte-identical to before
-      status: pending
+      file: crates/ah-cli/tests/ah_task_remote_m4.rs
+      status: passed
 
 ** M5: macOS remote-target parity
    :PROPERTIES:

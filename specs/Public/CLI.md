@@ -314,6 +314,52 @@ Local task creation preserves the existing repository/task-file workflow.
 Direct `ah task create --remote-server <URL>` submission to `POST /api/v1/tasks`
 is planned, but is not wired in M18.
 
+#### ah task --remote (SSH Remote Sessions)
+
+```text
+ah task --remote <user@host[:port]> \
+        [--remote-key <PATH> | --remote-password | --remote-agent] \
+        [--remote-os <linux|macos|windows>] \
+        [--remote-workdir <PATH>] \
+        --agent <AGENT> --prompt "<TASK>"
+```
+
+`--remote` runs the agent **locally** while its filesystem operations and
+launched commands execute on a **remote** host reached over SSH. The remote host
+is the source of truth for both files and process execution; the local machine
+contributes only the agent process and the two interpose shims. Absent
+`--remote`, `ah task` behaves exactly as before (local execution).
+
+| Flag                       | Meaning                                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------------- |
+| `--remote <user@host[:port]>` | Remote SSH target. Switches the session into remote mode. Port defaults to 22.            |
+| `--remote-key <PATH>`      | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                   |
+| `--remote-password`        | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).     |
+| `--remote-agent`           | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                       |
+| `--remote-os <OS>`         | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                               |
+| `--remote-workdir <PATH>`  | Remote working directory to root the AgentFS session in.                                        |
+
+Auth precedence: an explicit auth flag wins; otherwise the `[remote]` config
+default; otherwise a key file if one is available; otherwise the SSH agent.
+
+Config-schema defaults (mirroring the flags) live under `[remote]` for
+non-interactive use:
+
+```toml
+[remote]
+target = "user@host:22"   # default --remote
+key = "~/.ssh/id_ed25519"  # default --remote-key
+auth = "key"               # key | password | agent
+os = "linux"               # default --remote-os
+workdir = "/home/user/work" # default --remote-workdir
+```
+
+Everything downstream of launch — branch creation, recording (`.ahr`), the
+session socket, the dashboard TUI, `ah show-sandbox-execution`, and ACP followers
+— is unchanged. See the how-to in
+[`docs/guides/remote-sessions.md`](../../docs/guides/remote-sessions.md) and the
+design in [`SSH-Remote-Sessions.md`](SSH-Remote-Sessions.md).
+
 #### ah task get/sessions
 
 ```text

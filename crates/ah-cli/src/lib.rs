@@ -46,6 +46,7 @@ pub mod plan;
 pub mod predictive_echo;
 pub(crate) mod provider_discovery;
 pub mod record_snapshot_cmd;
+pub mod remote;
 pub mod repo;
 pub mod research_cmd;
 pub mod rest_branch_cmd;

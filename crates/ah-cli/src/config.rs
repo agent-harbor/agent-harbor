@@ -100,6 +100,30 @@ pub struct Config {
     /// agent prompts, skill files, agent system prompts, and workflow commands.
     #[serde(rename = "ah-lib")]
     pub ah_lib_config: Option<AhLibConfig>,
+
+    /// Default SSH remote-session target/auth for `ah task --remote`.
+    ///
+    /// Mirrors the `--remote*` flags for non-interactive use. See
+    /// `specs/Public/SSH-Remote-Sessions.md`.
+    pub remote: Option<RemoteConfig>,
+}
+
+/// Default remote-session configuration for `ah task --remote`.
+///
+/// Each field mirrors a CLI flag; the flag takes precedence when both are set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RemoteConfig {
+    /// Default remote target `user@host[:port]` (mirrors `--remote`).
+    pub target: Option<String>,
+    /// Default SSH key-file path (mirrors `--remote-key`).
+    pub key: Option<String>,
+    /// Default auth method: `key`, `password`, or `agent`.
+    pub auth: Option<String>,
+    /// Default remote OS: `linux`, `macos`, or `windows` (mirrors `--remote-os`).
+    pub os: Option<String>,
+    /// Default remote working directory (mirrors `--remote-workdir`).
+    pub workdir: Option<String>,
 }
 
 /// Configuration for the ah-lib standard library paths.
@@ -450,6 +474,7 @@ mod tests {
             rendezvous: None,
             starting_point: None,
             ah_lib_config: None,
+            remote: None,
         };
 
         // Test subsystem access methods

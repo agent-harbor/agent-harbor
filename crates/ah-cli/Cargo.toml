@@ -236,6 +236,10 @@ ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-recorder = { workspace = true }
+# SSH-Remote-Sessions (`ah task --remote`): SSH transport + remote-session
+# orchestrator (M4).
+ah-remote-exec = { workspace = true }
+ah-remote-session = { workspace = true }
 ah-repo = { workspace = true }
 ah-repo-providers = { workspace = true }
 ah-rest-api-contract = { workspace = true }
@@ -354,6 +358,11 @@ x509-parser = "0.16"
 
 [dev-dependencies]
 ah-credentials-tests = { path = "../ah-credentials-tests" }
+# SSH-Remote-Sessions M4 e2e: the local sshd loopback fixture
+# (`ah_remote_exec::test_support::LocalSshd`) and the deployable daemon binary
+# (`ah-remote-session-daemon`, located in target/ at test time).
+ah-remote-exec = { workspace = true, features = ["test-support"] }
+ah-remote-session-daemon = { workspace = true }
 ah-scenario-format = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"

@@ -1,0 +1,529 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah task --remote` resolution and wiring (SSH-Remote-Sessions M4).
+//!
+//! This module turns the `--remote*` CLI flags (and the matching config-schema
+//! keys) into an [`ah_remote_exec::RemoteHost`] + [`ah_remote_exec::AuthMethod`]
+//! and an [`ah_remote_session::RemoteSessionConfig`], opens the
+//! [`RemoteSession`](ah_remote_session::RemoteSession) orchestrator built in M1,
+//! and produces the environment-variable set that points the locally-launched
+//! agent's two interpose shims at the *forwarded* daemon sockets:
+//!
+//! - the AgentFS interpose shim runs FD-less (`AGENTFS_INTERPOSE_REMOTE=1`)
+//!   against the forwarded FS socket (M2), and
+//! - the command-trace passthrough recorder is routed to the forwarded
+//!   command-exec socket (`AH_REMOTE_COMMAND_EXEC_SOCKET`, the M3 selection hook
+//!   in `ah-tui/src/record.rs`).
+//!
+//! The env vars are attached to the launch parameters, which the agent executor
+//! sets on the spawned agent process (`ah agent record …`), so the whole
+//! downstream UX (branch creation, recording, the session socket, followers)
+//! flows through unchanged — only the *source* of the files and the PTY moves to
+//! the remote host.
+//!
+//! @spec specs/Public/SSH-Remote-Sessions.md §3, §4.1, §4.5, §4.6
+
+use std::path::PathBuf;
+
+use ah_domain_types::OperatingSystem;
+use ah_remote_exec::{AuthMethod, RemoteHost, SshConfig};
+use anyhow::{Context, Result, bail};
+
+/// CLI flags for `ah task --remote`.
+///
+/// Flattened into [`crate::task::TaskCreateArgs`]. Absent `--remote`, every
+/// field is `None`/`false` and the task runs locally exactly as before.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct RemoteTaskArgs {
+    /// Run the session against a remote host reached over SSH.
+    ///
+    /// Value form: `user@host[:port]`. When set, the agent runs locally but its
+    /// filesystem operations and launched commands execute on the remote host.
+    #[arg(long = "remote", value_name = "USER@HOST[:PORT]")]
+    pub remote: Option<String>,
+
+    /// SSH private key file for `--remote` authentication.
+    #[arg(long = "remote-key", value_name = "PATH", group = "remote_auth")]
+    pub remote_key: Option<PathBuf>,
+
+    /// Use password authentication (via `sshpass`) for `--remote`.
+    ///
+    /// The password is read from the `AH_REMOTE_PASSWORD` environment variable
+    /// so it never appears in the process argv or shell history.
+    #[arg(long = "remote-password", group = "remote_auth")]
+    pub remote_password: bool,
+
+    /// Use the running SSH agent (`SSH_AUTH_SOCK`) for `--remote`.
+    #[arg(long = "remote-agent", group = "remote_auth")]
+    pub remote_agent: bool,
+
+    /// Operating system of the remote host (optional hint; probed otherwise).
+    #[arg(long = "remote-os", value_enum, value_name = "linux|macos|windows")]
+    pub remote_os: Option<OperatingSystem>,
+
+    /// Remote working directory to root the AgentFS session in.
+    #[arg(long = "remote-workdir", value_name = "PATH")]
+    pub remote_workdir: Option<PathBuf>,
+}
+
+/// A fully-resolved remote target: the host/auth to connect with plus the
+/// optional remote workdir. Produced by [`resolve_remote_target`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRemoteTarget {
+    /// The SSH host (username, host, port, auth, os).
+    pub host: RemoteHost,
+    /// Optional remote working directory (`--remote-workdir`).
+    pub workdir: Option<PathBuf>,
+}
+
+/// Default config-schema values for a remote target (mirrors the flags), used
+/// for non-interactive runs. Populated from the `[remote]` config table.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteConfigDefaults {
+    /// Default `user@host[:port]`.
+    pub target: Option<String>,
+    /// Default key-file path.
+    pub key: Option<PathBuf>,
+    /// Default auth method name: `key` / `password` / `agent`.
+    pub auth: Option<String>,
+    /// Default remote OS.
+    pub os: Option<OperatingSystem>,
+    /// Default remote workdir.
+    pub workdir: Option<PathBuf>,
+}
+
+impl RemoteConfigDefaults {
+    /// Extract remote defaults from the merged config JSON (`[remote]` table).
+    ///
+    /// Recognized keys (all optional):
+    /// - `remote.target` — default `user@host[:port]`
+    /// - `remote.key` — default key-file path
+    /// - `remote.auth` — `key` | `password` | `agent`
+    /// - `remote.os` — `linux` | `macos` | `windows`
+    /// - `remote.workdir` — default remote working directory
+    pub fn from_config_json(json: &serde_json::Value) -> Self {
+        let table = json.get("remote");
+        let get_str = |k: &str| -> Option<String> {
+            table.and_then(|t| t.get(k)).and_then(|v| v.as_str()).map(|s| s.to_string())
+        };
+        let os = get_str("os").and_then(|s| match s.to_ascii_lowercase().as_str() {
+            "linux" => Some(OperatingSystem::Linux),
+            "macos" => Some(OperatingSystem::Macos),
+            "windows" => Some(OperatingSystem::Windows),
+            _ => None,
+        });
+        Self {
+            target: get_str("target"),
+            key: get_str("key").map(PathBuf::from),
+            auth: get_str("auth"),
+            os,
+            workdir: get_str("workdir").map(PathBuf::from),
+        }
+    }
+}
+
+/// Parse a `user@host[:port]` connection spec into its parts.
+///
+/// Returns `(username, host, port)`. The port defaults to `None` (caller
+/// substitutes 22). Errors on a missing `user@` or an empty host.
+pub fn parse_connection_spec(spec: &str) -> Result<(String, String, Option<u16>)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        bail!("--remote target is empty; expected user@host[:port]");
+    }
+    let (user, rest) = spec.split_once('@').with_context(|| {
+        format!("--remote target '{spec}' must be of the form user@host[:port]")
+    })?;
+    if user.is_empty() {
+        bail!("--remote target '{spec}' has an empty username");
+    }
+    // IPv6 literals in brackets are out of scope for v1; split on the last ':'
+    // to allow a trailing port while leaving bare hosts untouched.
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            let port: u16 = p
+                .parse()
+                .with_context(|| format!("--remote target '{spec}' has an invalid port '{p}'"))?;
+            (h, Some(port))
+        }
+        _ => (rest, None),
+    };
+    if host.is_empty() {
+        bail!("--remote target '{spec}' has an empty host");
+    }
+    Ok((user.to_string(), host.to_string(), port))
+}
+
+/// Resolve the remote target from CLI flags layered over config defaults.
+///
+/// Returns `Ok(None)` when neither `--remote` nor a config default target is
+/// present (local task — unchanged behavior). Returns `Ok(Some(_))` with a fully
+/// built [`RemoteHost`] otherwise. The auth precedence is: explicit flag wins,
+/// then the config default, then key-file if a key path is available, otherwise
+/// the SSH agent.
+///
+/// `password` is read from `AH_REMOTE_PASSWORD` (never from argv).
+pub fn resolve_remote_target(
+    args: &RemoteTaskArgs,
+    defaults: &RemoteConfigDefaults,
+    password_from_env: Option<String>,
+) -> Result<Option<ResolvedRemoteTarget>> {
+    let target = args.remote.clone().or_else(|| defaults.target.clone());
+    let target = match target {
+        Some(t) => t,
+        None => return Ok(None),
+    };
+
+    let (username, host, port) = parse_connection_spec(&target)?;
+
+    let os = args.remote_os.or(defaults.os).unwrap_or(OperatingSystem::Linux);
+
+    // Resolve auth: explicit flags win, then config-default auth name, then a
+    // key-file (flag or config), else the agent.
+    let key = args.remote_key.clone().or_else(|| defaults.key.clone());
+    let auth = if args.remote_password {
+        let pw = password_from_env.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--remote-password requires the password in the AH_REMOTE_PASSWORD env var"
+            )
+        })?;
+        AuthMethod::password(pw)
+    } else if args.remote_agent {
+        AuthMethod::agent()
+    } else if let Some(key_path) = &key {
+        AuthMethod::key_file(key_path.clone())
+    } else {
+        // No explicit flag: fall back to the config-default auth name.
+        match defaults.auth.as_deref() {
+            Some("password") => {
+                let pw = password_from_env.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "remote auth=password requires the password in the AH_REMOTE_PASSWORD env var"
+                    )
+                })?;
+                AuthMethod::password(pw)
+            }
+            Some("agent") => AuthMethod::agent(),
+            Some("key") => {
+                let key_path = key.clone().ok_or_else(|| {
+                    anyhow::anyhow!("remote auth=key requires --remote-key or a config key path")
+                })?;
+                AuthMethod::key_file(key_path)
+            }
+            // Nothing specified at all → SSH agent (the safe interactive default).
+            _ => AuthMethod::agent(),
+        }
+    };
+
+    let remote_host = RemoteHost {
+        host,
+        port: port.unwrap_or(22),
+        username,
+        auth,
+        os,
+        tags: Vec::new(),
+    };
+
+    let workdir = args.remote_workdir.clone().or_else(|| defaults.workdir.clone());
+
+    Ok(Some(ResolvedRemoteTarget {
+        host: remote_host,
+        workdir,
+    }))
+}
+
+/// Build the [`SshConfig`] used for a remote task session.
+///
+/// ControlMaster is always on (the forwards ride it). Host-key checking is left
+/// at the secure default.
+pub fn ssh_config_for_remote() -> SshConfig {
+    SshConfig {
+        use_control_master: true,
+        ..SshConfig::default()
+    }
+}
+
+/// Compute the env-var overrides that point the locally-launched agent's two
+/// interpose shims at the forwarded remote daemon sockets.
+///
+/// * AgentFS FS shim → forwarded FS socket, FD-less remote mode (M2).
+/// * command-trace passthrough recorder → forwarded command-exec socket (M3).
+///
+/// `shim_path` is the local AgentFS interpose shim library; when `None` (shim
+/// not built) the `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` entry is omitted and the
+/// caller should treat the situation as an error for a remote session (the
+/// agent's file ops would otherwise hit the real local FS).
+pub fn remote_agent_env(
+    local_fs_socket: &std::path::Path,
+    local_command_exec_socket: &std::path::Path,
+    shim_path: Option<&std::path::Path>,
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+
+    if let Some(shim) = shim_path {
+        let preload_var = if cfg!(target_os = "macos") {
+            "DYLD_INSERT_LIBRARIES"
+        } else {
+            "LD_PRELOAD"
+        };
+        env.push((preload_var.to_string(), shim.to_string_lossy().into_owned()));
+    }
+
+    // FD-less remote AgentFS interpose against the forwarded FS socket.
+    env.push((
+        "AGENTFS_INTERPOSE_SOCKET".to_string(),
+        local_fs_socket.to_string_lossy().into_owned(),
+    ));
+    env.push(("AGENTFS_INTERPOSE_REMOTE".to_string(), "1".to_string()));
+    env.push(("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string()));
+
+    // M3 selection hook: route the passthrough recorder to the remote
+    // command-exec service.
+    env.push((
+        "AH_REMOTE_COMMAND_EXEC_SOCKET".to_string(),
+        local_command_exec_socket.to_string_lossy().into_owned(),
+    ));
+
+    env
+}
+
+/// Locate the deployable `ah-remote-session-daemon` binary in the cargo target
+/// directory (next to the running `ah` binary, or under `target/{debug,release}`).
+///
+/// Honors `AH_REMOTE_SESSION_DAEMON_BIN` for an explicit override (used by tests
+/// and packaged installs).
+pub fn find_remote_session_daemon() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("AH_REMOTE_SESSION_DAEMON_BIN") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    const BIN: &str = "ah-remote-session-daemon";
+
+    // Sibling of the current executable (installed / `target/<profile>/ah`
+    // layout, and the `target/<profile>/deps/<test>` layout under nextest).
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1).take(3) {
+            let sibling = dir.join(BIN);
+            if sibling.exists() {
+                return Some(sibling);
+            }
+            // `…/deps/` → check the parent profile dir too.
+            if dir.file_name().is_some_and(|n| n == "deps") {
+                if let Some(profile_dir) = dir.parent() {
+                    let candidate = profile_dir.join(BIN);
+                    if candidate.exists() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit `CARGO_TARGET_DIR` (set by the test harness / some installs).
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
+        for profile in ["release", "debug"] {
+            let candidate = target_dir.join(profile).join(BIN);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_spec_user_host() {
+        let (u, h, p) = parse_connection_spec("alice@example.com").unwrap();
+        assert_eq!(u, "alice");
+        assert_eq!(h, "example.com");
+        assert_eq!(p, None);
+    }
+
+    #[test]
+    fn parse_spec_user_host_port() {
+        let (u, h, p) = parse_connection_spec("bob@10.0.0.5:2222").unwrap();
+        assert_eq!(u, "bob");
+        assert_eq!(h, "10.0.0.5");
+        assert_eq!(p, Some(2222));
+    }
+
+    #[test]
+    fn parse_spec_errors() {
+        assert!(parse_connection_spec("").is_err());
+        assert!(parse_connection_spec("nohost").is_err());
+        assert!(parse_connection_spec("@host").is_err());
+        assert!(parse_connection_spec("user@").is_err());
+    }
+
+    /// `ah_task_without_remote_unchanged` (Layer 1): with no `--remote` flag and
+    /// no config default target, the resolver returns `None`, so the task
+    /// launcher takes the unchanged local path (no remote env, no session).
+    ///
+    /// @tag ah-cli ssh-remote-sessions m4
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn resolve_returns_none_without_remote() {
+        let args = RemoteTaskArgs::default();
+        let defaults = RemoteConfigDefaults::default();
+        let resolved = resolve_remote_target(&args, &defaults, None).unwrap();
+        assert!(
+            resolved.is_none(),
+            "no --remote and no config default must yield a local (None) target"
+        );
+    }
+
+    /// Key-file auth maps to `AuthMethod::KeyFile` with the given path + port.
+    ///
+    /// @tag ah-cli ssh-remote-sessions m4
+    #[test]
+    fn resolve_key_file_auth() {
+        let args = RemoteTaskArgs {
+            remote: Some("alice@host.example:2200".into()),
+            remote_key: Some(PathBuf::from("/keys/id_ed25519")),
+            ..Default::default()
+        };
+        let r = resolve_remote_target(&args, &RemoteConfigDefaults::default(), None)
+            .unwrap()
+            .expect("remote target resolved");
+        assert_eq!(r.host.username, "alice");
+        assert_eq!(r.host.host, "host.example");
+        assert_eq!(r.host.port, 2200);
+        assert_eq!(
+            r.host.auth,
+            AuthMethod::key_file(PathBuf::from("/keys/id_ed25519"))
+        );
+    }
+
+    /// Agent auth maps to `AuthMethod::Agent`.
+    ///
+    /// @tag ah-cli ssh-remote-sessions m4
+    #[test]
+    fn resolve_agent_auth() {
+        let args = RemoteTaskArgs {
+            remote: Some("bob@h".into()),
+            remote_agent: true,
+            ..Default::default()
+        };
+        let r = resolve_remote_target(&args, &RemoteConfigDefaults::default(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.host.auth, AuthMethod::agent());
+        assert_eq!(r.host.port, 22, "default port when omitted");
+    }
+
+    /// Password auth pulls the secret from the env, never from argv.
+    ///
+    /// @tag ah-cli ssh-remote-sessions m4
+    #[test]
+    fn resolve_password_auth_from_env() {
+        let args = RemoteTaskArgs {
+            remote: Some("carol@h".into()),
+            remote_password: true,
+            ..Default::default()
+        };
+        // Missing password env → error.
+        assert!(resolve_remote_target(&args, &RemoteConfigDefaults::default(), None).is_err());
+        // Provided password → AuthMethod::Password with the secret.
+        let r = resolve_remote_target(
+            &args,
+            &RemoteConfigDefaults::default(),
+            Some("s3cret".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.host.auth, AuthMethod::password("s3cret"));
+    }
+
+    /// Config defaults supply the target/auth/os/workdir when no flag is given,
+    /// and explicit flags override config defaults.
+    ///
+    /// @tag ah-cli ssh-remote-sessions m4
+    #[test]
+    fn resolve_config_defaults_and_flag_override() {
+        let defaults = RemoteConfigDefaults {
+            target: Some("dave@cfg-host".into()),
+            key: Some(PathBuf::from("/cfg/key")),
+            auth: Some("key".into()),
+            os: Some(OperatingSystem::Macos),
+            workdir: Some(PathBuf::from("/cfg/work")),
+        };
+        // No flags → use config defaults.
+        let r = resolve_remote_target(&RemoteTaskArgs::default(), &defaults, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.host.host, "cfg-host");
+        assert_eq!(r.host.os, OperatingSystem::Macos);
+        assert_eq!(r.host.auth, AuthMethod::key_file(PathBuf::from("/cfg/key")));
+        assert_eq!(r.workdir, Some(PathBuf::from("/cfg/work")));
+
+        // Flag overrides config default target + os.
+        let args = RemoteTaskArgs {
+            remote: Some("eve@flag-host".into()),
+            remote_os: Some(OperatingSystem::Linux),
+            ..Default::default()
+        };
+        let r2 = resolve_remote_target(&args, &defaults, None).unwrap().unwrap();
+        assert_eq!(r2.host.host, "flag-host");
+        assert_eq!(r2.host.username, "eve");
+        assert_eq!(r2.host.os, OperatingSystem::Linux);
+    }
+
+    /// Reads `[remote]` defaults out of the merged config JSON.
+    ///
+    /// @tag ah-cli ssh-remote-sessions m4
+    #[test]
+    fn config_defaults_from_json() {
+        let json = serde_json::json!({
+            "remote": {
+                "target": "u@h:2022",
+                "key": "/k",
+                "auth": "key",
+                "os": "windows",
+                "workdir": "/w"
+            }
+        });
+        let d = RemoteConfigDefaults::from_config_json(&json);
+        assert_eq!(d.target.as_deref(), Some("u@h:2022"));
+        assert_eq!(d.key, Some(PathBuf::from("/k")));
+        assert_eq!(d.auth.as_deref(), Some("key"));
+        assert_eq!(d.os, Some(OperatingSystem::Windows));
+        assert_eq!(d.workdir, Some(PathBuf::from("/w")));
+    }
+
+    /// The remote agent env wires both interpose shims at the forwarded sockets:
+    /// FD-less AgentFS FS mode + the M3 command-exec selection hook.
+    ///
+    /// @tag ah-cli ssh-remote-sessions m4
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn remote_agent_env_wires_both_shims() {
+        let fs = PathBuf::from("/tmp/fs.sock");
+        let cmd = PathBuf::from("/tmp/cmd.sock");
+        let shim = PathBuf::from("/lib/libagentfs_interpose_shim.so");
+        let env = remote_agent_env(&fs, &cmd, Some(&shim));
+        let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+
+        let preload_var = if cfg!(target_os = "macos") {
+            "DYLD_INSERT_LIBRARIES"
+        } else {
+            "LD_PRELOAD"
+        };
+        assert_eq!(get(preload_var), Some(shim.to_string_lossy().as_ref()));
+        assert_eq!(get("AGENTFS_INTERPOSE_SOCKET"), Some("/tmp/fs.sock"));
+        assert_eq!(get("AGENTFS_INTERPOSE_REMOTE"), Some("1"));
+        assert_eq!(get("AGENTFS_INTERPOSE_ALLOWLIST"), Some("*"));
+        assert_eq!(get("AH_REMOTE_COMMAND_EXEC_SOCKET"), Some("/tmp/cmd.sock"));
+
+        // Without a shim path, the preload var is omitted (caller treats a
+        // missing shim as a hard error for remote mode).
+        let env2 = remote_agent_env(&fs, &cmd, None);
+        assert!(env2.iter().all(|(k, _)| k != preload_var));
+    }
+}

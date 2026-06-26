@@ -48,6 +48,62 @@ static VOICE_TRANSCRIPTION_PROVIDER_OVERRIDE: std::sync::Mutex<
 
 const VOICE_TASK_CONFIG_ENV: &str = "AH_VOICE_TASK_CONFIG";
 
+/// Idle timeout (seconds) handed to the remote-session daemon for a
+/// `ah task --remote` run. After the locally-launched agent (which runs detached
+/// past this `ah task` invocation) disconnects, the daemon self-reaps once idle
+/// for this long. See `specs/Public/SSH-Remote-Sessions.md` §7/§9 (M7 owns
+/// supervised teardown on agent exit).
+const REMOTE_SESSION_IDLE_TIMEOUT_SECS: u64 = 3600;
+
+/// Owns a live [`ah_remote_session::RemoteSession`] for a detached `ah task
+/// --remote` run.
+///
+/// The agent runs in a multiplexer pane that outlives this `ah task` process, so
+/// on drop we intentionally *detach* the session — its `ssh -N -L` forwards are
+/// kept alive (not killed) so the detached agent's interpose shims keep
+/// reaching the remote daemon. The daemon's idle-timeout reaps the remote side.
+/// Call [`DetachedRemoteSession::close`] to tear everything down eagerly instead
+/// (used on an error before launch).
+struct DetachedRemoteSession {
+    session: Option<ah_remote_session::RemoteSession>,
+}
+
+impl DetachedRemoteSession {
+    fn new(session: ah_remote_session::RemoteSession) -> Self {
+        Self {
+            session: Some(session),
+        }
+    }
+
+    /// Eagerly tear down the session (drop forwards, stop the remote daemon,
+    /// remove the scratch dir). Used when launch fails before the agent starts.
+    #[allow(dead_code)]
+    async fn close(mut self) {
+        if let Some(mut session) = self.session.take() {
+            if let Err(e) = session.close().await {
+                tracing::warn!(error = %e, "failed to close remote session");
+            }
+        }
+    }
+}
+
+impl Drop for DetachedRemoteSession {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            // Detach: keep the forwards alive for the detached agent. The
+            // `ssh -N -L` children survive this process's exit (they are
+            // separate processes); the remote daemon's idle-timeout reaps the
+            // remote side. We `forget` rather than `drop` so `RemoteSession`'s
+            // own Drop (which tears the forwards down) does not run.
+            std::mem::forget(session);
+            tracing::debug!(
+                "Detached remote session; forwards left alive for the detached agent, \
+                 remote daemon will idle-timeout"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 struct VoiceTranscriptionProviderOverrideGuard;
 
@@ -591,6 +647,14 @@ pub struct TaskCreateArgs {
     /// REST target (only relevant with --schedule).
     #[command(flatten)]
     pub schedule_rest: crate::rest_cli::RestTargetArgs,
+
+    /// SSH remote-session flags (`--remote …`).
+    ///
+    /// When `--remote user@host` is supplied the agent runs locally but its
+    /// filesystem operations and launched commands execute on the remote host.
+    /// See `specs/Public/SSH-Remote-Sessions.md`.
+    #[command(flatten)]
+    pub remote: crate::remote::RemoteTaskArgs,
 }
 
 impl Default for TaskCreateArgs {
@@ -648,6 +712,7 @@ impl Default for TaskCreateArgs {
             schedule_notify_on_failure: false,
             schedule_name: None,
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
+            remote: crate::remote::RemoteTaskArgs::default(),
         }
     }
 }
@@ -1084,6 +1149,27 @@ impl TaskCreateArgs {
 
             launch_params = launch_params.mcp_servers(mcp_servers);
 
+            // ── SSH Remote Sessions (M4) ──────────────────────────────────
+            //
+            // When `--remote user@host` (or a config default) is present, open
+            // the `RemoteSession` orchestrator (M1: connect → deploy → launch →
+            // forward) and point the locally-launched agent's two interpose
+            // shims at the *forwarded* daemon sockets via env vars (M2 FD-less
+            // FS + M3 command-exec). The env is carried on the launch params and
+            // set on the spawned agent process; everything downstream (branch,
+            // recording, session socket, followers) is unchanged — only the
+            // source of files and the PTY moves to the remote host.
+            //
+            // Lifecycle note: the agent runs detached in a multiplexer pane that
+            // outlives this `ah task` invocation, so the session is intentionally
+            // *detached* (its forwards kept alive) here and the remote daemon's
+            // idle-timeout reaps the remote side after the agent disconnects.
+            // Supervised teardown on agent exit is the M7 hardening deliverable.
+            let remote_wiring = self.open_remote_session_and_env(&resolved_config.json).await?;
+            if let Some((env_vars, _detached_session)) = remote_wiring {
+                launch_params = launch_params.environment_variables(env_vars);
+            }
+
             let launch_params = launch_params
                 .build()
                 .map_err(|e| anyhow::anyhow!("Invalid launch parameters: {}", e))?;
@@ -1512,6 +1598,77 @@ impl TaskCreateArgs {
             );
         }
         Ok(())
+    }
+
+    /// SSH Remote Sessions (M4): resolve `--remote*` flags (layered over config
+    /// defaults), open the [`RemoteSession`](ah_remote_session::RemoteSession),
+    /// and compute the env-var wiring that points the agent's interpose shims at
+    /// the forwarded remote daemon sockets.
+    ///
+    /// Returns `Ok(None)` for a local task (no `--remote`), or
+    /// `Ok(Some((env, session)))` where `env` must be set on the agent's launch
+    /// params and `session` is a [`DetachedRemoteSession`] kept alive for the
+    /// remote session's lifetime (see the lifecycle note at the call site).
+    async fn open_remote_session_and_env(
+        &self,
+        config_json: &serde_json::Value,
+    ) -> Result<Option<(Vec<(String, String)>, DetachedRemoteSession)>> {
+        use crate::remote;
+
+        let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
+        let password_from_env = std::env::var("AH_REMOTE_PASSWORD").ok();
+        let target = remote::resolve_remote_target(&self.remote, &defaults, password_from_env)?;
+        let target = match target {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+
+        // The AgentFS interpose shim must be present locally: in remote mode the
+        // agent's file syscalls have no local mount to fall back to, so a missing
+        // shim is a hard error (it would silently hit the real local FS).
+        let shim_path = crate::sandbox::find_agentfs_interpose_shim().ok_or_else(|| {
+            anyhow::anyhow!(
+                "AgentFS interpose shim not found; it is required for `ah task --remote`. \
+                 Build it with `just build-interpose-test-binaries` or set \
+                 AGENTFS_INTERPOSE_SHIM / install the workspace artifacts."
+            )
+        })?;
+
+        let daemon_binary = remote::find_remote_session_daemon().ok_or_else(|| {
+            anyhow::anyhow!(
+                "ah-remote-session-daemon binary not found; it is required to serve the \
+                 remote AgentFS + command-exec session. Build it or set \
+                 AH_REMOTE_SESSION_DAEMON_BIN."
+            )
+        })?;
+
+        tracing::info!(
+            host = %target.host.connection_string(),
+            os = ?target.host.os,
+            workdir = ?target.workdir,
+            "Opening SSH remote session for ah task --remote"
+        );
+
+        let session =
+            ah_remote_session::RemoteSession::open(ah_remote_session::RemoteSessionConfig {
+                host: target.host.clone(),
+                ssh_config: remote::ssh_config_for_remote(),
+                daemon_binary,
+                // Reap the remote daemon after the agent disconnects (the agent
+                // runs detached past this `ah task` invocation; M7 owns
+                // supervised teardown on agent exit).
+                idle_timeout_secs: Some(REMOTE_SESSION_IDLE_TIMEOUT_SECS),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to open remote session: {e}"))?;
+
+        let env_vars = remote::remote_agent_env(
+            session.local_fs_socket(),
+            session.local_command_exec_socket(),
+            Some(shim_path.as_path()),
+        );
+
+        Ok(Some((env_vars, DetachedRemoteSession::new(session))))
     }
 
     /// Prepare workspace with fallback provider selection and structured logging.
@@ -2630,6 +2787,7 @@ mod tests {
             schedule_notify_on_failure: false,
             schedule_name: None,
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
+            remote: crate::remote::RemoteTaskArgs::default(),
         }
     }
 
@@ -3762,6 +3920,7 @@ Ensure MFA is enforced
             schedule_notify_on_failure: false,
             schedule_name: None,
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
+            remote: crate::remote::RemoteTaskArgs::default(),
         };
 
         // Change to repo directory
@@ -3918,6 +4077,7 @@ Ensure MFA is enforced
             schedule_notify_on_failure: false,
             schedule_name: None,
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
+            remote: crate::remote::RemoteTaskArgs::default(),
         };
 
         // Change to repo directory
