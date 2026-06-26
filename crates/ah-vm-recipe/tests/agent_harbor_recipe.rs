@@ -904,6 +904,117 @@ AH_NIX_DEVSHELL=lean ah_project_run_devshell_command bash -lc 'cargo check --wor
 }
 
 #[test]
+fn agent_harbor_cached_devshell_wrapper_marks_shell_active() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let project = temp.path().join("project");
+    let bin_dir = temp.path().join("bin");
+    let home = temp.path().join("home");
+    let devshell_dir = temp.path().join("devshells");
+    fs::create_dir_all(&project).expect("create fake project");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&home).expect("create fake home");
+    fs::write(project.join("flake.nix"), "{}").expect("write fake flake");
+    let log_path = temp.path().join("nix.log");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+printf 'nix %s\n' "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "${1:-}" == "print-dev-env" ]]; then
+  cat <<'ENV'
+export PATH="/cached/bin:${PATH:-}"
+export PKG_CONFIG_PATH="/cached/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+ENV
+  exit 0
+fi
+exit 42
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        r#"#!/usr/bin/env bash
+exit 1
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_install_cached_devshell "$2"
+"$HOME/.local/bin/ah-agent-devshell-exec" bash -c 'printf "shell=%s\nmode=%s\npkg=%s\n" "${IN_NIX_SHELL:-}" "${AH_DEV_MODE:-}" "${PKG_CONFIG_PATH:-}"'
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&project)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("HOME", &home)
+        .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
+        .env("AH_AGENT_NIX_DEVSHELL", "lean")
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .output()
+        .expect("install and run cached devshell wrapper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_cached_devshell_wrapper_marks_shell_active",
+            &output,
+        );
+        panic!(
+            "cached devshell wrapper test failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.strip_prefix("shell=").is_some_and(|value| !value.is_empty())),
+        "cached wrapper must expose a non-empty IN_NIX_SHELL for scripts/nix-env.sh; stdout={stdout:?}"
+    );
+    assert!(
+        stdout.contains("mode=1"),
+        "cached wrapper must preserve AH dev-mode paths; stdout={stdout:?}"
+    );
+    assert!(
+        stdout.contains("pkg=/cached/pkgconfig"),
+        "cached wrapper must source the cached nix print-dev-env payload; stdout={stdout:?}"
+    );
+
+    let log = fs::read_to_string(&log_path).expect("read fake nix log");
+    assert_eq!(
+        log.lines().filter(|line| line.starts_with("nix ")).count(),
+        1,
+        "running through the cached wrapper must not call nix again; log={log:?}"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_rejects_cached_devshell_without_codex() {
     let repo = repo_root();
     let common_script = repo

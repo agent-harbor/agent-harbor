@@ -176,6 +176,8 @@ set +u
 # shellcheck disable=SC1090
 source "$env_file" >/dev/null
 set -u
+export IN_NIX_SHELL="${IN_NIX_SHELL:-cached-ah-agent-devshell}"
+export AH_DEV_MODE="${AH_DEV_MODE:-1}"
 
 exec "$@"
 EOF

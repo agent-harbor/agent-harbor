@@ -856,6 +856,16 @@ fn scoped_credential_env(env: &[AgentCredentialEnv]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn upsert_agent_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
+    env.retain(|(existing, _)| existing != key);
+    env.push((key.to_string(), value.to_string()));
+}
+
+fn mark_cached_agent_devshell_active(env: &mut Vec<(String, String)>) {
+    upsert_agent_env(env, "IN_NIX_SHELL", "cached-ah-agent-devshell");
+    upsert_agent_env(env, "AH_DEV_MODE", "1");
+}
+
 /// SC21 E1+E2: locate the current `ah` binary so we can spawn
 /// `ah server drop-privs-exec ...` as the wrapper. Falls back to the
 /// canonical install path `/usr/local/bin/ah` when `std::env::current_exe`
@@ -2249,8 +2259,11 @@ impl LocalServices for InVmLocalServices {
             agent_argv,
             |key| std::env::var(key).ok(),
             nix_binary,
-            devshell_exec,
+            devshell_exec.clone(),
         );
+        if devshell_exec.as_deref() == Some(agent_program.as_str()) {
+            mark_cached_agent_devshell_active(&mut env_vars);
+        }
         let (spawn_command, spawn_args) = if let Some(ref target) = drop_target {
             let (user, home, sudo_bridge) = match target {
                 AgentPrivilegeWrapper::DirectDrop { user, home } => (user, home, false),
@@ -3792,6 +3805,39 @@ mod tests {
                 "-c".to_string(),
                 "echo ready".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn cached_devshell_env_marks_shell_active_for_nested_just() {
+        let mut env = vec![
+            ("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string()),
+            ("IN_NIX_SHELL".to_string(), "stale".to_string()),
+            ("AH_DEV_MODE".to_string(), "0".to_string()),
+        ];
+
+        mark_cached_agent_devshell_active(&mut env);
+
+        assert_eq!(
+            env.iter()
+                .filter(|(key, _)| key == "IN_NIX_SHELL")
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cached-ah-agent-devshell"],
+            "cached devshell launches must make scripts/nix-env.sh skip a second nix develop"
+        );
+        assert_eq!(
+            env.iter()
+                .filter(|(key, _)| key == "AH_DEV_MODE")
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1"],
+            "cached devshell launches should keep dev-mode daemon paths active"
+        );
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "PATH" && value == "/usr/local/bin:/usr/bin"),
+            "marking the cached devshell must not discard unrelated environment"
         );
     }
 
