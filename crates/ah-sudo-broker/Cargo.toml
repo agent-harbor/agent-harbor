@@ -19,10 +19,13 @@ name = "ah-sudo-broker"
 path = "src/bin/ah-sudo-broker.rs"
 
 [dependencies]
+ah-core = { workspace = true }
+ah-fs-snapshots-daemon = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
+ethereum_ssz = { workspace = true }
 globset = "0.4"
 libc = { workspace = true }
 nix = { workspace = true, features = [
@@ -39,4 +42,7 @@ thiserror = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+ah-core = { workspace = true }
+ah-fs-snapshots-daemon = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }

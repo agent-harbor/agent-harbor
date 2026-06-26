@@ -22,6 +22,22 @@ const ENV_SESSION_SOCKET: &str = "AH_CMDTRACE_SESSION_SOCKET";
 const ENV_PARENT_SOCKET: &str = "AH_CMDTRACE_PARENT_SOCKET";
 const ENV_AH_PATH: &str = "AH_CMDTRACE_AH_PATH";
 
+/// Environment keys controlling sudo-interception rewrite (Sudo-Broker M7).
+///
+/// When the broker is armed it exports `AH_SUDO_SOCKET` (the broker socket) into
+/// the agent's environment; the PATH shim already routes a bare `sudo` to the
+/// broker client. This interpose layer is the HARDENING fallback that catches an
+/// agent which bypasses the PATH shim by exec'ing an elevation binary at an
+/// absolute path (e.g. `/usr/bin/sudo`, `/run/wrappers/bin/sudo`). When armed,
+/// such an exec is rewritten to `<broker-client> client <args...>` so it is
+/// still routed to the broker, policy-checked, and run/denied accordingly.
+const ENV_SUDO_INTERCEPT: &str = "AH_SUDO_INTERCEPT";
+const ENV_SUDO_SOCKET: &str = "AH_SUDO_SOCKET";
+const ENV_SUDO_BROKER_CLIENT: &str = "AH_SUDO_BROKER_CLIENT";
+/// Guard preventing the broker client (and the real sudo it eventually execs)
+/// from being re-intercepted, which would otherwise loop forever.
+const ENV_SUDO_INTERCEPT_SKIP: &str = "AH_SUDO_INTERCEPT_SKIP";
+
 /// Parsed configuration for passthrough rewrite.
 #[derive(Debug, Clone)]
 pub struct PassthroughConfig {
@@ -125,6 +141,120 @@ impl PassthroughConfig {
             env_ptrs,
         })
     }
+}
+
+/// The set of elevation-binary basenames the broker intercepts. An exec of any
+/// of these at ANY absolute path (or by bare name) is routed to the broker when
+/// armed. `pkexec` interception is a documented follow-up; the same
+/// canonicalization applies, so it is included here behind the same path-name
+/// match.
+const ELEVATION_BINARIES: &[&str] = &["sudo"];
+
+/// Parsed configuration for sudo-interception rewrite (Sudo-Broker M7).
+#[derive(Debug, Clone)]
+pub struct SudoInterceptConfig {
+    /// The `ah-sudo-broker` client binary to forward to.
+    pub broker_client: CString,
+}
+
+impl SudoInterceptConfig {
+    /// Build configuration from the current process environment. Returns `None`
+    /// when interception is disabled, the broker is not armed, or the broker
+    /// client path is unknown.
+    ///
+    /// Interception is active when BOTH:
+    /// * the broker is armed for this session (`AH_SUDO_SOCKET` is set), and
+    /// * interception is enabled (`AH_SUDO_INTERCEPT` is truthy), and
+    /// * a broker client binary is resolvable (`AH_SUDO_BROKER_CLIENT`).
+    ///
+    /// The skip guard (`AH_SUDO_INTERCEPT_SKIP`) short-circuits so the broker
+    /// client itself — and the real `sudo` it ultimately execs — is never
+    /// re-intercepted.
+    pub fn from_env() -> Option<Self> {
+        if is_truthy(std::env::var(ENV_SUDO_INTERCEPT_SKIP).ok().as_deref()) {
+            return None;
+        }
+        if !is_truthy(std::env::var(ENV_SUDO_INTERCEPT).ok().as_deref()) {
+            return None;
+        }
+        // The broker must be armed (socket exported into the agent env).
+        let socket = std::env::var(ENV_SUDO_SOCKET).ok()?;
+        if socket.is_empty() {
+            return None;
+        }
+        let client = std::env::var(ENV_SUDO_BROKER_CLIENT).ok()?;
+        let broker_client = CString::new(client).ok()?;
+        Some(Self { broker_client })
+    }
+
+    /// If `argv[0]` names a known elevation binary (by basename, at any absolute
+    /// path or bare), rewrite the exec to `<broker-client> client <args...>` so
+    /// it is routed to the broker. Returns `None` (exec proceeds unmodified)
+    /// when the target is not an elevation binary, when it is already the broker
+    /// client, or when a buffer cannot be built.
+    ///
+    /// # Safety
+    /// Caller must ensure `argv`/`envp` remain valid null-terminated arrays for
+    /// the duration of this call and that the resulting buffers are used
+    /// immediately in an exec/posix_spawn path without being freed.
+    pub unsafe fn rewrite(
+        &self,
+        argv: *const *mut c_char,
+        envp: *const *mut c_char,
+    ) -> Option<RewriteBuffers> {
+        let original_args = collect_args(argv);
+        if original_args.is_empty() {
+            return None;
+        }
+        if !is_elevation_binary(&original_args[0]) {
+            return None;
+        }
+
+        // Build: <broker-client> client <original args after argv[0]>.
+        // The broker client prepends a synthetic "sudo" front-end name itself,
+        // so we forward only the arguments the agent passed to sudo (argv[1..]).
+        let mut argv_storage = vec![self.broker_client.clone(), CString::new("client").ok()?];
+        for arg in original_args.iter().skip(1) {
+            argv_storage.push(CString::new(arg.as_slice()).ok()?);
+        }
+
+        let mut argv_ptrs: Vec<*const c_char> =
+            argv_storage.iter().map(|c| c.as_ptr() as *const c_char).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        // Preserve the environment, plus a skip guard so the broker client and
+        // the real sudo it execs are not re-intercepted.
+        let mut env_storage = collect_env(envp)
+            .into_iter()
+            .filter(|e| {
+                // Drop any pre-existing skip var so we set exactly one.
+                let key = e.split(|&b| b == b'=').next().unwrap_or(b"");
+                key != ENV_SUDO_INTERCEPT_SKIP.as_bytes()
+            })
+            .filter_map(|e| CString::new(e).ok())
+            .collect::<Vec<CString>>();
+        env_storage.push(CString::new(format!("{ENV_SUDO_INTERCEPT_SKIP}=1")).ok()?);
+
+        let mut env_ptrs: Vec<*const c_char> =
+            env_storage.iter().map(|c| c.as_ptr() as *const c_char).collect();
+        env_ptrs.push(std::ptr::null());
+
+        Some(RewriteBuffers {
+            _argv_storage: argv_storage,
+            argv_ptrs,
+            _env_storage: env_storage,
+            env_ptrs,
+        })
+    }
+}
+
+/// Whether `argv0` (a path or bare name) is a known elevation binary, matched by
+/// basename so an absolute path like `/usr/bin/sudo` or
+/// `/run/wrappers/bin/sudo` is caught regardless of where it lives.
+fn is_elevation_binary(argv0: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(argv0);
+    let basename = s.rsplit('/').next().unwrap_or(&s);
+    ELEVATION_BINARIES.contains(&basename)
 }
 
 /// Buffers that must outlive the exec/posix_spawn call.
@@ -350,5 +480,73 @@ mod tests {
         unsafe {
             assert!(cfg.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()).is_none());
         }
+    }
+
+    /// Helper: build a null-terminated C argv from `&str`s.
+    fn make_argv(args: &[&str]) -> (Vec<CString>, Vec<*mut c_char>) {
+        let storage: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let mut ptrs: Vec<*mut c_char> =
+            storage.iter().map(|c| c.as_ptr() as *mut c_char).collect();
+        ptrs.push(std::ptr::null_mut());
+        (storage, ptrs)
+    }
+
+    /// `is_elevation_binary` matches `sudo` at any absolute path and bare name,
+    /// but not unrelated programs.
+    #[test]
+    fn elevation_binary_matched_by_basename() {
+        assert!(is_elevation_binary(b"/usr/bin/sudo"));
+        assert!(is_elevation_binary(b"/run/wrappers/bin/sudo"));
+        assert!(is_elevation_binary(b"sudo"));
+        assert!(!is_elevation_binary(b"/usr/bin/apt-get"));
+        assert!(!is_elevation_binary(b"sudoedit"));
+    }
+
+    /// SudoInterceptConfig rewrites an absolute-path `sudo` exec to the broker
+    /// client, forwarding the sudo arguments and setting the skip guard.
+    #[test]
+    fn sudo_intercept_rewrites_absolute_path_sudo() {
+        let cfg = SudoInterceptConfig {
+            broker_client: CString::new("/opt/ah/bin/ah-sudo-broker").unwrap(),
+        };
+        let (_argv_storage, argv_ptrs) = make_argv(&["/usr/bin/sudo", "apt-get", "update"]);
+        let (_env_storage, env_ptrs) = make_argv(&["PATH=/usr/bin"]);
+
+        let buffers = unsafe { cfg.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }
+            .expect("absolute-path sudo must be rewritten to the broker client");
+
+        // Reconstruct the rewritten argv from the buffers.
+        let argv = unsafe { collect_args(buffers.argv_ptr()) };
+        let argv_str: Vec<String> =
+            argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        assert_eq!(
+            argv_str,
+            vec![
+                "/opt/ah/bin/ah-sudo-broker".to_string(),
+                "client".to_string(),
+                "apt-get".to_string(),
+                "update".to_string(),
+            ],
+            "exec must forward to the broker client with the sudo args"
+        );
+
+        // The skip guard must be present so the broker client is not re-intercepted.
+        let env = unsafe { collect_env(buffers.env_ptr()) };
+        let has_skip = env.iter().any(|e| e.starts_with(b"AH_SUDO_INTERCEPT_SKIP=1"));
+        assert!(has_skip, "rewrite must set the intercept skip guard");
+    }
+
+    /// A non-elevation exec is left unmodified by the sudo interposer.
+    #[test]
+    fn sudo_intercept_ignores_non_elevation_binary() {
+        let cfg = SudoInterceptConfig {
+            broker_client: CString::new("/opt/ah/bin/ah-sudo-broker").unwrap(),
+        };
+        let (_argv_storage, argv_ptrs) = make_argv(&["/usr/bin/ls", "-la"]);
+        let (_env_storage, env_ptrs) = make_argv(&["PATH=/usr/bin"]);
+        assert!(
+            unsafe { cfg.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }.is_none(),
+            "a non-elevation exec must not be rewritten"
+        );
     }
 }

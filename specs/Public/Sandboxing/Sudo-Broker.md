@@ -1,7 +1,7 @@
 ---
 title: Configurable Sudo Broker
 status: draft
-last_updated: 2026-06-25
+last_updated: 2026-06-26
 ---
 
 # Configurable Sudo Broker
@@ -355,13 +355,23 @@ pub struct RunElevatedRequest {
     pub run_as_uid: u32,          // target identity (0 = root)
     pub run_as_gid: u32,
     /// Opaque, single-use decision token minted by the broker after policy +
-    /// approval. The daemon validates it against the broker's session.
+    /// approval. The daemon validates it against its capability table.
     pub decision_token: Vec<u8>,
+    /// Canonical command the token authorizes; must match the registered
+    /// binding (defends against a stray token reuse for a different command).
+    pub canonical_command: Vec<u8>,
     pub stdio_mode: u8,           // 1=FDs via SCM_RIGHTS, 2=daemon PTY, 3=client PTY (preferred)
     pub fd_count: u8,
     pub session_socket: Vec<u8>,  // control plane for signals/resize/exit
 }
+
+// The broker first binds the token via a companion request, then sends the run:
+Request::RegisterDecisionToken(DecisionTokenRegistration)  // mint/bind (broker → daemon)
 ```
+
+The broker mints a random `decision_token`, `RegisterDecisionToken`s it (binding
+it to the canonical command + identity), and only then sends `RunElevated`. The
+daemon validates **and consumes** the token (single-use; see Open Question 2).
 
 Behavior mirrors `LaunchAgentfsSandbox` **without the privilege-drop step**:
 the daemon does _not_ `setuid` away from root when the target identity is root;
@@ -581,10 +591,19 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
 1. **Persistent allowlist scope storage** — `AllowPersist{User}` needs a
    user-scoped store. Reuse the sandbox `PolicyStore` JSON, or a dedicated
    `~/.config/agent-harbor/sudo-allowlist.toml`? (Leaning: reuse PolicyStore.)
-2. **`decision_token` format** — HMAC over (session, canonical command, nonce)
-   with a per-session broker key shared with the daemon at registration, vs. an
-   in-memory capability table in the daemon keyed by token. (Leaning:
-   capability table; no shared secret needed.)
+2. **`decision_token` format** — RESOLVED (M7): an **in-daemon capability
+   table** keyed by token, with no shared secret. After policy + approval the
+   broker mints a 32-byte random token and sends a `RegisterDecisionToken`
+   request that binds the token to the canonical command and the requested
+   identity; the daemon stores it in `DecisionTokenTable` and, on the matching
+   `RunElevated`, `validate_and_consume`s it — removing the entry on any lookup
+   so it is strictly single-use and replay-proof, and refusing a command or
+   identity that does not match the binding. Registration is itself authorized
+   (root or own-uid only, mirroring `authorize_sandbox_launch`), and the daemon
+   additionally refuses to assume an identity it cannot reach (a non-root daemon
+   may only run as its own euid). The HMAC-with-shared-key alternative was
+   rejected: the capability table needs no key distribution and makes
+   single-use/binding enforcement a local, auditable property of the daemon.
 3. **Windows `runas` semantics** — `runas /user:` switches identity (not just
    elevates). Do we treat non-Administrator `runas` targets as in-scope for the
    broker, or only elevation? (Leaning: in-scope; `run_as` already models it.)

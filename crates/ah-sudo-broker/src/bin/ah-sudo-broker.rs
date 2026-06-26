@@ -57,6 +57,12 @@ struct ServeArgs {
     /// Keepalive interval in seconds for `sudo -n -v`.
     #[arg(long, env = "AH_SUDO_KEEPALIVE_SECS", default_value_t = 60)]
     keepalive_secs: u64,
+    /// Force the per-session `sudo -n` backend even if a privileged daemon is
+    /// reachable (M7). Without this, an approved command prefers the daemon's
+    /// `RunElevated` path. Mirrors the `--no-sudo-daemon` CLI flag /
+    /// `AH_SUDO_USE_DAEMON=false`.
+    #[arg(long, default_value_t = false)]
+    no_daemon: bool,
 }
 
 #[derive(Args)]
@@ -78,6 +84,7 @@ fn serve(args: ServeArgs) -> ExitCode {
     let mut config = BrokerConfig::new(args.socket, args.allowed_commands, args.allow_dynamic);
     config.ready_file = args.ready_file;
     config.keepalive_secs = args.keepalive_secs;
+    config.use_daemon = !args.no_daemon;
 
     let broker = match Broker::bind(config) {
         Ok(b) => b,

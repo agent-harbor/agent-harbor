@@ -47,6 +47,13 @@ pub struct BrokerConfig {
     pub keepalive_secs: u64,
     /// Session id recorded in approval requests and audit entries.
     pub session_id: String,
+    /// Whether to prefer the privileged-daemon backend (`RunElevated`) when a
+    /// daemon is reachable (M7). Defaults to `true`; `--no-sudo-daemon` clears
+    /// it to force the `sudo -n` fallback even when a daemon exists.
+    pub use_daemon: bool,
+    /// Explicit `ah-fs-snapshots-daemon` socket path override. When `None`, the
+    /// standard `AH_FS_SNAPSHOTS_DAEMON_SOCKET` / default resolution is used.
+    pub daemon_socket: Option<PathBuf>,
 }
 
 impl BrokerConfig {
@@ -59,6 +66,8 @@ impl BrokerConfig {
             allow_dynamic,
             keepalive_secs: arming::DEFAULT_KEEPALIVE_SECS,
             session_id: default_session_id(),
+            use_daemon: true,
+            daemon_socket: None,
         }
     }
 }
@@ -90,6 +99,10 @@ pub struct BrokerContext {
     /// Whether the broker is armed (no password needed). M2 backend is the
     /// fallback `sudo -v`, which the broker arms at bind, so this is `true`.
     pub armed: bool,
+    /// Prefer the privileged-daemon `RunElevated` backend when reachable (M7).
+    pub use_daemon: bool,
+    /// Explicit daemon socket path override (M7); `None` = standard resolution.
+    pub daemon_socket: Option<PathBuf>,
 }
 
 impl BrokerContext {
@@ -112,6 +125,8 @@ impl BrokerContext {
             ids: RequestIdSource::default(),
             session_id: config.session_id.clone(),
             armed: true,
+            use_daemon: config.use_daemon,
+            daemon_socket: config.daemon_socket.clone(),
         })
     }
 
@@ -133,6 +148,8 @@ impl BrokerContext {
             ids: RequestIdSource::default(),
             session_id: config.session_id.clone(),
             armed: true,
+            use_daemon: config.use_daemon,
+            daemon_socket: config.daemon_socket.clone(),
         })
     }
 }
@@ -581,13 +598,19 @@ fn run_and_audit(
     persisted: Option<&Decision>,
 ) -> BrokerResponse {
     let command = inv.canonical_command();
-    match arming::run_approved(
-        &inv.program,
-        &inv.argv,
-        &inv.run_as,
-        Some(&request.cwd),
-        fds,
-    ) {
+    // Choose the privileged-execution backend: prefer the root daemon's
+    // `RunElevated` path (no password, full terminal illusion) when a daemon is
+    // reachable and `use_daemon` is set; otherwise fall back to `sudo -n`. Both
+    // funnel through the shared `ah-pty-exec` helper so the terminal illusion is
+    // identical.
+    let backend = crate::Backend::select(ctx.use_daemon, ctx.daemon_socket.as_deref());
+    // A minimal, policy-relevant environment for a daemon-run child. The
+    // `sudo -n` fallback inherits the broker env directly and ignores this.
+    let env: Vec<(String, String)> = std::env::var("PATH")
+        .ok()
+        .map(|p| vec![("PATH".to_string(), p)])
+        .unwrap_or_default();
+    match crate::pty_exec::run(&backend, inv, &request.cwd, fds, &env) {
         Ok(code) => {
             ctx.audit_decision(
                 &inv.peer,

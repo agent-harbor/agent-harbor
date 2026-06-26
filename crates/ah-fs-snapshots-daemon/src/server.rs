@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-#[cfg(target_os = "macos")]
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_stream::{StreamExt, wrappers::UnixListenerStream};
@@ -40,6 +39,79 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 pub struct PeerCred {
     pub uid: u32,
     pub gid: u32,
+}
+
+/// A single-use elevation capability registered by the broker (Sudo-Broker M7).
+///
+/// The broker mints a random `decision_token` after policy + human approval and
+/// registers it here, bound to the exact canonical command and target identity.
+/// A later `RunElevated` request that presents the same token is authorized only
+/// if its command + identity match the binding; the token is then consumed
+/// (removed) so it can never authorize a second run. This resolves Open
+/// Question 2 in `Sudo-Broker.md`: an in-daemon capability table keyed by token,
+/// with no shared secret between broker and daemon.
+#[derive(Debug, Clone)]
+pub(crate) struct ElevationCapability {
+    pub canonical_command: Vec<u8>,
+    pub run_as_uid: u32,
+    pub run_as_gid: u32,
+}
+
+/// In-memory, single-use capability table mapping a `decision_token` to the
+/// elevation it authorizes. Validation consumes the matching entry.
+#[derive(Default)]
+pub(crate) struct DecisionTokenTable {
+    entries: std::sync::Mutex<std::collections::HashMap<Vec<u8>, ElevationCapability>>,
+}
+
+impl DecisionTokenTable {
+    /// Register (or overwrite) a token binding.
+    pub(crate) fn register(&self, token: Vec<u8>, cap: ElevationCapability) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert(token, cap);
+        }
+    }
+
+    /// Validate and CONSUME a token. Returns `Ok(())` only when the token is
+    /// present and its binding matches the presented command + identity; the
+    /// entry is removed on any lookup so a token is single-use even when the
+    /// command/identity mismatch (defense against replay probing).
+    pub(crate) fn validate_and_consume(
+        &self,
+        token: &[u8],
+        canonical_command: &[u8],
+        run_as_uid: u32,
+        run_as_gid: u32,
+    ) -> std::result::Result<(), String> {
+        if token.is_empty() {
+            return Err("RunElevated refused: empty decision_token".to_string());
+        }
+        let cap = {
+            let mut map =
+                self.entries.lock().map_err(|_| "decision-token table poisoned".to_string())?;
+            map.remove(token)
+        };
+        match cap {
+            None => {
+                Err("RunElevated refused: unknown or already-consumed decision_token".to_string())
+            }
+            Some(cap) => {
+                if cap.canonical_command != canonical_command {
+                    return Err(
+                        "RunElevated refused: decision_token does not authorize this command"
+                            .to_string(),
+                    );
+                }
+                if cap.run_as_uid != run_as_uid || cap.run_as_gid != run_as_gid {
+                    return Err(
+                        "RunElevated refused: decision_token does not authorize this identity"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Decide whether a connected peer may request that the sandbox
@@ -87,6 +159,63 @@ pub(crate) fn authorize_sandbox_launch(
                 ))
             }
         }
+    }
+}
+
+/// Authorize a `RegisterDecisionToken` request (Sudo-Broker M7).
+///
+/// A token binds an elevation capability to a target identity, so registering
+/// one is itself privileged: a stray unprivileged peer must not be able to mint
+/// a capability for an identity it does not already control. The rule mirrors
+/// [`authorize_sandbox_launch`]:
+///
+/// * A root peer (or unverifiable peer when the daemon itself is root) may
+///   register a token for any identity — root could already run anything.
+/// * Any other peer may only register a token targeting its own uid.
+/// * When peer credentials are unavailable, only the daemon's own euid may be
+///   targeted.
+pub(crate) fn authorize_token_registration(
+    requested_uid: u32,
+    peer_cred: Option<PeerCred>,
+) -> std::result::Result<(), String> {
+    match peer_cred {
+        Some(p) if p.uid == 0 => Ok(()),
+        Some(p) if p.uid == requested_uid => Ok(()),
+        Some(p) => Err(format!(
+            "RegisterDecisionToken refused: peer uid {} cannot register a token for uid {}",
+            p.uid, requested_uid
+        )),
+        None => {
+            // SAFETY: geteuid() has no preconditions and cannot fail.
+            let daemon_uid = unsafe { libc::geteuid() };
+            if requested_uid == daemon_uid {
+                Ok(())
+            } else {
+                Err(format!(
+                    "RegisterDecisionToken refused: peer credentials unavailable and requested uid \
+                     {} does not match daemon euid {}",
+                    requested_uid, daemon_uid
+                ))
+            }
+        }
+    }
+}
+
+/// Confirm the daemon can actually assume `requested_uid` for a `RunElevated`
+/// child. A daemon running as root may run as any identity; otherwise it can
+/// only run as its own euid. This keeps the unprivileged test path working
+/// (target == daemon euid) while ensuring a non-root daemon never claims to run
+/// as root just because a (separately validated) token was presented.
+pub(crate) fn authorize_elevated_identity(requested_uid: u32) -> std::result::Result<(), String> {
+    // SAFETY: geteuid() has no preconditions and cannot fail.
+    let daemon_uid = unsafe { libc::geteuid() };
+    if daemon_uid == 0 || requested_uid == daemon_uid {
+        Ok(())
+    } else {
+        Err(format!(
+            "RunElevated refused: daemon (euid {}) cannot run as uid {}",
+            daemon_uid, requested_uid
+        ))
     }
 }
 
@@ -521,44 +650,63 @@ async fn handle_client(
 
     let mut raw_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
     let mut initial_bytes: Vec<u8> = Vec::new();
-    // Attempt a single non-blocking recvmsg to capture any SCM_RIGHTS file descriptors
-    // that may have been sent alongside the request.
+    // Capture any SCM_RIGHTS file descriptors that travel with the request's
+    // first bytes. A plain `read` does NOT retrieve ancillary data, so the FDs
+    // can only be obtained via `recvmsg` here, before the byte-stream reader
+    // below consumes them.
+    //
+    // The recvmsg must not give up on the first `EAGAIN`: under load the client
+    // can connect and have its `sendmsg` land a few microseconds after this
+    // runs, and a single non-blocking attempt would then miss the FDs entirely
+    // (the kernel drops the ancillary data once the bytes are read by the plain
+    // reader). We therefore retry briefly until the first bytes arrive — a
+    // legitimate client always sends at least the length-prefixed request — so
+    // any accompanying SCM_RIGHTS are reliably captured. FD-less requests simply
+    // return their bytes on the first successful read.
     {
         let mut buf = vec![0u8; 8192];
-        let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; 8]);
-        let mut iov = [IoSliceMut::new(&mut buf[..])];
-        match recvmsg::<()>(
-            socket.as_raw_fd(),
-            &mut iov,
-            Some(&mut cmsg_space),
-            MsgFlags::empty(),
-        ) {
-            Ok(msg) => {
-                let n = msg.bytes;
-                if let Ok(cmsg_iter) = msg.cmsgs() {
-                    for cmsg in cmsg_iter {
-                        if let ControlMessageOwned::ScmRights(fds) = cmsg {
-                            raw_fds.extend(fds.into_iter());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; 8]);
+            let mut iov = [IoSliceMut::new(&mut buf[..])];
+            match recvmsg::<()>(
+                socket.as_raw_fd(),
+                &mut iov,
+                Some(&mut cmsg_space),
+                MsgFlags::empty(),
+            ) {
+                Ok(msg) => {
+                    let n = msg.bytes;
+                    if let Ok(cmsg_iter) = msg.cmsgs() {
+                        for cmsg in cmsg_iter {
+                            if let ControlMessageOwned::ScmRights(fds) = cmsg {
+                                raw_fds.extend(fds.into_iter());
+                            }
                         }
                     }
+                    initial_bytes.extend_from_slice(&buf[..n]);
+                    // `n == 0` is a clean EOF (client closed without data); stop.
+                    break;
                 }
-                initial_bytes.extend_from_slice(&buf[..n]);
-            }
-            Err(err) => {
                 #[allow(unreachable_patterns)]
-                match err {
-                    nix::errno::Errno::EAGAIN
-                    | nix::errno::Errno::EWOULDBLOCK
-                    | nix::errno::Errno::EINTR => {
-                        // No data ready; continue with async read below.
+                Err(nix::errno::Errno::EAGAIN)
+                | Err(nix::errno::Errno::EWOULDBLOCK)
+                | Err(nix::errno::Errno::EINTR) => {
+                    if std::time::Instant::now() >= deadline {
+                        // No data within the window; fall back to the async read
+                        // below (which will block for the bytes but cannot
+                        // recover FDs — acceptable for FD-less requests).
+                        break;
                     }
-                    _ => {
-                        debug!(
-                            operation = "handle_client_recvmsg_error",
-                            error = %err,
-                            "recvmsg failed; falling back to async read"
-                        );
-                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => {
+                    debug!(
+                        operation = "handle_client_recvmsg_error",
+                        error = %err,
+                        "recvmsg failed; falling back to async read"
+                    );
+                    break;
                 }
             }
         }
@@ -657,6 +805,8 @@ pub struct DaemonState {
     /// so a root daemon can never be coaxed into destroying/cloning an
     /// arbitrary host dataset.
     unrestricted: bool,
+    /// Sudo-Broker M7 single-use elevation capability table (decision tokens).
+    decision_tokens: DecisionTokenTable,
 }
 
 impl DaemonState {
@@ -730,6 +880,7 @@ impl DaemonState {
             allowed_zfs_datasets,
             allowed_btrfs_paths,
             unrestricted,
+            decision_tokens: DecisionTokenTable::default(),
         }
     }
 
@@ -1055,6 +1206,67 @@ impl DaemonState {
                     let _ = (req, fds, active_sessions);
                     Response::error("macOS launcher not available on this platform".to_string())
                 }
+            }
+            Request::RegisterDecisionToken(reg) => {
+                // SECURITY: only a peer that is the daemon's own euid (the
+                // broker runs in-process as the same user the daemon serves) or
+                // a root peer may register elevation capabilities. A stray
+                // unprivileged client must not be able to mint a token for an
+                // identity it does not already control.
+                if let Err(msg) = authorize_token_registration(reg.run_as_uid, peer_cred) {
+                    warn!(
+                        operation = "register_decision_token_denied",
+                        requested_uid = reg.run_as_uid,
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        reason = %msg,
+                        "Rejected decision-token registration"
+                    );
+                    return Response::error(msg);
+                }
+                self.decision_tokens.register(
+                    reg.decision_token,
+                    ElevationCapability {
+                        canonical_command: reg.canonical_command,
+                        run_as_uid: reg.run_as_uid,
+                        run_as_gid: reg.run_as_gid,
+                    },
+                );
+                Response::success()
+            }
+            Request::RunElevated(req) => {
+                // Authorize by the broker-minted single-use decision_token, not
+                // the raw peer uid: the broker owns sudo policy. The token must
+                // already be registered (RegisterDecisionToken) and bound to
+                // this exact command + identity; validation consumes it.
+                if let Err(msg) = self.decision_tokens.validate_and_consume(
+                    &req.decision_token,
+                    &req.canonical_command,
+                    req.run_as_uid,
+                    req.run_as_gid,
+                ) {
+                    warn!(
+                        operation = "run_elevated_denied",
+                        requested_uid = req.run_as_uid,
+                        reason = %msg,
+                        "Rejected RunElevated: decision_token validation failed"
+                    );
+                    return Response::error(msg);
+                }
+                // Defense in depth: the daemon must also be able to *reach* the
+                // requested identity. A non-root daemon can only run as its own
+                // euid; a root daemon may run as anyone. This mirrors
+                // `authorize_sandbox_launch`'s unverified-peer branch and keeps
+                // the unprivileged test path (target == daemon euid) working.
+                if let Err(msg) = authorize_elevated_identity(req.run_as_uid) {
+                    warn!(
+                        operation = "run_elevated_denied_identity",
+                        requested_uid = req.run_as_uid,
+                        reason = %msg,
+                        "Rejected RunElevated: daemon cannot assume requested identity"
+                    );
+                    return Response::error(msg);
+                }
+                self.handle_run_elevated(req, fds, active_sessions).await
             }
         }
     }
@@ -2176,6 +2388,406 @@ impl DaemonState {
         _request: crate::types::MacosLaunchRequest,
     ) -> Response {
         Response::error("macOS launcher not available on this platform".to_string())
+    }
+
+    /// Run an approved, token-authorized privileged command (Sudo-Broker M7).
+    ///
+    /// This mirrors [`handle_launch_agentfs_sandbox`]'s stdio-mode handling
+    /// (1=SCM_RIGHTS FDs, 2=daemon PTY, 3=client PTY slave) and its
+    /// session-socket relay for `Signal`/`PtyResize`/`ExitStatus`, but WITHOUT
+    /// the seatbelt/chroot sandboxing — the command runs *elevated*. The
+    /// privilege-drop `setgid`/`setuid` is applied only when the target
+    /// identity differs from the daemon's own euid/egid (so the daemon, when
+    /// root, becomes the requested identity; when the target is the daemon's
+    /// own identity — the unprivileged test path — no transition is attempted).
+    ///
+    /// Token validation + identity authorization happen in `process_request`
+    /// before this is called.
+    #[cfg(unix)]
+    async fn handle_run_elevated(
+        &self,
+        request: crate::types::RunElevatedRequest,
+        recv_fds: Vec<std::os::unix::io::RawFd>,
+        active_sessions: ActiveSessions,
+    ) -> Response {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let session_start = std::time::Instant::now();
+
+        let argv: Vec<String> = match request
+            .argv
+            .into_iter()
+            .map(|b| String::from_utf8(b).map_err(|e| e.to_string()))
+            .collect()
+        {
+            Ok(v) => v,
+            Err(err) => return Response::error(format!("invalid argv: {err}")),
+        };
+        if argv.is_empty() {
+            return Response::error("argv is empty".to_string());
+        }
+
+        let env: Vec<(String, String)> = match request
+            .env
+            .into_iter()
+            .map(|(k, v)| {
+                let ks = String::from_utf8(k).map_err(|e| e.to_string())?;
+                let vs = String::from_utf8(v).map_err(|e| e.to_string())?;
+                Ok((ks, vs))
+            })
+            .collect::<Result<Vec<_>, String>>()
+        {
+            Ok(env) => env,
+            Err(err) => return Response::error(format!("invalid env: {err}")),
+        };
+
+        let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
+        let uid = request.run_as_uid;
+        let gid = request.run_as_gid;
+        let stdio_mode = request.stdio_mode;
+        let fd_count = request.fd_count;
+        let session_socket = request.session_socket.clone();
+        let use_pty = stdio_mode == 2 && !session_socket.is_empty();
+
+        // SAFETY: geteuid/getegid have no preconditions and cannot fail.
+        let daemon_uid = unsafe { libc::geteuid() };
+        let daemon_gid = unsafe { libc::getegid() };
+
+        let mut cmd = Command::new(&argv[0]);
+        if argv.len() > 1 {
+            cmd.args(&argv[1..]);
+        }
+
+        let mut pty_master_fd: Option<libc::c_int> = None;
+        let mut pty_reader: Option<tokio::io::ReadHalf<tokio::fs::File>> = None;
+        let mut pty_writer: Option<tokio::io::WriteHalf<tokio::fs::File>> = None;
+
+        if stdio_mode == 1 && fd_count >= 3 && recv_fds.len() >= 3 {
+            // Caller-provided stdio fds via SCM_RIGHTS.
+            // SAFETY: each fd was received via SCM_RIGHTS and is owned here;
+            // `Stdio::from` takes ownership and the child closes it.
+            unsafe {
+                cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    recv_fds[0],
+                )));
+                cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    recv_fds[1],
+                )));
+                cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    recv_fds[2],
+                )));
+            }
+        } else if stdio_mode == 3 && fd_count >= 1 && !recv_fds.is_empty() {
+            // Client-owned PTY: we received the slave FD; the agent-side shim
+            // owns the master and drives the terminal directly.
+            let slave_fd = recv_fds[0];
+            // SAFETY: slave_fd is a valid PTY slave received via SCM_RIGHTS;
+            // dup'ing yields independent owned descriptors for stdout/stderr.
+            unsafe {
+                let slave_stdout_fd = libc::dup(slave_fd);
+                let slave_stderr_fd = libc::dup(slave_fd);
+                cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    slave_fd,
+                )));
+                cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    slave_stdout_fd,
+                )));
+                cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    slave_stderr_fd,
+                )));
+            }
+        } else if use_pty {
+            // Daemon-owned PTY (mode 2): allocate a pair, give the slave to the
+            // child and relay the master over the session socket.
+            match nix::pty::openpty(None, None) {
+                Ok(pty) => {
+                    let master_file: std::fs::File = pty.master.into();
+                    pty_master_fd = Some(master_file.as_raw_fd());
+                    let master_async = tokio::fs::File::from_std(master_file);
+                    let (r, w) = tokio::io::split(master_async);
+                    pty_reader = Some(r);
+                    pty_writer = Some(w);
+
+                    let slave_file: std::fs::File = pty.slave.into();
+                    // SAFETY: slave_file owns a valid PTY slave fd; dup yields
+                    // independent owned descriptors for stdout/stderr.
+                    let slave_stdout_fd = nix::unistd::dup(slave_file.as_raw_fd())
+                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
+                    let slave_stderr_fd = nix::unistd::dup(slave_file.as_raw_fd())
+                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
+                    cmd.stdin(std::process::Stdio::from(
+                        slave_file.try_clone().unwrap_or_else(|_| unsafe {
+                            std::fs::File::from_raw_fd(libc::dup(slave_file.as_raw_fd()))
+                        }),
+                    ))
+                    .stdout(std::process::Stdio::from(unsafe {
+                        std::fs::File::from_raw_fd(slave_stdout_fd)
+                    }))
+                    .stderr(std::process::Stdio::from(unsafe {
+                        std::fs::File::from_raw_fd(slave_stderr_fd)
+                    }));
+                }
+                Err(_) => {
+                    cmd.stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped());
+                }
+            }
+        } else if session_socket.is_empty() {
+            cmd.stdin(std::process::Stdio::inherit())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit());
+        } else {
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        }
+
+        cmd.env_clear();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        if !workdir.is_empty() {
+            cmd.current_dir(&workdir);
+        }
+
+        // Privilege transition (NO drop to a sandbox; we become the requested
+        // identity). Only attempt setgid/setuid when the target differs from
+        // the daemon's own identity, so the unprivileged test path (target ==
+        // daemon euid) does not call setuid (which would EPERM as non-root).
+        let need_setgid = gid != daemon_gid;
+        let need_setuid = uid != daemon_uid;
+        if need_setgid || need_setuid {
+            // SAFETY: pre_exec runs in the forked child before exec. setgid
+            // must precede setuid so we still have privilege to change the gid.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if need_setgid && libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if need_setuid && libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let child_pid = child.id().unwrap_or_default();
+                active_sessions.register(child_pid, None).await;
+
+                info!(
+                    operation = "run_elevated_spawn",
+                    pid = %child_pid,
+                    command = %argv[0],
+                    uid = %uid,
+                    gid = %gid,
+                    stdio_mode = %stdio_mode,
+                    "Elevated child process spawned"
+                );
+
+                if !session_socket.is_empty() {
+                    let session_path =
+                        String::from_utf8(session_socket.clone()).unwrap_or_default();
+                    let stdout = child.stdout.take();
+                    let stderr = child.stderr.take();
+                    let mut stdin = child.stdin.take();
+                    let mut pty_reader = pty_reader;
+                    let pty_writer =
+                        pty_writer.map(|w| std::sync::Arc::new(tokio::sync::Mutex::new(w)));
+                    let pty_master_fd = pty_master_fd;
+                    let active_sessions_relay = active_sessions.clone();
+
+                    tokio::spawn(async move {
+                        use ah_core::task_manager_wire::{CommandChunkPayload, TaskManagerMessage};
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        use tokio::net::UnixStream;
+                        use tokio::sync::Mutex;
+
+                        let mut child = child;
+                        let stream = match UnixStream::connect(&session_path).await {
+                            Ok(s) => s,
+                            Err(err) => {
+                                warn!(
+                                    operation = "run_elevated_relay_connect_failed",
+                                    pid = %child_pid,
+                                    session_path = %session_path,
+                                    error = %err,
+                                    "Failed to connect to session socket; killing elevated child"
+                                );
+                                let _ = child.start_kill();
+                                let _ = child.wait().await;
+                                active_sessions_relay.unregister(child_pid).await;
+                                return;
+                            }
+                        };
+
+                        let (mut reader, writer) = stream.into_split();
+                        let writer = std::sync::Arc::new(Mutex::new(writer));
+                        let mut output_relay_handles = Vec::new();
+
+                        if let Some(mut pr) = pty_reader.take() {
+                            let w_clone = writer.clone();
+                            output_relay_handles.push(tokio::spawn(async move {
+                                let mut buf = [0u8; 4096];
+                                loop {
+                                    match pr.read(&mut buf).await {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let msg =
+                                                TaskManagerMessage::PtyData(buf[..n].to_vec());
+                                            let mut guard = w_clone.lock().await;
+                                            if msg.write_to(&mut *guard).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        } else {
+                            if let Some(mut so) = stdout {
+                                let w_clone = writer.clone();
+                                output_relay_handles.push(tokio::spawn(async move {
+                                    let mut buf = [0u8; 4096];
+                                    loop {
+                                        match so.read(&mut buf).await {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                let payload = CommandChunkPayload {
+                                                    execution_id: Vec::new(),
+                                                    stream: 0,
+                                                    data: buf[..n].to_vec(),
+                                                };
+                                                let msg = TaskManagerMessage::CommandChunk(payload);
+                                                let mut guard = w_clone.lock().await;
+                                                if msg.write_to(&mut *guard).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }));
+                            }
+                            if let Some(mut se) = stderr {
+                                let w_clone = writer.clone();
+                                output_relay_handles.push(tokio::spawn(async move {
+                                    let mut buf = [0u8; 4096];
+                                    loop {
+                                        match se.read(&mut buf).await {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                let payload = CommandChunkPayload {
+                                                    execution_id: Vec::new(),
+                                                    stream: 1,
+                                                    data: buf[..n].to_vec(),
+                                                };
+                                                let msg = TaskManagerMessage::CommandChunk(payload);
+                                                let mut guard = w_clone.lock().await;
+                                                if msg.write_to(&mut *guard).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }));
+                            }
+                        }
+
+                        let writer_for_exit = writer.clone();
+                        let exit_waiter = tokio::spawn(async move {
+                            let wait_result = child.wait().await;
+                            for relay in output_relay_handles {
+                                let _ = relay.await;
+                            }
+                            active_sessions_relay.unregister(child_pid).await;
+                            if let Ok(status) = wait_result {
+                                let code = status.code().unwrap_or(-1);
+                                info!(
+                                    operation = "run_elevated_exit",
+                                    pid = %child_pid,
+                                    exit_code = %code,
+                                    "Elevated child process exited"
+                                );
+                                let msg = TaskManagerMessage::ExitStatus(code as u32)
+                                    .to_length_prefixed_bytes();
+                                let mut guard = writer_for_exit.lock().await;
+                                let _ = guard.write_all(&msg).await;
+                            }
+                        });
+                        tokio::pin!(exit_waiter);
+
+                        loop {
+                            tokio::select! {
+                                read_res = TaskManagerMessage::read_from(&mut reader) => {
+                                    match read_res {
+                                        Ok(TaskManagerMessage::InjectInput(bytes)) => {
+                                            if let Some(writer) = pty_writer.as_ref() {
+                                                let mut guard = writer.lock().await;
+                                                let _ = guard.write_all(&bytes).await;
+                                                let _ = guard.flush().await;
+                                            } else if let Some(stdin) = stdin.as_mut() {
+                                                let _ = stdin.write_all(&bytes).await;
+                                                let _ = stdin.flush().await;
+                                            }
+                                        }
+                                        Ok(TaskManagerMessage::Signal(sig)) => {
+                                            // SAFETY: kill() with a pid and signal
+                                            // number has no memory safety concerns.
+                                            unsafe {
+                                                let _ = libc::kill(child_pid as i32, sig as i32);
+                                            }
+                                        }
+                                        Ok(TaskManagerMessage::PtyResize((cols, rows))) => {
+                                            if let Some(fd) = pty_master_fd {
+                                                let winsize = libc::winsize {
+                                                    ws_row: rows,
+                                                    ws_col: cols,
+                                                    ws_xpixel: 0,
+                                                    ws_ypixel: 0,
+                                                };
+                                                // SAFETY: fd is the PTY master we
+                                                // own; TIOCSWINSZ reads winsize.
+                                                unsafe {
+                                                    let _ = libc::ioctl(
+                                                        fd,
+                                                        libc::TIOCSWINSZ,
+                                                        &winsize,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(_) => {
+                                            // Other control messages are not
+                                            // meaningful to an elevated child.
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                _ = &mut exit_waiter => break,
+                            }
+                        }
+                    });
+                } else {
+                    let active_sessions_no_socket = active_sessions.clone();
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                        active_sessions_no_socket.unregister(child_pid).await;
+                    });
+                }
+
+                let _ = session_start;
+                Response::elevated_result(crate::types::ElevatedResult {
+                    status: 0,
+                    stdio_mode,
+                })
+            }
+            Err(err) => Response::error(format!("failed to spawn elevated command: {err}")),
+        }
     }
 }
 

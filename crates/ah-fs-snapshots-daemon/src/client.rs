@@ -13,7 +13,8 @@ pub use crate::types::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
     AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
     AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
-    MacosLaunchRequest, MacosLaunchResult,
+    DecisionTokenRegistration, ElevatedResult, MacosLaunchRequest, MacosLaunchResult,
+    RunElevatedRequest,
 };
 use tracing::warn;
 
@@ -597,6 +598,46 @@ impl DaemonClient {
             )),
             _ => Err(DaemonError::ProtocolError(
                 "Unexpected response to AgentFS macOS launch".to_string(),
+            )),
+        }
+    }
+
+    /// Sudo-Broker M7: register a single-use `decision_token` in the daemon's
+    /// capability table, binding it to a canonical command + target identity.
+    /// The broker calls this after policy + approval; a later `RunElevated`
+    /// presenting the same token is validated against this binding and consumes
+    /// it.
+    pub fn register_decision_token(
+        &self,
+        registration: DecisionTokenRegistration,
+    ) -> Result<(), DaemonError> {
+        match self.send_request(Request::RegisterDecisionToken(registration))? {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to RegisterDecisionToken".to_string(),
+            )),
+        }
+    }
+
+    /// Sudo-Broker M7: run an approved privileged command via the daemon,
+    /// passing the requester's stdio FDs (or PTY slave) via `SCM_RIGHTS`. The
+    /// daemon validates the `decision_token`, runs the command as the requested
+    /// identity, and relays stdio/exit over the request's `session_socket`.
+    pub fn run_elevated_with_fds(
+        &self,
+        request: RunElevatedRequest,
+        fds: &[std::os::unix::io::RawFd],
+    ) -> Result<ElevatedResult, DaemonError> {
+        match self.send_request_with_fds(Request::RunElevated(request), fds)? {
+            Response::ElevatedResult(result) => Ok(result),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to RunElevated".to_string(),
             )),
         }
     }

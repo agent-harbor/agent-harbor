@@ -8,7 +8,7 @@
 use crate::core::{self, ShimState};
 #[cfg(target_os = "macos")]
 use crate::hook_safe_io::HookSafeIO;
-use crate::passthrough::{PassthroughConfig, RewriteBuffers};
+use crate::passthrough::{PassthroughConfig, RewriteBuffers, SudoInterceptConfig};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart};
 use std::cell::RefCell;
@@ -610,6 +610,16 @@ unsafe fn emit_exec_command_start(
 
 stackable_hooks::hook! {
     unsafe fn execve(path: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execve {
+        // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
+        if let Some(scfg) = SudoInterceptConfig::from_env() {
+            if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
+                return stackable_hooks::call_next!(
+                    scfg.broker_client.as_ptr(),
+                    buffers.argv_ptr(),
+                    buffers.env_ptr()
+                );
+            }
+        }
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
@@ -632,6 +642,16 @@ stackable_hooks::hook! {
 stackable_hooks::hook! {
     unsafe fn execvp(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execvp {
         let envp_ptr = environ as *const *mut libc::c_char;
+        // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
+        if let Some(scfg) = SudoInterceptConfig::from_env() {
+            if let Some(buffers) = unsafe { scfg.rewrite(argv, envp_ptr) } {
+                return libc::execve(
+                    scfg.broker_client.as_ptr(),
+                    buffers.argv_ptr() as *const *const libc::c_char,
+                    buffers.env_ptr() as *const *const libc::c_char,
+                );
+            }
+        }
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp_ptr) } {
@@ -653,6 +673,16 @@ stackable_hooks::hook! {
 stackable_hooks::hook! {
     unsafe fn execv(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execv {
         let envp_ptr = environ as *const *mut libc::c_char;
+        // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
+        if let Some(scfg) = SudoInterceptConfig::from_env() {
+            if let Some(buffers) = unsafe { scfg.rewrite(argv, envp_ptr) } {
+                return libc::execve(
+                    scfg.broker_client.as_ptr(),
+                    buffers.argv_ptr() as *const *const libc::c_char,
+                    buffers.env_ptr() as *const *const libc::c_char,
+                );
+            }
+        }
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp_ptr) } {
@@ -674,6 +704,18 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn execveat(dirfd: libc::c_int, pathname: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char, flags: libc::c_int) -> libc::c_int => my_execveat {
+        // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
+        if let Some(scfg) = SudoInterceptConfig::from_env() {
+            if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
+                return stackable_hooks::call_next!(
+                    dirfd,
+                    scfg.broker_client.as_ptr(),
+                    buffers.argv_ptr(),
+                    buffers.env_ptr(),
+                    flags
+                );
+            }
+        }
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
@@ -694,6 +736,16 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn execvpe(file: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execvpe {
+        // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
+        if let Some(scfg) = SudoInterceptConfig::from_env() {
+            if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
+                return stackable_hooks::call_next!(
+                    scfg.broker_client.as_ptr(),
+                    buffers.argv_ptr(),
+                    buffers.env_ptr()
+                );
+            }
+        }
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
@@ -711,12 +763,23 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawn(pid: *mut libc::pid_t, path: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawn {
+        // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
+        let sudo_cfg = SudoInterceptConfig::from_env();
+        let mut _sudo_buffers: Option<RewriteBuffers> = None;
         // Check passthrough mode (command recording)
         let rewrite_cfg = PassthroughConfig::from_env();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
-        let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = rewrite_cfg.as_ref() {
+        let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = sudo_cfg.as_ref() {
+            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+                _sudo_buffers = Some(buffers);
+                let buf_ref = _sudo_buffers.as_ref().unwrap();
+                (cfg.broker_client.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
+            } else {
+                (path, argv, envp)
+            }
+        } else if let Some(cfg) = rewrite_cfg.as_ref() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
                 _rewrite_buffers = Some(buffers);
                 let buf_ref = _rewrite_buffers.as_ref().unwrap();
@@ -800,12 +863,23 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawnp(pid: *mut libc::pid_t, file: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawnp {
+        // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
+        let sudo_cfg = SudoInterceptConfig::from_env();
+        let mut _sudo_buffers: Option<RewriteBuffers> = None;
         // Check passthrough mode (command recording)
         let rewrite_cfg = PassthroughConfig::from_env();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
-        let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = rewrite_cfg.as_ref() {
+        let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = sudo_cfg.as_ref() {
+            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+                _sudo_buffers = Some(buffers);
+                let buf_ref = _sudo_buffers.as_ref().unwrap();
+                (cfg.broker_client.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
+            } else {
+                (file, argv, envp)
+            }
+        } else if let Some(cfg) = rewrite_cfg.as_ref() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
                 _rewrite_buffers = Some(buffers);
                 let buf_ref = _rewrite_buffers.as_ref().unwrap();

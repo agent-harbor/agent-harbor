@@ -50,6 +50,22 @@ pub enum Request {
     /// `QgroupShowBtrfs`. Lives at the end of the union to preserve
     /// byte-stable selectors for earlier variants.
     ZfsListSnapshot(Vec<u8>),
+    /// Register a single-use `decision_token` in the daemon's in-memory
+    /// capability table (Sudo-Broker M7). The broker, after policy + human
+    /// approval, calls this to bind a token to (canonical command, requested
+    /// identity); a later `RunElevated` carrying the same token is validated
+    /// and the token consumed. Resolves Open Question 2 (capability table, no
+    /// shared secret). Lives at the end of the union to preserve byte-stable
+    /// selectors for earlier variants.
+    RegisterDecisionToken(DecisionTokenRegistration),
+    /// Run an approved privileged command as the requested identity (root by
+    /// default) WITHOUT the privilege-drop step, reusing the same PTY modes +
+    /// session-socket signal/resize/exit relay as `LaunchAgentfsSandbox`. The
+    /// daemon authorizes via the broker-minted single-use `decision_token`
+    /// (NOT raw peer uid), so the broker — not the daemon — owns sudo policy.
+    /// Added in Sudo-Broker M7. Lives at the end of the union to preserve
+    /// byte-stable selectors for earlier variants.
+    RunElevated(RunElevatedRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -73,6 +89,69 @@ pub enum Response {
     /// 2026-06-02 (Issue 3 of bench-followup-bugs) — placed at the end of
     /// the union to preserve byte-stable selectors for earlier variants.
     ZfsSnapshotUsage((u64, u64)),
+    /// Result of `Request::RunElevated` (Sudo-Broker M7). The spawn outcome:
+    /// the child is launched and (when a `session_socket` is provided) its
+    /// stdio/exit are relayed over that socket, exactly like
+    /// `AgentfsLaunchResult`. Lives at the end of the union to preserve
+    /// byte-stable selectors for earlier variants.
+    ElevatedResult(ElevatedResult),
+}
+
+/// Registration of a single-use `decision_token` for a later `RunElevated`
+/// (Sudo-Broker M7). The broker mints the token after policy + approval and
+/// binds it to the canonical command and requested identity; the daemon stores
+/// it and validates+consumes it when the matching `RunElevated` arrives.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct DecisionTokenRegistration {
+    /// Opaque single-use token bytes (broker-generated random nonce).
+    pub decision_token: Vec<u8>,
+    /// Canonical command string the token authorizes (the daemon binds the
+    /// token to it so a stray `RunElevated` with a different command is
+    /// refused). UTF-8 bytes.
+    pub canonical_command: Vec<u8>,
+    /// Target identity the token authorizes.
+    pub run_as_uid: u32,
+    pub run_as_gid: u32,
+}
+
+/// Request to run an approved privileged command (Sudo-Broker M7). Mirrors
+/// `MacosLaunchRequest` minus the seatbelt/chroot fields — there is no
+/// privilege-drop sandboxing here; the command runs *elevated* as the requested
+/// identity. Authorization is by the single-use `decision_token`, not peer uid.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct RunElevatedRequest {
+    /// argv (program + args), each entry is UTF-8 bytes.
+    pub argv: Vec<Vec<u8>>,
+    /// Environment variables as (key, value) UTF-8 byte pairs.
+    pub env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Working directory to run in.
+    pub workdir: Vec<u8>,
+    /// Target identity (0 = root).
+    pub run_as_uid: u32,
+    pub run_as_gid: u32,
+    /// Opaque, single-use decision token minted by the broker after policy +
+    /// approval. The daemon validates it against the capability table and
+    /// consumes it.
+    pub decision_token: Vec<u8>,
+    /// Canonical command string. Must match the registered token's binding.
+    pub canonical_command: Vec<u8>,
+    /// Stdio mode: 1=FDs via SCM_RIGHTS, 2=daemon PTY, 3=client PTY slave via
+    /// SCM_RIGHTS (preferred).
+    pub stdio_mode: u8,
+    /// Number of fds attached (3 for mode 1, 1 for mode 3).
+    pub fd_count: u8,
+    /// Optional session socket path for the signal/resize/exit control plane.
+    pub session_socket: Vec<u8>,
+}
+
+/// Result of a daemon-run elevated command (Sudo-Broker M7).
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct ElevatedResult {
+    /// Spawn status: 0 on success (the child was launched; its exit status is
+    /// relayed over the session socket as `ExitStatus`).
+    pub status: u32,
+    /// Stdio mode actually used by the daemon.
+    pub stdio_mode: u8,
 }
 
 /// macOS privileged launch request (trampoline).
@@ -419,5 +498,9 @@ impl Response {
 
     pub fn zfs_snapshot_usage(used: u64, referenced: u64) -> Self {
         Self::ZfsSnapshotUsage((used, referenced))
+    }
+
+    pub fn elevated_result(result: ElevatedResult) -> Self {
+        Self::ElevatedResult(result)
     }
 }
