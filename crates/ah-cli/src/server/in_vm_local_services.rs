@@ -2385,6 +2385,7 @@ impl LocalServices for InVmLocalServices {
             out_file: Some(ahr_path.clone()),
             brotli_q: 4,
             output_buffer: Some(output_buffer.clone()),
+            output_buffer_max_bytes: Some(AGENT_FAILURE_OUTPUT_TAIL_BYTES),
             mitm_proxy_listen,
             mitm_proxy_env,
             trace_shim_path,

@@ -3776,6 +3776,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             follower_send_timeout_ms: 500,
             session_socket_grace_period_ms: 5000, // 5 seconds
             output_buffer: Some(output_buffer.clone()),
+            output_buffer_max_bytes: None,
             mitm_proxy_listen: None,
             mitm_proxy_env: None,
             trace_shim_path: None,

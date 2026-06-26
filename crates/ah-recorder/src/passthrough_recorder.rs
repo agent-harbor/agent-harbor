@@ -143,6 +143,13 @@ pub struct PassthroughRecorderConfig {
     /// This is separate from the session socket backlog and persists after completion.
     pub output_buffer: Option<Arc<Mutex<Vec<u8>>>>,
 
+    /// Optional byte cap for [`Self::output_buffer`].
+    ///
+    /// When set, the buffer keeps only the newest `N` bytes. The AHR recording
+    /// and session socket backlog are unaffected; this only bounds auxiliary
+    /// programmatic capture used for summaries and error tails.
+    pub output_buffer_max_bytes: Option<usize>,
+
     /// SC17: when set, the recorder will spawn an in-process raw TLS MITM
     /// LLM proxy on this address before launching the agent and tear it
     /// down on agent exit.
@@ -242,10 +249,34 @@ impl Default for PassthroughRecorderConfig {
             follower_send_timeout_ms: 500,
             session_socket_grace_period_ms: 5000, // 5 seconds
             output_buffer: None,
+            output_buffer_max_bytes: None,
             mitm_proxy_listen: None,
             mitm_proxy_env: None,
             trace_shim_path: None,
         }
+    }
+}
+
+fn append_to_output_buffer(buffer: &Arc<Mutex<Vec<u8>>>, data: &[u8], max_bytes: Option<usize>) {
+    let Ok(mut guard) = buffer.lock() else {
+        return;
+    };
+
+    match max_bytes {
+        Some(0) => guard.clear(),
+        Some(max_bytes) if data.len() >= max_bytes => {
+            guard.clear();
+            guard.extend_from_slice(&data[data.len() - max_bytes..]);
+        }
+        Some(max_bytes) => {
+            let overflow = guard.len().saturating_add(data.len()).saturating_sub(max_bytes);
+            if overflow > 0 {
+                let drain_len = overflow.min(guard.len());
+                guard.drain(..drain_len);
+            }
+            guard.extend_from_slice(data);
+        }
+        None => guard.extend_from_slice(data),
     }
 }
 
@@ -1378,9 +1409,11 @@ impl PassthroughRecorder {
                                 stats.process_data(data);
                                 // Append to output buffer if provided
                                 if let Some(ref buf) = self.config.output_buffer {
-                                    if let Ok(mut buf_guard) = buf.lock() {
-                                        buf_guard.extend_from_slice(data);
-                                    }
+                                    append_to_output_buffer(
+                                        buf,
+                                        data,
+                                        self.config.output_buffer_max_bytes,
+                                    );
                                 }
                             }
 
@@ -1500,9 +1533,11 @@ impl PassthroughRecorder {
                             // Track output stats and capture to buffer
                             stats.process_data(&data);
                             if let Some(ref buf) = self.config.output_buffer {
-                                if let Ok(mut buf_guard) = buf.lock() {
-                                    buf_guard.extend_from_slice(&data);
-                                }
+                                append_to_output_buffer(
+                                    buf,
+                                    &data,
+                                    self.config.output_buffer_max_bytes,
+                                );
                             }
 
                             // Broadcast to session socket followers
@@ -1632,6 +1667,20 @@ mod tests {
 
         // Should be capped at max_frames
         assert!(backlog.frames.len() <= 3);
+    }
+
+    #[test]
+    fn output_buffer_cap_keeps_newest_bytes() {
+        let mut log = TestLog::new("output-buffer-cap-keeps-newest-bytes");
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+
+        append_to_output_buffer(&buffer, b"abcdef", Some(8));
+        append_to_output_buffer(&buffer, b"ghij", Some(8));
+        append_to_output_buffer(&buffer, b"klmnop", Some(8));
+
+        let captured = buffer.lock().expect("output buffer lock").clone();
+        log.record(format!("captured={:?}", String::from_utf8_lossy(&captured)));
+        assert_eq!(captured, b"ijklmnop");
     }
 
     // Note: Full integration tests for PassthroughRecorder are in
