@@ -90,6 +90,11 @@ use ah_core::task_manager::SessionEvent;
 use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
 
 const AGENT_FAILURE_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+const GIT_WORKSPACE_INSPECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const GIT_WORKSPACE_INSPECTION_TERM_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(250);
+const GIT_WORKSPACE_INSPECTION_KILL_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(250);
 
 /// Production `LocalServices` for the in-VM daemon.
 ///
@@ -2592,6 +2597,120 @@ fn git_command_for_workspace(cwd: &Path) -> tokio::process::Command {
     command
 }
 
+fn configure_git_inspection_process_group(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+}
+
+async fn command_output_with_timeout(
+    mut command: tokio::process::Command,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    configure_git_inspection_process_group(&mut command);
+    command.kill_on_drop(true);
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+
+    let child = command.spawn().map_err(|e| format!("`{label}` spawn failed: {e}"))?;
+    #[cfg(unix)]
+    let process_group_id = child.id().map(|pid| pid as libc::pid_t);
+    #[cfg(not(unix))]
+    let process_group_id = child.id();
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(err)) => Err(format!("`{label}` failed while waiting: {err}")),
+        Err(_) => {
+            terminate_git_inspection_process_group(process_group_id).await;
+            Err(format!(
+                "`{label}` timed out after {}",
+                format_git_inspection_timeout(timeout)
+            ))
+        }
+    }
+}
+
+fn format_git_inspection_timeout(timeout: std::time::Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+#[cfg(unix)]
+async fn terminate_git_inspection_process_group(process_group_id: Option<libc::pid_t>) {
+    let Some(pgid) = process_group_id else {
+        return;
+    };
+    if pgid <= 0 || !git_inspection_process_group_exists(pgid) {
+        return;
+    }
+
+    signal_git_inspection_process_group(pgid, libc::SIGTERM);
+    wait_for_git_inspection_process_group_exit(pgid, GIT_WORKSPACE_INSPECTION_TERM_GRACE).await;
+
+    if git_inspection_process_group_exists(pgid) {
+        signal_git_inspection_process_group(pgid, libc::SIGKILL);
+        wait_for_git_inspection_process_group_exit(pgid, GIT_WORKSPACE_INSPECTION_KILL_GRACE).await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminate_git_inspection_process_group(_process_group_id: Option<u32>) {}
+
+#[cfg(unix)]
+async fn wait_for_git_inspection_process_group_exit(pgid: libc::pid_t, grace: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + grace;
+    while git_inspection_process_group_exists(pgid) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+fn signal_git_inspection_process_group(pgid: libc::pid_t, signal: libc::c_int) {
+    let target = -pgid;
+    let rc = unsafe { libc::kill(target, signal) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            warn!(
+                component = "in-vm-local-services",
+                pgid, signal, "failed to signal timed-out git inspection process group: {err}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn git_inspection_process_group_exists(pgid: libc::pid_t) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    !matches!(err.raw_os_error(), Some(code) if code == libc::ESRCH)
+}
+
+async fn run_git_workspace_output(
+    cwd: &Path,
+    args: &[&str],
+    label: &str,
+) -> Result<std::process::Output, String> {
+    let mut command = git_command_for_workspace(cwd);
+    command.args(args);
+    command_output_with_timeout(command, label, GIT_WORKSPACE_INSPECTION_TIMEOUT).await
+}
+
 /// Run `git -C <cwd> diff HEAD` and return the captured stdout.
 ///
 /// When `HEAD` is unborn (a brand-new `git init` with no commits) we
@@ -2599,27 +2718,36 @@ fn git_command_for_workspace(cwd: &Path) -> tokio::process::Command {
 /// just made its first change still produces a meaningful diff.
 async fn run_git_diff(cwd: &Path) -> Result<String, String> {
     // Probe HEAD: rev-parse exits non-zero on unborn HEAD.
-    let head_present = git_command_for_workspace(cwd)
-        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .output()
-        .await
-        .map(|out| out.status.success())
-        .unwrap_or(false);
+    let head_present = run_git_workspace_output(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        "git rev-parse --verify --quiet HEAD",
+    )
+    .await
+    .map(|out| out.status.success())?;
 
-    let mut cmd = git_command_for_workspace(cwd);
     if head_present {
-        cmd.args(["diff", "HEAD"]);
+        let out = run_git_workspace_output(cwd, &["diff", "HEAD"], "git diff HEAD").await?;
+        if !out.status.success() {
+            return Err(format!(
+                "`git diff HEAD` failed (status={:?}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
         // Diff every tracked-or-untracked file against the empty tree.
         // `git ls-files --others --exclude-standard` lists untracked
         // files; we add them with `--no-index` per file. For SC9's
         // single-file demo this keeps the implementation focused —
         // an `init && touch a` workflow still surfaces `a` in the diff.
-        let ls = git_command_for_workspace(cwd)
-            .args(["ls-files", "--others", "--exclude-standard"])
-            .output()
-            .await
-            .map_err(|e| format!("`git ls-files` spawn failed: {e}"))?;
+        let ls = run_git_workspace_output(
+            cwd,
+            &["ls-files", "--others", "--exclude-standard"],
+            "git ls-files --others --exclude-standard",
+        )
+        .await?;
         if !ls.status.success() {
             return Err(format!(
                 "`git ls-files` failed (status={:?}): {}",
@@ -2630,11 +2758,12 @@ async fn run_git_diff(cwd: &Path) -> Result<String, String> {
         let untracked = String::from_utf8_lossy(&ls.stdout);
         let mut combined = String::new();
         for path in untracked.lines().filter(|l| !l.is_empty()) {
-            let out = git_command_for_workspace(cwd)
-                .args(["diff", "--no-index", "--", "/dev/null", path])
-                .output()
-                .await
-                .map_err(|e| format!("`git diff --no-index` spawn failed: {e}"))?;
+            let out = run_git_workspace_output(
+                cwd,
+                &["diff", "--no-index", "--", "/dev/null", path],
+                &format!("git diff --no-index -- /dev/null {path}"),
+            )
+            .await?;
             // `git diff` exits 1 when there are differences; that's
             // expected — we only treat >1 as an actual error.
             if out.status.code().unwrap_or(0) > 1 {
@@ -2645,27 +2774,14 @@ async fn run_git_diff(cwd: &Path) -> Result<String, String> {
             }
             combined.push_str(&String::from_utf8_lossy(&out.stdout));
         }
-        return Ok(combined);
+        Ok(combined)
     }
-
-    let out = cmd.output().await.map_err(|e| format!("`git diff HEAD` spawn failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "`git diff HEAD` failed (status={:?}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 /// Run `git -C <cwd> diff --stat HEAD` to produce the summary line.
 async fn run_git_diff_stat(cwd: &Path) -> Result<String, String> {
-    let out = git_command_for_workspace(cwd)
-        .args(["diff", "--stat", "HEAD"])
-        .output()
-        .await
-        .map_err(|e| format!("`git diff --stat HEAD` spawn failed: {e}"))?;
+    let out =
+        run_git_workspace_output(cwd, &["diff", "--stat", "HEAD"], "git diff --stat HEAD").await?;
     if !out.status.success() {
         // Unborn HEAD or other benign case — return empty rather than
         // bubbling the error; the diff text itself is the source of
@@ -3318,11 +3434,8 @@ fn write_in_vm_branch_file_bytes(cwd: &Path, rel: &Path, bytes: &[u8]) -> Result
 /// invocation. Returns the trimmed-as-utf8 stdout on success, or a
 /// detailed error string on non-zero exit / spawn failure.
 async fn run_git_command(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = git_command_for_workspace(cwd)
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| format!("`git {args:?}` spawn failed: {e}"))?;
+    let label = format!("git {}", args.join(" "));
+    let out = run_git_workspace_output(cwd, args, &label).await?;
     if !out.status.success() {
         return Err(format!(
             "`git {args:?}` failed (status={:?}): {}",
@@ -3346,11 +3459,8 @@ async fn run_git_rev_parse(cwd: &Path, refname: &str) -> Result<String, String> 
 /// payload's base64 encoding.
 async fn run_git_show(cwd: &Path, sha: &str, path: &str) -> Result<Vec<u8>, String> {
     let spec = format!("{sha}:{path}");
-    let out = git_command_for_workspace(cwd)
-        .args(["show", &spec])
-        .output()
-        .await
-        .map_err(|e| format!("`git show {spec}` spawn failed: {e}"))?;
+    let label = format!("git show {spec}");
+    let out = run_git_workspace_output(cwd, &["show", &spec], &label).await?;
     if !out.status.success() {
         return Err(format!(
             "`git show {spec}` failed (status={:?}): {}",
@@ -3367,23 +3477,19 @@ async fn run_git_show(cwd: &Path, sha: &str, path: &str) -> Result<Vec<u8>, Stri
 /// create it from current HEAD.
 async fn run_git_checkout(cwd: &Path, branch_id: &str) -> Result<(), String> {
     // Try plain checkout first; on failure create the branch.
-    let exists = git_command_for_workspace(cwd)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch_id}"),
-        ])
-        .output()
-        .await
-        .map(|out| out.status.success())
-        .unwrap_or(false);
+    let branch_ref = format!("refs/heads/{branch_id}");
+    let rev_parse_label = format!("git rev-parse --verify --quiet {branch_ref}");
+    let exists = run_git_workspace_output(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", &branch_ref],
+        &rev_parse_label,
+    )
+    .await
+    .map(|out| out.status.success())?;
     if exists {
-        let out = git_command_for_workspace(cwd)
-            .args(["checkout", "-q", branch_id])
-            .output()
-            .await
-            .map_err(|e| format!("`git checkout {branch_id}` spawn failed: {e}"))?;
+        let checkout_label = format!("git checkout {branch_id}");
+        let out =
+            run_git_workspace_output(cwd, &["checkout", "-q", branch_id], &checkout_label).await?;
         if !out.status.success() {
             return Err(format!(
                 "`git checkout {branch_id}` failed: {}",
@@ -3391,11 +3497,10 @@ async fn run_git_checkout(cwd: &Path, branch_id: &str) -> Result<(), String> {
             ));
         }
     } else {
-        let out = git_command_for_workspace(cwd)
-            .args(["checkout", "-q", "-b", branch_id])
-            .output()
-            .await
-            .map_err(|e| format!("`git checkout -b {branch_id}` spawn failed: {e}"))?;
+        let checkout_label = format!("git checkout -b {branch_id}");
+        let out =
+            run_git_workspace_output(cwd, &["checkout", "-q", "-b", branch_id], &checkout_label)
+                .await?;
         if !out.status.success() {
             return Err(format!(
                 "`git checkout -b {branch_id}` failed: {}",
@@ -4333,6 +4438,40 @@ diff --git a/y b/y
         assert!(
             err.message.contains("in-VM diff failed"),
             "error should explain the failed in-VM inspection, got: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_git_inspection_command_kills_process_group() {
+        let log = create_test_log("git-inspection-timeout-kills-process-group");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker = tmp.path().join("grandchild-survived");
+        std::fs::write(&log, format!("marker={}\n", marker.display())).expect("write test log");
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sh -c 'sleep 1; printf escaped > \"$1\"' child \"$1\" & wait")
+            .arg("parent")
+            .arg(&marker);
+
+        let err = command_output_with_timeout(
+            command,
+            "timeout process group regression",
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .expect_err("sleeping process tree should time out");
+        assert!(
+            err.contains("timed out"),
+            "timeout error should be explicit, got: {err}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+        assert!(
+            !marker.exists(),
+            "timed-out git inspection must kill grandchildren in its process group"
         );
     }
 

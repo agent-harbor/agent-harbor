@@ -1,0 +1,40 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Pure route-breadcrumb helpers for the Task Details page.
+ */
+
+export type TaskDetailsRouteBreadcrumbKind = 'workspace' | 'session' | 'task';
+
+export interface TaskDetailsRouteBreadcrumbLabel {
+  kind: TaskDetailsRouteBreadcrumbKind;
+  label: string;
+}
+
+export interface TaskDetailsRouteBreadcrumbInput {
+  taskId: string | null | undefined;
+  workspaceName: string | null | undefined;
+}
+
+/**
+ * Builds the compact app-shell breadcrumb labels for Task Details.
+ *
+ * Local AHR sessions often have no VCS URL, so callers should derive
+ * `workspaceName` from the session workspace mount path before calling this
+ * helper. Avoiding the generic literal "workspace" keeps the app shell aligned
+ * with the in-page SessionBreadcrumbs component and Storybook designs.
+ */
+export function buildTaskDetailsRouteBreadcrumbLabels(
+  input: TaskDetailsRouteBreadcrumbInput,
+): TaskDetailsRouteBreadcrumbLabel[] {
+  const taskId = input.taskId?.trim();
+  if (!taskId) return [];
+
+  const workspaceName = input.workspaceName?.trim() || 'Unknown';
+  return [
+    { kind: 'workspace', label: workspaceName },
+    { kind: 'session', label: `session-${taskId}` },
+    { kind: 'task', label: `Task ${taskId}` },
+  ];
+}

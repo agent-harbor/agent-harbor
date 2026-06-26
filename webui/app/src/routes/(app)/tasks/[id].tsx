@@ -100,6 +100,7 @@ import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
 import { resolveSelectedLeafSessionId } from '../../../viewmodel/task-details-session-resolution-vm';
 import { getRepoName, promptDisplayTitle } from '../../../viewmodel/session-card-vm';
+import { buildTaskDetailsRouteBreadcrumbLabels } from '../../../viewmodel/task-details-route-breadcrumbs-vm';
 
 type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
@@ -999,18 +1000,21 @@ export default function TaskDetailsPage() {
     const currentTaskId = taskId();
 
     if (currentTaskId && currentTask) {
-      setBreadcrumbs([
-        {
-          label: 'workspace',
-          onClick: () => navigate('/'),
-        },
-        {
-          label: `session-${currentTaskId}`,
-        },
-        {
-          label: `Task ${currentTaskId}`,
-        },
-      ]);
+      setBreadcrumbs(
+        buildTaskDetailsRouteBreadcrumbLabels({
+          taskId: currentTaskId,
+          workspaceName: workspaceName(),
+        }).map(crumb =>
+          crumb.kind === 'workspace'
+            ? {
+                label: crumb.label,
+                onClick: () => navigate('/'),
+              }
+            : {
+                label: crumb.label,
+              },
+        ),
+      );
     } else {
       setBreadcrumbs([]);
     }
