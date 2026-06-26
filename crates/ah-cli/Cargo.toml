@@ -67,9 +67,6 @@ signal-hook = "0.3"
 
 # Platform-specific dependencies
 [target.'cfg(unix)'.dependencies]
-# Used by `ah system check-fuse-passthrough` to decompress
-# `/proc/config.gz` while looking for `CONFIG_FUSE_PASSTHROUGH`.
-flate2 = "1"
 libc = "0.2"
 nix = { workspace = true, features = ["fs", "ioctl", "user"] }
 
@@ -232,6 +229,7 @@ ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-sandbox = { workspace = true }
+flate2 = "1"
 
 # UI and TUI dependencies
 ah-mux = { workspace = true, features = ["ah-native"] }

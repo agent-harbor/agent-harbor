@@ -397,6 +397,7 @@ pub async fn launch(
         };
         return (StatusCode::OK, Json(body)).into_response();
     }
+    remember_active_vm_session_launch(&state, &session_id, spec.clone()).await;
 
     // (3) Await the in-VM daemon's enrollment via the LIVE presence
     //     registry. Because the launcher and the handler share the
@@ -463,7 +464,7 @@ pub async fn launch(
             )
             .await;
             VmSessionLaunchResponse {
-                session_id,
+                session_id: session_id.clone(),
                 executor_id: vm_id.clone(),
                 status: "timeout".to_string(),
                 bootstrap_jti: minted.jti,
@@ -476,7 +477,10 @@ pub async fn launch(
         }
     };
     if vm_session_launch_response_is_terminal(&response) {
-        if let Err(detail) = state.vm_session_launcher.teardown(&spec).await {
+        if let Err(detail) =
+            teardown_active_vm_session_launch(&state, &session_id, "terminal VM session response")
+                .await
+        {
             warn!(
                 vm_id = %vm_id,
                 error = %detail,
@@ -490,6 +494,29 @@ pub async fn launch(
         "vm-sessions/launch outcome"
     );
     (StatusCode::OK, Json(response)).into_response()
+}
+
+async fn remember_active_vm_session_launch(state: &AppState, session_id: &str, spec: VmLaunchSpec) {
+    state
+        .active_vm_session_launches
+        .lock()
+        .await
+        .insert(session_id.to_string(), spec);
+}
+
+pub(crate) async fn teardown_active_vm_session_launch(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    let spec = state.active_vm_session_launches.lock().await.remove(session_id);
+    let Some(spec) = spec else {
+        return Ok(false);
+    };
+    state.vm_session_launcher.teardown(&spec).await.map_err(|detail| {
+        format!("teardown active VM session '{session_id}' during {reason} failed: {detail}")
+    })?;
+    Ok(true)
 }
 
 fn vm_session_launch_response_is_terminal(response: &VmSessionLaunchResponse) -> bool {

@@ -113,6 +113,16 @@ interface SessionStatus {
   visible: boolean;
 }
 
+type MockPaintFrame =
+  | Buffer
+  | {
+      png: Buffer;
+      bitmap?: Buffer;
+      width?: number;
+      height?: number;
+      empty?: boolean;
+    };
+
 /**
  * Request parameters for submitting a research brief.
  */
@@ -165,7 +175,7 @@ interface AutomationRpcTestState {
   }>;
   capturePageCalls: number;
   paintInvalidations: number;
-  paintFrameQueue: Buffer[];
+  paintFrameQueue: MockPaintFrame[];
   launchPersistentContextCalls: unknown[][];
 }
 
@@ -190,6 +200,29 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     paintFrameQueue: [],
     launchPersistentContextCalls: [],
   };
+}
+
+function paintFrame(png: Buffer, pixels: Array<[number, number, number, number]>): MockPaintFrame {
+  return {
+    png,
+    bitmap: Buffer.from(pixels.flat()),
+    width: pixels.length,
+    height: 1,
+  };
+}
+
+function solidPaintFrame(png: Buffer): MockPaintFrame {
+  return paintFrame(png, [
+    [32, 32, 32, 255],
+    [32, 32, 32, 255],
+  ]);
+}
+
+function variedPaintFrame(png: Buffer): MockPaintFrame {
+  return paintFrame(png, [
+    [32, 32, 32, 255],
+    [224, 224, 224, 255],
+  ]);
 }
 
 async function withAutomationRpcModule<T>(
@@ -281,8 +314,18 @@ export class BrowserWindow {
       invalidate: () => {
         state().paintInvalidations += 1;
         const listeners = [...this.paintListeners];
-        const frame = state().paintFrameQueue.shift() ?? Buffer.from('offscreen-paint-frame');
-        const image = { toPNG: () => frame };
+        const queuedFrame = state().paintFrameQueue.shift() ?? Buffer.from('offscreen-paint-frame');
+        const frame = Buffer.isBuffer(queuedFrame) ? { png: queuedFrame } : queuedFrame;
+        const png = frame.png;
+        const bitmap = frame.bitmap ?? png;
+        const width = frame.width ?? this.options.width ?? 800;
+        const height = frame.height ?? this.options.height ?? 600;
+        const image = {
+          toPNG: () => png,
+          isEmpty: () => frame.empty ?? png.length === 0,
+          getSize: () => ({ width, height }),
+          getBitmap: () => bitmap,
+        };
         for (const listener of listeners) {
           listener({}, { x: 0, y: 0, width: this.options.width, height: this.options.height }, image);
         }
@@ -836,6 +879,68 @@ test.describe('modern browser automation path', () => {
       }
 
       expect(state.paintInvalidations).toBe(2);
+      expect(state.capturePageCalls).toBe(0);
+    });
+  });
+
+  test('sessionEvalScript skips empty and single-color offscreen paint frames', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('screenshot-profile-solid-frame');
+      const solidBytes = Buffer.from('solid-frame');
+      const screenshotBytes = Buffer.from('varied-frame');
+      state.paintFrameQueue.push(
+        { png: Buffer.alloc(0), bitmap: Buffer.alloc(0), empty: true },
+        solidPaintFrame(solidBytes),
+        variedPaintFrame(screenshotBytes),
+      );
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          111,
+        );
+        const openResponse = rpcResponse(openMessages, 111);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'screenshot-profile-solid-frame', root: profilePath },
+            script: 'const shot = await browser.screenshot("shot.png"); return shot.path;',
+            options: { timeoutMs: 1000 },
+          },
+          112,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 112);
+        expect(evalResponse.result).toMatchObject({
+          result: 'shot.png',
+          artifacts: [
+            {
+              path: 'shot.png',
+              mime: 'image/png',
+              bytes: screenshotBytes.length,
+              body_base64: screenshotBytes.toString('base64'),
+            },
+          ],
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.paintInvalidations).toBe(3);
       expect(state.capturePageCalls).toBe(0);
     });
   });

@@ -924,7 +924,7 @@ return {{ path: shot.path, full_page: {full_page} }};
         let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
         let mut error = execution.error;
         let (width, height) = if error.is_none() {
-            match validate_screenshot_output(&self.output) {
+            match validate_screenshot_output(&self.output, self.wait_for.is_some()) {
                 Ok(dimensions) => dimensions,
                 Err(err) => {
                     error = Some(BrowserScriptError {
@@ -1870,8 +1870,7 @@ fn option_js_string(value: Option<&str>) -> Result<String> {
         .map(|value| value.unwrap_or_else(|| "null".to_string()))
 }
 
-fn png_dimensions(path: &Path) -> Result<(u32, u32)> {
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+fn png_dimensions(bytes: &[u8], path: &Path) -> Result<(u32, u32)> {
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         bail!("not a PNG: {}", path.display());
     }
@@ -1880,14 +1879,15 @@ fn png_dimensions(path: &Path) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
-fn validate_screenshot_output(path: &Path) -> Result<(u32, u32)> {
+fn validate_screenshot_output(path: &Path, require_painted_content: bool) -> Result<(u32, u32)> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("screenshot artifact was not written: {}", path.display()))?;
     if metadata.len() == 0 {
         bail!("screenshot artifact is empty: {}", path.display());
     }
 
-    let (width, height) = png_dimensions(path)
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let (width, height) = png_dimensions(&bytes, path)
         .with_context(|| format!("validating screenshot artifact {}", path.display()))?;
     if width == 0 || height == 0 {
         bail!(
@@ -1897,7 +1897,198 @@ fn validate_screenshot_output(path: &Path) -> Result<(u32, u32)> {
             path.display()
         );
     }
+    if require_painted_content
+        && matches!(
+            png_has_pixel_variation(&bytes)
+                .with_context(|| format!("checking screenshot content {}", path.display()))?,
+            Some(false)
+        )
+    {
+        bail!(
+            "screenshot artifact appears blank or single-color after wait condition: {}",
+            path.display()
+        );
+    }
     Ok((width, height))
+}
+
+fn png_has_pixel_variation(bytes: &[u8]) -> Result<Option<bool>> {
+    let Some((info, compressed_idat)) = parse_png_for_content_check(bytes)? else {
+        return Ok(None);
+    };
+    let Some(layout) = PngScanlineLayout::for_info(&info) else {
+        return Ok(None);
+    };
+
+    let mut decoder = flate2::read::ZlibDecoder::new(&compressed_idat[..]);
+    let mut raw = Vec::new();
+    decoder.read_to_end(&mut raw).context("inflate PNG IDAT")?;
+    let expected_len = (layout.row_bytes + 1)
+        .checked_mul(info.height as usize)
+        .context("PNG dimensions overflow")?;
+    if raw.len() < expected_len {
+        bail!(
+            "PNG IDAT decoded to {} bytes, expected at least {}",
+            raw.len(),
+            expected_len
+        );
+    }
+
+    let mut previous = vec![0_u8; layout.row_bytes];
+    let mut current = vec![0_u8; layout.row_bytes];
+    let mut first_pixel: Option<Vec<u8>> = None;
+    for row in 0..info.height as usize {
+        let row_offset = row * (layout.row_bytes + 1);
+        let filter = raw[row_offset];
+        let scanline = &raw[row_offset + 1..row_offset + 1 + layout.row_bytes];
+        unfilter_png_scanline(
+            filter,
+            scanline,
+            &previous,
+            &mut current,
+            layout.bytes_per_pixel,
+        )
+        .with_context(|| format!("decode PNG row {row}"))?;
+        for pixel in current.chunks_exact(layout.channels) {
+            if let Some(first) = first_pixel.as_ref() {
+                if pixel != first.as_slice() {
+                    return Ok(Some(true));
+                }
+            } else {
+                first_pixel = Some(pixel.to_vec());
+            }
+        }
+        previous.copy_from_slice(&current);
+    }
+
+    Ok(first_pixel.map(|_| false))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PngContentInfo {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PngScanlineLayout {
+    channels: usize,
+    bytes_per_pixel: usize,
+    row_bytes: usize,
+}
+
+impl PngScanlineLayout {
+    fn for_info(info: &PngContentInfo) -> Option<Self> {
+        if info.bit_depth != 8 || info.width == 0 || info.height == 0 {
+            return None;
+        }
+        let channels: usize = match info.color_type {
+            0 => 1,
+            2 => 3,
+            6 => 4,
+            _ => return None,
+        };
+        let row_bytes = channels.checked_mul(info.width as usize)?;
+        Some(Self {
+            channels,
+            bytes_per_pixel: channels,
+            row_bytes,
+        })
+    }
+}
+
+fn parse_png_for_content_check(bytes: &[u8]) -> Result<Option<(PngContentInfo, Vec<u8>)>> {
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Ok(None);
+    }
+
+    let mut offset = 8usize;
+    let mut info = None;
+    let mut idat = Vec::new();
+    while offset + 12 <= bytes.len() {
+        let length = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let data_start = offset + 8;
+        let data_end = data_start.checked_add(length).context("PNG chunk length overflow")?;
+        if data_end + 4 > bytes.len() {
+            bail!("PNG chunk overruns file");
+        }
+        let data = &bytes[data_start..data_end];
+        match chunk_type {
+            b"IHDR" if data.len() == 13 => {
+                info = Some(PngContentInfo {
+                    width: u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
+                    height: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+                    bit_depth: data[8],
+                    color_type: data[9],
+                });
+            }
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        offset = data_end + 4;
+    }
+
+    Ok(info.and_then(|info| (!idat.is_empty()).then_some((info, idat))))
+}
+
+fn unfilter_png_scanline(
+    filter: u8,
+    scanline: &[u8],
+    previous: &[u8],
+    current: &mut [u8],
+    bytes_per_pixel: usize,
+) -> Result<()> {
+    if scanline.len() != current.len() || previous.len() != current.len() {
+        bail!("PNG row length mismatch");
+    }
+    for index in 0..scanline.len() {
+        let left = if index >= bytes_per_pixel {
+            current[index - bytes_per_pixel]
+        } else {
+            0
+        };
+        let up = previous[index];
+        let up_left = if index >= bytes_per_pixel {
+            previous[index - bytes_per_pixel]
+        } else {
+            0
+        };
+        current[index] = match filter {
+            0 => scanline[index],
+            1 => scanline[index].wrapping_add(left),
+            2 => scanline[index].wrapping_add(up),
+            3 => scanline[index].wrapping_add(((left as u16 + up as u16) / 2) as u8),
+            4 => scanline[index].wrapping_add(paeth_predictor(left, up, up_left)),
+            other => bail!("unsupported PNG filter type {other}"),
+        };
+    }
+    Ok(())
+}
+
+fn paeth_predictor(left: u8, up: u8, up_left: u8) -> u8 {
+    let left = left as i32;
+    let up = up as i32;
+    let up_left = up_left as i32;
+    let p = left + up - up_left;
+    let pa = (p - left).abs();
+    let pb = (p - up).abs();
+    let pc = (p - up_left).abs();
+    if pa <= pb && pa <= pc {
+        left as u8
+    } else if pb <= pc {
+        up as u8
+    } else {
+        up_left as u8
+    }
 }
 
 fn resolve_profile_seed(profile: Option<&str>, service: Option<&str>) -> Result<String> {
@@ -2699,7 +2890,7 @@ mod tests {
         fs::write(&path, []).expect("write empty screenshot");
         log.record(format!("path={}", path.display()));
 
-        let error = validate_screenshot_output(&path).expect_err("empty file should fail");
+        let error = validate_screenshot_output(&path, false).expect_err("empty file should fail");
         log.record(format!("error={error:#}"));
 
         assert!(
@@ -2717,7 +2908,7 @@ mod tests {
         fs::write(&path, b"not a png").expect("write malformed screenshot");
         log.record(format!("path={}", path.display()));
 
-        let error = validate_screenshot_output(&path).expect_err("non-PNG file should fail");
+        let error = validate_screenshot_output(&path, false).expect_err("non-PNG file should fail");
         log.record(format!("error={error:#}"));
 
         assert!(
@@ -2735,8 +2926,8 @@ mod tests {
         fs::write(&path, png_header_with_dimensions(0, 900)).expect("write zero-width screenshot");
         log.record(format!("path={}", path.display()));
 
-        let error =
-            validate_screenshot_output(&path).expect_err("zero dimensions should fail validation");
+        let error = validate_screenshot_output(&path, false)
+            .expect_err("zero dimensions should fail validation");
         log.record(format!("error={error:#}"));
 
         assert!(
@@ -2744,6 +2935,45 @@ mod tests {
             "unexpected error: {error:#}; {}",
             log.failure_context()
         );
+    }
+
+    #[test]
+    fn validate_screenshot_output_rejects_waited_single_color_png() {
+        let mut log = TestLog::new("validate_screenshot_output_rejects_waited_single_color_png");
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let path = tempdir.path().join("single-color.png");
+        fs::write(&path, png_rgba_2x1([[24, 24, 24, 255], [24, 24, 24, 255]]))
+            .expect("write single-color screenshot");
+        log.record(format!("path={}", path.display()));
+
+        let error = validate_screenshot_output(&path, true)
+            .expect_err("waited single-color screenshot should fail");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            error.to_string().contains("single-color"),
+            "unexpected error: {error:#}; {}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn validate_screenshot_output_accepts_waited_varied_png() {
+        let mut log = TestLog::new("validate_screenshot_output_accepts_waited_varied_png");
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let path = tempdir.path().join("varied.png");
+        fs::write(
+            &path,
+            png_rgba_2x1([[24, 24, 24, 255], [240, 240, 240, 255]]),
+        )
+        .expect("write varied screenshot");
+        log.record(format!("path={}", path.display()));
+
+        let dimensions =
+            validate_screenshot_output(&path, true).expect("varied screenshot should pass");
+        log.record(format!("dimensions={dimensions:?}"));
+
+        assert_eq!(dimensions, (2, 1), "{}", log.failure_context());
     }
 
     #[test]
@@ -2841,5 +3071,45 @@ mod tests {
         bytes[16..20].copy_from_slice(&width.to_be_bytes());
         bytes[20..24].copy_from_slice(&height.to_be_bytes());
         bytes
+    }
+
+    fn png_rgba_2x1(pixels: [[u8; 4]; 2]) -> Vec<u8> {
+        use flate2::{Compression, write::ZlibEncoder};
+
+        let mut raw = Vec::with_capacity(1 + pixels.len() * 4);
+        raw.push(0);
+        for pixel in pixels {
+            raw.extend_from_slice(&pixel);
+        }
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&raw).expect("compress PNG test data");
+        let compressed = encoder.finish().expect("finish PNG test data");
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        append_png_chunk(
+            &mut png,
+            b"IHDR",
+            &[
+                0, 0, 0, 2, // width
+                0, 0, 0, 1, // height
+                8, // bit depth
+                6, // RGBA
+                0, // compression
+                0, // filter
+                0, // interlace
+            ],
+        );
+        append_png_chunk(&mut png, b"IDAT", &compressed);
+        append_png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&0_u32.to_be_bytes());
     }
 }

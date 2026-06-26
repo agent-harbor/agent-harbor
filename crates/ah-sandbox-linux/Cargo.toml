@@ -28,5 +28,5 @@ path = "../ah-sandbox"
 # the BwrapSandboxProvider's seccomp wiring is compiled out and the
 # provider fails closed (refuses to launch without a filter) via cfg.
 [target.'cfg(target_os = "linux")'.dependencies]
-sandbox-seccomp = { workspace = true }
 libc = "0.2"
+sandbox-seccomp = { workspace = true }

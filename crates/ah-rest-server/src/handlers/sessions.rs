@@ -4044,6 +4044,8 @@ pub async fn delete_session(
         }
     }
 
+    teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
+
     // Delete from database. The session-store write IS the OLTP control write;
     // an outage here is exactly the §4 case the safety path covers.
     if let Err(e) = state.session_store.delete_session(&session_id).await {
@@ -4082,7 +4084,28 @@ pub async fn stop_session(
             maybe_safety_fallback_stop(&state, &session_id, &e, "stop session").await?;
         }
     }
+    teardown_active_vm_session_for_lifecycle(&state, &session_id, "stop session").await?;
     Ok(())
+}
+
+async fn teardown_active_vm_session_for_lifecycle(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+) -> ServerResult<()> {
+    match crate::handlers::vm_sessions::teardown_active_vm_session_launch(state, session_id, reason)
+        .await
+    {
+        Ok(true) => {
+            tracing::info!(session_id, reason, "tore down active VM session launch");
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(detail) => {
+            warn!(session_id, reason, error = %detail, "active VM session teardown failed");
+            Err(ServerError::Internal(detail))
+        }
+    }
 }
 
 /// Map an [`anyhow::Error`] to `true` when it (or a source in its chain) is a

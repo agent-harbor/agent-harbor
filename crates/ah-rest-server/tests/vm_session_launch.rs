@@ -45,7 +45,7 @@ use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig
 use ah_rest_server::handlers::sessions::stop_session;
 use ah_rest_server::handlers::vm_sessions::{VmSessionErrorBody, launch};
 use ah_rest_server::models::SessionStore;
-use ah_rest_server::vm_session_launcher::StubVmSessionLauncher;
+use ah_rest_server::vm_session_launcher::{StubVmSessionLauncher, VmLaunchSpec};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, auth::Claims, mock_dependencies::MockServerDependencies,
 };
@@ -858,6 +858,61 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_session_tears_down_active_vm_launch_once() {
+    let session_store = Arc::new(ah_rest_server::models::InMemorySessionStore::new());
+    let ids = session_store.create_session(&stop_task_request()).await.expect("seed session");
+    let session_id = ids[0].clone();
+    let mut seeded = session_store.get_session(&session_id).await.unwrap().unwrap();
+    seeded.session.status = ah_rest_api_contract::SessionStatus::Running;
+    session_store.update_session(&session_id, &seeded).await.unwrap();
+
+    let mut state = deps_into_state_for_stop().await;
+    state.session_store = session_store.clone() as Arc<dyn SessionStore>;
+    state.task_controller = None;
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+    state.active_vm_session_launches.lock().await.insert(
+        session_id.clone(),
+        vm_launch_spec_for_stop("vm-stop-teardown"),
+    );
+
+    stop_session(
+        Extension(admission_tenant_ctx()),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("stop should tear down active VM launch");
+
+    let teardown_calls = launcher.recorded_teardown_calls().await;
+    assert_eq!(
+        teardown_calls,
+        vec!["vm-stop-teardown".to_string()],
+        "stop_session must call VmSessionLauncher::teardown for active VM launches"
+    );
+    assert!(
+        state.active_vm_session_launches.lock().await.is_empty(),
+        "active launch registry must be drained after teardown"
+    );
+
+    stop_session(
+        Extension(admission_tenant_ctx()),
+        State(state),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("second stop should be idempotent");
+    assert_eq!(
+        launcher.recorded_teardown_calls().await,
+        vec!["vm-stop-teardown".to_string()],
+        "teardown must not run twice for the same session"
+    );
+}
+
 /// A minimal `CreateTaskRequest` for seeding the stop companion's session.
 fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
     ah_rest_api_contract::CreateTaskRequest {
@@ -906,6 +961,24 @@ fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+    }
+}
+
+fn vm_launch_spec_for_stop(vm_name: &str) -> VmLaunchSpec {
+    VmLaunchSpec {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: vm_name.to_string(),
+        base_image: Some("agent-harbor-starting-point".to_string()),
+        cpus: Some(2),
+        memory_mb: Some(4096),
+        disk_gb: Some(32),
+        bootstrap_jwt: "test-bootstrap-jwt".to_string(),
+        bootstrap_jti: "test-bootstrap-jti".to_string(),
+        server_url: "https://127.0.0.1:9443".to_string(),
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: ADMISSION_TEST_TENANT.to_string(),
+        project_id: Some("ah-local-default".to_string()),
     }
 }
 

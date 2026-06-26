@@ -1292,6 +1292,7 @@ export class AutomationRpcServer {
     const webContents = instance.window.webContents;
     return await new Promise<Buffer>((resolve, reject) => {
       let settled = false;
+      let lastRejectedFrameReason = 'no paint frame received';
       let retryHandle: ReturnType<typeof setTimeout> | undefined;
       let timeout: ReturnType<typeof setTimeout>;
       const cleanup = (): void => {
@@ -1314,18 +1315,20 @@ export class AutomationRpcServer {
       timeout = setTimeout(
         () => {
           cleanup();
-          reject(browserError('TIMEOUT', 'screenshot paint timed out'));
+          reject(browserError('TIMEOUT', `screenshot paint timed out: ${lastRejectedFrameReason}`));
         },
         Math.min(instance.timeout, 5000),
       );
 
       const onPaint = (_event: unknown, _dirtyRect: Rectangle, image: NativeImage): void => {
         const png = image.toPNG();
-        if (png.length > 0) {
+        const frameCheck = usableOffscreenPaintFrame(image, png);
+        if (frameCheck.ok) {
           cleanup();
           resolve(png);
           return;
         }
+        lastRejectedFrameReason = frameCheck.reason;
         retryHandle = setTimeout(requestPaint, 50);
       };
 
@@ -2435,6 +2438,59 @@ export class AutomationRpcServer {
   hasSession(sessionId: string): boolean {
     return this.sessions.has(sessionId);
   }
+}
+
+function usableOffscreenPaintFrame(
+  image: NativeImage,
+  png: Buffer,
+): { ok: true } | { ok: false; reason: string } {
+  if (png.length === 0) {
+    return { ok: false, reason: 'empty paint frame' };
+  }
+  if (image.isEmpty()) {
+    return { ok: false, reason: 'empty native image' };
+  }
+  const size = image.getSize();
+  if (size.width <= 0 || size.height <= 0) {
+    return { ok: false, reason: `invalid native image size ${size.width}x${size.height}` };
+  }
+  const bitmap = image.getBitmap();
+  if (bitmap.length >= 8 && !bitmapHasPixelVariation(bitmap)) {
+    return { ok: false, reason: 'single-color paint frame' };
+  }
+  return { ok: true };
+}
+
+function bitmapHasPixelVariation(bitmap: Buffer): boolean {
+  const bytesPerPixel = 4;
+  const pixels = Math.floor(bitmap.length / bytesPerPixel);
+  if (pixels < 2) {
+    return true;
+  }
+
+  const first = [bitmap[0], bitmap[1], bitmap[2], bitmap[3]];
+  const step = Math.max(1, Math.floor(pixels / 4096));
+  for (let pixel = 1; pixel < pixels; pixel += step) {
+    const offset = pixel * bytesPerPixel;
+    if (
+      bitmap[offset] !== first[0] ||
+      bitmap[offset + 1] !== first[1] ||
+      bitmap[offset + 2] !== first[2] ||
+      bitmap[offset + 3] !== first[3]
+    ) {
+      return true;
+    }
+  }
+  if ((pixels - 1) % step !== 0) {
+    const offset = (pixels - 1) * bytesPerPixel;
+    return (
+      bitmap[offset] !== first[0] ||
+      bitmap[offset + 1] !== first[1] ||
+      bitmap[offset + 2] !== first[2] ||
+      bitmap[offset + 3] !== first[3]
+    );
+  }
+  return false;
 }
 
 function browserError(code: BrowserErrorCode, message: string): Error & { code: BrowserErrorCode } {

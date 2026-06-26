@@ -2895,6 +2895,15 @@ pub struct AppState {
     /// completes deterministically.
     pub vm_session_launcher: std::sync::Arc<dyn crate::vm_session_launcher::VmSessionLauncher>,
 
+    /// Active `/vm-sessions/launch` specs keyed by REST session id.
+    ///
+    /// A launch handler can be cancelled by a client disconnect before it
+    /// reaches its terminal-response tail. Stop/cancel/delete handlers consume
+    /// this registry to invoke [`crate::vm_session_launcher::VmSessionLauncher::teardown`]
+    /// without depending on the original HTTP future still being alive.
+    pub active_vm_session_launches:
+        Arc<Mutex<HashMap<String, crate::vm_session_launcher::VmLaunchSpec>>>,
+
     /// Durable-Execution-State-and-HA M8 (§4): the DB-saturation-keyed
     /// admission gate. When `Some`, the `/vm-sessions/launch` handler consults
     /// it before admitting a NEW session launch and sheds the launch (503)
