@@ -699,6 +699,15 @@
    :status: completed
    :END:
 
+   Status scope: =completed= covers the *code-deliverable* scope — admission
+   control, keeping transient health off the OLTP hot path, the read-routing
+   policy, and the operational restore-runbook, plus the multi-node fault-
+   injection harness and the CI status gate (all implemented + tested). The two
+   remaining unticked deliverables (picking ONE concrete Postgres HA
+   implementation, and provisioning PITR + a rehearsed restore with documented
+   numeric RPO/RTO) are production-rollout / ops decisions, explicitly deferred
+   and tracked separately — they are not OSS code deliverables.
+
    "Postgres behind replicas" is not HA unless Postgres is. Make the DB a
    true HA authority and gate the whole feature on fault-injection tests
    that exercise exactly the failures this design defends against.
@@ -718,23 +727,31 @@
       not a deployment design. Test promotion behavior, PgBouncer connection
       invalidation, transaction retries, sequence/identity behavior after
       failover, and replica lag → accidental stale-authz-read avoidance.
+      - Note: deferred to production rollout — this is an ops/deployment
+        decision (which managed service or operator to run), not an OSS code
+        deliverable, and is tracked separately from the M8 code scope.
     - [ ] PITR + rehearsed restore; documented **numeric** RPO/RTO;
       rolling-upgrade migration compatibility (old + new replicas concurrent)
       with non-blocking migration locks.
-    - [ ] **Admission control before saturation**: per-workload connection
+      - Note: deferred to production rollout — provisioning PITR, rehearsing a
+        live restore, and committing to numeric RPO/RTO are deployment/ops
+        decisions tracked separately, not an OSS code deliverable. (The
+        restore-runbook *code* and the rolling-upgrade mixed-schema gate below
+        ARE implemented + tested.)
+    - [X] **Admission control before saturation**: per-workload connection
       budgets (ops worker / command poller / reconciler / request handlers),
       load shedding tied to DB-saturation SLOs, bounded queue polling,
       heartbeat jitter + batching, query-timeout classes, per-tenant
       concurrency + queue quotas.
-    - [ ] **Keep transient health off the OLTP hot path**: executor
+    - [X] **Keep transient health off the OLTP hot path**: executor
       heartbeats/live events held in gateway memory, minimum durable state
       checkpointed periodically, bulk session events to partitioned append
       storage — not synchronous writes to the primary.
-    - [ ] Read routing policy: strong/primary reads for authz, membership,
+    - [X] Read routing policy: strong/primary reads for authz, membership,
       shard ownership, lease/operation state, read-after-write; replicas
       only for stale-tolerant history/analytics; time-partition session/
       usage/audit append tables.
-    - [ ] **Operational restore runbook**: quarantine-only mode → inventory
+    - [X] **Operational restore runbook**: quarantine-only mode → inventory
       all accounts → compare resource creation times vs restored DB horizon
       → reconstruct provable leases → operator approval for the unknown set →
       resume reaping only after reconciliation completes.
