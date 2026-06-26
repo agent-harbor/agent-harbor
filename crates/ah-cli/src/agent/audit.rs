@@ -63,6 +63,16 @@ pub struct AuditListArgs {
     #[arg(long)]
     pub denied_only: bool,
 
+    /// Show sudo-broker decisions instead of filesystem access events.
+    ///
+    /// Reads the per-session sudo audit sink written by the sudo broker
+    /// (`${XDG_STATE_HOME:-~/.local/state}/agent-harbor/sudo-audit/<session>.jsonl`)
+    /// and prints the allow / deny / escalate decisions. Combine with
+    /// `--session` to select a specific session and `--denied-only` to show
+    /// only refusals. See `specs/Public/Sandboxing/Sudo-Broker.md`.
+    #[arg(long)]
+    pub sudo: bool,
+
     /// Filter by path prefix
     #[arg(long, short = 'p')]
     pub path_prefix: Option<String>,
@@ -165,6 +175,9 @@ pub async fn execute(args: AuditArgs) -> Result<()> {
 
 /// Execute the list command
 async fn execute_list(args: AuditListArgs) -> Result<()> {
+    if args.sudo {
+        return execute_list_sudo(&args);
+    }
     let db = Database::open_default().await.context("Failed to open database")?;
     let query = AuditQuery::new(db);
 
@@ -189,6 +202,91 @@ async fn execute_list(args: AuditListArgs) -> Result<()> {
         OutputFormat::Table => print_events_table(&events),
         OutputFormat::Json => print_events_json(&events)?,
         OutputFormat::Compact => print_events_compact(&events),
+    }
+
+    Ok(())
+}
+
+/// Execute `ah agent audit list --sudo`: read the sudo-broker JSONL audit sink
+/// and print the privileged-command decisions.
+///
+/// With `--session <id>` it reads that session's file; otherwise it reads every
+/// `*.jsonl` file under the sudo-audit directory and merges them, sorted by
+/// timestamp. `--denied-only` filters to refusals. Existing FS-access audit
+/// behavior is untouched (this path is taken only when `--sudo` is set).
+fn execute_list_sudo(args: &AuditListArgs) -> Result<()> {
+    use ah_sudo_broker::{AuditDecision, AuditEntry, AuditLog, default_audit_path};
+
+    // Collect candidate audit files.
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(session) = &args.session {
+        files.push(default_audit_path(session).context("resolving sudo audit path")?);
+    } else {
+        // Scan the sudo-audit directory for all sessions.
+        let any = default_audit_path("placeholder").context("resolving sudo audit dir")?;
+        if let Some(dir) = any.parent() {
+            if let Ok(read_dir) = std::fs::read_dir(dir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+    }
+
+    // Read and merge entries.
+    let mut entries: Vec<AuditEntry> = Vec::new();
+    for path in &files {
+        let log = AuditLog::to_file(path.clone());
+        entries.extend(
+            log.read_all()
+                .with_context(|| format!("reading sudo audit log {}", path.display()))?,
+        );
+    }
+
+    if args.denied_only {
+        entries.retain(|e| e.decision == AuditDecision::Deny);
+    }
+    entries.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    if args.limit > 0 && entries.len() as i64 > args.limit {
+        let start = entries.len() - args.limit as usize;
+        entries.drain(..start);
+    }
+
+    if entries.is_empty() {
+        println!("No sudo audit events found matching the criteria.");
+        return Ok(());
+    }
+
+    match args.format {
+        OutputFormat::Json => {
+            let json = serde_json::to_string_pretty(&entries)?;
+            println!("{}", json);
+        }
+        OutputFormat::Table | OutputFormat::Compact => {
+            for e in &entries {
+                let decision = match e.decision {
+                    AuditDecision::Allow => "ALLOW",
+                    AuditDecision::Deny => "DENY",
+                    AuditDecision::Escalate => "ESCALATE",
+                };
+                let requester = e
+                    .requester
+                    .uid
+                    .map(|u| format!("uid={u}"))
+                    .or_else(|| e.requester.sid.clone())
+                    .unwrap_or_else(|| "unverified".to_string());
+                let exit = e.exit_status.map(|c| format!(" exit={c}")).unwrap_or_default();
+                let reason = e.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+                println!(
+                    "{ts} [{decision}] {requester} {command}{exit}{reason}",
+                    ts = e.timestamp,
+                    command = e.command,
+                );
+            }
+        }
     }
 
     Ok(())
@@ -444,6 +542,7 @@ mod tests {
         let _args = AuditListArgs {
             session: None,
             denied_only: false,
+            sudo: false,
             path_prefix: None,
             operation: None,
             limit: 100,
@@ -476,6 +575,7 @@ mod tests {
         let args = AuditListArgs {
             session: Some("test-session".to_string()),
             denied_only: true,
+            sudo: false,
             path_prefix: Some("/home/user".to_string()),
             operation: Some(OperationType::Write),
             limit: 50,

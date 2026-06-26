@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use ah_sudo_broker::{
     ApprovalDecider, ApprovalOutcome, AuditDecision, AuditLog, Broker, BrokerConfig, BrokerContext,
     Decision, Gate, Keepalive, MockDecider, PolicyScope, Shim, UserStore, refresh_sudo,
+    request_sudo,
 };
 
 /// Serializes tests that mutate the process-global `AH_SUDO_REAL_SUDO` env var
@@ -429,6 +430,119 @@ fn test_allow_persist_session_skips_second_prompt() {
         mock.call_count(),
         1,
         "decider must be consulted exactly once (session persistence)"
+    );
+
+    shim.cleanup();
+}
+
+/// `ah agent request-sudo` GRANTS permission (it does not run the command).
+/// With the broker armed and dynamic enabled, an approving decider grants a
+/// non-allowlisted command; afterward, `sudo <cmd>` via the PATH shim runs
+/// without re-prompting (the grant is recorded as a session-scoped allow).
+#[test]
+fn e2e_request_sudo_grants_then_runs() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let broker_bin = broker_bin();
+    let shim = Shim::create(&broker_bin).unwrap();
+    let fake_sudo = write_fake_sudo(&shim.dir);
+    unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", &fake_sudo) };
+
+    let audit_path = shim.dir.join("audit.jsonl");
+    let user_store_path = shim.dir.join("sudo-allowlist.json");
+
+    // Approving decider; `touch <marker>` is NOT allowlisted (only `echo` is).
+    let mock = MockDecider::new(ApprovalOutcome::allow());
+    let decider: Arc<dyn ApprovalDecider> = Arc::new(mock.clone());
+    let _running = start_broker_with_decider(
+        shim.socket_path.clone(),
+        "echo *",
+        decider,
+        audit_path,
+        user_store_path,
+    );
+    wait_for_socket(&shim.socket_path);
+
+    let marker = shim.dir.join("REQUEST_SUDO_RAN");
+    let marker_str = marker.to_string_lossy().into_owned();
+    let command = format!("touch {marker_str}");
+
+    // 1. request-sudo grants permission, blocking on the (approving) decider.
+    //    It must NOT run the command — the marker stays absent.
+    let result = {
+        // request_sudo reads AH_SUDO_SOCKET from the env.
+        unsafe { std::env::set_var("AH_SUDO_SOCKET", &shim.socket_path) };
+        request_sudo(&command, "need to create the marker for the test", None)
+    };
+    assert!(
+        result.granted,
+        "request-sudo should be granted; message={}",
+        result.message
+    );
+    assert_eq!(result.status, 0, "grant exits 0");
+    assert!(
+        !marker.exists(),
+        "request-sudo must GRANT permission, not run the command"
+    );
+    assert_eq!(
+        mock.call_count(),
+        1,
+        "the decider is consulted exactly once for the grant"
+    );
+
+    // 2. Now the agent runs `sudo <cmd>` via the shim: it must run without
+    //    re-prompting (the grant persisted a session-scoped allow).
+    let out = run_shim_sudo(&shim, &fake_sudo, &["touch", &marker_str]);
+    assert!(
+        out.status.success(),
+        "granted command should now run via the shim; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        marker.exists(),
+        "the granted command must run when invoked via sudo after request-sudo"
+    );
+    assert_eq!(
+        mock.call_count(),
+        1,
+        "the follow-up sudo must NOT consult the decider again (granted this session)"
+    );
+
+    shim.cleanup();
+}
+
+/// A denied `request-sudo` returns a non-zero status and does not grant.
+#[test]
+fn e2e_request_sudo_denied_blocks_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let broker_bin = broker_bin();
+    let shim = Shim::create(&broker_bin).unwrap();
+    let fake_sudo = write_fake_sudo(&shim.dir);
+    unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", &fake_sudo) };
+
+    let audit_path = shim.dir.join("audit.jsonl");
+    let user_store_path = shim.dir.join("sudo-allowlist.json");
+
+    let decider: Arc<dyn ApprovalDecider> = Arc::new(MockDecider::new(ApprovalOutcome::deny()));
+    let _running = start_broker_with_decider(
+        shim.socket_path.clone(),
+        "echo *",
+        decider,
+        audit_path,
+        user_store_path,
+    );
+    wait_for_socket(&shim.socket_path);
+
+    unsafe { std::env::set_var("AH_SUDO_SOCKET", &shim.socket_path) };
+    let result = request_sudo("id -u", "diagnostics", None);
+    assert!(!result.granted, "denied request must not be granted");
+    assert_ne!(result.status, 0, "denied request exits non-zero");
+
+    // The follow-up sudo for the same command must still be denied (126).
+    let out = run_shim_sudo(&shim, &fake_sudo, &["id", "-u"]);
+    assert_eq!(
+        out.status.code(),
+        Some(126),
+        "a denied grant must not let the command run"
     );
 
     shim.cleanup();

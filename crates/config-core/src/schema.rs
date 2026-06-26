@@ -40,6 +40,10 @@ pub struct SchemaRoot {
     #[serde(default, rename = "secret-shielding")]
     pub secret_shielding: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
 
+    /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
+    /// See `specs/Public/Sandboxing/Sudo-Broker.md` for details.
+    pub sudo: Option<ah_config_types::sudo::SudoConfig>,
+
     /// AH backend used for cross-machine AgentFS rendezvous lookups.
     pub rendezvous: Option<ah_config_types::rendezvous::RendezvousConfig>,
 

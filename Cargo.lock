@@ -1078,6 +1078,7 @@ dependencies = [
  "ah-snapshot-service",
  "ah-ssh-bridge",
  "ah-starting-point",
+ "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 complete (dynamic approval-bus integration: SudoApprovalRequest + ApprovalDecider seam, blocking escalation of non-allowlisted commands, session/user-scoped persistence, JSONL audit sink, fail-closed on any decider error). Next: M3 — CLI/config/prompt integration: the `--allowed-sudo-commands`/`--allow-dynamic-sudo`/`--sudo-run-as`/`--no-sudo-daemon` flags on AgentStartArgs + CommonAgentFlags, the `ah agent request-sudo` subcommand (forwarding `--reason` into the broker's already-present BrokerRequest.reason field), the `[sudo]` config section + schema, the armed-broker prompt preamble, and wiring `ah agent audit --sudo` to read the M2 JSONL sink.
+  :next_steps: M3 complete (CLI/config/prompt integration: the four launch flags on AgentStartArgs + CommonAgentFlags, the `[sudo]` config section + SchemaRoot + configuration-keys-inventory entry, SudoSettings precedence resolve CLI>env>config, ArmedBroker wiring the per-session broker + PATH shim + AH_SUDO_* env + prompt preamble into the launch path, the `ah agent request-sudo` grant-only subcommand, and `ah agent audit --sudo` reading the M2 JSONL sink). Next: M4 — TUI approval dialog: render SudoApprovalRequest in the existing approval modal (Approve / Approve for session / Deny), show a password field when `armed == false` whose entry arms the broker, and post the Decision back over the approval channel (the PendingRegistry seam M2 exposes).
   :last_updated: 2026-06-25
-  :current_milestone: M3
-  :executive_summary: M0 (policy engine), M1 (per-session PATH-shim broker), and M2 (approval-bus integration) complete and green. M2 adds an `ApprovalDecider` seam (the blocking request→decision contract M4-M6 implement) with a real in-broker `PendingRegistry` (id-keyed pending queue an out-of-process surface lists + resolves) and a programmable `MockDecider` for tests. When the policy engine escalates a non-allowlisted command (dynamic enabled), the broker raises a `SudoApprovalRequest` and BLOCKS the invocation until a `Decision` arrives; Allow/AllowPersist runs it via M1's `run_approved`, Deny refuses with 126, and any decider/transport error fails closed. `AllowPersist{Session}`/`DenyPersist{Session}` persist in an in-memory command-keyed set; `AllowPersist{User}` persists to `~/.config/agent-harbor/sudo-allowlist.json` (open question 1 resolved: a dedicated command-keyed file, not the path-oriented sandbox PolicyStore). Every allow/deny/escalate is appended as JSONL to `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/sudo-audit/<session>.jsonl`. Next: M3 CLI/config/prompt integration.
+  :current_milestone: M4
+  :executive_summary: M0 (policy engine), M1 (per-session PATH-shim broker), M2 (approval-bus integration), and M3 (CLI/config/prompt integration) complete and green. M2 adds an `ApprovalDecider` seam (the blocking request→decision contract M4-M6 implement) with a real in-broker `PendingRegistry` (id-keyed pending queue an out-of-process surface lists + resolves) and a programmable `MockDecider` for tests. When the policy engine escalates a non-allowlisted command (dynamic enabled), the broker raises a `SudoApprovalRequest` and BLOCKS the invocation until a `Decision` arrives; Allow/AllowPersist runs it via M1's `run_approved`, Deny refuses with 126, and any decider/transport error fails closed. Persistence: session/user-scoped stores short-circuit the prompt; every allow/deny/escalate is JSONL-audited. M3 surfaces all of this to users: the four launch flags arm a per-session broker on the agent-launch path (ArmedBroker creates the shim, prepends it to PATH, exports AH_SUDO_SOCKET/AH_SUDO_*, injects the privileged-commands prompt preamble, and disarms on session end); a `[sudo]` config section + `AH_SUDO_*` env vars resolve with CLI>env>config precedence; `ah agent request-sudo` GRANTS permission (grant-only request, records a session allow, does not run) so the agent's own `sudo <cmd>` then succeeds; and `ah agent audit --sudo` reads the M2 JSONL sink. Disarmed by default — no behavior change without a flag/config. Next: M4 TUI approval dialog.
   :END:
 
 * Introduction
@@ -254,31 +254,98 @@
 
 ** M3: CLI, Config, and Prompt Integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] `--allowed-sudo-commands`, `--allow-dynamic-sudo`, `--sudo-run-as`, `--no-sudo-daemon` on `AgentStartArgs`.
-    - [ ] Same flags on `CommonAgentFlags` (direct launchers: `ah claude`, `ah codex`, …).
-    - [ ] `AgentCommands::RequestSudo` subcommand (`ah agent request-sudo --command --reason`).
-    - [ ] `[sudo]` config section + env mapping + JSON schema + configuration-keys-inventory entry.
-    - [ ] Prompt preamble injection when armed (with allowlist summary).
-    - [ ] `ah agent audit --sudo` filter.
+    - [x] `--allowed-sudo-commands`, `--allow-dynamic-sudo`, `--sudo-run-as`, `--no-sudo-daemon` on `AgentStartArgs`.
+    - [x] Same flags on `CommonAgentFlags` (direct launchers: `ah claude`, `ah codex`, …).
+    - [x] `AgentCommands::RequestSudo` subcommand (`ah agent request-sudo --command --reason`).
+    - [x] `[sudo]` config section + env mapping + JSON schema + configuration-keys-inventory entry.
+    - [x] Prompt preamble injection when armed (with allowlist summary).
+    - [x] `ah agent audit --sudo` filter.
 
 *** Verification
     - test_name: test_flags_arm_broker_and_set_env
-      description: Either sudo flag arms the broker and exports AH_SUDO_SOCKET to the agent
-      status: pending
+      file: crates/ah-cli/tests/sudo_broker_arming.rs
+      description: Either sudo flag arms the broker and exports AH_SUDO_SOCKET (and the PATH shim) to the agent
+      status: passing
     - test_name: e2e_request_sudo_grants_then_runs
-      description: request-sudo approval lets a subsequent `sudo <cmd>` succeed
-      status: pending
+      file: crates/ah-sudo-broker/tests/e2e.rs
+      description: request-sudo approval grants permission (does not run); a subsequent `sudo <cmd>` via the shim then succeeds
+      status: passing
     - test_name: test_config_precedence_for_sudo_keys
+      file: crates/ah-cli/src/agent/sudo.rs
       description: CLI flag overrides env which overrides config file for sudo keys
-      status: pending
+      status: passing
     - test_name: test_prompt_preamble_emitted_when_armed
+      file: crates/ah-cli/src/agent/sudo.rs
       description: The privileged-commands preamble is injected only when the broker is armed
-      status: pending
+      status: passing
+
+*** Implementation Details
+    M3 wires the M0–M2 broker into the CLI, config, and prompt layers. The four
+    launch flags (`--allowed-sudo-commands`, `--allow-dynamic-sudo`,
+    `--sudo-run-as`, `--no-sudo-daemon`) are added to both `AgentStartArgs` and
+    `CommonAgentFlags` (so they work for `ah agent start` and the direct
+    launchers), with `CommonAgentFlags::into_agent_start_args` propagating them.
+    A new `[sudo]` config section is modeled by `ah_config_types::sudo::SudoConfig`
+    (kebab-case keys `allow-dynamic` / `allowed-commands` / `run-as` /
+    `use-daemon` / `keepalive-secs`, all `Option`, with a `merge` for layered
+    precedence and `effective_*`/`is_armed` accessors); the runtime
+    `SchemaRoot` in `config-core/src/schema.rs` gained a `sudo` field, the
+    user-facing `specs/Public/Schemas/config.schema.json` and
+    `configuration-keys-inventory.md` were updated, and the section was added to
+    the ah-cli root `Config`. (`config-core/build.rs` carries its own divergent
+    inline `SchemaRoot` that omits several sections, so the build.rs-generated
+    `specs/config.schema.expected.json` was NOT regenerated with `sudo`.)
+    `SudoSettings::resolve` applies the standard
+    precedence CLI > env (`AH_SUDO_*`) > config-file by merging the config-file
+    layer, an env overlay, then the CLI flags. Either flag/config arms the
+    broker; the default stays disarmed (no env/PATH/prompt change).
+
+    Arming lives in `crate::agent::sudo::ArmedBroker`: when armed it resolves the
+    `ah-sudo-broker` binary (honoring `AH_SUDO_BROKER_BIN`), creates the M1
+    `Shim` (private 0700 dir + `sudo` stand-in), binds + serves a per-session
+    `Broker` on a background thread, and exposes the shim PATH prefix, the
+    `AH_SUDO_SOCKET`/`AH_SUDO_SESSION_ACTIVE`/`AH_SUDO_*` env vars, and the
+    "Privileged commands" prompt preamble. `AgentStartArgs::arm_sudo_broker`
+    applies these to the `AgentLaunchConfig` (PATH prepend, env injection, prompt
+    preamble prepend) and returns a guard kept alive for the session; dropping it
+    disarms the broker and removes the shim dir. The dispatcher passes the
+    resolved `[sudo]` config to the launch path via `AH_SUDO_CONFIG_JSON`.
+
+    `ah agent request-sudo --command --reason [--cwd] [--json]` is a new
+    `AgentCommands::RequestSudo` subcommand. It calls
+    `ah_sudo_broker::request_sudo`, which sends a *grant-only* `BrokerRequest`
+    (new `grant_only` wire field, defaulted for back-compat) carrying the reason
+    over `AH_SUDO_SOCKET`, BLOCKS on the broker's approval decider, and on an
+    Allow records a session-scoped grant (so the agent's follow-up `sudo <cmd>`
+    via the shim runs without re-prompting) WITHOUT running the command — exactly
+    the spec's "request grants permission" model. It exits 0 on grant (printing
+    the granted scope) / non-zero on denial (printing the reason); `--json`
+    emits a structured result. `ah agent audit list --sudo` reads the M2 JSONL
+    audit sink (`AuditLog::read_all`, via `default_audit_path`) for the session
+    (or all sessions) and prints allow/deny/escalate decisions, honoring
+    `--session`, `--denied-only`, `--limit`, and `--format`; existing FS-access
+    audit behavior is untouched.
+
+*** Key Source Files
+    - crates/ah-config-types/src/sudo.rs - SudoConfig (`[sudo]` section: kebab keys, merge, effective_*/is_armed)
+    - crates/config-core/src/schema.rs - SchemaRoot gains the `sudo` section (JSON schema validation)
+    - crates/ah-cli/src/config.rs - Root Config gains `sudo: Option<SudoConfig>` + `Config::sudo()`
+    - crates/ah-cli/src/agent/sudo.rs - SudoFlags/SudoSettings (precedence resolve), prompt preamble, ArmedBroker (broker+shim lifecycle); test_config_precedence_for_sudo_keys + test_prompt_preamble_emitted_when_armed
+    - crates/ah-cli/src/agent/start.rs - `--allowed-sudo-commands`/`--allow-dynamic-sudo`/`--sudo-run-as`/`--no-sudo-daemon` flags on AgentStartArgs; resolve_sudo_settings/arm_sudo_broker wire arming into the launch path
+    - crates/ah-cli/src/common_agent_flags.rs - same flags on CommonAgentFlags + propagation to AgentStartArgs
+    - crates/ah-cli/src/agent/request_sudo.rs - `ah agent request-sudo` subcommand (RequestSudoArgs)
+    - crates/ah-cli/src/agent/audit.rs - `--sudo` filter on `audit list` reading the M2 JSONL sink
+    - crates/ah-cli/src/lib.rs - AgentCommands::RequestSudo variant; crates/ah-cli/src/main.rs - dispatch (exit-code propagation) + AH_SUDO_CONFIG_JSON
+    - crates/ah-sudo-broker/src/transport.rs - BrokerRequest.grant_only field (grant-vs-run)
+    - crates/ah-sudo-broker/src/client.rs - request_sudo + GrantResult (grant-only client path)
+    - crates/ah-sudo-broker/src/server.rs - grant_only handling: grant_response, session-grant recording on approval without running
+    - crates/ah-cli/tests/sudo_broker_arming.rs - test_flags_arm_broker_and_set_env (real arming → env + PATH shim)
+    - crates/ah-sudo-broker/tests/e2e.rs - e2e_request_sudo_grants_then_runs (+ denied variant)
 
 ** M4: TUI Approval Dialog
    :PROPERTIES:

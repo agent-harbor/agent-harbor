@@ -482,8 +482,9 @@ credential is transmitted — approval alone authorizes the daemon run.
 
 - New subcommand `ah agent request-sudo` (above).
 - New flags on `AgentStartArgs` and `CommonAgentFlags` (above).
-- `ah agent audit` gains a `--sudo` filter to show only privileged-command
-  decisions.
+- `ah agent audit list` gains a `--sudo` filter to show only privileged-command
+  decisions (read from the broker's per-session JSONL audit sink). It composes
+  with `--session`, `--denied-only`, `--limit`, and `--format`.
 - Existing `ah agent sandbox` run path sets up the broker env (socket path,
   shim dir on `PATH`, preload registration) when armed.
 

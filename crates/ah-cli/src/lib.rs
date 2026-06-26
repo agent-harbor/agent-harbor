@@ -407,6 +407,12 @@ CONFIGURATION:
     AskExpert(cloud_coding::AskExpertArgs),
     /// Query sandbox filesystem access audit logs
     Audit(agent::audit::AuditArgs),
+    /// Request permission to run a privileged command via the sudo broker.
+    ///
+    /// Grants (does not run) a privileged command: blocks until a human
+    /// approves or denies. On approval, run `sudo <cmd>` normally afterward.
+    /// See `specs/Public/Sandboxing/Sudo-Broker.md`.
+    RequestSudo(agent::request_sudo::RequestSudoArgs),
     /// Fleet follower operations
     Followers {
         #[command(subcommand)]

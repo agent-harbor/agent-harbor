@@ -277,6 +277,17 @@ async fn main() -> Result<()> {
                 }
                 // Apply ah-lib loader from global flags, falling back to config
                 args.ah_lib = ah_lib.clone();
+                // Surface the resolved `[sudo]` config section to the launch path
+                // so broker arming honors config-file values (flags/env still take
+                // precedence). Passed via env to avoid threading config through the
+                // large AgentStartArgs::run signature.
+                if let Some(sudo_cfg) = config_result.config.sudo() {
+                    if let Ok(json) = serde_json::to_string(sudo_cfg) {
+                        // SAFETY: set before the agent launch path reads it; this
+                        // process is single-threaded at dispatch time.
+                        unsafe { std::env::set_var("AH_SUDO_CONFIG_JSON", json) };
+                    }
+                }
                 args.run().await
             }
             AgentCommands::Models(ref args) => {
@@ -318,6 +329,20 @@ async fn main() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::RequestSudo(args) => {
+                // The grant/deny outcome is carried by the process exit code
+                // (0 = granted, non-zero = denied/error), per the spec.
+                let status = args.clone().run();
+                if status == 0 {
+                    return Ok(());
+                }
+                let code = if (0..=255).contains(&status) {
+                    status
+                } else {
+                    1
+                };
+                std::process::exit(code);
+            }
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 ah_cli::agent::followers::FollowersCommands::Run(args) => args.clone().run().await,
                 ah_cli::agent::followers::FollowersCommands::SyncFence(args) => {

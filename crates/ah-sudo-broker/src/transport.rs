@@ -40,6 +40,20 @@ pub struct BrokerRequest {
     /// request when present. Defaulted so older shims remain wire-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// When `true`, the broker evaluates policy + approval but does NOT run the
+    /// command: an approval merely *grants* permission (recorded as a
+    /// session-scoped allow) so a subsequent `sudo <cmd>` via the PATH shim runs
+    /// without prompting. This is the `ah agent request-sudo` path (M3). The
+    /// PATH shim leaves this `false` (the default), so it both checks policy and
+    /// runs the command. Defaulted so older shims remain wire-compatible.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grant_only: bool,
+}
+
+/// Serde helper: skip serializing `grant_only` when it is the default (`false`),
+/// keeping the wire shape identical to the M1/M2 PATH-shim request.
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// The broker's reply: the resulting exit status and an optional message that

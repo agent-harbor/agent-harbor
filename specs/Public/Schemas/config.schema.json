@@ -86,6 +86,18 @@
         "default": { "type": "string", "enum": ["local", "devcontainer", "vm", "disabled"] }
       }
     },
+    "sudo": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Sudo-broker configuration (scoped, audited on-the-fly privileged access). See specs/Public/Sandboxing/Sudo-Broker.md.",
+      "properties": {
+        "allow-dynamic": { "type": "boolean" },
+        "allowed-commands": { "type": "string" },
+        "run-as": { "type": "string" },
+        "use-daemon": { "type": "boolean" },
+        "keepalive-secs": { "type": "integer", "minimum": 1 }
+      }
+    },
     "network": {
       "type": "object",
       "additionalProperties": false,

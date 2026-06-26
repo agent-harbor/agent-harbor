@@ -320,7 +320,23 @@ fn evaluate_and_run(
         };
 
     match outcome {
-        PolicyOutcome::Allow { .. } => run_and_audit(ctx, &inv, request, fds, None),
+        PolicyOutcome::Allow { .. } => {
+            if request.grant_only {
+                // `request-sudo` for an already-allowlisted command: nothing to
+                // grant (the shim would run it directly), so report success.
+                ctx.audit_decision(
+                    peer,
+                    &inv.canonical_command(),
+                    AuditDecision::Allow,
+                    None,
+                    Some("request-sudo: already allowlisted".to_string()),
+                    None,
+                );
+                grant_response(&inv)
+            } else {
+                run_and_audit(ctx, &inv, request, fds, None)
+            }
+        }
         PolicyOutcome::Escalate { reason } => {
             // M2: escalate to the approval bus, blocking until a decision.
             escalate(ctx, &inv, request, fds, &reason)
@@ -457,6 +473,27 @@ impl BrokerContext {
         }
 
         if decision.is_allow() {
+            if request.grant_only {
+                // `request-sudo`: grant permission without running. Persist a
+                // session-scoped allow so the agent's follow-up `sudo <cmd>`
+                // (a normal, non-grant request) runs without re-prompting, even
+                // when the approver chose a one-shot `Allow`.
+                self.session_store.record(
+                    command,
+                    Decision::AllowPersist {
+                        scope: crate::PolicyScope::Session,
+                    },
+                );
+                self.audit_decision(
+                    &inv.peer,
+                    command,
+                    AuditDecision::Allow,
+                    scope_of(&decision),
+                    Some("request-sudo: granted (not run)".to_string()),
+                    None,
+                );
+                return grant_response(inv);
+            }
             run_and_audit(self, inv, request, fds, Some(&decision))
         } else {
             self.audit_decision(
@@ -481,6 +518,18 @@ impl BrokerContext {
         origin: &str,
     ) -> BrokerResponse {
         if decision.is_allow() {
+            if request.grant_only {
+                // Already granted this session/user; re-confirm without running.
+                self.audit_decision(
+                    &inv.peer,
+                    &inv.canonical_command(),
+                    AuditDecision::Allow,
+                    scope_of(&decision),
+                    Some(format!("request-sudo: already granted ({origin})")),
+                    None,
+                );
+                return grant_response(inv);
+            }
             run_and_audit(self, inv, request, fds, Some(&decision))
         } else {
             let command = inv.canonical_command();
@@ -567,6 +616,20 @@ fn run_and_audit(
     }
 }
 
+/// A success response for a `request-sudo` grant: exit 0 with a human-readable
+/// note on the (non-error) message channel describing what was granted. The
+/// command is NOT run; the agent runs `sudo <cmd>` itself afterward.
+fn grant_response(inv: &SudoInvocation) -> BrokerResponse {
+    BrokerResponse {
+        status: 0,
+        error: Some(format!(
+            "granted: '{}' may now run as {} via sudo",
+            inv.canonical_command(),
+            inv.run_as.display()
+        )),
+    }
+}
+
 /// The scope a persisted decision targets, if any.
 fn scope_of(decision: &Decision) -> Option<crate::PolicyScope> {
     match decision {
@@ -608,6 +671,7 @@ mod tests {
             args: args.iter().map(|s| s.to_string()).collect(),
             cwd: "/tmp".to_string(),
             reason: None,
+            grant_only: false,
         }
     }
 

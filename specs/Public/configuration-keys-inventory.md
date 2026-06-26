@@ -93,6 +93,34 @@ Configuration keys:
 
 **Subsystem Config Types**: `FsSnapshotsConfig`, `SandboxConfig`
 
+### 4a. Sudo Broker Configuration (ah-sudo-broker, ah-cli crates)
+
+**Primary Crates**: `ah-sudo-broker`, `ah-cli`
+
+Configuration keys (under the `[sudo]` section):
+
+- `sudo.allow-dynamic` (bool) - Permit runtime `ah agent request-sudo` requests; arms the broker.
+  - **CLI**: `--allow-dynamic-sudo` · **Env**: `AH_SUDO_ALLOW_DYNAMIC`
+  - **Sources**: Sudo-Broker.md ("Configuration", "Agent-facing interface")
+- `sudo.allowed-commands` (string) - Comma-separated glob allowlist of pre-approved privileged commands; a non-empty value arms the broker.
+  - **CLI**: `--allowed-sudo-commands <pats>` · **Env**: `AH_SUDO_ALLOWED_COMMANDS`
+  - **Sources**: Sudo-Broker.md ("Configuration", "Agent-facing interface")
+- `sudo.run-as` (string, default "root") - Default elevation identity for approved commands.
+  - **CLI**: `--sudo-run-as <user>` · **Env**: `AH_SUDO_RUN_AS`
+  - **Sources**: Sudo-Broker.md ("Configuration", "Agent-facing interface")
+- `sudo.use-daemon` (bool, default true) - Use the privileged-daemon backend when available; `--no-sudo-daemon` forces the `sudo -v` backend.
+  - **CLI**: `--no-sudo-daemon` (sets false) · **Env**: `AH_SUDO_USE_DAEMON`
+  - **Sources**: Sudo-Broker.md ("Configuration", "Agent-facing interface")
+- `sudo.keepalive-secs` (int, default 60) - Keepalive interval for the fallback `sudo -n -v` backend.
+  - **Env**: `AH_SUDO_KEEPALIVE_SECS`
+  - **Sources**: Sudo-Broker.md ("Configuration")
+
+Precedence: CLI flags > env vars > config file (system/user/repo/...). Either
+`allow-dynamic` or a non-empty `allowed-commands` arms the broker; supplying
+neither leaves `sudo` unavailable (the default, unchanged behavior).
+
+**Subsystem Config Type**: `SudoConfig`
+
 ### 5. Logging/Debug Configuration (ah-logging crate)
 
 **Primary Crate**: `ah-logging`

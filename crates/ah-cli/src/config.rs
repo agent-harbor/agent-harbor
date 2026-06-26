@@ -14,6 +14,7 @@ use ah_config_types::research::ResearchConfig;
 use ah_config_types::sandbox::SandboxConfig;
 use ah_config_types::secret_shielding::SecretShieldingConfig;
 use ah_config_types::starting_point::StartingPointConfig;
+use ah_config_types::sudo::SudoConfig;
 use ah_core::task_config::TaskConfig;
 use ah_fs_snapshots::fs_snapshots_config::FsSnapshotsConfig;
 use ah_logging::logging_config::LoggingConfig;
@@ -70,6 +71,10 @@ pub struct Config {
     /// See specs/Public/Outbound-Secret-Shielding.md
     #[serde(rename = "secret-shielding")]
     pub secret_shielding: Option<SecretShieldingConfig>,
+
+    /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
+    /// See specs/Public/Sandboxing/Sudo-Broker.md
+    pub sudo: Option<SudoConfig>,
 
     /// Research/ask-expert configuration.
     /// See `ah agent ask-expert --help` for usage details.
@@ -269,6 +274,11 @@ impl Config {
         self.secret_shielding.as_ref()
     }
 
+    /// Get sudo-broker configuration
+    pub fn sudo(&self) -> Option<&SudoConfig> {
+        self.sudo.as_ref()
+    }
+
     /// Get research/ask-expert configuration
     pub fn research(&self) -> Option<&ResearchConfig> {
         self.research.as_ref()
@@ -412,6 +422,7 @@ mod tests {
             },
             sandbox: None,
             secret_shielding: None,
+            sudo: None,
             research: Some(ResearchConfig {
                 service: Some(ah_config_types::research::ResearchService::Claude),
                 browser_profile: Some("research-profile".to_string()),

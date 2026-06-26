@@ -306,6 +306,10 @@ impl AgentStartArgs {
             no_record: true,
             no_monitoring: false,
             no_viewer: true,
+            allowed_sudo_commands: None,
+            allow_dynamic_sudo: false,
+            sudo_run_as: None,
+            no_sudo_daemon: false,
         }
     }
 }

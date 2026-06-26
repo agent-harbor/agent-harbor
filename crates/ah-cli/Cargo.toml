@@ -254,6 +254,7 @@ ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
+ah-sudo-broker = { workspace = true }
 ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
 # M2 `ah logout` locks the local vault via ah-vault's session lock; `ah login`

@@ -361,6 +361,26 @@ pub struct CommonAgentFlags {
     #[arg(long = "shield-patterns", value_name = "on|off", value_parser = parse_on_off)]
     pub shield_patterns: Option<bool>,
 
+    /// Comma-separated allowlist of privileged commands that may run with `sudo`
+    /// without prompting (still audited). Supplying this ARMS the sudo broker.
+    /// See `specs/Public/Sandboxing/Sudo-Broker.md`.
+    #[arg(long = "allowed-sudo-commands", value_name = "PATTERNS")]
+    pub allowed_sudo_commands: Option<String>,
+
+    /// Permit the agent to request additional privileged commands at runtime via
+    /// `ah agent request-sudo`. Supplying this ARMS the sudo broker.
+    #[arg(long = "allow-dynamic-sudo")]
+    pub allow_dynamic_sudo: bool,
+
+    /// Default elevation identity for approved sudo commands (default `root`).
+    #[arg(long = "sudo-run-as", value_name = "USER")]
+    pub sudo_run_as: Option<String>,
+
+    /// Force the per-session `sudo -v` backend even if a privileged daemon
+    /// exists (sets `sudo.use-daemon = false`).
+    #[arg(long = "no-sudo-daemon")]
+    pub no_sudo_daemon: bool,
+
     /// MCP convenience flags (--puppeteer, --github, --context7, etc.)
     #[command(flatten)]
     pub mcp: McpConvenienceFlags,
@@ -537,6 +557,10 @@ impl CommonAgentFlags {
             no_record: self.no_record,
             no_monitoring: self.no_monitoring,
             no_viewer: self.no_viewer,
+            allowed_sudo_commands: self.allowed_sudo_commands,
+            allow_dynamic_sudo: self.allow_dynamic_sudo,
+            sudo_run_as: self.sudo_run_as,
+            no_sudo_daemon: self.no_sudo_daemon,
         })
     }
 }
@@ -589,6 +613,10 @@ mod tests {
             shield_secret: Vec::new(),
             shield_from: Vec::new(),
             shield_patterns: None,
+            allowed_sudo_commands: None,
+            allow_dynamic_sudo: false,
+            sudo_run_as: None,
+            no_sudo_daemon: false,
             mcp: McpConvenienceFlags::default(),
         }
     }

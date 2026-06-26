@@ -817,6 +817,41 @@ pub struct AgentStartArgs {
     /// the agent's native TUI renders directly without the session viewer overlay.
     #[arg(long)]
     pub no_viewer: bool,
+
+    /// Comma-separated allowlist of privileged commands that may run with `sudo`
+    /// without prompting (still audited). Supplying this ARMS the sudo broker.
+    ///
+    /// Patterns are shell-style globs over the canonical command string, e.g.
+    /// `--allowed-sudo-commands 'apt-get *, npm i -g *'`. See
+    /// `specs/Public/Sandboxing/Sudo-Broker.md`.
+    ///
+    /// CLI: `--allowed-sudo-commands` · Config: `sudo.allowed-commands` ·
+    /// Env: `AH_SUDO_ALLOWED_COMMANDS`
+    #[arg(long = "allowed-sudo-commands", value_name = "PATTERNS")]
+    pub allowed_sudo_commands: Option<String>,
+
+    /// Permit the agent to request additional privileged commands at runtime via
+    /// `ah agent request-sudo` (each request blocks until a human approves).
+    /// Supplying this ARMS the sudo broker.
+    ///
+    /// CLI: `--allow-dynamic-sudo` · Config: `sudo.allow-dynamic` ·
+    /// Env: `AH_SUDO_ALLOW_DYNAMIC`
+    #[arg(long = "allow-dynamic-sudo")]
+    pub allow_dynamic_sudo: bool,
+
+    /// Default elevation identity for approved sudo commands (default `root`).
+    ///
+    /// CLI: `--sudo-run-as` · Config: `sudo.run-as` · Env: `AH_SUDO_RUN_AS`
+    #[arg(long = "sudo-run-as", value_name = "USER")]
+    pub sudo_run_as: Option<String>,
+
+    /// Force the per-session `sudo -v` backend even if a privileged daemon
+    /// exists (sets `sudo.use-daemon = false`).
+    ///
+    /// CLI: `--no-sudo-daemon` · Config: `sudo.use-daemon` ·
+    /// Env: `AH_SUDO_USE_DAEMON`
+    #[arg(long = "no-sudo-daemon")]
+    pub no_sudo_daemon: bool,
 }
 
 /// AH-internal env vars that must not leak to agent-spawned child processes.
@@ -1994,6 +2029,13 @@ impl AgentStartArgs {
         } else {
             self.build_agent_config(agent_software, &resolved_credentials).await?
         };
+
+        // Sudo broker (M3): when armed via flags/config/env, start a per-session
+        // broker, prepend the `sudo` shim to the agent's PATH, export
+        // `AH_SUDO_*`, and inject the privileged-commands prompt preamble. The
+        // returned guard disarms + cleans up the shim on session end (drop). When
+        // disarmed (the default) this is a no-op and the agent is unchanged.
+        let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
         // If --with-desktop is set, generate MCP config and inject env vars
         #[cfg(target_os = "linux")]
@@ -3395,6 +3437,67 @@ impl AgentStartArgs {
     /// Get the task executor configuration
     pub fn task_executor_config(&self) -> anyhow::Result<TaskExecutorConfig> {
         self.build_task_executor_config()
+    }
+
+    /// Resolve the effective sudo-broker settings from the launch flags, the
+    /// `AH_SUDO_*` env vars, and the `[sudo]` config section (this precedence,
+    /// highest first).
+    fn resolve_sudo_settings(&self) -> crate::agent::sudo::SudoSettings {
+        use crate::agent::sudo::{SudoFlags, SudoSettings};
+        let flags = SudoFlags {
+            allowed_commands: self.allowed_sudo_commands.clone(),
+            allow_dynamic: self.allow_dynamic_sudo,
+            run_as: self.sudo_run_as.clone(),
+            no_daemon: self.no_sudo_daemon,
+        };
+        // The `[sudo]` config section is read from the AH_SUDO_CONFIG_JSON env
+        // var when present (set by the dispatcher from the layered config), so
+        // arming honors config-file values; otherwise only flags + env apply.
+        let config = std::env::var("AH_SUDO_CONFIG_JSON")
+            .ok()
+            .and_then(|s| serde_json::from_str::<ah_config_types::sudo::SudoConfig>(&s).ok());
+        SudoSettings::resolve(config.as_ref(), &flags)
+    }
+
+    /// Arm the sudo broker for this session if the resolved settings call for it.
+    /// On success applies the shim PATH prefix, the `AH_SUDO_*` env vars, and the
+    /// privileged-commands prompt preamble to `config`, and returns the armed
+    /// broker guard (kept alive for the session). Returns `Ok(None)` when the
+    /// broker is not armed (no behavior change).
+    fn arm_sudo_broker(
+        &self,
+        config: &mut AgentLaunchConfig,
+    ) -> anyhow::Result<Option<crate::agent::sudo::ArmedBroker>> {
+        use crate::agent::sudo::ArmedBroker;
+
+        let settings = self.resolve_sudo_settings();
+        let Some(armed) = ArmedBroker::arm(settings)? else {
+            return Ok(None);
+        };
+
+        // Prepend the shim dir to the agent's PATH (merging the inherited value).
+        // `AgentLaunchConfig` exposes its env_vars/prompt fields directly, so we
+        // mutate them in place rather than through the consuming builder methods.
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let merged_path = armed.prepend_path(&base_path);
+        config.env_vars.retain(|(k, _)| k != "PATH");
+        config.env_vars.push(("PATH".to_string(), merged_path));
+
+        // Export the broker socket + AH_SUDO_* settings to the agent env.
+        for (k, v) in armed.env_vars() {
+            config.env_vars.retain(|(ek, _)| ek != &k);
+            config.env_vars.push((k, v));
+        }
+
+        // Inject the privileged-commands preamble into the agent's prompt.
+        if let Some(preamble) = armed.prompt_preamble() {
+            config.prompt = Some(match config.prompt.take() {
+                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
+                _ => preamble,
+            });
+        }
+
+        Ok(Some(armed))
     }
 
     /// Build AgentLaunchConfig from command line arguments
@@ -9486,6 +9589,10 @@ trust_level = "trusted"
             no_record: true,
             no_monitoring: false,
             no_viewer: false,
+            allowed_sudo_commands: None,
+            allow_dynamic_sudo: false,
+            sudo_run_as: None,
+            no_sudo_daemon: false,
         };
 
         let result = args
@@ -9592,6 +9699,10 @@ trust_level = "trusted"
             no_record: true,
             no_monitoring: false,
             no_viewer: false,
+            allowed_sudo_commands: None,
+            allow_dynamic_sudo: false,
+            sudo_run_as: None,
+            no_sudo_daemon: false,
         };
 
         let result = args
@@ -10715,6 +10826,10 @@ trust_level = "trusted"
             no_record: true,
             no_monitoring: false,
             no_viewer: false,
+            allowed_sudo_commands: None,
+            allow_dynamic_sudo: false,
+            sudo_run_as: None,
+            no_sudo_daemon: false,
         }
     }
 

@@ -399,6 +399,7 @@ ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
+ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-tier1 = { path = "./crates/ah-tier1" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture

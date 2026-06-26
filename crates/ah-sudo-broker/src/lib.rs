@@ -42,7 +42,7 @@ pub use arming::{
     validate_sudo,
 };
 pub use audit::{AuditDecision, AuditEntry, AuditLog, default_audit_path};
-pub use client::run_client;
+pub use client::{GrantResult, request_sudo, run_client};
 pub use parse::{ParseError, RawInvocation, parse_invocation};
 pub use policy::{PolicyEngine, PolicyError};
 pub use server::{Broker, BrokerConfig, BrokerContext, handle_connection};
