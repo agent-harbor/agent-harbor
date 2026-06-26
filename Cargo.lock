@@ -2903,6 +2903,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "which 7.0.3",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

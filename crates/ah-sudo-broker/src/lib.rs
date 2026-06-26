@@ -34,6 +34,19 @@ mod shim;
 mod store;
 mod transport;
 
+// Windows support (M8). The peer-verification *logic* (`win_peer`) and the
+// elevation-hook + launch-mode *decision* logic are cross-platform pure
+// functions (host-testable on Linux); the OS-specific named-pipe transport,
+// PATH shims, elevated helper, ConPTY relay, and Detours trampolines are
+// `cfg(windows)`-gated inside these modules. The whole module set compiles on
+// every host (the Windows-only parts are behind `cfg(windows)` with non-Windows
+// stubs) so a Linux build stays green.
+mod win_helper;
+mod win_hook;
+mod win_peer;
+mod win_shim;
+mod win_transport;
+
 pub use approval::{
     ApprovalDecider, ApprovalOutcome, Gate, MockDecider, PendingRegistry, RequestIdSource,
     SudoApprovalRequest,
@@ -53,6 +66,21 @@ pub use store::{SessionStore, UserStore, default_user_store_path};
 pub use transport::{
     BrokerRequest, BrokerResponse, FD_COUNT, peer_identity, recv_request_with_fds, send_response,
 };
+
+// Windows (M8) public surface. The cross-platform peer/SID and hook/launch-mode
+// logic is exported unconditionally (host-testable); the OS-specific types are
+// exported too (they are stubs on non-Windows but keep one stable API).
+pub use win_helper::{ElevatedHelper, HelperLaunchMode, LaunchContext, select_launch_mode};
+pub use win_hook::{
+    ElevationHookConfig, RewrittenLaunch, install_if_armed, is_elevation_binary,
+    rewrite_elevation_launch,
+};
+pub use win_peer::{
+    ADMINISTRATORS_SID, LOCAL_SYSTEM_SID, PeerAuthError, Sid, SidParseError,
+    authorize_peer_for_elevation, verify_peer_sid,
+};
+pub use win_shim::{PIPE_ENV, WinShim};
+pub use win_transport::{PIPE_PREFIX, PipeServer, pipe_path_for};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
