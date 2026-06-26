@@ -69,6 +69,9 @@ fn main() {
         "m2-rw-roundtrip" => m2_rw_roundtrip(test_args),
         "m2-metadata-readdir" => m2_metadata_readdir(test_args),
         "m2-errno" => m2_errno(test_args),
+        "m2-otrunc-rewrite" => m2_otrunc_rewrite(test_args),
+        "m2-writev-readv" => m2_writev_readv(test_args),
+        "m2-unsupported-mmap" => m2_unsupported_mmap(test_args),
         _ => {
             // Try unix-specific commands first
             #[cfg(unix)]
@@ -489,6 +492,153 @@ fn m2_errno(args: &[String]) {
         Ok(()) => println!("READWO ok"),
         Err(e) => println!("READWO {}", e.raw_os_error().unwrap_or(-1)),
     }
+}
+
+/// SSH-Remote-Sessions M2 (Gap A): write a long file, then reopen it with
+/// `O_WRONLY|O_TRUNC`, write a shorter payload, and read the whole file back.
+/// If O_TRUNC is honored the result equals the short content with no stale
+/// tail; if it is silently dropped (the original bug) stale tail bytes remain.
+/// The local FD-passing mode is the parity oracle for the remote mode.
+fn m2_otrunc_rewrite(args: &[String]) {
+    use std::io::{Read, Write};
+    let path = &args[0];
+
+    // Initial long content.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap_or_else(|e| panic!("create {path}: {e}"));
+        f.write_all(b"LONG-ORIGINAL-CONTENT-0123456789-with-a-tail")
+            .expect("write long");
+        f.flush().expect("flush long");
+    }
+
+    // Reopen O_WRONLY|O_TRUNC and write a shorter payload.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true) // O_TRUNC, NOT O_CREAT
+            .open(path)
+            .unwrap_or_else(|e| panic!("reopen-trunc {path}: {e}"));
+        f.write_all(b"short").expect("write short");
+        f.flush().expect("flush short");
+    }
+
+    // Read the whole file back.
+    let mut f = std::fs::File::open(path).unwrap_or_else(|e| panic!("reopen-read {path}: {e}"));
+    let mut all = Vec::new();
+    f.read_to_end(&mut all).expect("read all");
+
+    println!("LEN {}", all.len());
+    println!("ALL {}", hex(&all));
+}
+
+/// SSH-Remote-Sessions M2 (Gap B): exercise `writev`/`readv` directly so the
+/// buffered-stdio flush path (glibc stdio uses `writev`) is forwarded rather
+/// than hitting the empty placeholder memfd.  Writes two iovec segments then
+/// reads them back with `readv`; the bytes must round-trip.  Compared against
+/// the local FD-passing oracle for parity.
+fn m2_writev_readv(args: &[String]) {
+    let path = &args[0];
+
+    // Open read+write+create+trunc via libc so we get a raw fd to writev/readv.
+    let cpath = std::ffi::CString::new(path.as_bytes()).expect("cstring");
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+            0o644,
+        )
+    };
+    assert!(fd >= 0, "open failed: {}", std::io::Error::last_os_error());
+
+    let seg0 = b"writev-segment-zero;".to_vec();
+    let seg1 = b"writev-segment-one!!".to_vec();
+    let wiov = [
+        libc::iovec {
+            iov_base: seg0.as_ptr() as *mut libc::c_void,
+            iov_len: seg0.len(),
+        },
+        libc::iovec {
+            iov_base: seg1.as_ptr() as *mut libc::c_void,
+            iov_len: seg1.len(),
+        },
+    ];
+    let nw = unsafe { libc::writev(fd, wiov.as_ptr(), wiov.len() as libc::c_int) };
+    assert_eq!(
+        nw as usize,
+        seg0.len() + seg1.len(),
+        "writev short: {}",
+        std::io::Error::last_os_error()
+    );
+
+    // Seek back to the start and readv into two buffers.
+    assert_eq!(unsafe { libc::lseek(fd, 0, libc::SEEK_SET) }, 0, "lseek");
+    let mut rb0 = vec![0u8; seg0.len()];
+    let mut rb1 = vec![0u8; seg1.len()];
+    let riov = [
+        libc::iovec {
+            iov_base: rb0.as_mut_ptr() as *mut libc::c_void,
+            iov_len: rb0.len(),
+        },
+        libc::iovec {
+            iov_base: rb1.as_mut_ptr() as *mut libc::c_void,
+            iov_len: rb1.len(),
+        },
+    ];
+    let nr = unsafe { libc::readv(fd, riov.as_ptr(), riov.len() as libc::c_int) };
+    assert_eq!(
+        nr as usize,
+        seg0.len() + seg1.len(),
+        "readv short: {}",
+        std::io::Error::last_os_error()
+    );
+    unsafe { libc::close(fd) };
+
+    let mut full = rb0.clone();
+    full.extend_from_slice(&rb1);
+    println!("WLEN {}", nw);
+    println!("RLEN {}", nr);
+    println!("DATA {}", hex(&full));
+}
+
+/// SSH-Remote-Sessions M2 (Gap B): an `mmap` against a remote placeholder fd
+/// must fail with an explicit errno (ENODEV) rather than silently mapping the
+/// empty placeholder memfd and serving zeroes.  In LOCAL FD-passing mode the
+/// fd is a real file so mmap succeeds; the test asserts the remote-mode errno
+/// directly (not via parity), so this scenario just reports the outcome.
+fn m2_unsupported_mmap(args: &[String]) {
+    let path = &args[0];
+    // Create a small file with content.
+    std::fs::write(path, b"mmap-data-1234567890").unwrap_or_else(|e| panic!("write: {e}"));
+
+    let cpath = std::ffi::CString::new(path.as_bytes()).expect("cstring");
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+    assert!(fd >= 0, "open failed: {}", std::io::Error::last_os_error());
+
+    let len = 20usize;
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            fd,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        println!("MMAP failed errno={}", errno);
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+        println!("MMAP ok data={}", hex(bytes));
+        unsafe { libc::munmap(p, len) };
+    }
+    unsafe { libc::close(fd) };
 }
 
 /// Lowercase hex encoding for deterministic byte comparison.

@@ -4209,6 +4209,106 @@ mod tests {
         });
     }
 
+    /// (Layer 2, Gap A) Reopening a pre-existing file with `O_WRONLY|O_TRUNC`
+    /// and writing a shorter payload must leave NO stale tail bytes in FD-less
+    /// remote mode — byte-identical to the local FD-passing oracle.  Before the
+    /// fix the shim never conveyed O_TRUNC, so remote mode silently kept the
+    /// original long content's tail.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_fs_otrunc_rewrite_parity() {
+        assert_remote_matches_local("m2-otrunc-rewrite", |ws| {
+            vec![ws.join("otrunc.bin").to_string_lossy().to_string()]
+        });
+    }
+
+    /// (Layer 2, Gap B) A `writev`/`readv` write+read in FD-less remote mode
+    /// must match the local FD-passing oracle byte-for-byte — proving the
+    /// vectored I/O is forwarded to the daemon's `FsRequest::{Write,Read}`
+    /// verbs rather than silently hitting the empty placeholder memfd.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_fs_writev_readv_parity() {
+        assert_remote_matches_local("m2-writev-readv", |ws| {
+            vec![ws.join("writev.bin").to_string_lossy().to_string()]
+        });
+    }
+
+    /// (Layer 2, Gap B) An unsupportable op on a remote placeholder fd — here
+    /// `mmap` — must return an explicit errno (ENODEV) rather than silently
+    /// mapping the empty placeholder memfd and serving zeroes.  This enforces
+    /// the remote-mode invariant ("no silent fallback to real syscalls").  In
+    /// LOCAL FD-passing mode the same scenario maps a real file and succeeds,
+    /// which is the positive control proving the probe is meaningful.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_fs_unsupported_op_errno() {
+        let _lock = match ENV_GUARD.lock() {
+            Ok(l) => l,
+            Err(p) => p.into_inner(),
+        };
+
+        // Remote mode: mmap on the placeholder fd must fail ENODEV.
+        let remote_dir = tempdir().unwrap();
+        let remote_test = remote_dir.path().join("ws");
+        fs::create_dir(&remote_test).unwrap();
+        let remote_daemon = start_daemon_with_mode(BackstoreMode::InMemory, &remote_test);
+        wait_for_socket(remote_daemon.socket_path());
+        let mp = remote_test.join("mmap.bin").to_string_lossy().to_string();
+        let remote_out = run_scenario_capture(
+            remote_daemon.socket_path(),
+            "m2-unsupported-mmap",
+            &[&mp],
+            true,
+        );
+        let remote_stdout = String::from_utf8_lossy(&remote_out.stdout).to_string();
+        assert!(
+            remote_out.status.success(),
+            "remote mmap scenario crashed: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            remote_out.status,
+            remote_stdout,
+            String::from_utf8_lossy(&remote_out.stderr)
+        );
+        let enodev = libc::ENODEV;
+        assert!(
+            remote_stdout.contains(&format!("MMAP failed errno={}", enodev)),
+            "remote mmap on a placeholder fd must fail ENODEV ({}), got:\n{}",
+            enodev,
+            remote_stdout
+        );
+        assert!(
+            !remote_stdout.contains("MMAP ok"),
+            "remote mmap must NOT silently succeed against the placeholder memfd:\n{}",
+            remote_stdout
+        );
+
+        // Positive control: local FD-passing mode maps a real file and succeeds,
+        // proving the scenario actually attempts a meaningful mmap.
+        let local_dir = tempdir().unwrap();
+        let local_test = local_dir.path().join("ws");
+        fs::create_dir(&local_test).unwrap();
+        let local_daemon = start_daemon_with_mode(BackstoreMode::InMemory, &local_test);
+        wait_for_socket(local_daemon.socket_path());
+        let lmp = local_test.join("mmap.bin").to_string_lossy().to_string();
+        let local_out = run_scenario_capture(
+            local_daemon.socket_path(),
+            "m2-unsupported-mmap",
+            &[&lmp],
+            false,
+        );
+        let local_stdout = String::from_utf8_lossy(&local_out.stdout).to_string();
+        assert!(
+            local_out.status.success(),
+            "local mmap scenario failed: {}",
+            String::from_utf8_lossy(&local_out.stderr)
+        );
+        assert!(
+            local_stdout.contains("MMAP ok"),
+            "local FD-passing mmap was expected to succeed (positive control), got:\n{}",
+            local_stdout
+        );
+    }
+
     /// stat / readdir over FD-less remote mode match local AgentFS results.
     #[cfg(target_os = "linux")]
     #[test]

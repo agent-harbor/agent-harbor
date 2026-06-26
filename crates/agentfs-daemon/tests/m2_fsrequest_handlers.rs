@@ -195,6 +195,159 @@ fn fsrequest_handlers_unit_against_fscore() {
     }
 }
 
+/// Layer-1 unit for the O_TRUNC-on-open path (SSH-Remote-Sessions M2, Gap A)
+/// and the truncate-by-handle verb (Gap B): both must zero the backing
+/// content via `FsCore` on the FD-less path, so a shorter rewrite leaves no
+/// stale tail bytes.
+#[test]
+fn fsrequest_open_truncate_and_truncate_by_handle_unit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lower = tmp.path();
+    let (daemon, pid) = build_daemon(lower);
+    let mut handles: HashSet<u64> = HashSet::new();
+
+    let file_path = lower.join("trunc.txt").to_string_lossy().to_string();
+
+    // Create a file with a long payload.
+    let h0 = match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::create(file_path.clone(), true, true),
+        &mut handles,
+    )) {
+        FsResponse::Handle(h) => h.handle,
+        other => panic!("create: expected Handle, got {:?}", other),
+    };
+    let long = b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_vec(); // 32 bytes
+    let _ = fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::write(h0, 0, long.clone()),
+        &mut handles,
+    ));
+    let _ = fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::close(h0),
+        &mut handles,
+    ));
+
+    // --- Gap A: Open with truncate=true must zero the content ---
+    let h1 = match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::open(file_path.clone(), true, true, true),
+        &mut handles,
+    )) {
+        FsResponse::Handle(h) => h.handle,
+        other => panic!("open trunc: expected Handle, got {:?}", other),
+    };
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::getattr(file_path.clone()),
+        &mut handles,
+    )) {
+        FsResponse::Attrs(a) => assert_eq!(a.len, 0, "O_TRUNC open must zero the file"),
+        other => panic!("getattr after trunc-open: expected Attrs, got {:?}", other),
+    }
+
+    // Write a shorter payload, then verify no stale tail remains.
+    let short = b"short".to_vec();
+    let _ = fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::write(h1, 0, short.clone()),
+        &mut handles,
+    ));
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::getattr(file_path.clone()),
+        &mut handles,
+    )) {
+        FsResponse::Attrs(a) => {
+            assert_eq!(a.len, short.len() as u64, "no stale tail after rewrite")
+        }
+        other => panic!("getattr after short write: expected Attrs, got {:?}", other),
+    }
+    let data = match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::read(h1, 0, 64),
+        &mut handles,
+    )) {
+        FsResponse::Data(d) => d.data,
+        other => panic!("read: expected Data, got {:?}", other),
+    };
+    assert_eq!(data, short, "content must equal the short rewrite, no tail");
+
+    // --- Gap B: truncate-by-handle grows/shrinks the open handle ---
+    // Grow back to 10, then verify length and zero-fill.
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::truncate(h1, 10),
+        &mut handles,
+    )) {
+        FsResponse::Ok(_) => {}
+        other => panic!("truncate-by-handle grow: expected Ok, got {:?}", other),
+    }
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::getattr(file_path.clone()),
+        &mut handles,
+    )) {
+        FsResponse::Attrs(a) => assert_eq!(a.len, 10, "ftruncate(handle, 10) must set length"),
+        other => panic!("getattr after grow: expected Attrs, got {:?}", other),
+    }
+    // Shrink to 2.
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::truncate(h1, 2),
+        &mut handles,
+    )) {
+        FsResponse::Ok(_) => {}
+        other => panic!("truncate-by-handle shrink: expected Ok, got {:?}", other),
+    }
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::getattr(file_path.clone()),
+        &mut handles,
+    )) {
+        FsResponse::Attrs(a) => assert_eq!(a.len, 2, "ftruncate(handle, 2) must shrink"),
+        other => panic!("getattr after shrink: expected Attrs, got {:?}", other),
+    }
+
+    let _ = fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::close(h1),
+        &mut handles,
+    ));
+
+    // truncate-by-handle on a bad handle must carry an errno.
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::truncate(123_456_789, 0),
+        &mut handles,
+    )) {
+        FsResponse::Error(err) => {
+            let code = err.code.expect("bad-handle truncate must carry an errno");
+            assert!(
+                code == libc::EBADF as u32 || code == libc::EINVAL as u32,
+                "bad-handle truncate errno should be EBADF/EINVAL, got {}",
+                code
+            );
+        }
+        other => panic!("truncate bad handle: expected Error, got {:?}", other),
+    }
+}
+
 #[test]
 fn fsrequest_errno_propagation_unit() {
     let tmp = tempfile::tempdir().unwrap();
@@ -207,7 +360,7 @@ fn fsrequest_errno_propagation_unit() {
     match fs(handle_fs_request(
         &daemon,
         pid,
-        FsRequest::open(missing, true, false),
+        FsRequest::open(missing, true, false, false),
         &mut handles,
     )) {
         FsResponse::Error(err) => {

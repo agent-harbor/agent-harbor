@@ -3420,6 +3420,11 @@ mod interpose {
         let write = (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0;
         let read = (flags & libc::O_WRONLY) == 0; // O_RDONLY or O_RDWR
         let want_create = (flags & libc::O_CREAT) != 0;
+        // O_TRUNC intent (SSH-Remote-Sessions M2, Gap A): convey it so the
+        // daemon zeroes a pre-existing file on open.  `FsRequest::create`
+        // already truncates daemon-side, so this only matters on the plain
+        // open path (e.g. `open(O_WRONLY|O_TRUNC)` rewriting an existing file).
+        let truncate = (flags & libc::O_TRUNC) != 0;
 
         // O_CREAT requests a create; if the file already exists the daemon
         // returns EEXIST, in which case (absent O_EXCL) we retry as a plain
@@ -3427,13 +3432,14 @@ mod interpose {
         let mut response = if want_create {
             send_fs_request(FsRequest::create(path_str.clone(), read, write))
         } else {
-            send_fs_request(FsRequest::open(path_str.clone(), read, write))
+            send_fs_request(FsRequest::open(path_str.clone(), read, write, truncate))
         };
 
         if want_create && (flags & libc::O_EXCL) == 0 {
             if let Ok(FsResponse::Error(ref e)) = response {
                 if e.code == Some(libc::EEXIST as u32) {
-                    response = send_fs_request(FsRequest::open(path_str.clone(), read, write));
+                    response =
+                        send_fs_request(FsRequest::open(path_str.clone(), read, write, truncate));
                 }
             }
         }
@@ -6490,6 +6496,32 @@ mod interpose {
         unsafe fn ftruncate(fd: c_int, length: off_t) -> c_int => my_ftruncate {
             log_message(&format!("interposing ftruncate({}, {})", fd, length));
 
+            // FD-less remote mode (SSH-Remote-Sessions M2, Gap B): a remote
+            // placeholder fd has no real OS file behind it; the FD-passing
+            // token map below would miss it and the fallback would truncate the
+            // empty placeholder memfd.  Forward truncate-by-handle to the
+            // daemon's FsCore instead.
+            #[cfg(target_os = "linux")]
+            if let Some(h) = remote_handle_for(fd) {
+                let len = if length < 0 { 0 } else { length as u64 };
+                return match send_fs_request(FsRequest::truncate(h.handle, len)) {
+                    Ok(FsResponse::Ok(_)) => 0,
+                    Ok(FsResponse::Error(e)) => {
+                        unsafe { set_errno(fs_error_response_to_errno(&e)) };
+                        -1
+                    }
+                    Ok(_) => {
+                        unsafe { set_errno(libc::EIO) };
+                        -1
+                    }
+                    Err(err) => {
+                        log_message(&format!("remote ftruncate transport failure: {}", err));
+                        unsafe { set_errno(libc::EIO) };
+                        -1
+                    }
+                };
+            }
+
             match send_ftruncate_request_typed(fd, length) {
                 Ok(()) => {
                     log_message(&format!("ftruncate succeeded for fd {}", fd));
@@ -7976,6 +8008,228 @@ mod interpose {
                 return remote_lseek(fd, &h, offset as i64, whence) as libc::off64_t;
             }
             stackable_hooks::call_next!(fd, offset, whence)
+        }
+    }
+
+    // ===== FD-less remote-mode vectored I/O (SSH-Remote-Sessions M2, Gap B) =====
+    //
+    // glibc stdio flushes buffered writes through `writev`; if these are not
+    // forwarded for a remote placeholder fd they hit the empty placeholder
+    // memfd via the real syscall and silently lose / corrupt data.  We
+    // decompose the iovec into the existing positional `FsRequest::{Read,Write}`
+    // verbs, exactly mirroring the `read`/`write` hooks' offset handling.  fds
+    // not in REMOTE_HANDLE_MAP pass straight through unchanged.
+
+    /// Gather the iovec array into a single owned buffer.
+    #[cfg(target_os = "linux")]
+    unsafe fn gather_iov(iov: *const libc::iovec, iovcnt: c_int) -> Vec<u8> {
+        let mut out = Vec::new();
+        if iov.is_null() || iovcnt <= 0 {
+            return out;
+        }
+        let slices = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
+        for s in slices {
+            if s.iov_len > 0 && !s.iov_base.is_null() {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(s.iov_base as *const u8, s.iov_len) };
+                out.extend_from_slice(bytes);
+            }
+        }
+        out
+    }
+
+    /// Total length of the iovec array (for a no-op short-circuit).
+    #[cfg(target_os = "linux")]
+    unsafe fn iov_total_len(iov: *const libc::iovec, iovcnt: c_int) -> usize {
+        if iov.is_null() || iovcnt <= 0 {
+            return 0;
+        }
+        let slices = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
+        slices.iter().map(|s| s.iov_len).sum()
+    }
+
+    /// Scatter up to `data.len()` bytes from `data` across the iovec array,
+    /// returning the number of bytes actually placed.
+    #[cfg(target_os = "linux")]
+    unsafe fn scatter_iov(iov: *const libc::iovec, iovcnt: c_int, data: &[u8]) -> usize {
+        if iov.is_null() || iovcnt <= 0 {
+            return 0;
+        }
+        let slices = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
+        let mut copied = 0usize;
+        for s in slices {
+            if copied >= data.len() {
+                break;
+            }
+            if s.iov_len == 0 || s.iov_base.is_null() {
+                continue;
+            }
+            let n = s.iov_len.min(data.len() - copied);
+            unsafe {
+                std::ptr::copy_nonoverlapping(data[copied..].as_ptr(), s.iov_base as *mut u8, n)
+            };
+            copied += n;
+        }
+        copied
+    }
+
+    /// Forward a vectored read at `offset` for a remote handle, scattering the
+    /// returned bytes into the iovec.  Returns the byte count or -1/errno.
+    #[cfg(target_os = "linux")]
+    unsafe fn remote_readv_at(
+        handle: u64,
+        offset: u64,
+        iov: *const libc::iovec,
+        iovcnt: c_int,
+    ) -> isize {
+        let total = unsafe { iov_total_len(iov, iovcnt) };
+        if total == 0 {
+            return 0;
+        }
+        match send_fs_request(FsRequest::read(handle, offset, total)) {
+            Ok(FsResponse::Data(d)) => {
+                let n = unsafe { scatter_iov(iov, iovcnt, &d.data) };
+                n as isize
+            }
+            Ok(FsResponse::Error(e)) => {
+                unsafe { set_errno(fs_error_response_to_errno(&e)) };
+                -1
+            }
+            Ok(_) => {
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+            Err(err) => {
+                log_message(&format!("remote readv transport failure: {}", err));
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+        }
+    }
+
+    /// Forward a vectored write at `offset` for a remote handle, gathering the
+    /// iovec first.  Returns the byte count or -1/errno.
+    #[cfg(target_os = "linux")]
+    unsafe fn remote_writev_at(
+        handle: u64,
+        offset: u64,
+        iov: *const libc::iovec,
+        iovcnt: c_int,
+    ) -> isize {
+        let data = unsafe { gather_iov(iov, iovcnt) };
+        if data.is_empty() {
+            return 0;
+        }
+        match send_fs_request(FsRequest::write(handle, offset, data)) {
+            Ok(FsResponse::Written(w)) => w.len as isize,
+            Ok(FsResponse::Error(e)) => {
+                unsafe { set_errno(fs_error_response_to_errno(&e)) };
+                -1
+            }
+            Ok(_) => {
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+            Err(err) => {
+                log_message(&format!("remote writev transport failure: {}", err));
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn readv(fd: c_int, iov: *const libc::iovec, iovcnt: c_int) -> isize => my_readv_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                let n = unsafe { remote_readv_at(h.handle, h.offset, iov, iovcnt) };
+                if n > 0 {
+                    remote_advance_offset(fd, n as u64);
+                }
+                return n;
+            }
+            stackable_hooks::call_next!(fd, iov, iovcnt)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn writev(fd: c_int, iov: *const libc::iovec, iovcnt: c_int) -> isize => my_writev_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                let n = unsafe { remote_writev_at(h.handle, h.offset, iov, iovcnt) };
+                if n > 0 {
+                    remote_advance_offset(fd, n as u64);
+                }
+                return n;
+            }
+            stackable_hooks::call_next!(fd, iov, iovcnt)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn preadv(fd: c_int, iov: *const libc::iovec, iovcnt: c_int, offset: libc::off_t) -> isize => my_preadv_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                return unsafe { remote_readv_at(h.handle, offset as u64, iov, iovcnt) };
+            }
+            stackable_hooks::call_next!(fd, iov, iovcnt, offset)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn pwritev(fd: c_int, iov: *const libc::iovec, iovcnt: c_int, offset: libc::off_t) -> isize => my_pwritev_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                return unsafe { remote_writev_at(h.handle, offset as u64, iov, iovcnt) };
+            }
+            stackable_hooks::call_next!(fd, iov, iovcnt, offset)
+        }
+    }
+
+    // ===== FD-less remote-mode unsupportable ops (SSH-Remote-Sessions M2, Gap B) =====
+    //
+    // mmap / sendfile / copy_file_range against a remote placeholder fd cannot
+    // be forwarded for M2 (no real OS file backs the placeholder; an mmap would
+    // map the empty memfd and silently serve zeroes).  The remote-mode
+    // invariant forbids any silent success against the placeholder, so we
+    // detect a remote fd and fail with an explicit errno (ENODEV) instead.
+    // Non-remote fds pass through unchanged.
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn mmap(addr: *mut c_void, length: size_t, prot: c_int, flags: c_int, fd: c_int, offset: off_t) -> *mut c_void => my_mmap_remote {
+            // MAP_ANONYMOUS ignores fd; only a file-backed mapping can target a
+            // remote placeholder fd.
+            if (flags & libc::MAP_ANONYMOUS) == 0 && remote_handle_for(fd).is_some() {
+                log_message(&format!("remote mmap on fd {} is unsupported in remote mode; failing ENODEV", fd));
+                unsafe { set_errno(libc::ENODEV) };
+                return libc::MAP_FAILED;
+            }
+            stackable_hooks::call_next!(addr, length, prot, flags, fd, offset)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut off_t, count: size_t) -> ssize_t => my_sendfile_remote {
+            if remote_handle_for(out_fd).is_some() || remote_handle_for(in_fd).is_some() {
+                log_message("remote sendfile is unsupported in remote mode; failing ENODEV");
+                unsafe { set_errno(libc::ENODEV) };
+                return -1;
+            }
+            stackable_hooks::call_next!(out_fd, in_fd, offset, count)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn copy_file_range(fd_in: c_int, off_in: *mut libc::off64_t, fd_out: c_int, off_out: *mut libc::off64_t, len: libc::size_t, flags: libc::c_uint) -> libc::ssize_t => my_copy_file_range_remote {
+            if remote_handle_for(fd_in).is_some() || remote_handle_for(fd_out).is_some() {
+                log_message("remote copy_file_range is unsupported in remote mode; failing ENODEV");
+                unsafe { set_errno(libc::ENODEV) };
+                return -1;
+            }
+            stackable_hooks::call_next!(fd_in, off_in, fd_out, off_out, len, flags)
         }
     }
 

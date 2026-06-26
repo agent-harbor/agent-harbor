@@ -2661,17 +2661,35 @@ pub fn handle_fs_request(
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
+            // O_TRUNC handling (SSH-Remote-Sessions M2, Gap A): convey the
+            // shim's truncate intent.  `FsCore::open` records `truncate` in the
+            // handle options but does not zero the backing content on the
+            // FD-less path, so after a successful open we explicitly
+            // `ftruncate(handle, 0)` — matching `open(O_WRONLY|O_TRUNC)`
+            // semantics.  Without this a shorter rewrite would silently leave
+            // stale tail bytes in remote mode (there is no real OS file behind
+            // the placeholder fd to truncate locally).
             let opts = OpenOptions {
                 read: req.read,
                 write: req.write,
                 create: false,
-                truncate: false,
+                truncate: req.truncate,
                 append: false,
                 share: Vec::new(),
                 stream: None,
             };
-            match core.lock().unwrap().open(&pid, &path, &opts) {
+            let guard = core.lock().unwrap();
+            match guard.open(&pid, &path, &opts) {
                 Ok(handle) => {
+                    if req.truncate {
+                        if let Err(e) = guard.ftruncate(&pid, handle, 0) {
+                            let _ = guard.close(&pid, handle);
+                            return Response::fs(FsResponse::error(
+                                format!("open truncate failed: {:?}", e),
+                                Some(fs_error_to_errno(&e)),
+                            ));
+                        }
+                    }
                     live_handles.insert(handle.0);
                     Response::fs(FsResponse::handle(handle.0))
                 }
@@ -2808,6 +2826,22 @@ pub fn handle_fs_request(
                 Err(e) => Response::fs(FsResponse::error(
                     format!("readdir failed: {:?}", e),
                     Some(fs_error_to_errno(&e)),
+                )),
+            }
+        }
+        FsRequest::Truncate(req) => {
+            // FD-less `ftruncate` (SSH-Remote-Sessions M2, Gap B): a remote
+            // placeholder fd has no real OS file, so truncate-by-handle must go
+            // to `FsCore` rather than the empty placeholder memfd.
+            match core.lock().unwrap().ftruncate(
+                &pid,
+                agentfs_core::HandleId(req.handle),
+                req.length,
+            ) {
+                Ok(()) => Response::fs(FsResponse::ok()),
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("ftruncate failed: {:?}", e),
+                    Some(fs_io_error_to_errno(&e)),
                 )),
             }
         }

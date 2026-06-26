@@ -1887,6 +1887,12 @@ pub enum FsRequest {
     Mkdir(FsMkdirRequest),
     Unlink(FsUnlinkRequest),
     ReadDir(FsReadDirRequest),
+    /// Truncate an open handle to a length (SSH-Remote-Sessions M2, Gap B).
+    /// The FD-less remote `ftruncate` path: a remote placeholder fd carries no
+    /// real OS file, so `ftruncate` must forward truncate-by-handle to the
+    /// daemon's `FsCore` rather than hitting the empty placeholder memfd.
+    /// Appended at the END of the union so existing selector bytes stay stable.
+    Truncate(FsTruncateRequest),
 }
 
 /// Filesystem operation response union
@@ -1908,6 +1914,11 @@ pub struct FsOpenRequest {
     pub path: Vec<u8>,
     pub read: bool,
     pub write: bool,
+    /// `O_TRUNC` intent (SSH-Remote-Sessions M2): when set the daemon
+    /// truncates the existing file to zero length on open.  The shim sets it
+    /// from `(flags & O_TRUNC) != 0`; without it a `open(O_WRONLY|O_TRUNC)`
+    /// rewrite would silently leave stale tail bytes in remote mode.
+    pub truncate: bool,
 }
 
 /// Create file request
@@ -1962,6 +1973,13 @@ pub struct FsUnlinkRequest {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct FsReadDirRequest {
     pub path: Vec<u8>,
+}
+
+/// Truncate-by-handle request (SSH-Remote-Sessions M2, Gap B)
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct FsTruncateRequest {
+    pub handle: u64,
+    pub length: u64,
 }
 
 /// Handle response
@@ -3159,11 +3177,12 @@ impl Response {
 
 // Constructors for filesystem operation SSZ union variants
 impl FsRequest {
-    pub fn open(path: String, read: bool, write: bool) -> Self {
+    pub fn open(path: String, read: bool, write: bool, truncate: bool) -> Self {
         Self::Open(FsOpenRequest {
             path: path.into_bytes(),
             read,
             write,
+            truncate,
         })
     }
 
@@ -3217,6 +3236,10 @@ impl FsRequest {
         Self::ReadDir(FsReadDirRequest {
             path: path.into_bytes(),
         })
+    }
+
+    pub fn truncate(handle: u64, length: u64) -> Self {
+        Self::Truncate(FsTruncateRequest { handle, length })
     }
 }
 

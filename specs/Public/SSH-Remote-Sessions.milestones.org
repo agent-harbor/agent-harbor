@@ -139,6 +139,27 @@
     - [X] Enforce the "no silent fallback to real syscalls" invariant in remote mode (no local mount exists; unhandled ops return an explicit errno).
     - [X] Map all relevant POSIX errno values across the wire (ENOENT/EACCES/EIO/EBADF/...).
 
+    *Deviation from the original brief — invariant now fully enforced:* the
+    "no silent fallback to real syscalls in remote mode" invariant (§4.4) is now
+    enforced for *every* operation that can target a remote placeholder fd,
+    closing two correctness gaps in the initial M2 implementation:
+    (a) *O_TRUNC honored on open (Gap A)* — ~FsOpenRequest~ carries a ~truncate~
+    bool; the shim sets it from ~(flags & O_TRUNC) != 0~ and the daemon
+    ~ftruncate(handle, 0)~s the file on a truncating open, so a
+    ~open(O_WRONLY|O_TRUNC)~ rewrite no longer leaves stale tail bytes.
+    (b) *writev/readv/preadv/pwritev forwarded (Gap B)* — now hooked and, for a
+    remote fd, decomposed into the existing ~FsRequest::{Write,Read}~ verbs
+    (stream offset for writev/readv, explicit offset for the p-variants); glibc
+    stdio flushes through ~writev~, so this is the common path, and it no longer
+    hits the empty placeholder memfd.
+    (c) *ftruncate forwarded (Gap B)* — a new handle-based ~FsRequest::Truncate~
+    verb forwards ~ftruncate~ on a remote fd (the FD-passing token map missed
+    remote fds and hit the placeholder).
+    (d) *mmap/sendfile/copy_file_range explicit errno (Gap B)* — forwarding these
+    is out of scope/infeasible for M2; for a remote fd they now return an
+    explicit ~ENODEV~ rather than silently mapping/serving the empty placeholder.
+    Non-remote fds pass through unchanged in all of the above.
+
 *** Verification
     - test_name: fsrequest_handlers_unit_against_fscore
       description: (Layer 1) FsRequest::Open/Read/Write/Close/GetAttr/Mkdir/Unlink/ReadDir handlers exercised directly against an in-memory FsCore, no shim and no network
@@ -158,6 +179,22 @@
       status: passed
     - test_name: remote_fs_errno_propagation
       description: Opening a missing path / writing a read-only handle returns the correct errno to the local caller
+      file: crates/agentfs-e2e-tests/src/lib.rs
+      status: passed
+    - test_name: fsrequest_open_truncate_and_truncate_by_handle_unit
+      description: (Layer 1, Gap A+B) O_TRUNC-on-open zeroes the backing content and the FsRequest::Truncate verb grows/shrinks an open handle, both against an in-memory FsCore; a shorter rewrite leaves no stale tail and a bad handle returns EBADF/EINVAL
+      file: crates/agentfs-daemon/tests/m2_fsrequest_handlers.rs
+      status: passed
+    - test_name: remote_fs_otrunc_rewrite_parity
+      description: (Layer 2, Gap A) Reopening a pre-existing file with O_WRONLY|O_TRUNC and writing a shorter payload leaves NO stale tail in FD-less remote mode — byte-identical to the local FD-passing oracle
+      file: crates/agentfs-e2e-tests/src/lib.rs
+      status: passed
+    - test_name: remote_fs_writev_readv_parity
+      description: (Layer 2, Gap B) A writev/readv write+read in remote mode matches the local FD-passing oracle byte-for-byte, proving vectored I/O is forwarded to FsRequest::{Write,Read} rather than hitting the placeholder memfd
+      file: crates/agentfs-e2e-tests/src/lib.rs
+      status: passed
+    - test_name: remote_fs_unsupported_op_errno
+      description: (Layer 2, Gap B) mmap on a remote placeholder fd fails with an explicit errno (ENODEV) instead of silently mapping the empty placeholder memfd; local FD-passing mode succeeds as a positive control
       file: crates/agentfs-e2e-tests/src/lib.rs
       status: passed
 
