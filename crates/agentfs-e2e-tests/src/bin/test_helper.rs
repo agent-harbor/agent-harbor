@@ -72,6 +72,12 @@ fn main() {
         "m2-otrunc-rewrite" => m2_otrunc_rewrite(test_args),
         "m2-writev-readv" => m2_writev_readv(test_args),
         "m2-unsupported-mmap" => m2_unsupported_mmap(test_args),
+        // SSH-Remote-Sessions M3 FS-consistency scenarios: a single managed
+        // process writes / reads one path so the M3 Layer-2 harness can prove a
+        // remote-executed command and the agent's forwarded FS share one
+        // FsCore.
+        "m3-write" => m3_write(test_args),
+        "m3-read" => m3_read(test_args),
         _ => {
             // Try unix-specific commands first
             #[cfg(unix)]
@@ -438,6 +444,23 @@ fn m2_rw_roundtrip(args: &[String]) {
 /// SSH-Remote-Sessions M2: create a directory tree and a file, then print
 /// getattr (len/is_dir) and a sorted directory listing — used to assert
 /// metadata + readdir parity between local and remote modes.
+/// SSH-Remote-Sessions M3: write `text` to `path` through the interpose shim.
+/// `args = [path, text]`. Prints `WROTE <len>` so the caller can confirm.
+fn m3_write(args: &[String]) {
+    let path = &args[0];
+    let text = args.get(1).map(String::as_str).unwrap_or("");
+    std::fs::write(path, text.as_bytes()).unwrap_or_else(|e| panic!("m3-write {path}: {e}"));
+    println!("WROTE {}", text.len());
+}
+
+/// SSH-Remote-Sessions M3: read `path` through the interpose shim and print
+/// its content as `READ <content>`. `args = [path]`.
+fn m3_read(args: &[String]) {
+    let path = &args[0];
+    let content = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("m3-read {path}: {e}"));
+    println!("READ {content}");
+}
+
 fn m2_metadata_readdir(args: &[String]) {
     let base = std::path::Path::new(&args[0]);
     let dir = base.join("m2dir");

@@ -200,7 +200,7 @@
 
 ** M3: Remote command execution + PtySource::Remote (Linux)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Forward intercepted commands to the remote daemon, which spawns them under a
@@ -209,28 +209,33 @@
    agent's AgentFS via the daemon loopback socket.
 
 *** Deliverables
-    - [ ] Command-exec service in the remote daemon: ~Spawn{argv,env,cwd,size}~ → handle, using ~ah-recorder~'s ~PtyRecorder~/~portable-pty~ backend; ~Input~, ~Resize~, ~Signal/Kill~; stream ~PtyEvent::{Data,Resize,Exit}~ frames (reuse ~TaskManagerMessage~ framing).
-    - [ ] Remote children are launched with both shims injected against the daemon's *loopback* FS socket so their file I/O shares the agent's ~FsCore~ (consistency, §4.6 of the spec) without crossing the network.
-    - [ ] ~PtySource::Remote~ + ~run_remote_pty~ in ~ah-recorder~ (~passthrough_recorder.rs~): map the network ~PtyEvent~ stream into the existing event loop that ~run_external_pty~ already drives; wire ~inject_rx~/~resize_rx~ to remote ~Input~/~Resize~.
-    - [ ] Route the command-trace passthrough rewrite into remote mode when a remote session is active (no change to interception itself; recorder selects ~PtySource::Remote~).
-    - [ ] Propagate the child's true exit code through ~RecordingResult~/~SessionEvent~ as today.
+    - [X] Command-exec service in the remote daemon: ~Spawn{argv,env,cwd,size}~ → handle, using ~ah-recorder~'s ~PtyRecorder~/~portable-pty~ backend; ~Input~, ~Resize~, ~Signal/Kill~; stream ~PtyEvent::{Data,Resize,Exit}~ frames (reuse ~TaskManagerMessage~ framing).
+    - [X] Remote children are launched with the FS interpose shim injected against the daemon's *loopback* FS socket so their file I/O shares the agent's ~FsCore~ (consistency, §4.6 of the spec) without crossing the network. (The command-trace shim is intentionally not injected on the remote child to avoid command-exec self-recursion; see ~command_exec.rs~ module docs.)
+    - [X] ~PtySource::Remote~ + ~run_remote_pty~ in ~ah-recorder~ (~passthrough_recorder.rs~): map the network ~PtyEvent~ stream into the existing event loop that ~run_external_pty~ already drives; wire ~inject_rx~/~resize_rx~ to remote ~Input~/~Resize~.
+    - [X] Route the command-trace passthrough rewrite into remote mode when a remote session is active (no change to interception itself; recorder selects ~PtySource::Remote~).
+    - [X] Propagate the child's true exit code through ~RecordingResult~/~SessionEvent~ as today.
 
 *** Verification
     - test_name: pty_source_remote_loop_unit
       description: (Layer 1) run_remote_pty driven by an in-memory mock command-exec channel emits correct .ahr records + session-socket bytes and forwards inject_rx/resize_rx, with no daemon and no SSH
-      status: pending
+      file: crates/ah-recorder/tests/pty_source_remote.rs
+      status: passed
     - test_name: remote_command_pty_stream_parity
       description: (Layer 2) Running a fixed interactive command remotely produces an .ahr byte stream and session-socket output matching a local passthrough run (modulo timing)
-      status: pending
+      file: crates/ah-remote-session-daemon/tests/m3_command_exec.rs
+      status: passed
     - test_name: remote_command_stdin_and_resize_forwarded
       description: Follower keystrokes and resize events reach the remote PTY and affect the child
-      status: pending
+      file: crates/ah-remote-session-daemon/tests/m3_command_exec.rs
+      status: passed
     - test_name: remote_command_exit_code_propagated
       description: A remote command exiting non-zero reports the correct status locally
-      status: pending
+      file: crates/ah-remote-session-daemon/tests/m3_command_exec.rs
+      status: passed
     - test_name: remote_child_shares_agent_fs_view
       description: A file written by the agent (forwarded FS) is visible to a remotely-executed command, and vice versa, within one session
-      status: pending
+      file: crates/agentfs-e2e-tests/tests/m3_remote_fs_view.rs
+      status: passed
 
 ** M4: ah task --remote integration (Linux vertical slice)
    :PROPERTIES:

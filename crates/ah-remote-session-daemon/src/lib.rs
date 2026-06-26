@@ -43,6 +43,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use anyhow::{Context, Result, anyhow};
 use tracing::{error, info, warn};
 
+pub mod command_exec;
+
 const COMPONENT: &str = "ah-remote-session-daemon";
 
 /// Prefix of the machine-readable ready line emitted on stdout once both
@@ -66,6 +68,11 @@ pub struct RemoteSessionConfig {
     /// Idle timeout: after this much time with no live FS connection the daemon
     /// tears down. `None` disables the idle timeout.
     pub idle_timeout: Option<Duration>,
+    /// Absolute path of the FS interpose shared library on the *remote* host.
+    /// Remote children spawned by the command-exec service preload this shim so
+    /// their file I/O interposes to the daemon's loopback FS socket (§4.6).
+    /// When `None`, command-exec children run without FS interpose.
+    pub fs_shim_path: Option<PathBuf>,
 }
 
 /// Build the machine-readable ready line for the two bound socket paths.
@@ -203,6 +210,7 @@ pub struct RemoteSessionDaemon {
     daemon: Arc<std::sync::Mutex<agentfs_daemon::AgentFsDaemon>>,
     shared: Arc<Shared>,
     idle_timeout: Option<Duration>,
+    fs_shim_path: Option<PathBuf>,
 }
 
 impl RemoteSessionDaemon {
@@ -256,6 +264,7 @@ impl RemoteSessionDaemon {
             daemon: Arc::new(std::sync::Mutex::new(daemon)),
             shared: Arc::new(Shared::new()),
             idle_timeout: config.idle_timeout,
+            fs_shim_path: config.fs_shim_path,
         })
     }
 
@@ -300,9 +309,18 @@ impl RemoteSessionDaemon {
             daemon,
             shared,
             idle_timeout,
+            fs_shim_path,
         } = self;
 
         let daemon_uid = current_uid();
+
+        // Loopback FS interpose env handed to every remote child the
+        // command-exec service spawns (§4.6): normal local FD-passing interpose
+        // pointed at *this* daemon's FS socket.
+        let loopback = command_exec::LoopbackFsEnv {
+            fs_socket: fs_socket.clone(),
+            fs_shim_path: fs_shim_path.clone(),
+        };
 
         // Make the listeners non-blocking so the accept loops can poll the
         // shutdown flag rather than blocking forever.
@@ -323,12 +341,15 @@ impl RemoteSessionDaemon {
                 .context("failed to spawn FS accept thread")?
         };
 
-        // Command-exec placeholder accept loop (M0): binds and logs.
+        // Command-exec service accept loop (M3): each accepted connection is a
+        // remote PTY command-execution request.
         let cmd_thread = {
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("rsd-cmd-accept".into())
-                .spawn(move || command_exec_accept_loop(command_exec_listener, shared))
+                .spawn(move || {
+                    command_exec_accept_loop(command_exec_listener, shared, loopback, daemon_uid)
+                })
                 .context("failed to spawn command-exec accept thread")?
         };
 
@@ -421,17 +442,85 @@ fn fs_accept_loop(
 }
 
 #[cfg(unix)]
-fn command_exec_accept_loop(listener: UnixListener, shared: Arc<Shared>) {
-    // M0 placeholder: the socket is bound and reachable; we accept connections
-    // and log them. The real PTY command-exec service is wired onto this
-    // listener in milestone M3.
+fn command_exec_accept_loop(
+    listener: UnixListener,
+    shared: Arc<Shared>,
+    loopback: command_exec::LoopbackFsEnv,
+    daemon_uid: u32,
+) {
+    // The command-exec service spawns PTYs and relays their events over the
+    // network using the async ah-recorder backend, so each connection runs on a
+    // tokio runtime owned by this accept thread.
+    //
+    // Cap the worker and blocking pools to a small fixed size. The default
+    // multi-thread runtime spawns one worker per CPU plus a large blocking pool;
+    // with one runtime *per daemon*, a host running many daemons in parallel
+    // (e.g. the full agentfs-e2e suite under nextest) would explode the thread
+    // count and exhaust system resources — which manifested as the daemon
+    // tearing down a serve task before it could send its SpawnAck under heavy
+    // load. A session serves only a handful of concurrent commands, so a small
+    // fixed pool is ample and keeps total thread usage bounded.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            error!(component = COMPONENT, error = %e, "failed to build command-exec runtime");
+            return;
+        }
+    };
+
+    // Enter the runtime context for the body of the accept loop: adopting an
+    // accepted std `UnixStream` into a `tokio::net::UnixStream` via `from_std`
+    // registers it with the I/O reactor, which panics ("there is no reactor
+    // running") unless a runtime is entered on the *current* thread. The accept
+    // thread is a plain OS thread, so without this guard the `from_std` call
+    // below aborts the whole accept loop and every command-exec connection is
+    // dropped before the daemon can send its SpawnAck.
+    let _runtime_guard = runtime.enter();
+
     for stream in incoming_until_shutdown(&listener, &shared) {
-        info!(
-            component = COMPONENT,
-            "command-exec service accepted a connection (M0 placeholder; no PTY service yet)"
-        );
-        drop(stream);
+        let peer_uid = read_peer_uid(&stream);
+        if !peer_uid_allowed(peer_uid, daemon_uid) {
+            warn!(
+                component = COMPONENT,
+                ?peer_uid,
+                daemon_uid,
+                "refusing command-exec connection from disallowed peer uid"
+            );
+            drop(stream);
+            continue;
+        }
+
+        // Convert the accepted std stream into a tokio stream for the service.
+        if let Err(e) = stream.set_nonblocking(true) {
+            warn!(component = COMPONENT, error = %e, "failed to set command-exec stream non-blocking");
+            continue;
+        }
+        let tokio_stream = match tokio::net::UnixStream::from_std(stream) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(component = COMPONENT, error = %e, "failed to adopt command-exec stream");
+                continue;
+            }
+        };
+
+        shared.mark_activity();
+        shared.active_connections.fetch_add(1, Ordering::SeqCst);
+        let shared = Arc::clone(&shared);
+        let loopback = loopback.clone();
+        runtime.spawn(async move {
+            command_exec::serve_command_exec_connection(tokio_stream, loopback).await;
+            shared.active_connections.fetch_sub(1, Ordering::SeqCst);
+            shared.mark_activity();
+        });
     }
+
+    // Drain in-flight connections briefly before the runtime is dropped.
+    runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
 /// Iterate accepted connections on a non-blocking listener until shutdown is

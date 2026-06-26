@@ -9,6 +9,7 @@
 //
 // See: specs/Public/ah-agent-record.md for complete specification
 
+pub mod command_exec;
 pub mod event_fusion;
 pub mod format;
 pub mod ipc;
@@ -31,6 +32,7 @@ pub mod terminal_state;
 pub mod writer;
 
 // Re-export key types for convenience
+pub use command_exec::{EnvVar, SpawnAck, SpawnRequest};
 pub use event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 pub use format::{
     AhrBlockHeader, REC_DATA, REC_RESIZE, REC_SNAPSHOT, REC_SNAPSHOT_BLOB, REC_SNAPSHOT_INDEX,

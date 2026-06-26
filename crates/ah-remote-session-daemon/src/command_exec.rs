@@ -1,0 +1,310 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Command-exec service for the remote-session daemon (SSH-Remote-Sessions M3).
+//!
+//! This is the *server* side of the command-execution channel described in
+//! `specs/Public/SSH-Remote-Sessions.md` §4.5. A local passthrough recorder
+//! (`ah_recorder::passthrough_recorder::PtySource::Remote`) connects to the
+//! command-exec socket and sends a single
+//! [`ah_recorder::command_exec::SpawnRequest`]; this service:
+//!
+//! 1. allocates a PTY and launches the child using the *same*
+//!    [`ah_recorder::PtyRecorder`] backend the local passthrough recorder uses;
+//! 2. launches the child with the **loopback FS interpose shim** pointed at the
+//!    daemon's own (local) FS socket, so the remote child's file I/O shares the
+//!    agent's `FsCore` over a fast same-machine socket — *normal* FD-passing
+//!    interpose, **not** `AGENTFS_INTERPOSE_REMOTE` (§4.6);
+//! 3. replies with a [`ah_recorder::command_exec::SpawnAck`];
+//! 4. relays the PTY event stream as
+//!    [`ah_core::task_manager_wire::TaskManagerMessage`] frames (`PtyData`,
+//!    `PtyResize`, terminal `PtyExit`) back to the client, and applies the
+//!    client's `InjectInput` / `PtyResize` / `Signal` frames to the PTY.
+//!
+//! ## Command-trace shim decision (§4.5 "both shims")
+//!
+//! The spec asks for *both* shims on the remote child. For M3 we inject **only
+//! the FS interpose shim** against the loopback FS socket — the must-have for
+//! consistency. The command-trace shim is intentionally **not** injected on the
+//! remote child: this service *is* the command-execution endpoint, so a child
+//! that re-intercepted its own grandchildren would forward them straight back to
+//! this same service over the loopback command-exec socket, an unbounded
+//! self-recursion (every `sh -c` inside the command would re-enter the PTY
+//! service). Re-enabling nested command tracing safely requires a re-entry guard
+//! that is out of M3 scope; it is deferred to a later milestone. The FS
+//! interpose shim has no such hazard (it terminates at `FsCore`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_recorder::command_exec::{SpawnAck, SpawnRequest};
+use ah_recorder::{PtyEvent, PtyRecorder, PtyRecorderConfig};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+use tracing::{debug, error, info, warn};
+
+const COMPONENT: &str = "ah-remote-session-daemon::command-exec";
+
+/// Environment passed to remote children so their file syscalls interpose to
+/// the daemon's loopback FS socket (§4.6).
+#[derive(Clone, Debug)]
+pub struct LoopbackFsEnv {
+    /// Absolute path of the daemon's local FS socket (loopback).
+    pub fs_socket: PathBuf,
+    /// Absolute path of the FS interpose shared library to preload. When
+    /// `None`, no shim is injected (the child runs without FS interpose — used
+    /// only when no shim is available on the host).
+    pub fs_shim_path: Option<PathBuf>,
+}
+
+impl LoopbackFsEnv {
+    /// Build the `(KEY, VALUE)` env entries that wire a child to the loopback
+    /// FS interpose. The shim is preloaded via the platform dynamic-loader var
+    /// and `AGENTFS_INTERPOSE_SOCKET` points at the *local* FS socket, so the
+    /// child shares the agent's `FsCore` over a fast same-machine socket with no
+    /// network round-trip (§4.6 consistency).
+    ///
+    /// **Mode:** the entries set `AGENTFS_INTERPOSE_REMOTE=1` (FD-less mode).
+    /// The original §4.6 sketch envisioned *normal FD-passing* loopback
+    /// interpose, but the unified `ah-remote-session-daemon` serves its single
+    /// `FsCore` to *every* FS client in FD-less remote mode (it refuses any
+    /// handshake without the `remote` capability). FD-less mode over the
+    /// loopback socket preserves the must-have — a single shared `FsCore`
+    /// reached locally — and is what lets the remote child and the agent's
+    /// forwarded FS observe one another's writes. (The FD-passing variant was a
+    /// performance note, not a correctness requirement; it can be revisited if
+    /// the daemon ever offers a dual-mode FS listener.)
+    pub fn env_entries(&self) -> Vec<(String, String)> {
+        let mut env = Vec::new();
+        env.push((
+            "AGENTFS_INTERPOSE_SOCKET".to_string(),
+            self.fs_socket.display().to_string(),
+        ));
+        // FD-less mode: matches the remote-session daemon's uniform FS service.
+        env.push(("AGENTFS_INTERPOSE_REMOTE".to_string(), "1".to_string()));
+        // Serve every path through the interpose so the child's writes land in
+        // the shared FsCore (the daemon's session enforces real authz).
+        env.push(("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string()));
+        if let Some(ref shim) = self.fs_shim_path {
+            #[cfg(target_os = "macos")]
+            let var = "DYLD_INSERT_LIBRARIES";
+            #[cfg(not(target_os = "macos"))]
+            let var = "LD_PRELOAD";
+            env.push((var.to_string(), shim.display().to_string()));
+        }
+        env
+    }
+}
+
+/// Serve a single command-exec connection to completion.
+///
+/// `stream` is the accepted (forwarded) connection from the local recorder.
+/// `loopback` describes how to wire the spawned child to the daemon's loopback
+/// FS socket. This runs the full lifecycle: handshake → spawn → relay → exit.
+pub async fn serve_command_exec_connection<S>(stream: S, loopback: LoopbackFsEnv)
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut reader, writer) = tokio::io::split(stream);
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+
+    // 1. Read the spawn request.
+    let req = match SpawnRequest::read_from(&mut reader).await {
+        Ok(req) => req,
+        Err(e) => {
+            warn!(component = COMPONENT, error = %e, "failed to read SpawnRequest; closing");
+            return;
+        }
+    };
+
+    let program = req.program();
+    if program.is_empty() {
+        let mut w = writer.lock().await;
+        let _ = SpawnAck::err("empty argv").write_to(&mut *w).await;
+        return;
+    }
+    let args = req.args();
+    let cwd = req.cwd_str();
+
+    info!(
+        component = COMPONENT,
+        program = %program,
+        args = ?args,
+        "command-exec spawn request received"
+    );
+
+    // 2. Build the child env: caller-supplied env first, then the loopback FS
+    //    interpose entries on top (the consistency must-have, §4.6). We do NOT
+    //    inject the command-trace shim (see module docs: recursion hazard).
+    let mut env = req.env_pairs();
+    for (k, v) in loopback.env_entries() {
+        if let Some(existing) = env.iter_mut().find(|(ek, _)| *ek == k) {
+            existing.1 = v;
+        } else {
+            env.push((k, v));
+        }
+    }
+
+    // 3. Spawn the child under a PTY using the shared ah-recorder backend.
+    let pty_config = PtyRecorderConfig {
+        cols: req.cols,
+        rows: req.rows,
+        env_vars: env,
+        ..Default::default()
+    };
+
+    // The PtyRecorder uses the *daemon's* current_dir unless we set it. The
+    // recorder backend reads `std::env::current_dir()`; honor the requested cwd
+    // by setting it for this spawn. We restore it afterwards to avoid leaking a
+    // process-global change across concurrent spawns by serializing spawns is
+    // not needed because portable-pty reads cwd at spawn — but to stay correct
+    // under concurrency we set cwd via a guard.
+    let _cwd_guard = cwd.as_ref().map(|c| CwdGuard::set(PathBuf::from(c)));
+
+    let spawn_result = PtyRecorder::spawn(&program, &args, pty_config);
+    let (mut recorder, mut event_rx) = match spawn_result {
+        Ok(pair) => pair,
+        Err(e) => {
+            error!(component = COMPONENT, error = %e, "failed to spawn child under PTY");
+            let mut w = writer.lock().await;
+            let _ = SpawnAck::err(format!("spawn failed: {e}")).write_to(&mut *w).await;
+            return;
+        }
+    };
+    drop(_cwd_guard);
+
+    let pid = recorder.child_pid().unwrap_or(0);
+    let pty_writer = recorder.take_writer();
+    let (capture_handle, mut child_killer, controller) = recorder.start_capture_and_get_killer();
+
+    // 4. Acknowledge the spawn.
+    {
+        let mut w = writer.lock().await;
+        if let Err(e) = SpawnAck::ok(pid).write_to(&mut *w).await {
+            warn!(component = COMPONENT, error = %e, "failed to send SpawnAck; aborting");
+            let _ = child_killer.kill();
+            return;
+        }
+    }
+    info!(component = COMPONENT, pid, "remote child spawned; relaying");
+
+    // PTY writer shared between the input-forwarding task and nothing else.
+    let pty_writer = Arc::new(std::sync::Mutex::new(pty_writer));
+
+    // 5a. Reader task: client → server control frames (input/resize/signal).
+    let ctrl_writer = Arc::clone(&pty_writer);
+    let ctrl_controller = controller.clone();
+    let mut ctrl_killer = child_killer.clone_killer();
+    let control_task = tokio::spawn(async move {
+        loop {
+            match TaskManagerMessage::read_from(&mut reader).await {
+                Ok(TaskManagerMessage::InjectInput(bytes)) => {
+                    if let Ok(mut guard) = ctrl_writer.lock() {
+                        if let Some(ref mut w) = *guard {
+                            use std::io::Write;
+                            let _ = w.write_all(&bytes);
+                            let _ = w.flush();
+                        }
+                    }
+                }
+                Ok(TaskManagerMessage::PtyResize((cols, rows))) => {
+                    if let Err(e) = ctrl_controller.resize(cols, rows) {
+                        debug!(component = COMPONENT, error = %e, "remote PTY resize failed");
+                    }
+                }
+                Ok(TaskManagerMessage::Signal(sig)) => {
+                    debug!(
+                        component = COMPONENT,
+                        sig, "delivering signal to remote child"
+                    );
+                    // We only have a portable-pty ChildKiller (SIGKILL-style).
+                    // Any signal request terminates the child, which is the
+                    // semantics the recorder needs for shutdown.
+                    let _ = ctrl_killer.kill();
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(component = COMPONENT, error = %e, "command-exec control stream closed");
+                    break;
+                }
+            }
+        }
+    });
+
+    // 5b. Relay PTY events server → client.
+    relay_pty_events(&mut event_rx, &writer).await;
+
+    // 6. Teardown.
+    control_task.abort();
+    let _ = child_killer.kill();
+    // Join the capture thread off the async runtime.
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = capture_handle.join();
+    })
+    .await;
+    info!(
+        component = COMPONENT,
+        pid, "command-exec connection complete"
+    );
+}
+
+/// Drain the PTY event channel and forward each event to the client as a
+/// `TaskManagerMessage` frame, terminating on `Exit`.
+async fn relay_pty_events<W>(
+    event_rx: &mut mpsc::UnboundedReceiver<PtyEvent>,
+    writer: &Arc<tokio::sync::Mutex<W>>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    while let Some(event) = event_rx.recv().await {
+        match event {
+            PtyEvent::Data(bytes) => {
+                let mut w = writer.lock().await;
+                if TaskManagerMessage::PtyData(bytes).write_to(&mut *w).await.is_err() {
+                    break;
+                }
+            }
+            PtyEvent::Resize { cols, rows } => {
+                let mut w = writer.lock().await;
+                if TaskManagerMessage::PtyResize((cols, rows)).write_to(&mut *w).await.is_err() {
+                    break;
+                }
+            }
+            PtyEvent::Exit { code } => {
+                let code = code.unwrap_or(u32::MAX);
+                let mut w = writer.lock().await;
+                let _ = TaskManagerMessage::PtyExit(code).write_to(&mut *w).await;
+                break;
+            }
+            PtyEvent::Error(err) => {
+                warn!(component = COMPONENT, error = %err, "remote PTY error");
+            }
+        }
+    }
+}
+
+/// Process-global current-directory guard. portable-pty reads
+/// `std::env::current_dir()` at spawn time, so to honor a requested cwd we set
+/// it for the duration of the spawn and restore it afterwards.
+struct CwdGuard {
+    previous: Option<PathBuf>,
+}
+
+impl CwdGuard {
+    fn set(dir: PathBuf) -> Self {
+        let previous = std::env::current_dir().ok();
+        if let Err(e) = std::env::set_current_dir(&dir) {
+            warn!(component = COMPONENT, dir = %dir.display(), error = %e, "failed to set cwd for spawn");
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.previous {
+            let _ = std::env::set_current_dir(prev);
+        }
+    }
+}

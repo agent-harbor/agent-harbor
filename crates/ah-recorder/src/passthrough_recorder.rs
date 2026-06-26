@@ -75,6 +75,7 @@
 //! ```
 
 use crate::apply_recorded_child_logging_defaults;
+use crate::command_exec::{SpawnAck, SpawnRequest};
 #[cfg(unix)]
 use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
 use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
@@ -937,6 +938,35 @@ enum PtySource {
         reader: PtyMasterReader,
         writer: Arc<tokio::sync::Mutex<PtyMasterWriter>>,
     },
+    /// The command runs on a remote daemon's command-exec service; the
+    /// recorder consumes the `PtyEvent` stream forwarded over the network
+    /// (SSH-Remote-Sessions M3, §4.5). The `session` is fed by a background
+    /// task that decodes `TaskManagerMessage` frames off the remote stream;
+    /// `remote_writer` carries follower input / resize / signals back to the
+    /// remote PTY.
+    Remote {
+        session: RecordingSession,
+        remote_writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
+        reader_task: tokio::task::JoinHandle<()>,
+    },
+}
+
+/// A no-op [`portable_pty::ChildKiller`] for the remote PTY source.
+///
+/// The remote daemon owns the real child process; the local recorder has
+/// nothing to kill locally. Killing the recording instead happens by sending a
+/// `Signal` over the command-exec channel (see [`PassthroughRecorder::run_remote_pty`]).
+#[derive(Debug)]
+struct NoopChildKiller;
+
+impl portable_pty::ChildKiller for NoopChildKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(NoopChildKiller)
+    }
 }
 
 /// Passthrough recorder for PTY command execution with session socket support
@@ -1303,6 +1333,181 @@ impl PassthroughRecorder {
         })
     }
 
+    /// Create a passthrough recorder whose command runs on a *remote* daemon's
+    /// command-exec service (SSH-Remote-Sessions M3, §4.5).
+    ///
+    /// `stream` is an already-connected, bidirectional channel to the remote
+    /// command-exec service (typically the local end of an `ssh
+    /// StreamLocalForward` AF_UNIX forward, but any
+    /// `AsyncRead + AsyncWrite + Send` stream works — the unit tests drive a
+    /// `tokio::io::duplex` pair against a mock service).
+    ///
+    /// This constructor performs the spawn handshake synchronously: it sends a
+    /// [`SpawnRequest`] built from `config.command`/`args`/`env_vars` and the
+    /// initial PTY size, then awaits the [`SpawnAck`]. On a failed spawn it
+    /// returns the daemon's error. On success it starts a background task that
+    /// decodes the remote `TaskManagerMessage` stream into a [`RecordingSession`]
+    /// (so the `.ahr` writer, fusion buffer, and finalize path are byte-identical
+    /// to the local spawned path), and stores the write half so follower input,
+    /// resize, and signals are forwarded back to the remote PTY.
+    pub async fn from_remote_command_exec<S>(
+        stream: S,
+        config: PassthroughRecorderConfig,
+    ) -> Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        info!(
+            command = %config.command,
+            args = ?config.args,
+            "Starting passthrough recorder with remote command-exec source"
+        );
+
+        // Channels for follower-driven input injection and resize events.
+        let (inject_tx, inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (resize_tx, resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+
+        // Session socket (followers observe exactly as in a local run).
+        let session_socket = if let Some(ref socket_path) = config.session_socket_path {
+            Some(
+                SessionSocket::start(
+                    socket_path,
+                    inject_tx.clone(),
+                    resize_tx.clone(),
+                    config.session_socket_max_frames,
+                    config.session_socket_max_bytes,
+                    config.follower_send_timeout_ms,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        // AHR writer (parity with run_spawned: the remote path writes the .ahr).
+        let writer = if let Some(ref path) = config.out_file {
+            let writer_config = WriterConfig::default().with_brotli_quality(config.brotli_q);
+            Some(AhrWriter::create(path, writer_config).context("Failed to create AHR writer")?)
+        } else {
+            None
+        };
+
+        // Split the stream: the reader half feeds the RecordingSession; the
+        // writer half forwards follower input/resize/signals.
+        let (mut reader, mut writer_half) = tokio::io::split(stream);
+
+        // Spawn handshake: send the SpawnRequest and await the SpawnAck before
+        // building the recording session.
+        let spawn_req = SpawnRequest::new(
+            &config.command,
+            &config.args,
+            &compose_recorder_env(&config),
+            None,
+            config.pty_cols,
+            config.pty_rows,
+        );
+        spawn_req
+            .write_to(&mut writer_half)
+            .await
+            .context("failed to send remote SpawnRequest")?;
+        let ack = SpawnAck::read_from(&mut reader)
+            .await
+            .context("failed to read remote SpawnAck")?;
+        if !ack.ok {
+            anyhow::bail!("remote command-exec spawn failed: {}", ack.error_str());
+        }
+        info!(pid = ack.pid, "remote command spawned");
+
+        // The PtyEvent channel the RecordingSession will consume.
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<PtyEvent>();
+
+        // Terminal state so the RecordingSession emits the initial resize
+        // record at the configured geometry — matching the spawned path.
+        let recording_terminal_state = Some(std::rc::Rc::new(std::cell::RefCell::new(
+            crate::TerminalState::new(config.pty_rows, config.pty_cols),
+        )));
+
+        // Build the RecordingSession with a no-op capture thread and killer:
+        // the remote daemon owns the real PTY/child, so there is no local
+        // thread to join and nothing local to kill. The reader task below is
+        // what actually drives the rx channel.
+        let recorder_thread = std::thread::spawn(|| Ok(()));
+        let child_killer =
+            Box::new(NoopChildKiller) as Box<dyn portable_pty::ChildKiller + Send + Sync>;
+        let mut recording_session = RecordingSession::new(
+            None, // no local PTY writer; input is forwarded over the network
+            recorder_thread,
+            child_killer,
+            event_rx,
+            writer,
+            recording_terminal_state,
+        );
+
+        let workspace_root = std::path::PathBuf::from(&config.command)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        recording_session.enable_fusion_buffer(crate::event_fusion::FusionConfig {
+            workspace_root,
+            ..Default::default()
+        });
+
+        // Background task: decode the remote TaskManagerMessage stream into
+        // PtyEvents for the RecordingSession. Server → client frames are
+        // PtyData / PtyResize / PtyExit. EOF without an explicit exit yields a
+        // PtyEvent::Exit { code: None } so the event loop terminates.
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match TaskManagerMessage::read_from(&mut reader).await {
+                    Ok(TaskManagerMessage::PtyData(bytes)) => {
+                        if event_tx.send(PtyEvent::Data(bytes)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(TaskManagerMessage::PtyResize((cols, rows))) => {
+                        if event_tx.send(PtyEvent::Resize { cols, rows }).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(TaskManagerMessage::PtyExit(code)) => {
+                        let code = if code == u32::MAX { None } else { Some(code) };
+                        let _ = event_tx.send(PtyEvent::Exit { code });
+                        break;
+                    }
+                    Ok(other) => {
+                        trace!(?other, "ignoring unexpected remote command-exec frame");
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "remote command-exec stream closed");
+                        // Stream closed without an explicit exit code.
+                        let _ = event_tx.send(PtyEvent::Exit { code: None });
+                        break;
+                    }
+                }
+            }
+        });
+
+        let running = Arc::new(AtomicBool::new(true));
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let remote_writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>> =
+            Arc::new(tokio::sync::Mutex::new(Box::new(writer_half)));
+
+        Ok(Self {
+            config,
+            session_socket,
+            pty_source: Some(PtySource::Remote {
+                session: recording_session,
+                remote_writer,
+                reader_task,
+            }),
+            inject_rx,
+            resize_rx,
+            running,
+            shutdown_notify,
+        })
+    }
+
     /// Run the recorder event loop until the command exits
     ///
     /// This method blocks until the PTY process exits, processing PTY events,
@@ -1316,6 +1521,11 @@ impl PassthroughRecorder {
             PtySource::Spawned(session) => self.run_spawned(session).await,
             #[cfg(unix)]
             PtySource::External { reader, writer } => self.run_external_pty(reader, writer).await,
+            PtySource::Remote {
+                session,
+                remote_writer,
+                reader_task,
+            } => self.run_remote_pty(session, remote_writer, reader_task).await,
         };
 
         if let Some(socket) = self.session_socket.as_mut() {
@@ -1593,6 +1803,138 @@ impl PassthroughRecorder {
                 }
             }
         }
+
+        Ok(RecordingResult { exit_status, stats })
+    }
+
+    /// Run the event loop for a *remote* command-exec source (M3, §4.5).
+    ///
+    /// This is the network generalization of [`run_spawned`]: the
+    /// `RecordingSession` is fed `PtyEvent`s by the background reader task that
+    /// decodes the remote `TaskManagerMessage` stream, so the `.ahr` writing,
+    /// fusion buffering, broadcast-to-followers, and finalize paths are
+    /// identical to a local spawned run. The only difference is the
+    /// `inject_rx`/`resize_rx` back-channel: instead of writing to a local PTY
+    /// master, follower keystrokes become `TaskManagerMessage::InjectInput`
+    /// frames and resize requests become `TaskManagerMessage::PtyResize` frames
+    /// written back to the remote command-exec service, which applies them to
+    /// the remote PTY.
+    ///
+    /// [`run_spawned`]: PassthroughRecorder::run_spawned
+    async fn run_remote_pty(
+        &mut self,
+        mut session: RecordingSession,
+        remote_writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
+        reader_task: tokio::task::JoinHandle<()>,
+    ) -> Result<RecordingResult> {
+        info!("Starting passthrough recorder event loop (remote command-exec mode)");
+
+        let mut exit_status = ExitStatus { code: None };
+        let mut stats = RecordingStats::new();
+
+        loop {
+            trace!("Remote recorder event loop tick");
+
+            if !self.running.load(Ordering::SeqCst) {
+                info!("Received shutdown signal, terminating remote recording");
+                // Ask the remote daemon to terminate the child (SIGTERM).
+                let mut w = remote_writer.lock().await;
+                let _ = TaskManagerMessage::Signal(libc::SIGTERM as u32).write_to(&mut *w).await;
+                break;
+            }
+
+            tokio::select! {
+                _ = self.shutdown_notify.notified() => {
+                    info!("Received shutdown notification, terminating remote recording");
+                    let mut w = remote_writer.lock().await;
+                    let _ = TaskManagerMessage::Signal(libc::SIGTERM as u32)
+                        .write_to(&mut *w)
+                        .await;
+                    break;
+                }
+
+                // Forward follower-injected input to the remote PTY.
+                injected = self.inject_rx.recv() => {
+                    if let Some(bytes) = injected {
+                        debug!("Forwarding {} bytes of injected input to remote PTY", bytes.len());
+                        let mut w = remote_writer.lock().await;
+                        if let Err(e) = TaskManagerMessage::InjectInput(bytes).write_to(&mut *w).await {
+                            error!(error = %e, "Failed to forward injected input to remote PTY");
+                        }
+                    }
+                }
+
+                // Forward follower resize requests to the remote PTY.
+                resize = self.resize_rx.recv() => {
+                    if let Some((cols, rows)) = resize {
+                        debug!("Forwarding resize {}x{} to remote PTY", cols, rows);
+                        let mut w = remote_writer.lock().await;
+                        if let Err(e) = TaskManagerMessage::PtyResize((cols, rows))
+                            .write_to(&mut *w)
+                            .await
+                        {
+                            error!(error = %e, "Failed to forward resize to remote PTY");
+                        }
+                    }
+                }
+
+                // Process PtyEvents fed by the remote reader task.
+                pty_event = session.next_event() => {
+                    match pty_event {
+                        Some(PtyEvent::Exit { code }) => {
+                            info!(?code, "Remote process exited");
+                            exit_status = ExitStatus { code };
+                            if let Some(sock) = self.session_socket.as_ref() {
+                                sock.broadcast_exit(code);
+                            }
+                            break;
+                        }
+                        Some(PtyEvent::Error(err)) => {
+                            error!(error = %err, "Remote PTY error");
+                        }
+                        Some(pty_event) => {
+                            if let PtyEvent::Data(ref data) = pty_event {
+                                stats.process_data(data);
+                                if let Some(ref buf) = self.config.output_buffer {
+                                    if let Ok(mut buf_guard) = buf.lock() {
+                                        buf_guard.extend_from_slice(data);
+                                    }
+                                }
+                            }
+
+                            if let Err(e) = session.process_pty_event(pty_event.clone()) {
+                                error!(error = %e, "Failed to process remote PTY event");
+                            }
+
+                            if let Some(sock) = self.session_socket.as_ref() {
+                                match &pty_event {
+                                    PtyEvent::Data(data) => sock.broadcast_data(data.clone()),
+                                    PtyEvent::Resize { cols, rows } => {
+                                        sock.broadcast_resize(*cols, *rows)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        None => {
+                            debug!("Remote PTY event channel closed");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // The reader task exits on stream EOF / after PtyExit; make sure it is
+        // not left running.
+        reader_task.abort();
+
+        if let Err(e) = session.flush_fusion_all() {
+            warn!("Failed to flush fusion buffer: {}", e);
+        }
+
+        info!("Finalizing remote recording");
+        session.finalize().await.context("Failed to finalize remote recording")?;
 
         Ok(RecordingResult { exit_status, stats })
     }

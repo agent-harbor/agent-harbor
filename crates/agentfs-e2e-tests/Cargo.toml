@@ -31,6 +31,16 @@ unicode-normalization = { workspace = true }
 rstest = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# SSH-Remote-Sessions M3: the remote-child-shares-agent-fs-view test drives the
+# remote-session daemon's command-exec service and the passthrough recorder
+# against the shim that this crate already builds + discovers.
+[target.'cfg(unix)'.dev-dependencies]
+ah-recorder = { workspace = true }
+ah-remote-session-daemon = { workspace = true }
+ah-passthrough-protocol = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+
 # macOS-specific dependencies
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = { workspace = true }

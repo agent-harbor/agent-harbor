@@ -2209,6 +2209,16 @@ fn attempt_handshake(
         .read_timeout(Duration::from_secs(2))
         .write_timeout(Duration::from_secs(2));
 
+    // In FD-less remote mode (AGENTFS_INTERPOSE_REMOTE=1) the shim must
+    // advertise the `remote` capability so a remote-session daemon — which
+    // serves only FD-less clients and refuses any handshake that does not
+    // advertise it — accepts the connection (SSH-Remote-Sessions §5.1). Without
+    // this, the agent's forwarded FS handshake is rejected with
+    // `remote-capability-required`.
+    if remote_mode_enabled() {
+        builder = builder.feature("remote");
+    }
+
     if allow.matched_entry.is_some() || allow.raw_entries.is_some() {
         builder = builder.allowlist(AllowlistConfig::new(
             allow.matched_entry.clone(),

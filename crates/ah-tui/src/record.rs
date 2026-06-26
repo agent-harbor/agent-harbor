@@ -3367,10 +3367,36 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         ..Default::default()
     };
 
-    // Start the recorder
-    let mut recorder = ah_recorder::passthrough_recorder::PassthroughRecorder::start(config)
-        .await
-        .context("Failed to start passthrough recorder")?;
+    // Start the recorder. When a remote command-exec socket is configured
+    // (SSH-Remote-Sessions M3, §4.5), forward the command to the remote
+    // daemon's command-exec service and consume its PtyEvent stream via
+    // `PtySource::Remote` instead of spawning the command locally. The full
+    // `ah task --remote` wiring that sets this env from a `RemoteSession` is
+    // M4; M3 provides this selection hook so the remote path is exercised.
+    let mut recorder = match std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET") {
+        Some(socket_path) if !socket_path.is_empty() => {
+            let socket_path = PathBuf::from(socket_path);
+            info!(
+                socket = %socket_path.display(),
+                "Routing passthrough recording to remote command-exec service"
+            );
+            let stream =
+                tokio::net::UnixStream::connect(&socket_path).await.with_context(|| {
+                    format!(
+                        "Failed to connect to remote command-exec socket {}",
+                        socket_path.display()
+                    )
+                })?;
+            ah_recorder::passthrough_recorder::PassthroughRecorder::from_remote_command_exec(
+                stream, config,
+            )
+            .await
+            .context("Failed to start remote passthrough recorder")?
+        }
+        _ => ah_recorder::passthrough_recorder::PassthroughRecorder::start(config)
+            .await
+            .context("Failed to start passthrough recorder")?,
+    };
 
     // Run until completion
     let result = recorder.run().await?;

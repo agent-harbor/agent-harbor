@@ -51,6 +51,13 @@ struct Cli {
     #[arg(long)]
     idle_timeout: Option<u64>,
 
+    /// Absolute path of the FS interpose shared library on this (remote) host.
+    /// Children launched by the command-exec service preload it so their file
+    /// I/O interposes to the daemon's loopback FS socket (SSH-Remote-Sessions
+    /// §4.6). Omit to run command-exec children without FS interpose.
+    #[arg(long)]
+    fs_shim_path: Option<String>,
+
     #[command(flatten)]
     logging: CliLoggingArgs,
 }
@@ -79,6 +86,7 @@ fn main() {
         upper_dir: cli.upper_dir.as_ref().map(PathBuf::from),
         workdir: cli.workdir.as_ref().map(PathBuf::from),
         idle_timeout,
+        fs_shim_path: cli.fs_shim_path.as_ref().map(PathBuf::from),
     };
 
     let daemon = match RemoteSessionDaemon::bind(config) {
