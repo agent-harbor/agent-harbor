@@ -46,7 +46,8 @@ use agentfs_proto::messages::{
 
 #[cfg(target_os = "linux")]
 use agentfs_proto::messages::{
-    LgetxattrRequest, LlistxattrRequest, LremovexattrRequest, LsetxattrRequest,
+    FsRequest, FsResponse, LgetxattrRequest, LlistxattrRequest, LremovexattrRequest,
+    LsetxattrRequest,
 };
 
 // Error codes for interpose forwarding failures
@@ -618,6 +619,15 @@ const ENV_SOCKET: &str = "AGENTFS_INTERPOSE_SOCKET";
 const ENV_ALLOWLIST: &str = "AGENTFS_INTERPOSE_ALLOWLIST";
 const ENV_FAIL_FAST: &str = "AGENTFS_INTERPOSE_FAIL_FAST";
 const ENV_BRANCH_ID: &str = "AGENTFS_BRANCH_ID";
+/// FD-less *remote* interpose mode (SSH-Remote-Sessions M2).  When set to
+/// `1`, the shim never asks the daemon for an OS file descriptor over
+/// SCM_RIGHTS (which cannot cross an SSH stream-forward).  Instead every
+/// file open requests an opaque handle id via `FsRequest::{Open,Create}`
+/// and all subsequent `read/pread/write/pwrite/lseek/close` on that handle
+/// are forwarded as `FsRequest::{Read,Write,Close}`.  Metadata ops
+/// (stat/lstat/readlink/dir enumeration/xattrs) keep their existing FD-less
+/// path-based round-trips.
+const ENV_REMOTE: &str = "AGENTFS_INTERPOSE_REMOTE";
 const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
 
 /// Check if the socket environment variable is configured.
@@ -627,6 +637,52 @@ const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
 fn is_socket_configured() -> bool {
     std::env::var_os(ENV_SOCKET).is_some()
 }
+
+/// Returns true when the shim is running in FD-less *remote* mode
+/// (`AGENTFS_INTERPOSE_REMOTE=1`, SSH-Remote-Sessions M2).  In this mode
+/// there is no local AgentFS mount to fall back to, so the shim routes
+/// file I/O to the daemon's handle-based `FsRequest` verbs and never uses
+/// SCM_RIGHTS fd-passing.  Cached on first read since the env var is fixed
+/// for the process lifetime.
+#[cfg(target_os = "linux")]
+fn remote_mode_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = off, 2 = on
+    match CACHE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os(ENV_REMOTE).map(|v| v == "1").unwrap_or(false);
+            CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// A daemon-side filesystem handle that the shim tracks behind a local
+/// placeholder fd in remote mode.  `handle` is the opaque `FsCore` handle
+/// id returned by `FsRequest::{Open,Create}`; `offset` is the shim-side
+/// file position used to translate the seekable `read`/`write`/`lseek`
+/// POSIX API onto the daemon's positional `FsRequest::{Read,Write}` verbs.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+struct RemoteHandle {
+    handle: u64,
+    offset: u64,
+    /// Daemon path this handle was opened against, used to resolve
+    /// `lseek(SEEK_END)` via a `FsRequest::GetAttr` length query.
+    path: String,
+}
+
+/// Map of local placeholder fd → remote daemon handle (SSH-Remote-Sessions
+/// M2).  In remote mode every successful open allocates an anonymous
+/// `memfd` purely to mint a unique, kernel-valid fd number to hand back to
+/// the caller; the real file lives in the remote `FsCore` behind
+/// `RemoteHandle::handle`.  read/pread/write/pwrite/lseek/close consult
+/// this map to decide whether to forward to the daemon or pass through.
+#[cfg(target_os = "linux")]
+static REMOTE_HANDLE_MAP: std::sync::LazyLock<Mutex<HashMap<c_int, RemoteHandle>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Per-process directory file descriptor mapping
 #[derive(Clone, Debug)]
@@ -3278,6 +3334,16 @@ mod interpose {
             return socket_fallback();
         }
 
+        // FD-less remote mode (SSH-Remote-Sessions M2): obtain an opaque
+        // handle id from the daemon and hand back a local placeholder fd
+        // that read/pread/write/pwrite/lseek/close route to `FsRequest`
+        // verbs.  There is no SCM_RIGHTS and no local mount to fall back
+        // to, so a daemon error is an explicit errno, never a bypass.
+        #[cfg(target_os = "linux")]
+        if remote_mode_enabled() {
+            return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
+        }
+
         match send_fd_open_request(&resolved_cpath, flags, mode) {
             Ok(fd) => {
                 if (flags & libc::O_DIRECTORY) != 0 {
@@ -3306,6 +3372,127 @@ mod interpose {
                 }
             }
         }
+    }
+
+    /// Send a handle-based [`FsRequest`] to the daemon and return the inner
+    /// [`FsResponse`] (SSH-Remote-Sessions M2).  Wraps `send_request` using
+    /// the FD-less `Request::Fs`/`Response::Fs` carrier; an
+    /// [`FsResponse::Error`] is returned to the caller as `Ok(Error)` so the
+    /// hook can set the daemon-supplied errno faithfully, while a transport
+    /// failure is `Err`.
+    #[cfg(target_os = "linux")]
+    fn send_fs_request(request: FsRequest) -> Result<FsResponse, String> {
+        send_request(Request::fs(request), |response| match response {
+            Response::Fs(inner) => Some(inner),
+            _ => None,
+        })
+    }
+
+    /// Translate an [`FsResponse::Error`] into a libc errno, preferring the
+    /// daemon-supplied numeric `code` and falling back to string matching.
+    #[cfg(target_os = "linux")]
+    fn fs_error_response_to_errno(err: &agentfs_proto::messages::FsErrorResponse) -> c_int {
+        if let Some(code) = err.code {
+            return code as c_int;
+        }
+        daemon_error_to_errno(&String::from_utf8_lossy(&err.error))
+    }
+
+    /// FD-less remote `open`/`create` (SSH-Remote-Sessions M2).
+    ///
+    /// Requests an opaque daemon handle id via `FsRequest::Create` (when
+    /// `O_CREAT` is set) or `FsRequest::Open`, then mints a local anonymous
+    /// `memfd` purely to return a unique, kernel-valid fd to the caller.
+    /// The memfd is never read from or written to — all I/O is forwarded to
+    /// the daemon handle recorded in [`REMOTE_HANDLE_MAP`].  Returns -1 with
+    /// errno set on any failure; there is NO fallback to a real syscall in
+    /// remote mode (no local mount exists).
+    #[cfg(target_os = "linux")]
+    unsafe fn remote_open(path: &CStr, resolved_path: &Path, flags: c_int) -> c_int {
+        let path_str = match path.to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+        };
+
+        let write = (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0;
+        let read = (flags & libc::O_WRONLY) == 0; // O_RDONLY or O_RDWR
+        let want_create = (flags & libc::O_CREAT) != 0;
+
+        // O_CREAT requests a create; if the file already exists the daemon
+        // returns EEXIST, in which case (absent O_EXCL) we retry as a plain
+        // open — matching open(2) semantics.
+        let mut response = if want_create {
+            send_fs_request(FsRequest::create(path_str.clone(), read, write))
+        } else {
+            send_fs_request(FsRequest::open(path_str.clone(), read, write))
+        };
+
+        if want_create && (flags & libc::O_EXCL) == 0 {
+            if let Ok(FsResponse::Error(ref e)) = response {
+                if e.code == Some(libc::EEXIST as u32) {
+                    response = send_fs_request(FsRequest::open(path_str.clone(), read, write));
+                }
+            }
+        }
+
+        let handle = match response {
+            Ok(FsResponse::Handle(h)) => h.handle,
+            Ok(FsResponse::Error(e)) => {
+                log_message(&format!(
+                    "remote open({}) failed: {}",
+                    path_str,
+                    String::from_utf8_lossy(&e.error)
+                ));
+                unsafe { set_errno(fs_error_response_to_errno(&e)) };
+                return -1;
+            }
+            Ok(_) => {
+                log_message("remote open: unexpected response variant");
+                unsafe { set_errno(libc::EIO) };
+                return -1;
+            }
+            Err(err) => {
+                log_message(&format!("remote open transport failure: {}", err));
+                unsafe { set_errno(libc::EIO) };
+                return -1;
+            }
+        };
+
+        // Mint a unique local fd to represent the remote handle.  An
+        // anonymous memfd is never visible in the workspace and gives us a
+        // real fd number that the caller can pass around, dup, and close.
+        let name = c"agentfs-remote-handle";
+        let placeholder = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        if placeholder < 0 {
+            log_message("remote open: memfd_create failed; closing daemon handle");
+            let _ = send_fs_request(FsRequest::close(handle));
+            unsafe { set_errno(libc::EMFILE) };
+            return -1;
+        }
+
+        REMOTE_HANDLE_MAP.lock().unwrap().insert(
+            placeholder,
+            RemoteHandle {
+                handle,
+                offset: 0,
+                path: path_str.clone(),
+            },
+        );
+
+        if (flags & libc::O_DIRECTORY) != 0 {
+            with_dirfd_mapping(|mapping| {
+                mapping.set_path(placeholder, resolved_path.to_path_buf());
+            });
+        }
+
+        log_message(&format!(
+            "remote open({}) -> daemon handle {} via placeholder fd {}",
+            path_str, handle, placeholder
+        ));
+        placeholder
     }
 
     stackable_hooks::hook! {
@@ -3421,6 +3608,12 @@ mod interpose {
                 return stackable_hooks::call_next!(dirfd, path, flags, mode as c_int);
             }
 
+            // FD-less remote mode (SSH-Remote-Sessions M2).
+            #[cfg(target_os = "linux")]
+            if remote_mode_enabled() {
+                return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
+            }
+
             // Use the resolved path with fd_open
             match send_fd_open_request(&resolved_cpath, flags, mode) {
                 Ok(fd) => {
@@ -3484,6 +3677,12 @@ mod interpose {
                 return stackable_hooks::call_next!(dirfd, path, flags, mode as c_int);
             }
 
+            // FD-less remote mode (SSH-Remote-Sessions M2).
+            #[cfg(target_os = "linux")]
+            if remote_mode_enabled() {
+                return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
+            }
+
             match send_fd_open_request(&resolved_cpath, flags, mode) {
                 Ok(fd) => {
                     if (flags & libc::O_DIRECTORY) != 0 {
@@ -3531,6 +3730,12 @@ mod interpose {
             let path_str = resolved_path.to_string_lossy();
             if should_fastpath_open(&path_str, flags) {
                 return stackable_hooks::call_next!(dirfd, path, flags);
+            }
+
+            // FD-less remote mode (SSH-Remote-Sessions M2).
+            #[cfg(target_os = "linux")]
+            if remote_mode_enabled() {
+                return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
             }
 
             match send_fd_open_request(&resolved_cpath, flags, 0) {
@@ -3582,6 +3787,12 @@ mod interpose {
                 return stackable_hooks::call_next!(dirfd, path, flags);
             }
 
+            // FD-less remote mode (SSH-Remote-Sessions M2).
+            #[cfg(target_os = "linux")]
+            if remote_mode_enabled() {
+                return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
+            }
+
             match send_fd_open_request(&resolved_cpath, flags, 0) {
                 Ok(fd) => {
                     if (flags & libc::O_DIRECTORY) != 0 {
@@ -3623,7 +3834,7 @@ mod interpose {
 
             log_message(&format!("interposing creat({}, {:#o})", c_path.to_string_lossy(), mode));
 
-            let (_resolved_path, resolved_cpath) =
+            let (resolved_path, resolved_cpath) =
                 match resolve_fd_open_path(libc::AT_FDCWD, c_path, "creat") {
                     Ok(resolved) => resolved,
                     Err(errno) => {
@@ -3631,6 +3842,14 @@ mod interpose {
                         return -1;
                     }
                 };
+
+            // FD-less remote mode (SSH-Remote-Sessions M2).
+            #[cfg(target_os = "linux")]
+            if remote_mode_enabled() {
+                return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = &resolved_path;
 
             match send_fd_open_request(&resolved_cpath, flags, mode) {
                 Ok(fd) => {
@@ -7554,9 +7773,230 @@ mod interpose {
         }
     }
 
+    // ===== FD-less remote-mode I/O hooks (SSH-Remote-Sessions M2) =====
+    //
+    // In remote mode an open returns a local placeholder memfd that maps to a
+    // daemon-side `FsCore` handle in REMOTE_HANDLE_MAP.  These hooks translate
+    // the seekable POSIX read/write/lseek API onto the daemon's positional
+    // `FsRequest::{Read,Write}` verbs, maintaining the shim-side file offset.
+    // fds NOT in the map pass straight through to the real syscall, so console
+    // / socket / pipe fds and any non-workspace fd are unaffected.
+
+    /// Forward a positional `read` to the daemon, returning the byte count or
+    /// -1 with errno set.  Shared by `read`/`pread` hooks.
+    #[cfg(target_os = "linux")]
+    unsafe fn remote_read_at(handle: u64, offset: u64, buf: *mut c_void, count: usize) -> isize {
+        match send_fs_request(FsRequest::read(handle, offset, count)) {
+            Ok(FsResponse::Data(d)) => {
+                let n = d.data.len().min(count);
+                if n > 0 {
+                    unsafe { std::ptr::copy_nonoverlapping(d.data.as_ptr(), buf as *mut u8, n) };
+                }
+                n as isize
+            }
+            Ok(FsResponse::Error(e)) => {
+                unsafe { set_errno(fs_error_response_to_errno(&e)) };
+                -1
+            }
+            Ok(_) => {
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+            Err(err) => {
+                log_message(&format!("remote read transport failure: {}", err));
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+        }
+    }
+
+    /// Forward a positional `write` to the daemon, returning the byte count or
+    /// -1 with errno set.  Shared by `write`/`pwrite` hooks.
+    #[cfg(target_os = "linux")]
+    unsafe fn remote_write_at(handle: u64, offset: u64, buf: *const c_void, count: usize) -> isize {
+        let data = if count > 0 {
+            unsafe { std::slice::from_raw_parts(buf as *const u8, count) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        match send_fs_request(FsRequest::write(handle, offset, data)) {
+            Ok(FsResponse::Written(w)) => w.len as isize,
+            Ok(FsResponse::Error(e)) => {
+                unsafe { set_errno(fs_error_response_to_errno(&e)) };
+                -1
+            }
+            Ok(_) => {
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+            Err(err) => {
+                log_message(&format!("remote write transport failure: {}", err));
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+        }
+    }
+
+    /// Look up the current shim-side offset for a remote placeholder fd.
+    #[cfg(target_os = "linux")]
+    fn remote_handle_for(fd: c_int) -> Option<RemoteHandle> {
+        REMOTE_HANDLE_MAP.lock().unwrap().get(&fd).cloned()
+    }
+
+    /// Advance the shim-side offset for a remote placeholder fd after a
+    /// stream `read`/`write`.
+    #[cfg(target_os = "linux")]
+    fn remote_advance_offset(fd: c_int, by: u64) {
+        if let Some(h) = REMOTE_HANDLE_MAP.lock().unwrap().get_mut(&fd) {
+            h.offset = h.offset.saturating_add(by);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize => my_read_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                let n = unsafe { remote_read_at(h.handle, h.offset, buf, count) };
+                if n > 0 {
+                    remote_advance_offset(fd, n as u64);
+                }
+                return n;
+            }
+            stackable_hooks::call_next!(fd, buf, count)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn write(fd: c_int, buf: *const c_void, count: usize) -> isize => my_write_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                let n = unsafe { remote_write_at(h.handle, h.offset, buf, count) };
+                if n > 0 {
+                    remote_advance_offset(fd, n as u64);
+                }
+                return n;
+            }
+            stackable_hooks::call_next!(fd, buf, count)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: libc::off_t) -> isize => my_pread_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                return unsafe { remote_read_at(h.handle, offset as u64, buf, count) };
+            }
+            stackable_hooks::call_next!(fd, buf, count, offset)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn pread64(fd: c_int, buf: *mut c_void, count: usize, offset: libc::off64_t) -> isize => my_pread64_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                return unsafe { remote_read_at(h.handle, offset as u64, buf, count) };
+            }
+            stackable_hooks::call_next!(fd, buf, count, offset)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn pwrite(fd: c_int, buf: *const c_void, count: usize, offset: libc::off_t) -> isize => my_pwrite_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                return unsafe { remote_write_at(h.handle, offset as u64, buf, count) };
+            }
+            stackable_hooks::call_next!(fd, buf, count, offset)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn pwrite64(fd: c_int, buf: *const c_void, count: usize, offset: libc::off64_t) -> isize => my_pwrite64_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                return unsafe { remote_write_at(h.handle, offset as u64, buf, count) };
+            }
+            stackable_hooks::call_next!(fd, buf, count, offset)
+        }
+    }
+
+    /// Resolve a remote-handle `lseek`/`lseek64` to a new absolute position,
+    /// updating the shim-side offset in [`REMOTE_HANDLE_MAP`].  Returns the
+    /// new position, or -1 with errno set.  `SEEK_END` queries the daemon for
+    /// the current length via `FsRequest::GetAttr`.
+    #[cfg(target_os = "linux")]
+    fn remote_lseek(fd: c_int, h: &RemoteHandle, offset: i64, whence: c_int) -> i64 {
+        let base: i64 = match whence {
+            libc::SEEK_SET => 0,
+            libc::SEEK_CUR => h.offset as i64,
+            libc::SEEK_END => match send_fs_request(FsRequest::getattr(h.path.clone())) {
+                Ok(FsResponse::Attrs(a)) => a.len as i64,
+                Ok(FsResponse::Error(e)) => {
+                    unsafe { set_errno(fs_error_response_to_errno(&e)) };
+                    return -1;
+                }
+                _ => {
+                    unsafe { set_errno(libc::EIO) };
+                    return -1;
+                }
+            },
+            _ => {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+        };
+        match base.checked_add(offset) {
+            Some(p) if p >= 0 => {
+                if let Some(slot) = REMOTE_HANDLE_MAP.lock().unwrap().get_mut(&fd) {
+                    slot.offset = p as u64;
+                }
+                p
+            }
+            _ => {
+                unsafe { set_errno(libc::EINVAL) };
+                -1
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn lseek(fd: c_int, offset: libc::off_t, whence: c_int) -> libc::off_t => my_lseek_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                return remote_lseek(fd, &h, offset as i64, whence) as libc::off_t;
+            }
+            stackable_hooks::call_next!(fd, offset, whence)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn lseek64(fd: c_int, offset: libc::off64_t, whence: c_int) -> libc::off64_t => my_lseek64_remote {
+            if let Some(h) = remote_handle_for(fd) {
+                return remote_lseek(fd, &h, offset as i64, whence) as libc::off64_t;
+            }
+            stackable_hooks::call_next!(fd, offset, whence)
+        }
+    }
+
     /// Interposed close function (for fd tracking)
     stackable_hooks::hook! {
         unsafe fn close(fd: c_int) -> c_int => my_close_fd_tracking {
+            // FD-less remote mode (SSH-Remote-Sessions M2): if this fd is a
+            // placeholder for a remote daemon handle, forward `FsRequest::Close`
+            // and close the local memfd.  Done first so the daemon-side handle
+            // is always released even if later cleanup paths early-return.
+            #[cfg(target_os = "linux")]
+            if let Some(remote) = REMOTE_HANDLE_MAP.lock().unwrap().remove(&fd) {
+                let _ = send_fs_request(FsRequest::close(remote.handle));
+                let rc = stackable_hooks::call_real!(close, fd);
+                log_message(&format!(
+                    "remote close: fd {} (daemon handle {}) -> rc {}",
+                    fd, remote.handle, rc
+                ));
+                return rc;
+            }
+
             // Check if this fd is a kqueue or being watched by kqueue and notify daemon to unregister
             {
                 let is_kqueue = KQUEUE_FDS.lock().unwrap().contains(&fd);

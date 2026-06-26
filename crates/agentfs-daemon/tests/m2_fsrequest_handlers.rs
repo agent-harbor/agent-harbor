@@ -1,0 +1,236 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! @tag fd-less-fs @tag remote-sessions @tag layer1
+//! @spec specs/Public/SSH-Remote-Sessions.md
+//!
+//! Layer-1 unit test for the FD-less filesystem forwarding path
+//! (SSH-Remote-Sessions milestone M2, §4.4 / §5).
+//!
+//! Drives the handle-based `FsRequest::{Open,Create,Close,Read,Write,
+//! GetAttr,Mkdir,Unlink,ReadDir}` handlers DIRECTLY against an in-memory
+//! `FsCore` via [`agentfs_daemon::handle_fs_request`] — no interpose shim,
+//! no Unix socket, no network. This pins the daemon-side semantics of the
+//! remote protocol independently of the wire transport:
+//!
+//!   * `Create` returns an opaque handle id (NOT an OS fd);
+//!   * `Write` then `Read` at an offset round-trips the exact bytes;
+//!   * `GetAttr` reports the post-write length;
+//!   * `Mkdir` + `Create` under it + `ReadDir` enumerate the child;
+//!   * `Unlink` removes a file so a subsequent `GetAttr` returns ENOENT;
+//!   * `Open` of a missing path and `Read`/`Write` on a bad handle return
+//!     the correct POSIX errno via `FsResponse::Error`.
+
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use agentfs_daemon::AgentFsDaemon;
+use agentfs_daemon::handle_fs_request;
+use agentfs_proto::Response;
+use agentfs_proto::messages::{FsRequest, FsResponse};
+
+/// Build an in-memory daemon rooted at a fresh temp lower_dir and register
+/// the calling pid with the current uid/gid so permission checks pass.
+fn build_daemon(lower: &std::path::Path) -> (Arc<Mutex<AgentFsDaemon>>, u32) {
+    let mut daemon =
+        AgentFsDaemon::new_with_overlay(Some(lower.to_path_buf()), None, None).expect("daemon");
+    let pid = std::process::id();
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    daemon.register_process(pid, 0, uid, gid).expect("register");
+    (Arc::new(Mutex::new(daemon)), pid)
+}
+
+/// Unwrap a `Response::Fs(FsResponse)` or panic with the wrong variant.
+fn fs(resp: Response) -> FsResponse {
+    match resp {
+        Response::Fs(inner) => inner,
+        other => panic!("expected Response::Fs, got {:?}", other),
+    }
+}
+
+#[test]
+fn fsrequest_handlers_unit_against_fscore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lower = tmp.path();
+    let (daemon, pid) = build_daemon(lower);
+    let mut handles: HashSet<u64> = HashSet::new();
+
+    let file_path = lower.join("hello.txt").to_string_lossy().to_string();
+
+    // --- Create returns an opaque handle id (not an fd) ---
+    let handle = match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::create(file_path.clone(), true, true),
+        &mut handles,
+    )) {
+        FsResponse::Handle(h) => h.handle,
+        other => panic!("create: expected Handle, got {:?}", other),
+    };
+    assert!(
+        handles.contains(&handle),
+        "create handle id must be recorded as live for disconnect cleanup"
+    );
+
+    // --- Write at offset 0 ---
+    let payload = b"remote bytes \x00\x01\x02 end".to_vec();
+    let written = match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::write(handle, 0, payload.clone()),
+        &mut handles,
+    )) {
+        FsResponse::Written(w) => w.len,
+        other => panic!("write: expected Written, got {:?}", other),
+    };
+    assert_eq!(written, payload.len(), "short write");
+
+    // --- Read it back at an offset ---
+    let data = match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::read(handle, 6, 7),
+        &mut handles,
+    )) {
+        FsResponse::Data(d) => d.data,
+        other => panic!("read: expected Data, got {:?}", other),
+    };
+    assert_eq!(&data, &payload[6..13], "offset read mismatch");
+
+    // --- GetAttr reports the post-write length ---
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::getattr(file_path.clone()),
+        &mut handles,
+    )) {
+        FsResponse::Attrs(a) => {
+            assert_eq!(a.len, payload.len() as u64);
+            assert!(!a.is_dir);
+        }
+        other => panic!("getattr: expected Attrs, got {:?}", other),
+    }
+
+    // --- Close drops the handle from the live set ---
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::close(handle),
+        &mut handles,
+    )) {
+        FsResponse::Ok(_) => {}
+        other => panic!("close: expected Ok, got {:?}", other),
+    }
+    assert!(
+        !handles.contains(&handle),
+        "close must drop the live handle"
+    );
+
+    // --- Mkdir + Create under it + ReadDir enumerates the child ---
+    let dir_path = lower.join("sub").to_string_lossy().to_string();
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::mkdir(dir_path.clone()),
+        &mut handles,
+    )) {
+        FsResponse::Ok(_) => {}
+        other => panic!("mkdir: expected Ok, got {:?}", other),
+    }
+    let child = lower.join("sub").join("c.txt").to_string_lossy().to_string();
+    let ch = match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::create(child, true, true),
+        &mut handles,
+    )) {
+        FsResponse::Handle(h) => h.handle,
+        other => panic!("create child: expected Handle, got {:?}", other),
+    };
+    let _ = fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::close(ch),
+        &mut handles,
+    ));
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::readdir(dir_path),
+        &mut handles,
+    )) {
+        FsResponse::Entries(e) => {
+            assert!(
+                e.entries.iter().any(|x| x.name == b"c.txt"),
+                "readdir should list the created child, got {:?}",
+                e.entries
+            );
+        }
+        other => panic!("readdir: expected Entries, got {:?}", other),
+    }
+
+    // --- Unlink removes the file; subsequent GetAttr returns ENOENT ---
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::unlink(file_path.clone()),
+        &mut handles,
+    )) {
+        FsResponse::Ok(_) => {}
+        other => panic!("unlink: expected Ok, got {:?}", other),
+    }
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::getattr(file_path),
+        &mut handles,
+    )) {
+        FsResponse::Error(err) => {
+            assert_eq!(err.code, Some(libc::ENOENT as u32), "unlinked file errno");
+        }
+        other => panic!("getattr after unlink: expected Error, got {:?}", other),
+    }
+}
+
+#[test]
+fn fsrequest_errno_propagation_unit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lower = tmp.path();
+    let (daemon, pid) = build_daemon(lower);
+    let mut handles: HashSet<u64> = HashSet::new();
+
+    // Open of a missing path -> ENOENT.
+    let missing = lower.join("nope.txt").to_string_lossy().to_string();
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::open(missing, true, false),
+        &mut handles,
+    )) {
+        FsResponse::Error(err) => {
+            assert_eq!(err.code, Some(libc::ENOENT as u32), "missing-open errno");
+        }
+        other => panic!("open missing: expected Error, got {:?}", other),
+    }
+
+    // Read on a never-allocated handle -> EBADF/EINVAL family (bad handle).
+    match fs(handle_fs_request(
+        &daemon,
+        pid,
+        FsRequest::read(987_654_321, 0, 16),
+        &mut handles,
+    )) {
+        FsResponse::Error(err) => {
+            let code = err.code.expect("bad-handle read must carry an errno");
+            assert!(
+                code == libc::EBADF as u32 || code == libc::EINVAL as u32,
+                "bad-handle read errno should be EBADF/EINVAL, got {}",
+                code
+            );
+        }
+        other => panic!("read bad handle: expected Error, got {:?}", other),
+    }
+}

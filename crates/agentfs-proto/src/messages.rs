@@ -212,6 +212,21 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors
     /// are byte-stable across already-deployed daemons + shims.
     SnapshotInfo((Vec<u8>, SnapshotInfoRequest)),
+    /// FD-less filesystem RPC carrier (SSH-Remote-Sessions M2,
+    /// 2026-06-25).  Wraps the handle-based [`FsRequest`] union so the
+    /// FD-less *remote* interpose path can travel over the same
+    /// length-prefixed `Request`/`Response` framing the local interpose
+    /// path already uses — SCM_RIGHTS fd-passing cannot cross an SSH
+    /// stream-forward, so remote mode never uses `FdOpen`.
+    ///
+    /// Wire format: `(Vec<u8> version, FsRequest)`.  The daemon's
+    /// interpose loop dispatches the inner verb against its `FsCore`
+    /// and replies with [`Response::Fs`].  See
+    /// `specs/Public/SSH-Remote-Sessions.md` §4.4 / §5.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable across already-deployed daemons + shims.
+    Fs((Vec<u8>, FsRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -398,6 +413,17 @@ pub enum Response {
     /// Added at the END of the union so existing variant selectors
     /// are byte-stable.
     SnapshotInfo(SnapshotInfoResponse),
+    /// FD-less filesystem RPC reply (SSH-Remote-Sessions M2,
+    /// 2026-06-25).  Wraps the handle-based [`FsResponse`] union and is
+    /// returned by the daemon's interpose loop in answer to a
+    /// [`Request::Fs`].  Carries either a handle id
+    /// ([`FsResponse::Handle`]), read bytes ([`FsResponse::Data`]), a
+    /// written count ([`FsResponse::Written`]), attributes, directory
+    /// entries, an `Ok`, or a typed errno via [`FsResponse::Error`].
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable across already-deployed daemons + shims.
+    Fs(FsResponse),
 }
 
 /// Error response
@@ -2135,6 +2161,15 @@ impl Request {
         Self::FdDup((b"1".to_vec(), FdDupRequest { fd }))
     }
 
+    /// Wrap a handle-based [`FsRequest`] in the FD-less remote carrier
+    /// variant (SSH-Remote-Sessions M2).  Used by the interpose shim's
+    /// `AGENTFS_INTERPOSE_REMOTE=1` path to forward open/read/write/
+    /// close/getattr/mkdir/unlink/readdir over the same framed
+    /// `Request`/`Response` channel the local path uses.
+    pub fn fs(request: FsRequest) -> Self {
+        Self::Fs((b"1".to_vec(), request))
+    }
+
     pub fn dir_open(path: String) -> Self {
         Self::DirOpen((
             b"1".to_vec(),
@@ -2798,6 +2833,13 @@ impl Response {
 
     pub fn fd_open(fd: u32) -> Self {
         Self::FdOpen(FdOpenResponse { fd })
+    }
+
+    /// Wrap a handle-based [`FsResponse`] in the FD-less remote carrier
+    /// variant (SSH-Remote-Sessions M2).  Returned by the daemon's
+    /// interpose loop in answer to a [`Request::Fs`].
+    pub fn fs(response: FsResponse) -> Self {
+        Self::Fs(response)
     }
 
     /// Build a Windows-specific FdOpen response carrying a duplicated raw

@@ -115,36 +115,51 @@
 
 ** M2: FD-less filesystem forwarding (Linux)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Wire the handle-based ~FsRequest::Read/Write/Close/Open/...~ path end-to-end so
    the interpose shim never needs SCM_RIGHTS, and add a shim "remote mode" that
    emits these verbs. This is the largest protocol change.
 
+   Transport decision: the handle-based ~FsRequest~/~FsResponse~ unions are
+   carried inside two new top-level variants — ~Request::Fs((version, FsRequest))~
+   and ~Response::Fs(FsResponse)~ — appended at the END of the existing unions so
+   selector bytes stay stable. This reuses the existing length-prefixed
+   ~Request~/~Response~ framing and the shim's ~send_request~ helper unchanged; no
+   second message channel is introduced. The daemon dispatches the inner verb
+   against its single ~FsCore~ in ~handle_fs_request~; the per-connection handle
+   table (a ~HashSet<u64>~ of live ~FsCore~ handle ids) lives in the dispatch loop
+   and is swept closed on disconnect.
+
 *** Deliverables
-    - [ ] Handle the ~FsRequest~ union in ~agentfs-daemon~'s ~handle_client_connection~ interpose loop (today only the ~FdOpen~ family is served there): ~Open/Create~ → ~FsHandleResponse~ (opaque handle id), ~Read~ → ~FsDataResponse~, ~Write~ → ~FsWrittenResponse~, ~Close~, plus ~GetAttr/Mkdir/Unlink/ReadDir~.
-    - [ ] Daemon-side handle table mapping handle ids → ~FsCore~ open files, with per-session lifetime and cleanup on disconnect.
-    - [ ] Shim remote mode (~AGENTFS_INTERPOSE_REMOTE=1~): on file open, request a handle id instead of an FD; route ~read/pread/write/pwrite/lseek/close~ to ~FsRequest~ verbs; keep metadata ops (~Stat/Lstat/Readlink/dir enumeration/xattrs~) on their existing FD-less round-trips.
-    - [ ] Enforce the "no silent fallback to real syscalls" invariant in remote mode (no local mount exists; unhandled ops return an explicit errno).
-    - [ ] Map all relevant POSIX errno values across the wire (ENOENT/EACCES/EIO/EBADF/...).
+    - [X] Handle the ~FsRequest~ union in ~agentfs-daemon~'s ~handle_client_connection~ interpose loop (today only the ~FdOpen~ family is served there): ~Open/Create~ → ~FsHandleResponse~ (opaque handle id), ~Read~ → ~FsDataResponse~, ~Write~ → ~FsWrittenResponse~, ~Close~, plus ~GetAttr/Mkdir/Unlink/ReadDir~.
+    - [X] Daemon-side handle table mapping handle ids → ~FsCore~ open files, with per-session lifetime and cleanup on disconnect.
+    - [X] Shim remote mode (~AGENTFS_INTERPOSE_REMOTE=1~): on file open, request a handle id instead of an FD; route ~read/pread/write/pwrite/lseek/close~ to ~FsRequest~ verbs; keep metadata ops (~Stat/Lstat/Readlink/dir enumeration/xattrs~) on their existing FD-less round-trips.
+    - [X] Enforce the "no silent fallback to real syscalls" invariant in remote mode (no local mount exists; unhandled ops return an explicit errno).
+    - [X] Map all relevant POSIX errno values across the wire (ENOENT/EACCES/EIO/EBADF/...).
 
 *** Verification
     - test_name: fsrequest_handlers_unit_against_fscore
       description: (Layer 1) FsRequest::Open/Read/Write/Close/GetAttr/Mkdir/Unlink/ReadDir handlers exercised directly against an in-memory FsCore, no shim and no network
-      status: pending
+      file: crates/agentfs-daemon/tests/m2_fsrequest_handlers.rs
+      status: passed
     - test_name: remote_fs_read_write_roundtrip_matches_local
       description: (Layer 2, no SSH) With AGENTFS_INTERPOSE_REMOTE=1 against a local Unix socket, open/write/seek/read/close yields byte-identical results to a local FD-passing AgentFS interpose session (agentfs-e2e-tests)
-      status: pending
+      file: crates/agentfs-e2e-tests/src/lib.rs
+      status: passed
     - test_name: remote_fs_metadata_and_readdir_parity
       description: stat/lstat/readlink and directory enumeration over remote mode match local AgentFS results
-      status: pending
+      file: crates/agentfs-e2e-tests/src/lib.rs
+      status: passed
     - test_name: remote_fs_no_scm_rights_used
       description: In remote mode the shim never sends/receives an FD over SCM_RIGHTS; handle ids are used throughout
-      status: pending
+      file: crates/agentfs-e2e-tests/src/lib.rs
+      status: passed
     - test_name: remote_fs_errno_propagation
       description: Opening a missing path / writing a read-only handle returns the correct errno to the local caller
-      status: pending
+      file: crates/agentfs-e2e-tests/src/lib.rs
+      status: passed
 
 ** M3: Remote command execution + PtySource::Remote (Linux)
    :PROPERTIES:

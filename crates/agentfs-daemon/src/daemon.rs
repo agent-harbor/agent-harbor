@@ -2612,6 +2612,249 @@ fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io:
     Ok(())
 }
 
+/// Dispatch a handle-based [`FsRequest`] against the daemon's `FsCore`
+/// (SSH-Remote-Sessions M2 — FD-less filesystem forwarding).
+///
+/// This is the FD-less counterpart of the `FdOpen` interpose path: it never
+/// returns an OS file descriptor (SCM_RIGHTS cannot cross an SSH stream
+/// forward), only opaque `FsCore::HandleId`s and in-band byte payloads.
+///
+/// * `Open`/`Create` → [`FsResponse::Handle`] (an opaque handle id), and the id
+///   is recorded in `live_handles` so a disconnect closes it.
+/// * `Read` → [`FsResponse::Data`]; `Write` → [`FsResponse::Written`].
+/// * `Close` releases the handle and drops it from `live_handles`.
+/// * `GetAttr` → [`FsResponse::Attrs`]; `ReadDir` → [`FsResponse::Entries`].
+/// * `Mkdir`/`Unlink` → [`FsResponse::Ok`].
+///
+/// Every `FsError` is mapped to its POSIX errno via [`fs_error_to_errno`] and
+/// returned as a typed [`FsResponse::Error`] so the shim can set `errno`
+/// faithfully on the local caller — there is no silent fallback to real
+/// syscalls in remote mode (no local mount exists).
+#[cfg(any(unix, windows))]
+pub fn handle_fs_request(
+    daemon: &Arc<Mutex<AgentFsDaemon>>,
+    client_pid: u32,
+    request: agentfs_proto::messages::FsRequest,
+    live_handles: &mut std::collections::HashSet<u64>,
+) -> Response {
+    use agentfs_core::OpenOptions;
+    use agentfs_proto::messages::{FsDirEntry, FsRequest};
+
+    let pid = agentfs_core::PID::new(client_pid);
+    let core = daemon.lock().unwrap();
+    let core = core.core();
+
+    // Decode a UTF-8 path argument or return a typed EINVAL error.
+    fn decode_path(bytes: &[u8]) -> Result<PathBuf, Response> {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Ok(PathBuf::from(s)),
+            Err(_) => Err(Response::fs(FsResponse::error(
+                "invalid UTF-8 in path".to_string(),
+                Some(libc_einval()),
+            ))),
+        }
+    }
+
+    match request {
+        FsRequest::Open(req) => {
+            let path = match decode_path(&req.path) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let opts = OpenOptions {
+                read: req.read,
+                write: req.write,
+                create: false,
+                truncate: false,
+                append: false,
+                share: Vec::new(),
+                stream: None,
+            };
+            match core.lock().unwrap().open(&pid, &path, &opts) {
+                Ok(handle) => {
+                    live_handles.insert(handle.0);
+                    Response::fs(FsResponse::handle(handle.0))
+                }
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("open failed: {:?}", e),
+                    Some(fs_error_to_errno(&e)),
+                )),
+            }
+        }
+        FsRequest::Create(req) => {
+            let path = match decode_path(&req.path) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let opts = OpenOptions {
+                read: req.read,
+                write: req.write,
+                create: true,
+                truncate: true,
+                append: false,
+                share: Vec::new(),
+                stream: None,
+            };
+            match core.lock().unwrap().create(&pid, &path, &opts) {
+                Ok(handle) => {
+                    live_handles.insert(handle.0);
+                    Response::fs(FsResponse::handle(handle.0))
+                }
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("create failed: {:?}", e),
+                    Some(fs_error_to_errno(&e)),
+                )),
+            }
+        }
+        FsRequest::Read(req) => {
+            let mut buf = vec![0u8; req.len];
+            match core.lock().unwrap().read(
+                &pid,
+                agentfs_core::HandleId(req.handle),
+                req.offset,
+                &mut buf,
+            ) {
+                Ok(n) => {
+                    buf.truncate(n);
+                    Response::fs(FsResponse::data(buf))
+                }
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("read failed: {:?}", e),
+                    Some(fs_io_error_to_errno(&e)),
+                )),
+            }
+        }
+        FsRequest::Write(req) => match core.lock().unwrap().write(
+            &pid,
+            agentfs_core::HandleId(req.handle),
+            req.offset,
+            &req.data,
+        ) {
+            Ok(n) => Response::fs(FsResponse::written(n)),
+            Err(e) => Response::fs(FsResponse::error(
+                format!("write failed: {:?}", e),
+                Some(fs_io_error_to_errno(&e)),
+            )),
+        },
+        FsRequest::Close(req) => {
+            live_handles.remove(&req.handle);
+            match core.lock().unwrap().close(&pid, agentfs_core::HandleId(req.handle)) {
+                Ok(()) => Response::fs(FsResponse::ok()),
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("close failed: {:?}", e),
+                    Some(fs_error_to_errno(&e)),
+                )),
+            }
+        }
+        FsRequest::GetAttr(req) => {
+            let path = match decode_path(&req.path) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            match core.lock().unwrap().getattr(&pid, &path) {
+                Ok(attrs) => {
+                    Response::fs(FsResponse::attrs(attrs.len, attrs.is_dir, attrs.is_symlink))
+                }
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("getattr failed: {:?}", e),
+                    Some(fs_error_to_errno(&e)),
+                )),
+            }
+        }
+        FsRequest::Mkdir(req) => {
+            let path = match decode_path(&req.path) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            match core.lock().unwrap().mkdir(&pid, &path, 0o755) {
+                Ok(()) => Response::fs(FsResponse::ok()),
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("mkdir failed: {:?}", e),
+                    Some(fs_error_to_errno(&e)),
+                )),
+            }
+        }
+        FsRequest::Unlink(req) => {
+            let path = match decode_path(&req.path) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            match core.lock().unwrap().unlink(&pid, &path) {
+                Ok(()) => Response::fs(FsResponse::ok()),
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("unlink failed: {:?}", e),
+                    Some(fs_error_to_errno(&e)),
+                )),
+            }
+        }
+        FsRequest::ReadDir(req) => {
+            let path = match decode_path(&req.path) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            match core.lock().unwrap().readdir_plus_raw(&pid, &path) {
+                Ok(raw_entries) => {
+                    let entries = raw_entries
+                        .into_iter()
+                        .map(|(name, attrs)| FsDirEntry {
+                            name,
+                            is_dir: attrs.is_dir,
+                            is_symlink: attrs.is_symlink,
+                            len: attrs.len,
+                        })
+                        .collect();
+                    Response::fs(FsResponse::entries(entries))
+                }
+                Err(e) => Response::fs(FsResponse::error(
+                    format!("readdir failed: {:?}", e),
+                    Some(fs_error_to_errno(&e)),
+                )),
+            }
+        }
+    }
+}
+
+/// Map an `FsError` from a handle-based read/write to a POSIX errno, matching
+/// kernel syscall semantics (SSH-Remote-Sessions M2).
+///
+/// `FsCore::{read,write}` return `AccessDenied` when the open handle's access
+/// mode forbids the operation (e.g. reading a write-only handle).  At the
+/// POSIX syscall boundary the kernel reports that as `EBADF`, not `EACCES`,
+/// so the FD-less remote path must too — otherwise the errno the local caller
+/// observes would diverge from a local FD-passing session.  All other errors
+/// use the standard [`fs_error_to_errno`] mapping.
+#[cfg(any(unix, windows))]
+fn fs_io_error_to_errno(e: &agentfs_core::error::FsError) -> u32 {
+    use agentfs_core::error::FsError;
+    match e {
+        FsError::AccessDenied => {
+            #[cfg(unix)]
+            {
+                libc::EBADF as u32
+            }
+            #[cfg(not(unix))]
+            {
+                9
+            }
+        }
+        other => fs_error_to_errno(other),
+    }
+}
+
+/// `EINVAL` as a u32, portable across the unix / non-unix errno tables used
+/// elsewhere in this module.
+#[cfg(any(unix, windows))]
+fn libc_einval() -> u32 {
+    #[cfg(unix)]
+    {
+        libc::EINVAL as u32
+    }
+    #[cfg(not(unix))]
+    {
+        22
+    }
+}
+
 /// Handle a complete client connection: handshake, registration, and request dispatch.
 ///
 /// This is the canonical entry point for serving a single client. Both the
@@ -2764,6 +3007,20 @@ pub fn handle_client_connection_with_options(
     let mut interpose_handle_paths: HashMap<u32, String> = HashMap::new();
     #[cfg_attr(windows, allow(unused_mut))]
     let mut interpose_handle_flags: HashMap<u32, u32> = HashMap::new();
+
+    // FD-less remote-mode handle table (SSH-Remote-Sessions M2).
+    //
+    // The handle-based `FsRequest::{Open,Create}` verbs return an opaque
+    // `FsCore::HandleId` (a u64) to the shim — NOT an OS file descriptor —
+    // because SCM_RIGHTS cannot cross an SSH stream-forward.  The shim then
+    // routes `read/pread/write/pwrite/lseek/close` to `FsRequest::{Read,
+    // Write,Close}` against that id.  We record every live id for this
+    // connection so a disconnect (the shim process exiting, or the SSH link
+    // dropping) deterministically closes the corresponding `FsCore` handles
+    // rather than leaking them into the long-lived daemon.  `FsCore::close`
+    // is idempotent enough that an explicit `FsRequest::Close` followed by a
+    // disconnect-time sweep is harmless.
+    let mut remote_fs_handles: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
     // --- Request dispatch loop ---
     loop {
@@ -3034,6 +3291,21 @@ pub fn handle_client_connection_with_options(
                                         }
                                     }
                                 }
+                            }
+                            Request::Fs((_version, fs_req)) => {
+                                // FD-less remote interpose path
+                                // (SSH-Remote-Sessions M2).  The handle-based
+                                // `FsRequest` union is served entirely against
+                                // `FsCore` — no OS fd is opened or passed, so
+                                // this path works over an SSH stream-forward
+                                // where SCM_RIGHTS cannot.
+                                let response = handle_fs_request(
+                                    &daemon,
+                                    client_pid,
+                                    fs_req,
+                                    &mut remote_fs_handles,
+                                );
+                                send_response(&mut stream, &response);
                             }
                             Request::DirOpen((_version, dir_open_req)) => {
                                 let path = String::from_utf8_lossy(&dir_open_req.path).to_string();
@@ -4879,6 +5151,20 @@ pub fn handle_client_connection_with_options(
                 trace!(component = COMPONENT, "Failed to decode request: {:?}", e);
                 break;
             }
+        }
+    }
+
+    // FD-less remote-mode handle sweep (SSH-Remote-Sessions M2): close any
+    // `FsCore` handles opened via `FsRequest::{Open,Create}` that the shim did
+    // not explicitly `Close` before the connection dropped, so a crashed shim
+    // or a severed SSH link cannot leak open handles into the daemon.
+    if !remote_fs_handles.is_empty() {
+        let pid = agentfs_core::PID::new(client_pid);
+        let core = daemon.lock().unwrap();
+        let core = core.core();
+        let core = core.lock().unwrap();
+        for handle in remote_fs_handles.drain() {
+            let _ = core.close(&pid, agentfs_core::HandleId(handle));
         }
     }
 

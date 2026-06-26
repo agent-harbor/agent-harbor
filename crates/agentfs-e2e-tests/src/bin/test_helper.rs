@@ -62,6 +62,13 @@ fn main() {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
         }
+        // SSH-Remote-Sessions M2 parity scenarios.  These print machine-
+        // readable lines so the agentfs-e2e-tests Layer-2 harness can assert
+        // byte-identical results between the local FD-passing interpose mode
+        // and the FD-less remote mode (AGENTFS_INTERPOSE_REMOTE=1).
+        "m2-rw-roundtrip" => m2_rw_roundtrip(test_args),
+        "m2-metadata-readdir" => m2_metadata_readdir(test_args),
+        "m2-errno" => m2_errno(test_args),
         _ => {
             // Try unix-specific commands first
             #[cfg(unix)]
@@ -382,6 +389,116 @@ fn print_usage(program: &str) {
         eprintln!("  unicode-test           - Unicode CFString extraction test");
         eprintln!("  lifecycle-*-test       - Lifecycle tests");
     }
+}
+
+/// SSH-Remote-Sessions M2: open a file, write a payload, seek, and read it
+/// back, printing the round-tripped bytes as a deterministic hex line.  Run
+/// under both the local FD-passing interpose mode and the FD-less remote mode
+/// (`AGENTFS_INTERPOSE_REMOTE=1`); the harness asserts the two outputs match.
+fn m2_rw_roundtrip(args: &[String]) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let path = &args[0];
+    let payload: &[u8] = b"M2 roundtrip payload: \x00\x01\x02\xfe\xff the quick brown fox";
+
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("open {path}: {e}"));
+    f.write_all(payload).expect("write_all");
+    f.flush().expect("flush");
+
+    // Seek to an interior offset and read a slice.
+    f.seek(SeekFrom::Start(6)).expect("seek set");
+    let mut mid = vec![0u8; 9];
+    f.read_exact(&mut mid).expect("read mid");
+
+    // Seek relative to end and read the tail.
+    f.seek(SeekFrom::End(-3)).expect("seek end");
+    let mut tail = vec![0u8; 3];
+    f.read_exact(&mut tail).expect("read tail");
+
+    // Read the whole file from offset 0.
+    f.seek(SeekFrom::Start(0)).expect("seek 0");
+    let mut all = Vec::new();
+    f.read_to_end(&mut all).expect("read all");
+    drop(f);
+
+    println!("LEN {}", all.len());
+    println!("ALL {}", hex(&all));
+    println!("MID {}", hex(&mid));
+    println!("TAIL {}", hex(&tail));
+}
+
+/// SSH-Remote-Sessions M2: create a directory tree and a file, then print
+/// getattr (len/is_dir) and a sorted directory listing — used to assert
+/// metadata + readdir parity between local and remote modes.
+fn m2_metadata_readdir(args: &[String]) {
+    let base = std::path::Path::new(&args[0]);
+    let dir = base.join("m2dir");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let file = dir.join("data.txt");
+    std::fs::write(&file, b"0123456789").unwrap_or_else(|e| panic!("write: {e}"));
+    std::fs::create_dir_all(dir.join("nested")).unwrap_or_else(|e| panic!("mkdir nested: {e}"));
+
+    let fmeta = std::fs::metadata(&file).expect("stat file");
+    println!("FILE len={} is_dir={}", fmeta.len(), fmeta.is_dir());
+    let dmeta = std::fs::metadata(&dir).expect("stat dir");
+    println!("DIR is_dir={}", dmeta.is_dir());
+
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("readdir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    println!("ENTRIES {}", names.join(","));
+}
+
+/// SSH-Remote-Sessions M2: exercise error paths and print the resulting
+/// errno so local vs remote modes can be asserted equal.  Opening a missing
+/// path must yield ENOENT; reading a file opened write-only must yield a
+/// read error.
+fn m2_errno(args: &[String]) {
+    use std::io::Read;
+    let base = std::path::Path::new(&args[0]);
+
+    // 1. Open a path that does not exist -> ENOENT.
+    let missing = base.join("definitely-absent.txt");
+    let err = std::fs::File::open(&missing).expect_err("missing open should fail");
+    println!("MISSING {}", err.raw_os_error().unwrap_or(-1));
+
+    // 2. Open write-only, then attempt a read -> EBADF/EACCES family.
+    let wo_path = base.join("wo.txt");
+    let mut wo = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&wo_path)
+        .unwrap_or_else(|e| panic!("open wo: {e}"));
+    use std::io::Write;
+    wo.write_all(b"x").expect("write wo");
+    let mut buf = [0u8; 1];
+    // `read_exact` (rather than `read`) so clippy's unused_io_amount lint is
+    // satisfied; on a write-only handle the underlying read fails with the
+    // errno we want to compare across modes.  A short read surfaces as
+    // UnexpectedEof (raw_os_error == None -> -1), which is itself a stable,
+    // mode-independent outcome.
+    match wo.read_exact(&mut buf) {
+        Ok(()) => println!("READWO ok"),
+        Err(e) => println!("READWO {}", e.raw_os_error().unwrap_or(-1)),
+    }
+}
+
+/// Lowercase hex encoding for deterministic byte comparison.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{:02x}", b);
+    }
+    s
 }
 
 /// Handle cross-platform dirfd resolution tests (T25 series).

@@ -172,6 +172,39 @@ fn execute_test_scenario(
     unimplemented!("agentfs interpose test scenarios are only supported on macOS and Linux");
 }
 
+/// Run a helper scenario against `socket_path` and capture its stdout/stderr,
+/// optionally enabling FD-less remote mode (`AGENTFS_INTERPOSE_REMOTE=1`,
+/// SSH-Remote-Sessions M2).  Returns the full [`std::process::Output`] so the
+/// caller can diff stdout between the local FD-passing run and the FD-less
+/// remote run, and inspect stderr for protocol-level assertions (e.g. that no
+/// SCM_RIGHTS fd was ever received).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(dead_code)]
+fn run_scenario_capture(
+    socket_path: &std::path::Path,
+    command: &str,
+    args: &[&str],
+    remote: bool,
+) -> std::process::Output {
+    let helper = find_helper_binary();
+
+    let mut cmd = Command::new(&helper);
+    cmd.env(PRELOAD_ENV, find_shim_path())
+        .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
+        .env("AGENTFS_INTERPOSE_ALLOWLIST", "*")
+        .env("AGENTFS_INTERPOSE_LOG", "1")
+        .env("AGENTFS_INTERPOSE_FAIL_FAST", "1");
+    if remote {
+        cmd.env("AGENTFS_INTERPOSE_REMOTE", "1");
+    }
+    cmd.arg(command);
+    for arg in args {
+        cmd.arg(arg);
+    }
+
+    cmd.output().unwrap_or_else(|_| panic!("failed to run {} scenario", command))
+}
+
 /// Query daemon state for verification (structured SSZ-based)
 ///
 /// This function connects to the daemon and queries its internal state
@@ -4069,6 +4102,191 @@ mod tests {
             num_ops,
             elapsed = ?start.elapsed(),
             "Rapid sequential operations test passed"
+        );
+    }
+
+    // ===== SSH-Remote-Sessions M2 — FD-less FS forwarding (Layer 2) =====
+    //
+    // @tag fd-less-fs @tag remote-sessions @tag layer2
+    // @spec specs/Public/SSH-Remote-Sessions.md
+    //
+    // These tests pin the FD-less remote interpose path (the shim with
+    // AGENTFS_INTERPOSE_REMOTE=1, which never uses SCM_RIGHTS) against a real
+    // agentfs-daemon over a LOCAL Unix socket — no SSH, no VM.  The local
+    // FD-passing interpose mode is the parity oracle: for a fixed scenario the
+    // remote-mode stdout must be byte-identical to the local-mode stdout.
+
+    /// Block until the daemon's Unix socket is connectable (or a deadline
+    /// elapses), so a scenario never races the daemon's bind under heavy
+    /// parallel CI load — the fixed post-spawn sleep in `start_daemon_with_mode`
+    /// is not always enough when the whole workspace is compiling/running.
+    #[cfg(target_os = "linux")]
+    fn wait_for_socket(path: &Path) {
+        use std::os::unix::net::UnixStream;
+        // Generous deadline: under a fully-saturated host (the whole workspace
+        // compiling + 16k tests scheduling), the freshly-spawned daemon binary
+        // can take tens of seconds to win enough CPU to bind its socket.  This
+        // only gates progress until the socket is live; the common case returns
+        // in milliseconds.
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            if UnixStream::connect(path).is_ok() {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("daemon socket {} never became connectable", path.display());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Captured-stdout parity assertion: run `command` in local FD-passing
+    /// mode and in FD-less remote mode against fresh daemons and require the
+    /// stdout (the scenario's machine-readable result lines) to match.
+    #[cfg(target_os = "linux")]
+    fn assert_remote_matches_local(command: &str, mk_args: impl Fn(&Path) -> Vec<String>) {
+        let _lock = match ENV_GUARD.lock() {
+            Ok(l) => l,
+            Err(p) => p.into_inner(),
+        };
+
+        // Local (FD-passing) oracle run.
+        let local_dir = tempdir().unwrap();
+        let local_test = local_dir.path().join("ws");
+        fs::create_dir(&local_test).unwrap();
+        let local_daemon = start_daemon_with_mode(BackstoreMode::InMemory, &local_test);
+        wait_for_socket(local_daemon.socket_path());
+        let local_args = mk_args(&local_test);
+        let local_arg_refs: Vec<&str> = local_args.iter().map(|s| s.as_str()).collect();
+        let local_out =
+            run_scenario_capture(local_daemon.socket_path(), command, &local_arg_refs, false);
+
+        // Remote (FD-less) run.
+        let remote_dir = tempdir().unwrap();
+        let remote_test = remote_dir.path().join("ws");
+        fs::create_dir(&remote_test).unwrap();
+        let remote_daemon = start_daemon_with_mode(BackstoreMode::InMemory, &remote_test);
+        wait_for_socket(remote_daemon.socket_path());
+        let remote_args = mk_args(&remote_test);
+        let remote_arg_refs: Vec<&str> = remote_args.iter().map(|s| s.as_str()).collect();
+        let remote_out =
+            run_scenario_capture(remote_daemon.socket_path(), command, &remote_arg_refs, true);
+
+        let local_stdout = String::from_utf8_lossy(&local_out.stdout).to_string();
+        let remote_stdout = String::from_utf8_lossy(&remote_out.stdout).to_string();
+
+        assert!(
+            local_out.status.success(),
+            "local {command} failed: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            local_out.status,
+            local_stdout,
+            String::from_utf8_lossy(&local_out.stderr)
+        );
+        assert!(
+            remote_out.status.success(),
+            "remote {command} failed: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            remote_out.status,
+            remote_stdout,
+            String::from_utf8_lossy(&remote_out.stderr)
+        );
+        assert!(
+            !local_stdout.trim().is_empty(),
+            "oracle produced no output for {command}"
+        );
+        assert_eq!(
+            local_stdout, remote_stdout,
+            "remote-mode output diverged from local oracle for {command}"
+        );
+    }
+
+    /// (Layer 2) open/write/seek/read/close in FD-less remote mode yields
+    /// byte-identical results to the local FD-passing interpose mode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_fs_read_write_roundtrip_matches_local() {
+        assert_remote_matches_local("m2-rw-roundtrip", |ws| {
+            vec![ws.join("rw.bin").to_string_lossy().to_string()]
+        });
+    }
+
+    /// stat / readdir over FD-less remote mode match local AgentFS results.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_fs_metadata_and_readdir_parity() {
+        assert_remote_matches_local("m2-metadata-readdir", |ws| {
+            vec![ws.to_string_lossy().to_string()]
+        });
+    }
+
+    /// Opening a missing path / reading a write-only handle returns the same
+    /// errno to the local caller in remote mode as in local mode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_fs_errno_propagation() {
+        assert_remote_matches_local("m2-errno", |ws| vec![ws.to_string_lossy().to_string()]);
+    }
+
+    /// In FD-less remote mode the shim must never receive an fd over
+    /// SCM_RIGHTS — handle ids are used throughout.  The shim logs
+    /// "received fd N via SCM_RIGHTS" exactly when it consumes ancillary fd
+    /// data; assert that line is absent under remote mode but present under
+    /// local mode for the same scenario (a positive control proving the probe
+    /// actually fires).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_fs_no_scm_rights_used() {
+        let _lock = match ENV_GUARD.lock() {
+            Ok(l) => l,
+            Err(p) => p.into_inner(),
+        };
+
+        let scm_marker = "via SCM_RIGHTS";
+
+        // Remote mode: no SCM_RIGHTS at all.
+        let remote_dir = tempdir().unwrap();
+        let remote_test = remote_dir.path().join("ws");
+        fs::create_dir(&remote_test).unwrap();
+        let remote_daemon = start_daemon_with_mode(BackstoreMode::InMemory, &remote_test);
+        wait_for_socket(remote_daemon.socket_path());
+        let rw = remote_test.join("rw.bin").to_string_lossy().to_string();
+        let remote_out =
+            run_scenario_capture(remote_daemon.socket_path(), "m2-rw-roundtrip", &[&rw], true);
+        let remote_stderr = String::from_utf8_lossy(&remote_out.stderr).to_string();
+        assert!(
+            remote_out.status.success(),
+            "remote scenario failed: {}",
+            remote_stderr
+        );
+        assert!(
+            !remote_stderr.contains(scm_marker),
+            "remote mode must not receive any fd over SCM_RIGHTS, but shim log contains it:\n{}",
+            remote_stderr
+        );
+
+        // Positive control: local FD-passing mode DOES use SCM_RIGHTS, proving
+        // the probe is meaningful (otherwise the negative assertion is vacuous).
+        let local_dir = tempdir().unwrap();
+        let local_test = local_dir.path().join("ws");
+        fs::create_dir(&local_test).unwrap();
+        let local_daemon = start_daemon_with_mode(BackstoreMode::InMemory, &local_test);
+        wait_for_socket(local_daemon.socket_path());
+        let lrw = local_test.join("rw.bin").to_string_lossy().to_string();
+        let local_out = run_scenario_capture(
+            local_daemon.socket_path(),
+            "m2-rw-roundtrip",
+            &[&lrw],
+            false,
+        );
+        let local_stderr = String::from_utf8_lossy(&local_out.stderr).to_string();
+        assert!(
+            local_out.status.success(),
+            "local scenario failed: {}",
+            local_stderr
+        );
+        assert!(
+            local_stderr.contains(scm_marker),
+            "local FD-passing mode was expected to receive an fd over SCM_RIGHTS (positive control), but it did not:\n{}",
+            local_stderr
         );
     }
 }
