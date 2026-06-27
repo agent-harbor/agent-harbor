@@ -757,6 +757,23 @@ fn zfs_branch_cleanup_plan(clone: &str) -> Vec<ZfsCleanupAction> {
     zfs_partial_cleanup_plan(None, Some(clone))
 }
 
+fn zfs_owned_snapshot_id(snapshot: &str) -> bool {
+    let Some((dataset, snapshot_name)) = snapshot.split_once('@') else {
+        return false;
+    };
+    !dataset.trim().is_empty()
+        && (snapshot_name.starts_with("ah_snapshot_") || snapshot_name.starts_with("ah_session_"))
+}
+
+fn zfs_snapshot_cleanup_plan(snapshot: &str) -> Result<Vec<ZfsCleanupAction>> {
+    if !zfs_owned_snapshot_id(snapshot) {
+        return Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "Invalid ZFS cleanup token: {snapshot}"
+        )));
+    }
+    Ok(vec![ZfsCleanupAction::Delete(snapshot.to_string())])
+}
+
 fn execute_zfs_cleanup_plan<E: ZfsCleanupExecutor + ?Sized>(
     executor: &E,
     actions: &[ZfsCleanupAction],
@@ -1377,6 +1394,10 @@ impl FsSnapshotProvider for ZfsProvider {
                 "Skipping cleanup for reused ZFS clone (persistence intended)"
             );
             Ok(())
+        } else if zfs_owned_snapshot_id(token) {
+            let plan = zfs_snapshot_cleanup_plan(token)?;
+            execute_zfs_cleanup_plan(&self.daemon_client, &plan);
+            Ok(())
         } else {
             Err(ah_fs_snapshots_traits::Error::provider(format!(
                 "Invalid ZFS cleanup token: {}",
@@ -1658,6 +1679,49 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action, ZfsCleanupAction::Delete(target) if target == source_snapshot)),
             "branch rollback must not delete the source snapshot"
+        );
+    }
+
+    /// Verifies that starting-point deletion can hand the stored raw ZFS
+    /// snapshot ID back to `cleanup()` and still destroy the AH-owned snapshot.
+    #[test]
+    fn zfs_cleanup_accepts_ah_owned_raw_snapshot_ids() {
+        let _log_path = write_test_log(
+            "raw-snapshot-cleanup",
+            "verifies raw AH-owned snapshot IDs from starting-point metadata \
+             map to a destructive cleanup action\n",
+        );
+        let snapshot = "pool/work@ah_session_deadbeef";
+        let actions = zfs_snapshot_cleanup_plan(snapshot).expect("AH-owned snapshot is cleanable");
+
+        assert_eq!(
+            actions,
+            vec![ZfsCleanupAction::Delete(snapshot.to_string())]
+        );
+        assert!(
+            ZfsProvider::new().cleanup(snapshot).is_ok(),
+            "cleanup must accept stored AH-owned raw ZFS snapshot IDs"
+        );
+    }
+
+    /// Verifies the raw-snapshot cleanup compatibility path does not become an
+    /// arbitrary snapshot destroy capability.
+    #[test]
+    fn zfs_cleanup_rejects_non_ah_raw_snapshot_ids() {
+        let _log_path = write_test_log(
+            "raw-snapshot-cleanup-rejects-non-ah",
+            "verifies arbitrary user snapshots are not accepted as cleanup tokens\n",
+        );
+
+        let result = zfs_snapshot_cleanup_plan("pool/work@manual_backup");
+
+        assert!(
+            result.is_err(),
+            "manual snapshots must not be cleanable by raw ID"
+        );
+        assert!(
+            ZfsProvider::new().cleanup("pool/work@manual_backup").is_err(),
+            "public cleanup must reject non-AH raw snapshot IDs"
         );
     }
 
