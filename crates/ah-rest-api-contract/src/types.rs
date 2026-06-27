@@ -138,6 +138,33 @@ mod session_event_json {
         let value = Option::<Value>::deserialize(deserializer)?;
         value.map(value_to_json_bytes).transpose().map_err(serde::de::Error::custom)
     }
+
+    pub fn serialize_utf8_vec<S>(items: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let strings: Vec<_> =
+            items.iter().map(|bytes| String::from_utf8_lossy(bytes).into_owned()).collect();
+        strings.serialize(serializer)
+    }
+
+    pub fn deserialize_utf8_vec<'de, D>(deserializer: D) -> Result<Vec<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Value::Array(items) = value else {
+            return Err(serde::de::Error::custom(
+                "expected array of strings or byte arrays",
+            ));
+        };
+
+        items
+            .into_iter()
+            .map(value_to_text_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// Session status - SSZ-compatible version of TaskExecutionStatus for IPC communication
@@ -1309,8 +1336,18 @@ pub struct SessionLogEvent {
     /// Log level
     pub level: SessionLogLevel,
     /// Log message
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub message: Vec<u8>,
     /// Optional tool execution ID
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub tool_execution_id: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1323,6 +1360,10 @@ pub struct SessionLogEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionErrorEvent {
     /// Error message
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub message: Vec<u8>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1335,8 +1376,18 @@ pub struct SessionErrorEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionThoughtEvent {
     /// Thought content
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub thought: Vec<u8>,
     /// Optional reasoning
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub reasoning: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1349,10 +1400,22 @@ pub struct SessionThoughtEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionToolUseEvent {
     /// Tool name
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub tool_name: Vec<u8>,
     /// Tool arguments as JSON string
+    #[serde(
+        serialize_with = "session_event_json::serialize_json_bytes",
+        deserialize_with = "session_event_json::deserialize_json_bytes"
+    )]
     pub tool_args: Vec<u8>,
     /// Tool execution ID
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub tool_execution_id: Vec<u8>,
     /// Tool status
     pub status: SessionToolStatus,
@@ -1367,10 +1430,22 @@ pub struct SessionToolUseEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionToolResultEvent {
     /// Tool name
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub tool_name: Vec<u8>,
     /// Tool output
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub tool_output: Vec<u8>,
     /// Tool execution ID
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub tool_execution_id: Vec<u8>,
     /// Tool status
     pub status: SessionToolStatus,
@@ -1378,10 +1453,22 @@ pub struct SessionToolResultEvent {
     /// Note: Shell exit codes are typically 0-255
     pub exit_code: u32,
     /// Output metrics as JSON bytes (deserialize to OutputMetrics)
-    #[serde(rename = "output_metrics")]
+    #[serde(
+        rename = "output_metrics",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
+    )]
     pub output_metrics_json: Option<Vec<u8>>,
     /// Pipeline stages as JSON bytes (deserialize to Vec<PipelineStage>)
-    #[serde(rename = "pipeline_stages")]
+    #[serde(
+        rename = "pipeline_stages",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
+    )]
     pub pipeline_stages_json: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1428,12 +1515,22 @@ pub struct PipelineStage {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionFileEditEvent {
     /// File path
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub file_path: Vec<u8>,
     /// Lines added
     pub lines_added: usize,
     /// Lines removed
     pub lines_removed: usize,
     /// Optional description
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub description: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1446,6 +1543,10 @@ pub struct SessionFileEditEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionFileReadEvent {
     /// File path
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub file_path: Vec<u8>,
     /// Starting line number (1-indexed, None means from beginning)
     pub start_line: Option<u32>,
@@ -1462,12 +1563,32 @@ pub struct SessionFileReadEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionUserInputEvent {
     /// User input content
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub content: Vec<u8>,
     /// Input type: "text" or "audio"
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub input_type: Vec<u8>,
     /// User identifier (for collaborative sessions)
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub user_id: Option<Vec<u8>>,
     /// User display name (for collaborative sessions)
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub user_name: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1494,10 +1615,22 @@ pub struct SessionPlanEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionPlanEntry {
     /// Entry content/description
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub content: Vec<u8>,
     /// Priority: "high", "medium", "low"
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub priority: Vec<u8>,
     /// Status: "pending", "in_progress", "completed"
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub status: Vec<u8>,
 }
 
@@ -1517,6 +1650,10 @@ pub struct SessionPlanEntry {
 pub struct SessionTurnCompleteEvent {
     /// Why the LLM stopped generating.
     /// Common values: "end_turn", "tool_use", "max_tokens", "stop_sequence"
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub stop_reason: Vec<u8>,
     /// Input tokens consumed for this turn (from LLM API response)
     pub input_tokens: u64,
@@ -1563,16 +1700,36 @@ pub struct SessionWorkspaceEvent {
     /// Current workspace status
     pub status: WorkspaceStatus,
     /// Mount path where the workspace is available (set when status is Ready)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub mount_path: Option<Vec<u8>>,
     /// Working copy mode used (e.g., "overlay", "git_worktree", "snapshot", "in_place")
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub working_copy_mode: Option<Vec<u8>>,
     /// Snapshot provider used (e.g., "agentfs", "zfs", "btrfs", "git")
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub provider: Option<Vec<u8>>,
     /// Error message (set when status is Error)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub error: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1585,33 +1742,85 @@ pub struct SessionWorkspaceEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionDiffEvent {
     /// Absolute or workspace-relative path to the file.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub path: Vec<u8>,
     /// Optional tool execution identifier associated with the diff.
-    #[serde(rename = "tool_execution_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "tool_execution_id",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub tool_execution_id: Option<Vec<u8>>,
     /// Full previous text when payload is small enough.
-    #[serde(rename = "oldText", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "oldText",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub old_text: Option<Vec<u8>>,
     /// Full new text when payload is small enough.
-    #[serde(rename = "newText", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "newText",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub new_text: Option<Vec<u8>>,
     /// Leading context when diff is truncated.
-    #[serde(rename = "oldTextHead", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "oldTextHead",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub old_text_head: Option<Vec<u8>>,
     /// Trailing context when diff is truncated.
-    #[serde(rename = "oldTextTail", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "oldTextTail",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub old_text_tail: Option<Vec<u8>>,
     /// Leading context for new text when truncated.
-    #[serde(rename = "newTextHead", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "newTextHead",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub new_text_head: Option<Vec<u8>>,
     /// Trailing context for new text when truncated.
-    #[serde(rename = "newTextTail", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "newTextTail",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub new_text_tail: Option<Vec<u8>>,
     /// Whether the diff payload was truncated.
     #[serde(default)]
     pub truncated: bool,
     /// URL where the complete diff can be fetched.
-    #[serde(rename = "fullDiffUrl", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "fullDiffUrl",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub full_diff_url: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1625,13 +1834,25 @@ pub struct SessionDiffEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionSubAgentEvent {
     /// Sub-agent session ID
-    #[serde(rename = "subAgentId")]
+    #[serde(
+        rename = "subAgentId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub sub_agent_id: Vec<u8>,
     /// Parent session ID
-    #[serde(rename = "parentSessionId")]
+    #[serde(
+        rename = "parentSessionId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub parent_session_id: Vec<u8>,
     /// JSON-serialized inner SessionEvent
-    #[serde(rename = "innerEvent")]
+    #[serde(
+        rename = "innerEvent",
+        serialize_with = "session_event_json::serialize_json_bytes",
+        deserialize_with = "session_event_json::deserialize_json_bytes"
+    )]
     pub inner_event: Vec<u8>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1729,6 +1950,10 @@ pub enum TokenUsagePhase {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ModalityTokenUsage {
     pub phase: TokenUsagePhase,
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub modality: Vec<u8>,
     pub tokens: u64,
 }
@@ -1815,7 +2040,10 @@ pub struct TokenUsage {
     pub modality_details: Vec<ModalityTokenUsage>,
     #[serde(
         rename = "rawProviderUsageJson",
-        skip_serializing_if = "Option::is_none"
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
     )]
     pub raw_provider_usage_json: Option<Vec<u8>>,
 }
@@ -1955,19 +2183,37 @@ pub struct SessionOrchestrationEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionFleetFenceEvent {
     /// Event kind: "fence_start", "fence_complete", "fence_timeout", "fence_failed".
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub kind: Vec<u8>,
     /// Unique correlation ID for the fence operation (UUID/ULID bytes).
-    #[serde(rename = "fenceId")]
+    #[serde(
+        rename = "fenceId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub fence_id: Vec<u8>,
     /// Hosts that participated in the fence (UTF-8 host names, length-prefixed bytes
     /// via serde — array-of-strings).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "session_event_json::serialize_utf8_vec",
+        deserialize_with = "session_event_json::deserialize_utf8_vec"
+    )]
     pub hosts: Vec<Vec<u8>>,
     /// Optional duration in milliseconds (only populated on completion).
     #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     /// Optional human-readable message (typically the error on `*_failed`/`*_timeout`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub message: Option<Vec<u8>>,
     /// Unix timestamp.
     pub timestamp: u64,
@@ -1988,13 +2234,30 @@ pub struct SessionFleetFenceEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionFleetHostEvent {
     /// Event kind: "host_started", "host_progress", "host_complete", "host_failed".
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub kind: Vec<u8>,
     /// Host name this event pertains to.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub host: Vec<u8>,
     /// Operating system identifier (UTF-8: "linux", "macos", "windows").
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub os: Vec<u8>,
     /// Optional command being executed (set on `host_started`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub command: Option<Vec<u8>>,
     /// Optional exit code (set on `host_complete`/`host_failed`). Shell exit
     /// codes are typically 0-255; non-shell transports (transport_error) use
@@ -2002,13 +2265,28 @@ pub struct SessionFleetHostEvent {
     #[serde(rename = "exitCode", skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<u32>,
     /// Optional stdout/stderr chunk (set on `host_progress`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub output: Option<Vec<u8>>,
     /// Stream identifier for `host_progress` chunks: `"stdout"` or `"stderr"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub stream: Option<Vec<u8>>,
     /// Optional human-readable message (typically the error on `host_failed`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub message: Option<Vec<u8>>,
     /// Unix timestamp.
     pub timestamp: u64,
@@ -6204,6 +6482,7 @@ pub struct UpdatePreferencesRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn autocomplete_command_serializes_missing_description_as_null() {
@@ -6318,6 +6597,182 @@ mod tests {
         );
     }
 
+    #[test]
+    fn session_event_json_serializes_public_text_and_json_payloads() {
+        let user = SessionEvent::user_input(
+            "please inspect the session".to_string(),
+            "text",
+            Some("user-1".to_string()),
+            Some("Native UI".to_string()),
+            1_700_000_000,
+        );
+        let user_json = serde_json::to_value(&user).expect("user input event serializes");
+        assert_eq!(user_json["type"], "user_input");
+        assert_eq!(user_json["content"], "please inspect the session");
+        assert_eq!(user_json["input_type"], "text");
+        assert_eq!(user_json["user_id"], "user-1");
+        assert_eq!(user_json["user_name"], "Native UI");
+        assert!(
+            !user_json["content"].is_array(),
+            "public session text fields must not render as byte arrays: {user_json:?}"
+        );
+
+        let tool = SessionEvent::tool_use(
+            "Bash".to_string(),
+            r#"{"command":"echo hi"}"#.to_string(),
+            "tool-1".to_string(),
+            SessionToolStatus::Started,
+            1_700_000_001,
+        );
+        let tool_json = serde_json::to_value(&tool).expect("tool use event serializes");
+        assert_eq!(tool_json["type"], "tool_use");
+        assert_eq!(tool_json["tool_name"], "Bash");
+        assert_eq!(tool_json["tool_args"], json!({"command": "echo hi"}));
+        assert_eq!(tool_json["tool_execution_id"], "tool-1");
+
+        let result = SessionEvent::tool_result_with_metrics(
+            "Bash".to_string(),
+            "hi\n".to_string(),
+            "tool-1".to_string(),
+            SessionToolStatus::Completed,
+            Some(0),
+            Some(OutputMetrics {
+                bytes: 3,
+                lines: 1,
+                tokens: 0,
+                stderr_bytes: 0,
+            }),
+            Some(vec![PipelineStage {
+                command: "echo".to_string(),
+                exit_code: Some(0),
+                output_bytes: 3,
+                skipped: false,
+            }]),
+            1_700_000_002,
+        );
+        let result_json = serde_json::to_value(&result).expect("tool result event serializes");
+        assert_eq!(result_json["tool_name"], "Bash");
+        assert_eq!(result_json["tool_output"], "hi\n");
+        assert_eq!(result_json["tool_execution_id"], "tool-1");
+        assert_eq!(result_json["output_metrics"]["bytes"], 3);
+        assert_eq!(result_json["pipeline_stages"][0]["command"], "echo");
+    }
+
+    #[test]
+    fn session_event_json_serializes_workspace_diff_and_fleet_payloads() {
+        let workspace = SessionEvent::Workspace(SessionWorkspaceEvent {
+            status: WorkspaceStatus::Ready,
+            mount_path: Some(b"/home/agent/agent-harbor".to_vec()),
+            working_copy_mode: Some(b"isolated".to_vec()),
+            provider: Some(b"vm".to_vec()),
+            error: None,
+            timestamp: 1_700_000_010,
+        });
+        let workspace_json = serde_json::to_value(&workspace).expect("workspace event serializes");
+        assert_eq!(workspace_json["mount_path"], "/home/agent/agent-harbor");
+        assert_eq!(workspace_json["working_copy_mode"], "isolated");
+        assert_eq!(workspace_json["provider"], "vm");
+
+        let diff = SessionEvent::diff(
+            "src/lib.rs".to_string(),
+            Some("tool-2".to_string()),
+            DiffTextFragments {
+                full_text: Some("old".to_string()),
+                head: None,
+                tail: None,
+            },
+            DiffTextFragments {
+                full_text: Some("new".to_string()),
+                head: None,
+                tail: None,
+            },
+            false,
+            Some("/api/v1/sessions/session-1/diff/src%2Flib.rs".to_string()),
+            1_700_000_011,
+        );
+        let diff_json = serde_json::to_value(&diff).expect("diff event serializes");
+        assert_eq!(diff_json["path"], "src/lib.rs");
+        assert_eq!(diff_json["tool_execution_id"], "tool-2");
+        assert_eq!(diff_json["oldText"], "old");
+        assert_eq!(diff_json["newText"], "new");
+        assert_eq!(
+            diff_json["fullDiffUrl"],
+            "/api/v1/sessions/session-1/diff/src%2Flib.rs"
+        );
+
+        let fence = SessionEvent::FleetFence(SessionFleetFenceEvent {
+            kind: b"fence_complete".to_vec(),
+            fence_id: b"fence-1".to_vec(),
+            hosts: vec![b"linux-a".to_vec(), b"linux-b".to_vec()],
+            duration_ms: Some(42),
+            message: Some(b"caught up".to_vec()),
+            timestamp: 1_700_000_012,
+        });
+        let fence_json = serde_json::to_value(&fence).expect("fleet fence event serializes");
+        assert_eq!(fence_json["kind"], "fence_complete");
+        assert_eq!(fence_json["fenceId"], "fence-1");
+        assert_eq!(fence_json["hosts"], json!(["linux-a", "linux-b"]));
+        assert_eq!(fence_json["message"], "caught up");
+    }
+
+    #[test]
+    fn session_event_json_deserializes_legacy_byte_array_payloads() {
+        let user: SessionEvent = serde_json::from_value(json!({
+            "type": "user_input",
+            "content": [104, 101, 108, 108, 111],
+            "input_type": [116, 101, 120, 116],
+            "user_id": [117, 115, 101, 114, 45, 49],
+            "user_name": [78, 97, 116, 105, 118, 101],
+            "timestamp": 1_700_000_020
+        }))
+        .expect("legacy user input byte arrays deserialize");
+        assert_eq!(
+            user,
+            SessionEvent::user_input(
+                "hello".to_string(),
+                "text",
+                Some("user-1".to_string()),
+                Some("Native".to_string()),
+                1_700_000_020
+            )
+        );
+
+        let tool: SessionEvent = serde_json::from_value(json!({
+            "type": "tool_use",
+            "tool_name": [66, 97, 115, 104],
+            "tool_args": {"command": "echo hi"},
+            "tool_execution_id": [116, 111, 111, 108, 45, 49],
+            "status": "started",
+            "timestamp": 1_700_000_021
+        }))
+        .expect("mixed legacy byte arrays and structured JSON deserialize");
+
+        let SessionEvent::ToolUse(tool) = tool else {
+            panic!("expected tool_use event");
+        };
+        assert_eq!(tool.tool_name, b"Bash");
+        assert_eq!(tool.tool_execution_id, b"tool-1");
+        let args: serde_json::Value =
+            serde_json::from_slice(&tool.tool_args).expect("tool args remain JSON bytes");
+        assert_eq!(args, json!({"command": "echo hi"}));
+
+        let fence: SessionEvent = serde_json::from_value(json!({
+            "type": "fleet_fence",
+            "kind": [102, 101, 110, 99, 101, 95, 115, 116, 97, 114, 116],
+            "fenceId": [102, 101, 110, 99, 101, 45, 49],
+            "hosts": [[108, 105, 110, 117, 120], [109, 97, 99, 111, 115]],
+            "timestamp": 1_700_000_022
+        }))
+        .expect("legacy nested host byte arrays deserialize");
+
+        let SessionEvent::FleetFence(fence) = fence else {
+            panic!("expected fleet_fence event");
+        };
+        assert_eq!(fence.kind, b"fence_start");
+        assert_eq!(fence.fence_id, b"fence-1");
+        assert_eq!(fence.hosts, vec![b"linux".to_vec(), b"macos".to_vec()]);
+    }
+
     /// Round-trip test for SubAgent event: serialize to JSON and deserialize back.
     #[test]
     fn sub_agent_event_roundtrip() {
@@ -6332,13 +6787,27 @@ mod tests {
 
         let json = serde_json::to_string(&event).expect("serialize");
         let deserialized: SessionEvent = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(event, deserialized);
+        let SessionEvent::SubAgent(deserialized_sub_agent) = &deserialized else {
+            panic!("expected sub-agent event");
+        };
+        assert_eq!(deserialized_sub_agent.sub_agent_id, b"sub-1");
+        assert_eq!(deserialized_sub_agent.parent_session_id, b"parent-1");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&deserialized_sub_agent.inner_event)
+                .expect("deserialized inner event JSON"),
+            serde_json::from_str::<serde_json::Value>(inner_json)
+                .expect("expected inner event JSON")
+        );
 
         // Verify the type tag
         let value: serde_json::Value = serde_json::from_str(&json).expect("parse JSON");
         assert_eq!(
             value.get("type").and_then(|v| v.as_str()),
             Some("sub_agent")
+        );
+        assert_eq!(
+            value.get("innerEvent").and_then(|v| v.get("type")).and_then(|v| v.as_str()),
+            Some("status")
         );
         assert_eq!(event.timestamp(), 1700000000000);
     }
@@ -6523,6 +6992,16 @@ mod tests {
 
         let json = serde_json::to_string(&event).expect("serialize");
         let deserialized: SessionEvent = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(event, deserialized);
+        let SessionEvent::SubAgent(deserialized_sub_agent) = &deserialized else {
+            panic!("expected sub-agent event");
+        };
+        assert_eq!(deserialized_sub_agent.sub_agent_id, b"sub-2");
+        assert_eq!(deserialized_sub_agent.parent_session_id, b"parent-2");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&deserialized_sub_agent.inner_event)
+                .expect("deserialized inner event JSON"),
+            serde_json::from_str::<serde_json::Value>(inner_json)
+                .expect("expected inner event JSON")
+        );
     }
 }

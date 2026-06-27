@@ -10,11 +10,9 @@
 //! that the SSZ union ordering reserves the trailing two discriminants
 //! for the fleet variants.
 //!
-//! Note: in line with the existing `SessionEvent` variants, all string
-//! fields are stored as `Vec<u8>` to keep the SSZ wire format compatible
-//! with ssz_derive. Consumers reconstruct the UTF-8 strings via the same
-//! `bytes_to_string` helper used for `ContextFiles` and `Workspace`
-//! events (see `crates/ah-acp-bridge/src/lib.rs`).
+//! Note: the Rust contract stores string fields as `Vec<u8>` to keep the
+//! SSZ wire format compatible with ssz_derive, while the REST JSON contract
+//! emits those fields as UTF-8 strings for UI and SSE consumers.
 //!
 //! Spec: `specs/Public/Multi-OS-Testing.md` §"REST API fleet specification"
 //! / "Control-plane events".
@@ -22,9 +20,13 @@
 use ah_rest_api_contract::SessionEvent;
 
 fn bytes_to_string(value: &serde_json::Value) -> String {
-    // Mirror `crates/ah-acp-bridge/src/lib.rs::bytes_to_string` but for the
-    // JSON encoding (array of byte values produced by serde for Vec<u8>).
-    let arr = value.as_array().expect("expected byte array");
+    if let Some(value) = value.as_str() {
+        return value.to_string();
+    }
+
+    // Older recordings encoded Vec<u8> as JSON byte arrays. Keep the helper
+    // permissive so these contract tests still document the compatibility path.
+    let arr = value.as_array().expect("expected string or byte array");
     let bytes: Vec<u8> = arr.iter().map(|v| v.as_u64().expect("byte") as u8).collect();
     String::from_utf8(bytes).expect("utf8")
 }
@@ -128,6 +130,10 @@ fn fleet_fence_event_carries_correlation_id_and_hosts() {
     assert_eq!(bytes_to_string(&json["fenceId"]), "f-42");
     let hosts = json["hosts"].as_array().expect("hosts array");
     assert_eq!(hosts.len(), 3);
+    assert_eq!(
+        hosts.iter().map(bytes_to_string).collect::<Vec<_>>(),
+        vec!["a", "b", "c"]
+    );
     assert_eq!(json["durationMs"], 500);
     assert_eq!(bytes_to_string(&json["message"]), "ok");
 }
