@@ -151,7 +151,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert_eq!(
         recipe.base.disk_gb,
-        Some(80),
+        Some(160),
         "Linux VM recipe must declare enough disk for Nix store and cargo target cache"
     );
     assert_eq!(recipe.recipe.output_image_pattern, "ah-{family}-{project}");

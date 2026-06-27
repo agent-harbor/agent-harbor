@@ -26,7 +26,7 @@ flavor = "nixos"
 ssh_user = "agent"
 cpus = 4
 memory_mb = 8192
-disk_gb = 80
+disk_gb = 160
 min_ah_version = "1.6.0"
 
 [[stage]]
