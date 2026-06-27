@@ -109,6 +109,11 @@ pub enum ServerCommands {
     /// process that uploads AHR frames to the host.
     #[command(name = "native-session-events", hide = true)]
     NativeSessionEvents(in_vm_local_services::NativeSessionEventsArgs),
+    /// SC33 — Internal helper: collect requested agent output files as JSON.
+    /// Invoked by the in-VM enrollment daemon through `drop-privs-exec` so
+    /// AgentFS/FUSE workspace reads happen as the same user that ran the agent.
+    #[command(name = "collect-output-files", hide = true)]
+    CollectOutputFiles(in_vm_local_services::CollectOutputFilesArgs),
     /// SC22 C2 — Install the unified Agent Harbor server as a macOS
     /// LaunchAgent (per-user) or LaunchDaemon (system-wide). Copies
     /// `com.agent-harbor.server.plist` into the matching launchd
@@ -127,6 +132,7 @@ impl ServerArgs {
             #[cfg(unix)]
             Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
             Some(ServerCommands::NativeSessionEvents(args)) => args.run().await,
+            Some(ServerCommands::CollectOutputFiles(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:

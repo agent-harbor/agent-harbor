@@ -137,6 +137,24 @@ impl NativeSessionEventsArgs {
     }
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct CollectOutputFilesArgs {
+    /// Agent workspace directory used as the base for relative output paths.
+    #[arg(long = "cwd")]
+    pub cwd: PathBuf,
+
+    /// Workspace-relative output file paths to collect.
+    #[arg(value_name = "REL_PATH", required = true, trailing_var_arg = true)]
+    pub paths: Vec<String>,
+}
+
+impl CollectOutputFilesArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let files = collect_agent_output_files(Some(&self.cwd), &self.paths).await;
+        crate::rest_cli::write_stdout_line(serde_json::to_string(&files)?)
+    }
+}
+
 /// Production `LocalServices` for the in-VM daemon.
 ///
 /// SC8 wires the host REST URL through here so the in-VM recorder can
@@ -1532,6 +1550,100 @@ async fn collect_agent_output_files(
     }
 
     output_files
+}
+
+fn output_file_errors(requested: &[String], message: impl Into<String>) -> Vec<AgentOutputFile> {
+    let message = message.into();
+    requested
+        .iter()
+        .map(|path| AgentOutputFile {
+            path: path.clone(),
+            content_base64: String::new(),
+            error: Some(message.clone()),
+        })
+        .collect()
+}
+
+fn collect_output_files_child_command(cwd: &Path, requested: &[String]) -> Vec<String> {
+    let mut command = vec![
+        locate_ah_binary().display().to_string(),
+        "server".to_string(),
+        "collect-output-files".to_string(),
+        "--cwd".to_string(),
+        cwd.display().to_string(),
+        "--".to_string(),
+    ];
+    command.extend(requested.iter().cloned());
+    command
+}
+
+fn collect_output_files_command_parts(
+    cwd: &Path,
+    requested: &[String],
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> (String, Vec<String>) {
+    let mut child_command = collect_output_files_child_command(cwd, requested);
+    if let Some(target) = drop_target {
+        return drop_privs_command_for(target, child_command);
+    }
+    let program = child_command.remove(0);
+    (program, child_command)
+}
+
+async fn collect_agent_output_files_via_command(
+    cwd: &Path,
+    requested: &[String],
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Vec<AgentOutputFile> {
+    let (program, args) = collect_output_files_command_parts(cwd, requested, drop_target);
+    let output = match tokio::process::Command::new(&program)
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        Err(err) => {
+            return output_file_errors(
+                requested,
+                format!("spawn collect-output-files helper '{program}': {err}"),
+            );
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return output_file_errors(
+            requested,
+            format!(
+                "collect-output-files helper exited with status {}: {}",
+                output.status,
+                stderr.trim()
+            ),
+        );
+    }
+    match serde_json::from_slice::<Vec<AgentOutputFile>>(&output.stdout) {
+        Ok(files) => files,
+        Err(err) => output_file_errors(
+            requested,
+            format!("decode collect-output-files helper JSON: {err}"),
+        ),
+    }
+}
+
+async fn collect_agent_output_files_for_agent(
+    cwd: Option<&Path>,
+    requested: &[String],
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Vec<AgentOutputFile> {
+    if requested.is_empty() {
+        return Vec::new();
+    }
+    if let (Some(cwd), Some(target)) = (cwd, drop_target) {
+        return collect_agent_output_files_via_command(cwd, requested, Some(target)).await;
+    }
+    collect_agent_output_files(cwd, requested).await
 }
 
 /// SC8: best-effort recordings directory inside the VM.
@@ -3990,8 +4102,12 @@ impl LocalServices for InVmLocalServices {
             agent_failure_stderr(&binary, exit_code, &output_buffer)
         };
 
-        let output_files =
-            collect_agent_output_files(cwd_override.as_deref(), request.output_files).await;
+        let output_files = collect_agent_output_files_for_agent(
+            cwd_override.as_deref(),
+            request.output_files,
+            drop_target.as_ref(),
+        )
+        .await;
         for file in &output_files {
             if let Some(error) = file.error.as_deref() {
                 warn!(
@@ -7407,8 +7523,15 @@ diff --git a/y b/y
                 ]),
             "inspection command should enter the agent account before touching the workspace: {args:?}"
         );
-        let child_separator =
-            args.iter().rposition(|arg| arg == "--").expect("drop-privs command separator");
+        let wrapper_start = args
+            .iter()
+            .position(|arg| arg == "drop-privs-exec")
+            .expect("drop-privs command present");
+        let child_separator = args[wrapper_start..]
+            .iter()
+            .position(|arg| arg == "--")
+            .map(|offset| wrapper_start + offset)
+            .expect("drop-privs command separator");
         assert_eq!(
             &args[child_separator + 1..],
             &[
@@ -7449,6 +7572,52 @@ diff --git a/y b/y
             "symlink escape should be rejected: {files:?}"
         );
         assert!(files[0].content_base64.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sc33_collect_output_files_drop_privs_command_keeps_cwd_in_child() {
+        let _log = create_test_log("sc33-collect-output-drop-privs-command");
+        let cwd = PathBuf::from("/home/agent/agent-harbor");
+        let home = PathBuf::from("/home/agent");
+        let (_program, args) = collect_output_files_command_parts(
+            &cwd,
+            &[
+                "target/ah-review/report.json".to_string(),
+                "target/ah-review/report.patch".to_string(),
+            ],
+            Some(&AgentPrivilegeWrapper::SudoDrop {
+                user: "agent".to_string(),
+                home: home.clone(),
+            }),
+        );
+
+        let wrapper_start = args
+            .iter()
+            .position(|arg| arg == "drop-privs-exec")
+            .expect("drop-privs command present");
+        let child_separator = args[wrapper_start..]
+            .iter()
+            .position(|arg| arg == "--")
+            .map(|offset| wrapper_start + offset)
+            .expect("drop-privs command separator");
+        assert!(
+            !args[wrapper_start..child_separator].iter().any(|arg| arg == "--cwd"),
+            "collector must not ask drop-privs-exec to chdir before dropping privileges: {args:?}"
+        );
+        assert_eq!(
+            &args[child_separator + 1..],
+            &[
+                locate_ah_binary().display().to_string(),
+                "server".to_string(),
+                "collect-output-files".to_string(),
+                "--cwd".to_string(),
+                cwd.display().to_string(),
+                "--".to_string(),
+                "target/ah-review/report.json".to_string(),
+                "target/ah-review/report.patch".to_string(),
+            ]
+        );
     }
 
     // =========================================================================
