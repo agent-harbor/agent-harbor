@@ -53,16 +53,21 @@ function createMockContainer(options: {
 }
 
 // Mock ResizeObserver
+const resizeObserverInstances: MockResizeObserver[] = [];
+
 class MockResizeObserver {
   callback: ResizeObserverCallback;
   observedElements: Element[] = [];
 
   constructor(callback: ResizeObserverCallback) {
     this.callback = callback;
+    resizeObserverInstances.push(this);
   }
 
   observe(element: Element) {
-    this.observedElements.push(element);
+    if (!this.observedElements.includes(element)) {
+      this.observedElements.push(element);
+    }
   }
 
   unobserve(element: Element) {
@@ -75,6 +80,7 @@ class MockResizeObserver {
 }
 
 beforeEach(() => {
+  resizeObserverInstances.length = 0;
   vi.stubGlobal('ResizeObserver', MockResizeObserver);
 });
 
@@ -325,6 +331,78 @@ describe('M13: useVirtualScroll Hook', () => {
 
       dispose();
     });
+  });
+
+  it('defers resize observer range updates to animation frame', async () => {
+    let queuedFrame: FrameRequestCallback | undefined;
+    const requestAnimationFrameMock = vi.fn((callback: FrameRequestCallback) => {
+      queuedFrame = callback;
+      return 42;
+    });
+    const cancelAnimationFrameMock = vi.fn();
+    vi.stubGlobal('requestAnimationFrame', requestAnimationFrameMock);
+    vi.stubGlobal('cancelAnimationFrame', cancelAnimationFrameMock);
+
+    let disposeRoot: (() => void) | undefined;
+    let virtualScroll: ReturnType<typeof useVirtualScroll> | undefined;
+    let element: HTMLElement | undefined;
+
+    createRoot(dispose => {
+      disposeRoot = dispose;
+      const [itemCount] = createSignal(10);
+
+      const mockContainer = createMockContainer({
+        scrollTop: 250,
+        clientHeight: 100,
+      });
+      const [containerRef] = createSignal<HTMLElement | undefined>(mockContainer);
+
+      virtualScroll = useVirtualScroll({
+        itemCount,
+        estimatedItemHeight: 100,
+        overscan: 0,
+        containerRef,
+      });
+
+      virtualScroll.updateVisibleRange();
+      expect(virtualScroll.visibleRange().start).toBe(2);
+
+      element = document.createElement('div');
+      Object.defineProperty(element, 'getBoundingClientRect', {
+        value: () => ({ height: 100 }),
+      });
+    });
+
+    await Promise.resolve();
+
+    try {
+      expect(virtualScroll).toBeDefined();
+      expect(element).toBeDefined();
+
+      virtualScroll!.registerItem(0, element!);
+
+      const [observer] = resizeObserverInstances;
+      if (!observer) {
+        throw new Error('expected ResizeObserver to be created');
+      }
+      expect(observer.observedElements).toContain(element);
+
+      const resizeEntry = {
+        target: element!,
+        contentRect: { height: 300 },
+      } as unknown as ResizeObserverEntry;
+      observer.callback([resizeEntry], observer as unknown as ResizeObserver);
+      observer.callback([resizeEntry], observer as unknown as ResizeObserver);
+
+      expect(requestAnimationFrameMock).toHaveBeenCalledTimes(1);
+      expect(virtualScroll!.visibleRange().start).toBe(2);
+
+      queuedFrame?.(100);
+      expect(virtualScroll!.visibleRange().start).toBe(0);
+      expect(cancelAnimationFrameMock).not.toHaveBeenCalled();
+    } finally {
+      disposeRoot?.();
+    }
   });
 });
 

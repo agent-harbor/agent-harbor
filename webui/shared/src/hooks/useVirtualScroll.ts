@@ -164,6 +164,7 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
 
   // ResizeObserver for tracking item height changes
   let resizeObserver: ResizeObserver | null = null;
+  let resizeFrame: number | null = null;
 
   /**
    * Get the height for an item (measured or estimated).
@@ -252,6 +253,23 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
     const rangeEnd = Math.min(count - 1, endIndex + overscan);
 
     setVisibleRange({ start: rangeStart, end: rangeEnd });
+  };
+
+  const scheduleVisibleRangeUpdate = () => {
+    if (resizeFrame !== null) return;
+
+    if (typeof requestAnimationFrame === 'function') {
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = null;
+        updateVisibleRange();
+      });
+      return;
+    }
+
+    resizeFrame = window.setTimeout(() => {
+      resizeFrame = null;
+      updateVisibleRange();
+    }, 0);
   };
 
   /**
@@ -351,7 +369,7 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
     }
 
     if (shouldUpdate) {
-      updateVisibleRange();
+      scheduleVisibleRangeUpdate();
     }
   };
 
@@ -385,6 +403,14 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
       if (resizeObserver) {
         resizeObserver.disconnect();
         resizeObserver = null;
+      }
+      if (resizeFrame !== null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(resizeFrame);
+        } else {
+          clearTimeout(resizeFrame);
+        }
+        resizeFrame = null;
       }
     });
   });
