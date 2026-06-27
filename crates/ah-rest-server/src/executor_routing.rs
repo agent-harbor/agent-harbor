@@ -122,9 +122,52 @@ pub trait ExecutorSessionRouter: Send + Sync {
         self.register_executor_route(route_session_id, executor_id, client).await;
     }
 
+    /// Register `route_session_id` as an alias for a canonical executor-side
+    /// session and bind the route to the tenant that owns it. Multi-tenant
+    /// call sites should prefer this over registering first and binding later
+    /// so the route is never observable without tenant ownership metadata.
+    async fn register_executor_route_alias_with_tenant(
+        &self,
+        route_session_id: &str,
+        executor_session_id: &str,
+        executor_id: &str,
+        tenant_id: &str,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
+        self.register_executor_route_alias(
+            route_session_id,
+            executor_session_id,
+            executor_id,
+            client,
+        )
+        .await;
+        self.bind_route_tenant(route_session_id, tenant_id).await;
+    }
+
     /// SC9: drop any registered route for `session_id`. Companion to
     /// [`register_executor_route`] — default no-op for the same reason.
     async fn forget_session_route(&self, _session_id: &str) {}
+
+    /// Drop a route only if it still points at `expected_executor_id`.
+    ///
+    /// This protects alias routes that can be rebound by a newer child
+    /// session: a stale child teardown must not delete the alias if another
+    /// live executor already owns it.
+    async fn forget_session_route_if_executor_matches(
+        &self,
+        session_id: &str,
+        expected_executor_id: &str,
+    ) -> bool {
+        match self.route_session(session_id).await {
+            Some(ExecutorRoute::Executor { executor_id, .. })
+                if executor_id == expected_executor_id =>
+            {
+                self.forget_session_route(session_id).await;
+                true
+            }
+            _ => false,
+        }
+    }
 
     /// Look up the tenant_id that owns the executor route for `id`.
     /// Returns `None` when the router does not track tenant bindings
@@ -422,6 +465,27 @@ impl StaticExecutorRouter {
         );
     }
 
+    /// Mark `route_session_id` as executor-resident while forwarding RPCs
+    /// with `executor_session_id`, recording the owning tenant atomically.
+    pub async fn set_executor_route_alias_with_tenant(
+        &self,
+        route_session_id: impl Into<String>,
+        executor_session_id: impl Into<String>,
+        executor_id: impl Into<String>,
+        tenant_id: impl Into<String>,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
+        self.routes.write().await.insert(
+            route_session_id.into(),
+            RouteEntry {
+                executor_id: Some(executor_id.into()),
+                executor_session_id: Some(executor_session_id.into()),
+                client: Some(client),
+                tenant_id: Some(tenant_id.into()),
+            },
+        );
+    }
+
     /// Mark `session_id` as executor-resident on `executor_id` with the
     /// tenant binding baked in. Multi-tenant call sites should prefer
     /// this over [`set_executor_route`] + a separate
@@ -434,15 +498,15 @@ impl StaticExecutorRouter {
         tenant_id: impl Into<String>,
         client: Arc<dyn ExecutorPullClient>,
     ) {
-        self.routes.write().await.insert(
-            session_id.into(),
-            RouteEntry {
-                executor_id: Some(executor_id.into()),
-                executor_session_id: None,
-                client: Some(client),
-                tenant_id: Some(tenant_id.into()),
-            },
-        );
+        let session_id = session_id.into();
+        self.set_executor_route_alias_with_tenant(
+            session_id.clone(),
+            session_id,
+            executor_id,
+            tenant_id,
+            client,
+        )
+        .await;
     }
 
     /// Explicitly mark `session_id` as server-resident.
@@ -481,6 +545,20 @@ impl StaticExecutorRouter {
             routes.remove(&victim);
         }
         count
+    }
+
+    pub async fn forget_session_route_if_executor_matches(
+        &self,
+        session_id: &str,
+        expected_executor_id: &str,
+    ) -> bool {
+        let mut routes = self.routes.write().await;
+        let should_remove = routes.get(session_id).and_then(|entry| entry.executor_id.as_deref())
+            == Some(expected_executor_id);
+        if should_remove {
+            routes.remove(session_id);
+        }
+        should_remove
     }
 }
 
@@ -532,8 +610,34 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
         .await;
     }
 
+    async fn register_executor_route_alias_with_tenant(
+        &self,
+        route_session_id: &str,
+        executor_session_id: &str,
+        executor_id: &str,
+        tenant_id: &str,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
+        self.set_executor_route_alias_with_tenant(
+            route_session_id.to_string(),
+            executor_session_id.to_string(),
+            executor_id.to_string(),
+            tenant_id.to_string(),
+            client,
+        )
+        .await;
+    }
+
     async fn forget_session_route(&self, session_id: &str) {
         self.routes.write().await.remove(session_id);
+    }
+
+    async fn forget_session_route_if_executor_matches(
+        &self,
+        session_id: &str,
+        expected_executor_id: &str,
+    ) -> bool {
+        Self::forget_session_route_if_executor_matches(self, session_id, expected_executor_id).await
     }
 
     async fn route_tenant_id(&self, id: &str) -> Option<String> {
@@ -869,5 +973,100 @@ mod tests {
         // A second call is a no-op (idempotent).
         let removed_again = router.forget_routes_for_executor("doomed-exec").await;
         assert_eq!(removed_again, 0);
+    }
+
+    #[tokio::test]
+    async fn alias_route_with_tenant_records_executor_session_and_tenant() {
+        let router = StaticExecutorRouter::new();
+        let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
+            diff: SessionDiffPayload {
+                session_id: "ignored".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "".into(),
+                stat: "".into(),
+                files_changed: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        });
+
+        router
+            .set_executor_route_alias_with_tenant(
+                "parent-session",
+                "vm-child-session",
+                "executor-1",
+                "tenant-a",
+                stub,
+            )
+            .await;
+
+        match router.route_session("parent-session").await {
+            Some(ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(executor_id, "executor-1");
+                assert_eq!(executor_session_id, "vm-child-session");
+            }
+            other => panic!("unexpected route: {other:?}"),
+        }
+        assert_eq!(
+            router.route_tenant_id("parent-session").await.as_deref(),
+            Some("tenant-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_forget_preserves_alias_rebound_to_new_executor() {
+        let router = StaticExecutorRouter::new();
+        let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
+            diff: SessionDiffPayload {
+                session_id: "ignored".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "".into(),
+                stat: "".into(),
+                files_changed: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        });
+
+        router
+            .set_executor_route_alias("parent-session", "vm-child-a", "executor-a", stub.clone())
+            .await;
+        router
+            .set_executor_route_alias("parent-session", "vm-child-b", "executor-b", stub)
+            .await;
+
+        assert!(
+            !router
+                .forget_session_route_if_executor_matches("parent-session", "executor-a")
+                .await,
+            "stale child teardown must not remove a rebound parent alias"
+        );
+        match router.route_session("parent-session").await {
+            Some(ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(executor_id, "executor-b");
+                assert_eq!(executor_session_id, "vm-child-b");
+            }
+            other => panic!("rebound alias corrupted: {other:?}"),
+        }
+
+        assert!(
+            router
+                .forget_session_route_if_executor_matches("parent-session", "executor-b")
+                .await,
+            "current owner teardown should remove the alias"
+        );
+        assert!(router.route_session("parent-session").await.is_none());
     }
 }

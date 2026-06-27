@@ -2184,6 +2184,11 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
                 ServerError::NotFound(format!("import '{}' not found", import_id))
             })?;
             state.imports_by_branch.remove(&imported.branch_id);
+            Self::remove_share_tokens_for_resource(
+                &mut state,
+                ShareScope::Branch,
+                &imported.branch_id,
+            );
             imported
         };
 
@@ -5545,6 +5550,95 @@ mod tests {
         assert!(
             matches!(err, ServerError::Forbidden(_)),
             "deleted branch share token should fail at the capability boundary, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn deleting_import_revokes_share_tokens_for_imported_branch() {
+        let service = AgentFsSnapshotService::new();
+        let import_root = tempfile::tempdir().expect("import tempdir");
+        let mount_path = import_root.path().join("mount");
+        fs::create_dir_all(&mount_path).expect("create import mount dir");
+        let import_id = "import-share-cleanup".to_string();
+        let branch_id = "imported-branch-share-cleanup".to_string();
+        let manifest = AgentFsManifestResponse {
+            version: 1,
+            source_kind: "branch".to_string(),
+            source_id: "source-branch".to_string(),
+            snapshot_id: "source-snapshot".to_string(),
+            algorithm: "b3".to_string(),
+            manifest_hash: "empty-manifest".to_string(),
+            entries: Vec::new(),
+            total_entries: 0,
+            next_cursor: None,
+        };
+        let runtime = Arc::new(
+            ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
+                import_id: import_id.clone(),
+                branch_id: branch_id.clone(),
+                source_base_url: Url::parse("https://agent-harbor.example/")
+                    .expect("source base URL"),
+                ahr_offline_source: false,
+                token: None,
+                source_host_id: None,
+                proxy_mode: None,
+                manifest,
+                cas: service.cas.clone(),
+            })
+            .expect("import runtime"),
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mount_session = ImportMountSession::MaterializedDirectory;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let mount_session = ImportMountSession;
+        let imported = ImportedBranch {
+            import_id: import_id.clone(),
+            branch_id: branch_id.clone(),
+            tenant_id: Some("tenant-a".to_string()),
+            mount_path: mount_path.clone(),
+            runtime,
+            _mount_session: mount_session,
+        };
+        let token = "imported-branch-share-token";
+        let token_hash = share_token_hash(token);
+        let token_id = share_token_id_from_hash(&token_hash);
+
+        {
+            let mut state = service.state.lock().expect("snapshot service state");
+            state.imports_by_branch.insert(branch_id.clone(), import_id.clone());
+            state.imports.insert(import_id.clone(), imported);
+            state.share_tokens_by_hash.insert(
+                token_hash.clone(),
+                ShareTokenRecord {
+                    scope: ShareScope::Branch,
+                    identifier: branch_id.clone(),
+                    tenant_id: Some("tenant-a".to_string()),
+                    expires_at_unix_ms: AgentFsSnapshotService::now_unix_ms() + 300_000,
+                    revoked: false,
+                },
+            );
+            state.share_token_hashes_by_id.insert(token_id.clone(), token_hash.clone());
+        }
+
+        service
+            .authorize_share_manifest(token, "branch", &branch_id)
+            .expect("injected share token should authorize before import deletion");
+        service.delete_import(&import_id, "tenant-a", false).expect("delete import");
+        let err = service
+            .authorize_share_manifest(token, "branch", &branch_id)
+            .expect_err("deleted import must revoke branch-scoped share token");
+        assert!(
+            matches!(err, ServerError::Forbidden(_)),
+            "deleted import share token should fail at the capability boundary, got {err:?}"
+        );
+        let state = service.state.lock().expect("snapshot service state");
+        assert!(
+            !state.share_tokens_by_hash.contains_key(&token_hash),
+            "delete_import must remove stale imported-branch token hashes"
+        );
+        assert!(
+            !state.share_token_hashes_by_id.contains_key(&token_id),
+            "delete_import must remove stale imported-branch token id index entries"
         );
     }
 

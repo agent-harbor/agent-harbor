@@ -581,7 +581,8 @@ pub async fn launch(
             // Dispatch `ExecuteAgent` over that connection and return
             // the captured stdout/stderr/exit_code synchronously.
             let response =
-                dispatch_execute_agent(&state, &vm_id, &session_id, &req, &minted.jti).await;
+                dispatch_execute_agent(&state, &vm_id, &session_id, &tenant_id, &req, &minted.jti)
+                    .await;
             record_vm_session_response(
                 &state,
                 &req,
@@ -680,7 +681,8 @@ pub(crate) async fn teardown_active_vm_session_launch(
     reason: &str,
 ) -> Result<bool, String> {
     let spec = state.active_vm_session_launches.lock().await.remove(session_id);
-    forget_executor_session_route(state, session_id, reason).await;
+    let expected_executor_id = spec.as_ref().map(|spec| spec.vm_name.clone());
+    forget_executor_session_route(state, session_id, expected_executor_id.as_deref(), reason).await;
     let Some(spec) = spec else {
         return Ok(false);
     };
@@ -690,7 +692,12 @@ pub(crate) async fn teardown_active_vm_session_launch(
     Ok(true)
 }
 
-async fn forget_executor_session_route(state: &AppState, session_id: &str, reason: &str) {
+async fn forget_executor_session_route(
+    state: &AppState,
+    session_id: &str,
+    expected_executor_id: Option<&str>,
+    reason: &str,
+) {
     if let Some(router) = state.executor_session_router.as_ref() {
         let mut route_session_ids = vec![session_id.to_string()];
         match state.session_store.get_session(session_id).await {
@@ -711,10 +718,22 @@ async fn forget_executor_session_route(state: &AppState, session_id: &str, reaso
         }
 
         for route_session_id in route_session_ids {
-            router.forget_session_route(&route_session_id).await;
+            let removed = if let Some(expected_executor_id) = expected_executor_id {
+                router
+                    .forget_session_route_if_executor_matches(
+                        &route_session_id,
+                        expected_executor_id,
+                    )
+                    .await
+            } else {
+                router.forget_session_route(&route_session_id).await;
+                true
+            };
             tracing::debug!(
                 session_id = %route_session_id,
                 launch_session_id = %session_id,
+                expected_executor_id,
+                removed,
                 reason,
                 "forgot executor session route during VM session launch teardown"
             );
@@ -983,6 +1002,7 @@ async fn register_executor_session_routes(
     state: &AppState,
     vm_id: &str,
     session_id: &str,
+    tenant_id: &str,
     req: &VmSessionLaunchRequest,
     client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient>,
 ) {
@@ -992,12 +1012,19 @@ async fn register_executor_session_routes(
 
     for route_session_id in executor_route_session_ids_for_request(session_id, req) {
         router
-            .register_executor_route_alias(&route_session_id, session_id, vm_id, client.clone())
+            .register_executor_route_alias_with_tenant(
+                &route_session_id,
+                session_id,
+                vm_id,
+                tenant_id,
+                client.clone(),
+            )
             .await;
         debug!(
             vm_id = %vm_id,
             session_id = %route_session_id,
             launch_session_id = %session_id,
+            tenant_id,
             "SC9: registered session in executor router for pull-RPC dispatch"
         );
     }
@@ -1246,6 +1273,7 @@ async fn dispatch_execute_agent(
     state: &AppState,
     vm_id: &str,
     session_id: &str,
+    tenant_id: &str,
     req: &VmSessionLaunchRequest,
     bootstrap_jti: &str,
 ) -> VmSessionLaunchResponse {
@@ -1282,7 +1310,7 @@ async fn dispatch_execute_agent(
     // `503 executor_unreachable` envelope via the presence check.
     let client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient> =
         std::sync::Arc::new(crate::executor_routing::QuicPullClient::new(conn.clone()));
-    register_executor_session_routes(state, vm_id, session_id, req, client).await;
+    register_executor_session_routes(state, vm_id, session_id, tenant_id, req, client).await;
 
     let rpc_request = execute_agent_request_for_launch(req, session_id);
 
@@ -1545,16 +1573,12 @@ mod tests {
         let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
             Arc::new(RouteCleanupStubClient);
         let session_id = "vm-session-terminal-route-cleanup";
-        let executor_id = "executor-terminal-route-cleanup";
+        let executor_id = "vm-terminal-route-cleanup";
         router.set_executor_route(session_id, executor_id, client).await;
         state.executor_session_router =
             Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
-        remember_active_vm_session_launch(
-            &state,
-            session_id,
-            sample_launch_spec("vm-terminal-route-cleanup"),
-        )
-        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
 
         assert!(
             router.route_session(session_id).await.is_some(),
@@ -1593,6 +1617,7 @@ mod tests {
             &state,
             "executor-parent-alias",
             "vm-launch-session",
+            DEFAULT_TENANT_ID,
             &request,
             client,
         )
@@ -1605,6 +1630,16 @@ mod tests {
         assert!(
             router.route_session("parent-recording-session").await.is_some(),
             "the parent AHR recording session must route to the same live executor"
+        );
+        assert_eq!(
+            router.route_tenant_id("vm-launch-session").await.as_deref(),
+            Some(DEFAULT_TENANT_ID),
+            "the child route must be bound to the authenticated tenant"
+        );
+        assert_eq!(
+            router.route_tenant_id("parent-recording-session").await.as_deref(),
+            Some(DEFAULT_TENANT_ID),
+            "the parent alias must be bound to the authenticated tenant"
         );
     }
 
@@ -1626,7 +1661,7 @@ mod tests {
             Arc::new(RouteCleanupStubClient);
         let session_id = "vm-session-terminal-alias-cleanup";
         let parent_session_id = "parent-recording-terminal-alias-cleanup";
-        let executor_id = "executor-terminal-alias-cleanup";
+        let executor_id = "vm-terminal-alias-cleanup";
         router.set_executor_route(session_id, executor_id, client.clone()).await;
         router.set_executor_route(parent_session_id, executor_id, client).await;
         state.executor_session_router =
@@ -1647,12 +1682,8 @@ mod tests {
             ),
         )
         .await;
-        remember_active_vm_session_launch(
-            &state,
-            session_id,
-            sample_launch_spec("vm-terminal-alias-cleanup"),
-        )
-        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
 
         assert!(
             router.route_session(session_id).await.is_some(),
@@ -1677,6 +1708,83 @@ mod tests {
             router.route_session(parent_session_id).await.is_none(),
             "terminal launch teardown must forget the parent route alias"
         );
+    }
+
+    #[tokio::test]
+    async fn teardown_active_vm_session_launch_preserves_rebound_parent_alias() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        state.vm_session_launcher =
+            crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        let old_session_id = "vm-session-old-child";
+        let old_executor_id = "vm-old-executor";
+        let new_session_id = "vm-session-new-child";
+        let new_executor_id = "vm-new-executor";
+        let parent_session_id = "parent-recording-rebound-alias";
+
+        router.set_executor_route(old_session_id, old_executor_id, client.clone()).await;
+        router
+            .set_executor_route_alias(parent_session_id, new_session_id, new_executor_id, client)
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let mut request = sample_request(Some("review focus"));
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            old_session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(
+            &state,
+            old_session_id,
+            sample_launch_spec(old_executor_id),
+        )
+        .await;
+
+        let tore_down = teardown_active_vm_session_launch(
+            &state,
+            old_session_id,
+            "terminal VM session response",
+        )
+        .await
+        .expect("teardown should succeed");
+
+        assert!(tore_down, "old launch spec should be torn down");
+        assert!(
+            router.route_session(old_session_id).await.is_none(),
+            "old child route should be removed"
+        );
+        match router.route_session(parent_session_id).await {
+            Some(crate::executor_routing::ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(executor_id, new_executor_id);
+                assert_eq!(executor_session_id, new_session_id);
+            }
+            other => panic!("rebound parent alias should survive old child teardown: {other:?}"),
+        }
     }
 
     #[test]
