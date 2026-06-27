@@ -190,6 +190,204 @@ impl RemoteSession {
         &self.daemon_sha256
     }
 
+    /// Path of the SSH ControlMaster control socket, if a master is active.
+    ///
+    /// Exposed for transport-level introspection (and so resilience tests can
+    /// drive `ssh -O exit` against the real master to simulate a transient drop).
+    pub async fn control_master_socket_path(&self) -> Option<PathBuf> {
+        self.executor.control_master_socket_path().await
+    }
+
+    /// The `RemoteHost` this session is connected to.
+    pub fn host(&self) -> &RemoteHost {
+        &self.host
+    }
+
+    /// Whether the underlying SSH ControlMaster is currently healthy.
+    ///
+    /// Probes the actual transport with `ssh -O check` (not just our internal
+    /// bookkeeping). The forwards ride this master, so once it reports unhealthy
+    /// the forwarded sockets are dead until [`ensure_connected`](Self::ensure_connected)
+    /// re-establishes them.
+    pub async fn is_connected(&self) -> bool {
+        self.executor.control_master_healthy().await
+    }
+
+    /// Bounded auto-reconnect on a transient SSH drop (M7, §9).
+    ///
+    /// If the ControlMaster is still healthy this is a cheap no-op. Otherwise it
+    /// attempts, up to `ssh_config.retry.max_attempts` times with the configured
+    /// backoff, to:
+    ///
+    /// 1. re-establish the ControlMaster
+    ///    ([`reconnect_control_master`](ah_remote_exec::SshRemoteExecutor::reconnect_control_master)),
+    /// 2. confirm the remote daemon process is still alive (a *daemon* crash, as
+    ///    opposed to a transient transport blip, is **not** recoverable by
+    ///    reconnecting the transport — there is nothing on the far end to forward
+    ///    to), and
+    /// 3. tear down and re-open both `StreamLocalForward`s over the fresh master,
+    ///    so the *same* local socket paths keep working for the caller.
+    ///
+    /// On success the session is usable again at the unchanged
+    /// [`local_fs_socket`](Self::local_fs_socket) /
+    /// [`local_command_exec_socket`](Self::local_command_exec_socket) paths. On an
+    /// **unrecoverable** drop — the host stays unreachable after every attempt, or
+    /// the remote daemon is gone — it returns a clean, truthful error (never a
+    /// hang and never a misleading `Ok`).
+    ///
+    /// This distinguishes *transient* from *unrecoverable*: a transient drop is
+    /// one where re-establishing the SSH master succeeds and the daemon PID is
+    /// still alive; anything else (master never comes back within the retry
+    /// budget, or the daemon PID is dead) is unrecoverable and reported as such.
+    pub async fn ensure_connected(&mut self) -> Result<()> {
+        if self.closed {
+            return Err(ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
+                "remote session is closed; cannot reconnect"
+            )));
+        }
+
+        // Fast path: master still healthy and forwards still bound.
+        if self.executor.control_master_healthy().await && self.forwards_alive() {
+            return Ok(());
+        }
+
+        let max_attempts = self.ssh_config.retry.max_attempts.max(1);
+        let mut last_err: Option<ah_remote_exec::RemoteExecError> = None;
+
+        for attempt in 1..=max_attempts {
+            if attempt > 1 {
+                let backoff = self.ssh_config.retry.delay_for_attempt(attempt);
+                debug!(attempt, ?backoff, "auto-reconnect backoff");
+                tokio::time::sleep(backoff).await;
+            }
+
+            // 1. Re-establish the SSH ControlMaster. A failure here is the
+            //    genuine transport error (host unreachable) — record it and retry.
+            if let Err(e) = self.executor.reconnect_control_master().await {
+                warn!(attempt, error = %e, "control master reconnect attempt failed");
+                last_err = Some(e);
+                continue;
+            }
+
+            // 2. A recovered transport is useless if the daemon itself died: that
+            //    is an *unrecoverable* failure, not a transient blip. Surface it
+            //    truthfully instead of re-opening forwards onto a dead socket.
+            match self.daemon_alive().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
+                        "remote daemon (pid {}) is no longer running after the SSH drop; \
+                         the session cannot be recovered by reconnecting the transport",
+                        self.daemon_pid
+                    )));
+                }
+                Err(e) => {
+                    // Could not even ask the remote — treat as a transient
+                    // transport failure and retry.
+                    warn!(attempt, error = %e, "could not probe remote daemon liveness");
+                    last_err = Some(e);
+                    continue;
+                }
+            }
+
+            // 3. Re-open the forwards over the fresh master.
+            match self.reopen_forwards().await {
+                Ok(()) => {
+                    info!(
+                        attempt,
+                        "remote session reconnected after transient SSH drop"
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!(attempt, error = %e, "re-opening forwards after reconnect failed");
+                    last_err = Some(e);
+                    continue;
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
+                "remote session could not be re-established within {} attempt(s); \
+                 the SSH drop is unrecoverable",
+                max_attempts
+            ))
+        }))
+    }
+
+    /// Are both forwarded local sockets still present on disk? The `ssh -N -L`
+    /// processes remove (or stop binding) their local socket when the master
+    /// dies, so a missing socket is a cheap liveness hint.
+    fn forwards_alive(&self) -> bool {
+        self.fs_forward.as_ref().is_some_and(|f| f.local_socket().exists())
+            && self.command_exec_forward.as_ref().is_some_and(|f| f.local_socket().exists())
+    }
+
+    /// Probe whether the remote daemon process is still running.
+    async fn daemon_alive(&self) -> Result<bool> {
+        let out = self
+            .executor
+            .exec(
+                &format!(
+                    "kill -0 {} 2>/dev/null && echo alive || echo dead",
+                    self.daemon_pid
+                ),
+                Duration::from_secs(15),
+            )
+            .await?;
+        Ok(out.stdout_trimmed() == "alive")
+    }
+
+    /// Tear down and re-open both `StreamLocalForward`s over the current
+    /// ControlMaster, reusing the same local socket paths so the caller's
+    /// connection targets are unchanged across a reconnect.
+    async fn reopen_forwards(&mut self) -> Result<()> {
+        let control_path = self.executor.control_master_socket_path().await.ok_or_else(|| {
+            ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
+                "ControlMaster socket path unavailable after reconnect"
+            ))
+        })?;
+
+        let dir = self.local_socket_dir.as_ref().ok_or_else(|| {
+            ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
+                "local socket dir missing; cannot re-open forwards"
+            ))
+        })?;
+        let local_fs = dir.path().join("fs.sock");
+        let local_cmd = dir.path().join("command-exec.sock");
+
+        // Drop the stale forwards first (kills the dead `ssh -L` children and
+        // removes the orphaned local sockets so OpenSSH can re-bind).
+        if let Some(mut fwd) = self.fs_forward.take() {
+            fwd.close().await;
+        }
+        if let Some(mut fwd) = self.command_exec_forward.take() {
+            fwd.close().await;
+        }
+
+        let fs_forward = StreamLocalForward::open(
+            &self.host,
+            &self.ssh_config,
+            &control_path,
+            &local_fs,
+            &self.remote_fs_socket,
+        )
+        .await?;
+        let command_exec_forward = StreamLocalForward::open(
+            &self.host,
+            &self.ssh_config,
+            &control_path,
+            &local_cmd,
+            &self.remote_command_exec_socket,
+        )
+        .await?;
+
+        self.fs_forward = Some(fs_forward);
+        self.command_exec_forward = Some(command_exec_forward);
+        Ok(())
+    }
+
     /// Local AF_UNIX socket forwarding to the remote FS service.
     pub fn local_fs_socket(&self) -> &std::path::Path {
         self.fs_forward.as_ref().expect("session open").local_socket()
@@ -275,7 +473,6 @@ impl RemoteSession {
         }
 
         info!(host = %self.host.connection_string(), "remote session closed");
-        let _ = &self.ssh_config; // retained for potential reconnect (M7).
         Ok(())
     }
 }

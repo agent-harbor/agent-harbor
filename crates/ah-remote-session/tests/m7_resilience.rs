@@ -13,6 +13,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentfs_client::{AgentFsClient, ClientConfig};
 use ah_recorder::command_exec::{SpawnAck, SpawnRequest};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
@@ -50,6 +51,183 @@ fn require_daemon() -> PathBuf {
         }
     }
     panic!("ah-remote-session-daemon binary not found; set AH_REMOTE_SESSION_DAEMON_BIN");
+}
+
+/// Complete an AgentFS handshake through the forwarded local FS socket. Returns
+/// `Ok` iff bytes travel local-socket → ssh forward → remote daemon and back,
+/// which is the end-to-end proof that the session is actually usable.
+fn fs_handshake_ok(local_fs: &std::path::Path) -> bool {
+    let Ok(cfg) = ClientConfig::builder("m7-reconnect-test-shim", "0")
+        .feature("remote")
+        .read_timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return false;
+    };
+    match AgentFsClient::connect(local_fs, &cfg) {
+        Ok(client) => {
+            let ack = String::from_utf8_lossy(client.handshake_ack()).to_string();
+            ack.starts_with("OK")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Simulate a *transient* SSH drop by sending `ssh -O exit` to the live
+/// ControlMaster — exactly what the spec's §9 "SSH drop mid-session" describes:
+/// the multiplexed master goes away and every forward riding it dies, but the
+/// remote daemon and host are untouched.
+async fn drop_control_master(control_path: &std::path::Path, conn: &str) {
+    let _ = tokio::process::Command::new("ssh")
+        .args([
+            "-o",
+            &format!("ControlPath={}", control_path.display()),
+            "-O",
+            "exit",
+            conn,
+        ])
+        .output()
+        .await;
+}
+
+/// A brief SSH interruption is recovered without aborting the session; an
+/// unrecoverable drop ends with a truthful error (SSH-Remote-Sessions §9, M7).
+///
+/// Phase 1 (transient → recovered): open a real session over `ssh localhost`,
+/// confirm the forwarded FS socket completes a handshake, then `ssh -O exit` the
+/// ControlMaster (a real, in-band transport drop). The session's
+/// `ensure_connected()` re-establishes the master + re-opens the forwards over
+/// the *same* local socket paths, and the handshake works again.
+///
+/// Phase 2 (unrecoverable → truthful error): kill the remote daemon, drop the
+/// master again, and assert `ensure_connected()` returns an `Err` naming the
+/// dead daemon — not a hang and not a misleading `Ok`.
+///
+/// @tag ah-remote-session ssh-remote-sessions m7 loopback layer2 reconnect
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_session_survives_transient_disconnect() {
+    use_short_socket_tmpdir();
+    let sshd = LocalSshd::start().expect("local sshd fixture");
+    let daemon = require_daemon();
+
+    let mut session = RemoteSession::open(RemoteSessionConfig {
+        host: sshd.remote_host(),
+        ssh_config: sshd.ssh_config(),
+        daemon_binary: daemon,
+        idle_timeout_secs: None,
+    })
+    .await
+    .expect("open remote session");
+
+    let local_fs = session.local_fs_socket().to_path_buf();
+    let conn = session.host().connection_string();
+    let daemon_pid = session.daemon_pid();
+
+    // The session works to begin with.
+    assert!(
+        session.is_connected().await,
+        "control master healthy right after open"
+    );
+    assert!(
+        fs_handshake_ok(&local_fs),
+        "handshake should succeed on a freshly opened session"
+    );
+
+    // --- Phase 1: transient drop, then recover. ---
+    let control_path =
+        session.control_master_socket_path().await.expect("control master socket path");
+    drop_control_master(&control_path, &conn).await;
+
+    // The master is now genuinely gone (real `ssh -O check` reports unhealthy).
+    let mut became_unhealthy = false;
+    for _ in 0..40 {
+        if !session.is_connected().await {
+            became_unhealthy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        became_unhealthy,
+        "after `ssh -O exit` the control master must report unhealthy"
+    );
+
+    // Bounded auto-reconnect re-establishes the transport and the forwards.
+    session.ensure_connected().await.expect("transient drop must be recovered");
+
+    assert!(
+        session.is_connected().await,
+        "control master healthy again after ensure_connected"
+    );
+    // The SAME local socket path works again end-to-end.
+    let local_fs_after = session.local_fs_socket().to_path_buf();
+    assert_eq!(
+        local_fs, local_fs_after,
+        "reconnect must reuse the same local socket path"
+    );
+    assert!(
+        fs_handshake_ok(&local_fs_after),
+        "handshake should succeed again after a recovered transient drop"
+    );
+
+    // --- Phase 2: unrecoverable drop (daemon gone) → truthful error. ---
+    // A separate probe executor that does not depend on the session's master.
+    let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
+        .await
+        .expect("probe executor");
+    probe
+        .exec(
+            &format!("kill -KILL {daemon_pid} 2>/dev/null || true"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("kill remote daemon");
+    // Confirm it is actually dead before we test recovery.
+    let mut daemon_dead = false;
+    for _ in 0..40 {
+        let out = probe
+            .exec(
+                &format!("kill -0 {daemon_pid} 2>/dev/null && echo alive || echo dead"),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        if out.stdout_trimmed() == "dead" {
+            daemon_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(daemon_dead, "remote daemon should be dead before phase 2");
+
+    // Drop the master again so ensure_connected actually attempts a reconnect.
+    let control_path2 = session
+        .control_master_socket_path()
+        .await
+        .expect("control master socket path (phase 2)");
+    drop_control_master(&control_path2, &conn).await;
+    for _ in 0..40 {
+        if !session.is_connected().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The transport may come back, but the daemon is gone: this is unrecoverable
+    // and must surface a truthful error rather than a misleading success.
+    let err = session
+        .ensure_connected()
+        .await
+        .expect_err("an unrecoverable drop (daemon gone) must return an error");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("daemon") && (msg.contains("no longer running") || msg.contains("recover")),
+        "error must truthfully name the dead daemon; got: {err}"
+    );
+
+    // Best-effort teardown (the daemon is already gone).
+    let _ = session.close().await;
 }
 
 /// Killing the local task (here: dropping the command's forwarded connection

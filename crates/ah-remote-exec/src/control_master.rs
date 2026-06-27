@@ -402,6 +402,41 @@ impl ControlMaster {
         self.is_active
     }
 
+    /// Force-restart the master connection unconditionally.
+    ///
+    /// Unlike [`start`](Self::start) (which is a no-op when `is_active` is
+    /// already set), this is used by the auto-reconnect path (SSH-Remote-Sessions
+    /// M7, §9): after a transient drop the OS-level master may be gone while our
+    /// internal `is_active` flag still reads `true` (e.g. the peer ran
+    /// `ssh -O exit`). We send a best-effort `-O exit` to clear any half-dead
+    /// master, remove a stale socket, reset our flag, then [`start`](Self::start)
+    /// a fresh master. Errors from the teardown leg are ignored; only the
+    /// re-establish leg can fail, and its error is truthful (it is the real
+    /// reason the host is unreachable).
+    pub async fn reconnect(&mut self) -> Result<()> {
+        // Best-effort teardown of any half-dead master so a fresh `-M` start
+        // does not collide with a stale socket.
+        let mut exit_cmd = Command::new(ssh_binary());
+        exit_cmd.kill_on_drop(true);
+        exit_cmd.args([
+            "-o",
+            &format!("ControlPath={}", self.socket_path.display()),
+            "-O",
+            "exit",
+            self.host.connection_string().as_str(),
+        ]);
+        exit_cmd.stdout(Stdio::null());
+        exit_cmd.stderr(Stdio::null());
+        let _ = exit_cmd.output().await;
+        if self.socket_path.exists() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+
+        // Reset the flag so `start()` actually re-establishes.
+        self.is_active = false;
+        self.start().await
+    }
+
     /// Get the host configuration.
     pub fn host(&self) -> &RemoteHost {
         &self.host

@@ -680,6 +680,40 @@ impl SshRemoteExecutor {
         }
     }
 
+    /// Probe the *actual* health of the ControlMaster with `ssh -O check`.
+    ///
+    /// Unlike [`is_control_master_active`](Self::is_control_master_active) — which
+    /// only reflects our internal bookkeeping flag — this sends a real check over
+    /// the control socket, so it returns `false` once the OS-level master has gone
+    /// away (peer ran `ssh -O exit`, the link dropped, the daemon host rebooted,
+    /// …). It is the predicate the auto-reconnect path keys off (M7, §9). Returns
+    /// `false` when no ControlMaster is configured.
+    pub async fn control_master_healthy(&self) -> bool {
+        if let Some(cm) = &self.control_master {
+            let cm_guard = cm.lock().await;
+            cm_guard.check_connection().await.unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    /// Force-reconnect the ControlMaster after a transient drop.
+    ///
+    /// Tears down any half-dead master and establishes a fresh one (see
+    /// [`ControlMaster::reconnect`](crate::control_master::ControlMaster::reconnect)).
+    /// The error returned on failure is the genuine SSH-level reason the host is
+    /// unreachable, so an *unrecoverable* drop surfaces a truthful error rather
+    /// than a misleading success. Retry/backoff around this call is the caller's
+    /// responsibility (it uses [`SshConfig::retry`](crate::SshConfig)).
+    pub async fn reconnect_control_master(&self) -> Result<()> {
+        if let Some(cm) = &self.control_master {
+            let mut cm_guard = cm.lock().await;
+            cm_guard.reconnect().await
+        } else {
+            Ok(())
+        }
+    }
+
     /// Get the ControlMaster socket path if active.
     pub async fn control_master_socket_path(&self) -> Option<std::path::PathBuf> {
         if let Some(cm) = &self.control_master {
