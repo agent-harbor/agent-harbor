@@ -688,11 +688,11 @@
     - test_name: placement_prefers_cached_starting_point
       description: given two eligible substrates, the one with the repo's starting-point snapshot cached is chosen.
       status: passing
-      impl: placement_prefers_cached_starting_point in crates/ah-cli/tests/placement_prewarm_m7.rs (drives the real PlacementPolicy in crates/ah-cli/src/agent/placement.rs)
+      impl: AUTHORITATIVE (real production path) — placement_reaches_durable_lease_through_launcher in crates/ah-cli/tests/placement_prewarm_m7.rs drives placement through the production launcher/daemon path now that placement is wired into the daemon (the chosen substrate reaches a durable lease through the launcher, not just the library). Secondary (library): placement_prefers_cached_starting_point in crates/ah-cli/tests/placement_prewarm_m7.rs drives the real PlacementPolicy in crates/ah-cli/src/agent/placement.rs directly.
     - test_name: prewarm_before_scheduled_task_fires
       description: capacity is warmed ahead of a scheduled task's fire time (mock clock).
       status: passing
-      impl: prewarm_before_scheduled_task_fires in crates/ah-cli/tests/placement_prewarm_m7.rs (drives the real PreWarmer in crates/ah-cli/src/agent/prewarm.rs against a StubClock + real ScheduledTasksStore)
+      impl: AUTHORITATIVE (real production path) — prewarm_loop_spawn_warms_before_fire in crates/ah-cli/tests/placement_prewarm_m7.rs drives pre-warm through the production daemon pre-warm loop now that pre-warm is wired into the daemon (capacity is warmed before the scheduled task's fire time via the spawned loop, not just the library). Secondary (library): prewarm_before_scheduled_task_fires in crates/ah-cli/tests/placement_prewarm_m7.rs drives the real PreWarmer in crates/ah-cli/src/agent/prewarm.rs directly against a StubClock + real ScheduledTasksStore.
 
 ** M8: Production database HA + fault-injection release gates
    :PROPERTIES:
@@ -822,7 +822,7 @@
     - test_name: admission_control_sheds_before_db_exhaustion
       description: under synthetic overload the control plane sheds/queues new work before the primary's connection budget is exhausted; existing sessions and cost-reducing ops keep working.
       status: passing
-      impl: admission_control_sheds_before_db_exhaustion in crates/ah-cli/tests/durable_execution_m8.rs
+      impl: AUTHORITATIVE (real handler path) — launch_is_shed_under_admission_saturation_but_stop_still_proceeds in crates/ah-rest-server/tests/vm_session_launch.rs drives the actual launch() handler under admission saturation and asserts the launcher is NEVER invoked while a stop still proceeds (admission shed at the real request entry point, not just the gate). Secondary (gate in isolation): admission_control_sheds_before_db_exhaustion in crates/ah-cli/tests/durable_execution_m8.rs drives gate.admit() directly.
     - test_name: weighted_fair_dispatch_no_org_starvation
       description: a high-volume org flooding the operations/commands queues does not starve other orgs; weighted-fair dispatch + age-based anti-starvation keep every org progressing.
       status: passing
@@ -876,7 +876,7 @@
     - test_name: read_routing_strong_reads_go_to_primary
       description: the read-routing policy (M8d) pins strong reads (authz/membership/shard-ownership/lease/operation state, read-after-write) to the writer/primary and never a replica; stale-tolerant history reads may use a configured replica reader, falling back to the primary when none is configured. Each store declares its required consistency via RoutedReads.
       status: passing
-      impl: read_routing_strong_reads_go_to_primary in crates/ah-cli/tests/durable_execution_m8d.rs (ReadConsistency/RoutedReads + Database::reader_pool/store_pool in crates/ah-local-db/src/connection.rs)
+      impl: read_routing_strong_reads_go_to_primary in crates/ah-cli/tests/durable_execution_m8d.rs (ReadConsistency/RoutedReads + Database::reader_pool/store_pool in crates/ah-local-db/src/connection.rs). ACTIVATION NOTE: the RoutedReads/reader_pool/store_pool mechanism is COMPLETE and type-safe but currently has no production caller, so it ACTIVATES only when a read replica is configured. In the current single-primary deployment all reads go to the primary, and the strong-reads-never-on-a-replica invariant holds trivially because no replica is attached; the routing only begins to diverge once a replica reader is configured.
     - test_name: transient_health_checkpointed_not_per_heartbeat
       description: executor heartbeats live in gateway memory and never synchronously hit the OLTP primary (M8d); a burst of N heartbeats produces ZERO OLTP writes and only the periodic checkpoint persists the minimum durable state (one write per live executor per tick, not per beat).
       status: passing
