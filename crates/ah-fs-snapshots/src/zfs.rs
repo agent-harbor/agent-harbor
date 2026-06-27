@@ -697,6 +697,120 @@ fn parse_zfs_mounts_from_output(output: &str) -> HashMap<String, String> {
     mounts
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ZfsCleanupAction {
+    Unmount(String),
+    RemoveDirectory(PathBuf),
+    Delete(String),
+}
+
+trait ZfsCleanupExecutor {
+    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction);
+}
+
+impl ZfsCleanupExecutor for DaemonClient {
+    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) {
+        match action {
+            ZfsCleanupAction::Unmount(dataset) => {
+                let _ = self.unmount_zfs(dataset);
+            }
+            ZfsCleanupAction::RemoveDirectory(path) => {
+                let _ = std::fs::remove_dir_all(path);
+            }
+            ZfsCleanupAction::Delete(target) => {
+                let _ = self.delete_zfs(target);
+            }
+        }
+    }
+}
+
+fn zfs_clone_cleanup_actions(clone: &str) -> Vec<ZfsCleanupAction> {
+    let mut actions = vec![ZfsCleanupAction::Unmount(clone.to_string())];
+    if ZfsProvider::zfs_clone_suffix(clone).is_some() {
+        actions.push(ZfsCleanupAction::RemoveDirectory(
+            ZfsProvider::temporary_clone_mountpoint(clone),
+        ));
+    }
+    actions.push(ZfsCleanupAction::Delete(clone.to_string()));
+    actions
+}
+
+fn zfs_partial_cleanup_plan(
+    snapshot_to_delete: Option<&str>,
+    clone_to_delete: Option<&str>,
+) -> Vec<ZfsCleanupAction> {
+    let mut actions = Vec::new();
+    if let Some(clone) = clone_to_delete {
+        actions.extend(zfs_clone_cleanup_actions(clone));
+    }
+    if let Some(snapshot) = snapshot_to_delete {
+        actions.push(ZfsCleanupAction::Delete(snapshot.to_string()));
+    }
+    actions
+}
+
+fn zfs_cow_cleanup_plan(snapshot: &str, clone: &str) -> Vec<ZfsCleanupAction> {
+    zfs_partial_cleanup_plan(Some(snapshot), Some(clone))
+}
+
+fn zfs_branch_cleanup_plan(clone: &str) -> Vec<ZfsCleanupAction> {
+    zfs_partial_cleanup_plan(None, Some(clone))
+}
+
+fn execute_zfs_cleanup_plan<E: ZfsCleanupExecutor + ?Sized>(
+    executor: &E,
+    actions: &[ZfsCleanupAction],
+) {
+    for action in actions {
+        executor.execute_zfs_cleanup_action(action);
+    }
+}
+
+struct PartialZfsCleanup<'a, E: ZfsCleanupExecutor + ?Sized> {
+    executor: &'a E,
+    snapshot_to_delete: Option<String>,
+    clone_to_delete: Option<String>,
+}
+
+impl<'a, E: ZfsCleanupExecutor + ?Sized> PartialZfsCleanup<'a, E> {
+    fn new(executor: &'a E) -> Self {
+        Self {
+            executor,
+            snapshot_to_delete: None,
+            clone_to_delete: None,
+        }
+    }
+
+    fn track_snapshot(&mut self, snapshot: impl Into<String>) {
+        self.snapshot_to_delete = Some(snapshot.into());
+    }
+
+    fn track_clone(&mut self, clone: impl Into<String>) {
+        self.clone_to_delete = Some(clone.into());
+    }
+
+    fn disarm(mut self) {
+        self.snapshot_to_delete = None;
+        self.clone_to_delete = None;
+    }
+}
+
+impl<E: ZfsCleanupExecutor + ?Sized> Drop for PartialZfsCleanup<'_, E> {
+    fn drop(&mut self) {
+        let plan = zfs_partial_cleanup_plan(
+            self.snapshot_to_delete.as_deref(),
+            self.clone_to_delete.as_deref(),
+        );
+        if !plan.is_empty() {
+            tracing::warn!(
+                actions = ?plan,
+                "rolling back partially prepared ZFS resources"
+            );
+            execute_zfs_cleanup_plan(self.executor, &plan);
+        }
+    }
+}
+
 impl Default for ZfsProvider {
     fn default() -> Self {
         Self::new()
@@ -864,6 +978,8 @@ impl FsSnapshotProvider for ZfsProvider {
                 let unique_id = ah_fs_snapshots_traits::generate_unique_id();
                 let snapshot_name = format!("{}@ah_snapshot_{}", dataset, unique_id);
                 let clone_name = format!("{}-ah_clone_{}", dataset, unique_id);
+                let mut partial_cleanup = PartialZfsCleanup::new(&self.daemon_client);
+                partial_cleanup.track_snapshot(snapshot_name.clone());
 
                 // Create snapshot via daemon
                 tracing::debug!("Requesting ZFS snapshot {} -> {}", dataset, snapshot_name);
@@ -876,6 +992,7 @@ impl FsSnapshotProvider for ZfsProvider {
 
                 // Create clone via daemon
                 tracing::debug!("Requesting ZFS clone {} -> {}", snapshot_name, clone_name);
+                partial_cleanup.track_clone(clone_name.clone());
                 let mountpoint = match self.daemon_client.clone_zfs(&snapshot_name, &clone_name) {
                     Ok(mountpoint) => mountpoint,
                     Err(err) => {
@@ -913,12 +1030,14 @@ impl FsSnapshotProvider for ZfsProvider {
                     )));
                 }
 
-                Ok(PreparedWorkspace {
+                let workspace = PreparedWorkspace {
                     exec_path,
                     working_copy: mode,
                     provider: self.kind(),
                     cleanup_token: format!("zfs:cow:{}:{}", snapshot_name, clone_name),
-                })
+                };
+                partial_cleanup.disarm();
+                Ok(workspace)
             }
             WorkingCopyMode::Isolated => {
                 // Isolated maps to CowOverlay for ZFS (CoW clone).
@@ -1054,6 +1173,8 @@ impl FsSnapshotProvider for ZfsProvider {
                     .or_else(|| snap.id.split('@').next().map(|s| s.to_string()))
                     .unwrap_or_default();
                 let clone_name = format!("{}-ah_branch_{}", dataset, unique_id);
+                let mut partial_cleanup = PartialZfsCleanup::new(&self.daemon_client);
+                partial_cleanup.track_clone(clone_name.clone());
 
                 // Create clone from the snapshot via daemon
                 let mountpoint = match self.daemon_client.clone_zfs(&snap.id, &clone_name) {
@@ -1096,12 +1217,14 @@ impl FsSnapshotProvider for ZfsProvider {
                     )));
                 }
 
-                Ok(PreparedWorkspace {
+                let workspace = PreparedWorkspace {
                     exec_path,
                     working_copy: mode,
                     provider: self.kind(),
                     cleanup_token: format!("zfs:branch:{}", clone_name),
-                })
+                };
+                partial_cleanup.disarm();
+                Ok(workspace)
             }
             _ => Err(ah_fs_snapshots_traits::Error::provider(
                 "ZFS branching only supports CowOverlay mode",
@@ -1236,34 +1359,15 @@ impl FsSnapshotProvider for ZfsProvider {
             if parts.len() >= 4 {
                 let snapshot = parts[2];
                 let clone = parts[3];
-
-                // Unmount the clone via daemon (handles checking if mounted)
-                let _ = self.daemon_client.unmount_zfs(clone);
-
-                // Clean up the temporary mount directory used by the daemon
-                // and provider fallback for legacy/none mountpoint clones.
-                if Self::zfs_clone_suffix(clone).is_some() {
-                    let _ = std::fs::remove_dir_all(Self::temporary_clone_mountpoint(clone));
-                }
-                // Destroy clone first, then snapshot via daemon
-                let _ = self.daemon_client.delete_zfs(clone);
-                let _ = self.daemon_client.delete_zfs(snapshot);
+                let plan = zfs_cow_cleanup_plan(snapshot, clone);
+                execute_zfs_cleanup_plan(&self.daemon_client, &plan);
             }
             Ok(())
         } else if token.starts_with("zfs:branch:") {
             // Format: zfs:branch:clone_name
             let clone = token.strip_prefix("zfs:branch:").unwrap_or(token);
-
-            // Unmount the clone via daemon (handles checking if mounted)
-            let _ = self.daemon_client.unmount_zfs(clone);
-
-            // Clean up the temporary mount directory used by the daemon and
-            // provider fallback for legacy/none mountpoint clones.
-            if Self::zfs_clone_suffix(clone).is_some() {
-                let _ = std::fs::remove_dir_all(Self::temporary_clone_mountpoint(clone));
-            }
-
-            let _ = self.daemon_client.delete_zfs(clone);
+            let plan = zfs_branch_cleanup_plan(clone);
+            execute_zfs_cleanup_plan(&self.daemon_client, &plan);
             Ok(())
         } else if token.starts_with("zfs:reuse:") {
             // Format: zfs:reuse:branch_id
@@ -1286,6 +1390,38 @@ impl FsSnapshotProvider for ZfsProvider {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Default)]
+    struct RecordingZfsCleanupExecutor {
+        actions: Mutex<Vec<ZfsCleanupAction>>,
+    }
+
+    impl RecordingZfsCleanupExecutor {
+        fn actions(&self) -> Vec<ZfsCleanupAction> {
+            self.actions.lock().expect("cleanup actions mutex").clone()
+        }
+    }
+
+    impl ZfsCleanupExecutor for RecordingZfsCleanupExecutor {
+        fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) {
+            self.actions.lock().expect("cleanup actions mutex").push(action.clone());
+        }
+    }
+
+    fn write_test_log(test_name: &str, body: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ah-test-zfs-{test_name}-{}-{now}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).expect("write test log");
+        path
+    }
 
     /// Verifies that ZfsProvider is created with correct kind.
     #[test]
@@ -1427,6 +1563,101 @@ mod tests {
             !mountpoint.exists(),
             "cleanup must remove temporary ZFS clone mountpoint {}",
             mountpoint.display()
+        );
+    }
+
+    /// Verifies that a failed CoW preparation after snapshot creation rolls
+    /// back the snapshot even though no cleanup token was returned.
+    #[test]
+    fn partial_zfs_cleanup_rolls_back_snapshot_without_token() {
+        let recorder = RecordingZfsCleanupExecutor::default();
+        let snapshot = "pool/work@ah_snapshot_partial";
+
+        {
+            let mut partial = PartialZfsCleanup::new(&recorder);
+            partial.track_snapshot(snapshot);
+        }
+
+        let actions = recorder.actions();
+        write_test_log(
+            "partial-snapshot-rollback",
+            &format!("actions={actions:#?}\n"),
+        );
+        assert_eq!(
+            actions,
+            vec![ZfsCleanupAction::Delete(snapshot.to_string())]
+        );
+    }
+
+    /// Verifies rollback ordering for a failed CoW preparation after the clone
+    /// name has been reserved: unmount/remove/delete clone, then delete snapshot.
+    #[test]
+    fn partial_zfs_cleanup_deletes_clone_before_snapshot_without_token() {
+        let recorder = RecordingZfsCleanupExecutor::default();
+        let snapshot = "pool/work@ah_snapshot_partial";
+        let clone = "pool/work-ah_clone_partial";
+
+        {
+            let mut partial = PartialZfsCleanup::new(&recorder);
+            partial.track_snapshot(snapshot);
+            partial.track_clone(clone);
+        }
+
+        let actions = recorder.actions();
+        write_test_log("partial-cow-rollback", &format!("actions={actions:#?}\n"));
+        assert_eq!(actions, zfs_cow_cleanup_plan(snapshot, clone));
+        assert_eq!(
+            actions.last(),
+            Some(&ZfsCleanupAction::Delete(snapshot.to_string())),
+            "snapshot must be destroyed after its clone"
+        );
+    }
+
+    /// Verifies that successfully prepared workspaces transfer cleanup
+    /// responsibility to the returned token instead of rolling back immediately.
+    #[test]
+    fn partial_zfs_cleanup_disarms_after_success() {
+        let recorder = RecordingZfsCleanupExecutor::default();
+
+        {
+            let mut partial = PartialZfsCleanup::new(&recorder);
+            partial.track_snapshot("pool/work@ah_snapshot_success");
+            partial.track_clone("pool/work-ah_clone_success");
+            partial.disarm();
+        }
+
+        let actions = recorder.actions();
+        write_test_log("partial-disarm", &format!("actions={actions:#?}\n"));
+        assert!(
+            actions.is_empty(),
+            "disarmed cleanup must not execute actions"
+        );
+    }
+
+    /// Verifies that branch rollback deletes only the transient branch clone
+    /// and never the source snapshot that the caller asked to branch from.
+    #[test]
+    fn partial_zfs_branch_cleanup_preserves_source_snapshot() {
+        let recorder = RecordingZfsCleanupExecutor::default();
+        let source_snapshot = "pool/work@source_snapshot";
+        let branch_clone = "pool/work-ah_branch_partial";
+
+        {
+            let mut partial = PartialZfsCleanup::new(&recorder);
+            partial.track_clone(branch_clone);
+        }
+
+        let actions = recorder.actions();
+        write_test_log(
+            "partial-branch-rollback",
+            &format!("source_snapshot={source_snapshot}\nactions={actions:#?}\n"),
+        );
+        assert_eq!(actions, zfs_branch_cleanup_plan(branch_clone));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, ZfsCleanupAction::Delete(target) if target == source_snapshot)),
+            "branch rollback must not delete the source snapshot"
         );
     }
 
