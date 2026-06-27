@@ -223,6 +223,13 @@ const SANDBOX_CHROOT_STAGING_ENV: &str = "AH_SANDBOX_CHROOT_STAGING";
 const SANDBOX_CHROOT_STAGING_DIR: &str = "ah-sandbox-chroot";
 const SANDBOX_CHROOT_ENTRY_PREFIX: &str = "sandbox-";
 
+/// Env var pointing at one or more colon-separated absolute paths that the
+/// daemon will accept as legitimate roots for `SetMountpointZfs` mountpoint
+/// arguments. The default staging root [`DEFAULT_ZFS_MOUNT_ROOT`] is always
+/// implicitly included so legitimate clone mountpoint requests keep working.
+const ZFS_MOUNT_ROOTS_ENV: &str = "AH_FS_SNAPSHOTS_ZFS_MOUNT_ROOTS";
+const DEFAULT_ZFS_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+
 fn default_sandbox_chroot_staging_root() -> PathBuf {
     PathBuf::from("/tmp").join(SANDBOX_CHROOT_STAGING_DIR)
 }
@@ -241,6 +248,89 @@ fn sandbox_chroot_staging_roots() -> Vec<PathBuf> {
     }
 
     roots
+}
+
+fn zfs_mount_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(value) = std::env::var_os(ZFS_MOUNT_ROOTS_ENV) {
+        for entry in std::env::split_paths(&value) {
+            if entry.is_absolute() {
+                roots.push(entry);
+            }
+        }
+    }
+
+    let default_root = PathBuf::from(DEFAULT_ZFS_MOUNT_ROOT);
+    if !roots.iter().any(|root| root == &default_root) {
+        roots.push(default_root);
+    }
+
+    roots
+}
+
+/// Authorize an externally-supplied `SetMountpointZfs` mountpoint argument.
+///
+/// A privileged daemon must never accept attacker-controlled mountpoint paths
+/// like `/etc/sudoers.d`, `/root`, `/boot`, or `/` because mounting a
+/// peer-writable ZFS clone over those locations is a local privilege
+/// escalation: the peer can shadow root-owned configuration with content they
+/// fully control. The previous implementation only validated the dataset name
+/// against the allowlist and passed the mountpoint to `mkdir -p`, `zfs set
+/// mountpoint=...` and `zfs mount` without any check.
+///
+/// This authorizer enforces the mountpoint trust boundary the same way
+/// [`authorize_chroot_cleanup_path`] enforces the chroot staging boundary:
+///
+/// * Reject empty / relative paths and any path containing `..`.
+/// * Canonicalize the path (best-effort, since the leaf may not yet exist) and
+///   require the canonical form to live under one of the configured ZFS mount
+///   roots (default [`DEFAULT_ZFS_MOUNT_ROOT`], overridable via
+///   [`ZFS_MOUNT_ROOTS_ENV`]). Resolving symlinks before the prefix check stops
+///   an attacker from pre-planting a symlink inside the staging dir that
+///   escapes back to a sensitive system path.
+pub(crate) fn authorize_zfs_mountpoint_against_roots(
+    mountpoint: &str,
+    roots: &[PathBuf],
+) -> std::result::Result<PathBuf, String> {
+    if mountpoint.is_empty() {
+        return Err("ZFS mountpoint is empty".to_string());
+    }
+    let requested = std::path::Path::new(mountpoint);
+    if !requested.is_absolute() {
+        return Err(format!(
+            "ZFS mountpoint '{}' must be an absolute path",
+            mountpoint
+        ));
+    }
+    if requested.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!(
+            "ZFS mountpoint '{}' contains a '..' component; parent-directory traversal is not allowed",
+            mountpoint
+        ));
+    }
+
+    let canonical_requested = canonicalize_best_effort(requested);
+
+    for root in roots {
+        let canonical_root = canonicalize_best_effort(root);
+        if canonical_requested.starts_with(&canonical_root)
+            && canonical_requested != canonical_root
+        {
+            return Ok(canonical_requested);
+        }
+    }
+
+    Err(format!(
+        "ZFS mountpoint '{mountpoint}' must be a path strictly under one of: [{}] \
+         (override the allowlist via {ZFS_MOUNT_ROOTS_ENV})",
+        roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
+    ))
+}
+
+/// Convenience wrapper that consults the env-driven [`zfs_mount_roots`]
+/// allowlist. Used by the request dispatcher to keep the call site terse.
+pub(crate) fn authorize_zfs_mountpoint(mountpoint: &str) -> std::result::Result<PathBuf, String> {
+    authorize_zfs_mountpoint_against_roots(mountpoint, &zfs_mount_roots())
 }
 
 pub(crate) fn authorize_chroot_cleanup_path(path: &Path) -> std::result::Result<PathBuf, String> {
@@ -1162,6 +1252,21 @@ impl DaemonState {
                 let dataset_str = String::from_utf8_lossy(&dataset).to_string();
                 let mountpoint_str = String::from_utf8_lossy(&mountpoint).to_string();
                 if let Err(msg) = self.validate_zfs_dataset(&dataset_str) {
+                    return Response::error(msg);
+                }
+                // SECURITY: refuse mountpoint paths that are not under a
+                // configured ZFS mount-root allowlist. The privileged daemon
+                // must never accept attacker-controlled mountpoint paths like
+                // `/etc/sudoers.d` because mounting a peer-writable clone over
+                // such a location is a local privilege escalation.
+                if let Err(msg) = authorize_zfs_mountpoint(&mountpoint_str) {
+                    warn!(
+                        operation = "set_mountpoint_zfs_denied",
+                        dataset = %dataset_str,
+                        mountpoint = %mountpoint_str,
+                        reason = %msg,
+                        "Rejected ZFS mountpoint outside allowed staging roots"
+                    );
                     return Response::error(msg);
                 }
                 handle_zfs_set_mountpoint(dataset_str, mountpoint_str).await
@@ -3480,5 +3585,112 @@ mod security_regression_tests {
         // But a malformed name is still rejected even when unrestricted.
         assert!(state.validate_zfs_dataset("pool/../etc").is_err());
         assert!(state.validate_btrfs_path("/x/../etc").is_err());
+    }
+
+    fn write_zfs_mountpoint_test_log(test_name: &str, details: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from("target/test-logs/ah-fs-snapshots-daemon");
+        std::fs::create_dir_all(&dir).expect("create test log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{test_name}-{}-{nanos}.log", std::process::id()));
+        std::fs::write(&path, details).expect("write test log");
+        path
+    }
+
+    /// Captures the attacker scenario where a peer authorized to talk to the
+    /// privileged daemon (e.g. via the per-user socket ACL) requests
+    /// `SetMountpointZfs` with a mountpoint that targets a sensitive
+    /// host-controlled directory. Mounting a peer-writable ZFS clone over
+    /// `/etc/sudoers.d`, `/root`, `/boot`, or `/` would let the peer shadow
+    /// root-owned configuration with content they fully control. The
+    /// authorizer must reject every such mountpoint regardless of whether
+    /// the dataset name itself passed the allowlist check.
+    #[test]
+    fn zfs_mountpoint_rejects_arbitrary_host_paths() {
+        let log_path = write_zfs_mountpoint_test_log(
+            "zfs-mountpoint-rejects-arbitrary-host-paths",
+            "verifies SetMountpointZfs authorizer refuses attacker-supplied mountpoints \
+             outside the configured staging roots\n",
+        );
+
+        let roots = vec![PathBuf::from("/tmp/ah-zfs-clones")];
+        std::fs::create_dir_all(&roots[0]).ok();
+
+        for malicious in [
+            "/etc/sudoers.d",
+            "/etc/cron.d",
+            "/root",
+            "/boot",
+            "/usr/local/bin",
+            "/",
+            "/tmp/ah-zfs-clones/../etc",
+            "/tmp/../etc/cron.d",
+            "relative/path",
+            "",
+        ] {
+            let result = authorize_zfs_mountpoint_against_roots(malicious, &roots);
+            assert!(
+                result.is_err(),
+                "attacker mountpoint must be refused but was accepted: {malicious:?}; log={}",
+                log_path.display()
+            );
+        }
+
+        // Sanity check: a path strictly under the staging root is allowed.
+        let legit = format!("/tmp/ah-zfs-clones/legit_{}", std::process::id());
+        assert!(
+            authorize_zfs_mountpoint_against_roots(&legit, &roots).is_ok(),
+            "legitimate staging-root mountpoint must be accepted; log={}",
+            log_path.display()
+        );
+
+        // Defense in depth: the staging root itself must not be accepted as a
+        // mountpoint (only strict descendants) so a peer cannot replace the
+        // staging directory wholesale.
+        let root_self = roots[0].to_string_lossy().into_owned();
+        assert!(
+            authorize_zfs_mountpoint_against_roots(&root_self, &roots).is_err(),
+            "the staging root itself must not be accepted as a mountpoint; log={}",
+            log_path.display()
+        );
+    }
+
+    /// Symlinks planted inside the staging root must not be able to escape
+    /// the prefix check. The authorizer canonicalizes before the prefix test,
+    /// so a symlink under `/tmp/ah-zfs-clones` that points at `/etc` resolves
+    /// outside the allowlist and is refused.
+    #[test]
+    fn zfs_mountpoint_rejects_symlink_escape() {
+        let log_path = write_zfs_mountpoint_test_log(
+            "zfs-mountpoint-rejects-symlink-escape",
+            "verifies SetMountpointZfs authorizer canonicalizes the candidate path \
+             so symlinks cannot widen the staging-root boundary\n",
+        );
+
+        let temp_root = tempdir().expect("tempdir for staging root");
+        let staging_root = temp_root.path().join("ah-zfs-clones");
+        std::fs::create_dir_all(&staging_root).expect("create staging root");
+        let escape_target = temp_root.path().join("outside-root");
+        std::fs::create_dir_all(&escape_target).expect("create escape target");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&escape_target, staging_root.join("escape"))
+            .expect("plant escape symlink");
+
+        let candidate = staging_root.join("escape").join("hostile-mount");
+        let roots = vec![staging_root.clone()];
+
+        let err = authorize_zfs_mountpoint_against_roots(
+            candidate.to_str().expect("utf8 candidate"),
+            &roots,
+        )
+        .expect_err("symlinked escape must be rejected");
+        assert!(
+            err.contains("staging root") || err.contains("must be a path strictly under") || err.contains("under one of"),
+            "unexpected rejection reason: {err}; log={}",
+            log_path.display()
+        );
     }
 }

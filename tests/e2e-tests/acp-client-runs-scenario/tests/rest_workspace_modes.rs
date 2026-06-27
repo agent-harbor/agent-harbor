@@ -578,8 +578,13 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 
     info!("Created clone: {}", clone_name);
 
-    // Set mountpoint for clone and get the path
-    let clone_mount_str = format!("/tmp/ah_zfs_test_{}", std::process::id());
+    // Set mountpoint for clone and get the path. The daemon constrains
+    // `SetMountpointZfs` to the configured ZFS mount-root allowlist (default
+    // /tmp/ah-zfs-clones) so attacker-controlled peers cannot mount their
+    // clone over sensitive host directories. Stage the test mountpoint
+    // strictly inside that root.
+    std::fs::create_dir_all("/tmp/ah-zfs-clones").ok();
+    let clone_mount_str = format!("/tmp/ah-zfs-clones/test_{}", std::process::id());
     let clone_mount_result = daemon_client
         .set_mountpoint_zfs(&clone_name, &clone_mount_str)
         .map_err(|e| anyhow::anyhow!("Failed to set ZFS mountpoint: {}", e))?;
