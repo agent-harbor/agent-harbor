@@ -5,7 +5,7 @@
 
 use crate::fuse_manager::AgentfsFuseManager;
 use crate::interpose_manager::AgentfsInterposeManager;
-use crate::server::PeerCred;
+use crate::server::{PeerCred, authorize_zfs_mountpoint};
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Response,
 };
@@ -353,6 +353,20 @@ pub async fn handle_zfs_delete(target: String) -> Response {
 /// 3. Mounts the dataset if it's not already mounted
 /// 4. Returns the mountpoint path on success
 pub async fn handle_zfs_set_mountpoint(dataset: String, mountpoint: String) -> Response {
+    let mountpoint = match authorize_zfs_mountpoint(&mountpoint) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(msg) => {
+            warn!(
+                operation = "zfs_set_mountpoint_denied",
+                dataset = %dataset,
+                mountpoint = %mountpoint,
+                reason = %msg,
+                "Rejected ZFS mountpoint outside allowed staging roots"
+            );
+            return Response::error(msg);
+        }
+    };
+
     debug!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, "Setting ZFS mountpoint");
 
     // Validate that the dataset exists
@@ -787,6 +801,57 @@ pub async fn handle_zfs_list_snapshots(dataset: String) -> Response {
 
 pub async fn zfs_dataset_exists(dataset: &str) -> bool {
     run_privileged_command("zfs", &["list", dataset]).await.is_ok()
+}
+
+#[cfg(test)]
+mod security_regression_tests {
+    use super::*;
+
+    fn write_zfs_operation_test_log(test_name: &str, details: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from("target/test-logs/ah-fs-snapshots-daemon");
+        std::fs::create_dir_all(&dir).expect("create test log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{test_name}-{}-{nanos}.log", std::process::id()));
+        std::fs::write(&path, details).expect("write test log");
+        path
+    }
+
+    #[tokio::test]
+    async fn zfs_set_mountpoint_handler_rejects_host_path_before_dataset_lookup() {
+        let log_path = write_zfs_operation_test_log(
+            "zfs-set-mountpoint-handler-rejects-host-path-before-dataset-lookup",
+            "verifies the privileged operation rejects unsafe mountpoints before \
+             checking ZFS dataset existence or running zfs commands\n",
+        );
+
+        let response = handle_zfs_set_mountpoint(
+            "pool/session/attacker-controlled-clone".to_string(),
+            "/etc/sudoers.d".to_string(),
+        )
+        .await;
+
+        let Response::Error(message) = response else {
+            panic!(
+                "unsafe mountpoint must be rejected before privileged ZFS work; log={}",
+                log_path.display()
+            );
+        };
+
+        let message = String::from_utf8_lossy(&message);
+        assert!(
+            message.contains("ZFS mountpoint") && message.contains("under one of"),
+            "unexpected rejection reason: {message}; log={}",
+            log_path.display()
+        );
+        assert!(
+            !message.contains("does not exist"),
+            "handler checked the dataset before enforcing mountpoint authorization: {message}; log={}",
+            log_path.display()
+        );
+    }
 }
 
 pub async fn zfs_snapshot_exists(snapshot: &str) -> bool {

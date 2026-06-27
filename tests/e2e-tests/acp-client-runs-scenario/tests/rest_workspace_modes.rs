@@ -517,6 +517,24 @@ async fn test_workspace_overlay() -> Result<()> {
 async fn test_workspace_zfs_snapshot() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
 
+    struct ZfsWorkspaceCleanup {
+        client: DaemonClient,
+        clone_name: String,
+        snapshot_name: String,
+        mountpoint: PathBuf,
+        source_file: PathBuf,
+    }
+
+    impl Drop for ZfsWorkspaceCleanup {
+        fn drop(&mut self) {
+            let _ = self.client.unmount_zfs(&self.clone_name);
+            let _ = self.client.delete_zfs(&self.clone_name);
+            let _ = self.client.delete_zfs(&self.snapshot_name);
+            let _ = std::fs::remove_dir(&self.mountpoint);
+            let _ = std::fs::remove_file(&self.source_file);
+        }
+    }
+
     init_tracing();
 
     // Use shared test filesystem infrastructure - skip if not available
@@ -592,6 +610,14 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     let clone_mount = PathBuf::from(&clone_mount_result);
     info!("Clone mounted at: {:?}", clone_mount);
 
+    let _cleanup = ZfsWorkspaceCleanup {
+        client: DaemonClient::with_socket_path(&daemon_socket),
+        clone_name: clone_name.clone(),
+        snapshot_name: snapshot_name.clone(),
+        mountpoint: clone_mount.clone(),
+        source_file: source_file.clone(),
+    };
+
     // Verify clone has source content
     assert!(
         clone_mount.join("source.txt").exists(),
@@ -611,13 +637,6 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
         !zfs_mount.join("clone_only.txt").exists(),
         "Source should not have clone-only file"
     );
-
-    // Cleanup using daemon
-    let _ = daemon_client.unmount_zfs(&clone_name);
-    let _ = daemon_client.delete_zfs(&clone_name);
-    let _ = daemon_client.delete_zfs(&snapshot_name);
-    // Clean up source file we created
-    let _ = std::fs::remove_file(&source_file);
 
     info!("ZFS workspace test passed");
     Ok(())

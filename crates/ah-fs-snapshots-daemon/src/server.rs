@@ -313,8 +313,7 @@ pub(crate) fn authorize_zfs_mountpoint_against_roots(
 
     for root in roots {
         let canonical_root = canonicalize_best_effort(root);
-        if canonical_requested.starts_with(&canonical_root)
-            && canonical_requested != canonical_root
+        if canonical_requested.starts_with(&canonical_root) && canonical_requested != canonical_root
         {
             return Ok(canonical_requested);
         }
@@ -3688,7 +3687,9 @@ mod security_regression_tests {
         )
         .expect_err("symlinked escape must be rejected");
         assert!(
-            err.contains("staging root") || err.contains("must be a path strictly under") || err.contains("under one of"),
+            err.contains("staging root")
+                || err.contains("must be a path strictly under")
+                || err.contains("under one of"),
             "unexpected rejection reason: {err}; log={}",
             log_path.display()
         );
