@@ -64,13 +64,22 @@ impl Drop for ChildReapGuard {
 
 /// Environment passed to remote children so their file syscalls interpose to
 /// the daemon's loopback FS socket (§4.6).
+///
+/// In **in-place mode** (the default, SSH-Remote-Sessions §1.1) NO FS shim is
+/// injected: the command runs directly on the real remote filesystem, which the
+/// agent's forwarded ops also target, so consistency is automatic. Express that
+/// with `fs_socket: None` and `fs_shim_path: None` — [`env_entries`] then emits
+/// no interpose variables at all.
+///
+/// [`env_entries`]: LoopbackFsEnv::env_entries
 #[derive(Clone, Debug)]
 pub struct LoopbackFsEnv {
-    /// Absolute path of the daemon's local FS socket (loopback).
-    pub fs_socket: PathBuf,
+    /// Absolute path of the daemon's local FS socket (loopback). `None` in
+    /// in-place mode, where the child does not interpose at all.
+    pub fs_socket: Option<PathBuf>,
     /// Absolute path of the FS interpose shared library to preload. When
     /// `None`, no shim is injected (the child runs without FS interpose — used
-    /// only when no shim is available on the host).
+    /// in in-place mode, or when no shim is available on the host).
     pub fs_shim_path: Option<PathBuf>,
 }
 
@@ -92,10 +101,15 @@ impl LoopbackFsEnv {
     /// performance note, not a correctness requirement; it can be revisited if
     /// the daemon ever offers a dual-mode FS listener.)
     pub fn env_entries(&self) -> Vec<(String, String)> {
+        // In-place mode: no socket and no shim → no interpose at all. The child
+        // runs directly against the real remote filesystem (§1.1).
+        let Some(ref socket) = self.fs_socket else {
+            return Vec::new();
+        };
         let mut env = Vec::new();
         env.push((
             "AGENTFS_INTERPOSE_SOCKET".to_string(),
-            self.fs_socket.display().to_string(),
+            socket.display().to_string(),
         ));
         // FD-less mode: matches the remote-session daemon's uniform FS service.
         env.push(("AGENTFS_INTERPOSE_REMOTE".to_string(), "1".to_string()));
@@ -122,7 +136,7 @@ pub async fn serve_command_exec_connection<S>(stream: S, loopback: LoopbackFsEnv
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    serve_command_exec_connection_tracked(stream, loopback, ChildRegistry::default()).await;
+    serve_command_exec_connection_tracked(stream, loopback, ChildRegistry::default(), None).await;
 }
 
 /// Like [`serve_command_exec_connection`], but registers the spawned child PID
@@ -133,6 +147,7 @@ pub async fn serve_command_exec_connection_tracked<S>(
     stream: S,
     loopback: LoopbackFsEnv,
     children: ChildRegistry,
+    default_cwd: Option<PathBuf>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -155,7 +170,10 @@ pub async fn serve_command_exec_connection_tracked<S>(
         return;
     }
     let args = req.args();
-    let cwd = req.cwd_str();
+    // In in-place mode the daemon supplies the resolved `--workdir` as the
+    // default cwd so the command acts on the same real FS root the agent's
+    // forwarded ops target (§1.1). A cwd in the request still wins.
+    let cwd = req.cwd_str().or_else(|| default_cwd.as_ref().map(|p| p.display().to_string()));
 
     info!(
         component = COMPONENT,

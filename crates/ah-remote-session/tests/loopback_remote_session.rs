@@ -23,7 +23,7 @@ use agentfs_client::{AgentFsClient, ClientConfig};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshConfig, SshRemoteExecutor};
 use ah_remote_session::deploy::{DeployOutcome, deploy_daemon, sha256_file};
-use ah_remote_session::{RemoteSession, RemoteSessionConfig};
+use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -144,6 +144,8 @@ async fn remote_streamlocal_forward_roundtrip() {
         daemon_binary: daemon,
         fs_shim_binary: None,
         idle_timeout_secs: None,
+        mode: ServerMode::default(),
+        workdir: None,
     })
     .await
     .expect("open remote session over loopback ssh");
@@ -194,6 +196,8 @@ async fn remote_session_lifecycle_teardown() {
         daemon_binary: daemon,
         fs_shim_binary: None,
         idle_timeout_secs: None,
+        mode: ServerMode::default(),
+        workdir: None,
     })
     .await
     .expect("open remote session");

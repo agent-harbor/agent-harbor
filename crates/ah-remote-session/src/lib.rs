@@ -37,6 +37,7 @@ pub mod probe;
 use ah_remote_exec::{
     RemoteExecutor, RemoteHost, Result, SshConfig, SshRemoteExecutor, StreamLocalForward,
 };
+pub use ah_remote_session_daemon::ServerMode;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -56,9 +57,20 @@ pub struct RemoteSessionConfig {
     /// preload it and share the agent's `FsCore` over the daemon's loopback FS
     /// socket (§4.6). When `None`, command-exec children run without FS
     /// interpose (used only when no shim is available).
+    ///
+    /// **In-place mode (the default) ignores this**: the shim is NOT deployed,
+    /// because the command-exec children act directly on the real remote FS and
+    /// need no FS interpose (SSH-Remote-Sessions §1.1). It is deployed only for
+    /// `agentfs`/`sandbox` modes.
     pub fs_shim_binary: Option<PathBuf>,
     /// Optional idle-timeout (seconds) passed to the remote daemon.
     pub idle_timeout_secs: Option<u64>,
+    /// Server backend mode (SSH-Remote-Sessions §1.1). The spec default is
+    /// [`ServerMode::InPlace`]; construct with `ServerMode::default()` for it.
+    pub mode: ServerMode,
+    /// Remote working directory the session operates in (in-place real-FS root /
+    /// overlay root). `None` leaves the daemon's default.
+    pub workdir: Option<String>,
 }
 
 /// A live remote session: connected, daemon deployed + launched, sockets
@@ -95,7 +107,21 @@ impl RemoteSession {
             daemon_binary,
             fs_shim_binary,
             idle_timeout_secs,
+            mode,
+            workdir,
         } = config;
+
+        // In-place mode (the default, §1.1) does NOT deploy the interpose shim:
+        // command-exec children act directly on the real remote FS, so no FS
+        // interpose is needed. Only the agentfs/sandbox overlay modes deploy it.
+        let fs_shim_binary = match mode {
+            ServerMode::InPlace => None,
+            ServerMode::Agentfs => fs_shim_binary,
+        };
+        let mode_flag = match mode {
+            ServerMode::InPlace => "in-place",
+            ServerMode::Agentfs => "agentfs",
+        };
 
         // ControlMaster is mandatory: the forwards ride it.
         ssh_config.use_control_master = true;
@@ -156,6 +182,8 @@ impl RemoteSession {
             command_exec_socket: format!("{scratch_dir}/command-exec.sock"),
             idle_timeout_secs,
             fs_shim_path: remote_fs_shim,
+            mode: mode_flag.to_string(),
+            workdir: workdir.clone(),
             ready_timeout: Duration::from_secs(20),
         };
         let launched = launch::launch_daemon(&executor, &launch_opts).await?;

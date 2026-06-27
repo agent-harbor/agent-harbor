@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ah_logging::{CliLogLevel, CliLoggingArgs};
-use ah_remote_session_daemon::{RemoteSessionConfig, RemoteSessionDaemon, print_ready_line};
+use ah_remote_session_daemon::{
+    RemoteSessionConfig, RemoteSessionDaemon, ServerMode, print_ready_line,
+};
 use clap::Parser;
 use tracing::{error, info};
 
@@ -34,7 +36,22 @@ struct Cli {
     #[arg(long)]
     command_exec_socket: Option<String>,
 
-    /// Working directory for the embedded AgentFS overlay.
+    /// Server backend mode (SSH-Remote-Sessions §1.1): `in-place` (default) —
+    /// serve FsRequest verbs + commands directly on the real remote filesystem
+    /// rooted at `--workdir`; or `agentfs` — the embedded AgentFS overlay
+    /// (`FsCore`, copy-on-write + snapshots) with loopback-shim command-exec.
+    #[arg(long, default_value = "in-place")]
+    mode: String,
+
+    /// In-place mode only: disable `--workdir` path confinement so a forwarded
+    /// `FsRequest` path may escape the workdir (`..`/symlink). Off by default;
+    /// use only for trusted callers.
+    #[arg(long)]
+    unconfined: bool,
+
+    /// In-place mode: the real directory every forwarded `FsRequest` path is
+    /// resolved (and confined) under, and the default cwd for command-exec
+    /// children. In agentfs mode: the working directory for the overlay.
     #[arg(long)]
     workdir: Option<String>,
 
@@ -85,6 +102,14 @@ fn main() {
         Some(secs) => Some(Duration::from_secs(secs)),
     };
 
+    let mode = match ServerMode::parse(&cli.mode) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "{}: {:#}", COMPONENT, e);
+            std::process::exit(2);
+        }
+    };
+
     let config = RemoteSessionConfig {
         fs_socket: PathBuf::from(&cli.socket_path),
         command_exec_socket: cli.command_exec_socket.as_ref().map(PathBuf::from),
@@ -94,6 +119,8 @@ fn main() {
         idle_timeout,
         fs_shim_path: cli.fs_shim_path.as_ref().map(PathBuf::from),
         cleanup_scratch_dir: cli.cleanup_scratch_dir.as_ref().map(PathBuf::from),
+        mode,
+        confine: !cli.unconfined,
     };
 
     let daemon = match RemoteSessionDaemon::bind(config) {

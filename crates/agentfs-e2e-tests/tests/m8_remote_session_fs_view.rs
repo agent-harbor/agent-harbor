@@ -43,7 +43,7 @@ use std::time::Duration;
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
-use ah_remote_session::{RemoteSession, RemoteSessionConfig};
+use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 use tokio::net::UnixStream;
 
 const HELPER_BIN: &str = env!("CARGO_BIN_EXE_agentfs-e2e-test-helper");
@@ -187,6 +187,9 @@ async fn remote_session_child_shares_agent_fs_view() {
         daemon_binary: require_daemon(),
         fs_shim_binary: Some(shim.clone()),
         idle_timeout_secs: None,
+        // This e2e asserts the AgentFS overlay FS view (the M2/M3/M8 path).
+        mode: ServerMode::Agentfs,
+        workdir: None,
     })
     .await
     .expect("open remote session over loopback ssh");

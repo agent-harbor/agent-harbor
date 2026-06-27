@@ -44,7 +44,7 @@ use agentfs_client::{AgentFsClient, ClientConfig};
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
-use ah_remote_session::{RemoteSession, RemoteSessionConfig};
+use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 use tokio::net::UnixStream;
 
 /// Keep ControlMaster / forward sockets under the AF_UNIX path cap.
@@ -106,6 +106,8 @@ async fn remote_fs_perf_budget() {
         daemon_binary: daemon,
         fs_shim_binary: None,
         idle_timeout_secs: None,
+        mode: ServerMode::Agentfs,
+        workdir: None,
     })
     .await
     .expect("open remote session");

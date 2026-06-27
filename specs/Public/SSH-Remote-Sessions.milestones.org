@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M8 (overlay path) + M7 done; design corrected to in-place-default — begin M9 (in-place server backend)
+  :next_steps: M0–M9 done (in-place default server backend landed); next is M10 (ah ssh / ah winrm rebrand + mode knobs), then M11 (internet binary provisioning); M5/M6 + M8 Test B remain
   :last_updated: 2026-06-27
-  :current_milestone: M9
+  :current_milestone: M10
   :status: draft
   :END:
 
@@ -392,7 +392,7 @@
 
 ** M9: In-place server backend (default)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    A pluggable daemon backend that serves the existing handle-based ~FsRequest~
@@ -400,22 +400,25 @@
    filesystem**, selected by default (overlay used only under ~--agentfs~).
 
 *** Deliverables
-    - [ ] Introduce an ~FsBackend~ seam in ~ah-remote-session-daemon~: ~InPlace~ (real syscalls on real paths, rooted at ~--workdir~) vs ~Agentfs~ (the existing ~FsCore~ overlay). The daemon selects per a ~--mode in-place|agentfs~ flag (default ~in-place~).
-    - [ ] In-place FS handlers: ~FsRequest::{Open,Create,Read,Write,Close,GetAttr,Mkdir,Unlink,ReadDir,Truncate}~ performed with real `libc`/`std::fs` calls on the (workdir-resolved) real path; faithful errno propagation; honour the O_TRUNC/append/positional semantics M2 established.
-    - [ ] In-place command-exec: spawn the command directly on the remote against the real FS (no loopback FS-shim injection needed — the agent's forwarded ops and the command both hit the same real FS), reusing the M3 PTY relay.
-    - [ ] Path safety: confine in-place resolution under ~--workdir~ (reject escapes) unless explicitly unconfined.
-    - [ ] Default wiring: ~RemoteSession~/~ah ssh~ launch the daemon in in-place mode and do NOT deploy the interpose shim (only needed for ~--agentfs~/~--sandbox~).
+    - [X] Introduce an ~FsBackend~ seam in ~ah-remote-session-daemon~: ~InPlace~ (real syscalls on real paths, rooted at ~--workdir~) vs ~Agentfs~ (the existing ~FsCore~ overlay). The daemon selects per a ~--mode in-place|agentfs~ flag (default ~in-place~).
+    - [X] In-place FS handlers: ~FsRequest::{Open,Create,Read,Write,Close,GetAttr,Mkdir,Unlink,ReadDir,Truncate}~ performed with real `libc`/`std::fs` calls on the (workdir-resolved) real path; faithful errno propagation; honour the O_TRUNC/append/positional semantics M2 established.
+    - [X] In-place command-exec: spawn the command directly on the remote against the real FS (no loopback FS-shim injection needed — the agent's forwarded ops and the command both hit the same real FS), reusing the M3 PTY relay.
+    - [X] Path safety: confine in-place resolution under ~--workdir~ (reject escapes) unless explicitly unconfined.
+    - [X] Default wiring: ~RemoteSession~/~ah ssh~ launch the daemon in in-place mode and do NOT deploy the interpose shim (only needed for ~--agentfs~/~--sandbox~).
 
 *** Verification
     - test_name: inplace_fs_handlers_unit_against_tmpdir
       description: (Layer 1) In-place FsRequest handlers read/write/stat/readdir/truncate a real tempdir with correct bytes + errno, no overlay
-      status: pending
+      file: crates/ah-remote-session-daemon/tests/m9_inplace_fs_handlers.rs
+      status: passed
     - test_name: ah_ssh_inplace_agent_edits_real_remote_fs
       description: (Layer 2) Over ssh localhost in default in-place mode, the agent's forwarded edits and a remote command both act on the SAME real remote workdir (file written by the agent is read by the command and persists on the real disk)
-      status: pending
+      file: crates/ah-remote-session/tests/m9_inplace_loopback.rs
+      status: passed
     - test_name: inplace_path_confinement_rejects_escape
       description: In-place resolution rejects paths escaping --workdir
-      status: pending
+      file: crates/ah-remote-session-daemon/tests/m9_inplace_fs_handlers.rs
+      status: passed
 
 ** M10: ~ah ssh~ / ~ah winrm~ rebrand + mode knobs
    :PROPERTIES:

@@ -44,8 +44,40 @@ use anyhow::{Context, Result, anyhow};
 use tracing::{error, info, warn};
 
 pub mod command_exec;
+pub mod inplace;
+
+use inplace::{FsBackend, InPlaceConfig};
 
 const COMPONENT: &str = "ah-remote-session-daemon";
+
+/// Which server backend the daemon serves the FS + command-exec services with
+/// (SSH-Remote-Sessions §1.1). The **default is [`ServerMode::InPlace`]**: the
+/// forwarded `FsRequest` ops and the command-exec children act directly on the
+/// remote's real filesystem. [`ServerMode::Agentfs`] selects the M2/M3 overlay
+/// (`FsCore` + loopback-shim command-exec) and is opt-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ServerMode {
+    /// Real syscalls on the real remote filesystem, rooted at `workdir` (the
+    /// default; spec §1.1).
+    #[default]
+    InPlace,
+    /// The embedded AgentFS overlay (`FsCore`) — copy-on-write + snapshots —
+    /// with loopback-shim command-exec (the M2/M3 path, now opt-in).
+    Agentfs,
+}
+
+impl ServerMode {
+    /// Parse the `--mode` CLI value (`in-place` | `agentfs`).
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "in-place" | "inplace" => Ok(ServerMode::InPlace),
+            "agentfs" => Ok(ServerMode::Agentfs),
+            other => Err(anyhow!(
+                "invalid --mode {other:?}: expected `in-place` or `agentfs`"
+            )),
+        }
+    }
+}
 
 /// Prefix of the machine-readable ready line emitted on stdout once both
 /// listeners are bound. A launcher matches on this exact prefix.
@@ -79,6 +111,31 @@ pub struct RemoteSessionConfig {
     /// once the daemon idle-times-out — the deployed binary, logs, and dir are
     /// all removed, not just the sockets.
     pub cleanup_scratch_dir: Option<PathBuf>,
+    /// Which server backend to serve with (SSH-Remote-Sessions §1.1). Defaults
+    /// to [`ServerMode::InPlace`] (real-FS, the spec default).
+    pub mode: ServerMode,
+    /// In-place mode only: confine `FsRequest` path resolution under `workdir`
+    /// (reject `..`/symlink escapes). Defaults to `true`; the daemon's
+    /// `--unconfined` flag sets it false for trusted callers. Ignored in
+    /// agentfs mode.
+    pub confine: bool,
+}
+
+impl Default for RemoteSessionConfig {
+    fn default() -> Self {
+        Self {
+            fs_socket: PathBuf::new(),
+            command_exec_socket: None,
+            lower_dir: None,
+            upper_dir: None,
+            workdir: None,
+            idle_timeout: None,
+            fs_shim_path: None,
+            cleanup_scratch_dir: None,
+            mode: ServerMode::InPlace,
+            confine: true,
+        }
+    }
 }
 
 /// Build the machine-readable ready line for the two bound socket paths.
@@ -259,7 +316,10 @@ pub struct RemoteSessionDaemon {
     /// Scratch dir to recursively remove on shutdown regardless of who created
     /// it (M7 ungraceful-kill cleanup).
     cleanup_scratch_dir: Option<PathBuf>,
-    daemon: Arc<std::sync::Mutex<agentfs_daemon::AgentFsDaemon>>,
+    /// The pluggable FS backend (in-place real-FS, or the agentfs overlay).
+    fs_backend: FsBackend,
+    /// Which server mode is active (governs command-exec shim injection too).
+    mode: ServerMode,
     shared: Arc<Shared>,
     idle_timeout: Option<Duration>,
     fs_shim_path: Option<PathBuf>,
@@ -300,12 +360,28 @@ impl RemoteSessionDaemon {
             })?;
         set_socket_mode_0600(&command_exec_socket)?;
 
-        let daemon = agentfs_daemon::AgentFsDaemon::new_with_overlay(
-            config.lower_dir.clone(),
-            config.upper_dir.clone(),
-            config.workdir.clone(),
-        )
-        .map_err(|e| anyhow!("failed to create embedded AgentFS daemon: {:?}", e))?;
+        // Build the pluggable FS backend per the selected mode (§1.1). In-place
+        // (the default) serves real syscalls rooted at `--workdir`; agentfs
+        // embeds the `FsCore` overlay (the M2/M3 path).
+        let fs_backend = match config.mode {
+            ServerMode::InPlace => {
+                let workdir = config.workdir.clone().unwrap_or_else(|| PathBuf::from("."));
+                let workdir = workdir.canonicalize().unwrap_or(workdir);
+                FsBackend::InPlace(Arc::new(InPlaceConfig {
+                    workdir,
+                    confine: config.confine,
+                }))
+            }
+            ServerMode::Agentfs => {
+                let daemon = agentfs_daemon::AgentFsDaemon::new_with_overlay(
+                    config.lower_dir.clone(),
+                    config.upper_dir.clone(),
+                    config.workdir.clone(),
+                )
+                .map_err(|e| anyhow!("failed to create embedded AgentFS daemon: {:?}", e))?;
+                FsBackend::Agentfs(Arc::new(std::sync::Mutex::new(daemon)))
+            }
+        };
 
         Ok(Self {
             fs_listener,
@@ -314,7 +390,8 @@ impl RemoteSessionDaemon {
             command_exec_socket,
             owned_scratch_dir,
             cleanup_scratch_dir: config.cleanup_scratch_dir.clone(),
-            daemon: Arc::new(std::sync::Mutex::new(daemon)),
+            fs_backend,
+            mode: config.mode,
             shared: Arc::new(Shared::new()),
             idle_timeout: config.idle_timeout,
             fs_shim_path: config.fs_shim_path,
@@ -360,7 +437,8 @@ impl RemoteSessionDaemon {
             command_exec_socket,
             owned_scratch_dir,
             cleanup_scratch_dir,
-            daemon,
+            fs_backend,
+            mode,
             shared,
             idle_timeout,
             fs_shim_path,
@@ -368,12 +446,31 @@ impl RemoteSessionDaemon {
 
         let daemon_uid = current_uid();
 
-        // Loopback FS interpose env handed to every remote child the
-        // command-exec service spawns (§4.6): normal local FD-passing interpose
-        // pointed at *this* daemon's FS socket.
-        let loopback = command_exec::LoopbackFsEnv {
-            fs_socket: fs_socket.clone(),
-            fs_shim_path: fs_shim_path.clone(),
+        // Command-exec child wiring depends on the mode (§1.1, §4.6):
+        //
+        // * **in-place** (default): the command runs DIRECTLY on the real
+        //   remote filesystem with NO FS-shim injection — the agent's forwarded
+        //   ops and the command both hit the same real FS, so consistency is
+        //   automatic. We pass an empty loopback env (no socket, no shim).
+        // * **agentfs**: the child interposes to the daemon's loopback FS
+        //   socket so it shares the `FsCore` overlay (the M2/M3 path).
+        //
+        // The command's cwd in in-place mode is the resolved `--workdir`.
+        let (loopback, command_cwd) = match (mode, &fs_backend) {
+            (ServerMode::InPlace, FsBackend::InPlace(cfg)) => (
+                command_exec::LoopbackFsEnv {
+                    fs_socket: None,
+                    fs_shim_path: None,
+                },
+                Some(cfg.workdir.clone()),
+            ),
+            _ => (
+                command_exec::LoopbackFsEnv {
+                    fs_socket: Some(fs_socket.clone()),
+                    fs_shim_path: fs_shim_path.clone(),
+                },
+                None,
+            ),
         };
 
         // Make the listeners non-blocking so the accept loops can poll the
@@ -385,13 +482,14 @@ impl RemoteSessionDaemon {
             .set_nonblocking(true)
             .context("failed to set command-exec listener non-blocking")?;
 
-        // FS accept loop.
+        // FS accept loop. The backend (in-place real-FS, or the agentfs
+        // overlay) is selected at bind time and dispatched per connection.
         let fs_thread = {
             let shared = Arc::clone(&shared);
-            let daemon = Arc::clone(&daemon);
+            let fs_backend = fs_backend.clone();
             thread::Builder::new()
                 .name("rsd-fs-accept".into())
-                .spawn(move || fs_accept_loop(fs_listener, daemon, shared, daemon_uid))
+                .spawn(move || fs_accept_loop(fs_listener, fs_backend, shared, daemon_uid))
                 .context("failed to spawn FS accept thread")?
         };
 
@@ -402,7 +500,13 @@ impl RemoteSessionDaemon {
             thread::Builder::new()
                 .name("rsd-cmd-accept".into())
                 .spawn(move || {
-                    command_exec_accept_loop(command_exec_listener, shared, loopback, daemon_uid)
+                    command_exec_accept_loop(
+                        command_exec_listener,
+                        shared,
+                        loopback,
+                        command_cwd,
+                        daemon_uid,
+                    )
                 })
                 .context("failed to spawn command-exec accept thread")?
         };
@@ -464,7 +568,7 @@ impl ShutdownHandle {
 #[cfg(unix)]
 fn fs_accept_loop(
     listener: UnixListener,
-    daemon: Arc<std::sync::Mutex<agentfs_daemon::AgentFsDaemon>>,
+    fs_backend: FsBackend,
     shared: Arc<Shared>,
     daemon_uid: u32,
 ) {
@@ -487,14 +591,24 @@ fn fs_accept_loop(
         shared.mark_activity();
         shared.active_connections.fetch_add(1, Ordering::SeqCst);
 
-        let daemon = Arc::clone(&daemon);
+        let fs_backend = fs_backend.clone();
         let shared = Arc::clone(&shared);
         let _ = thread::Builder::new().name("rsd-fs-conn".into()).spawn(move || {
-            agentfs_daemon::handle_client_connection_with_options(
-                stream,
-                daemon,
-                agentfs_daemon::ConnectionOptions { remote_mode: true },
-            );
+            match fs_backend {
+                FsBackend::InPlace(cfg) => {
+                    // In-place backend: serve FsRequest verbs with real syscalls
+                    // rooted at `--workdir` (SSH-Remote-Sessions M9 / §1.1).
+                    inplace::serve_inplace_fs_connection(stream, cfg);
+                }
+                FsBackend::Agentfs(daemon) => {
+                    // Agentfs overlay backend: the M2/M3 `FsCore` path.
+                    agentfs_daemon::handle_client_connection_with_options(
+                        stream,
+                        daemon,
+                        agentfs_daemon::ConnectionOptions { remote_mode: true },
+                    );
+                }
+            }
             shared.active_connections.fetch_sub(1, Ordering::SeqCst);
             shared.mark_activity();
         });
@@ -506,6 +620,7 @@ fn command_exec_accept_loop(
     listener: UnixListener,
     shared: Arc<Shared>,
     loopback: command_exec::LoopbackFsEnv,
+    command_cwd: Option<PathBuf>,
     daemon_uid: u32,
 ) {
     // The command-exec service spawns PTYs and relays their events over the
@@ -573,9 +688,15 @@ fn command_exec_accept_loop(
         let shared = Arc::clone(&shared);
         let loopback = loopback.clone();
         let children = shared.children.clone();
+        let command_cwd = command_cwd.clone();
         runtime.spawn(async move {
-            command_exec::serve_command_exec_connection_tracked(tokio_stream, loopback, children)
-                .await;
+            command_exec::serve_command_exec_connection_tracked(
+                tokio_stream,
+                loopback,
+                children,
+                command_cwd,
+            )
+            .await;
             shared.active_connections.fetch_sub(1, Ordering::SeqCst);
             shared.mark_activity();
         });

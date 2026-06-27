@@ -37,7 +37,7 @@ use ah_cli::remote::{
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{AuthMethod, RemoteExecutor, SshRemoteExecutor};
-use ah_remote_session::{RemoteSession, RemoteSessionConfig};
+use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 use tokio::net::UnixStream;
 
 /// Point AF_UNIX socket paths (ControlMaster + forwards) at a short base so they
@@ -94,6 +94,8 @@ async fn open_session(sshd: &LocalSshd, host: ah_remote_exec::RemoteHost) -> Rem
         daemon_binary: require_daemon(),
         fs_shim_binary: None,
         idle_timeout_secs: None,
+        mode: ServerMode::Agentfs,
+        workdir: None,
     })
     .await
     .expect("open remote session over loopback ssh")

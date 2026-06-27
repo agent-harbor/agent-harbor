@@ -2398,6 +2398,7 @@ name = "ah-remote-session"
 version = "0.4.0"
 dependencies = [
  "agentfs-client",
+ "agentfs-proto",
  "ah-domain-types",
  "ah-recorder",
  "ah-remote-exec",
@@ -2417,6 +2418,7 @@ dependencies = [
  "agentfs-client",
  "agentfs-core",
  "agentfs-daemon",
+ "agentfs-proto",
  "ah-core",
  "ah-logging",
  "ah-passthrough-protocol",

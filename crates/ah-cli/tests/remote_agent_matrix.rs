@@ -71,7 +71,7 @@ use std::time::Duration;
 use ah_cli::remote::{find_remote_session_daemon, remote_agent_env};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
-use ah_remote_session::{RemoteSession, RemoteSessionConfig};
+use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 
 /// The execution-location dimension of the matrix (Appendix A sketch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +402,11 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
                 daemon_binary: require_daemon(),
                 fs_shim_binary: Some(shim.clone()),
                 idle_timeout_secs: None,
+                // The production agent-env matrix exercises the AgentFS overlay
+                // backend (shim-injected command-exec); in-place is covered by
+                // the M9 loopback test.
+                mode: ServerMode::Agentfs,
+                workdir: None,
             })
             .await
             .expect("open remote session over loopback ssh");

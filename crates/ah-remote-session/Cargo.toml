@@ -24,6 +24,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 agentfs-client = { workspace = true }
+agentfs-proto = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-recorder = { workspace = true }
 ah-remote-exec = { workspace = true, features = ["test-support"] }

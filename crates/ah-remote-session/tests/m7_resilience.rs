@@ -17,7 +17,7 @@ use agentfs_client::{AgentFsClient, ClientConfig};
 use ah_recorder::command_exec::{SpawnAck, SpawnRequest};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
-use ah_remote_session::{RemoteSession, RemoteSessionConfig};
+use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 use tokio::net::UnixStream;
 
 /// Keep ControlMaster / forward sockets under the AF_UNIX path cap (mirrors the
@@ -117,6 +117,8 @@ async fn remote_session_survives_transient_disconnect() {
         daemon_binary: daemon,
         fs_shim_binary: None,
         idle_timeout_secs: None,
+        mode: ServerMode::Agentfs,
+        workdir: None,
     })
     .await
     .expect("open remote session");
@@ -249,6 +251,8 @@ async fn remote_session_no_orphans_after_kill() {
         daemon_binary: daemon,
         fs_shim_binary: None,
         idle_timeout_secs: Some(2),
+        mode: ServerMode::Agentfs,
+        workdir: None,
     })
     .await
     .expect("open remote session");

@@ -95,7 +95,7 @@ async fn run_local(config_command: &str, config_args: Vec<String>) -> (Option<u3
 
 fn no_fs_loopback() -> LoopbackFsEnv {
     LoopbackFsEnv {
-        fs_socket: PathBuf::from("/nonexistent-unused.sock"),
+        fs_socket: Some(PathBuf::from("/nonexistent-unused.sock")),
         fs_shim_path: None,
     }
 }

@@ -1663,6 +1663,12 @@ impl TaskCreateArgs {
                 // runs detached past this `ah task` invocation; M7 owns
                 // supervised teardown on agent exit).
                 idle_timeout_secs: Some(REMOTE_SESSION_IDLE_TIMEOUT_SECS),
+                // `ah task --remote` keeps the AgentFS overlay backend for now;
+                // the in-place default + mode knobs are wired into the new
+                // `ah ssh` command in M10. The agentfs mode preserves the
+                // existing M4/M7/M8 behaviour (shim deploy + FsCore).
+                mode: ah_remote_session::ServerMode::Agentfs,
+                workdir: target.workdir.as_ref().map(|p| p.display().to_string()),
             })
             .await
             .map_err(|e| anyhow::anyhow!("Failed to open remote session: {e}"))?;

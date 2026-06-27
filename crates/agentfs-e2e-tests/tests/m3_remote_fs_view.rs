@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
-use ah_remote_session_daemon::{RemoteSessionConfig, RemoteSessionDaemon};
+use ah_remote_session_daemon::{RemoteSessionConfig, RemoteSessionDaemon, ServerMode};
 use tokio::net::UnixStream;
 
 #[cfg(target_os = "linux")]
@@ -183,6 +183,9 @@ async fn remote_child_shares_agent_fs_view() {
         idle_timeout: None,
         fs_shim_path: Some(shim.clone()),
         cleanup_scratch_dir: None,
+        // This e2e exercises the AgentFS overlay backend (the M2/M3 path).
+        mode: ServerMode::Agentfs,
+        confine: true,
     };
     let daemon = RemoteSessionDaemon::bind(config).expect("bind remote-session daemon");
     let shutdown = daemon.shutdown_handle();

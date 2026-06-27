@@ -69,6 +69,13 @@ pub struct LaunchOptions {
     /// file I/O interposes to the daemon's loopback FS socket (§4.6). `None`
     /// leaves command-exec children running without FS interpose.
     pub fs_shim_path: Option<String>,
+    /// Server backend mode wired into the daemon's `--mode` flag
+    /// (SSH-Remote-Sessions §1.1). `"in-place"` is the default.
+    pub mode: String,
+    /// Remote working directory wired into the daemon's `--workdir` (the
+    /// in-place real-FS root / overlay root). `None` leaves the daemon's
+    /// default.
+    pub workdir: Option<String>,
     /// How long to wait for the ready line to appear.
     pub ready_timeout: Duration,
 }
@@ -166,11 +173,15 @@ pub async fn launch_daemon(
 /// coverage without a live SSH connection.
 fn build_daemon_command(opts: &LaunchOptions) -> String {
     let mut daemon_cmd = format!(
-        "{} {} --command-exec-socket {}",
+        "{} {} --command-exec-socket {} --mode {}",
         shell_quote(&opts.remote_binary),
         shell_quote(&opts.fs_socket),
         shell_quote(&opts.command_exec_socket),
+        shell_quote(&opts.mode),
     );
+    if let Some(ref workdir) = opts.workdir {
+        daemon_cmd.push_str(&format!(" --workdir {}", shell_quote(workdir)));
+    }
     if let Some(secs) = opts.idle_timeout_secs {
         daemon_cmd.push_str(&format!(" --idle-timeout {}", secs));
     }
@@ -224,6 +235,8 @@ mod tests {
             command_exec_socket: "/scratch/command-exec.sock".into(),
             idle_timeout_secs: None,
             fs_shim_path: shim.map(|s| s.to_string()),
+            mode: "agentfs".into(),
+            workdir: None,
             ready_timeout: Duration::from_secs(20),
         }
     }
@@ -257,6 +270,34 @@ mod tests {
         assert!(
             !cmd.contains("--fs-shim-path"),
             "no shim path → no --fs-shim-path flag; got: {cmd}"
+        );
+    }
+
+    /// (M9) In-place mode wires `--mode in-place` + `--workdir` and, with no
+    /// shim deployed (the in-place default), omits `--fs-shim-path`.
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions m9 launch inplace
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn daemon_command_wires_inplace_mode_and_workdir() {
+        let opts = LaunchOptions {
+            mode: "in-place".into(),
+            workdir: Some("/srv/checkout".into()),
+            fs_shim_path: None,
+            ..opts_with_shim(None)
+        };
+        let cmd = build_daemon_command(&opts);
+        assert!(
+            cmd.contains("--mode 'in-place'"),
+            "must wire --mode in-place; got: {cmd}"
+        );
+        assert!(
+            cmd.contains("--workdir '/srv/checkout'"),
+            "must wire --workdir; got: {cmd}"
+        );
+        assert!(
+            !cmd.contains("--fs-shim-path"),
+            "in-place default deploys no shim; got: {cmd}"
         );
     }
 }

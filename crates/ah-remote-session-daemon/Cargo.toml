@@ -20,6 +20,7 @@ path = "src/bin/ah-remote-session-daemon.rs"
 [dependencies]
 agentfs-core = { workspace = true }
 agentfs-daemon = { workspace = true }
+agentfs-proto = { workspace = true }
 ah-core = { workspace = true }
 ah-logging = { workspace = true }
 ah-recorder = { workspace = true }
@@ -33,7 +34,9 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 agentfs-client = { workspace = true }
+agentfs-proto = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+libc = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 
