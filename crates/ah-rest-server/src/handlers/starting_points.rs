@@ -176,6 +176,62 @@ fn tenant_supplied_build_command_forbidden(
         && build_command.is_some_and(|command| !command.trim().is_empty())
 }
 
+/// In multi-tenant mode, refuse any `repo_url` that does not name a recognised
+/// remote VCS endpoint. The `HostFsStartingPointProvider` interprets `repo_url`
+/// as a path argument to the configured Layer-1 snapshot provider (Git, Btrfs,
+/// ZFS, AgentFS), which will happily clone/snapshot any host-readable directory
+/// — including another tenant's source tree, the REST daemon's home, or
+/// system configuration. Without scheme validation a tenant could mint a
+/// starting point whose backing snapshot exposes that foreign content under
+/// the attacker's tenant ownership. Single-user deployments still accept
+/// arbitrary paths because the deployment owner is the only principal.
+fn tenant_supplied_repo_url_forbidden(state: &AppState, repo_url: &str) -> bool {
+    matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+        && !is_recognised_remote_repo_url(repo_url)
+}
+
+fn is_recognised_remote_repo_url(repo_url: &str) -> bool {
+    let trimmed = repo_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // `file:` URIs map straight to host paths and are the exfil vector this
+    // guard exists to close. Reject before the generic scheme branch.
+    if trimmed.starts_with("file://") || trimmed.starts_with("file:") {
+        return false;
+    }
+    // Accept anything that carries an explicit URL scheme (`http://`,
+    // `https://`, `git://`, `ssh://`, `memory://`, `s3://`, ...). The
+    // `HostFsStartingPointProvider` would still need a real fetchable URL,
+    // but other provider implementations (in-memory mock, custom plugins)
+    // are free to interpret schemes their own way. The important property
+    // is that an opaque scheme cannot be mistaken for a host filesystem
+    // path, which is what the threat model cares about.
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        let scheme_is_valid = !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if scheme_is_valid {
+            return true;
+        }
+    }
+    // SCP-style `user@host:path`. Require an `@` before the first `:` and
+    // reject anything that contains a path separator before that colon
+    // (so `/etc:passwd` or `C:\\repo` is not mistaken for a remote URL).
+    if let Some(colon) = trimmed.find(':') {
+        let before_colon = &trimmed[..colon];
+        let has_user_host = before_colon.contains('@')
+            && !before_colon.contains('/')
+            && !before_colon.contains('\\');
+        if has_user_host {
+            return true;
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Query parameters
 // ---------------------------------------------------------------------------
@@ -205,6 +261,17 @@ pub async fn create_starting_point(
 ) -> ServerResult<Json<StartingPointResponse>> {
     let provider = get_provider(&state)?;
     let kind = parse_kind(&request.kind)?;
+    if tenant_supplied_repo_url_forbidden(&state, &request.repo_url) {
+        tracing::warn!(
+            repo_url = %request.repo_url,
+            "rejected tenant-supplied starting-point server-local repo_url in multi-tenant mode"
+        );
+        return Err(ServerError::BadRequest(
+            "tenant-supplied starting-point repo URLs must use a recognised remote scheme \
+             (http(s)://, ssh://, git://, or user@host:path) in multi-tenant mode"
+                .to_string(),
+        ));
+    }
     if tenant_supplied_build_command_forbidden(&state, kind, request.build_command.as_deref()) {
         tracing::warn!(
             "rejected tenant-supplied starting-point build command in multi-tenant mode"
@@ -394,4 +461,56 @@ pub async fn delete_starting_point(
 
     debug!(id = %id, "starting point deleted");
     Ok(Json(serde_json::json!({ "deleted": id })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_recognised_remote_repo_url;
+
+    #[test]
+    fn remote_repo_url_accepts_well_known_schemes() {
+        for url in [
+            "https://github.com/example/repo.git",
+            "http://example.com/repo.git",
+            "git://example.com/repo.git",
+            "ssh://git@example.com/repo.git",
+            "memory://tenant/repo",
+            "git@github.com:example/repo.git",
+        ] {
+            assert!(
+                is_recognised_remote_repo_url(url),
+                "expected {url:?} to be treated as a remote repo URL"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_repo_url_rejects_server_local_paths() {
+        for url in [
+            "",
+            "   ",
+            "/etc/passwd",
+            "/home/another-tenant/private-repo",
+            "./local-repo",
+            "../escape",
+            "repo",
+            "C:\\Users\\victim\\repo",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+        ] {
+            assert!(
+                !is_recognised_remote_repo_url(url),
+                "expected {url:?} to be rejected as a server-local path"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_repo_url_rejects_pathy_colons_without_user_host() {
+        // Absolute POSIX paths with a literal colon must not be mistaken for
+        // SCP-style remotes.
+        assert!(!is_recognised_remote_repo_url("/etc:passwd"));
+        // SCP form requires both `@` and a hostname before the colon.
+        assert!(!is_recognised_remote_repo_url("host:path"));
+    }
 }

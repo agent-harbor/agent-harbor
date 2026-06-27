@@ -1041,6 +1041,89 @@ async fn test_multi_tenant_rejects_tenant_supplied_starting_point_build_command(
 }
 
 #[tokio::test]
+async fn test_multi_tenant_rejects_tenant_supplied_starting_point_server_local_repo_url() {
+    // Defense-in-depth: in multi-tenant mode the starting-points endpoint
+    // accepts an opaque `repo_url` string and hands it straight to the
+    // configured `StartingPointProvider`. A `HostFsStartingPointProvider`
+    // backed by any host-side `FsSnapshotProvider` (Git/Btrfs/ZFS/AgentFS)
+    // will then `git worktree add` / `cp` against that path with the REST
+    // daemon's authority. A tenant that knows or guesses the on-disk path
+    // of another tenant's repository (or any host-readable directory) could
+    // therefore mint a starting point whose backing snapshot exposes that
+    // foreign content under the attacker's tenant ownership. This test
+    // exercises the same provider wiring as
+    // `test_multi_tenant_rejects_tenant_supplied_starting_point_build_command`
+    // and asserts that the cross-tenant exfil path is closed at the REST
+    // boundary before the provider ever sees the request.
+    let mut log = TestLog::new("tenant-supplied-starting-point-server-local-repo-url");
+    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let (victim_repo_dir, victim_commit) = create_starting_point_test_repo();
+    let victim_repo_url = victim_repo_dir.path().to_string_lossy().to_string();
+    let work_dir = tempfile::tempdir().expect("starting point provider work dir");
+    let git_provider = GitProvider::with_config(
+        work_dir.path().join("shadows"),
+        work_dir.path().join("worktrees"),
+        false,
+    );
+    let provider = Arc::new(HostFsStartingPointProvider::new(Box::new(git_provider)))
+        as Arc<dyn StartingPointProvider>;
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+    let (base_url, handle) = spawn_server_with_starting_point_provider(config, provider).await;
+    let client = Client::new();
+    let token = create_jwt_token(Some(tenant_id));
+
+    let cases = [
+        (
+            "absolute-local-path",
+            victim_repo_url.clone(),
+            victim_commit.clone(),
+        ),
+        (
+            "relative-local-path",
+            "./not-a-real-repo".to_string(),
+            "HEAD".to_string(),
+        ),
+        (
+            "file-uri",
+            format!("file://{}", victim_repo_dir.path().display()),
+            victim_commit.clone(),
+        ),
+    ];
+
+    for (label, repo_url, commit) in cases {
+        let response = client
+            .post(format!("{}/api/v1/starting-points", base_url))
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&serde_json::json!({
+                "repo_url": repo_url,
+                "commit": commit,
+                "kind": "clean-clone"
+            }))
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("{label} request failed: {err}"));
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        log.record(format!(
+            "case={label} repo_url={repo_url} status={status} body={body}"
+        ));
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "{label}: multi-tenant starting-point creation must reject \
+             tenant-supplied server-local repo URLs; body={body}"
+        );
+    }
+
+    handle.abort();
+}
+
+#[tokio::test]
 async fn test_multi_tenant_rejects_server_local_browser_profile_onboarding() {
     let mut log = TestLog::new("server-local-browser-profile-onboarding");
     let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
