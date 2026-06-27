@@ -1,7 +1,7 @@
 ---
 title: Shared Review Harness
 status: Draft
-last_updated: 2025-12-13
+last_updated: 2026-06-27
 ---
 
 Your goal is to **improve the quality** of the requested review target by identifying issues, verifying them, and **fixing them immediately**.
@@ -25,6 +25,11 @@ The invocation context will state whether this is a changed-code review with a d
    - If you find a confirmed issue, **use your tools to fix it**.
    - Implement the fix in the code.
    - Re-run verification/tests again to ensure the fix works and doesn't break existing functionality.
+   - Tool commands must be finite. Do not start open-ended followers such as
+     `tail -f`, `watch`, foreground servers, or indefinite monitor loops. If you
+     need progress while a long verification command runs, use bounded polling or
+     a command that exits after a fixed condition/time, and terminate any
+     background monitor children before writing the final report.
 4. **COMMIT**:
    - Before you write the JSON report, you MUST persist every change you made into a git commit in your isolated workspace.
    - Run `git add` on each edited or newly-created path that you intend to list in `fixes_applied`, then run `git commit -m "review(<reviewer>): <one-line summary>"`. Substitute `<reviewer>` with the name of this review role (e.g. `security-injection`, `idioms`).

@@ -7143,6 +7143,53 @@ mod tests {
     }
 
     #[test]
+    fn embedded_review_prompts_reject_indefinite_monitor_commands() {
+        let mut args = common_args();
+        args.security_suite = true;
+
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over all tracked files\nTracked files: 1".to_string(),
+            file_list: vec!["src/lib.rs".to_string()],
+            diff: None,
+        };
+        let run_dir = tempfile::tempdir().expect("temp dir");
+
+        let prompts = build_prompt_package(
+            &AhLib::embedded(),
+            &subject,
+            &args,
+            &[],
+            run_dir.path(),
+            &resolve_reviewers(&args),
+        )
+        .expect("build prompt package");
+
+        assert!(
+            prompts.len() > 1,
+            "security suite should exercise multiple embedded review prompts"
+        );
+        for prompt in prompts {
+            assert!(
+                prompt.body.contains("Tool commands must be finite"),
+                "{} prompt must keep reviewers from leaving open-ended commands behind",
+                prompt.reviewer
+            );
+            assert!(
+                prompt.body.contains("`tail -f`"),
+                "{} prompt must name the stale monitor pattern that can hang review completion",
+                prompt.reviewer
+            );
+            assert!(
+                prompt.body.contains("terminate any")
+                    && prompt.body.contains("background monitor children"),
+                "{} prompt must require cleanup before the final report",
+                prompt.reviewer
+            );
+        }
+    }
+
+    #[test]
     fn path_scoped_codebase_prompt_tells_reviewers_not_to_drift() {
         let mut args = common_args();
         args.security = true;
