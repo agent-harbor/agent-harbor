@@ -38,6 +38,7 @@ use tracing::{debug, warn};
 
 use crate::enrollment::tokens::BootstrapTokenScope;
 use crate::executor_presence::ExecutorPresence;
+use crate::handlers::sessions::legacy_session_material_exists;
 use crate::models::InternalSession;
 use crate::state::AppState;
 use crate::vm_session_launcher::VmLaunchSpec;
@@ -1027,6 +1028,28 @@ async fn verify_parent_session_ownership(
     {
         Ok(Some(_)) => Ok(()),
         Ok(None) => {
+            if allow_unscoped {
+                if let Ok(tenant_uuid) = TenantId::new(tenant_id) {
+                    let tenant_ctx = TenantContext::new(tenant_uuid);
+                    match legacy_session_material_exists(state, &tenant_ctx, parent_id).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => {
+                            warn!(
+                                parent_session_id = %parent_id,
+                                tenant_id = %tenant_id,
+                                error = %error,
+                                "vm-sessions/launch: failed to verify legacy parent session material"
+                            );
+                            return Err(err(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "parent_session_lookup_failed",
+                                format!("verify legacy parent_session_id ownership: {error}"),
+                            ));
+                        }
+                    }
+                }
+            }
             warn!(
                 parent_session_id = %parent_id,
                 tenant_id = %tenant_id,

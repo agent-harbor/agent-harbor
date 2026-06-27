@@ -573,7 +573,7 @@ async fn require_tenant_parent_sessions(
     Ok(())
 }
 
-async fn legacy_session_material_exists(
+pub(crate) async fn legacy_session_material_exists(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,

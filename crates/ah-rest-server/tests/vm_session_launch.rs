@@ -36,11 +36,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
+use ah_core::EventStoragePolicy;
 use ah_local_db::{
     AdmissionController, AdmissionDecision, ConnectionBudget, Database, OperationClass,
     TaskLaunchParamsRecord, TenantContext, TenantId, Workload,
 };
 use ah_rest_api_contract::SessionStatus as ContractSessionStatus;
+use ah_rest_server::ahr_events::AhrEventWriterRegistry;
 use ah_rest_server::enrollment::svid::SvidIssuer;
 use ah_rest_server::enrollment::tokens::BootstrapTokenIssuer;
 use ah_rest_server::enrollment::{
@@ -2209,5 +2211,130 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
         parent_after.session.tenant_id.as_deref(),
         Some(PARENT_OWNERSHIP_ATTACKER_TENANT),
         "parent session ownership must remain bound to the authenticated tenant"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
+    let mut log = TestLog::new("parent-session-legacy-recording");
+    log.record("single-user parent_session_id may be a daemon recording session without DB row");
+
+    let recordings = tempfile::tempdir().expect("recordings tempdir");
+    let parent_session_id = format!("recording-parent-{}", Uuid::new_v4());
+    let registry =
+        AhrEventWriterRegistry::new(recordings.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+    registry
+        .write_event(
+            &parent_session_id,
+            &ah_rest_api_contract::SessionEvent::status(
+                ContractSessionStatus::Running,
+                1_782_572_538_000,
+            ),
+            0,
+        )
+        .expect("write parent recording event");
+    registry.finalize_session(&parent_session_id);
+
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.session_store =
+        Arc::new(ah_rest_server::models::InMemorySessionStore::new()) as Arc<dyn SessionStore>;
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Parent Legacy Recording Regression CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: "parent-legacy-recording-vm".to_string(),
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("single-user child session".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: Some(parent_session_id.clone()),
+        cwd: None,
+        model: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: None,
+        project_id: None,
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
+    };
+
+    let response = launch(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Json(req),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::OK,
+        "single-user VM launch must accept parent_session_id backed by AHR recording material. log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read launch response body");
+    let payload: Value = serde_json::from_slice(&body).expect("launch body is JSON");
+    log.record(format!("launch response: {payload:?}"));
+    assert_eq!(
+        payload["status"].as_str(),
+        Some("error"),
+        "stub launcher should reach dispatch and then fail only at the expected missing-QUIC leg"
+    );
+    assert_eq!(
+        payload["detail"].as_str(),
+        Some(SC7_NO_QUIC_DETAIL),
+        "legacy recording parent launch must pass ownership verification and reach dispatch"
+    );
+
+    let calls = launcher.recorded_calls().await;
+    assert_eq!(
+        calls.len(),
+        1,
+        "legacy recording parent launch must reach the VM launcher"
     );
 }
