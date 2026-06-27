@@ -61,6 +61,7 @@ pub mod session_file_cmd;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;
+pub mod ssh;
 pub mod starting_points;
 pub mod system;
 pub mod table_utils;
@@ -191,6 +192,21 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: task::TaskCommands,
     },
+    /// Run a remote agentic session over SSH (Linux/macOS).
+    ///
+    /// `ah ssh user@host[:port]` is the primary remote entry point. By default it
+    /// runs in in-place mode (file ops + commands act directly on the remote's
+    /// real filesystem, no sandbox). `--agentfs` selects the AgentFS overlay
+    /// backend; `--sandbox <profile>` selects the sandboxed backend. The retained
+    /// `ah task --remote` alias resolves to the same in-place default.
+    Ssh(ssh::SshArgs),
+    /// Run a remote agentic session over WinRM (Windows).
+    ///
+    /// The Windows/WinRM sibling of `ah ssh`. It shares the session model and
+    /// mode knobs, but the WinRM transport is scaffolded only — it parses and
+    /// resolves, and returns a documented not-yet-implemented error on open. Full
+    /// Windows execution lands in M6.
+    Winrm(ssh::WinrmArgs),
     /// Scheduled task management (Phase S.8).  Wraps the
     /// `/api/v1/scheduled-tasks` REST surface.
     #[command(name = "scheduled-task")]
@@ -469,6 +485,8 @@ impl Cli {
             Some(Commands::Health(args)) => self.merge_subcommand_config(map, args),
             Some(Commands::Acp(_)) => {}
             Some(Commands::Task { .. }) => {}
+            Some(Commands::Ssh(_)) => {}
+            Some(Commands::Winrm(_)) => {}
             Some(Commands::ScheduledTask(_)) => {}
             Some(Commands::Agent { .. }) => {}
             Some(Commands::Ask(_)) => {}

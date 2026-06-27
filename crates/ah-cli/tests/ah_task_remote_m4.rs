@@ -87,6 +87,13 @@ fn resolve_host_for_fixture(sshd: &LocalSshd) -> ah_remote_exec::RemoteHost {
 
 /// Open a `RemoteSession` for the fixture host, using the fixture's
 /// host-key-relaxed SshConfig (the daemon binary is the real M0 artifact).
+///
+/// M10 flipped the `ah task --remote` default to [`ServerMode::InPlace`] (the
+/// spec default, SSH-Remote-Sessions §1.3): `ah task --remote` is now an alias
+/// for `ah ssh`, which runs in-place/no-sandbox by default. In-place mode acts
+/// directly on the real remote filesystem (no overlay, no shim deploy), which is
+/// exactly what these end-to-end assertions check (the file the remote command
+/// writes must persist on the real remote disk and be readable back over SSH).
 async fn open_session(sshd: &LocalSshd, host: ah_remote_exec::RemoteHost) -> RemoteSession {
     RemoteSession::open(RemoteSessionConfig {
         host,
@@ -94,7 +101,7 @@ async fn open_session(sshd: &LocalSshd, host: ah_remote_exec::RemoteHost) -> Rem
         daemon_binary: require_daemon(),
         fs_shim_binary: None,
         idle_timeout_secs: None,
-        mode: ServerMode::Agentfs,
+        mode: ServerMode::InPlace,
         workdir: None,
     })
     .await

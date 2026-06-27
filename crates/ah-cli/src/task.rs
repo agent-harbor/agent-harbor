@@ -1613,32 +1613,76 @@ impl TaskCreateArgs {
         &self,
         config_json: &serde_json::Value,
     ) -> Result<Option<(Vec<(String, String)>, DetachedRemoteSession)>> {
-        use crate::remote;
+        use crate::remote::{self, RemoteTransport};
+        use ah_remote_session::ServerMode;
 
         let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
         let password_from_env = std::env::var("AH_REMOTE_PASSWORD").ok();
-        let target = remote::resolve_remote_target(&self.remote, &defaults, password_from_env)?;
-        let target = match target {
-            Some(t) => t,
+        // Funnel both `ah ssh` and the `ah task --remote` alias through one
+        // resolver so the resolved config (transport + host/auth + backend mode)
+        // is identical for identical inputs (SSH-Remote-Sessions §1.3). The
+        // backend mode comes from the `--agentfs`/`--sandbox` knobs `ah ssh`
+        // populates on `self.remote.mode`; the plain alias leaves it at the
+        // in-place default.
+        let resolved = remote::resolve_remote_session(
+            self.remote.transport,
+            &self.remote,
+            &self.remote.mode,
+            &defaults,
+            password_from_env,
+        )?;
+        let resolved = match resolved {
+            Some(r) => r,
             None => return Ok(None),
         };
+        let remote::ResolvedRemoteSession {
+            transport,
+            target,
+            mode,
+        } = resolved;
 
-        // The AgentFS interpose shim must be present locally: in remote mode the
-        // agent's file syscalls have no local mount to fall back to, so a missing
-        // shim is a hard error (it would silently hit the real local FS).
+        // WinRM is scaffolded but not yet executable: parse + resolve succeed,
+        // but actually opening a session returns the documented not-yet error.
+        // Full Windows execution lands in M6 (SSH-Remote-Sessions §1.2, §6).
+        if transport == RemoteTransport::Winrm {
+            return Err(crate::remote::winrm_not_yet_implemented_error().into());
+        }
+
+        // `--sandbox <profile>` selects the overlay backend and records the
+        // profile, but applying the platform sandbox profile on the remote is
+        // not yet implemented. Surface that clearly rather than silently running
+        // unsandboxed (do NOT fake it).
+        if mode.sandbox_not_yet_applied() {
+            tracing::warn!(
+                profile = mode.sandbox_profile.as_deref().unwrap_or_default(),
+                "`--sandbox <profile>` selected the AgentFS overlay backend, but \
+                 applying the platform sandbox profile on the remote is not yet \
+                 implemented; the session runs in overlay mode WITHOUT the sandbox \
+                 profile (remote-side sandbox application is tracked for a later \
+                 milestone)"
+            );
+        }
+
+        // The AgentFS interpose shim is required only for the overlay/sandbox
+        // backends (the agent's forwarded file ops share the daemon's FsCore via
+        // the deployed shim). In-place mode acts directly on the real remote FS
+        // and needs no shim, but the *local* agent still preloads it to forward
+        // its own syscalls over the FD-less protocol, so it is required in every
+        // remote mode: in remote mode the agent's syscalls have no local mount to
+        // fall back to, so a missing shim would silently hit the real local FS.
         let shim_path = crate::sandbox::find_agentfs_interpose_shim().ok_or_else(|| {
             anyhow::anyhow!(
-                "AgentFS interpose shim not found; it is required for `ah task --remote`. \
-                 Build it with `just build-interpose-test-binaries` or set \
-                 AGENTFS_INTERPOSE_SHIM / install the workspace artifacts."
+                "AgentFS interpose shim not found; it is required for remote sessions \
+                 (`ah ssh` / `ah task --remote`). Build it with \
+                 `just build-interpose-test-binaries` or set AGENTFS_INTERPOSE_SHIM / \
+                 install the workspace artifacts."
             )
         })?;
 
         let daemon_binary = remote::find_remote_session_daemon().ok_or_else(|| {
             anyhow::anyhow!(
                 "ah-remote-session-daemon binary not found; it is required to serve the \
-                 remote AgentFS + command-exec session. Build it or set \
-                 AH_REMOTE_SESSION_DAEMON_BIN."
+                 remote session. Build it or set AH_REMOTE_SESSION_DAEMON_BIN."
             )
         })?;
 
@@ -1646,28 +1690,31 @@ impl TaskCreateArgs {
             host = %target.host.connection_string(),
             os = ?target.host.os,
             workdir = ?target.workdir,
-            "Opening SSH remote session for ah task --remote"
+            mode = ?mode.server_mode,
+            "Opening SSH remote session"
         );
+
+        // In-place mode (the default) does not deploy the interpose shim to the
+        // remote (command-exec children act on the real FS directly); the overlay
+        // and sandbox backends deploy it so remote children share the agent's
+        // FsCore over the daemon loopback (§4.6).
+        let fs_shim_binary = match mode.server_mode {
+            ServerMode::InPlace => None,
+            ServerMode::Agentfs => Some(shim_path.clone()),
+        };
 
         let session =
             ah_remote_session::RemoteSession::open(ah_remote_session::RemoteSessionConfig {
                 host: target.host.clone(),
                 ssh_config: remote::ssh_config_for_remote(),
                 daemon_binary,
-                // Deploy the same interpose shim the local agent preloads so the
-                // remote command-exec children share the agent's FsCore over the
-                // daemon's loopback socket (§4.6). For a loopback session this is
-                // ABI-compatible; cross-arch deploys are an M5/M6 concern.
-                fs_shim_binary: Some(shim_path.clone()),
+                fs_shim_binary,
                 // Reap the remote daemon after the agent disconnects (the agent
                 // runs detached past this `ah task` invocation; M7 owns
                 // supervised teardown on agent exit).
                 idle_timeout_secs: Some(REMOTE_SESSION_IDLE_TIMEOUT_SECS),
-                // `ah task --remote` keeps the AgentFS overlay backend for now;
-                // the in-place default + mode knobs are wired into the new
-                // `ah ssh` command in M10. The agentfs mode preserves the
-                // existing M4/M7/M8 behaviour (shim deploy + FsCore).
-                mode: ah_remote_session::ServerMode::Agentfs,
+                // Default in-place; `--agentfs`/`--sandbox` flip to the overlay.
+                mode: mode.server_mode,
                 workdir: target.workdir.as_ref().map(|p| p.display().to_string()),
             })
             .await

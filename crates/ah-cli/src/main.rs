@@ -253,6 +253,14 @@ async fn main() -> Result<()> {
                 )
                 .await
         }
+        Some(Commands::Ssh(args)) => {
+            let fs_snapshots = cli.fs_snapshots.unwrap_or_default();
+            args.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
+        }
+        Some(Commands::Winrm(args)) => {
+            let fs_snapshots = cli.fs_snapshots.unwrap_or_default();
+            args.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
+        }
         Some(Commands::ScheduledTask(args)) => args.subcommand.run(&config_result.config).await,
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,

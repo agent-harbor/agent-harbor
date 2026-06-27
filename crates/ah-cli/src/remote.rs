@@ -28,6 +28,7 @@ use std::path::PathBuf;
 
 use ah_domain_types::OperatingSystem;
 use ah_remote_exec::{AuthMethod, RemoteHost, SshConfig};
+use ah_remote_session::ServerMode;
 use anyhow::{Context, Result, bail};
 
 /// CLI flags for `ah task --remote`.
@@ -65,6 +66,148 @@ pub struct RemoteTaskArgs {
     /// Remote working directory to root the AgentFS session in.
     #[arg(long = "remote-workdir", value_name = "PATH")]
     pub remote_workdir: Option<PathBuf>,
+
+    /// Server-backend mode for the remote session (in-place by default).
+    ///
+    /// Not parsed as `ah task --remote` flags (the bare `--sandbox`/`--agentfs`
+    /// names belong to `ah ssh`/`ah winrm`, and `ah task`'s `--sandbox` already
+    /// means the *local* sandbox). It is populated programmatically by `ah ssh`
+    /// / `ah winrm` from their `--agentfs`/`--sandbox` knobs so both entry points
+    /// share one launch path. Left at its default (in-place, no sandbox) for the
+    /// plain `ah task --remote` alias.
+    #[arg(skip)]
+    pub mode: RemoteModeArgs,
+
+    /// Transport flavour (SSH for `ah task --remote`/`ah ssh`; WinRM for
+    /// `ah winrm`). Populated programmatically; defaults to SSH.
+    #[arg(skip)]
+    pub transport: RemoteTransport,
+}
+
+/// Typed errors for the remote-session transports.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RemoteTransportError {
+    /// The WinRM transport is scaffolded (it parses + resolves) but cannot yet
+    /// open a session: full Windows execution lands in M6.
+    #[error(
+        "the WinRM transport (`ah winrm`) is not yet implemented: \
+         Windows remote-session support lands in M6. The target was parsed and \
+         resolved successfully, but no WinRM session can be opened yet."
+    )]
+    WinrmNotYetImplemented,
+}
+
+/// Construct the documented "WinRM not yet implemented" error returned when an
+/// `ah winrm` session is actually opened (parsing + resolution still succeed).
+pub fn winrm_not_yet_implemented_error() -> RemoteTransportError {
+    RemoteTransportError::WinrmNotYetImplemented
+}
+
+/// The transport flavour used to reach the remote host.
+///
+/// `ah ssh` selects [`RemoteTransport::Ssh`] (Linux/macOS, OpenSSH); `ah winrm`
+/// selects [`RemoteTransport::Winrm`] (Windows, WinRM). The two share the session
+/// model and the mode knobs and differ only in the transport/auth and the per-OS
+/// injection + PTY backends (SSH-Remote-Sessions §1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteTransport {
+    /// OpenSSH transport (Linux/macOS remote targets). The default.
+    #[default]
+    Ssh,
+    /// WinRM transport (Windows remote targets). The transport is scaffolded but
+    /// not yet executable — actually opening a WinRM session returns a documented
+    /// not-yet-implemented error (full Windows execution lands in M6).
+    Winrm,
+}
+
+/// Server-backend mode knobs shared by `ah ssh` / `ah winrm`
+/// (SSH-Remote-Sessions §1.1, §3).
+///
+/// Off by default: a remote session runs in **in-place mode, no sandbox** — file
+/// ops and commands apply directly to the remote's real filesystem.
+///
+/// - `--agentfs` selects the AgentFS overlay backend (`ServerMode::Agentfs`):
+///   copy-on-write + snapshots.
+/// - `--sandbox <profile>` selects the sandboxed backend: the overlay plus the
+///   platform sandbox profile. The two flags are mutually exclusive.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct RemoteModeArgs {
+    /// Run the remote daemon with the AgentFS overlay backend (copy-on-write +
+    /// snapshots) instead of the default in-place real-filesystem backend.
+    #[arg(long = "agentfs", group = "remote_mode")]
+    pub agentfs: bool,
+
+    /// Run the remote daemon with the sandboxed backend (AgentFS overlay + the
+    /// named platform sandbox profile). Implies the overlay backend.
+    ///
+    /// NOTE: selecting `--sandbox` enables the overlay backend and records the
+    /// requested profile, but applying the platform sandbox profile *on the
+    /// remote* is not yet implemented (tracked as remote-side hardening). The
+    /// profile is plumbed through; see [`ResolvedRemoteMode::sandbox_profile`].
+    #[arg(long = "sandbox", value_name = "PROFILE", group = "remote_mode")]
+    pub sandbox: Option<String>,
+}
+
+/// The fully-resolved server-backend selection for a remote session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRemoteMode {
+    /// The daemon backend to launch (`InPlace` by default; `Agentfs` for both
+    /// `--agentfs` and `--sandbox`).
+    pub server_mode: ServerMode,
+    /// The requested sandbox profile, when `--sandbox <profile>` was given. The
+    /// backend is the overlay (`server_mode == Agentfs`); the profile is recorded
+    /// so the daemon launch can apply it once remote-side sandbox application is
+    /// implemented (M6/hardening). `None` for in-place and plain `--agentfs`.
+    pub sandbox_profile: Option<String>,
+}
+
+impl Default for ResolvedRemoteMode {
+    /// The spec default: in-place, no sandbox (SSH-Remote-Sessions §1.3).
+    fn default() -> Self {
+        Self {
+            server_mode: ServerMode::InPlace,
+            sandbox_profile: None,
+        }
+    }
+}
+
+impl ResolvedRemoteMode {
+    /// `true` when `--sandbox <profile>` was selected but the remote-side profile
+    /// application is not yet implemented (the caller should surface a clear
+    /// not-yet-applied note rather than silently dropping the request).
+    pub fn sandbox_not_yet_applied(&self) -> bool {
+        self.sandbox_profile.is_some()
+    }
+}
+
+/// Resolve the server-backend mode from the `--agentfs`/`--sandbox` knobs.
+///
+/// Defaults to in-place / no sandbox. `--agentfs` selects the overlay backend;
+/// `--sandbox <profile>` selects the overlay backend AND records the profile.
+/// The two flags are mutually exclusive (enforced by clap's `remote_mode`
+/// group, and re-checked here for the programmatic callers).
+pub fn resolve_remote_mode(args: &RemoteModeArgs) -> Result<ResolvedRemoteMode> {
+    if args.agentfs && args.sandbox.is_some() {
+        bail!("--agentfs and --sandbox are mutually exclusive");
+    }
+    if let Some(profile) = &args.sandbox {
+        if profile.trim().is_empty() {
+            bail!("--sandbox requires a non-empty profile name");
+        }
+        return Ok(ResolvedRemoteMode {
+            // The sandbox backend is the overlay plus a platform profile; select
+            // the overlay path and carry the profile for the daemon launch.
+            server_mode: ServerMode::Agentfs,
+            sandbox_profile: Some(profile.clone()),
+        });
+    }
+    if args.agentfs {
+        return Ok(ResolvedRemoteMode {
+            server_mode: ServerMode::Agentfs,
+            sandbox_profile: None,
+        });
+    }
+    Ok(ResolvedRemoteMode::default())
 }
 
 /// A fully-resolved remote target: the host/auth to connect with plus the
@@ -75,6 +218,48 @@ pub struct ResolvedRemoteTarget {
     pub host: RemoteHost,
     /// Optional remote working directory (`--remote-workdir`).
     pub workdir: Option<PathBuf>,
+}
+
+/// A fully-resolved remote session config: the transport flavour, the connection
+/// target, and the server-backend mode. This is the single value both `ah ssh`
+/// and the `ah task --remote` alias funnel through, so the two produce an
+/// **identical** resolved config for the same inputs (the alias requirement,
+/// SSH-Remote-Sessions §1.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRemoteSession {
+    /// The transport flavour (SSH for `ah ssh` / `ah task --remote`; WinRM for
+    /// `ah winrm`).
+    pub transport: RemoteTransport,
+    /// The resolved host + optional workdir.
+    pub target: ResolvedRemoteTarget,
+    /// The resolved server-backend mode (in-place by default).
+    pub mode: ResolvedRemoteMode,
+}
+
+/// Resolve a complete remote session config from the connection flags, the mode
+/// knobs, the transport flavour, and the config defaults.
+///
+/// Returns `Ok(None)` when no target is present (a local task — unchanged
+/// behavior). Both the `ah ssh` command and the `ah task --remote` alias call
+/// this with the SAME inputs for the same user request, so their resolved
+/// configs are byte-for-byte equal (the alias invariant).
+pub fn resolve_remote_session(
+    transport: RemoteTransport,
+    target_args: &RemoteTaskArgs,
+    mode_args: &RemoteModeArgs,
+    defaults: &RemoteConfigDefaults,
+    password_from_env: Option<String>,
+) -> Result<Option<ResolvedRemoteSession>> {
+    let target = match resolve_remote_target(target_args, defaults, password_from_env)? {
+        Some(t) => t,
+        None => return Ok(None),
+    };
+    let mode = resolve_remote_mode(mode_args)?;
+    Ok(Some(ResolvedRemoteSession {
+        transport,
+        target,
+        mode,
+    }))
 }
 
 /// Default config-schema values for a remote target (mirrors the flags), used

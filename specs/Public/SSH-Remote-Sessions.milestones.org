@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M9 done (in-place default server backend landed); next is M10 (ah ssh / ah winrm rebrand + mode knobs), then M11 (internet binary provisioning); M5/M6 + M8 Test B remain
+  :next_steps: M0–M10 done (ah ssh / ah winrm rebrand + in-place-default/--agentfs/--sandbox mode knobs landed); next is M11 (internet binary provisioning); M5/M6 (macOS via ah ssh / Windows via ah winrm) + M8 Test B remain
   :last_updated: 2026-06-27
-  :current_milestone: M10
+  :current_milestone: M11
   :status: draft
   :END:
 
@@ -422,23 +422,29 @@
 
 ** M10: ~ah ssh~ / ~ah winrm~ rebrand + mode knobs
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] New ~ah ssh user@host[:port]~ command (primary remote entry point) wrapping the M4 RemoteSession wiring; default in-place mode + no sandbox.
-    - [ ] ~--agentfs~ and ~--sandbox <profile>~ knobs select the overlay/sandbox backends (M2/M3 path); ~--workdir~, ~--key/--password/--agent~, ~--os~.
-    - [ ] Retain ~ah task --remote~ as an alias mapping to the ~ah ssh~ path.
-    - [ ] Scaffold ~ah winrm~ as the Windows/WinRM sibling (transport stub + shared session model; full Windows support is M6).
-    - [ ] Docs: update ~CLI.md~ + the remote-sessions guide for ~ah ssh~/~ah winrm~ and the modes.
+    - [X] New ~ah ssh user@host[:port]~ command (primary remote entry point) wrapping the M4 RemoteSession wiring; default in-place mode + no sandbox. Added as a top-level ~Commands::Ssh(ssh::SshArgs)~ (~crates/ah-cli/src/ssh.rs~, registered in ~crates/ah-cli/src/lib.rs~ + dispatched in ~crates/ah-cli/src/main.rs~). It builds a ~TaskCreateArgs~ and funnels through the SAME launch path as ~ah task --remote~, so the resolved config is identical.
+    - [X] ~--agentfs~ and ~--sandbox <profile>~ knobs select the overlay/sandbox backends (M2/M3 path); ~--workdir~, ~--key/--password/--agent-auth~, ~--os~. Mode knobs live in ~RemoteModeArgs~ (~crates/ah-cli/src/remote.rs~) and resolve via ~resolve_remote_mode~ to a ~ResolvedRemoteMode { server_mode, sandbox_profile }~ (in-place default; ~--agentfs~/~--sandbox~ → overlay). *~--sandbox <profile>~ selects the overlay backend and records the profile, but applying the platform sandbox profile on the remote is NOT yet implemented — the daemon runs the overlay WITHOUT the profile and a clear warning is emitted (not faked). Remote-side sandbox-profile application is deferred (M6/hardening).*
+    - [X] Retain ~ah task --remote~ as an alias mapping to the ~ah ssh~ path. Both funnel through ~resolve_remote_session~ (~crates/ah-cli/src/remote.rs~), producing an identical ~ResolvedRemoteSession~ (transport + host/auth + in-place default backend). ~open_remote_session_and_env~ (~crates/ah-cli/src/task.rs~) was flipped from the pinned ~ServerMode::Agentfs~ to the resolved mode (in-place default).
+    - [X] Scaffold ~ah winrm~ as the Windows/WinRM sibling (transport stub + shared session model; full Windows support is M6). Added as ~Commands::Winrm(ssh::WinrmArgs)~ sharing ~SshArgs~'s surface with ~RemoteTransport::Winrm~; it parses + resolves identically, and opening a session returns the documented typed ~RemoteTransportError::WinrmNotYetImplemented~ (message references M6).
+    - [X] Docs: update ~CLI.md~ + the remote-sessions guide for ~ah ssh~/~ah winrm~ and the modes. ~specs/Public/CLI.md~ (new ~ah ssh~/~ah winrm~ section + ~ah task --remote~ alias section) and ~docs/guides/remote-sessions.md~ (retitled to ~ah ssh~, modes section, in-place default, ~--agentfs~/~--sandbox~ examples, WinRM note).
 
 *** Verification
     - test_name: ah_ssh_command_defaults_to_inplace_no_sandbox
-      description: ah ssh resolves to in-place mode with no sandbox by default; --agentfs/--sandbox flip the backend
-      status: pending
+      description: ah ssh resolves to in-place mode with no sandbox by default; --agentfs/--sandbox flip the backend (asserts on the resolved ServerMode + sandbox profile, incl. the mutually-exclusive and empty-profile rejections)
+      file: crates/ah-cli/tests/ah_ssh_m10.rs
+      status: passed
     - test_name: ah_task_remote_alias_maps_to_ah_ssh
-      description: ah task --remote is accepted as an alias and produces the same resolved remote config as ah ssh
-      status: pending
+      description: ah task --remote is accepted as an alias and produces the same resolved remote config (transport + host/auth + in-place ServerMode default) as ah ssh
+      file: crates/ah-cli/tests/ah_ssh_m10.rs
+      status: passed
+    - test_name: ah_winrm_resolves_and_reports_not_yet_implemented
+      description: ah winrm parses + resolves through the shared path (transport=WinRM, same in-place default + host/auth) and reports the documented WinRM-not-yet-implemented typed error on open (full Windows execution is M6)
+      file: crates/ah-cli/tests/ah_ssh_m10.rs
+      status: passed
 
 ** M11: Binary provisioning via internet download
    :PROPERTIES:

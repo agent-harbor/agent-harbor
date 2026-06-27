@@ -1,22 +1,47 @@
-# Remote Sessions over SSH (`ah task --remote`)
+# Remote Sessions over SSH (`ah ssh`)
 
 This how-to covers running an Agent Harbor session against a **remote** machine
 over SSH: the agent runs locally, but the files it edits and the commands it
-launches resolve on the remote host. For the full design see
+launches resolve on the remote host. The primary command is **`ah ssh
+user@host`**; **`ah task --remote user@host`** is a retained alias that resolves
+to the same config. For Windows targets see `ah winrm` (scaffolded; M6). For the
+full design see
 [`specs/Public/SSH-Remote-Sessions.md`](../../specs/Public/SSH-Remote-Sessions.md);
-for the flag reference see the `ah task --remote` entry in
+for the flag reference see the `ah ssh` / `ah winrm` entry in
 [`specs/Public/CLI.md`](../../specs/Public/CLI.md).
 
-> Status: Linux remote targets (the M4 vertical slice). macOS and Windows
-> targets land in later milestones (M5/M6).
+> Status: Linux remote targets over `ah ssh` (the M4/M9 vertical slice, in-place
+> default backend). macOS lands in M5 (also `ah ssh`); Windows lands in M6 (via
+> `ah winrm`, currently transport-stubbed).
+
+## Modes (server backend)
+
+A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
+
+- **In-place (default, no sandbox).** File ops and commands act directly on the
+  remote's real filesystem under `--workdir`. No overlay, no workspace
+  population — the remote's own working tree *is* the workspace. This is what
+  `ah ssh user@host` (and the `ah task --remote` alias) use unless a mode knob is
+  given.
+- **`--agentfs`.** Run the remote daemon with the AgentFS overlay (copy-on-write
+  + snapshots) for isolation/snapshotting on the remote.
+- **`--sandbox <profile>`.** Select the sandboxed backend (overlay + a platform
+  sandbox profile). NOTE: this currently enables the overlay and records the
+  profile, but **applying the platform sandbox profile on the remote is not yet
+  implemented** — the session runs in overlay mode without the profile, and a
+  warning is emitted. Remote-side sandbox application is tracked for a later
+  milestone.
+
+`--agentfs` and `--sandbox` are mutually exclusive.
 
 ## What it does
 
 ```
   LOCAL machine                          REMOTE machine (SSH server)
   ────────────────────────               ─────────────────────────────
-  ah task --remote user@host             ah-remote-session-daemon
-    └─ agent + 2 interpose shims  ──SSH──▶  ├─ AgentFS FS service (one FsCore)
+  ah ssh user@host                       ah-remote-session-daemon
+    └─ agent + 2 interpose shims  ──SSH──▶  ├─ FS service (in-place real FS,
+                                            │   or AgentFS overlay w/ --agentfs)
                                             └─ command-exec service (PTY)
 ```
 
@@ -38,30 +63,50 @@ for the flag reference see the `ah task --remote` entry in
   `AH_REMOTE_SESSION_DAEMON_BIN` to point at it explicitly if it is not next to
   the `ah` binary or in the workspace `target/` directory.
 - The AgentFS interpose shim built locally (required: in remote mode there is no
-  local mount to fall back to). `ah task --remote` errors clearly if it is
-  missing.
+  local mount to fall back to). `ah ssh` / `ah task --remote` error clearly if it
+  is missing.
 
 ## Quick start
 
-Key-file auth (recommended):
+Key-file auth (recommended), default in-place mode:
 
 ```bash
-ah task --remote user@build-box \
-        --remote-key ~/.ssh/id_ed25519 \
-        --agent claude \
-        --prompt "implement the feature and run the tests"
+ah ssh user@build-box \
+       --key ~/.ssh/id_ed25519 \
+       --agent claude \
+       -- "implement the feature and run the tests"
 ```
 
 SSH agent:
 
 ```bash
-ah task --remote user@build-box:2222 --remote-agent --agent codex --prompt "..."
+ah ssh user@build-box:2222 --agent-auth --agent codex -- "..."
 ```
 
 Password (read from the environment, never the command line):
 
 ```bash
-AH_REMOTE_PASSWORD='…' ah task --remote user@legacy-vm --remote-password \
+AH_REMOTE_PASSWORD='…' ah ssh user@legacy-vm --password \
+        --agent claude -- "..."
+```
+
+AgentFS overlay backend (isolation / snapshots on the remote):
+
+```bash
+ah ssh user@build-box --agentfs --agent claude -- "..."
+```
+
+Windows target (WinRM — scaffolded; opening a session currently reports a
+documented not-yet-implemented error, full support in M6):
+
+```bash
+ah winrm admin@win-host --agent claude -- "..."
+```
+
+The retained alias resolves to the same in-place default config:
+
+```bash
+ah task --remote user@build-box --remote-key ~/.ssh/id_ed25519 \
         --agent claude --prompt "..."
 ```
 

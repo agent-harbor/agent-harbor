@@ -314,7 +314,61 @@ Local task creation preserves the existing repository/task-file workflow.
 Direct `ah task create --remote-server <URL>` submission to `POST /api/v1/tasks`
 is planned, but is not wired in M18.
 
-#### ah task --remote (SSH Remote Sessions)
+#### ah ssh / ah winrm (SSH Remote Sessions)
+
+```text
+ah ssh <user@host[:port]> \
+       [--key <PATH> | --password | --agent-auth] \
+       [--os <linux|macos|windows>] \
+       [--workdir <PATH>] \
+       [--agentfs | --sandbox <PROFILE>] \
+       --agent <AGENT> -- "<TASK>"
+
+ah winrm <user@host> …            # Windows targets (WinRM transport)
+ah task --remote <user@host> …    # retained alias for `ah ssh`
+```
+
+`ah ssh user@host[:port]` is the **primary remote entry point**. It runs the
+agent **locally** while its filesystem operations and launched commands execute
+on a **remote** Linux/macOS host reached over SSH. The remote host is the source
+of truth for both files and process execution; the local machine contributes
+only the agent process and the two interpose shims.
+
+`ah winrm user@host` is the Windows/WinRM sibling. It shares the session model
+and the mode knobs below, but the WinRM transport is currently **scaffolded
+only**: it parses and resolves the target, and returns a documented
+not-yet-implemented error when a session is opened. Full Windows execution lands
+in M6.
+
+**Default mode: in-place, no sandbox.** File ops and commands apply directly to
+the remote's real filesystem under `--workdir` (default: the remote login
+directory). No overlay, no workspace population.
+
+| Flag                       | Meaning                                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------------- |
+| `<user@host[:port]>`       | Remote target (positional). Port defaults to 22.                                              |
+| `--key <PATH>`             | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                   |
+| `--password`               | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).     |
+| `--agent-auth`             | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                       |
+| `--os <OS>`                | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                               |
+| `--workdir <PATH>`         | Remote working directory the session operates in (in-place root / overlay root).               |
+| `--agentfs`                | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place. |
+| `--sandbox <PROFILE>`      | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.    |
+
+**Mode knobs (off by default).** `--agentfs` runs the remote daemon with the
+AgentFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
+mutually exclusive. NOTE: `--sandbox` currently enables the overlay backend and
+records the requested profile, but **applying the platform sandbox profile on the
+remote is not yet implemented** — the session runs in overlay mode without the
+profile, and a warning is emitted. Remote-side sandbox application is tracked for
+a later milestone.
+
+#### ah task --remote (alias)
+
+`ah task --remote <user@host[:port]>` is retained as an **alias** for `ah ssh`:
+it resolves to the same remote config (transport, host/auth, and the same
+**in-place** default backend). Absent `--remote`, `ah task` behaves exactly as
+before (local execution).
 
 ```text
 ah task --remote <user@host[:port]> \
@@ -324,12 +378,6 @@ ah task --remote <user@host[:port]> \
         --agent <AGENT> --prompt "<TASK>"
 ```
 
-`--remote` runs the agent **locally** while its filesystem operations and
-launched commands execute on a **remote** host reached over SSH. The remote host
-is the source of truth for both files and process execution; the local machine
-contributes only the agent process and the two interpose shims. Absent
-`--remote`, `ah task` behaves exactly as before (local execution).
-
 | Flag                       | Meaning                                                                                       |
 | -------------------------- | --------------------------------------------------------------------------------------------- |
 | `--remote <user@host[:port]>` | Remote SSH target. Switches the session into remote mode. Port defaults to 22.            |
@@ -337,10 +385,11 @@ contributes only the agent process and the two interpose shims. Absent
 | `--remote-password`        | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).     |
 | `--remote-agent`           | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                       |
 | `--remote-os <OS>`         | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                               |
-| `--remote-workdir <PATH>`  | Remote working directory to root the AgentFS session in.                                        |
+| `--remote-workdir <PATH>`  | Remote working directory to root the session in.                                               |
 
-Auth precedence: an explicit auth flag wins; otherwise the `[remote]` config
-default; otherwise a key file if one is available; otherwise the SSH agent.
+Auth precedence (both `ah ssh` and `ah task --remote`): an explicit auth flag
+wins; otherwise the `[remote]` config default; otherwise a key file if one is
+available; otherwise the SSH agent.
 
 Config-schema defaults (mirroring the flags) live under `[remote]` for
 non-interactive use:
