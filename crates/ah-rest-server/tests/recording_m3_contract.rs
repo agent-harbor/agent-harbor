@@ -34,10 +34,12 @@ use ah_recorder::{
     format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, RecData, Record},
     reader::AhrReader,
 };
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, ahr_events::events_ahr_path,
     dependencies::DefaultServerDependencies,
 };
+use futures::StreamExt;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -75,6 +77,23 @@ fn create_jwt_token(tenant_id: &str) -> String {
         &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
     )
     .expect("encode JWT")
+}
+
+fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock should be after epoch")
+        .as_nanos();
+    let dir = PathBuf::from("target/test-logs/recording-m3-contract");
+    std::fs::create_dir_all(&dir).expect("create test log dir");
+    let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+    std::fs::write(&path, contents).expect("write test log");
+    path
+}
+
+fn log_failure_hint(path: &Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("test log: {} ({size} bytes)", path.display())
 }
 
 struct Harness {
@@ -293,6 +312,26 @@ async fn register_session(harness: &Harness, session_id: &str) {
         .expect("register session row");
 }
 
+async fn create_session_via_rest(client: &Client, harness: &Harness) -> String {
+    let response = client
+        .post(format!("{}/api/v1/sessions", harness.base_url))
+        .bearer_auth(create_jwt_token(DEFAULT_TENANT_ID))
+        .json(&serde_json::json!({
+            "prompt": "recording append live SSE regression",
+            "workspace_path": "/tmp/ah-recording-append-live-sse"
+        }))
+        .send()
+        .await
+        .expect("create session");
+    let status = response.status();
+    if status != StatusCode::OK && status != StatusCode::CREATED {
+        let body = response.text().await.unwrap_or_default();
+        panic!("create session failed with {status}: {body}");
+    }
+    let body: Value = response.json().await.expect("create session json");
+    body["session_id"].as_str().expect("session_id").to_string()
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -319,6 +358,100 @@ async fn recording_append_persists_to_events_ahr_at_expected_path() {
     );
     let seqs = read_agent_event_indices(&events_path);
     assert_eq!(seqs, vec![1, 2, 3]);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_append_broadcasts_uploaded_session_events_to_sse_and_timeline() {
+    let log_path = write_test_log(
+        "recording-append-broadcasts-uploaded-session-events",
+        "verifies uploaded AHR SessionEvent frames reach live SSE subscribers and timeline replay\n",
+    );
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    let client = harness.client();
+    let session_id = create_session_via_rest(&client, &harness).await;
+
+    let sse_response = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/events",
+            harness.base_url, session_id
+        ))
+        .bearer_auth(create_jwt_token(DEFAULT_TENANT_ID))
+        .send()
+        .await
+        .expect("open SSE stream");
+    assert_eq!(
+        sse_response.status(),
+        StatusCode::OK,
+        "SSE stream did not open; {}",
+        log_failure_hint(&log_path)
+    );
+    let mut sse_stream = sse_response.bytes_stream();
+
+    let message = "recording-backed live event from uploaded AHR";
+    let uploaded_event = SessionEvent::log(
+        SessionLogLevel::Info,
+        message.to_string(),
+        None,
+        1_700_000_123_456,
+    );
+    let payload = serde_json::to_vec(&uploaded_event).expect("serialize session event");
+    let record = agent_record(1, &payload);
+    let resp = post_append(&client, &harness, &session_id, &[record]).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "recording append failed; {}",
+        log_failure_hint(&log_path)
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), sse_stream.next())
+            .await
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        let chunk = chunk.expect("SSE chunk");
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+        if seen.contains(message) {
+            break;
+        }
+    }
+    assert!(
+        seen.contains(message),
+        "SSE stream did not include uploaded recording event; seen={seen:?}; {}",
+        log_failure_hint(&log_path)
+    );
+
+    let timeline: Value = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/timeline",
+            harness.base_url, session_id
+        ))
+        .bearer_auth(create_jwt_token(DEFAULT_TENANT_ID))
+        .send()
+        .await
+        .expect("timeline request")
+        .json()
+        .await
+        .expect("timeline json");
+    let labels = timeline["moments"]
+        .as_array()
+        .expect("timeline moments")
+        .iter()
+        .filter_map(|moment| moment["label"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        labels.iter().any(|label| label.contains(message)),
+        "timeline did not replay uploaded AHR event; labels={labels:?}; {}",
+        log_failure_hint(&log_path)
+    );
 
     harness.shutdown().await;
 }

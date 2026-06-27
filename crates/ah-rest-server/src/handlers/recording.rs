@@ -33,7 +33,7 @@ use crate::state::AppState;
 use ah_local_db::{RecordingsIndexStore, TenantContext};
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
-    RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse,
+    RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, SessionEvent,
 };
 use axum::{
     Extension, Json,
@@ -183,6 +183,7 @@ pub async fn append_recording(
             }
             max_written_seq = max_written_seq.max(seq);
         }
+        let decoded_session_event = session_event_from_record(&record);
         registry.write_raw_record(&session_id, record).map_err(|e| {
             warn!(
                 session_id = %session_id,
@@ -191,6 +192,15 @@ pub async fn append_recording(
             );
             ServerError::Internal(format!("persisting AHR frame failed: {e}")).into_response()
         })?;
+        if let Some(event) = decoded_session_event {
+            if let Err(err) = state.session_store.publish_session_event(&session_id, event).await {
+                warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "recording append: failed to publish uploaded event to live subscribers"
+                );
+            }
+        }
         written_count += 1;
     }
 
@@ -229,6 +239,13 @@ fn trace_skip(session_id: &str, frame_seq: u64, hwm: u64) {
         acknowledged_seq = hwm,
         "recording append: dropping retransmit (frame_seq <= HWM)"
     );
+}
+
+fn session_event_from_record(record: &Record) -> Option<SessionEvent> {
+    let Record::AgentEvent(agent_event) = record else {
+        return None;
+    };
+    serde_json::from_slice::<SessionEvent>(&agent_event.payload).ok()
 }
 
 fn inferred_first_frame_seq(

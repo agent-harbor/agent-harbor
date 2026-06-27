@@ -145,6 +145,12 @@ struct TimelineData {
     duration_sec: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct LoadedSessionEvents {
+    events: Vec<SessionEvent>,
+    ahr_event_count: usize,
+}
+
 fn parse_timeline_metadata(record: &FsSnapshotRecord) -> TimelineSnapshotMetadata {
     record
         .metadata
@@ -714,20 +720,54 @@ fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<Header
 }
 
 async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
-    let Ok(mut events) = state.session_store.get_session_events(session_id).await else {
-        return Vec::new();
-    };
+    load_session_events_with_ahr(state, session_id).await.events
+}
 
-    if events.is_empty() {
-        if let Some(ref recordings_dir) = state.config.recordings_dir {
-            let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-            if let Ok(ahr_events) = ahr_events::reconstruct_session_events(&events_path) {
-                events = ahr_events;
-            }
+async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
+    let sql_events = state.session_store.get_session_events(session_id).await.unwrap_or_default();
+    let ahr_events = load_ahr_session_events(state, session_id).unwrap_or_default();
+    let ahr_event_count = ahr_events.len();
+    LoadedSessionEvents {
+        events: merge_session_event_sources(sql_events, ahr_events),
+        ahr_event_count,
+    }
+}
+
+fn load_ahr_session_events(state: &AppState, session_id: &str) -> Option<Vec<SessionEvent>> {
+    let recordings_dir = state.config.recordings_dir.as_ref()?;
+    let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+    match ahr_events::reconstruct_session_events(&events_path) {
+        Ok(events) => Some(events),
+        Err(err) => {
+            tracing::debug!(
+                session_id = %session_id,
+                error = %err,
+                "failed to reconstruct AHR session events"
+            );
+            None
         }
     }
+}
 
-    events
+fn merge_session_event_sources(
+    sql_events: Vec<SessionEvent>,
+    ahr_events: Vec<SessionEvent>,
+) -> Vec<SessionEvent> {
+    if sql_events.is_empty() {
+        return ahr_events;
+    }
+    if ahr_events.is_empty() {
+        return sql_events;
+    }
+
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(sql_events.len() + ahr_events.len());
+    for event in sql_events.into_iter().chain(ahr_events) {
+        if seen.insert(history_replay_key(&event)) {
+            merged.push(event);
+        }
+    }
+    merged
 }
 
 async fn session_snapshot_records(
@@ -5054,38 +5094,16 @@ pub async fn stream_session_events(
     // are captured by the subscription.
     let live_receiver = state.session_store.subscribe_session_events(&session_id).await;
 
-    // Fetch historical events (from in-memory store or AHR file).
-    let mut history = state.session_store.get_session_events(&session_id).await?;
-
-    // If no in-memory events and we have a recordings dir, try reconstructing
-    // from the AHR events file (historic session replay).
-    if history.is_empty() {
-        if let Some(ref recordings_dir) = state.config.recordings_dir {
-            let events_path = ahr_events::events_ahr_path(recordings_dir, &session_id);
-            match ahr_events::reconstruct_session_events(&events_path) {
-                Ok(ahr_history) if !ahr_history.is_empty() => {
-                    tracing::info!(
-                        session_id = %session_id,
-                        event_count = ahr_history.len(),
-                        "SSE: reconstructed events from AHR file"
-                    );
-                    history = ahr_history;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %e,
-                        "SSE: failed to reconstruct events from AHR"
-                    );
-                }
-            }
-        }
-    }
+    // Fetch historical events from both SQL and the per-session AHR file.
+    // Remote VM/devcontainer sessions keep status rows in SQL while native
+    // agent activity is uploaded to AHR, so these sources are complementary.
+    let LoadedSessionEvents {
+        events: history,
+        ahr_event_count,
+    } = load_session_events_with_ahr(&state, &session_id).await;
 
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
-    let history_len = history.len();
     let history_is_terminal = history_has_terminal_status(&history);
 
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
@@ -5127,7 +5145,7 @@ pub async fn stream_session_events(
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
             let tail_stream =
-                legacy_ahr_tail_stream(recordings_dir.clone(), session_id.clone(), history_len);
+                legacy_ahr_tail_stream(recordings_dir.clone(), session_id.clone(), ahr_event_count);
             Box::pin(history_stream.chain(tail_stream))
         } else {
             tracing::info!(
@@ -5390,18 +5408,7 @@ pub async fn get_session_events_history(
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let limit = query.limit.min(200);
 
-    // Get all events for this session (from memory or AHR)
-    let mut all_events = state.session_store.get_session_events(&session_id).await?;
-
-    // AHR fallback for historic sessions
-    if all_events.is_empty() {
-        if let Some(ref recordings_dir) = state.config.recordings_dir {
-            let events_path = ahr_events::events_ahr_path(recordings_dir, &session_id);
-            if let Ok(ahr_events) = ahr_events::reconstruct_session_events(&events_path) {
-                all_events = ahr_events;
-            }
-        }
-    }
+    let all_events = load_session_events(&state, &session_id).await;
 
     let total_count = all_events.len();
 
@@ -5723,6 +5730,35 @@ mod tests {
         assert!(
             !consume_history_replay(&mut filter, &live_log),
             "new live events must continue through the SSE stream"
+        );
+    }
+
+    #[test]
+    fn mixed_sql_and_ahr_events_are_merged_for_session_inspection() {
+        let log_path = create_test_log("mixed-sql-and-ahr-events-session-inspection");
+        let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
+        let uploaded = SessionEvent::log(
+            SessionLogLevel::Info,
+            "uploaded native session activity".to_string(),
+            None,
+            1_700_000_001_000,
+        );
+
+        let merged = merge_session_event_sources(
+            vec![running.clone()],
+            vec![running.clone(), uploaded.clone()],
+        );
+
+        assert_eq!(
+            merged.len(),
+            2,
+            "duplicate SQL/AHR status should be collapsed while keeping AHR-only activity; log={}; merged={merged:?}",
+            log_path.display()
+        );
+        assert!(
+            merged.contains(&running) && merged.contains(&uploaded),
+            "merged event set must preserve both status and uploaded activity; log={}; merged={merged:?}",
+            log_path.display()
         );
     }
 

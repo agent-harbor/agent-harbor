@@ -277,6 +277,18 @@ pub trait SessionStore: Send + Sync {
     ) -> anyhow::Result<Vec<LogEntry>>;
     async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>>;
 
+    /// Publish an already-persisted event to live subscribers without storing
+    /// it again. Recording append uses this for remote executor uploads: the
+    /// durable source is the uploaded AHR frame, while SSE/WebUI subscribers
+    /// still need the decoded event immediately.
+    async fn publish_session_event(
+        &self,
+        _session_id: &str,
+        _event: SessionEvent,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -655,6 +667,41 @@ impl SessionStore for InMemorySessionStore {
         } else {
             Ok(vec![])
         }
+    }
+
+    async fn publish_session_event(
+        &self,
+        session_id: &str,
+        event: SessionEvent,
+    ) -> anyhow::Result<()> {
+        let (event_kind, tool_id) = classify_event_for_timing(&event);
+        if let Some(tx) = self.broadcasters.read().await.get(session_id).cloned() {
+            tracing::debug!(
+                target: "ah_timing",
+                stage = "rest_recording_broadcast",
+                session_id = %session_id,
+                event_kind = event_kind,
+                tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                "REST session_store: broadcasting uploaded recording event"
+            );
+            let _ = tx.send(event.clone());
+        }
+
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
+                let wrapped = SessionEvent::sub_agent(
+                    session_id.to_string(),
+                    parent_id.clone(),
+                    serde_json::to_string(&event).unwrap_or_default(),
+                    event.timestamp(),
+                );
+                if let Some(tx) = self.broadcasters.read().await.get(&parent_id).cloned() {
+                    let _ = tx.send(wrapped);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn subscribe_session_events(
@@ -1817,6 +1864,41 @@ impl SessionStore for DatabaseSessionStore {
     async fn get_session_events(&self, _session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
         let events = self.events.read().await;
         Ok(events.get(_session_id).cloned().unwrap_or_default())
+    }
+
+    async fn publish_session_event(
+        &self,
+        session_id: &str,
+        event: SessionEvent,
+    ) -> anyhow::Result<()> {
+        let (event_kind, tool_id) = classify_event_for_timing(&event);
+        if let Some(sender) = self.broadcasters.read().await.get(session_id) {
+            tracing::debug!(
+                target: "ah_timing",
+                stage = "rest_recording_broadcast",
+                session_id = %session_id,
+                event_kind = event_kind,
+                tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                "REST DatabaseSessionStore: broadcasting uploaded recording event"
+            );
+            let _ = sender.send(event.clone());
+        }
+
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
+                let wrapped = SessionEvent::sub_agent(
+                    session_id.to_string(),
+                    parent_id.clone(),
+                    serde_json::to_string(&event).unwrap_or_default(),
+                    event.timestamp(),
+                );
+                if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
+                    let _ = sender.send(wrapped);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn subscribe_session_events(
