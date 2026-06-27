@@ -1001,6 +1001,16 @@ fn default_allow_kvm() -> bool {
     Path::new("/dev/kvm").exists()
 }
 
+fn sandbox_agent_execution_context(allow_network: bool) -> &'static str {
+    if allow_network {
+        "Failed to execute agent in sandbox"
+    } else {
+        "Failed to execute agent in sandbox; sandbox network egress is disabled. \
+         Retry with --allow-network true when the agent must reach an LLM provider, \
+         or use --no-sandbox only when host-level access is acceptable"
+    }
+}
+
 /// Resolve the effective starting point from `ah agent start` CLI flags.
 ///
 /// This is the `agent start` counterpart of [`crate::task::resolve_starting_point_from_args`].
@@ -2601,7 +2611,10 @@ impl AgentStartArgs {
                 )
                 .await;
 
-                exec_result.context("Failed to execute agent in sandbox")?;
+                if let Err(err) = exec_result {
+                    return Err(err).context(sandbox_agent_execution_context(allow_network));
+                }
+
                 Ok(())
             }
 
@@ -7902,6 +7915,18 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn sandbox_failure_context_mentions_disabled_network_egress() {
+        let context = sandbox_agent_execution_context(false);
+
+        assert!(context.contains("sandbox network egress is disabled"));
+        assert!(context.contains("--allow-network true"));
+        assert_eq!(
+            sandbox_agent_execution_context(true),
+            "Failed to execute agent in sandbox"
+        );
+    }
 
     #[test]
     fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {

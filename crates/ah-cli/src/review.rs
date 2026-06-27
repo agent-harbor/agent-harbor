@@ -371,6 +371,10 @@ pub struct ReviewCommonArgs {
     pub sandbox_type: String,
 
     /// Allow or deny network access in the launcher sandbox.
+    ///
+    /// Defaults to `true` for sandboxed review agents so the selected LLM
+    /// launcher can reach its provider API. Pass `--allow-network false` to
+    /// force an offline review sandbox.
     #[arg(long, value_parser = crate::agent::start::parse_bool)]
     pub allow_network: Option<bool>,
 
@@ -2461,7 +2465,7 @@ fn build_launcher_args_with_account(
         args.push("--sandbox-type".to_string());
         args.push(common.sandbox_type.clone());
     }
-    if let Some(allow_network) = common.allow_network {
+    if let Some(allow_network) = effective_review_allow_network(common) {
         args.push("--allow-network".to_string());
         args.push(allow_network.to_string());
     }
@@ -2506,6 +2510,10 @@ fn build_launcher_args_with_account(
     }
 
     Ok(args)
+}
+
+fn effective_review_allow_network(common: &ReviewCommonArgs) -> Option<bool> {
+    common.allow_network.or_else(|| (!common.no_sandbox).then_some(true))
 }
 
 fn home_isolation_arg(mode: HomeIsolationMode) -> &'static str {
@@ -7472,6 +7480,33 @@ mod tests {
         assert!(command_args.windows(2).any(|w| w == ["--model", "gpt-5.2"]));
         assert!(command_args.windows(2).any(|w| w == ["--allow-network", "false"]));
         assert!(command_args.windows(2).any(|w| w == ["--home-isolation", "host"]));
+    }
+
+    #[test]
+    fn launcher_args_allow_network_by_default_for_review_agents() {
+        let args = common_args();
+        let prompt_file = Path::new("/tmp/review.prompt.md");
+        let repo_root = Path::new("/workspace/repo");
+
+        let command_args =
+            build_launcher_args(&args, prompt_file, repo_root, WorkingCopyMode::InPlace)
+                .expect("args");
+
+        assert!(command_args.windows(2).any(|w| w == ["--allow-network", "true"]));
+    }
+
+    #[test]
+    fn launcher_args_preserve_explicit_network_deny_for_review_agents() {
+        let mut args = common_args();
+        args.allow_network = Some(false);
+        let prompt_file = Path::new("/tmp/review.prompt.md");
+        let repo_root = Path::new("/workspace/repo");
+
+        let command_args =
+            build_launcher_args(&args, prompt_file, repo_root, WorkingCopyMode::InPlace)
+                .expect("args");
+
+        assert!(command_args.windows(2).any(|w| w == ["--allow-network", "false"]));
     }
 
     #[test]
