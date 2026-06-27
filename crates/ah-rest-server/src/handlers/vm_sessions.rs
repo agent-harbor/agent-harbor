@@ -676,12 +676,33 @@ pub(crate) async fn teardown_active_vm_session_launch(
 
 async fn forget_executor_session_route(state: &AppState, session_id: &str, reason: &str) {
     if let Some(router) = state.executor_session_router.as_ref() {
-        router.forget_session_route(session_id).await;
-        tracing::debug!(
-            session_id,
-            reason,
-            "forgot executor session route during VM session launch teardown"
-        );
+        let mut route_session_ids = vec![session_id.to_string()];
+        match state.session_store.get_session(session_id).await {
+            Ok(Some(internal)) => {
+                for parent_session_id in &internal.session.parent_session_ids {
+                    push_unique_non_blank(&mut route_session_ids, parent_session_id);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    session_id,
+                    reason,
+                    error = %err,
+                    "failed to load VM session metadata while forgetting executor routes"
+                );
+            }
+        }
+
+        for route_session_id in route_session_ids {
+            router.forget_session_route(&route_session_id).await;
+            tracing::debug!(
+                session_id = %route_session_id,
+                launch_session_id = %session_id,
+                reason,
+                "forgot executor session route during VM session launch teardown"
+            );
+        }
     }
 }
 
@@ -923,6 +944,47 @@ fn parent_session_ids_for_request(req: &VmSessionLaunchRequest) -> Vec<String> {
     non_blank_string(&req.parent_session_id).into_iter().collect()
 }
 
+fn executor_route_session_ids_for_request(
+    session_id: &str,
+    req: &VmSessionLaunchRequest,
+) -> Vec<String> {
+    let mut route_session_ids = vec![session_id.to_string()];
+    if let Some(parent_session_id) = non_blank_string(&req.parent_session_id) {
+        push_unique_non_blank(&mut route_session_ids, &parent_session_id);
+    }
+    route_session_ids
+}
+
+fn push_unique_non_blank(route_session_ids: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.is_empty() || route_session_ids.iter().any(|id| id == value) {
+        return;
+    }
+    route_session_ids.push(value.to_string());
+}
+
+async fn register_executor_session_routes(
+    state: &AppState,
+    vm_id: &str,
+    session_id: &str,
+    req: &VmSessionLaunchRequest,
+    client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient>,
+) {
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return;
+    };
+
+    for route_session_id in executor_route_session_ids_for_request(session_id, req) {
+        router.register_executor_route(&route_session_id, vm_id, client.clone()).await;
+        debug!(
+            vm_id = %vm_id,
+            session_id = %route_session_id,
+            launch_session_id = %session_id,
+            "SC9: registered session in executor router for pull-RPC dispatch"
+        );
+    }
+}
+
 async fn verified_task_id_for_request(
     state: &AppState,
     tenant_id: &str,
@@ -1124,16 +1186,9 @@ async fn dispatch_execute_agent(
     // executor disconnect the connection drops and any in-flight RPC will
     // surface a transport error, which the REST handler maps to the
     // `503 executor_unreachable` envelope via the presence check.
-    if let Some(router) = state.executor_session_router.as_ref() {
-        let client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient> =
-            std::sync::Arc::new(crate::executor_routing::QuicPullClient::new(conn.clone()));
-        router.register_executor_route(session_id, vm_id, client).await;
-        debug!(
-            vm_id = %vm_id,
-            session_id = %session_id,
-            "SC9: registered session in executor router for pull-RPC dispatch"
-        );
-    }
+    let client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient> =
+        std::sync::Arc::new(crate::executor_routing::QuicPullClient::new(conn.clone()));
+    register_executor_session_routes(state, vm_id, session_id, req, client).await;
 
     let rpc_request = execute_agent_request_for_launch(req, session_id);
 
@@ -1424,6 +1479,112 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn register_executor_session_routes_installs_parent_session_alias() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let mut request = sample_request(Some("review focus"));
+        request.parent_session_id = Some(" parent-recording-session ".to_string());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+
+        register_executor_session_routes(
+            &state,
+            "executor-parent-alias",
+            "vm-launch-session",
+            &request,
+            client,
+        )
+        .await;
+
+        assert!(
+            router.route_session("vm-launch-session").await.is_some(),
+            "the executable VM child session must remain routable"
+        );
+        assert!(
+            router.route_session("parent-recording-session").await.is_some(),
+            "the parent AHR recording session must route to the same live executor"
+        );
+    }
+
+    #[tokio::test]
+    async fn teardown_active_vm_session_launch_forgets_parent_executor_route_alias() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        state.vm_session_launcher =
+            crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        let session_id = "vm-session-terminal-alias-cleanup";
+        let parent_session_id = "parent-recording-terminal-alias-cleanup";
+        let executor_id = "executor-terminal-alias-cleanup";
+        router.set_executor_route(session_id, executor_id, client.clone()).await;
+        router.set_executor_route(parent_session_id, executor_id, client).await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let mut request = sample_request(Some("review focus"));
+        request.parent_session_id = Some(format!(" {parent_session_id} "));
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(
+            &state,
+            session_id,
+            sample_launch_spec("vm-terminal-alias-cleanup"),
+        )
+        .await;
+
+        assert!(
+            router.route_session(session_id).await.is_some(),
+            "test setup must begin with an executable child route"
+        );
+        assert!(
+            router.route_session(parent_session_id).await.is_some(),
+            "test setup must begin with a parent recording route alias"
+        );
+
+        let tore_down =
+            teardown_active_vm_session_launch(&state, session_id, "terminal VM session response")
+                .await
+                .expect("teardown should succeed");
+
+        assert!(tore_down, "active launch spec should be torn down");
+        assert!(
+            router.route_session(session_id).await.is_none(),
+            "terminal launch teardown must forget the child route"
+        );
+        assert!(
+            router.route_session(parent_session_id).await.is_none(),
+            "terminal launch teardown must forget the parent route alias"
+        );
+    }
+
     #[test]
     fn task_launch_params_preserve_vm_session_prompt() {
         let mut request = sample_request(Some("full review prompt"));
@@ -1478,6 +1639,29 @@ mod tests {
 
         request.parent_session_id = Some("   ".to_string());
         assert!(parent_session_ids_for_request(&request).is_empty());
+    }
+
+    #[test]
+    fn executor_route_session_ids_trim_and_dedupe_parent_alias() {
+        let mut request = sample_request(Some("review focus"));
+        request.parent_session_id = Some(" parent-session ".to_string());
+
+        assert_eq!(
+            executor_route_session_ids_for_request("vm-session", &request),
+            vec!["vm-session", "parent-session"]
+        );
+
+        request.parent_session_id = Some(" vm-session ".to_string());
+        assert_eq!(
+            executor_route_session_ids_for_request("vm-session", &request),
+            vec!["vm-session"]
+        );
+
+        request.parent_session_id = Some("   ".to_string());
+        assert_eq!(
+            executor_route_session_ids_for_request("vm-session", &request),
+            vec!["vm-session"]
+        );
     }
 
     #[test]
