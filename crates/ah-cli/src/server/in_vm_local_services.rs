@@ -656,6 +656,11 @@ enum AgentPrivilegeWrapper {
     SudoDrop { user: String, home: PathBuf },
 }
 
+#[cfg(windows)]
+const INTERNAL_HELPER_LOG_FILE: &str = "NUL";
+#[cfg(not(windows))]
+const INTERNAL_HELPER_LOG_FILE: &str = "/dev/null";
+
 /// SC21 E1+E2: should the recorder drop privileges to `agent` before
 /// spawning the agent process? Returns `Some(...)` when:
 ///   1. The `agent` user exists on the system (image bake completed).
@@ -838,6 +843,8 @@ fn drop_privs_command_for(
     .to_string();
     let mut wrapped: Vec<String> = vec![
         ah_bin.clone(),
+        "--log-file".to_string(),
+        INTERNAL_HELPER_LOG_FILE.to_string(),
         "server".to_string(),
         "drop-privs-exec".to_string(),
         "--user".to_string(),
@@ -1567,6 +1574,8 @@ fn output_file_errors(requested: &[String], message: impl Into<String>) -> Vec<A
 fn collect_output_files_child_command(cwd: &Path, requested: &[String]) -> Vec<String> {
     let mut command = vec![
         locate_ah_binary().display().to_string(),
+        "--log-file".to_string(),
+        INTERNAL_HELPER_LOG_FILE.to_string(),
         "server".to_string(),
         "collect-output-files".to_string(),
         "--cwd".to_string(),
@@ -2277,6 +2286,8 @@ fn native_session_events_child_command(
 ) -> Vec<String> {
     let mut command = vec![
         locate_ah_binary().display().to_string(),
+        "--log-file".to_string(),
+        INTERNAL_HELPER_LOG_FILE.to_string(),
         "server".to_string(),
         "native-session-events".to_string(),
         "--agent".to_string(),
@@ -5828,6 +5839,11 @@ mod tests {
                 ]),
             "native reader should drop to the agent account before touching private transcripts: {args:?}"
         );
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--log-file", INTERNAL_HELPER_LOG_FILE, "server",]),
+            "drop-privs wrapper must not create root-owned log directories in the agent home: {args:?}"
+        );
 
         let child_separator =
             args.iter().rposition(|arg| arg == "--").expect("drop-privs child separator");
@@ -5835,6 +5851,8 @@ mod tests {
             &args[child_separator + 1..],
             &[
                 locate_ah_binary().display().to_string(),
+                "--log-file".to_string(),
+                INTERNAL_HELPER_LOG_FILE.to_string(),
                 "server".to_string(),
                 "native-session-events".to_string(),
                 "--agent".to_string(),
@@ -7605,10 +7623,17 @@ diff --git a/y b/y
             !args[wrapper_start..child_separator].iter().any(|arg| arg == "--cwd"),
             "collector must not ask drop-privs-exec to chdir before dropping privileges: {args:?}"
         );
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--log-file", INTERNAL_HELPER_LOG_FILE, "server",]),
+            "drop-privs wrapper must not create root-owned log directories in the agent home: {args:?}"
+        );
         assert_eq!(
             &args[child_separator + 1..],
             &[
                 locate_ah_binary().display().to_string(),
+                "--log-file".to_string(),
+                INTERNAL_HELPER_LOG_FILE.to_string(),
                 "server".to_string(),
                 "collect-output-files".to_string(),
                 "--cwd".to_string(),

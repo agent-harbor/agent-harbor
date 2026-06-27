@@ -326,6 +326,15 @@ mod tests {
         }
     }
 
+    fn logging_with_all_cli_file_options() -> ah_logging::CliLoggingArgs {
+        ah_logging::CliLoggingArgs {
+            log_level: Some(ah_logging::CliLogLevel::Debug),
+            log_format: Some(ah_logging::LogFormat::Json),
+            log_dir: Some("/tmp/ah-logs".to_string()),
+            log_file: Some("agent-harbor-test.log".to_string()),
+        }
+    }
+
     /// Tests Config struct deserializes from JSON with all fields.
     #[test]
     #[serial]
@@ -862,6 +871,47 @@ log-level = "debug"  # overrides system
         let expected = serde_json::json!({
             "log-level": "info"
             // fs-snapshots and experimental-features not included since None/empty
+        });
+
+        assert_eq!(json, expected);
+    }
+
+    /// Tests CLI logging file options are serialized as config overrides.
+    #[test]
+    #[serial]
+    fn test_cli_serialization_with_logging_file_options() {
+        use crate::{Cli, Commands};
+
+        let cli = Cli {
+            config: None,
+            logging: logging_with_all_cli_file_options(),
+            repo: None,
+            fs_snapshots: None,
+            experimental_features: None,
+            non_interactive: false,
+            json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
+            self_digest: false,
+            command: Some(Commands::Config {
+                subcommand: Some(crate::config_commands::ConfigCommands::Show {
+                    key: None,
+                    show_origin: false,
+                }),
+                key: None,
+                value: None,
+                delete: false,
+                show_origin: false,
+                user: false,
+            }),
+        };
+
+        let json = cli.to_json_overrides();
+        let expected = serde_json::json!({
+            "log-level": "debug",
+            "log-format": "json",
+            "log-dir": "/tmp/ah-logs",
+            "log-file": "agent-harbor-test.log"
         });
 
         assert_eq!(json, expected);

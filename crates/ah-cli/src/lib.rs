@@ -432,6 +432,15 @@ impl ToJsonOverrides for Cli {
         if let Some(level) = self.logging.log_level {
             map.insert("log-level".into(), serde_json::to_value(level).unwrap());
         }
+        if let Some(format) = self.logging.log_format {
+            map.insert("log-format".into(), serde_json::to_value(format).unwrap());
+        }
+        if let Some(dir) = &self.logging.log_dir {
+            map.insert("log-dir".into(), serde_json::to_value(dir).unwrap());
+        }
+        if let Some(file) = &self.logging.log_file {
+            map.insert("log-file".into(), serde_json::to_value(file).unwrap());
+        }
         if let Some(fs) = &self.fs_snapshots {
             map.insert("fs-snapshots".into(), serde_json::to_value(fs).unwrap());
         }
