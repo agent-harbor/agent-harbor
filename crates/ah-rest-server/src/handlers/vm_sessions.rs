@@ -376,9 +376,49 @@ pub async fn launch(
     // against an unknown VM/lease (Cloud: no lease row → no-op;
     // Tart/CloudInit: missing `active_vms` entry → no-op).
     remember_active_vm_session_launch(&state, &session_id, spec.clone()).await;
-    if let Err(detail) = state.vm_session_launcher.launch(&spec).await {
+    let launch_result = state.vm_session_launcher.launch(&spec).await;
+
+    // Lifecycle: a concurrent `stop_session` / `cancel_session` / `delete`
+    // that fires while the launcher is still inside `launch().await`
+    // routes through `teardown_active_vm_session_launch`, removing the
+    // spec from the active map and invoking `launcher.teardown(&spec)`.
+    // For Tart, devcontainer, and the cloud outbox path the launcher's
+    // own resource registry (`active_vms`, container name, lease row) is
+    // only populated AFTER the boot side-effect succeeds, so that
+    // mid-flight teardown finds no resource to reap and silently
+    // returns. The `launch()` future then completes, registers the
+    // resource inside the launcher, and the request handler exits with a
+    // "ready" response — leaving a leaked VM / container / cloud
+    // instance behind a session id whose REST-layer spec is already
+    // gone.
+    //
+    // Detect that race by checking whether the spec is still present in
+    // the active map after `launch().await` returns. If it is missing,
+    // a concurrent cancel ran and we must drive teardown a second time
+    // — this time the launcher's resource registry sees the just-
+    // created resource and reaps it.
+    let cancelled_mid_launch = !state
+        .active_vm_session_launches
+        .lock()
+        .await
+        .contains_key(&session_id);
+
+    if let Err(detail) = launch_result {
         warn!(error = %detail, vm_id = %req.vm_name, "VmSessionLauncher::launch failed");
-        if let Err(cleanup_err) =
+        // Best-effort cleanup of any partial side-effect. If a concurrent
+        // teardown already removed the spec (cancelled_mid_launch), the
+        // launcher itself may or may not hold transient state — call
+        // teardown directly on the spec to reap it; teardown is idempotent
+        // against an unknown resource.
+        if cancelled_mid_launch {
+            if let Err(cleanup_err) = state.vm_session_launcher.teardown(&spec).await {
+                warn!(
+                    vm_id = %req.vm_name,
+                    error = %cleanup_err,
+                    "VmSessionLauncher::teardown after mid-launch cancellation failed"
+                );
+            }
+        } else if let Err(cleanup_err) =
             teardown_active_vm_session_launch(&state, &session_id, "launch failure").await
         {
             warn!(
@@ -409,6 +449,45 @@ pub async fn launch(
             status: "error".to_string(),
             bootstrap_jti: minted.jti,
             detail,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            output_files: Vec::new(),
+        };
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+
+    if cancelled_mid_launch {
+        warn!(
+            session_id = %session_id,
+            vm_id = %req.vm_name,
+            "VM session cancelled while launch() was suspended; tearing down \
+             post-launch to reap the resource the launcher created after the \
+             mid-flight teardown was a no-op"
+        );
+        if let Err(detail) = state.vm_session_launcher.teardown(&spec).await {
+            warn!(
+                vm_id = %req.vm_name,
+                error = %detail,
+                "VmSessionLauncher::teardown after mid-launch cancellation failed"
+            );
+        }
+        record_vm_session_state(
+            &state,
+            &req,
+            &session_id,
+            &tenant_id,
+            project_id.as_deref(),
+            SessionStatus::Cancelled,
+            &[],
+        )
+        .await;
+        let body = VmSessionLaunchResponse {
+            session_id,
+            executor_id: req.vm_name.clone(),
+            status: "cancelled".to_string(),
+            bootstrap_jti: minted.jti,
+            detail: "session cancelled while launch was in flight".to_string(),
             exit_code: None,
             stdout: None,
             stderr: None,

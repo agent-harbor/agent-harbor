@@ -1137,3 +1137,270 @@ async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_d
         "stop_session must drain the active launch registry"
     );
 }
+
+// =============================================================================
+// (6) Lifecycle: a concurrent `stop_session` issued while
+//     `launch().await` is still in flight must NOT leak the VM that the
+//     launcher creates after the mid-flight teardown returns.
+//
+//     Production launchers (Tart, devcontainer, cloud) populate their
+//     own internal resource registry (`active_vms`, container name,
+//     lease row) only AFTER the substrate side-effect succeeds. If a
+//     concurrent `stop_session` runs while the launcher is still in
+//     that side-effect, `launcher.teardown(&spec)` sees no resource and
+//     returns silently — but `launch()` then proceeds to register the
+//     resource. With the bare pre-registration fix, the REST-layer
+//     spec is already gone, so the handler exits with `"ready"` and
+//     the resource leaks until the parent process dies.
+//
+//     The lifecycle handler must detect that the spec was removed
+//     while `launch()` was suspended and run `teardown(&spec)` AGAIN
+//     after `launch()` returns, this time against the now-populated
+//     launcher registry.
+// =============================================================================
+
+/// A test launcher that mirrors the production race: `launch()` only
+/// "acquires" the resource after a user-controlled await point, and
+/// `teardown()` is only effective when the acquisition happened.
+struct StatefulRaceLauncher {
+    /// Resources currently held. Modelled after `TartVmSessionLauncher::active_vms`
+    /// / `DevcontainerSessionLauncher` container existence / cloud lease row.
+    active: tokio::sync::Mutex<std::collections::HashSet<String>>,
+    /// Fired when `launch()` reaches its pre-acquire await point. The
+    /// test waits on this to dispatch the concurrent `stop_session`.
+    launch_reached: tokio::sync::Notify,
+    /// The test unblocks `launch()` by firing this notify after the
+    /// concurrent teardown has driven `launcher.teardown` once.
+    launch_unblock: tokio::sync::Notify,
+    /// Recorded `teardown()` invocations alongside whether the launcher
+    /// owned the resource at the time. A `true` entry proves a
+    /// teardown actually reaped the resource; a `false` entry is a
+    /// no-op.
+    teardown_invocations: tokio::sync::Mutex<Vec<bool>>,
+    /// Synthetic presence registry the test's handler polls.
+    presence: Arc<ExecutorPresenceRegistry>,
+}
+
+impl StatefulRaceLauncher {
+    fn new(presence: Arc<ExecutorPresenceRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            active: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+            launch_reached: tokio::sync::Notify::new(),
+            launch_unblock: tokio::sync::Notify::new(),
+            teardown_invocations: tokio::sync::Mutex::new(Vec::new()),
+            presence,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ah_rest_server::vm_session_launcher::VmSessionLauncher for StatefulRaceLauncher {
+    async fn launch(
+        &self,
+        spec: &ah_rest_server::vm_session_launcher::VmLaunchSpec,
+    ) -> Result<(), String> {
+        // Signal that the handler has entered `launch().await`; the test
+        // dispatches a concurrent `stop_session` after observing this.
+        self.launch_reached.notify_one();
+        self.launch_unblock.notified().await;
+
+        // ACQUIRE the resource — mirrors `TartVmSessionLauncher::launch`
+        // inserting into `active_vms` AFTER `create_vm` + `start_vm`.
+        self.active.lock().await.insert(spec.vm_name.clone());
+
+        // Register synthetic enrollment so the handler's await-loop
+        // completes after we return.
+        let presence = self.presence.clone();
+        let vm_id = spec.vm_name.clone();
+        tokio::spawn(async move {
+            presence.register(&vm_id, &vm_id, std::time::Instant::now()).await;
+        });
+        Ok(())
+    }
+
+    async fn teardown(
+        &self,
+        spec: &ah_rest_server::vm_session_launcher::VmLaunchSpec,
+    ) -> Result<(), String> {
+        let was_active = self.active.lock().await.remove(&spec.vm_name);
+        self.teardown_invocations.lock().await.push(was_active);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_after_teardown() {
+    let deps = MockServerDependencies::new(ServerConfig::default()).await.expect("mock deps");
+    let mut state = deps.into_state();
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer: token_issuer.clone(),
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Lifecycle Concurrent Stop CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+
+    let launcher = StatefulRaceLauncher::new(presence.clone());
+    state.vm_session_launcher = launcher.clone();
+
+    // The session is also seeded in the session store so `stop_session`
+    // can authorize against it.
+    let vm_name = "lifecycle-mid-launch-stop";
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "tart".to_string(),
+        vm_name: vm_name.to_string(),
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("concurrent stop while launch is suspended".to_string()),
+        task_label: None,
+        cwd: None,
+        model: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: Some(ADMISSION_TEST_TENANT.to_string()),
+        project_id: Some("ah-local-default".to_string()),
+        enrollment_timeout_ms: Some(2_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
+    };
+
+    let state_for_handler = state.clone();
+    let launch_join = tokio::spawn(async move {
+        ah_rest_server::handlers::vm_sessions::launch(
+            Extension(admission_tenant_ctx()),
+            State(state_for_handler),
+            Json(req),
+        )
+        .await
+    });
+
+    // Wait until the handler has reached `launch().await` so we know the
+    // spec is registered and the launcher is suspended.
+    tokio::time::timeout(Duration::from_secs(5), launcher.launch_reached.notified())
+        .await
+        .expect("launch() must reach its pre-acquire await point");
+
+    // The spec must be in the active map (the prior fix guarantees this).
+    let session_id = {
+        let active = state.active_vm_session_launches.lock().await;
+        let (key, _) = active.iter().next().expect("spec registered before launch");
+        key.clone()
+    };
+
+    // ATTACK: a concurrent stop_session fires WHILE launch().await is
+    // suspended. Without the post-launch re-check this routes through
+    // `teardown_active_vm_session_launch`, which removes the spec from
+    // the active map and calls `launcher.teardown(&spec)`. The
+    // launcher's `active` map is still empty (`launch()` is suspended),
+    // so the teardown is a NO-OP. Then `launch()` completes and inserts
+    // the resource into `active` — the VM/container/lease is leaked.
+    stop_session(
+        Extension(admission_tenant_ctx()),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("concurrent stop_session must succeed");
+
+    // The mid-flight teardown must have been called against an empty
+    // launcher (resource not yet acquired) — proving the race exists in
+    // the absence of a post-launch re-check.
+    {
+        let invocations = launcher.teardown_invocations.lock().await;
+        assert_eq!(
+            invocations.len(),
+            1,
+            "exactly one teardown should have run mid-launch, got {invocations:?}"
+        );
+        assert!(
+            !invocations[0],
+            "the mid-launch teardown must observe an empty launcher state — \
+             that is the race condition that leaks the resource without the \
+             post-launch re-check"
+        );
+    }
+
+    // Unblock launch(): the launcher now acquires the resource. This is
+    // the moment the leak would occur without the fix.
+    launcher.launch_unblock.notify_one();
+
+    // The handler must complete with a "cancelled" status and the
+    // launcher must teardown the resource a second time — this time
+    // observing an actually-active state.
+    let response = tokio::time::timeout(Duration::from_secs(10), launch_join)
+        .await
+        .expect("launch handler must terminate after mid-launch cancellation")
+        .expect("launch handler future must not panic");
+
+    // The handler returns a JSON envelope; deserialize and check status.
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read response body");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("response is JSON");
+    assert_eq!(
+        value.get("status").and_then(|v| v.as_str()),
+        Some("cancelled"),
+        "handler must report cancelled status when stop_session arrives \
+         mid-launch; got {value}"
+    );
+
+    // Critical: the resource the launcher acquired AFTER the mid-flight
+    // teardown must have been reaped post-launch. Without the
+    // post-launch re-check, `active` would still hold `vm_name` here —
+    // the leak this regression is closing.
+    assert!(
+        launcher.active.lock().await.is_empty(),
+        "launcher state must be empty after mid-launch cancellation; \
+         a non-empty state proves the resource was leaked"
+    );
+
+    // The launcher must have been torn down twice: once during the
+    // mid-flight stop_session (no-op), once after `launch()` completed
+    // (this is the post-launch re-check that reaps the leak).
+    {
+        let invocations = launcher.teardown_invocations.lock().await;
+        assert_eq!(
+            invocations.len(),
+            2,
+            "post-launch re-check must drive a second teardown; invocations={invocations:?}"
+        );
+        assert!(
+            invocations[1],
+            "the second teardown must observe an active resource and reap it"
+        );
+    }
+
+    // The REST-layer active-launch registry must also be empty.
+    assert!(
+        state.active_vm_session_launches.lock().await.is_empty(),
+        "REST active-launch registry must be drained after mid-launch cancellation"
+    );
+}
