@@ -309,9 +309,7 @@ test.describe('M5 Team Management', () => {
     await expect(page.getByText('Vic Viewer')).toBeVisible();
 
     // Pick "Operator" in the viewer's role dropdown → opens the confirm dialog.
-    await page
-      .getByLabel('Change role for viewer@team.test')
-      .selectOption('operator');
+    await page.getByLabel('Change role for viewer@team.test').selectOption('operator');
     const confirm = page.getByRole('dialog', { name: 'Change member role' });
     await expect(confirm).toBeVisible();
     await expect(confirm).toContainText('viewer@team.test');

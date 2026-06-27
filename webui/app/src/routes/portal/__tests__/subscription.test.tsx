@@ -71,7 +71,14 @@ const SUBSCRIPTION: SubscriptionInfo = {
 };
 
 const CARDS: PaymentMethod[] = [
-  { id: 'pm-1', cardBrand: 'visa', cardLast4: '4242', cardExpMonth: 12, cardExpYear: 2027, isDefault: true },
+  {
+    id: 'pm-1',
+    cardBrand: 'visa',
+    cardLast4: '4242',
+    cardExpMonth: 12,
+    cardExpYear: 2027,
+    isDefault: true,
+  },
 ];
 
 describe('M7: Subscription route shell', () => {

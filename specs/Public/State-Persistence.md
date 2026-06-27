@@ -253,7 +253,7 @@ CREATE INDEX IF NOT EXISTS idx_executor_history_executor_ts ON executor_history(
 Anything the server provisions on demand that **costs money or needs
 cleanup** — ephemeral cloud VMs (SC13 adapters), devcontainers, pods,
 Nomad allocs, local VMs — is recorded in a durable **instance-lease**
-table *before* it is created, and only marked terminal *after* the
+table _before_ it is created, and only marked terminal _after_ the
 substrate confirms it is gone. This binding is **not** ephemeral: it must
 survive a server crash or hot upgrade so a reconciler can re-adopt live
 work and reap orphans (otherwise a crash mid-session leaks a billing
@@ -279,10 +279,10 @@ reconciler can re-adopt live work and reap orphans.
 
 ### Ephemeral State (In-Memory)
 
-Runtime state that can be cheaply *reconstructed* from durable data is
+Runtime state that can be cheaply _reconstructed_ from durable data is
 held in memory only:
 
-- **Connection State**: Active QUIC connection handles, connection quality metrics (the *fact* of which replica owns a connection is durable — see `executor_connections` in the HA spec)
+- **Connection State**: Active QUIC connection handles, connection quality metrics (the _fact_ of which replica owns a connection is durable — see `executor_connections` in the HA spec)
 - **Heartbeat Data**: Recent timestamps, latency measurements, connection counters
 - **Caches/indexes**: in-memory projections of the executor and lease tables for fast lookup
 

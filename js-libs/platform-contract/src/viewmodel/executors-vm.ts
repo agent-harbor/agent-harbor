@@ -268,11 +268,8 @@ export function validateProvisionForm(data: {
 /**
  * Returns the machine class with the given id from a catalog, or undefined.
  */
-export function findMachineClass(
-  classes: MachineClass[],
-  id: string,
-): MachineClass | undefined {
-  return classes.find((mc) => mc.id === id);
+export function findMachineClass(classes: MachineClass[], id: string): MachineClass | undefined {
+  return classes.find(mc => mc.id === id);
 }
 
 // =============================================================================

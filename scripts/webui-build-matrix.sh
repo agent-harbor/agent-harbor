@@ -50,10 +50,10 @@ run_webui_checks() {
   log "[$label] running platform-seam unit tests ..."
   # Target the route-shell + contract tests specifically: these are the ones
   # that exercise the `@agent-harbor/platform-contract` import seam.
-  ( cd webui/app && yarn vitest run \
-      src/routes/__tests__ \
-      src/components/platform \
-      src/lib/__tests__/nav-registry.test.ts )
+  (cd webui/app && yarn vitest run \
+    src/routes/__tests__ \
+    src/components/platform \
+    src/lib/__tests__/nav-registry.test.ts)
   log "[$label] OK"
 }
 
@@ -101,16 +101,16 @@ build_absent() {
 }
 
 case "$MODE" in
-  present) build_present ;;
-  absent)  build_absent ;;
-  both)
-    build_present
-    build_absent
-    ;;
-  *)
-    err "unknown mode: $MODE (expected present|absent|both)"
-    exit 2
-    ;;
+present) build_present ;;
+absent) build_absent ;;
+both)
+  build_present
+  build_absent
+  ;;
+*)
+  err "unknown mode: $MODE (expected present|absent|both)"
+  exit 2
+  ;;
 esac
 
 log "build matrix complete: $MODE"

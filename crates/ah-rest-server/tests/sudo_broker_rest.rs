@@ -116,6 +116,7 @@ fn task_request(prompt: &str, sudo: Option<SudoConfig>) -> CreateTaskRequest {
         workspace_path: None,
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         sudo,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {

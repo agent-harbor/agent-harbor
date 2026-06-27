@@ -9,7 +9,7 @@
 # Nix build of the image.
 set -euo pipefail
 
-( cd webui/app && yarn install && bash scripts/build-csr.sh )
+(cd webui/app && yarn install && bash scripts/build-csr.sh)
 
 # Make the built assets visible to the Nix flake (flakes only see git-tracked files).
 git add --force webui/app/dist/client/

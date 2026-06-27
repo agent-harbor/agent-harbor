@@ -42,9 +42,12 @@ PY
 # Locate the produced .app for the runner's architecture.
 ARCH="$(uname -m)"
 case "$ARCH" in
-  arm64) ARCH_NAME="arm64" ;;
-  x86_64) ARCH_NAME="x64" ;;
-  *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+arm64) ARCH_NAME="arm64" ;;
+x86_64) ARCH_NAME="x64" ;;
+*)
+  echo "Unsupported architecture: $ARCH" >&2
+  exit 1
+  ;;
 esac
 APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 if [[ ! -d "$APP" ]]; then

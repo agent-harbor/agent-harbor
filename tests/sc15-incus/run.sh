@@ -98,12 +98,12 @@ host_prep() {
     log "host_prep: passwordless sudo unavailable — assuming the host already provides the k3s sysctls, lxdbr0 firewall trust, and vxlan module."
     return 0
   fi
-  $sudo sysctl -q -w vm.overcommit_memory=1 kernel.panic=10 kernel.panic_on_oops=1 2>/dev/null || \
+  $sudo sysctl -q -w vm.overcommit_memory=1 kernel.panic=10 kernel.panic_on_oops=1 2>/dev/null ||
     log "host_prep: could not set kubelet sysctls (k3s kubelet may fail to start)"
   $sudo modprobe vxlan 2>/dev/null || true
   if command -v nft >/dev/null 2>&1; then
-    $sudo nft list chain inet nixos-fw input 2>/dev/null | grep -q 'iifname "lxdbr0"' || \
-      $sudo nft insert rule inet nixos-fw input iifname '"lxdbr0"' accept 2>/dev/null || \
+    $sudo nft list chain inet nixos-fw input 2>/dev/null | grep -q 'iifname "lxdbr0"' ||
+      $sudo nft insert rule inet nixos-fw input iifname '"lxdbr0"' accept 2>/dev/null ||
       log "host_prep: could not add lxdbr0 firewall trust (instances may not get DHCP leases)"
   fi
 }

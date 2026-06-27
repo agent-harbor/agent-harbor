@@ -1332,20 +1332,17 @@ async fn hosted_production_requires_jwt_issuer_and_audience() {
         Some(vec!["agent-harbor-api".to_string()]),
     );
     let deps = MockServerDependencies::new(secure_config.clone()).await.expect("mock deps");
-    match Server::with_state(secure_config, deps.into_state()).await {
+    if let Err(err) = Server::with_state(secure_config, deps.into_state()).await {
         // No live PostgreSQL at that DSN, so the real-hosted boot fails AFTER
         // validation — but the error must NOT be the JWT-trust refusal.
-        Err(err) => {
-            let msg = err.to_string().to_lowercase();
-            assert!(
-                !msg.contains("issuer") && !msg.contains("audience"),
-                "validation accepted the JWT trust; the boot error must be a DB/boot error, got {err}"
-            );
-        }
-        // If a PostgreSQL happens to be reachable at that DSN the boot may succeed;
-        // that is equally consistent with validation accepting the JWT trust.
-        Ok(_) => {}
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            !msg.contains("issuer") && !msg.contains("audience"),
+            "validation accepted the JWT trust; the boot error must be a DB/boot error, got {err}"
+        );
     }
+    // If a PostgreSQL happens to be reachable at that DSN the boot may succeed;
+    // that is equally consistent with validation accepting the JWT trust.
 }
 
 #[tokio::test]

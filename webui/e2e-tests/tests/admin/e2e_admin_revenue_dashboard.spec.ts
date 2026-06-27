@@ -77,7 +77,9 @@ async function seedCsrfCookie(page: Page): Promise<void> {
 }
 
 test.describe('M12 Admin Revenue Dashboard UI', () => {
-  test('e2e_admin_revenue_dashboard: MRR chart and breakdown render correctly', async ({ page }) => {
+  test('e2e_admin_revenue_dashboard: MRR chart and breakdown render correctly', async ({
+    page,
+  }) => {
     await installRevenueMock(page, baseMetrics());
     await seedCsrfCookie(page);
 

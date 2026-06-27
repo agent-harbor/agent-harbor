@@ -444,7 +444,14 @@ export interface InviteModalState {
 
 /** The initial (closed) invite-modal state. Default role is the safe `viewer`. */
 export function initialInviteModalState(): InviteModalState {
-  return { open: false, email: '', role: 'viewer', status: 'idle', fieldError: '', serverError: '' };
+  return {
+    open: false,
+    email: '',
+    role: 'viewer',
+    status: 'idle',
+    fieldError: '',
+    serverError: '',
+  };
 }
 
 /** Open the invite modal with a fresh, empty form. */
@@ -507,7 +514,11 @@ export async function submitInvitation(
   };
   try {
     const invitation = await api.sendInvitation(orgId, { email: state.email, role: state.role });
-    return { invitations: [...invitations, invitation], state: initialInviteModalState(), ok: true };
+    return {
+      invitations: [...invitations, invitation],
+      state: initialInviteModalState(),
+      ok: true,
+    };
   } catch (err) {
     return {
       invitations,

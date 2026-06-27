@@ -454,7 +454,9 @@ export async function startPlanChange(
  * id on success or an error message on failure (declined card, validation, etc).
  */
 export interface StripeCardConfirmer {
-  confirm(clientSecret: string): Promise<{ ok: true; paymentMethodId: string } | { ok: false; error: string }>;
+  confirm(
+    clientSecret: string,
+  ): Promise<{ ok: true; paymentMethodId: string } | { ok: false; error: string }>;
 }
 
 /** Lifecycle of the add-card modal. */

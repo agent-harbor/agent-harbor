@@ -44,9 +44,7 @@ const platformSubmoduleRoot = resolve(configDir, '../../platform');
 const platformSubmoduleSrc = resolve(platformSubmoduleRoot, 'src');
 // The submodule is considered "present" only when its source tree is actually
 // checked out (an empty submodule directory is treated as absent).
-const platformSubmodulePresent = existsSync(
-  resolve(platformSubmoduleSrc, 'viewmodel/auth-vm.ts'),
-);
+const platformSubmodulePresent = existsSync(resolve(platformSubmoduleSrc, 'viewmodel/auth-vm.ts'));
 
 // Viewmodel contract subpaths exposed by `@agent-harbor/platform-contract`.
 // When the submodule is present, each is aliased to the matching commercial

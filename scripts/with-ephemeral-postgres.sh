@@ -60,14 +60,15 @@ DBNAME="${AH_EPHEMERAL_PG_DB:-ah_ci}"
 # Pick a free ephemeral TCP port when none is pinned. We bind+close a socket via
 # python (always present in the dev shell) to discover an unused port.
 if [[ "$PORT" == "0" ]]; then
-  PORT="$(python3 - <<'PY'
+  PORT="$(
+    python3 - <<'PY'
 import socket
 s = socket.socket()
 s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])
 s.close()
 PY
-)"
+  )"
 fi
 
 # ---- create a throwaway data directory ------------------------------------

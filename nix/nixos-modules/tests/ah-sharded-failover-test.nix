@@ -90,8 +90,9 @@ makeTest {
       { config, pkgs, ... }:
       {
         nixpkgs.overlays = [ ahOverlay ];
-        environment.systemPackages =
-          pkgs.lib.optional (ah-m5-failover-check != null) pkgs.ah-m5-failover-check;
+        environment.systemPackages = pkgs.lib.optional (
+          ah-m5-failover-check != null
+        ) pkgs.ah-m5-failover-check;
       };
 
     # Replica 2 — the peer that reclaims the shard after replica1 is killed.
@@ -99,8 +100,9 @@ makeTest {
       { config, pkgs, ... }:
       {
         nixpkgs.overlays = [ ahOverlay ];
-        environment.systemPackages =
-          pkgs.lib.optional (ah-m5-failover-check != null) pkgs.ah-m5-failover-check;
+        environment.systemPackages = pkgs.lib.optional (
+          ah-m5-failover-check != null
+        ) pkgs.ah-m5-failover-check;
       };
   };
 

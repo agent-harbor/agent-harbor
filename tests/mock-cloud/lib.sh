@@ -76,15 +76,15 @@ scenario_assert_moto_carrier_roundtrip() {
   local port="${1:-4566}"
   local iid ud decoded
   iid="$(curl -s -X POST "http://$MOCK_HOST:$port/" -H "$_MOCK_AWS_AUTH" \
-    --data 'Action=DescribeInstances&Version=2016-11-15' \
-    | grep -oE '<instanceId>i-[0-9a-f]+' | head -n1 | sed 's/<instanceId>//')"
+    --data 'Action=DescribeInstances&Version=2016-11-15' |
+    grep -oE '<instanceId>i-[0-9a-f]+' | head -n1 | sed 's/<instanceId>//')"
   if [ -z "$iid" ]; then
     scenario_log "FAIL — no instance id to inspect for carrier"
     exit 1
   fi
   ud="$(curl -s -X POST "http://$MOCK_HOST:$port/" -H "$_MOCK_AWS_AUTH" \
-    --data "Action=DescribeInstanceAttribute&Version=2016-11-15&InstanceId=$iid&Attribute=userData" \
-    | grep -oE '<value>[^<]+' | head -n1 | sed 's/<value>//')"
+    --data "Action=DescribeInstanceAttribute&Version=2016-11-15&InstanceId=$iid&Attribute=userData" |
+    grep -oE '<value>[^<]+' | head -n1 | sed 's/<value>//')"
   if [ -z "$ud" ]; then
     scenario_log "FAIL — instance $iid has no UserData; BI1 carrier not transmitted"
     exit 1
@@ -104,8 +104,8 @@ scenario_assert_wiremock_captured() {
   local reqs
   reqs="$(curl -s "http://$MOCK_HOST:$port/__admin/requests")"
   if ! echo "$reqs" | jq -e --arg m "$method" --arg p "$path_substr" \
-        '.requests[] | select(.request.method == $m and (.request.url | contains($p)))' \
-        >/dev/null 2>&1; then
+    '.requests[] | select(.request.method == $m and (.request.url | contains($p)))' \
+    >/dev/null 2>&1; then
     scenario_log "FAIL — wiremock :$port captured no $method request to *$path_substr*"
     exit 1
   fi
@@ -119,8 +119,8 @@ scenario_assert_wiremock_captured() {
 scenario_assert_wiremock_carrier() {
   local port="$1"
   local bodies
-  bodies="$(curl -s "http://$MOCK_HOST:$port/__admin/requests" \
-    | jq -r '.requests[].request.body // empty' 2>/dev/null)"
+  bodies="$(curl -s "http://$MOCK_HOST:$port/__admin/requests" |
+    jq -r '.requests[].request.body // empty' 2>/dev/null)"
   if printf '%s' "$bodies" | grep -q '/var/lib/ah/bootstrap.json'; then
     scenario_log "ok: captured request carried the BI1 cloud-config carrier (raw)"
     return 0

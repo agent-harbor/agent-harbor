@@ -24,7 +24,12 @@
 # import for every role; `run.sh` launches each role from its
 # `sc15-<role>` alias.
 
-{ inputs, lib, withSystem, ... }:
+{
+  inputs,
+  lib,
+  withSystem,
+  ...
+}:
 {
   flake.nixosConfigurations =
     let
@@ -56,8 +61,7 @@
                   # Nomad moved to the BSL-1.1 license (`bsl11`), which
                   # nixpkgs treats as unfree; the nomad-{server,client}
                   # roles use `pkgs.nomad`, so permit just that package.
-                  nixpkgs.config.allowUnfreePredicate =
-                    pkg: builtins.elem (lib.getName pkg) [ "nomad" ];
+                  nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "nomad" ];
                 }
               )
             ];

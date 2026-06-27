@@ -55,9 +55,7 @@ function CloudNotice(props: { title: string }): JSX.Element {
     <div class="flex min-h-[60vh] items-center justify-center bg-surface-page px-4">
       <div class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-8 text-center">
         <h1 class="font-mono text-2xl font-bold text-brand-primary">Agent Harbor</h1>
-        <p class="mt-4 text-sm text-secondary">
-          {props.title} is available on Agent Harbor Cloud.
-        </p>
+        <p class="mt-4 text-sm text-secondary">{props.title} is available on Agent Harbor Cloud.</p>
       </div>
     </div>
   );

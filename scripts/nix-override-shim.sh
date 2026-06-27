@@ -19,7 +19,7 @@
 
 nix() {
   if [ -n "${AH_PLATFORM_DIR:-}" ] && [ -d "${AH_PLATFORM_DIR}/crates" ] &&
-    { case " $* " in *" build "* | *" bundle "*) true ;; *) false ;; esac; }; then
+    { case " $* " in *" build "* | *" bundle "*) true ;; *) false ;; esac } then
     command nix "$@" --override-input platform "path:${AH_PLATFORM_DIR}"
   else
     command nix "$@"

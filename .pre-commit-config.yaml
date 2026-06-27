@@ -292,7 +292,17 @@ repos:
         # `ah lint` defaults to skipping test/path verification (structure and
         # vocabulary only); prek appends the matched filenames.
         # Full test verification can be done via `just lint-milestone-files`
-        entry: ah lint
+        entry: |
+          bash -c '
+          set -euo pipefail
+          if [ -x target/debug/ah ]; then
+            AH_BIN=target/debug/ah
+          else
+            cargo build -p ah-cli --bin ah >/dev/null
+            AH_BIN=target/debug/ah
+          fi
+          exec "$AH_BIN" lint "$@"
+          ' --
         language: system
         files: \.(milestones|plan)\.org$
         types: [file]
@@ -312,7 +322,17 @@ repos:
         # Other initiative milestone files carry pre-existing pending-test debt;
         # run `just lint-milestone-status-gate` to gate the whole tree once that
         # debt is cleared, then widen this hook to `specs`.
-        entry: ah lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
+        entry: |
+          bash -c '
+          set -euo pipefail
+          if [ -x target/debug/ah ]; then
+            AH_BIN=target/debug/ah
+          else
+            cargo build -p ah-cli --bin ah >/dev/null
+            AH_BIN=target/debug/ah
+          fi
+          exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
+          ' --
         language: system
         files: ^specs/Public/Durable-Execution-State-and-HA\.milestones\.org$
         pass_filenames: false

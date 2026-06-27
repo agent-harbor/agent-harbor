@@ -29,10 +29,7 @@
 import { test, expect, type Page } from '@playwright/test';
 
 /** Serve `/api/v1/platform/capabilities` with the given payload. */
-async function routeCapabilities(
-  page: Page,
-  caps: Record<string, unknown>,
-): Promise<void> {
+async function routeCapabilities(page: Page, caps: Record<string, unknown>): Promise<void> {
   await page.route('**/api/v1/platform/capabilities', async route => {
     await route.fulfill({
       status: 200,

@@ -41,6 +41,12 @@ shlex = "1.3"
 thiserror = { workspace = true }
 which = { workspace = true }
 
+[dev-dependencies]
+ah-core = { workspace = true }
+ah-fs-snapshots-daemon = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
 # Windows support (M8). Only pulled in on Windows targets so Linux/macOS builds
 # stay free of Windows deps. Versions/features mirror `ah-sandbox-windows`.
 [target.'cfg(windows)'.dependencies]
@@ -57,9 +63,3 @@ windows-sys = { version = "0.60", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-ah-core = { workspace = true }
-ah-fs-snapshots-daemon = { workspace = true }
-tempfile = { workspace = true }
-tokio = { workspace = true }

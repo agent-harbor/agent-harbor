@@ -16,8 +16,7 @@
  */
 
 import { MetaProvider } from '@solidjs/meta';
-import { Router, Route } from '@solidjs/router';
-import { useParams } from '@solidjs/router';
+import { Router, Route, useParams } from '@solidjs/router';
 import {
   CustomersPage,
   CustomerDetailPage,

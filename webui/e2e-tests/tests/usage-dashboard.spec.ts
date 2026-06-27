@@ -275,7 +275,9 @@ test.describe('M9 Enhanced Usage Dashboard UI', () => {
     expect(status).toBe(403);
   });
 
-  test('e2e_usage_csv_export: CSV download contains expected columns and data', async ({ page }) => {
+  test('e2e_usage_csv_export: CSV download contains expected columns and data', async ({
+    page,
+  }) => {
     const state = makeState();
     await enablePlatform(page);
     await installUsageMock(page, state);

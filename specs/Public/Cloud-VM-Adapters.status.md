@@ -17,19 +17,19 @@ last_updated: 2026-06-15
 
 What each adapter's lane verifies:
 
-| Adapter         | SC13/SC14 in-process tests (MockServer) | Wire-shape / cluster lane              | Notes                                            |
-| --------------- | --------------------------------------- | -------------------------------------- | ------------------------------------------------ |
-| `aws-ec2`       | ✔ shipped                              | `mock-cloud/aws` (Moto, stateful)      | DescribeImages→RunInstances + BI1 UserData.      |
-| `gcp-compute`   | ✔ shipped                              | `mock-cloud/gcp` (wiremock)            | instances.insert + carrier in metadata.          |
-| `azure-vm`      | ✔ shipped                              | `mock-cloud/azure` (wiremock)          | ARM PUT virtualMachines + carrier in customData. |
-| `oci-compute`   | ✔ shipped                              | `mock-cloud/oci` (wiremock)            | POST /instances + base64 carrier.                |
-| `hetzner-cloud` | ✔ shipped                              | `mock-cloud/hetzner` (wiremock)        | POST /servers + carrier in user_data.            |
-| `digitalocean`  | ✔ shipped                              | `mock-cloud/digitalocean` (wiremock)   | POST /droplets + carrier in user_data.           |
-| `ovh-cloud`     | ✔ shipped                              | `mock-cloud/ovh` (wiremock)            | Triple-auth REST + carrier in userData.          |
-| `openstack`     | ✔ shipped                              | `mock-cloud/openstack` (wiremock)      | Keystone token → Nova POST /servers.             |
-| `kube-pod`      | ✔ shipped                              | `sc15-incus/k8s-real-k3s` (**real**)   | env carrier round-trips via real init container. |
-| `kubevirt`      | ✔ shipped                              | `sc15-incus/kubevirt-real` (**real**)  | cloudInitNoCloud secret → real VMI.              |
-| `nomad-job`     | ✔ shipped                              | `sc15-incus/nomad-real` (**real**)     | Template stanza → real Nomad job.                |
+| Adapter         | SC13/SC14 in-process tests (MockServer) | Wire-shape / cluster lane             | Notes                                            |
+| --------------- | --------------------------------------- | ------------------------------------- | ------------------------------------------------ |
+| `aws-ec2`       | ✔ shipped                              | `mock-cloud/aws` (Moto, stateful)     | DescribeImages→RunInstances + BI1 UserData.      |
+| `gcp-compute`   | ✔ shipped                              | `mock-cloud/gcp` (wiremock)           | instances.insert + carrier in metadata.          |
+| `azure-vm`      | ✔ shipped                              | `mock-cloud/azure` (wiremock)         | ARM PUT virtualMachines + carrier in customData. |
+| `oci-compute`   | ✔ shipped                              | `mock-cloud/oci` (wiremock)           | POST /instances + base64 carrier.                |
+| `hetzner-cloud` | ✔ shipped                              | `mock-cloud/hetzner` (wiremock)       | POST /servers + carrier in user_data.            |
+| `digitalocean`  | ✔ shipped                              | `mock-cloud/digitalocean` (wiremock)  | POST /droplets + carrier in user_data.           |
+| `ovh-cloud`     | ✔ shipped                              | `mock-cloud/ovh` (wiremock)           | Triple-auth REST + carrier in userData.          |
+| `openstack`     | ✔ shipped                              | `mock-cloud/openstack` (wiremock)     | Keystone token → Nova POST /servers.             |
+| `kube-pod`      | ✔ shipped                              | `sc15-incus/k8s-real-k3s` (**real**)  | env carrier round-trips via real init container. |
+| `kubevirt`      | ✔ shipped                              | `sc15-incus/kubevirt-real` (**real**) | cloudInitNoCloud secret → real VMI.              |
+| `nomad-job`     | ✔ shipped                              | `sc15-incus/nomad-real` (**real**)    | Template stanza → real Nomad job.                |
 
 Live-cloud (real AWS / GCP / etc. accounts) smoke tests still live behind the per-cloud `live-<cloud>` cargo features and are out of scope on the macOS dev host. The mock + real-cluster path closes the validation loop without paid cloud accounts.
 

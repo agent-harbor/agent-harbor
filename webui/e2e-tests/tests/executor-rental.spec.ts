@@ -380,7 +380,9 @@ test.describe('M11 Managed Executor UI', () => {
 
     // Not hollow: a forged stop WITHOUT the CSRF header is rejected.
     const status = await page.evaluate(async org => {
-      const res = await fetch(`/api/v1/orgs/${org}/executors/exec-running/stop`, { method: 'POST' });
+      const res = await fetch(`/api/v1/orgs/${org}/executors/exec-running/stop`, {
+        method: 'POST',
+      });
       return res.status;
     }, ORG_ID);
     expect(status).toBe(403);

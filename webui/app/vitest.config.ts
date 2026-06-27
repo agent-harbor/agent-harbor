@@ -18,9 +18,7 @@ const sharedSourceRoot = resolve(__dirname, '../shared/src');
 // implementations, otherwise they resolve to the contract's open-source stubs.
 // This keeps the unit-test run green with the submodule PRESENT and ABSENT.
 const platformSubmoduleSrc = resolve(__dirname, '../../platform/src');
-const platformSubmodulePresent = existsSync(
-  resolve(platformSubmoduleSrc, 'viewmodel/auth-vm.ts'),
-);
+const platformSubmodulePresent = existsSync(resolve(platformSubmoduleSrc, 'viewmodel/auth-vm.ts'));
 const PLATFORM_CONTRACT_VIEWMODELS = [
   'auth-vm',
   'team-vm',

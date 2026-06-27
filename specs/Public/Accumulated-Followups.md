@@ -227,20 +227,20 @@ A focused pass on a Linux build host closed the host-portable items
 below. Each landed as its own verified commit (unit/integration tests +
 `clippy -D warnings` for the touched crates):
 
-| Item    | Status   | Notes                                                                                            |
-| ------- | -------- | ------------------------------------------------------------------------------------------------ |
-| 1.1     | **DONE** | `ah-recorder::session_moments::serve_session_moments` — UDS `POST /v1/session-moments` → fusion. |
-| 1.2     | open     | Shim `FileWritten → AgentFS snapshot` fusion wiring — not started.                               |
-| 1.3     | **DONE** | `probe_mitm_ca` → typed `MitmActivationDecision`; hashes trust bundle vs fingerprint, fail-closed.|
-| 2.1     | **DONE** | `BaseFlavor` enum + `[base].flavor` validation + family-compat in `ah-vm-recipe`.                |
-| 2.2     | **DONE** | KubeVirt `VirtualMachine`+VMI split mode (`KubeVirtCreateMode`); graceful `stop_vm`.             |
-| 3.1     | open     | Subprocess-test isolation — Linux-CI gate; see Linux-Build-Host-Required-Work §8.               |
-| 3.2     | **DONE** | Verified already closed by SC23 — callers route through `ah_agents::test_utils::llm_api_proxy_bin`. |
-| 3.3     | open     | LocalServices cross-binary integration test — harness pattern identified (`sc9_session_diff_forwarding.rs`). |
-| 4.1     | **DONE** | `iid_oci` / `k8s_projected_token` / `nomad_workload_identity` enrollment verifiers (were 501).   |
-| 4.2     | open     | Hetzner `build_image` — the trait exposes `upload_image`, not `build_image`; needs a design call. |
-| 5.1     | open     | Sandbox per-branch PathPolicy cells — explicitly its own tracked tasks (out of SC29 scope).      |
-| 5.2     | **DONE** | `parse_unified_diff_files` populates per-file `SessionDiffResponse.files` from the in-VM diff.   |
+| Item | Status   | Notes                                                                                                        |
+| ---- | -------- | ------------------------------------------------------------------------------------------------------------ |
+| 1.1  | **DONE** | `ah-recorder::session_moments::serve_session_moments` — UDS `POST /v1/session-moments` → fusion.             |
+| 1.2  | open     | Shim `FileWritten → AgentFS snapshot` fusion wiring — not started.                                           |
+| 1.3  | **DONE** | `probe_mitm_ca` → typed `MitmActivationDecision`; hashes trust bundle vs fingerprint, fail-closed.           |
+| 2.1  | **DONE** | `BaseFlavor` enum + `[base].flavor` validation + family-compat in `ah-vm-recipe`.                            |
+| 2.2  | **DONE** | KubeVirt `VirtualMachine`+VMI split mode (`KubeVirtCreateMode`); graceful `stop_vm`.                         |
+| 3.1  | open     | Subprocess-test isolation — Linux-CI gate; see Linux-Build-Host-Required-Work §8.                            |
+| 3.2  | **DONE** | Verified already closed by SC23 — callers route through `ah_agents::test_utils::llm_api_proxy_bin`.          |
+| 3.3  | open     | LocalServices cross-binary integration test — harness pattern identified (`sc9_session_diff_forwarding.rs`). |
+| 4.1  | **DONE** | `iid_oci` / `k8s_projected_token` / `nomad_workload_identity` enrollment verifiers (were 501).               |
+| 4.2  | open     | Hetzner `build_image` — the trait exposes `upload_image`, not `build_image`; needs a design call.            |
+| 5.1  | open     | Sandbox per-branch PathPolicy cells — explicitly its own tracked tasks (out of SC29 scope).                  |
+| 5.2  | **DONE** | `parse_unified_diff_files` populates per-file `SessionDiffResponse.files` from the in-VM diff.               |
 
 Companion Linux-build-host progress (`Linux-Build-Host-Required-Work.md`
 §3 Family A): the `ah-linux-nixos-base` flake config now **evaluates and

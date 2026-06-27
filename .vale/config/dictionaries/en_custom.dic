@@ -1,4 +1,4 @@
-2702
+2722
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -856,6 +856,7 @@ calcsize
 callchain
 callsite
 callsites
+cand
 capamb
 capbnd
 capsh
@@ -928,6 +929,7 @@ cmdline
 cmsg
 cmsgbuf
 cmsghdr
+cmsgs
 cneira
 cntlm
 coalescer
@@ -1310,6 +1312,7 @@ gitpython
 gitsigns
 gldqv
 glitchier
+globset
 globwalk
 glpat
 glxgears
@@ -1607,6 +1610,9 @@ memdev
 memfd
 memfile
 merkle
+metacharacter
+metacharacters
+metachars
 metacraft
 mgmt
 mgyj
@@ -1663,6 +1669,7 @@ mstsc
 msvc
 msvcrtd
 mswin
+multicall
 multimodal
 multiplexer
 multiprocessing
@@ -1715,6 +1722,7 @@ networkidle
 nevents
 new_session
 newbot
+newfd
 newgidmap
 newinstance
 newlink
@@ -1811,6 +1819,7 @@ openat2
 opencensus
 openclaw
 opencode
+opencontainers
 opencore
 opendev
 opendir
@@ -1905,6 +1914,7 @@ pixman
 pjdfs
 pjdfstest
 pjdfstests
+pkexec
 pkgbuild
 pkgs
 pkill
@@ -1976,6 +1986,7 @@ ptmx
 ptmxmode
 pton
 ptrace
+ptyrun
 ptys
 pubin
 pubkeys
@@ -2093,6 +2104,8 @@ repromptable
 reprompted
 reprompting
 reqeusts
+reqs
+requestable
 reqwest
 reroot
 resaving
@@ -2138,6 +2151,7 @@ rstest
 ruamel
 rubocop
 runall
+runas
 runbook
 runbooks
 runcmd
@@ -2225,6 +2239,7 @@ shellwords
 shfmt
 shlex
 shortuuid
+sighandler
 signtool
 sigterm
 silgen
@@ -2245,6 +2260,7 @@ socketpair
 socketserver
 sockfd
 socklen
+sockopt
 softfail
 solidjs
 solidstart
@@ -2324,6 +2340,7 @@ subr
 subrange
 subresource
 subresources
+subsec
 subshell
 substate
 substituters
@@ -2353,6 +2370,7 @@ sysadminctl
 sysbatch
 syscall
 syscalls
+sysctls
 sysfs
 sysinfo
 sysstat
@@ -2463,6 +2481,7 @@ typoo
 ucred
 udata
 uiautomation
+uids
 uinput
 uintptr
 ulid
@@ -2635,6 +2654,7 @@ winrestview
 winrt
 winsaveview
 winsdksetup
+winsize
 winstaller
 winterm
 winternl

@@ -105,13 +105,13 @@ cd "$SCRIPT_DIR"
 # reject any /nix/store result as a belt-and-suspenders guard.
 SYSTEM_DEVELOPER_DIR="$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcode-select -p 2>/dev/null || true)"
 case "$SYSTEM_DEVELOPER_DIR" in
-  ""|/nix/store/*) SYSTEM_DEVELOPER_DIR="/Library/Developer/CommandLineTools" ;;
+"" | /nix/store/*) SYSTEM_DEVELOPER_DIR="/Library/Developer/CommandLineTools" ;;
 esac
 # Resolve the matching system SDK with the system xcrun, again with the Nix
 # DEVELOPER_DIR/SDKROOT dropped so xcrun cannot echo the Nix SDK back.
 SYSTEM_SDKROOT="$(env -u DEVELOPER_DIR -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
 case "$SYSTEM_SDKROOT" in
-  /nix/store/*) SYSTEM_SDKROOT="" ;;
+/nix/store/*) SYSTEM_SDKROOT="" ;;
 esac
 echo "Using system Swift toolchain: DEVELOPER_DIR=$SYSTEM_DEVELOPER_DIR SDKROOT=${SYSTEM_SDKROOT:-<unset>}"
 swift_build() {

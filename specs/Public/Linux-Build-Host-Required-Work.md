@@ -424,6 +424,7 @@ on a Linux CI runner with the standard nestedvirt budget.
 
 > **SC29 live-run status (2026-06-17, Linux host).** Full-suite run:
 > 1610 tests, 1563 passed, 7 skipped, **47 failed**. Categorized:
+>
 > - **Migration class (fixed):** the in-process / spawned daemon opened
 >   the user-wide `~/.local/state/agent-harbor/<worktree>/state.db`,
 >   which on a dev box carries a migration modified after it was applied
@@ -438,7 +439,7 @@ on a Linux CI runner with the standard nestedvirt budget.
 >   affected-suite run.
 > - **Host-config requirement (not a test bug):** the 14
 >   `sandbox_workspace_agentfs_linux` tests request `--fs-provider
->   agentfs-fuse`, which needs `user_allow_other` in `/etc/fuse.conf`
+agentfs-fuse`, which needs `user_allow_other` in `/etc/fuse.conf`
 >   (NixOS: `programs.fuse.userAllowOther = true;`). They fail closed
 >   with that remediation message until the host enables it.
 > - **Intentional (out of scope):** the 12 `sandbox_path_classes` cells

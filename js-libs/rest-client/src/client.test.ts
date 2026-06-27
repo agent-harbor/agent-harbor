@@ -208,9 +208,9 @@ describe('ApiClient', () => {
     }
 
     it('signinBrowser sends clientType:"browser", credentials:include, and returns only the user (no bearer)', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(
-        okJson({ user: { id: 'u-1', email: 'a@b.co', name: 'A' } }),
-      );
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(okJson({ user: { id: 'u-1', email: 'a@b.co', name: 'A' } }));
       const client = new ApiClient({
         baseUrl: 'http://example.test/api/v1',
         fetch: fetchMock as unknown as typeof fetch,
@@ -346,11 +346,11 @@ describe('ApiClient', () => {
     // -------------------------------------------------------------------------
 
     it('listMembers GETs the org members path over the cookie session (no CSRF on GET)', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(
-        okJson([
-          { userId: 'u-1', email: 'a@b.co', name: 'Alice', role: 'admin', joinedAt: 'x' },
-        ]),
-      );
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(
+          okJson([{ userId: 'u-1', email: 'a@b.co', name: 'Alice', role: 'admin', joinedAt: 'x' }]),
+        );
       const client = new ApiClient({
         baseUrl: 'http://example.test/api/v1',
         fetch: fetchMock as unknown as typeof fetch,
@@ -372,9 +372,11 @@ describe('ApiClient', () => {
     });
 
     it('changeMemberRole PATCHes the member path with the CSRF header and role body', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(
-        okJson({ userId: 'u-2', email: 'b@b.co', name: 'Bob', role: 'operator', joinedAt: 'x' }),
-      );
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(
+          okJson({ userId: 'u-2', email: 'b@b.co', name: 'Bob', role: 'operator', joinedAt: 'x' }),
+        );
       const client = new ApiClient({
         baseUrl: 'http://example.test/api/v1',
         fetch: fetchMock as unknown as typeof fetch,
@@ -419,11 +421,13 @@ describe('ApiClient', () => {
     });
 
     it('listInvitations GETs the team invitations path over the cookie session', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(
-        okJson([
-          { id: 'inv-1', email: 'p@b.co', role: 'viewer', expiresAt: 'x', createdAt: 'y' },
-        ]),
-      );
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(
+          okJson([
+            { id: 'inv-1', email: 'p@b.co', role: 'viewer', expiresAt: 'x', createdAt: 'y' },
+          ]),
+        );
       const client = new ApiClient({
         baseUrl: 'http://example.test/api/v1',
         fetch: fetchMock as unknown as typeof fetch,

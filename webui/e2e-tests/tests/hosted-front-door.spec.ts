@@ -81,7 +81,12 @@ function frontDoorDecision(host: string, path: string, authenticated: boolean): 
     return { action: 'render', setsSessionCookie: true };
   }
   // Unknown host: never authenticated origin.
-  return { action: 'redirect', status: 302, location: `https://${MARKETING}/`, setsSessionCookie: false };
+  return {
+    action: 'redirect',
+    status: 302,
+    location: `https://${MARKETING}/`,
+    setsSessionCookie: false,
+  };
 }
 
 /** Shared mutable session state for a test. */
@@ -131,7 +136,11 @@ async function installFrontDoor(page: Page, session: Session): Promise<void> {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ id: 'u-hosted', email: 'user@agent-harbor.test', name: 'Hosted User' }),
+      body: JSON.stringify({
+        id: 'u-hosted',
+        email: 'user@agent-harbor.test',
+        name: 'Hosted User',
+      }),
     });
   });
 }
@@ -201,9 +210,7 @@ test.describe('M15 hosted front door (browser)', () => {
       // but the alias still must NOT set a session cookie (no cross-domain SSO).
       await gotoDriver(page, alias, ALLOWLISTED_PATH);
       await expect(page.getByTestId('front-door-redirect')).toBeVisible();
-      await expect(page.locator('#location')).toHaveText(
-        `https://${CANONICAL}${ALLOWLISTED_PATH}`,
-      );
+      await expect(page.locator('#location')).toHaveText(`https://${CANONICAL}${ALLOWLISTED_PATH}`);
       await expect(page.locator('#cookie')).toHaveText('no-session-cookie');
 
       // A non-allowlisted path collapses to '/' on the canonical origin.
@@ -256,7 +263,9 @@ test.describe('M15 hosted front door (browser)', () => {
             '__Host-ah_session=sess-cta; Path=/; Secure; HttpOnly; SameSite=Lax, ' +
             '__Host-ah_csrf=csrf-cta; Path=/; Secure; SameSite=Lax',
         },
-        body: JSON.stringify({ user: { id: 'u-hosted', email: 'user@agent-harbor.test', name: 'Hosted User' } }),
+        body: JSON.stringify({
+          user: { id: 'u-hosted', email: 'user@agent-harbor.test', name: 'Hosted User' },
+        }),
       });
     });
 

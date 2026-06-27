@@ -356,10 +356,7 @@ export function usageCsvFilename(date: Date = new Date()): string {
  * {@link DateRange} selector. `endDate` is today; `startDate` is `range` days
  * earlier. Both are ISO-8601 date instants.
  */
-export function exportParamsForRange(
-  range: DateRange,
-  now: Date = new Date(),
-): UsageExportParams {
+export function exportParamsForRange(range: DateRange, now: Date = new Date()): UsageExportParams {
   const end = new Date(now);
   const start = new Date(now);
   start.setDate(start.getDate() - rangeToDays(range));

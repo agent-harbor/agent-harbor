@@ -13,13 +13,7 @@
  */
 
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import {
-  render,
-  screen,
-  cleanup,
-  fireEvent,
-  waitFor,
-} from '@solidjs/testing-library';
+import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-library';
 import type { OrgSettings, OrgDeletionJob } from '@agent-harbor/rest-client';
 
 vi.mock('@solidjs/meta', () => ({

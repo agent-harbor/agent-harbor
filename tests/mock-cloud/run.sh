@@ -29,7 +29,10 @@ REPO="$(cd "$HERE/../.." && pwd)"
 MOCK_HOST="${MOCK_HOST:-127.0.0.1}"
 
 log() { printf '[mock-cloud] %s\n' "$*" >&2; }
-fail() { printf '[mock-cloud:FAIL] %s\n' "$*" >&2; exit 1; }
+fail() {
+  printf '[mock-cloud:FAIL] %s\n' "$*" >&2
+  exit 1
+}
 
 # cloud -> port (aws is Moto; the rest are wiremock).
 PORT_aws=4566 PORT_gcp=4567 PORT_azure=4568 PORT_oci=4569
@@ -40,11 +43,15 @@ ALL_CLOUDS="aws $WIREMOCK_CLOUDS"
 list_scenarios() { for c in $ALL_CLOUDS; do echo "$c"; done; }
 
 resolve_ah_bin() {
-  if [ -n "${AH_BIN:-}" ]; then echo "$AH_BIN"; return; fi
+  if [ -n "${AH_BIN:-}" ]; then
+    echo "$AH_BIN"
+    return
+  fi
   for cand in "$REPO/target/debug/ah" "$REPO/target/release/ah"; do
     if [ -x "$cand" ]; then
       log "AH_BIN unset; using pre-built $cand" >&2
-      echo "$cand"; return
+      echo "$cand"
+      return
     fi
   done
   log "building ah via nix (.#agent-harbor-cli)..." >&2
@@ -62,8 +69,8 @@ trap cleanup EXIT
 wait_port() { # host port timeout_s
   local h="$1" p="$2" t="${3:-30}"
   for _ in $(seq 1 "$t"); do
-    if curl -s -o /dev/null "http://$h:$p/__admin/mappings" 2>/dev/null \
-      || curl -s -o /dev/null "http://$h:$p/" 2>/dev/null; then return 0; fi
+    if curl -s -o /dev/null "http://$h:$p/__admin/mappings" 2>/dev/null ||
+      curl -s -o /dev/null "http://$h:$p/" 2>/dev/null; then return 0; fi
     sleep 1
   done
   return 1
@@ -109,8 +116,8 @@ start_mocks() {
   local auth='Authorization: AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/ec2/aws4_request'
   local ami
   ami="$(curl -s -X POST "http://$MOCK_HOST:$PORT_aws/" -H "$auth" \
-    --data 'Action=RegisterImage&Version=2016-11-15&Name=agent-harbor-base-x86_64&RootDeviceName=/dev/sda1' \
-    | grep -oE 'ami-[0-9a-f]+' | head -n1)"
+    --data 'Action=RegisterImage&Version=2016-11-15&Name=agent-harbor-base-x86_64&RootDeviceName=/dev/sda1' |
+    grep -oE 'ami-[0-9a-f]+' | head -n1)"
   [ -n "$ami" ] || fail "could not register seed AMI in Moto"
   curl -sf -o /dev/null -X POST "http://$MOCK_HOST:$PORT_aws/" -H "$auth" \
     --data "Action=CreateTags&Version=2016-11-15&ResourceId.1=$ami&Tag.1.Key=ah-name&Tag.1.Value=agent-harbor-base-x86_64&Tag.2.Key=ah-channel&Tag.2.Value=stable"
@@ -127,15 +134,27 @@ run_scenario() {
   local rc=$?
   set -e
   case "$rc" in
-    0) printf 'PASS mock-cloud:%s\n' "$name"; return 0 ;;
-    *) printf 'FAIL mock-cloud:%s (exit %d)\n' "$name" "$rc"; return 1 ;;
+  0)
+    printf 'PASS mock-cloud:%s\n' "$name"
+    return 0
+    ;;
+  *)
+    printf 'FAIL mock-cloud:%s (exit %d)\n' "$name" "$rc"
+    return 1
+    ;;
   esac
 }
 
 main() {
   case "${1:-}" in
-    --list) list_scenarios; exit 0 ;;
-    --help | -h) sed -n '2,30p' "$0"; exit 0 ;;
+  --list)
+    list_scenarios
+    exit 0
+    ;;
+  --help | -h)
+    sed -n '2,30p' "$0"
+    exit 0
+    ;;
   esac
 
   command -v nix >/dev/null 2>&1 || fail "nix not on PATH"

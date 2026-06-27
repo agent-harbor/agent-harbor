@@ -26,7 +26,7 @@ The goal is to close the loop on two claims:
    actually drive a real k3s+KubeVirt cluster and a real Nomad
    agent — not just MockServers.
 
-> **Scope split (2026-06):** the SC13 cloud-adapter *wire-shape* checks
+> **Scope split (2026-06):** the SC13 cloud-adapter _wire-shape_ checks
 > — does each adapter emit the correct create-VM request + BI1 carrier
 > against a fake cloud API? — do **not** need a NixOS-in-Incus cluster
 > (nothing boots a VM or runs an agent). They moved to a fast

@@ -53,7 +53,13 @@ import TeamRoute from '../team';
 
 const MEMBERS: OrgMember[] = [
   { userId: 'u-1', email: 'admin@example.com', name: 'Alice Admin', role: 'admin', joinedAt: 'x' },
-  { userId: 'u-2', email: 'bob@example.com', name: 'Bob Operator', role: 'operator', joinedAt: 'y' },
+  {
+    userId: 'u-2',
+    email: 'bob@example.com',
+    name: 'Bob Operator',
+    role: 'operator',
+    joinedAt: 'y',
+  },
 ];
 const INVITATIONS: Invitation[] = [
   { id: 'inv-1', email: 'newuser@example.com', role: 'viewer', expiresAt: 'x', createdAt: 'y' },

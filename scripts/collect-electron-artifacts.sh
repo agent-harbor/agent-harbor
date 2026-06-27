@@ -16,16 +16,16 @@ VERSION="$(grep -o '"version": *"[^"]*"' electron-app/package.json | head -1 | g
 echo "Electron app version: ${VERSION}"
 
 case "$ARCH" in
-  x64)
-    patterns=(-name "*amd64*.deb" -o -name "*x86_64*.rpm" -o -name "*x86_64*.AppImage" -o -name "*x64*.AppImage")
-    ;;
-  arm64)
-    patterns=(-name "*arm64*.deb" -o -name "*aarch64*.rpm")
-    ;;
-  *)
-    echo "unknown arch: ${ARCH} (expected x64 or arm64)" >&2
-    exit 2
-    ;;
+x64)
+  patterns=(-name "*amd64*.deb" -o -name "*x86_64*.rpm" -o -name "*x86_64*.AppImage" -o -name "*x64*.AppImage")
+  ;;
+arm64)
+  patterns=(-name "*arm64*.deb" -o -name "*aarch64*.rpm")
+  ;;
+*)
+  echo "unknown arch: ${ARCH} (expected x64 or arm64)" >&2
+  exit 2
+  ;;
 esac
 
 search_dir="electron-app/release/${VERSION}"

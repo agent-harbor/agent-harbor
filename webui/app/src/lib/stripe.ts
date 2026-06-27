@@ -81,7 +81,10 @@ export function makeStripeLoader(
             redirect: 'if_required',
           });
           if (result.error) {
-            return { ok: false as const, error: result.error.message ?? 'Card confirmation failed' };
+            return {
+              ok: false as const,
+              error: result.error.message ?? 'Card confirmation failed',
+            };
           }
           return {
             ok: true as const,

@@ -144,11 +144,11 @@ it current via `GITHUB_TOKEN`. The image's `org.opencontainers.image.source` lab
 
 All run in the source repo and target `agent-harbor-public`:
 
-| Workflow                                                                      | Action                                                                       |
-| ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Workflow                                                                      | Action                                                                                                                                                                                                                            |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `release.yml`                                                                 | create the public GitHub release (App). The container image is **not** pushed cross-repo — it's the `ghcr.io/<org>/agent-harbor` package made public ([Step 5](#step-5--the-public-container-image-no-token-no-separate-package)) |
-| `sync-ahlib.yml`, `sync-docs.yml`, `sync-rest-client.yml`, `sync-openapi.yml` | push synced content to the mirror                                            |
-| `update-public-submodule.yml`                                                 | read the mirror, open a PR bumping the submodule                             |
+| `sync-ahlib.yml`, `sync-docs.yml`, `sync-rest-client.yml`, `sync-openapi.yml` | push synced content to the mirror                                                                                                                                                                                                 |
+| `update-public-submodule.yml`                                                 | read the mirror, open a PR bumping the submodule                                                                                                                                                                                  |
 
 All are gated by the `ENABLE_PUBLIC_RELEASE` variable.
 

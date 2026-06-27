@@ -15,7 +15,7 @@ VERSION="${1:?usage: docker-load-and-tag.sh <version> <owner> [arch]}"
 OWNER="${2:?usage: docker-load-and-tag.sh <version> <owner> [arch]}"
 ARCH="${3:-amd64}"
 
-docker load < result-docker
+docker load <result-docker
 docker tag ghcr.io/agent-harbor/agent-harbor:latest \
   "ghcr.io/${OWNER}/agent-harbor:${VERSION}-${ARCH}"
 echo "Tagged ghcr.io/${OWNER}/agent-harbor:${VERSION}-${ARCH}"
