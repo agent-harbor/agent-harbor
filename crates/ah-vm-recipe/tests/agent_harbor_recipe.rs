@@ -305,7 +305,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("/etc/sudoers.d/ah-enroll-local-ah")
             && script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
             && script.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES")
-            && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
+            && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge authorized and usable"
     );
     let early_agentfs_repair = script
@@ -463,7 +463,7 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert!(
             bootstrap_script.contains("/etc/sudoers.d/ah-enroll-local-ah")
-                && bootstrap_script.contains("/usr/local/bin/ah server drop-privs-exec *")
+                && bootstrap_script.contains("/usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
                 && bootstrap_script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
                 && bootstrap_script.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
             "devcontainer bootstrap must grant the narrow drop-privs bridge for the host-built ah binary"
@@ -2324,7 +2324,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         nix_module.contains("security.sudo.extraConfig")
             && nix_module.contains("drop-privs-exec *")
-            && nix_module.contains("/usr/local/bin/ah server drop-privs-exec *")
+            && nix_module.contains("/usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
             && nix_module.contains("NoNewPrivileges = false")
             && nix_module.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
             && nix_module.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
@@ -2478,7 +2478,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS devcontainer passwd/group layer must include ah-enroll in the admin/client groups"
     );
     assert!(
-        sc28.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /bin/ah server drop-privs-exec *"),
+        sc28.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /bin/ah --log-file /dev/null server drop-privs-exec *"),
         "NixOS devcontainer sudoers must permit ah-enroll to run only the internal drop-privs helper"
     );
     assert!(
@@ -2502,7 +2502,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         sc28.contains(
-            "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"
+            "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *"
         ) && sc28.contains("\"PATH=/usr/local/bin:/bin:/usr/bin\""),
         "NixOS devcontainer base must prefer and permit the /usr/local/bin ah override"
     );
@@ -2519,9 +2519,9 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         );
         assert!(
             text.contains(
-                "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *"
+                "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah --log-file /dev/null server drop-privs-exec *"
             ) && text.contains(
-                "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"
+                "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *"
             ) && text.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
                 && text.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
             "{dockerfile} must grant only the internal drop-privs helper to ah-enroll"
@@ -2573,8 +2573,8 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "Linux postinstall must make ah-enroll a member of the groups it assigns to daemon sockets"
     );
     assert!(
-        postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *")
-            && postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *")
+        postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah --log-file /dev/null server drop-privs-exec *")
+            && postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
             && postinstall.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
             && postinstall.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
         "Linux postinstall must install the same narrow drop-privs sudoers bridge"

@@ -115,8 +115,8 @@ RUN echo 'agent ALL=(root) NOPASSWD: ALL' >/etc/sudoers.d/agent \
 # coding agents.
 RUN { \
         echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'; \
-        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *'; \
-        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'; \
+        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah --log-file /dev/null server drop-privs-exec *'; \
+        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *'; \
     } >/etc/sudoers.d/ah-enroll-agent \
     && chmod 0440 /etc/sudoers.d/ah-enroll-agent
 

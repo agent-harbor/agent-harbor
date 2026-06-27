@@ -841,18 +841,7 @@ fn drop_privs_command_for(
     }
     .display()
     .to_string();
-    let mut wrapped: Vec<String> = vec![
-        ah_bin.clone(),
-        "--log-file".to_string(),
-        INTERNAL_HELPER_LOG_FILE.to_string(),
-        "server".to_string(),
-        "drop-privs-exec".to_string(),
-        "--user".to_string(),
-        user.clone(),
-        "--home".to_string(),
-        home.display().to_string(),
-        "--".to_string(),
-    ];
+    let mut wrapped = drop_privs_exec_command_args(ah_bin.clone(), user, home, None);
     wrapped.extend(child_command);
     if sudo_bridge {
         let mut sudo_args = vec!["-n".to_string(), "-E".to_string(), "--".to_string()];
@@ -862,6 +851,31 @@ fn drop_privs_command_for(
         let command = wrapped.remove(0);
         (command, wrapped)
     }
+}
+
+fn drop_privs_exec_command_args(
+    ah_bin: String,
+    user: &str,
+    home: &Path,
+    cwd: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        ah_bin,
+        "--log-file".to_string(),
+        INTERNAL_HELPER_LOG_FILE.to_string(),
+        "server".to_string(),
+        "drop-privs-exec".to_string(),
+        "--user".to_string(),
+        user.to_string(),
+        "--home".to_string(),
+        home.display().to_string(),
+    ];
+    if let Some(cwd) = cwd {
+        args.push("--cwd".to_string());
+        args.push(cwd.display().to_string());
+    }
+    args.push("--".to_string());
+    args
 }
 
 async fn write_credential_file_via_drop_privs(
@@ -3812,20 +3826,8 @@ impl LocalServices for InVmLocalServices {
             }
             .display()
             .to_string();
-            let mut wrapped: Vec<String> = vec![
-                ah_bin.clone(),
-                "server".to_string(),
-                "drop-privs-exec".to_string(),
-                "--user".to_string(),
-                user.clone(),
-                "--home".to_string(),
-                home.display().to_string(),
-            ];
-            if let Some(ref cwd) = cwd_override {
-                wrapped.push("--cwd".to_string());
-                wrapped.push(cwd.display().to_string());
-            }
-            wrapped.push("--".to_string());
+            let mut wrapped =
+                drop_privs_exec_command_args(ah_bin.clone(), user, home, cwd_override.as_deref());
             wrapped.push(agent_program.clone());
             wrapped.extend(agent_argv);
             info!(
@@ -6802,6 +6804,45 @@ mod tests {
             args.starts_with(&["-n".to_string(), "-E".to_string(), "--".to_string()]),
             "sudo bridge should preserve the non-interactive SETENV invocation"
         );
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--log-file", INTERNAL_HELPER_LOG_FILE, "server",]),
+            "sudoers-authorized bridge must suppress root-side logging before drop-privs: {args:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_privs_exec_command_args_include_logged_cwd_variant() {
+        let _log = create_test_log("drop-privs-command-args-cwd");
+        let home = PathBuf::from("/home/agent");
+        let cwd = PathBuf::from("/home/agent/agent-harbor");
+
+        let args = drop_privs_exec_command_args(
+            "/usr/local/bin/ah".to_string(),
+            "agent",
+            &home,
+            Some(&cwd),
+        );
+
+        assert_eq!(
+            args,
+            vec![
+                "/usr/local/bin/ah".to_string(),
+                "--log-file".to_string(),
+                INTERNAL_HELPER_LOG_FILE.to_string(),
+                "server".to_string(),
+                "drop-privs-exec".to_string(),
+                "--user".to_string(),
+                "agent".to_string(),
+                "--home".to_string(),
+                "/home/agent".to_string(),
+                "--cwd".to_string(),
+                "/home/agent/agent-harbor".to_string(),
+                "--".to_string(),
+            ],
+            "agent spawns with cwd must match the narrow logged sudoers bridge"
+        );
     }
 
     #[test]
@@ -7540,6 +7581,11 @@ diff --git a/y b/y
                     home.to_str().expect("utf8 home"),
                 ]),
             "inspection command should enter the agent account before touching the workspace: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--log-file", INTERNAL_HELPER_LOG_FILE, "server",]),
+            "workspace inspection wrapper must match the logged sudoers bridge: {args:?}"
         );
         let wrapper_start = args
             .iter()
