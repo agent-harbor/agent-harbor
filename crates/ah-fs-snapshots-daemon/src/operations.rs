@@ -328,9 +328,16 @@ async fn sync_source_before_snapshot(source: &str) {
 pub async fn handle_zfs_delete(target: String) -> Response {
     debug!(operation = "zfs_delete", target = %target, "Deleting ZFS dataset");
 
-    // Validate that the target dataset exists
-    if !zfs_dataset_exists(&target).await {
-        return Response::error(format!("ZFS dataset {} does not exist", target));
+    // `zfs destroy` handles both filesystems and snapshots. Use the matching
+    // existence probe so cleanup of stored snapshot IDs does not fail before it
+    // reaches the destroy operation.
+    let target_exists = if target.contains('@') {
+        zfs_snapshot_exists(&target).await
+    } else {
+        zfs_dataset_exists(&target).await
+    };
+    if !target_exists {
+        return Response::error(format!("ZFS target {} does not exist", target));
     }
 
     // Execute zfs destroy with elevated privileges
@@ -807,6 +814,35 @@ pub async fn zfs_dataset_exists(dataset: &str) -> bool {
 mod security_regression_tests {
     use super::*;
 
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_os(key: &'static str, value: std::ffi::OsString) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.previous {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
     fn write_zfs_operation_test_log(test_name: &str, details: &str) -> std::path::PathBuf {
         let dir = std::path::PathBuf::from("target/test-logs/ah-fs-snapshots-daemon");
         std::fs::create_dir_all(&dir).expect("create test log directory");
@@ -817,6 +853,83 @@ mod security_regression_tests {
         let path = dir.join(format!("{test_name}-{}-{nanos}.log", std::process::id()));
         std::fs::write(&path, details).expect("write test log");
         path
+    }
+
+    #[test]
+    fn zfs_delete_handler_uses_snapshot_lookup_for_snapshot_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        let _guard = ENV_LOCK.lock().expect("environment lock");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let argv_log = temp.path().join("zfs-argv.log");
+        let expected_snapshot = "pool/work@ah_session_delete";
+        let fake_zfs_script = format!(
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do
+  printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"
+done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ] && [ "$2" = "-t" ] && [ "$3" = "snapshot" ] && [ "$4" = "{expected_snapshot}" ]; then
+  exit 0
+fi
+if [ "$1" = "destroy" ] && [ "$2" = "-r" ] && [ "$3" = "{expected_snapshot}" ]; then
+  exit 0
+fi
+printf 'unexpected zfs args:' >&2
+for arg in "$@"; do
+  printf ' %s' "$arg" >&2
+done
+printf '\n' >&2
+exit 1
+"#
+        );
+        std::fs::write(&fake_zfs, fake_zfs_script).expect("write fake zfs");
+        let mut permissions =
+            std::fs::metadata(&fake_zfs).expect("fake zfs metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
+        let test_log = write_zfs_operation_test_log(
+            "zfs-delete-snapshot-lookup",
+            "verifies DeleteZfs checks snapshot-shaped targets with \
+                 `zfs list -t snapshot` before destroy\n",
+        );
+
+        let response = tokio_test::block_on(handle_zfs_delete(expected_snapshot.to_string()));
+
+        match response {
+            Response::Success(_) => {}
+            Response::Error(message) => {
+                panic!(
+                    "snapshot delete should succeed through fake zfs; error={}; log={}",
+                    String::from_utf8_lossy(&message),
+                    test_log.display()
+                );
+            }
+            other => panic!("unexpected response from snapshot delete: {other:?}"),
+        }
+
+        let argv = std::fs::read_to_string(&argv_log).expect("read fake zfs argv");
+        assert!(
+            argv.lines()
+                .any(|line| line == format!("zfs\tlist\t-t\tsnapshot\t{expected_snapshot}")),
+            "snapshot delete must probe snapshot existence, not filesystem existence; argv:\n{argv}"
+        );
+        assert!(
+            argv.lines()
+                .any(|line| line == format!("zfs\tdestroy\t-r\t{expected_snapshot}")),
+            "snapshot delete must destroy the requested snapshot; argv:\n{argv}"
+        );
     }
 
     #[tokio::test]
