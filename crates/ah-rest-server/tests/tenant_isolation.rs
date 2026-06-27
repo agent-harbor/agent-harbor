@@ -1093,6 +1093,11 @@ async fn test_multi_tenant_rejects_tenant_supplied_starting_point_server_local_r
             format!("file://{}", victim_repo_dir.path().display()),
             victim_commit.clone(),
         ),
+        (
+            "mixed-case-file-uri",
+            format!("File://{}", victim_repo_dir.path().display()),
+            victim_commit.clone(),
+        ),
     ];
 
     for (label, repo_url, commit) in cases {

@@ -195,11 +195,6 @@ fn is_recognised_remote_repo_url(repo_url: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    // `file:` URIs map straight to host paths and are the exfil vector this
-    // guard exists to close. Reject before the generic scheme branch.
-    if trimmed.starts_with("file://") || trimmed.starts_with("file:") {
-        return false;
-    }
     // Accept anything that carries an explicit URL scheme (`http://`,
     // `https://`, `git://`, `ssh://`, `memory://`, `s3://`, ...). The
     // `HostFsStartingPointProvider` would still need a real fetchable URL,
@@ -214,7 +209,14 @@ fn is_recognised_remote_repo_url(repo_url: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
         if scheme_is_valid {
-            return true;
+            // URI schemes are case-insensitive. `file:` URIs map straight to
+            // host paths and are the exfil vector this guard exists to close.
+            return !scheme.eq_ignore_ascii_case("file");
+        }
+    }
+    if let Some(idx) = trimmed.find(':') {
+        if trimmed[..idx].eq_ignore_ascii_case("file") {
+            return false;
         }
     }
     // SCP-style `user@host:path`. Require an `@` before the first `:` and
@@ -497,6 +499,8 @@ mod tests {
             "C:\\Users\\victim\\repo",
             "file:///etc/passwd",
             "file:/etc/passwd",
+            "FILE:///etc/passwd",
+            "File:/etc/passwd",
         ] {
             assert!(
                 !is_recognised_remote_repo_url(url),
