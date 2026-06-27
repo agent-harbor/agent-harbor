@@ -32,6 +32,7 @@ use axum::{
     response::IntoResponse,
 };
 use rust_embed::Embed;
+use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 use tracing::info;
 
@@ -122,6 +123,10 @@ async fn serve_embedded(uri: Uri) -> impl IntoResponse {
         return not_found_response();
     }
 
+    if is_api_request(path) {
+        return api_not_found_response(uri.path());
+    }
+
     // SPA fallback: serve index.html for paths that don't match a static file
     // so the client-side router can handle the route.
     if let Some(index) = WebUiAssets::get("index.html") {
@@ -150,6 +155,10 @@ async fn serve_filesystem(root: PathBuf, uri: Uri) -> impl IntoResponse {
         None => return not_found_response(),
     }
 
+    if is_api_request(raw_path) {
+        return api_not_found_response(uri.path());
+    }
+
     let index_path = root.join("index.html");
     match tokio::fs::read(&index_path).await {
         Ok(contents) => file_response("index.html", contents),
@@ -170,6 +179,11 @@ fn is_static_asset_request(path: &str) -> bool {
             path,
             "manifest.js" | "manifest.json" | "site.webmanifest" | "favicon.ico"
         )
+}
+
+fn is_api_request(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    path == "api" || path.starts_with("api/")
 }
 
 fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
@@ -204,13 +218,37 @@ fn file_response(path: &str, data: impl Into<Body>) -> Response<Body> {
 }
 
 /// Handler returned when no webui assets are available at all.
-async fn no_assets_handler() -> impl IntoResponse {
+async fn no_assets_handler(uri: Uri) -> impl IntoResponse {
+    if is_api_request(uri.path()) {
+        return api_not_found_response(uri.path());
+    }
+
     html_response(StatusCode::NOT_FOUND, NO_ASSETS_HTML)
 }
 
 /// Build a generic 404 response.
 fn not_found_response() -> Response<Body> {
     html_response(StatusCode::NOT_FOUND, NOT_FOUND_HTML)
+}
+
+fn api_not_found_response(path: &str) -> Response<Body> {
+    let body = json!({
+        "type": "about:blank",
+        "title": "Not Found",
+        "status": StatusCode::NOT_FOUND.as_u16(),
+        "detail": "API route not found",
+        "instance": path,
+    })
+    .to_string();
+
+    webui_security_headers(Response::builder())
+        .status(StatusCode::NOT_FOUND)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        )
+        .body(Body::from(body))
+        .expect("valid response")
 }
 
 fn html_response(status: StatusCode, body: &'static str) -> Response<Body> {
@@ -353,7 +391,7 @@ mod tests {
 
         let router = webui_router();
         let request = Request::builder().uri("/").body(Body::empty()).unwrap();
-        let response = router.oneshot(request).await.unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
 
         let status = response.status();
         log.record(&format!("status: {}", status));
@@ -376,6 +414,23 @@ mod tests {
                 body
             );
         }
+
+        let request = Request::builder()
+            .uri("/api/v1/definitely-missing")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_webui_security_headers(&response);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body_json: serde_json::Value =
+            serde_json::from_slice(&body).expect("API fallback body should be JSON");
+        log.record(&format!("api fallback body: {}", body_json));
+        assert_eq!(body_json["instance"], "/api/v1/definitely-missing");
     }
 
     /// Verify that the `AH_WEBUI_DIR` override serves files from the
@@ -432,7 +487,7 @@ mod tests {
 
         // Test SPA fallback: unknown path should serve index.html
         let request = Request::builder().uri("/some/client/route").body(Body::empty()).unwrap();
-        let response = router.oneshot(request).await.unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_webui_security_headers(&response);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -443,6 +498,24 @@ mod tests {
             "SPA fallback should serve index.html, got: {}",
             body_str
         );
+
+        // Unknown API paths must not be hidden by the SPA fallback: REST
+        // clients should see a JSON 404 instead of a successful HTML page.
+        let request = Request::builder().uri("/api/v1/unknown-route").body(Body::empty()).unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_webui_security_headers(&response);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body_json: serde_json::Value =
+            serde_json::from_slice(&body).expect("API fallback body should be JSON");
+        log.record(&format!("api fallback body: {}", body_json));
+        assert_eq!(body_json["title"], "Not Found");
+        assert_eq!(body_json["status"], 404);
+        assert_eq!(body_json["instance"], "/api/v1/unknown-route");
 
         // Clean up the env var so it doesn't leak into other tests.
         std::env::remove_var(AH_WEBUI_DIR_ENV);
