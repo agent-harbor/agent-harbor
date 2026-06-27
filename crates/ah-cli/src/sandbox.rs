@@ -1159,7 +1159,9 @@ impl SandboxRunArgs {
                     // the workspace (especially important when running from source tree).
                     let chroot_staging_dir = std::env::var("AH_SANDBOX_CHROOT_STAGING")
                         .map(PathBuf::from)
-                        .unwrap_or_else(|_| std::env::temp_dir().join("ah-sandbox-chroot"));
+                        // Keep this stable across the user CLI and the root
+                        // LaunchDaemon; their TMPDIR values differ on macOS.
+                        .unwrap_or_else(|_| default_macos_chroot_staging_dir());
 
                     let mut candidate_root = exec_dir.clone();
                     if let Some(parent) = socket_parent.as_ref() {
@@ -3527,6 +3529,11 @@ fn read_task_message(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{:?}", e)))
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn default_macos_chroot_staging_dir() -> PathBuf {
+    PathBuf::from("/tmp").join("ah-sandbox-chroot")
+}
+
 #[cfg(target_os = "macos")]
 fn build_macos_launch_request(
     command: &[String],
@@ -5175,6 +5182,15 @@ mod tests {
             branch_id: None,
             command: vec!["true".to_string()],
         }
+    }
+
+    #[test]
+    fn default_macos_chroot_staging_dir_is_stable_for_launch_daemon() {
+        assert_eq!(
+            default_macos_chroot_staging_dir(),
+            PathBuf::from("/tmp").join("ah-sandbox-chroot"),
+            "the CLI and root LaunchDaemon must agree even when the user's TMPDIR differs"
+        );
     }
 
     #[test]

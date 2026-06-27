@@ -16,7 +16,7 @@ use crate::types::{
 };
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -219,6 +219,65 @@ pub(crate) fn authorize_elevated_identity(requested_uid: u32) -> std::result::Re
     }
 }
 
+const SANDBOX_CHROOT_STAGING_ENV: &str = "AH_SANDBOX_CHROOT_STAGING";
+const SANDBOX_CHROOT_STAGING_DIR: &str = "ah-sandbox-chroot";
+const SANDBOX_CHROOT_ENTRY_PREFIX: &str = "sandbox-";
+
+fn default_sandbox_chroot_staging_root() -> PathBuf {
+    PathBuf::from("/tmp").join(SANDBOX_CHROOT_STAGING_DIR)
+}
+
+fn sandbox_chroot_staging_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(path) = std::env::var_os(SANDBOX_CHROOT_STAGING_ENV).map(PathBuf::from) {
+        if path.is_absolute() {
+            roots.push(path);
+        }
+    }
+
+    let default_root = default_sandbox_chroot_staging_root();
+    if !roots.iter().any(|root| root == &default_root) {
+        roots.push(default_root);
+    }
+
+    roots
+}
+
+pub(crate) fn authorize_chroot_cleanup_path(path: &Path) -> std::result::Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("chroot path must be absolute".to_string());
+    }
+
+    let canonical_path = path
+        .canonicalize()
+        .map_err(|err| format!("chroot path must exist and canonicalize: {err}"))?;
+
+    let file_name = canonical_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "chroot path must end in a valid directory name".to_string())?;
+    if !file_name.starts_with(SANDBOX_CHROOT_ENTRY_PREFIX) {
+        return Err(format!(
+            "chroot path basename must start with '{SANDBOX_CHROOT_ENTRY_PREFIX}'"
+        ));
+    }
+
+    for root in sandbox_chroot_staging_roots() {
+        let Ok(canonical_root) = root.canonicalize() else {
+            continue;
+        };
+        if canonical_path.starts_with(&canonical_root) {
+            return Ok(canonical_path);
+        }
+    }
+
+    Err(format!(
+        "chroot path must be under {} or {}",
+        SANDBOX_CHROOT_STAGING_ENV,
+        default_sandbox_chroot_staging_root().display()
+    ))
+}
+
 // SSZ encoding/decoding functions for daemon communication
 fn encode_ssz(data: &impl ssz::Encode) -> Vec<u8> {
     data.as_ssz_bytes()
@@ -250,7 +309,20 @@ impl ActiveSessions {
     pub async fn register(&self, pid: u32, chroot_path: Option<PathBuf>) {
         self.pids.lock().await.insert(pid);
         if let Some(path) = chroot_path {
-            self.chroot_paths.lock().await.insert(pid, path);
+            match authorize_chroot_cleanup_path(&path) {
+                Ok(path) => {
+                    self.chroot_paths.lock().await.insert(pid, path);
+                }
+                Err(err) => {
+                    warn!(
+                        operation = "chroot_tracking_rejected",
+                        pid = %pid,
+                        chroot_path = %path.display(),
+                        reason = %err,
+                        "Refusing to track unsafe chroot cleanup path"
+                    );
+                }
+            }
         }
         debug!(operation = "session_registered", pid = %pid, "Active session registered");
     }
@@ -1447,6 +1519,26 @@ impl DaemonState {
         let session_socket = request.session_socket.clone();
         let apply_chroot = request.apply_chroot;
         let use_pty = stdio_mode == 2 && !session_socket.is_empty();
+        let authorized_chroot_path = if apply_chroot && !chroot_path.is_empty() {
+            match authorize_chroot_cleanup_path(Path::new(&chroot_path)) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    warn!(
+                        operation = "launch_agentfs_sandbox_chroot_denied",
+                        chroot_path = %chroot_path,
+                        reason = %err,
+                        "Rejected sandbox launch request: unsafe chroot path"
+                    );
+                    return Response::error(format!("invalid chroot path: {err}"));
+                }
+            }
+        } else {
+            None
+        };
+        let chroot_path = authorized_chroot_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or(chroot_path);
 
         let path_env = env
             .iter()
@@ -1853,11 +1945,7 @@ impl DaemonState {
                 let spawn_duration = spawn_start.elapsed();
 
                 // Register session for tracking
-                let chroot_for_tracking = if apply_chroot && !chroot_path.is_empty() {
-                    Some(PathBuf::from(&chroot_path))
-                } else {
-                    None
-                };
+                let chroot_for_tracking = authorized_chroot_path.clone();
                 active_sessions.register(child_pid, chroot_for_tracking).await;
 
                 // Telemetry: Log spawn/exec timing with timestamp
@@ -3194,6 +3282,82 @@ mod security_regression_tests {
         let daemon_uid = unsafe { libc::geteuid() };
         let escalation_target = daemon_uid.wrapping_add(1);
         assert!(authorize_sandbox_launch(escalation_target, None).is_err());
+    }
+
+    fn default_chroot_staging_root() -> PathBuf {
+        default_sandbox_chroot_staging_root()
+    }
+
+    fn sandbox_chroot_tempdir() -> tempfile::TempDir {
+        let root = default_chroot_staging_root();
+        std::fs::create_dir_all(&root).expect("create default chroot staging root");
+        tempfile::Builder::new()
+            .prefix(SANDBOX_CHROOT_ENTRY_PREFIX)
+            .tempdir_in(root)
+            .expect("create sandbox chroot tempdir")
+    }
+
+    #[test]
+    fn chroot_cleanup_authorizer_accepts_default_staging_child() {
+        let chroot = sandbox_chroot_tempdir();
+        let authorized = authorize_chroot_cleanup_path(&chroot.path().join("."))
+            .expect("default staging child should be authorized");
+
+        assert_eq!(authorized, chroot.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn chroot_cleanup_authorizer_rejects_staging_root_itself() {
+        let root = default_chroot_staging_root();
+        std::fs::create_dir_all(&root).expect("create default chroot staging root");
+
+        let err = authorize_chroot_cleanup_path(&root)
+            .expect_err("staging root itself must not be accepted for cleanup");
+
+        assert!(
+            err.contains("basename must start"),
+            "unexpected validation error: {err}"
+        );
+    }
+
+    #[test]
+    fn chroot_cleanup_authorizer_rejects_outside_staging_root() {
+        let outside = tempfile::Builder::new()
+            .prefix(SANDBOX_CHROOT_ENTRY_PREFIX)
+            .tempdir()
+            .expect("create outside chroot-looking dir");
+
+        let err = authorize_chroot_cleanup_path(outside.path())
+            .expect_err("sandbox-looking dirs outside AH staging roots must be rejected");
+
+        assert!(
+            err.contains("must be under"),
+            "unexpected validation error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_sessions_tracks_only_authorized_chroot_cleanup_paths() {
+        let safe = sandbox_chroot_tempdir();
+        let unsafe_dir = tempfile::Builder::new()
+            .prefix(SANDBOX_CHROOT_ENTRY_PREFIX)
+            .tempdir()
+            .expect("create unsafe chroot-looking dir");
+        let active_sessions = ActiveSessions::new();
+
+        active_sessions.register(100, Some(safe.path().join("."))).await;
+        active_sessions.register(101, Some(unsafe_dir.path().to_path_buf())).await;
+
+        let chroot_paths = active_sessions.chroot_paths.lock().await;
+        assert_eq!(chroot_paths.len(), 1);
+        assert_eq!(
+            chroot_paths.get(&100),
+            Some(&safe.path().canonicalize().unwrap())
+        );
+        assert!(
+            !chroot_paths.contains_key(&101),
+            "unsafe chroot cleanup path must not be tracked"
+        );
     }
 
     /// `DaemonServer::new` must not create the listener socket with
