@@ -524,6 +524,17 @@ impl TaskExecutor {
         // M8c: the durable event-append-store pool so the recorder (gateway)
         // ingest can durably append every executor frame BEFORE acking it.
         let append_pool = self.db.pool().clone();
+        // M8c: the gateway-side drop-policy gate config. Default spool marks +
+        // the production pause hook (the same runtime-controller pause as the
+        // REST `/pause` path). `required_recording = true` so a required-recording
+        // frame at the hard mark pauses the session rather than silently dropping
+        // it. Counters are surfaced for metrics. A per-connection gate is built
+        // inside `handle_recorder_connection`.
+        let pause_hook: Arc<dyn RecorderPauseHook> = Arc::new(ExecutorPauseHook {
+            session_store: Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
+            recorder_senders: Arc::clone(&self.recorder_senders),
+            running_tasks: Arc::clone(&self.running_tasks),
+        });
         info!("Task manager socket: accept loop spawned, waiting for connections");
         tokio::spawn(async move {
             loop {
@@ -543,6 +554,12 @@ impl TaskExecutor {
                         let hub = Arc::clone(&hub_root);
                         let store = Arc::clone(&session_store);
                         let append_pool = append_pool.clone();
+                        let spool_policy = RecorderSpoolPolicy {
+                            marks: ah_local_db::SpoolMarks::default(),
+                            required_recording: true,
+                            counters: Arc::new(ah_local_db::SpoolCounters::default()),
+                            pause_hook: Some(Arc::clone(&pause_hook)),
+                        };
                         tokio::spawn(async move {
                             if let Err(e) = handle_recorder_connection(
                                 stream,
@@ -550,6 +567,7 @@ impl TaskExecutor {
                                 hub,
                                 store,
                                 Some(append_pool),
+                                Some(spool_policy),
                             )
                             .await
                             {
@@ -618,43 +636,13 @@ impl TaskExecutor {
 
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
-        let Some(session) = self.session_store.get_session(session_id).await? else {
-            return Ok(());
-        };
-
-        if matches!(
-            session.session.status,
-            SessionStatus::Completed
-                | SessionStatus::Failed
-                | SessionStatus::Cancelled
-                | SessionStatus::Stopped
-                | SessionStatus::Paused
-        ) {
-            return Ok(());
-        }
-
-        let has_running_task = self.running_tasks.read().await.contains_key(session_id);
-        let requires_runtime_signal = has_running_task
-            || matches!(
-                session.session.status,
-                SessionStatus::Running | SessionStatus::Resuming
-            );
-
-        self.transition_session_status(session_id, SessionStatus::Pausing, None).await?;
-
-        #[cfg(unix)]
-        {
-            let runtime_signalled =
-                self.send_runtime_signal(session_id, libc::SIGSTOP as u32).await?;
-            if requires_runtime_signal && !runtime_signalled {
-                anyhow::bail!(
-                    "runtime controller is not connected for running session {session_id}"
-                );
-            }
-        }
-
-        self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
-        Ok(())
+        pause_session_core(
+            Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
+            Arc::clone(&self.recorder_senders),
+            Arc::clone(&self.running_tasks),
+            session_id,
+        )
+        .await
     }
 
     /// Resume a paused task through the runtime controller boundary.
@@ -2586,6 +2574,126 @@ impl TaskExecutor {
     }
 }
 
+/// Pause a session through the runtime controller boundary — the shared core of
+/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. Transitions the
+/// session to Pausing, SIGSTOPs the runtime (when connected), then marks it
+/// Paused. Factored out so both the REST `/pause` path and the spool-pressure
+/// pause use the exact same mechanism (DRY).
+async fn pause_session_core(
+    session_store: Arc<dyn SessionStore>,
+    recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let transition = |status: SessionStatus| {
+        let session_store = Arc::clone(&session_store);
+        let session_id = session_id.to_string();
+        async move {
+            if let Some(mut session) = session_store.get_session(&session_id).await? {
+                session.session.status = status;
+                session_store.update_session(&session_id, &session).await?;
+            }
+            anyhow::Ok(())
+        }
+    };
+
+    let Some(session) = session_store.get_session(session_id).await? else {
+        return Ok(());
+    };
+    if matches!(
+        session.session.status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+            | SessionStatus::Paused
+    ) {
+        return Ok(());
+    }
+
+    let has_running_task = running_tasks.read().await.contains_key(session_id);
+    let requires_runtime_signal = has_running_task
+        || matches!(
+            session.session.status,
+            SessionStatus::Running | SessionStatus::Resuming
+        );
+
+    transition(SessionStatus::Pausing).await?;
+
+    #[cfg(unix)]
+    {
+        let runtime_signalled = {
+            let sender = {
+                let guard = recorder_senders.lock().await;
+                guard.get(session_id).cloned()
+            };
+            match sender {
+                Some(sender) => {
+                    sender.send(TaskManagerMessage::Signal(libc::SIGSTOP as u32)).map_err(|e| {
+                        anyhow::anyhow!("failed to send SIGSTOP to {session_id}: {e}")
+                    })?;
+                    true
+                }
+                None => false,
+            }
+        };
+        if requires_runtime_signal && !runtime_signalled {
+            anyhow::bail!("runtime controller is not connected for running session {session_id}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = &recorder_senders;
+
+    transition(SessionStatus::Paused).await?;
+    Ok(())
+}
+
+/// A pause hook the recorder loop invokes when the M8c gateway ingest gate
+/// returns [`ah_local_db::AdmitOutcome::PauseSession`] — i.e. a
+/// required-recording frame arrived at the hard spool mark on a session whose
+/// recording is mandatory. Implemented by [`ExecutorPauseHook`] (which delegates
+/// to the same `pause_session_core` as [`TaskExecutor::pause_task`]) in
+/// production; the §4 contract is "pause or safely stop the session rather than
+/// silently dropping required data".
+#[async_trait::async_trait]
+pub trait RecorderPauseHook: Send + Sync {
+    async fn pause_for_spool_pressure(&self, session_id: &str) -> anyhow::Result<()>;
+}
+
+/// The production [`RecorderPauseHook`]: pauses the session through the same
+/// runtime-controller boundary as the REST `/pause` path, reusing
+/// [`pause_session_core`].
+pub struct ExecutorPauseHook {
+    pub session_store: Arc<dyn SessionStore>,
+    pub recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    pub running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+}
+
+#[async_trait::async_trait]
+impl RecorderPauseHook for ExecutorPauseHook {
+    async fn pause_for_spool_pressure(&self, session_id: &str) -> anyhow::Result<()> {
+        pause_session_core(
+            Arc::clone(&self.session_store),
+            Arc::clone(&self.recorder_senders),
+            Arc::clone(&self.running_tasks),
+            session_id,
+        )
+        .await
+    }
+}
+
+/// Per-connection M8c drop-policy configuration for the recorder loop: the spool
+/// marks the gateway ingest gate enforces, whether the session mandates AHR/PTY
+/// recording, and the optional pause hook. `None` (the default) leaves the gate
+/// disabled (append every frame), preserving prior behavior for callers that do
+/// not opt in.
+pub struct RecorderSpoolPolicy {
+    pub marks: ah_local_db::SpoolMarks,
+    pub required_recording: bool,
+    pub counters: Arc<ah_local_db::SpoolCounters>,
+    pub pause_hook: Option<Arc<dyn RecorderPauseHook>>,
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -2600,6 +2708,7 @@ async fn handle_recorder_connection(
     hub: Arc<crate::task_socket::TaskSocketHub>,
     session_store: Arc<dyn SessionStore>,
     append_pool: Option<sqlx::AnyPool>,
+    spool_policy: Option<RecorderSpoolPolicy>,
 ) -> anyhow::Result<()> {
     let mut stream = stream;
     // Read session id (length prefixed)
@@ -2630,6 +2739,22 @@ async fn handle_recorder_connection(
     } else {
         0
     };
+
+    // M8c: the gateway-side drop-policy gate. When a spool policy is configured,
+    // every structured event frame passes through the gate BEFORE the durable
+    // append: a required-recording frame at the hard mark pauses the session
+    // (never a silent drop), a droppable class over the bound is dropped with a
+    // counter, and never-dropped classes are always appended. The append-ack
+    // invariant is preserved — the gate only ever gates whether the durable
+    // append happens; the ack still advances solely after a durable append.
+    let mut ingest_gate = spool_policy.as_ref().map(|p| {
+        crate::gateway_event_ingest::GatewayIngestGate::new(
+            p.marks,
+            p.required_recording,
+            p.counters.clone(),
+        )
+    });
+    let pause_hook = spool_policy.as_ref().and_then(|p| p.pause_hook.clone());
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -2685,19 +2810,28 @@ async fn handle_recorder_connection(
                 // M8c: durably append the frame to the event-append store and
                 // advance the cumulative ack BEFORE the in-memory store — the
                 // gateway's durability point. Gateway memory is never the sole
-                // durable copy of an acked event.
+                // durable copy of an acked event. The drop-policy gate (when
+                // configured) decides admit/pause/drop first; a paused or dropped
+                // frame is never appended/acked (the ack invariant holds).
                 if let Some(pool) = append_pool.as_ref() {
                     next_seq += 1;
-                    if let Err(e) = crate::gateway_event_ingest::ingest_durably(
+                    let admitted = ingest_event_frame(
                         pool,
+                        ingest_gate.as_mut(),
+                        pause_hook.as_ref(),
                         &session_id,
                         producer_epoch,
                         next_seq,
                         &event,
                     )
-                    .await
-                    {
-                        warn!(session = %session_id, seq = next_seq, error = %e, "M8c durable event append failed");
+                    .await;
+                    // A dropped/paused frame must NOT consume a transmitted
+                    // sequence number: the cumulative ack space stays gap-free
+                    // over the frames that ARE durably delivered (mirroring the
+                    // executor spool's `offer`, which does not advance next_seq on
+                    // a drop/pause). Roll back the locally-assigned sequence.
+                    if !admitted {
+                        next_seq -= 1;
                     }
                 }
                 let _ = session_store.add_session_event(&session_id, event).await;
@@ -2767,23 +2901,23 @@ async fn handle_recorder_connection(
                     // M8c: durably append + cumulative-ack before the in-memory
                     // store, reusing the hot-upgrade sequenced-frame number as
                     // the append-store sequence so a replayed SessionEventSeq is
-                    // deduped on the full tuple rather than persisted twice.
+                    // deduped on the full tuple rather than persisted twice. The
+                    // drop-policy gate gates admit/pause/drop first.
                     if let Some(pool) = append_pool.as_ref() {
                         let seq = payload.seq as i64;
                         if seq > next_seq {
                             next_seq = seq;
                         }
-                        if let Err(e) = crate::gateway_event_ingest::ingest_durably(
+                        ingest_event_frame(
                             pool,
+                            ingest_gate.as_mut(),
+                            pause_hook.as_ref(),
                             &session_id,
                             producer_epoch,
                             seq,
                             &event,
                         )
-                        .await
-                        {
-                            warn!(session = %session_id, seq, error = %e, "M8c durable SessionEventSeq append failed");
-                        }
+                        .await;
                     }
                     let _ = session_store.add_session_event(&session_id, event).await;
                 } else {
@@ -2823,6 +2957,101 @@ async fn handle_recorder_connection(
 
     let _ = writer_task.await;
     Ok(())
+}
+
+/// Durably ingest one structured event frame on the recorder path, honoring the
+/// M8c gateway drop-policy gate when one is configured.
+///
+/// - No gate: append + cumulative-ack every frame ([`ingest_durably`]),
+///   preserving the original behavior.
+/// - Gate configured: consult the data-class drop policy first
+///   ([`ingest_durably_gated`]). On admission the frame is durably appended +
+///   acked and the gate's fill advances; on [`AdmitOutcome::PauseSession`] the
+///   pause hook pauses the session (the required-recording frame is held back,
+///   never silently dropped); on a drop the counter already advanced and nothing
+///   is appended/acked.
+///
+/// In all cases the append-ack invariant holds: the cumulative ack advances ONLY
+/// after a durable append (inside `ingest_durably`), and a paused/dropped frame
+/// neither appends nor acks.
+///
+/// Returns `true` when the frame was admitted (durably appended), `false` when it
+/// was paused or dropped — so the caller can decline to consume a transmitted
+/// sequence number for a non-delivered frame (keeping the cumulative-ack space
+/// gap-free, as the executor spool's `offer` does).
+#[allow(clippy::too_many_arguments)]
+async fn ingest_event_frame(
+    pool: &sqlx::AnyPool,
+    gate: Option<&mut crate::gateway_event_ingest::GatewayIngestGate>,
+    pause_hook: Option<&Arc<dyn RecorderPauseHook>>,
+    session_id: &str,
+    producer_epoch: i64,
+    seq: i64,
+    event: &SessionEvent,
+) -> bool {
+    use ah_local_db::AdmitOutcome;
+    match gate {
+        None => {
+            if let Err(e) = crate::gateway_event_ingest::ingest_durably(
+                pool,
+                session_id,
+                producer_epoch,
+                seq,
+                event,
+            )
+            .await
+            {
+                warn!(session = %session_id, seq, error = %e, "M8c durable event append failed");
+            }
+            // Without a gate every frame is appended (admitted).
+            true
+        }
+        Some(gate) => {
+            match crate::gateway_event_ingest::ingest_durably_gated(
+                gate,
+                pool,
+                session_id,
+                producer_epoch,
+                seq,
+                event,
+            )
+            .await
+            {
+                Ok(res) => match res.admit {
+                    AdmitOutcome::PauseSession => {
+                        warn!(
+                            session = %session_id,
+                            seq,
+                            "M8c hard spool mark on a required-recording session: pausing instead of dropping"
+                        );
+                        if let Some(hook) = pause_hook {
+                            if let Err(e) = hook.pause_for_spool_pressure(session_id).await {
+                                warn!(session = %session_id, error = %e, "M8c spool-pressure pause failed");
+                            }
+                        }
+                        false
+                    }
+                    AdmitOutcome::Dropped(class) => {
+                        warn!(
+                            session = %session_id,
+                            seq,
+                            data_class = class.as_str(),
+                            "M8c hard spool mark: dropped droppable-class frame (counted)"
+                        );
+                        false
+                    }
+                    AdmitOutcome::Spooled => true,
+                },
+                Err(e) => {
+                    warn!(session = %session_id, seq, error = %e, "M8c durable event append failed");
+                    // A transient append error is not a drop; treat as admitted so
+                    // the sequence is retained (the executor will replay it and the
+                    // append store dedups on the tuple).
+                    true
+                }
+            }
+        }
+    }
 }
 
 /// Convert an ah_core::task_manager::SessionEvent to an ah_rest_api_contract::SessionEvent.
@@ -3811,6 +4040,7 @@ mod tests {
             Arc::clone(&recorder_senders),
             hub,
             store_clone,
+            None,
             None,
         ));
 

@@ -282,85 +282,146 @@ async fn executor_restarts_and_replays_from_last_ack() {
 /// At the hard spool mark, a session whose AHR/PTY recording is mandatory pauses
 /// (or safely stops) rather than silently dropping required data; audit/lifecycle
 /// events are never dropped.
+///
+/// This drives the REAL gateway ingest path — `GatewayIngestGate` +
+/// `ingest_durably_gated` in `ah_rest_server::gateway_event_ingest`, the exact
+/// helper the recorder loop (`handle_recorder_connection`) calls — rather than
+/// the executor-local spool's `offer` in isolation. The gate gates the durable
+/// append: a paused/dropped frame is never appended/acked (the append-ack
+/// invariant), an admitted frame is durably appended + cumulative-acked.
 #[tokio::test]
 async fn required_recording_pauses_instead_of_silent_drop() {
-    let dir = tempfile::tempdir().unwrap();
+    use ah_local_db::AppendOutcome;
+    use ah_rest_server::gateway_event_ingest::{
+        EVENT_STREAM_ID, GatewayIngestGate, classify, ingest_durably_gated,
+    };
+
+    let db = fresh_db().await;
+    let pool = db.pool();
     let counters = Arc::new(SpoolCounters::default());
-    let tenant_bytes = Arc::new(AtomicU64::new(0));
-    // Tight bounds so a single frame crosses the hard mark. A frame's
-    // byte_len = payload + kind + stream_id + 32 overhead; with a 120-byte
-    // payload that is ~164 bytes, comfortably over hard_bytes = 256 * 0.5 = 128.
+
+    // A large payload so frame 1's byte_len dwarfs the hard mark, leaving the
+    // hard mark (≈ big_frame/2) well above a tiny post-drain retry frame.
+    let big = "y".repeat(400);
+
+    // Frame 1 is a big never-dropped command-outcome (carries a large payload)
+    // that pushes the gate over the hard mark by itself. Size the per-session
+    // bound so the hard mark sits BELOW that big frame's byte_len (so frame 1
+    // crosses it) but ABOVE a tiny frame's byte_len (so after the spool drains a
+    // small required-recording retry is admitted again). hard_bytes is half of
+    // max_session_bytes, so a max of `big_frame.byte_len()` gives
+    // hard ≈ big_frame/2, comfortably above a ~70-byte tiny frame.
+    let big_outcome = SessionEvent::tool_result(
+        "bash".into(),
+        big.clone(),
+        "t0".into(),
+        ah_rest_api_contract::SessionToolStatus::Completed,
+        1,
+    );
+    let probe = EventFrame {
+        id: FrameId::new("sess-4", STREAM, 1, 0),
+        data_class: classify(&big_outcome),
+        kind: "tool_result".into(),
+        payload: serde_json::to_string(&big_outcome).ok(),
+    };
+    let big_frame_bytes = probe.byte_len();
     let marks = SpoolMarks {
-        max_session_bytes: 256,
-        max_tenant_bytes: 256,
-        high_frac: 0.3,
-        critical_frac: 0.4,
+        // hard_bytes = max_session_bytes * 0.5 ≈ big_frame_bytes / 2; the big
+        // frame (byte_len = big_frame_bytes) crosses it, a tiny frame does not.
+        max_session_bytes: big_frame_bytes,
+        max_tenant_bytes: 1 << 30, // large so only the per-session mark engages
+        high_frac: 0.2,
+        critical_frac: 0.3,
         hard_frac: 0.5,
         ..SpoolMarks::default()
     };
-    let mut spool = open_spool(
-        dir.path(),
-        "sess-4",
-        1,
-        marks,
-        counters.clone(),
-        tenant_bytes,
-    );
+    // required_recording = true: the session mandates AHR/PTY recording, so a
+    // required-recording frame at the hard mark PAUSES instead of dropping.
+    let mut gate = GatewayIngestGate::new(marks, true, counters.clone());
 
-    // Fill toward the hard mark with lifecycle (never-dropped) frames.
-    let payload = "y".repeat(120);
-    let _ = spool.offer(DataClass::Lifecycle, "status", Some(payload.clone())).unwrap();
-    // Now at/over the hard mark.
-    assert_eq!(spool.backpressure(), Backpressure::Hard);
-
-    // Best-effort metric at the hard mark: dropped with a counter (not paused).
-    let (out, _) = spool
-        .offer(DataClass::BestEffortMetric, "metric", Some(payload.clone()))
+    // Frame 1: a big never-dropped command-outcome pushes the gate over the hard
+    // mark and is admitted + durably appended + acked.
+    assert_eq!(classify(&big_outcome), DataClass::CommandOutcome);
+    let res = ingest_durably_gated(&mut gate, pool, "sess-4", 1, 1, &big_outcome)
+        .await
         .unwrap();
-    assert_eq!(out, AdmitOutcome::Dropped(DataClass::BestEffortMetric));
-    assert_eq!(counters.dropped_best_effort.load(Ordering::Relaxed), 1);
+    assert_eq!(res.admit, AdmitOutcome::Spooled);
+    assert_eq!(res.append, Some(AppendOutcome::Appended));
+    // Now over the hard mark.
+    assert_eq!(gate.backpressure(), Backpressure::Hard);
 
-    // Reconstructable UI projection at the hard mark: dropped + rebuilt later.
-    let (out, _) = spool.offer(DataClass::ReconstructableUi, "ui", Some(payload.clone())).unwrap();
-    assert_eq!(out, AdmitOutcome::Dropped(DataClass::ReconstructableUi));
+    // A droppable reconstructable-UI projection (a Log event) at the hard mark:
+    // dropped with a counter, NOT appended (no durable row, no ack advance).
+    let ui = SessionEvent::log(SessionLogLevel::Info, big.clone(), None, 2);
+    assert_eq!(classify(&ui), DataClass::ReconstructableUi);
+    let res = ingest_durably_gated(&mut gate, pool, "sess-4", 1, 2, &ui).await.unwrap();
+    assert_eq!(
+        res.admit,
+        AdmitOutcome::Dropped(DataClass::ReconstructableUi)
+    );
+    assert!(
+        res.append.is_none(),
+        "dropped frame is never appended/acked"
+    );
     assert_eq!(
         counters.dropped_reconstructable_ui.load(Ordering::Relaxed),
         1
     );
 
-    // Required AHR/PTY recording at the hard mark: PAUSE the session, NEVER a
-    // silent drop. The sequence is not consumed (re-offered after drain).
-    let seq_before = spool.next_sequence();
-    let (out, _) = spool.offer(DataClass::RequiredRecording, "ahr", Some(payload.clone())).unwrap();
-    assert_eq!(out, AdmitOutcome::PauseSession);
+    // Required AHR/PTY recording (a FileEdit/Diff) at the hard mark: PAUSE the
+    // session, NEVER a silent drop — and never appended/acked.
+    let required = SessionEvent::file_edit("/tmp/a.rs".into(), 10, 0, Some(big.clone()), 3);
+    assert_eq!(classify(&required), DataClass::RequiredRecording);
+    let res = ingest_durably_gated(&mut gate, pool, "sess-4", 1, 3, &required).await.unwrap();
+    assert_eq!(res.admit, AdmitOutcome::PauseSession);
+    assert!(res.append.is_none(), "paused frame is never appended/acked");
     assert_eq!(counters.session_paused.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        spool.next_sequence(),
-        seq_before,
-        "paused frame keeps its sequence for re-offer"
+
+    // Audit + lifecycle + command-outcome are NEVER dropped, even past the hard
+    // mark — admitted + durably appended.
+    let life = lifecycle_event(4);
+    let res = ingest_durably_gated(&mut gate, pool, "sess-4", 1, 4, &life).await.unwrap();
+    assert_eq!(res.admit, AdmitOutcome::Spooled);
+    assert_eq!(res.append, Some(AppendOutcome::Appended));
+    let outcome = SessionEvent::tool_result(
+        "bash".into(),
+        "ok".into(),
+        "t1".into(),
+        ah_rest_api_contract::SessionToolStatus::Completed,
+        5,
     );
+    assert_eq!(classify(&outcome), DataClass::CommandOutcome);
+    let res = ingest_durably_gated(&mut gate, pool, "sess-4", 1, 5, &outcome).await.unwrap();
+    assert_eq!(res.admit, AdmitOutcome::Spooled);
+    assert_eq!(res.append, Some(AppendOutcome::Appended));
 
-    // Audit + lifecycle are NEVER dropped, even past the hard mark.
-    let (out, _) = spool.offer(DataClass::Audit, "llm_request", Some(payload.clone())).unwrap();
-    assert_eq!(out, AdmitOutcome::Spooled);
-    let (out, _) = spool.offer(DataClass::Lifecycle, "status", Some(payload.clone())).unwrap();
-    assert_eq!(out, AdmitOutcome::Spooled);
-    let (out, _) = spool.offer(DataClass::CommandOutcome, "tool_result", Some(payload)).unwrap();
-    assert_eq!(out, AdmitOutcome::Spooled);
+    // The append-ack invariant: exactly the admitted frames are durable (seq 1,
+    // 4, 5) — the dropped (2) and paused (3) frames left no row and never
+    // advanced the ack past the contiguous admitted prefix.
+    let store = EventAppendStore::new(pool);
+    assert_eq!(store.row_count("sess-4", EVENT_STREAM_ID).await.unwrap(), 3);
+    let durable: Vec<i64> = store
+        .read_after("sess-4", EVENT_STREAM_ID, 1, 0)
+        .await
+        .unwrap()
+        .iter()
+        .map(|f| f.id.sequence_number)
+        .collect();
+    assert_eq!(durable, vec![1, 4, 5]);
 
-    // After the spool drains (ack), the required-recording frame can be re-offered
-    // and is admitted — proving the pause was a backpressure stall, not data loss.
-    // Drain everything explicitly: ack through the highest pending sequence.
-    let highest = spool.unacked().last().map(|f| f.id.sequence_number).unwrap_or(0);
-    spool.apply_ack(highest).unwrap();
-    assert_eq!(spool.pending_len(), 0);
-    assert_eq!(spool.backpressure(), Backpressure::None);
-    let (out, _) = spool.offer(DataClass::RequiredRecording, "ahr", Some("z".repeat(10))).unwrap();
+    // After the spool drains (gate fill released), the required-recording frame
+    // is re-offered and admitted — proving the pause was a backpressure stall,
+    // not data loss.
+    gate.drained(gate.session_bytes());
+    assert_eq!(gate.backpressure(), Backpressure::None);
+    let retry = SessionEvent::file_edit("/tmp/a.rs".into(), 1, 0, Some("z".repeat(10)), 6);
+    let res = ingest_durably_gated(&mut gate, pool, "sess-4", 1, 3, &retry).await.unwrap();
     assert_eq!(
-        out,
+        res.admit,
         AdmitOutcome::Spooled,
         "required recording resumes after drain"
     );
+    assert_eq!(res.append, Some(AppendOutcome::Appended));
 }
 
 // ===========================================================================
@@ -369,16 +430,29 @@ async fn required_recording_pauses_instead_of_silent_drop() {
 
 /// After an outage the spool drains at >= 2x live ingestion until caught up.
 ///
-/// During the outage the executor accumulates a backlog (no gateway acks). On
-/// recovery the gateway drains the durable append + ack at a rate at least twice
-/// the live ingestion rate, so the backlog shrinks to zero in bounded time.
+/// This drives the REAL gateway ingest path: during the outage the executor
+/// accumulates a backlog (no gateway acks); on recovery the gateway durably
+/// appends + cumulative-acks through `ah_rest_server::gateway_event_ingest`'s
+/// helper at a rate at least twice the live ingestion rate, so the backlog
+/// shrinks to zero in bounded time. The executor-local `ExecutorSpool` remains
+/// the authoritative copy and is drained (segments deleted) only after the
+/// gateway's durable ack — and the gateway `GatewayIngestGate`'s fill estimate
+/// is released in lockstep (`drained`), proving the recovery never trips the
+/// drop policy.
 #[tokio::test]
 async fn spool_recovery_drains_at_twice_live_ingest() {
+    use ah_rest_server::gateway_event_ingest::{
+        EVENT_STREAM_ID, GatewayIngestGate, ingest_durably_gated,
+    };
+
     let db = fresh_db().await;
     let dir = tempfile::tempdir().unwrap();
     let store = EventAppendStore::new(db.pool());
+    let pool = db.pool();
     let counters = Arc::new(SpoolCounters::default());
     let tenant_bytes = Arc::new(AtomicU64::new(0));
+    // The executor-authoritative spool (large bounds — the drop policy must NOT
+    // engage during a normal recovery drain of never-dropped lifecycle frames).
     let mut spool = open_spool(
         dir.path(),
         "sess-5",
@@ -387,10 +461,14 @@ async fn spool_recovery_drains_at_twice_live_ingest() {
         counters.clone(),
         tenant_bytes,
     );
+    // The gateway-side ingest gate (same large bounds), the real recorder path.
+    let mut gate = GatewayIngestGate::new(
+        SpoolMarks::default(),
+        true,
+        Arc::new(SpoolCounters::default()),
+    );
 
     // --- Outage window: live ingest with NO gateway acks. ---
-    // The executor spools `outage_frames` frames; the gateway is down so none
-    // are durably appended/acked. Backlog accumulates locally (authoritative).
     let live_rate: i64 = 10; // frames per drain tick (live ingestion rate)
     let outage_ticks: i64 = 5;
     let outage_frames = live_rate * outage_ticks; // 50 backlog frames
@@ -399,17 +477,14 @@ async fn spool_recovery_drains_at_twice_live_ingest() {
     }
     assert_eq!(spool.pending_len() as i64, outage_frames);
 
-    // --- Recovery: drain at >= 2x live ingest. ---
-    // Each tick: the executor ingests `live_rate` NEW frames (live load
-    // continues), and the gateway drains `drain_rate >= 2 * live_rate` from the
-    // durable append + ack. The backlog must reach zero.
+    // --- Recovery: drain at >= 2x live ingest through the REAL gateway helper. ---
     let drain_rate = 2 * live_rate; // exactly 2x live ingest
     let mut next_payload = 1000;
     let mut ticks_to_drain = 0;
     loop {
         ticks_to_drain += 1;
 
-        // Live ingestion continues during recovery.
+        // Live ingestion continues during recovery (executor-authoritative copy).
         for _ in 0..live_rate {
             spool
                 .offer(
@@ -421,19 +496,43 @@ async fn spool_recovery_drains_at_twice_live_ingest() {
             next_payload += 1;
         }
 
-        // Gateway drains up to `drain_rate` unacked frames: durable append then
-        // cumulative ack, then the executor deletes the acked segments.
+        // Gateway drains up to `drain_rate` unacked frames via the REAL ingest
+        // helper: each is admitted (never-dropped lifecycle) → durably appended →
+        // cumulative-acked; then the executor deletes the acked segments and the
+        // gateway gate releases the corresponding fill.
         let unacked = spool.unacked();
-        let batch = unacked.iter().take(drain_rate as usize).collect::<Vec<_>>();
+        let batch: Vec<EventFrame> = unacked.into_iter().take(drain_rate as usize).collect();
         let mut highest = spool.last_acked();
-        for frame in batch {
-            store.append(frame).await.unwrap();
+        for frame in &batch {
+            // Reconstruct the structured event the gateway helper ingests; the
+            // lifecycle status's sequence carries the frame's payload identity.
+            let event = lifecycle_event(frame.id.sequence_number);
+            let res = ingest_durably_gated(
+                &mut gate,
+                pool,
+                "sess-5",
+                1,
+                frame.id.sequence_number,
+                &event,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                res.admit,
+                AdmitOutcome::Spooled,
+                "never-dropped lifecycle frame is admitted during recovery"
+            );
             highest = highest.max(frame.id.sequence_number);
         }
         if highest > spool.last_acked() {
-            store.advance_ack("sess-5", STREAM, 1, highest).await.unwrap();
-            let durable = store.acked_sequence("sess-5", STREAM, 1).await.unwrap();
+            let durable = store.acked_sequence("sess-5", EVENT_STREAM_ID, 1).await.unwrap();
+            let freed: i64 = batch
+                .iter()
+                .filter(|f| f.id.sequence_number <= durable)
+                .map(|f| f.byte_len())
+                .sum();
             spool.apply_ack(durable).unwrap();
+            gate.drained(freed);
         }
 
         if spool.pending_len() == 0 {
@@ -455,7 +554,7 @@ async fn spool_recovery_drains_at_twice_live_ingest() {
     assert_eq!(spool.pending_len(), 0);
 
     // Everything is durable + contiguous: no gap, no duplication.
-    let durable_rows = store.row_count("sess-5", STREAM).await.unwrap();
+    let durable_rows = store.row_count("sess-5", EVENT_STREAM_ID).await.unwrap();
     let total_ingested = outage_frames + live_rate * ticks_to_drain;
     assert_eq!(durable_rows, total_ingested);
 }

@@ -242,14 +242,58 @@ impl Default for SpoolMarks {
 }
 
 impl SpoolMarks {
-    fn high_bytes(&self) -> i64 {
+    pub fn high_bytes(&self) -> i64 {
         (self.max_session_bytes as f64 * self.high_frac) as i64
     }
-    fn critical_bytes(&self) -> i64 {
+    pub fn critical_bytes(&self) -> i64 {
         (self.max_session_bytes as f64 * self.critical_frac) as i64
     }
-    fn hard_bytes(&self) -> i64 {
+    pub fn hard_bytes(&self) -> i64 {
         (self.max_session_bytes as f64 * self.hard_frac) as i64
+    }
+
+    /// True once `session_bytes + incoming` reaches the per-session hard mark OR
+    /// `tenant_bytes + incoming` reaches the per-tenant cap (§4 hard mark, checked
+    /// against BOTH the per-session and per-tenant fills). Shared by the
+    /// executor-local [`ExecutorSpool`] and the gateway-side ingest gate so both
+    /// engage the drop policy at exactly the same threshold (DRY).
+    pub fn at_hard_mark(&self, session_bytes: i64, incoming: i64) -> bool {
+        self.at_hard_mark_with_tenant(session_bytes, 0, incoming)
+    }
+
+    /// Hard-mark check against both the per-session and per-tenant fills.
+    pub fn at_hard_mark_with_tenant(
+        &self,
+        session_bytes: i64,
+        tenant_bytes: i64,
+        incoming: i64,
+    ) -> bool {
+        let s = session_bytes + incoming;
+        let t = tenant_bytes + incoming;
+        s >= self.hard_bytes() || t >= self.max_tenant_bytes
+    }
+
+    /// The [`Backpressure`] level for the given per-session + per-tenant fills
+    /// (max of the two pressures). Shared by the executor spool and the gateway
+    /// gate so the gateway→executor backpressure signal uses identical marks.
+    pub fn backpressure_for(&self, session_bytes: i64, tenant_bytes: i64) -> Backpressure {
+        let s = session_bytes;
+        let t = tenant_bytes;
+        let session_hard = s >= self.hard_bytes();
+        let tenant_hard = t >= self.max_tenant_bytes;
+        if session_hard || tenant_hard {
+            Backpressure::Hard
+        } else if s >= self.critical_bytes()
+            || t >= (self.max_tenant_bytes as f64 * self.critical_frac) as i64
+        {
+            Backpressure::Critical
+        } else if s >= self.high_bytes()
+            || t >= (self.max_tenant_bytes as f64 * self.high_frac) as i64
+        {
+            Backpressure::High
+        } else {
+            Backpressure::None
+        }
     }
 }
 
@@ -835,30 +879,16 @@ impl ExecutorSpool {
     /// The backpressure level the executor should signal to the gateway given
     /// the current spool fill (max of per-session + per-tenant pressure).
     pub fn backpressure(&self) -> Backpressure {
-        let s = self.session_bytes;
-        let t = self.tenant_bytes() as i64;
-        let session_hard = s >= self.marks.hard_bytes();
-        let tenant_hard = t >= self.marks.max_tenant_bytes;
-        if session_hard || tenant_hard {
-            Backpressure::Hard
-        } else if s >= self.marks.critical_bytes()
-            || t >= (self.marks.max_tenant_bytes as f64 * self.marks.critical_frac) as i64
-        {
-            Backpressure::Critical
-        } else if s >= self.marks.high_bytes()
-            || t >= (self.marks.max_tenant_bytes as f64 * self.marks.high_frac) as i64
-        {
-            Backpressure::High
-        } else {
-            Backpressure::None
-        }
+        self.marks.backpressure_for(self.session_bytes, self.tenant_bytes() as i64)
     }
 
     /// True once the spool is at/over the hard mark (per session OR per tenant).
     fn at_hard_mark(&self, incoming: i64) -> bool {
-        let s = self.session_bytes + incoming;
-        let t = self.tenant_bytes() as i64 + incoming;
-        s >= self.marks.hard_bytes() || t >= self.marks.max_tenant_bytes
+        self.marks.at_hard_mark_with_tenant(
+            self.session_bytes,
+            self.tenant_bytes() as i64,
+            incoming,
+        )
     }
 
     /// Allocate the next sequence number for a locally-produced frame.
