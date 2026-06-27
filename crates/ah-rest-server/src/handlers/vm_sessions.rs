@@ -330,6 +330,21 @@ pub async fn launch(
     } else {
         req.tenant_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
     };
+
+    // Reject a request that names a `parent_session_id` the authenticated
+    // tenant does not own. Without this gate, the authenticated tenant could
+    // install an executor route alias pointing at its own QUIC connection
+    // under another tenant's session id (see `register_executor_session_routes`
+    // below). Subsequent `/api/v1/sessions/{parent}/diff` reads for the victim
+    // tenant would then dispatch over the attacker's QUIC channel; a follow-up
+    // delete/stop on the attacker's VM session would also drop the legitimate
+    // route via `forget_executor_session_route`'s parent fan-out.
+    if let Err(response) =
+        verify_parent_session_ownership(&state, &tenant_id, req.parent_session_id.as_deref()).await
+    {
+        return response;
+    }
+
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
     let scope = BootstrapTokenScope {
         vm_id: req.vm_name.clone(),
@@ -982,6 +997,60 @@ async fn register_executor_session_routes(
             launch_session_id = %session_id,
             "SC9: registered session in executor router for pull-RPC dispatch"
         );
+    }
+}
+
+/// Lifecycle security gate: refuse a launch whose `parent_session_id` is not
+/// owned by the authenticated tenant.
+///
+/// `tenant_id` is the value derived from the authenticated tenant context. In
+/// single-user deployments the session store accepts unscoped legacy rows, so
+/// this still rejects launches that name a non-existent parent id. Otherwise
+/// the launch could install a route alias under a free-floating key that a
+/// later legitimate session may collide with.
+async fn verify_parent_session_ownership(
+    state: &AppState,
+    tenant_id: &str,
+    parent_session_id: Option<&str>,
+) -> Result<(), axum::response::Response> {
+    let Some(parent_id) = parent_session_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let allow_unscoped = matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::SingleUser
+    );
+    match state
+        .session_store
+        .get_session_for_tenant(parent_id, tenant_id, allow_unscoped)
+        .await
+    {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            warn!(
+                parent_session_id = %parent_id,
+                tenant_id = %tenant_id,
+                "vm-sessions/launch: refusing parent_session_id the authenticated tenant does not own"
+            );
+            Err(err(
+                StatusCode::FORBIDDEN,
+                "parent_session_forbidden",
+                "vm-sessions/launch parent_session_id must reference a session owned by the authenticated tenant",
+            ))
+        }
+        Err(error) => {
+            warn!(
+                parent_session_id = %parent_id,
+                tenant_id = %tenant_id,
+                error = %error,
+                "vm-sessions/launch: failed to verify parent_session_id ownership"
+            );
+            Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "parent_session_lookup_failed",
+                format!("verify parent_session_id ownership: {error}"),
+            ))
+        }
     }
 }
 

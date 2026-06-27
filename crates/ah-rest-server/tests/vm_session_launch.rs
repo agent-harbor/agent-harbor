@@ -47,6 +47,7 @@ use ah_rest_server::enrollment::{
     DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS, DEFAULT_SVID_TTL_SECS, EnrollmentService,
 };
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
+use ah_rest_server::executor_routing::ExecutorSessionRouter;
 use ah_rest_server::handlers::sessions::{delete_session, stop_session};
 use ah_rest_server::handlers::vm_sessions::{VmSessionErrorBody, launch};
 use ah_rest_server::models::{InternalSession, SessionStore};
@@ -1903,5 +1904,310 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
     assert!(
         state.active_vm_session_launches.lock().await.is_empty(),
         "REST active-launch registry must be drained after mid-insert cancellation"
+    );
+}
+
+// ===========================================================================
+// (8) Cross-tenant parent_session_id route alias hijack — regression test
+// ===========================================================================
+//
+// Without server-side ownership verification on `parent_session_id`, an
+// authenticated tenant A could launch a VM session that names another tenant
+// B's session id as `parent_session_id`. The launch handler would install an
+// executor route alias under B's session id pointing to A's QUIC connection
+// (see `register_executor_session_routes`). Subsequent
+// `/api/v1/sessions/{B_session}/diff` reads against the victim tenant could be
+// dispatched over the attacker's QUIC channel, and follow-up stop/delete of A's
+// VM session would drop the legitimate parent route through parent fan-out.
+
+const PARENT_OWNERSHIP_ATTACKER_TENANT: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+const PARENT_OWNERSHIP_VICTIM_TENANT: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+
+fn parent_ownership_attacker_ctx() -> TenantContext {
+    TenantContext::new(
+        TenantId::new(PARENT_OWNERSHIP_ATTACKER_TENANT).expect("valid attacker tenant uuid"),
+    )
+}
+
+fn victim_create_task_request() -> ah_rest_api_contract::CreateTaskRequest {
+    let mut request = stop_task_request();
+    request.tenant_id = Some(PARENT_OWNERSHIP_VICTIM_TENANT.to_string());
+    request.project_id = Some("victim-project".to_string());
+    request.prompt = "victim recording session".to_string();
+    request
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_rejects_parent_session_owned_by_another_tenant() {
+    let mut log = TestLog::new("parent-session-cross-tenant");
+    log.record("cross-tenant parent_session_id must be rejected before any side effect");
+
+    let session_store = Arc::new(ah_rest_server::models::InMemorySessionStore::new());
+    let victim_ids = session_store
+        .create_session(&victim_create_task_request())
+        .await
+        .expect("seed victim session");
+    let victim_session_id = victim_ids
+        .into_iter()
+        .next()
+        .expect("victim create_session must return a session id");
+    log.record(format!("victim session id: {victim_session_id}"));
+
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.session_store = session_store.clone() as Arc<dyn SessionStore>;
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Parent Ownership Regression CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let router = Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
+    state.executor_session_router =
+        Some(router.clone() as Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>);
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: "parent-ownership-hijack-vm".to_string(),
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("attacker tries to install route alias on victim".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: Some(victim_session_id.clone()),
+        cwd: None,
+        model: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: None,
+        project_id: Some("attacker-project".to_string()),
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
+    };
+
+    let response = launch(
+        Extension(parent_ownership_attacker_ctx()),
+        State(state.clone()),
+        Json(req),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "cross-tenant parent_session_id must be rejected with 403. log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read forbidden body");
+    let payload: VmSessionErrorBody =
+        serde_json::from_slice(&body).expect("forbidden body parses as VmSessionErrorBody");
+    log.record(format!("rejection envelope: {payload:?}"));
+    assert_eq!(
+        payload.error, "parent_session_forbidden",
+        "rejection must surface the parent_session_forbidden error code"
+    );
+
+    assert!(
+        launcher.recorded_calls().await.is_empty(),
+        "launcher must not be invoked for a rejected cross-tenant launch"
+    );
+    assert!(
+        launcher.recorded_teardown_calls().await.is_empty(),
+        "teardown must not run when the launch is rejected before any boot"
+    );
+    assert!(
+        state.active_vm_session_launches.lock().await.is_empty(),
+        "active-launch map must remain empty after a 403 rejection"
+    );
+    assert!(
+        router.route_session(&victim_session_id).await.is_none(),
+        "no executor route alias may be installed under the victim's session id"
+    );
+
+    let victim_after = session_store
+        .get_session(&victim_session_id)
+        .await
+        .expect("get victim session")
+        .expect("victim session must still exist");
+    assert_eq!(
+        victim_after.session.tenant_id.as_deref(),
+        Some(PARENT_OWNERSHIP_VICTIM_TENANT),
+        "victim session ownership must remain bound to tenant B"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
+    let mut log = TestLog::new("parent-session-same-tenant");
+    log.record("same-tenant parent_session_id must be accepted and reach launch");
+
+    let session_store = Arc::new(ah_rest_server::models::InMemorySessionStore::new());
+    let mut parent_request = stop_task_request();
+    parent_request.tenant_id = Some(PARENT_OWNERSHIP_ATTACKER_TENANT.to_string());
+    parent_request.project_id = Some("attacker-project".to_string());
+    parent_request.prompt = "same tenant parent recording session".to_string();
+    let parent_ids = session_store
+        .create_session(&parent_request)
+        .await
+        .expect("seed same-tenant parent session");
+    let parent_session_id = parent_ids
+        .into_iter()
+        .next()
+        .expect("parent create_session must return a session id");
+    log.record(format!("parent session id: {parent_session_id}"));
+
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.session_store = session_store.clone() as Arc<dyn SessionStore>;
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Parent Ownership Allow Regression CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: "parent-ownership-allowed-vm".to_string(),
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("same-tenant child session".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: Some(parent_session_id.clone()),
+        cwd: None,
+        model: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: None,
+        project_id: Some("attacker-project".to_string()),
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
+    };
+
+    let response = launch(
+        Extension(parent_ownership_attacker_ctx()),
+        State(state.clone()),
+        Json(req),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::OK,
+        "same-tenant parent_session_id must be allowed through the launch path. log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read launch response body");
+    let payload: Value = serde_json::from_slice(&body).expect("launch body is JSON");
+    log.record(format!("launch response: {payload:?}"));
+    assert_eq!(
+        payload["status"].as_str(),
+        Some("error"),
+        "stub launcher should enroll, then fail only at the expected missing-QUIC dispatch leg"
+    );
+    assert_eq!(
+        payload["detail"].as_str(),
+        Some(SC7_NO_QUIC_DETAIL),
+        "same-tenant parent launch must pass ownership verification and reach dispatch"
+    );
+
+    let calls = launcher.recorded_calls().await;
+    assert_eq!(
+        calls.len(),
+        1,
+        "same-tenant parent launch must reach the VM launcher; got {calls:?}"
+    );
+    assert_eq!(
+        calls[0].0, "parent-ownership-allowed-vm",
+        "launcher must be called for the requested VM"
+    );
+
+    let parent_after = session_store
+        .get_session(&parent_session_id)
+        .await
+        .expect("get parent session")
+        .expect("parent session must still exist");
+    assert_eq!(
+        parent_after.session.tenant_id.as_deref(),
+        Some(PARENT_OWNERSHIP_ATTACKER_TENANT),
+        "parent session ownership must remain bound to the authenticated tenant"
     );
 }
