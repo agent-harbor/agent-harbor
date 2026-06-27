@@ -14,7 +14,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+ExecStart=/usr/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never
 User=ah-enroll
 Group=ah-enroll
 SupplementaryGroups=ah-enroll-admin ah-enroll-client

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { TaskSessionInfo } from '../api.js';
+import type { Session, TaskSessionInfo } from '../api.js';
 
 export interface ResolveSelectedLeafSessionInput {
   /** Logical task id from the route. This must not be used as a session id unless it exists in the DAG. */
@@ -12,6 +12,13 @@ export interface ResolveSelectedLeafSessionInput {
   sessions: TaskSessionInfo[];
   /** Current UI selection, when the user focused a session in the task DAG. */
   selectedSessionId?: string | null;
+}
+
+export interface BuildStandaloneSessionDagInput {
+  /** Historical `/tasks/:id` route id that may actually name a standalone session. */
+  routeSessionId: string | undefined;
+  /** Sessions visible to the current tenant from `GET /sessions`. */
+  sessions: Session[];
 }
 
 const TERMINAL_STATUSES = new Set(['stopped', 'completed', 'failed', 'cancelled']);
@@ -77,6 +84,87 @@ export function resolveSelectedLeafSessionId(
 
   const fallbackCandidates = candidates.length > 0 ? candidates : input.sessions;
   return fallbackCandidates.reduce(preferSession).id;
+}
+
+/**
+ * Builds a task-session-shaped DAG for standalone session routes.
+ *
+ * `GET /tasks/{id}/sessions` is intentionally empty when the route id is a
+ * raw session id, but remote VM/devcontainer launches can still register child
+ * sessions through `parentSessionIds`. Task Details uses this fallback DAG for
+ * session-scoped UI such as file inspection and the session selector without
+ * treating the route as a logical task for task-scoped polling.
+ */
+export function buildStandaloneSessionDagFromSessionList(
+  input: BuildStandaloneSessionDagInput,
+): TaskSessionInfo[] {
+  const routeSessionId = input.routeSessionId?.trim();
+  if (!routeSessionId) return [];
+
+  const byId = new Map(input.sessions.map(session => [session.id, session]));
+  const childrenByParent = new Map<string, Session[]>();
+
+  for (const session of input.sessions) {
+    for (const parentId of sessionParentIds(session)) {
+      const children = childrenByParent.get(parentId) ?? [];
+      children.push(session);
+      childrenByParent.set(parentId, children);
+    }
+  }
+
+  const included = new Map<string, TaskSessionInfo>();
+  const stack: string[] = [routeSessionId];
+  const seen = new Set<string>();
+
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    const session = byId.get(id);
+    if (session) {
+      included.set(id, toTaskSessionInfo(session));
+    }
+
+    for (const child of childrenByParent.get(id) ?? []) {
+      stack.push(child.id);
+    }
+  }
+
+  return [...included.values()].sort((a, b) => sessionTimestamp(a) - sessionTimestamp(b));
+}
+
+function sessionParentIds(session: Session): string[] {
+  const parents = session.parentSessionIds ?? [];
+  return session.continuesFrom ? [...parents, session.continuesFrom] : parents;
+}
+
+function toTaskSessionInfo(session: Session): TaskSessionInfo {
+  const info: TaskSessionInfo = {
+    id: session.id,
+    status: session.status,
+    started_at: session.createdAt,
+    prompt: session.prompt,
+  };
+  if (session.parentSessionIds !== undefined) {
+    info.parentSessionIds = session.parentSessionIds;
+  }
+  if (session.continuesFrom !== undefined) {
+    info.continuesFrom = session.continuesFrom;
+  }
+  if (session.forkedFrom !== undefined) {
+    info.forkedFrom = session.forkedFrom;
+  }
+  if (session.agentfsBranchId !== undefined) {
+    info.agentfsBranchId = session.agentfsBranchId;
+  }
+  if (session.baseSnapshot !== undefined) {
+    info.baseSnapshot = session.baseSnapshot;
+  }
+  if (session.headSnapshot !== undefined) {
+    info.headSnapshot = session.headSnapshot;
+  }
+  return info;
 }
 
 function leafDescendants(

@@ -502,25 +502,24 @@ fn parse_binary_diff_line(line: &str) -> Option<String> {
     }
 }
 
-/// Normalize a patch string by trimming leading and trailing whitespace,
-/// then ensuring a trailing newline.
+/// Normalize a patch string by ensuring a trailing newline.
 ///
 /// `git apply` requires patch content to end with a newline character.
-/// Without a trailing newline, `git apply` reports "error: corrupt patch"
-/// and exits with code 128. Patches that end with `\ No newline at end
-/// of file` markers are not affected by `trim()` because the marker
-/// itself does not end with a newline, but patches whose last line is a
-/// regular `+` hunk line (ending with `\n`) lose their terminating
-/// newline after `trim()`.
+/// Without one, `git apply` reports "error: corrupt patch" and exits
+/// with code 128. Do not trim patch whitespace: a trailing blank context
+/// line is represented as `" \n"`, and removing that leading space corrupts
+/// otherwise valid diffs.
 ///
 /// Returns an empty string if the patch is whitespace-only.
 fn normalize_patch(patch: &str) -> String {
-    let trimmed = patch.trim();
-    if trimmed.is_empty() {
+    if patch.trim().is_empty() {
         return String::new();
     }
-    // Ensure the patch ends with a newline so `git apply` can parse it.
-    format!("{}\n", trimmed)
+    if patch.ends_with('\n') {
+        patch.to_string()
+    } else {
+        format!("{patch}\n")
+    }
 }
 
 /// Check if a file has the executable permission bit set (Unix only).
@@ -605,6 +604,42 @@ mod tests {
     /// Helper: read the content of a file in the working copy.
     fn read_working_copy_file(repo_path: &Path, filename: &str) -> String {
         std::fs::read_to_string(repo_path.join(filename)).expect("failed to read file")
+    }
+
+    fn write_test_log(test_name: &str, details: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from("target/test-logs/ah-workspace-delta");
+        std::fs::create_dir_all(&dir).expect("create test log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{}-{}-{nanos}.log", test_name, std::process::id()));
+        std::fs::write(&path, details).expect("write test log");
+        path
+    }
+
+    #[test]
+    fn test_normalize_patch_preserves_trailing_blank_context_line() {
+        let log_path = write_test_log(
+            "normalize-patch-trailing-blank-context-line",
+            "verifies patch normalization does not trim a trailing blank context line\n",
+        );
+        let patch = "diff --git a/doc.md b/doc.md\n\
+index 1111111..2222222 100644\n\
+--- a/doc.md\n\
++++ b/doc.md\n\
+@@ -1,2 +1,3 @@\n\
+ line\n\
++added\n\
+ \n";
+
+        let normalized = normalize_patch(patch);
+        assert_eq!(
+            normalized.as_bytes(),
+            patch.as_bytes(),
+            "normalization must preserve the leading context-space on the final blank line; log={}",
+            log_path.display()
+        );
     }
 
     /// Helper: apply a unified diff patch to a repo directory.

@@ -114,7 +114,7 @@ RUN echo 'agent ALL=(root) NOPASSWD: ALL' >/etc/sudoers.d/agent \
 # switches to the unprivileged agent user before spawning third-party
 # coding agents.
 RUN { \
-        echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'; \
+        echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'; \
         echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *'; \
         echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'; \
     } >/etc/sudoers.d/ah-enroll-agent \
@@ -126,12 +126,16 @@ RUN { \
 # canonical probe path. Operator overrides:
 #   --build-arg AH_MITM_CA_PEM_PATH=/path/to/ca.pem
 #   --build-arg AH_TRACE_SHIM_PATH=/path/to/libah_command_trace_shim.so
+#   --build-arg AH_AGENTFS_INTERPOSE_SHIM_PATH=/path/to/libagentfs_interpose_shim.so
 ARG AH_MITM_CA_PEM_PATH=""
 ARG AH_TRACE_SHIM_PATH=""
+ARG AH_AGENTFS_INTERPOSE_SHIM_PATH=""
 COPY --chmod=755 scripts/install-ah-mitm-ca.sh /usr/local/sbin/install-ah-mitm-ca.sh
 COPY --chmod=755 scripts/install-ah-trace-shim.sh /usr/local/sbin/install-ah-trace-shim.sh
+COPY --chmod=755 scripts/install-agentfs-interpose-shim.sh /usr/local/sbin/install-agentfs-interpose-shim.sh
 RUN AH_MITM_CA_PEM_PATH="${AH_MITM_CA_PEM_PATH}" /usr/local/sbin/install-ah-mitm-ca.sh
 RUN AH_TRACE_SHIM_PATH="${AH_TRACE_SHIM_PATH}" /usr/local/sbin/install-ah-trace-shim.sh
+RUN AH_AGENTFS_INTERPOSE_SHIM_PATH="${AH_AGENTFS_INTERPOSE_SHIM_PATH}" /usr/local/sbin/install-agentfs-interpose-shim.sh
 
 # ─── 6. ah-container-entrypoint shim (tini-wrapped, SC10) ──────────────────
 # Drops the SC10 carrier bootstrap entry point into a stable path so the

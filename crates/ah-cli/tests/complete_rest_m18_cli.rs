@@ -686,6 +686,43 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
         "ah session recording should expose live session events from the REST API: {recording_cli}"
     );
 
+    let recording_output = temp.path().join("recording-output.json");
+    let recording_output_cli = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "recording".into(),
+            session_id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+            "--output".into(),
+            recording_output.display().to_string(),
+        ],
+    )?;
+    assert_eq!(recording_output_cli["format"], "ahr-json");
+    assert_eq!(
+        recording_output_cli["output"].as_str(),
+        Some(recording_output.to_string_lossy().as_ref())
+    );
+    assert!(
+        recording_output_cli["outputBytes"].as_u64().is_some_and(|bytes| bytes > 0),
+        "ah session recording --output should report written bytes: {recording_output_cli}"
+    );
+    let recording_output_json: Value = serde_json::from_slice(
+        &fs::read(&recording_output)
+            .with_context(|| format!("read {}", recording_output.display()))?,
+    )?;
+    assert!(
+        recording_output_json["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|event| event["data"]
+                .as_str()
+                .is_some_and(|data| data.contains("blackbox follow-up")))),
+        "ah session recording --output should write the JSON recording document: {recording_output_json}"
+    );
+
     let paused = run_ah_json(
         &ah_home,
         temp.path(),

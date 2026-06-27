@@ -263,6 +263,41 @@ impl DevcontainerSessionLauncher {
             }
         }
     }
+
+    async fn remove_container_for_teardown(&self, container_name: &str) -> Result<(), String> {
+        let output = tokio::process::Command::new(&self.runtime_bin)
+            .args(["rm", "-f", container_name])
+            .output()
+            .await
+            .map_err(|e| format!("spawn {} rm -f: {e}", self.runtime_bin))?;
+        if output.status.success() {
+            info!(
+                container = %container_name,
+                runtime = %self.runtime_bin,
+                "SC10: removed devcontainer executor during teardown"
+            );
+            return Ok(());
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_missing_container_error(&stderr) {
+            debug!(
+                container = %container_name,
+                runtime = %self.runtime_bin,
+                stderr = %stderr.trim(),
+                "SC10: devcontainer executor was already absent during teardown"
+            );
+            return Ok(());
+        }
+
+        Err(format!(
+            "{} rm -f '{}' failed: {} (stderr: {})",
+            self.runtime_bin,
+            container_name,
+            output.status,
+            stderr.trim()
+        ))
+    }
 }
 
 fn enrollment_agent_command() -> Vec<String> {
@@ -354,6 +389,19 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
             ));
         }
         Ok(())
+    }
+
+    async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        let kind = spec.vm_orchestrator.as_str();
+        if !matches!(kind, "devcontainer" | "docker" | "podman") {
+            return Err(format!(
+                "DevcontainerSessionLauncher: expected vm_orchestrator in \
+                 [\"devcontainer\", \"docker\", \"podman\"]; got '{kind}'"
+            ));
+        }
+
+        let container_name = container_name_for_vm_name(&spec.vm_name);
+        self.remove_container_for_teardown(&container_name).await
     }
 }
 
@@ -493,6 +541,13 @@ fn container_name_for_vm_name(vm_name: &str) -> String {
     format!("ah-dc-{}", sanitize_name(vm_name))
 }
 
+fn is_missing_container_error(stderr: &str) -> bool {
+    let normalized = stderr.to_ascii_lowercase();
+    normalized.contains("no such container")
+        || normalized.contains("no container with name")
+        || normalized.contains("no container with id")
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -501,6 +556,9 @@ fn container_name_for_vm_name(vm_name: &str) -> String {
 mod tests {
     use super::*;
     use ah_cloud_bootstrap::SCHEMA_VERSION;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
 
     fn sample_spec() -> VmLaunchSpec {
         VmLaunchSpec {
@@ -673,5 +731,53 @@ mod tests {
         );
         assert_eq!(sanitize_name("---weird"), "weird");
         assert_eq!(sanitize_name(""), "sandbox");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn teardown_removes_stable_container_name() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = temp.path().join("runtime");
+        let log = temp.path().join("argv.log");
+        fs::write(
+            &runtime,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()),
+        )
+        .expect("write fake runtime");
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake runtime");
+
+        let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
+        launcher
+            .teardown(&sample_spec())
+            .await
+            .expect("teardown should call fake runtime successfully");
+
+        let argv = fs::read_to_string(&log).expect("read fake runtime argv");
+        assert_eq!(
+            argv.lines().collect::<Vec<_>>(),
+            vec!["rm", "-f", "ah-dc-ah-linux-debian-12-test-latest"],
+            "teardown must force-remove the same stable name used by launch"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn teardown_treats_missing_container_as_idempotent_success() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = temp.path().join("runtime");
+        fs::write(
+            &runtime,
+            "#!/bin/sh\necho 'Error: No such container: test' >&2\nexit 1\n",
+        )
+        .expect("write fake runtime");
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake runtime");
+
+        let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
+        launcher
+            .teardown(&sample_spec())
+            .await
+            .expect("missing container should be a no-op teardown");
     }
 }

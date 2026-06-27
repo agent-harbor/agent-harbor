@@ -32,16 +32,25 @@ function createTimeline(): SessionTimelineResponse {
         eventIndex: 1,
         eventTimestamp: 1735689601,
       },
+      {
+        id: 'event-2',
+        ts: 0.002,
+        label: 'VM clean starting-point materialization started',
+        kind: 'event',
+        type: 'log',
+        eventIndex: 2,
+        eventTimestamp: 1735689602,
+      },
     ],
     fsSnapshots: [],
   };
 }
 
 describe('timelineMomentsToSessionEvents', () => {
-  it('projects durable orchestration and status moments into activity seed events', () => {
+  it('projects durable orchestration, status, and lifecycle log moments into activity seed events', () => {
     const events = timelineMomentsToSessionEvents(createTimeline());
 
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events[0]).toEqual({
       type: 'orchestration',
       kind: 'session_metadata',
@@ -54,6 +63,13 @@ describe('timelineMomentsToSessionEvents', () => {
       sessionId: 'session-123',
       status: 'running',
       ts: '2025-01-01T00:00:01.000Z',
+    });
+    expect(events[2]).toEqual({
+      type: 'orchestration',
+      kind: 'session_metadata',
+      targetSessionId: 'session-123',
+      description: 'VM clean starting-point materialization started',
+      timestamp: 1735689602,
     });
   });
 

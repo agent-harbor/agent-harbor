@@ -4361,7 +4361,7 @@ run-loop-driver *args:
 # M13/M18: Linux Package Split and Naming
 # ----------------------------------------
 # Packages are split into modular components:
-#   - agent-harbor-fs:  FUSE host binary (agentfs-fuse)
+#   - agent-harbor-fs:  AgentFS filesystem components
 #   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, AI tools
 #   - agent-harbor:     Meta package with all components
 #
@@ -4988,6 +4988,16 @@ build-portable-ah-fs-snapshots-daemon:
 # Runs verification in an Ubuntu 24.04 container to ensure portability
 verify-portable-ah-fs-snapshots-daemon binary_path="result-ah-fs-snapshots-daemon-portable":
     ./scripts/verify-portable-ah-fs-snapshots-daemon.sh "{{binary_path}}"
+
+# Build portable agentfs-daemon binary for native Linux packages and tarballs
+build-portable-agentfs-daemon:
+    {{nix}} build .#agentfs-daemon-portable -o result-agentfs-daemon-portable
+    @echo "Portable agentfs-daemon binary built: result-agentfs-daemon-portable/bin/agentfs-daemon"
+
+# Build portable AgentFS interpose shim shared library for native Linux packages and tarballs
+build-portable-agentfs-interpose-shim:
+    {{nix}} build .#agentfs-interpose-shim-portable -o result-agentfs-interpose-shim-portable
+    @echo "Portable AgentFS interpose shim built: result-agentfs-interpose-shim-portable/lib/libagentfs_interpose_shim.so"
 
 # ============================================================================
 # Portable AI Tools (M16/M17)

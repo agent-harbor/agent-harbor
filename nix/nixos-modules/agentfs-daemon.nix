@@ -138,6 +138,11 @@ in
 
       serviceConfig = {
         Type = "simple";
+        ExecStartPre = [
+          "${pkgs.coreutils}/bin/install -d -o root -g ${cfg.socketGroup} -m 2750 /var/lib/agentfs-daemon"
+          "${pkgs.coreutils}/bin/install -d -o root -g root -m 0750 ${cfg.backstoreRoot}"
+          "-${pkgs.coreutils}/bin/rm -f ${cfg.socketPath}"
+        ];
         ExecStart = lib.concatStringsSep " " [
           "${cfg.package}/bin/agentfs-daemon"
           (toString cfg.socketPath)

@@ -4,6 +4,7 @@
 //! Local path-based inspection and conversion for native agent session files.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,11 +16,13 @@ use ah_agents::{
     ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, OpenCodeSessionWriter,
 };
 use ah_core::{
-    AgentSessionWriter, AgentType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
-    SessionFileContent, SessionMetadata,
+    AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
+    ObservedEventTimeline, SessionFileContent, SessionMetadata, ToolResult,
 };
 use ah_recorder::{AhrEvent, AhrReader};
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 
@@ -134,15 +137,15 @@ struct NativeSessionSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct NativeSessionConvertResult {
-    input: PathBuf,
-    output: PathBuf,
-    from: SessionFileAgent,
-    to: SessionFileAgent,
-    input_events: usize,
-    output_bytes: usize,
-    output_mime_type: &'static str,
-    checksum: String,
+pub struct NativeSessionConvertResult {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub from: SessionFileAgent,
+    pub to: SessionFileAgent,
+    pub input_events: usize,
+    pub output_bytes: usize,
+    pub output_mime_type: &'static str,
+    pub checksum: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -358,6 +361,242 @@ async fn convert_native_session_file(
         output_mime_type: content.mime_type,
         checksum: content.checksum,
     })
+}
+
+pub async fn export_ahr_to_native_session_file(
+    input: &Path,
+    format: &str,
+    output: Option<&Path>,
+) -> Result<NativeSessionConvertResult> {
+    let target_agent = SessionFileAgent::from_export_format(format)?;
+    let output = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_ahr_export_output_filename(input, target_agent));
+    let events = read_ahr_events(input)?;
+    let timeline = ahr_events_to_timeline(input, target_agent.to_agent_type(), &events)?;
+    let writer = writer_for_agent(target_agent, None);
+    let content = writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
+    write_session_content(&output, &content, false)?;
+    Ok(NativeSessionConvertResult {
+        input: input.to_path_buf(),
+        output,
+        from: target_agent,
+        to: target_agent,
+        input_events: timeline.len(),
+        output_bytes: content.bytes.len(),
+        output_mime_type: content.mime_type,
+        checksum: content.checksum,
+    })
+}
+
+fn default_ahr_export_output_filename(input: &Path, target_agent: SessionFileAgent) -> PathBuf {
+    let file_name = input
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("session");
+    input.with_file_name(format!("{file_name}.{}", target_agent.default_extension()))
+}
+
+fn default_ahr_session_id(path: &Path) -> String {
+    if path.file_name().and_then(|name| name.to_str()) == Some("events.ahr") {
+        if let Some(parent_name) = path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+        {
+            if !parent_name.is_empty() {
+                return parent_name.to_string();
+            }
+        }
+    }
+    default_session_id(path)
+}
+
+fn ahr_events_to_timeline(
+    path: &Path,
+    target_agent_type: AgentType,
+    events: &[AhrEvent],
+) -> Result<ObservedEventTimeline> {
+    let mut metadata = SessionMetadata::new(default_ahr_session_id(path), std::env::current_dir()?);
+    let mut kinds = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        let AhrEvent::AgentEvent {
+            ts_ns,
+            event_idx,
+            event_kind_tag,
+            payload,
+        } = event
+        else {
+            continue;
+        };
+        let Some(kind) = ahr_agent_event_payload_to_observed_kind(*event_kind_tag, payload)? else {
+            continue;
+        };
+        if let ObservedEventKind::SessionInfo {
+            session_id,
+            cwd,
+            metadata: agent_metadata,
+        } = &kind
+        {
+            if !session_id.is_empty() {
+                metadata.session_id = session_id.clone();
+            }
+            if !cwd.is_empty() {
+                metadata.cwd = PathBuf::from(cwd);
+            }
+            if let Some(model) = agent_metadata.get("model").and_then(|value| value.as_str()) {
+                metadata.model = Some(model.to_string());
+            }
+            if let Some(provider) = agent_metadata.get("provider").and_then(|value| value.as_str())
+            {
+                metadata.provider = Some(provider.to_string());
+            }
+        }
+        kinds.push((
+            format!("ahr-{event_idx}-{index}"),
+            kind,
+            ns_to_datetime(*ts_ns),
+            *event_idx as u64,
+        ));
+    }
+    let mut timeline = ObservedEventTimeline::new(target_agent_type, metadata);
+    for (event_id, kind, detected_at, pty_byte_offset) in kinds {
+        timeline.push_event(ObservedEvent::with_timestamps(
+            event_id,
+            kind,
+            detected_at,
+            None,
+            pty_byte_offset,
+        ));
+    }
+    Ok(timeline)
+}
+
+fn ahr_agent_event_payload_to_observed_kind(
+    event_kind_tag: u8,
+    payload: &[u8],
+) -> Result<Option<ObservedEventKind>> {
+    if let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) {
+        return Ok(rest_session_event_to_observed_kind(event));
+    }
+    if let Ok(kind) = serde_json::from_slice::<ObservedEventKind>(payload) {
+        return Ok(Some(kind));
+    }
+    if let Ok(text) = std::str::from_utf8(payload) {
+        if !text.trim().is_empty() {
+            return Ok(Some(ObservedEventKind::AgentMessage {
+                content: text.to_string(),
+                is_thinking: false,
+            }));
+        }
+    }
+    bail!(
+        "AHR agent event tag {} has a payload that is neither REST SessionEvent JSON nor ObservedEventKind JSON",
+        event_kind_tag
+    )
+}
+
+fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEventKind> {
+    match event {
+        SessionEvent::UserInput(input) => Some(ObservedEventKind::UserMessage {
+            content: bytes_to_string(input.content),
+        }),
+        SessionEvent::Thought(thought) => Some(ObservedEventKind::AgentMessage {
+            content: bytes_to_string(thought.thought),
+            is_thinking: true,
+        }),
+        SessionEvent::Log(log) => {
+            let level = match log.level {
+                SessionLogLevel::Debug => "debug",
+                SessionLogLevel::Info => "info",
+                SessionLogLevel::Warn => "warn",
+                SessionLogLevel::Error => "error",
+            };
+            Some(ObservedEventKind::AgentMessage {
+                content: format!("[{level}] {}", bytes_to_string(log.message)),
+                is_thinking: false,
+            })
+        }
+        SessionEvent::Error(error) => Some(ObservedEventKind::AgentMessage {
+            content: format!("[error] {}", bytes_to_string(error.message)),
+            is_thinking: false,
+        }),
+        SessionEvent::Plan(plan) => Some(ObservedEventKind::AgentMessage {
+            content: serde_json::to_string(&plan).unwrap_or_else(|_| "plan updated".to_string()),
+            is_thinking: true,
+        }),
+        SessionEvent::ToolUse(tool) => Some(ObservedEventKind::ToolExecution {
+            tool_name: bytes_to_string(tool.tool_name),
+            args: parse_json_bytes_or_string(tool.tool_args),
+            result: ToolResult::success(""),
+            duration_ms: 0,
+        }),
+        SessionEvent::ToolResult(tool) => Some(ObservedEventKind::ToolExecution {
+            tool_name: bytes_to_string(tool.tool_name),
+            args: serde_json::json!({
+                "tool_execution_id": bytes_to_string(tool.tool_execution_id)
+            }),
+            result: if matches!(tool.status, SessionToolStatus::Failed) {
+                ToolResult::error(bytes_to_string(tool.tool_output))
+            } else {
+                ToolResult::success(bytes_to_string(tool.tool_output))
+            },
+            duration_ms: 0,
+        }),
+        SessionEvent::FileEdit(edit) => Some(ObservedEventKind::FileModification {
+            path: PathBuf::from(bytes_to_string(edit.file_path)),
+            modification_type: FileModificationType::Modified,
+            bytes_changed: edit.lines_added.saturating_add(edit.lines_removed) as u64,
+        }),
+        SessionEvent::FileRead(read) => Some(ObservedEventKind::TerminalCommand {
+            command: "read_file".to_string(),
+            args: vec![bytes_to_string(read.file_path)],
+            exit_code: Some(0),
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+        }),
+        SessionEvent::Workspace(workspace) => {
+            if workspace.status == WorkspaceStatus::Ready {
+                let cwd = workspace.mount_path.map(bytes_to_string).unwrap_or_default();
+                Some(ObservedEventKind::SessionInfo {
+                    session_id: String::new(),
+                    cwd,
+                    metadata: serde_json::json!({
+                        "working_copy_mode": workspace.working_copy_mode.map(bytes_to_string),
+                        "provider": workspace.provider.map(bytes_to_string),
+                    }),
+                })
+            } else {
+                None
+            }
+        }
+        SessionEvent::Status(_)
+        | SessionEvent::TurnComplete(_)
+        | SessionEvent::Diff(_)
+        | SessionEvent::SubAgent(_)
+        | SessionEvent::Delegation(_)
+        | SessionEvent::Orchestration(_)
+        | SessionEvent::LlmRequest(_)
+        | SessionEvent::ContextFiles(_)
+        | SessionEvent::FleetFence(_)
+        | SessionEvent::FleetHost(_) => None,
+    }
+}
+
+fn bytes_to_string(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into())
+}
+
+fn parse_json_bytes_or_string(bytes: Vec<u8>) -> serde_json::Value {
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| serde_json::Value::String(bytes_to_string(bytes)))
+}
+
+fn ns_to_datetime(ts_ns: u64) -> DateTime<Utc> {
+    let secs = (ts_ns / 1_000_000_000).min(i64::MAX as u64) as i64;
+    let nanos = (ts_ns % 1_000_000_000) as u32;
+    DateTime::<Utc>::from_timestamp(secs, nanos).unwrap_or_else(Utc::now)
 }
 
 async fn read_native_session(
@@ -673,11 +912,29 @@ fn default_output_filename(input: &Path, target_agent: SessionFileAgent) -> Stri
 }
 
 fn read_ahr_events(path: &Path) -> Result<Vec<AhrEvent>> {
+    reject_json_recording_file(path)?;
     let mut reader = AhrReader::new(path)
         .with_context(|| format!("failed to open AHR recording {}", path.display()))?;
     reader
         .read_all_events()
         .with_context(|| format!("failed to read AHR recording {}", path.display()))
+}
+
+fn reject_json_recording_file(path: &Path) -> Result<()> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Ok(()),
+    };
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf).unwrap_or(0);
+    let first = buf[..n].iter().copied().find(|b| !b.is_ascii_whitespace());
+    if matches!(first, Some(b'{' | b'[')) {
+        bail!(
+            "{} looks like JSON, not a binary AHR recording. `ah session recording --json` downloads REST recording JSON; use a local events.ahr file with `ah session-file inspect-ahr` or `ah session export`.",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn ahr_event_json((index, event): (usize, &AhrEvent)) -> AhrEventJson {
@@ -779,7 +1036,19 @@ fn format_ahr_summary(summary: &AhrSummary) -> String {
 }
 
 impl SessionFileAgent {
-    fn as_str(self) -> &'static str {
+    pub fn from_export_format(format: &str) -> Result<Self> {
+        match format {
+            "claude-code" => Ok(Self::ClaudeCode),
+            "codex" => Ok(Self::Codex),
+            "goose" => Ok(Self::Goose),
+            "opencode" => Ok(Self::Opencode),
+            _ => bail!(
+                "unsupported session export format `{format}`; expected claude-code, codex, opencode, or goose"
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
         match self {
             SessionFileAgent::ClaudeCode => "claude-code",
             SessionFileAgent::Codex => "codex",
@@ -821,6 +1090,11 @@ impl SessionFileAgent {
 mod tests {
     use super::*;
     use ah_core::{ObservedEventKind, ToolResult};
+    use ah_recorder::format::{
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
+        Record,
+    };
+    use ah_recorder::{AhrWriter, WriterConfig};
     use tempfile::TempDir;
 
     fn sample_timeline(agent_type: AgentType) -> ObservedEventTimeline {
@@ -976,5 +1250,92 @@ mod tests {
         assert_eq!(summary.event_count, 0);
         assert_eq!(summary.total_data_bytes, 0);
         assert_eq!(summary.first_timestamp_ns, None);
+    }
+
+    #[test]
+    fn rejects_rest_recording_json_as_binary_ahr() {
+        let temp = TempDir::new().expect("temp dir");
+        let ahr_json = temp.path().join("recording.json");
+        std::fs::write(&ahr_json, r#"{"format":"ahr-json","events":[]}"#)
+            .expect("write json recording");
+
+        let err = read_ahr_events(&ahr_json).expect_err("REST JSON must not parse as AHR");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("looks like JSON, not a binary AHR recording"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("ah session recording --json"),
+            "error should point to the mistaken REST recording source: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exports_binary_ahr_session_events_to_codex_session_file() {
+        let temp = TempDir::new().expect("temp dir");
+        let ahr = temp.path().join("recordings/session-abc/events.ahr");
+        let mut writer = AhrWriter::create(&ahr, WriterConfig::default()).expect("create AHR");
+        let events = [
+            (
+                EVENT_TAG_USER_MESSAGE,
+                SessionEvent::user_input(
+                    "Please inspect auth.".to_string(),
+                    "text",
+                    None,
+                    None,
+                    10,
+                ),
+            ),
+            (
+                EVENT_TAG_AGENT_MESSAGE,
+                SessionEvent::thought("Checking credential handling.".to_string(), None, 20),
+            ),
+            (
+                EVENT_TAG_TOOL_EXECUTION,
+                SessionEvent::tool_use(
+                    "Bash".to_string(),
+                    serde_json::json!({"command": "rg token"}).to_string(),
+                    "tool-1".to_string(),
+                    SessionToolStatus::Started,
+                    30,
+                ),
+            ),
+            (
+                EVENT_TAG_TOOL_EXECUTION,
+                SessionEvent::tool_result(
+                    "Bash".to_string(),
+                    "token.rs".to_string(),
+                    "tool-1".to_string(),
+                    SessionToolStatus::Completed,
+                    40,
+                ),
+            ),
+        ];
+        for (idx, (tag, event)) in events.into_iter().enumerate() {
+            writer
+                .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+                    1_700_000_000_000_000_000 + idx as u64,
+                    idx as u32,
+                    tag,
+                    serde_json::to_vec(&event).expect("serialize event"),
+                )))
+                .expect("append event");
+        }
+        drop(writer);
+
+        let output = temp.path().join("exported.rollout.jsonl");
+        let result = export_ahr_to_native_session_file(&ahr, "codex", Some(&output))
+            .await
+            .expect("export AHR");
+
+        assert_eq!(result.to, SessionFileAgent::Codex);
+        assert_eq!(result.input_events, 4);
+        assert!(result.output_bytes > 0);
+        let output_text = std::fs::read_to_string(output).expect("read exported session file");
+        assert!(output_text.contains("session_meta"));
+        assert!(output_text.contains("Checking credential handling."));
+        assert!(output_text.contains("rg token"));
+        assert!(output_text.contains("token.rs"));
     }
 }

@@ -11,7 +11,9 @@
 //! hooks (`finalize_as_image`, `image_digest`, `suspend_to_image`)
 //! that backends supply default-`NotAvailable` implementations of.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,7 @@ use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmMount,
     VmMountMode, VmOrchestrator,
 };
+use anyhow::Context as _;
 
 use crate::cache::{
     CacheInputs, CacheKey, ImageCache, compute_cache_key, compute_per_stage_cache_keys,
@@ -46,6 +49,50 @@ pub struct BuildOptions {
 
     /// Print extra progress information.
     pub verbose: bool,
+
+    /// External process to arm after a build VM is created.
+    ///
+    /// The in-process cleanup guard still handles ordinary errors and
+    /// panics. This command is a crash/SIGTERM backstop: it should wait for
+    /// the current process to exit and then force-delete the VM if it still
+    /// exists. The VM id is inserted between `args_before_vm_id` and
+    /// `args_after_vm_id`.
+    pub cleanup_watchdog: Option<BuildVmCleanupWatchdogCommand>,
+}
+
+/// Command template for a build-VM crash cleanup watchdog.
+#[derive(Clone, Debug)]
+pub struct BuildVmCleanupWatchdogCommand {
+    /// Executable to spawn as the detached watchdog process.
+    pub executable: PathBuf,
+    /// Arguments passed before the concrete build VM id.
+    pub args_before_vm_id: Vec<OsString>,
+    /// Arguments passed after the concrete build VM id.
+    pub args_after_vm_id: Vec<OsString>,
+}
+
+impl BuildVmCleanupWatchdogCommand {
+    fn spawn_for_vm(&self, vm_id: &VmId) -> anyhow::Result<u32> {
+        let mut command = Command::new(&self.executable);
+        command
+            .args(&self.args_before_vm_id)
+            .arg(vm_id)
+            .args(&self.args_after_vm_id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command.spawn().map(|child| child.id()).with_context(|| {
+            format!(
+                "spawn build VM cleanup watchdog '{}'",
+                self.executable.display()
+            )
+        })
+    }
 }
 
 const IMAGE_CAPTURE_HYGIENE_SCRIPT: &str = r#"set -eu
@@ -379,7 +426,26 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             .orch
             .create_vm(&create_opts)
             .map_err(|e| anyhow::anyhow!("create_vm: {e}"))?;
+        if let Some(watchdog) = opts.cleanup_watchdog.as_ref() {
+            match watchdog.spawn_for_vm(&vm_id) {
+                Ok(watchdog_pid) => {
+                    tracing::info!(
+                        vm_id = %vm_id,
+                        watchdog_pid,
+                        "spawned build VM cleanup watchdog"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %error,
+                        "failed to spawn build VM cleanup watchdog; relying on in-process guard"
+                    );
+                }
+            }
+        }
         self.orch.start_vm(&vm_id).map_err(|e| anyhow::anyhow!("start_vm: {e}"))?;
+        let mut cleanup_guard = BuildVmCleanupGuard::new(self.orch.as_ref(), vm_id.clone());
 
         // 6. Run stages.
         let mut stage_outcomes: Vec<StageOutcome> = Vec::new();
@@ -674,7 +740,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 "graceful VM shutdown timed out; forced stop completed, refusing image capture"
                     .to_string();
             if !opts.keep_on_failure {
-                let _ = self.orch.delete_vm(&vm_id, true);
+                if self.orch.delete_vm(&vm_id, true).is_ok() {
+                    cleanup_guard.disarm();
+                }
+            } else {
+                cleanup_guard.disarm();
             }
             self.write_build_report(
                 &cache_key,
@@ -697,7 +767,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
 
         if build_failed {
             if !opts.keep_on_failure {
-                let _ = self.orch.delete_vm(&vm_id, true);
+                if self.orch.delete_vm(&vm_id, true).is_ok() {
+                    cleanup_guard.disarm();
+                }
+            } else {
+                cleanup_guard.disarm();
             }
             self.write_build_report(
                 &cache_key,
@@ -739,7 +813,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         }
 
         if finalized_as_image {
-            let _ = self.orch.delete_vm(&vm_id, true);
+            if self.orch.delete_vm(&vm_id, true).is_ok() {
+                cleanup_guard.disarm();
+            }
+        } else {
+            cleanup_guard.disarm();
         }
 
         // 10. Record in cache.
@@ -1168,6 +1246,34 @@ struct OwnedMount {
     mode: VmMountMode,
 }
 
+struct BuildVmCleanupGuard<'a, O: VmOrchestrator + ?Sized> {
+    orch: &'a O,
+    vm_id: VmId,
+    armed: bool,
+}
+
+impl<'a, O: VmOrchestrator + ?Sized> BuildVmCleanupGuard<'a, O> {
+    fn new(orch: &'a O, vm_id: VmId) -> Self {
+        Self {
+            orch,
+            vm_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<O: VmOrchestrator + ?Sized> Drop for BuildVmCleanupGuard<'_, O> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.orch.delete_vm(&self.vm_id, true);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MockOrchestrator — records call sequence for driver smoke tests
 // ---------------------------------------------------------------------------
@@ -1552,6 +1658,138 @@ tags = ["latest"]
     }
 
     #[test]
+    fn driver_arms_external_cleanup_watchdog_for_build_vm() {
+        let log_path = test_log_path("build-vm-cleanup-watchdog");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        write(&root.join("second.sh"), "#!/bin/sh\necho second\n");
+
+        let recorder = root.join("record-watchdog.sh");
+        write(
+            &recorder,
+            "#!/bin/sh\nout=\"$1\"\nshift\nprintf '%s\\n' \"$@\" > \"$out\"\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&recorder).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&recorder, perms).unwrap();
+        }
+        let args_file = root.join("watchdog-args.txt");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        );
+        let recipe = Recipe::from_str(TWO_STAGE_RECIPE).unwrap();
+        let outcome = driver
+            .build(
+                &recipe,
+                TWO_STAGE_RECIPE.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions {
+                    cleanup_watchdog: Some(BuildVmCleanupWatchdogCommand {
+                        executable: recorder.clone(),
+                        args_before_vm_id: vec![args_file.as_os_str().to_os_string()],
+                        args_after_vm_id: vec![
+                            OsString::from("--parent-pid"),
+                            OsString::from("12345"),
+                        ],
+                    }),
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )
+            .expect("build");
+        assert!(
+            !outcome.cache_hit,
+            "the watchdog regression needs a real VM build, not a cache hit"
+        );
+
+        let mut recorded = String::new();
+        for _ in 0..50 {
+            if let Ok(contents) = std::fs::read_to_string(&args_file) {
+                recorded = contents;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let start_vm_id = mock.inner.calls_for("start_vm")[0].args[0].clone();
+        write(
+            &log_path,
+            &format!("start_vm_id={start_vm_id}\nrecorded={recorded}\n"),
+        );
+        assert!(
+            recorded.lines().any(|line| line == start_vm_id),
+            "cleanup watchdog must be armed with the concrete build VM id; diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            recorded.lines().any(|line| line == "--parent-pid")
+                && recorded.lines().any(|line| line == "12345"),
+            "cleanup watchdog suffix args were not forwarded; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_watchdog_spawns_outside_parent_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pgid_file = root.join("watchdog-pgid.txt");
+        let script = root.join("record-pgid.sh");
+        write(
+            &script,
+            "#!/bin/sh\nps -o pgid= -p $$ | tr -d ' ' > \"$1\"\n",
+        );
+
+        let command = BuildVmCleanupWatchdogCommand {
+            executable: PathBuf::from("sh"),
+            args_before_vm_id: vec![
+                script.as_os_str().to_os_string(),
+                pgid_file.as_os_str().to_os_string(),
+            ],
+            args_after_vm_id: Vec::new(),
+        };
+        let vm_id = "temporary-build-vm".to_string();
+        command.spawn_for_vm(&vm_id).expect("watchdog should spawn");
+
+        let mut child_pgid = String::new();
+        for _ in 0..50 {
+            if let Ok(contents) = std::fs::read_to_string(&pgid_file) {
+                child_pgid = contents;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !child_pgid.trim().is_empty(),
+            "watchdog did not record its process group"
+        );
+        let parent_pgid_output = Command::new("ps")
+            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("query parent process group");
+        assert!(
+            parent_pgid_output.status.success(),
+            "ps failed while querying parent pgid"
+        );
+        let parent_pgid =
+            String::from_utf8(parent_pgid_output.stdout).expect("parent pgid is utf8");
+
+        assert_ne!(
+            child_pgid.trim(),
+            parent_pgid.trim(),
+            "watchdog must not inherit the reviewer's process group; otherwise reviewer cancellation kills the cleanup backstop before it can delete temporary VMs"
+        );
+    }
+
+    #[test]
     fn driver_passes_recipe_shutdown_timeout_to_orchestrator() {
         let log_path = test_log_path("recipe-shutdown-timeout");
         let tmp = tempfile::tempdir().unwrap();
@@ -1890,6 +2128,81 @@ tags = ["latest"]
         assert!(
             failure.contains("refusing image capture"),
             "build report should explain the dirty-image prevention: {report_raw}"
+        );
+    }
+
+    #[test]
+    fn driver_cleans_build_vm_when_stage_setup_fails() {
+        let log_path = test_log_path("stage-setup-cleanup");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 12,
+            stdout: b"mkdir stdout\n".to_vec(),
+            stderr: b"mkdir failed\n".to_vec(),
+        });
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .unwrap();
+
+        let error = driver
+            .build(
+                &recipe,
+                b"recipe",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect_err("stage setup failure should fail the build");
+        write(
+            &log_path,
+            &format!("error:\n{error:#}\n\ncalls:\n{:#?}\n", mock.inner.calls()),
+        );
+        assert!(
+            error.to_string().contains("mkdir tempdir failed"),
+            "unexpected error: {error:#}; diagnostic log: {}",
+            log_path.display()
+        );
+
+        let delete_calls = mock.inner.calls_for("delete_vm");
+        assert_eq!(
+            delete_calls.len(),
+            1,
+            "transient build VM must be cleaned up on early setup failure; diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            delete_calls[0].args.iter().any(|arg| arg == "force=true"),
+            "cleanup must force-delete the already-started build VM: {delete_calls:?}; diagnostic log: {}",
+            log_path.display()
         );
     }
 

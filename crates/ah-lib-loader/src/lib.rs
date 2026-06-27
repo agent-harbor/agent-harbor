@@ -251,6 +251,16 @@ mod tests {
     }
 
     #[test]
+    fn test_embedded_review_harness_frames_security_as_defensive() {
+        let ah_lib = AhLib::embedded();
+        let harness = ah_lib.review_harness().expect("embedded review harness");
+        assert!(harness.contains("Defensive security work only"));
+        assert!(harness.contains("authorized defensive assessment"));
+        assert!(harness.contains("mock services, fixtures, or local harnesses"));
+        assert!(harness.contains("vulnerable or unauthorized code path is blocked"));
+    }
+
+    #[test]
     fn test_embedded_loads_skill() {
         let ah_lib = AhLib::embedded();
         let result = ah_lib.skill("Desktop-Automation");

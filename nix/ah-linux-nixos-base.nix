@@ -168,6 +168,7 @@ in
   # --------------------------------------------------------------------
   environment.systemPackages = [
     ahPackage
+    pkgs.agentfs-interpose-shim
     pkgs.curl
     pkgs.git
     pkgs.jq
@@ -183,6 +184,14 @@ in
     stateDir = "/var/lib/ah/enrollment-daemon";
   };
 
+  # Session VMs are already lifecycle-managed by the VM launcher. Do not let
+  # the in-VM enrollment daemon self-terminate during long-running reviews.
+  systemd.services.ah-enrollment-daemon.serviceConfig.ExecStart = lib.mkForce ''
+    ${ahPackage}/bin/ah server enrollment-agent \
+      --state-dir /var/lib/ah/enrollment-daemon \
+      --idle-shutdown never
+  '';
+
   # --------------------------------------------------------------------
   # SC31 — In-VM AgentFS control-plane daemon.
   #
@@ -196,6 +205,9 @@ in
     enable = true;
     package = pkgs.agentfs-daemon;
   };
+
+  systemd.services.ah-enrollment-daemon.environment.AGENTFS_INTERPOSE_SOCKET =
+    config.services.agentfs-daemon.socketPath;
 
   # The dormant-module's default state dir is
   # `/var/lib/agent-harbor/enrollment-daemon`; the SC27 brief asks for

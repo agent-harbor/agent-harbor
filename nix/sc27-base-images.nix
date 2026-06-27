@@ -56,6 +56,7 @@
                     (_final: _prev: {
                       ah = self'.packages.ah;
                       agentfs-daemon = self'.packages.agentfs-daemon;
+                      agentfs-interpose-shim = self'.packages.agentfs-interpose-shim;
                     })
                   ];
                 }

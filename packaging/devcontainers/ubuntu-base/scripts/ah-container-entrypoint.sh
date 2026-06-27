@@ -55,7 +55,7 @@ fi
 # preserves the "open a shell to debug" workflow when an operator
 # `docker run -it` against the image without a CMD).
 if command -v ah >/dev/null 2>&1 && ah server enrollment-agent --help >/dev/null 2>&1; then
-  exec ah server enrollment-agent
+  exec ah server enrollment-agent --idle-shutdown never
 fi
 
 exec bash -l

@@ -4,8 +4,9 @@
 #
 # Post-installation script for agent-harbor packages.
 #
-# Note: Core binaries (ah, agentfs-fuse, ah-fs-snapshots-daemon) are statically
-# linked with musl, so no dynamic library configuration is needed.
+# Note: Native package payloads are staged as versioned activation-store data.
+# The AgentFS interpose shim is a deliberate shared-library payload and must
+# remain side-by-side with the version that live sandboxed processes loaded.
 #
 # M21: This script now handles systemd service setup for ah-fs-snapshots-daemon.
 

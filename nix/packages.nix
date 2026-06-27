@@ -18,6 +18,11 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+      portableLinuxDynamicLinker =
+        if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
+          "/lib/ld-linux-aarch64.so.1"
+        else
+          "/lib64/ld-linux-x86-64.so.2";
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -413,6 +418,69 @@
         };
       };
 
+      # SC31: build the AgentFS interpose preload shim as an installable
+      # shared library. VM/devcontainer images install it at
+      # /usr/local/lib/libagentfs_interpose_shim.so; Nix packages expose the
+      # same file under $out/lib for the CLI's package-relative lookup.
+      agentfs-interpose-shim-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "agentfs-interpose-shim";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--package"
+          "agentfs-interpose-shim"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        postInstall = ''
+          mkdir -p "$out/lib"
+          shim="$(find target -type f \( -name 'libagentfs_interpose_shim.so' -o -name 'libagentfs_interpose_shim.dylib' -o -name 'agentfs_interpose_shim.dll' \) | head -n1)"
+          if [ -z "$shim" ]; then
+            echo "agentfs-interpose-shim shared library not found after cargo build" >&2
+            exit 1
+          fi
+          install -m 0644 "$shim" "$out/lib/$(basename "$shim")"
+        '';
+        meta = with pkgs.lib; {
+          description = "AgentFS interpose preload shim";
+          license = licenses.agpl3Only;
+        };
+      };
+
+      # Native Linux packages cannot ship a shared library with a Nix RPATH:
+      # the shim is loaded by arbitrary target-system processes through
+      # LD_PRELOAD, so it must resolve only target-system libraries.
+      agentfs-interpose-shim-portable =
+        pkgs.runCommand "agentfs-interpose-shim-portable"
+          {
+            nativeBuildInputs = [ pkgs.patchelf ];
+          }
+          ''
+            mkdir -p "$out/lib"
+            shim="$(find ${agentfs-interpose-shim-binary}/lib -maxdepth 1 -type f -name 'libagentfs_interpose_shim.so' | head -n1)"
+            if [ -z "$shim" ]; then
+              echo "agentfs-interpose-shim shared library not found in ${agentfs-interpose-shim-binary}/lib" >&2
+              exit 1
+            fi
+            cp "$shim" "$out/lib/libagentfs_interpose_shim.so"
+            chmod +w "$out/lib/libagentfs_interpose_shim.so"
+            patchelf --remove-rpath "$out/lib/libagentfs_interpose_shim.so" || true
+            if patchelf --print-rpath "$out/lib/libagentfs_interpose_shim.so" | grep -q /nix/store; then
+              echo "agentfs-interpose-shim still has a Nix store RPATH" >&2
+              exit 1
+            fi
+            chmod -w "$out/lib/libagentfs_interpose_shim.so"
+          '';
+
       # ==========================================================================
       # M13: Linux Package Split (updated by M2: CLI/GUI merge)
       # ==========================================================================
@@ -480,6 +548,7 @@
         paths = [
           agentfs-fuse-binary
           agentfs-daemon-binary
+          agentfs-interpose-shim-binary
         ];
         # Note: symlinkJoin doesn't natively support propagatedBuildInputs,
         # but we can add it via passthru for introspection by packaging tools.
@@ -505,6 +574,7 @@
         paths = [
           ah-binary
           ah-fs-snapshot-daemon-binary
+          agentfs-interpose-shim-binary
           sandbox-tools
           # M20: AI tools moved to agent-harbor-ai-tools package
         ];
@@ -659,6 +729,12 @@
                   [ -e "$bin" ] && ln -sf "$bin" "$out/bin/$(basename "$bin")"
                 done
               fi
+              if [ -d "$pkg/lib" ]; then
+                mkdir -p "$out/lib"
+                for lib in "$pkg"/lib/*; do
+                  [ -e "$lib" ] && ln -sf "$lib" "$out/lib/$(basename "$lib")"
+                done
+              fi
             done
 
             # Replace the symlinked CLI with a Nix-aware wrapper. The Rust
@@ -802,6 +878,27 @@
         # Use the musl static build - fully self-contained, no external dependencies
         cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
       '';
+
+      # Portable agentfs-daemon for native Linux packages and SC27 Ubuntu
+      # base images. The daemon has no Nix-only runtime dependencies; strip
+      # the RPATH and point the ELF interpreter at the standard glibc loader.
+      agentfs-daemon-portable =
+        pkgs.runCommand "agentfs-daemon-portable"
+          {
+            nativeBuildInputs = [ pkgs.patchelf ];
+          }
+          ''
+            mkdir -p "$out/bin"
+            cp ${agentfs-daemon-binary}/bin/agentfs-daemon "$out/bin/agentfs-daemon"
+            chmod +w "$out/bin/agentfs-daemon"
+            patchelf --set-interpreter ${portableLinuxDynamicLinker} "$out/bin/agentfs-daemon"
+            patchelf --remove-rpath "$out/bin/agentfs-daemon" || true
+            if patchelf --print-rpath "$out/bin/agentfs-daemon" | grep -q /nix/store; then
+              echo "agentfs-daemon still has a Nix store RPATH" >&2
+              exit 1
+            fi
+            chmod -w "$out/bin/agentfs-daemon"
+          '';
 
       # Portable llm-api-proxy binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability.
@@ -1593,6 +1690,9 @@
         # the entrypoint shim can `command -v agentfs-daemon` and fork
         # it into the background at container start.
         agentfs-daemon-binary = agentfs-daemon-binary;
+        agentfs-interpose-shim-binary = agentfs-interpose-shim-binary;
+        agentfs-interpose-shim-portable = agentfs-interpose-shim-portable;
+        agentfs-daemon-portable = agentfs-daemon-portable;
       };
 
       checks = {
@@ -1612,6 +1712,7 @@
         # base images alongside `ah` so an in-VM agent process can be
         # launched under a CoW AgentFS branch with snapshot triggering.
         agentfs-daemon = agentfs-daemon-binary;
+        agentfs-interpose-shim = agentfs-interpose-shim-binary;
         ah-followerd = ah-followerd-binary;
 
         # Supporting packages (cross-platform)
@@ -1643,6 +1744,8 @@
       // lib.optionalAttrs isLinux {
         agentfs-fuse = agentfs-fuse-binary;
         agentfs-fuse-portable = agentfs-fuse-portable;
+        agentfs-daemon-portable = agentfs-daemon-portable;
+        agentfs-interpose-shim-portable = agentfs-interpose-shim-portable;
         ah-portable = ah-portable;
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
         agent-harbor-fs = agent-harbor-fs;

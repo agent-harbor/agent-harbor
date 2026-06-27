@@ -3,13 +3,19 @@
 #
 # nfpm configuration for agent-harbor-fs (FUSE filesystem host only)
 #
-# This produces a minimal lightweight package containing just the agentfs-fuse binary.
-# Use this package when you only need FUSE mount support for agent workspaces.
+# This produces a minimal lightweight package containing AgentFS filesystem
+# components. Use this package when you need workspace mount/interpose support
+# without the full Agent Harbor CLI and GUI.
 #
 # Contents:
-#   /usr/bin/agentfs-fuse - Stable launcher for activated payload
+#   /usr/bin/agentfs-fuse      - Stable launcher for activated payload
+#   /usr/bin/agentfs-daemon    - Stable launcher for activated payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
 #                          Versioned package-source FUSE host
+#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon
+#                          Versioned AgentFS control-plane daemon
+#   /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so
+#                          Versioned LD_PRELOAD shim for AgentFS interpose
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-fs.yaml -p deb -t dist/
@@ -26,10 +32,10 @@ release: 1
 epoch: 0
 maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
 description: |
-  Agent Harbor FUSE Filesystem Host
+  Agent Harbor Filesystem Support
 
-  Provides the agentfs-fuse binary for mounting agent workspaces as
-  FUSE filesystems. This is the base layer for Agent Harbor installations.
+  Provides AgentFS mount and interpose components for Agent Harbor
+  workspaces. This is the base layer for Agent Harbor installations.
 vendor: 'Schelling Point Labs Inc'
 homepage: 'https://github.com/agent-harbor/agent-harbor-public'
 license: 'AGPL-3.0-only'
@@ -47,10 +53,25 @@ contents:
     file_info:
       mode: 0755
 
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
+    dst: /usr/bin/agentfs-daemon
+    file_info:
+      mode: 0755
+
   - src: ${BINDIR}/agentfs-fuse
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
     file_info:
       mode: 0755
+
+  - src: ${BINDIR}/agentfs-daemon
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon
+    file_info:
+      mode: 0755
+
+  - src: ${LIBDIR}/libagentfs_interpose_shim.so
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so
+    file_info:
+      mode: 0644
 
 # RPM-specific settings
 rpm:

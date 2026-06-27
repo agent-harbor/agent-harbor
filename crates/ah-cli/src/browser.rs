@@ -1331,7 +1331,7 @@ impl BrowserCommandRun {
         });
 
         if json_output {
-            println!("{}", serde_json::to_string_pretty(&envelope)?);
+            write_browser_stdout_line(&serde_json::to_string_pretty(&envelope)?)?;
         } else if exit_code == 0 {
             print_human_browser_result(self.command, &envelope)?;
         } else if let Some(error) = envelope.get("error") {
@@ -2115,23 +2115,34 @@ fn resolve_profile_seed(profile: Option<&str>, service: Option<&str>) -> Result<
 fn print_human_browser_result(command: &str, envelope: &Value) -> Result<()> {
     match command {
         "run-script" => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&envelope["result"]["payload"])?
-            );
+            write_browser_stdout_line(&serde_json::to_string_pretty(
+                &envelope["result"]["payload"],
+            )?)?;
         }
         "screenshot" => {
-            println!(
-                "{}",
-                envelope["result"]["path"].as_str().unwrap_or("screenshot written")
-            );
+            write_browser_stdout_line(
+                envelope["result"]["path"].as_str().unwrap_or("screenshot written"),
+            )?;
         }
         "dom" | "eval" | "network" => {
-            println!("{}", serde_json::to_string_pretty(&envelope["result"])?);
+            write_browser_stdout_line(&serde_json::to_string_pretty(&envelope["result"])?)?;
         }
-        _ => println!("{}", serde_json::to_string_pretty(envelope)?),
+        _ => write_browser_stdout_line(&serde_json::to_string_pretty(envelope)?)?,
     }
     Ok(())
+}
+
+fn write_browser_stdout_line(text: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    write_browser_stdout_line_to(&mut stdout, text)
+}
+
+fn write_browser_stdout_line_to<W: Write>(writer: &mut W, text: &str) -> Result<()> {
+    match writer.write_all(text.as_bytes()).and_then(|_| writer.write_all(b"\n")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error).context("failed to write browser command output"),
+    }
 }
 
 struct CreateInstanceOptions {
@@ -3061,6 +3072,63 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "worker timeout should not hang the CLI; {} elapsed={elapsed:?}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn browser_stdout_line_treats_broken_pipe_as_clean_consumer_close() {
+        let mut log = TestLog::new("browser_stdout_line_broken_pipe");
+        struct BrokenPipeWriter;
+
+        impl std::io::Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "consumer closed pipe",
+                ))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let result = write_browser_stdout_line_to(&mut BrokenPipeWriter, "large dom payload");
+        log.record(format!("result={result:?}"));
+
+        assert!(
+            result.is_ok(),
+            "browser DOM/eval output should be pipeline-friendly; {}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn browser_stdout_line_preserves_non_pipe_write_errors() {
+        let mut log = TestLog::new("browser_stdout_line_non_pipe_error");
+        struct PermissionDeniedWriter;
+
+        impl std::io::Write for PermissionDeniedWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "stdout unavailable",
+                ))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let error = write_browser_stdout_line_to(&mut PermissionDeniedWriter, "payload")
+            .expect_err("non-pipe stdout errors must remain visible");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            error.to_string().contains("failed to write browser command output"),
+            "unexpected error: {error:#}; {}",
             log.failure_context()
         );
     }

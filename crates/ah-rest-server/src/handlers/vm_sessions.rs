@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-use ah_local_db::{TaskLaunchParamsRecord, TenantContext};
+use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TenantContext, TenantId};
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,18 @@ pub struct VmSessionLaunchRequest {
     /// forwarded to `ExecuteAgent` and persisted in task launch params.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_label: Option<String>,
+    /// Existing logical task id that should own this remote executor session.
+    ///
+    /// The handler verifies that the task row exists before persisting the
+    /// relationship so standalone VM launches do not fail on a foreign key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Existing session id that spawned this remote executor session.
+    ///
+    /// Stored in `parent_session_ids` so task detail views can resolve the
+    /// executable VM/devcontainer child as the active leaf session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     /// Working directory inside the VM. `None` lets the in-VM agent
     /// pick its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,8 +356,11 @@ pub async fn launch(
         &session_id,
         &tenant_id,
         project_id.as_deref(),
-        SessionStatus::Provisioning,
-        &[],
+        VmSessionRecordUpdate::new(
+            SessionStatus::Provisioning,
+            &[],
+            VmSessionRecordMode::InsertOrUpdate,
+        ),
     )
     .await;
 
@@ -397,11 +412,8 @@ pub async fn launch(
     // a concurrent cancel ran and we must drive teardown a second time
     // — this time the launcher's resource registry sees the just-
     // created resource and reaps it.
-    let cancelled_mid_launch = !state
-        .active_vm_session_launches
-        .lock()
-        .await
-        .contains_key(&session_id);
+    let cancelled_mid_launch =
+        !state.active_vm_session_launches.lock().await.contains_key(&session_id);
 
     if let Err(detail) = launch_result {
         warn!(error = %detail, vm_id = %req.vm_name, "VmSessionLauncher::launch failed");
@@ -433,8 +445,11 @@ pub async fn launch(
             &session_id,
             &tenant_id,
             project_id.as_deref(),
-            SessionStatus::Failed,
-            std::slice::from_ref(&detail),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Failed,
+                std::slice::from_ref(&detail),
+                VmSessionRecordMode::UpdateOnly,
+            ),
         )
         .await;
         // Boot errors come back as 200 + `status="error"` so the CLI
@@ -478,8 +493,11 @@ pub async fn launch(
             &session_id,
             &tenant_id,
             project_id.as_deref(),
-            SessionStatus::Cancelled,
-            &[],
+            VmSessionRecordUpdate::new(
+                SessionStatus::Cancelled,
+                &[],
+                VmSessionRecordMode::UpdateOnly,
+            ),
         )
         .await;
         let body = VmSessionLaunchResponse {
@@ -504,7 +522,16 @@ pub async fn launch(
     let timeout = enrollment_timeout_for_request(&req, minted.exp_unix);
     let registry = state.executor_presence.clone();
     let vm_id = req.vm_name.clone();
-    let await_result = await_enrollment(&registry, &vm_id, timeout).await;
+    let await_result = await_enrollment(
+        &registry,
+        &vm_id,
+        timeout,
+        Some(EnrollmentCancellationWatch {
+            state: &state,
+            session_id: &session_id,
+        }),
+    )
+    .await;
 
     let response = match await_result {
         Ok(()) => {
@@ -527,8 +554,11 @@ pub async fn launch(
                 &session_id,
                 &tenant_id,
                 project_id.as_deref(),
-                SessionStatus::Running,
-                &[],
+                VmSessionRecordUpdate::new(
+                    SessionStatus::Running,
+                    &[],
+                    VmSessionRecordMode::UpdateOnly,
+                ),
             )
             .await;
 
@@ -549,15 +579,44 @@ pub async fn launch(
             .await;
             response
         }
-        Err(detail) => {
+        Err(AwaitEnrollmentError::Cancelled(detail)) => {
             record_vm_session_state(
                 &state,
                 &req,
                 &session_id,
                 &tenant_id,
                 project_id.as_deref(),
-                SessionStatus::Failed,
-                std::slice::from_ref(&detail),
+                VmSessionRecordUpdate::new(
+                    SessionStatus::Cancelled,
+                    std::slice::from_ref(&detail),
+                    VmSessionRecordMode::UpdateOnly,
+                ),
+            )
+            .await;
+            VmSessionLaunchResponse {
+                session_id: session_id.clone(),
+                executor_id: vm_id.clone(),
+                status: "cancelled".to_string(),
+                bootstrap_jti: minted.jti,
+                detail,
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+                output_files: Vec::new(),
+            }
+        }
+        Err(AwaitEnrollmentError::Timeout(detail)) => {
+            record_vm_session_state(
+                &state,
+                &req,
+                &session_id,
+                &tenant_id,
+                project_id.as_deref(),
+                VmSessionRecordUpdate::new(
+                    SessionStatus::Failed,
+                    std::slice::from_ref(&detail),
+                    VmSessionRecordMode::UpdateOnly,
+                ),
             )
             .await;
             VmSessionLaunchResponse {
@@ -607,6 +666,7 @@ pub(crate) async fn teardown_active_vm_session_launch(
     reason: &str,
 ) -> Result<bool, String> {
     let spec = state.active_vm_session_launches.lock().await.remove(session_id);
+    forget_executor_session_route(state, session_id, reason).await;
     let Some(spec) = spec else {
         return Ok(false);
     };
@@ -614,6 +674,17 @@ pub(crate) async fn teardown_active_vm_session_launch(
         format!("teardown active VM session '{session_id}' during {reason} failed: {detail}")
     })?;
     Ok(true)
+}
+
+async fn forget_executor_session_route(state: &AppState, session_id: &str, reason: &str) {
+    if let Some(router) = state.executor_session_router.as_ref() {
+        router.forget_session_route(session_id).await;
+        tracing::debug!(
+            session_id,
+            reason,
+            "forgot executor session route during VM session launch teardown"
+        );
+    }
 }
 
 fn vm_session_launch_response_is_terminal(response: &VmSessionLaunchResponse) -> bool {
@@ -669,10 +740,43 @@ async fn record_vm_session_response(
         session_id,
         tenant_id,
         project_id,
-        vm_session_status_from_response(response),
-        &logs,
+        VmSessionRecordUpdate::new(
+            vm_session_status_from_response(response),
+            &logs,
+            VmSessionRecordMode::UpdateOnly,
+        ),
     )
     .await;
+}
+
+/// Controls whether [`record_vm_session_state`] may insert a fresh session row
+/// when the store reports `Ok(None)` for the session id.
+///
+/// The launch handler inserts the row once at the initial Provisioning seed.
+/// Later terminal/intermediate recordings must not recreate a row that a
+/// concurrent `delete_session` already removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmSessionRecordMode {
+    /// Initial Provisioning seed: insert a new row if none exists.
+    InsertOrUpdate,
+    /// Later recording: skip if the row is missing.
+    UpdateOnly,
+}
+
+struct VmSessionRecordUpdate<'a> {
+    status: SessionStatus,
+    log_messages: &'a [String],
+    mode: VmSessionRecordMode,
+}
+
+impl<'a> VmSessionRecordUpdate<'a> {
+    fn new(status: SessionStatus, log_messages: &'a [String], mode: VmSessionRecordMode) -> Self {
+        Self {
+            status,
+            log_messages,
+            mode,
+        }
+    }
 }
 
 async fn record_vm_session_state(
@@ -681,9 +785,13 @@ async fn record_vm_session_state(
     session_id: &str,
     tenant_id: &str,
     project_id: Option<&str>,
-    status: SessionStatus,
-    log_messages: &[String],
+    update: VmSessionRecordUpdate<'_>,
 ) {
+    let VmSessionRecordUpdate {
+        status,
+        log_messages,
+        mode,
+    } = update;
     let now = Utc::now();
     let timestamp = now.timestamp_millis().max(0) as u64;
     match state.session_store.get_session(session_id).await {
@@ -695,6 +803,7 @@ async fn record_vm_session_state(
             existing.session.agent = agent_choice_for_request(req);
             existing.session.runtime = runtime_config_for_request(req);
             existing.session.workspace = workspace_info_for_request(req);
+            existing.session.parent_session_ids = parent_session_ids_for_request(req);
             existing.session.status = status.clone();
             if existing.session.started_at.is_none() {
                 existing.session.started_at = Some(now);
@@ -712,6 +821,15 @@ async fn record_vm_session_state(
             }
         }
         Ok(None) => {
+            if matches!(mode, VmSessionRecordMode::UpdateOnly) {
+                warn!(
+                    session_id,
+                    status = ?status,
+                    "vm-sessions/launch: session row missing during terminal recording; \
+                     refusing to resurrect a concurrently-deleted VM session"
+                );
+                return;
+            }
             let mut events = vec![SessionEvent::status(status.clone(), timestamp)];
             events.extend(
                 log_messages
@@ -741,7 +859,7 @@ async fn record_vm_session_state(
                     status: status.clone(),
                     started_at: Some(now),
                     ended_at: is_terminal_session_status(&status).then_some(now),
-                    parent_session_ids: Vec::new(),
+                    parent_session_ids: parent_session_ids_for_request(req),
                     continues_from: None,
                     forked_from: None,
                     agentfs_branch_id: None,
@@ -761,8 +879,9 @@ async fn record_vm_session_state(
                 fleet_assignment: None,
             };
             let launch_params = task_launch_params_for_request(session_id, req);
+            let task_id = verified_task_id_for_request(state, tenant_id, req).await;
             if let Err(err) =
-                state.session_store.insert_session(session, None, Some(launch_params)).await
+                state.session_store.insert_session(session, task_id, Some(launch_params)).await
             {
                 warn!(
                     session_id,
@@ -800,6 +919,46 @@ fn non_blank_string(value: &Option<String>) -> Option<String> {
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+fn parent_session_ids_for_request(req: &VmSessionLaunchRequest) -> Vec<String> {
+    non_blank_string(&req.parent_session_id).into_iter().collect()
+}
+
+async fn verified_task_id_for_request(
+    state: &AppState,
+    tenant_id: &str,
+    req: &VmSessionLaunchRequest,
+) -> Option<String> {
+    let requested = non_blank_string(&req.task_id)?;
+    let Ok(tenant_id) = TenantId::new(tenant_id) else {
+        warn!(
+            task_id = %requested,
+            "vm-sessions/launch: cannot verify task link because tenant id is invalid"
+        );
+        return None;
+    };
+    let tenant_ctx = TenantContext::new(tenant_id);
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+
+    match task_store.get(&TaskId(requested.clone())).await {
+        Ok(Some(_)) => Some(requested),
+        Ok(None) => {
+            warn!(
+                task_id = %requested,
+                "vm-sessions/launch: requested task link does not exist"
+            );
+            None
+        }
+        Err(err) => {
+            warn!(
+                task_id = %requested,
+                error = %err,
+                "vm-sessions/launch: failed to verify requested task link"
+            );
+            None
+        }
+    }
 }
 
 fn session_task_prompt_for_request(req: &VmSessionLaunchRequest) -> String {
@@ -1078,15 +1237,42 @@ fn execute_agent_request_for_launch(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AwaitEnrollmentError {
+    Timeout(String),
+    Cancelled(String),
+}
+
+struct EnrollmentCancellationWatch<'a> {
+    state: &'a AppState,
+    session_id: &'a str,
+}
+
+impl EnrollmentCancellationWatch<'_> {
+    async fn is_cancelled(&self) -> bool {
+        !self.state.active_vm_session_launches.lock().await.contains_key(self.session_id)
+    }
+}
+
 /// Poll the registry for `vm_id` until it appears as `Available`
-/// (or `Degraded`), or `timeout` elapses.
+/// (or `Degraded`), `timeout` elapses, or the active launch spec is
+/// concurrently removed by stop/delete.
 async fn await_enrollment(
     registry: &crate::executor_presence::ExecutorPresenceRegistry,
     vm_id: &str,
     timeout: Option<Duration>,
-) -> Result<(), String> {
+    cancellation: Option<EnrollmentCancellationWatch<'_>>,
+) -> Result<(), AwaitEnrollmentError> {
     let deadline = timeout.map(|duration| Instant::now() + duration);
     loop {
+        if let Some(watch) = cancellation.as_ref() {
+            if watch.is_cancelled().await {
+                return Err(AwaitEnrollmentError::Cancelled(format!(
+                    "VM session '{}' was cancelled while awaiting executor enrollment -- vm_id='{}'",
+                    watch.session_id, vm_id,
+                )));
+            }
+        }
         if let Some(record) = registry.snapshot(vm_id).await {
             match record.state.presence {
                 ExecutorPresence::Available | ExecutorPresence::Degraded => return Ok(()),
@@ -1101,10 +1287,10 @@ async fn await_enrollment(
                 continue;
             }
             let timeout = timeout.expect("deadline exists only when timeout exists");
-            return Err(format!(
+            return Err(AwaitEnrollmentError::Timeout(format!(
                 "VM did not enroll within timeout ({:?}) — vm_id='{}'",
                 timeout, vm_id,
-            ));
+            )));
         }
         tokio::time::sleep(ENROLLMENT_POLL_INTERVAL).await;
     }
@@ -1131,6 +1317,22 @@ fn enrollment_timeout_for_request_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor_routing::ExecutorSessionRouter as _;
+    use std::sync::Arc;
+
+    struct RouteCleanupStubClient;
+
+    #[async_trait::async_trait]
+    impl crate::executor_routing::ExecutorPullClient for RouteCleanupStubClient {
+        async fn call(
+            &self,
+            _request: PullRpcRequest,
+        ) -> Result<PullRpcResponse, crate::executor_routing::PullClientError> {
+            Err(crate::executor_routing::PullClientError::Transport(
+                "route cleanup test client should not be called".to_string(),
+            ))
+        }
+    }
 
     fn sample_request(prompt: Option<&str>) -> VmSessionLaunchRequest {
         VmSessionLaunchRequest {
@@ -1143,6 +1345,8 @@ mod tests {
             agent: "claude".to_string(),
             prompt: prompt.map(ToString::to_string),
             task_label: None,
+            task_id: None,
+            parent_session_id: None,
             cwd: Some("/home/agent/agent-harbor".to_string()),
             model: Some("default".to_string()),
             fs_snapshots: Some("auto".to_string()),
@@ -1157,6 +1361,69 @@ mod tests {
             credential_env: Vec::new(),
             output_files: Vec::new(),
         }
+    }
+
+    fn sample_launch_spec(vm_name: &str) -> VmLaunchSpec {
+        VmLaunchSpec {
+            vm_orchestrator: "devcontainer".to_string(),
+            vm_name: vm_name.to_string(),
+            base_image: Some("agent-harbor-starting-point".to_string()),
+            cpus: Some(2),
+            memory_mb: Some(4096),
+            disk_gb: Some(32),
+            bootstrap_jwt: "test-bootstrap-jwt".to_string(),
+            bootstrap_jti: "test-bootstrap-jti".to_string(),
+            server_url: "https://127.0.0.1:9443".to_string(),
+            fleet_url: None,
+            server_ca_pin_sha256: String::new(),
+            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            project_id: Some(DEFAULT_PROJECT_ID.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn teardown_active_vm_session_launch_forgets_executor_route() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        state.vm_session_launcher =
+            crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        let session_id = "vm-session-terminal-route-cleanup";
+        let executor_id = "executor-terminal-route-cleanup";
+        router.set_executor_route(session_id, executor_id, client).await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+        remember_active_vm_session_launch(
+            &state,
+            session_id,
+            sample_launch_spec("vm-terminal-route-cleanup"),
+        )
+        .await;
+
+        assert!(
+            router.route_session(session_id).await.is_some(),
+            "test setup must begin with an executor route"
+        );
+
+        let tore_down =
+            teardown_active_vm_session_launch(&state, session_id, "terminal VM session response")
+                .await
+                .expect("teardown should succeed");
+
+        assert!(tore_down, "active launch spec should be torn down");
+        assert!(
+            router.route_session(session_id).await.is_none(),
+            "terminal launch teardown must forget the stale executor route"
+        );
     }
 
     #[test]
@@ -1199,6 +1466,20 @@ mod tests {
             Some("full review prompt with generated context"),
             "the remote agent must still receive the full execution prompt"
         );
+    }
+
+    #[test]
+    fn parent_session_ids_preserve_remote_executor_parent_link() {
+        let mut request = sample_request(Some("review focus"));
+        request.parent_session_id = Some(" parent-session ".to_string());
+
+        assert_eq!(
+            parent_session_ids_for_request(&request),
+            vec!["parent-session"]
+        );
+
+        request.parent_session_id = Some("   ".to_string());
+        assert!(parent_session_ids_for_request(&request).is_empty());
     }
 
     #[test]
@@ -1277,7 +1558,7 @@ mod tests {
         let vm_id = "vm-late-enroll";
 
         tokio::time::timeout(Duration::from_millis(250), async {
-            tokio::join!(await_enrollment(&registry, vm_id, None), async {
+            tokio::join!(await_enrollment(&registry, vm_id, None, None), async {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 registry.register(vm_id, vm_id, Instant::now()).await;
             })
@@ -1298,13 +1579,61 @@ mod tests {
             &registry,
             "vm-never-enrolls",
             Some(Duration::from_millis(1)),
+            None,
         )
         .await
         .expect_err("explicit timeout should fail when no executor registers");
 
         assert!(
-            err.contains("VM did not enroll within timeout"),
-            "timeout error should stay actionable, got: {err}"
+            matches!(err, AwaitEnrollmentError::Timeout(ref detail) if detail.contains("VM did not enroll within timeout")),
+            "timeout error should stay actionable, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_enrollment_stops_when_active_launch_is_cancelled() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let state = deps.into_state();
+        let registry = crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        );
+        let session_id = "vm-session-cancelled-before-enrollment";
+        remember_active_vm_session_launch(
+            &state,
+            session_id,
+            sample_launch_spec("vm-cancelled-before-enrollment"),
+        )
+        .await;
+
+        let wait = await_enrollment(
+            &registry,
+            "vm-cancelled-before-enrollment",
+            Some(Duration::from_secs(30)),
+            Some(EnrollmentCancellationWatch {
+                state: &state,
+                session_id,
+            }),
+        );
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            state.active_vm_session_launches.lock().await.remove(session_id);
+        };
+
+        let (err, _) = tokio::time::timeout(Duration::from_millis(600), async {
+            tokio::join!(wait, cancel)
+        })
+        .await
+        .expect("enrollment wait should observe cancellation before the long timeout");
+        let err = err.expect_err("cancellation should fail the enrollment wait");
+
+        assert!(
+            matches!(err, AwaitEnrollmentError::Cancelled(ref detail)
+                if detail.contains(session_id)
+                    && detail.contains("vm-cancelled-before-enrollment")),
+            "cancellation error should name the session and VM, got: {err:?}"
         );
     }
 }

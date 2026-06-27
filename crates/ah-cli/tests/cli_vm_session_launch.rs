@@ -50,6 +50,10 @@ struct CapturedLaunchRequest {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    parent_session_id: Option<String>,
+    #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
     model: Option<String>,
@@ -139,6 +143,8 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         agent: "claude",
         prompt: Some("echo hi from inside the VM"),
         task_label: Some("VM smoke test"),
+        task_id: Some("parent-task"),
+        parent_session_id: Some("parent-session"),
         cwd: Some("/Users/admin/workspace"),
         model: Some("claude-sonnet-4"),
         fs_snapshots: Some("agentfs"),
@@ -177,6 +183,8 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
     assert_eq!(body.disk_gb, Some(96));
     assert_eq!(body.agent, "claude");
     assert_eq!(body.prompt.as_deref(), Some("echo hi from inside the VM"));
+    assert_eq!(body.task_id.as_deref(), Some("parent-task"));
+    assert_eq!(body.parent_session_id.as_deref(), Some("parent-session"));
     assert_eq!(body.cwd.as_deref(), Some("/Users/admin/workspace"));
     assert_eq!(body.model.as_deref(), Some("claude-sonnet-4"));
     assert_eq!(body.fs_snapshots.as_deref(), Some("agentfs"));
@@ -207,6 +215,8 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
         agent: "codex",
         prompt: None,
         task_label: None,
+        task_id: None,
+        parent_session_id: None,
         cwd: None,
         model: None,
         fs_snapshots: None,
@@ -229,6 +239,8 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     assert_eq!(captured.len(), 1);
     let body = &captured[0];
     assert_eq!(body.prompt, None);
+    assert_eq!(body.task_id, None);
+    assert_eq!(body.parent_session_id, None);
     assert_eq!(body.base_image, None);
     assert_eq!(body.cpus, None);
     assert_eq!(body.memory_mb, None);
@@ -307,6 +319,8 @@ async fn cli_thin_client_propagates_timeout_status() {
         agent: "claude",
         prompt: None,
         task_label: None,
+        task_id: None,
+        parent_session_id: None,
         cwd: None,
         model: None,
         fs_snapshots: None,
@@ -341,6 +355,8 @@ async fn cli_thin_client_propagates_error_status() {
         agent: "claude",
         prompt: None,
         task_label: None,
+        task_id: None,
+        parent_session_id: None,
         cwd: None,
         model: None,
         fs_snapshots: None,

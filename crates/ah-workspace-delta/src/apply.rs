@@ -648,6 +648,18 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).to_string()
     }
 
+    fn write_test_log(test_name: &str, details: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from("target/test-logs/ah-workspace-delta");
+        std::fs::create_dir_all(&dir).expect("create test log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{}-{}-{nanos}.log", test_name, std::process::id()));
+        std::fs::write(&path, details).expect("write test log");
+        path
+    }
+
     // =====================================================================
     // Verification Test 1: test_delta_application_clean
     // =====================================================================
@@ -916,6 +928,63 @@ mod tests {
         assert_eq!(
             actual_staged, "staged data",
             "index should have the staged content (not the unstaged change)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delta_application_accepts_unstaged_patch_without_final_newline() {
+        let log_path = write_test_log(
+            "delta-unstaged-patch-without-final-newline",
+            "verifies workspace-delta apply tolerates serialized git patches without a final newline\n",
+        );
+        assert!(
+            git_available(),
+            "git command is required for this regression test; log={}",
+            log_path.display()
+        );
+
+        let test_repo = create_git_repo(None).await.unwrap();
+        let src_path = &test_repo.path;
+
+        let _commit = make_commit(src_path, "config.toml", "enabled = false\n", "Add config").await;
+        let ancestor_commit = git_cmd(src_path, &["rev-parse", "HEAD"]);
+        make_unstaged_change(src_path, "config.toml", "enabled = true\n");
+
+        let src_vcs = VcsRepo::new(src_path).expect("failed to open source VcsRepo");
+        let config = DeltaConfig::default();
+        let mut delta = compute_workspace_delta(&src_vcs, &ancestor_commit, &config)
+            .expect("delta computation failed");
+        let patch = delta.unstaged_patch.as_mut().expect("unstaged patch should be present");
+        while patch.ends_with('\n') {
+            patch.pop();
+        }
+        assert!(
+            !patch.ends_with('\n'),
+            "test fixture must remove the final patch newline; log={}",
+            log_path.display()
+        );
+
+        let (_clone_guard, clone_path) = clone_repo(src_path);
+        git_cmd(&clone_path, &["checkout", &ancestor_commit]);
+
+        let target_vcs = VcsRepo::new(&clone_path).expect("failed to open target VcsRepo");
+        let result = apply_delta(&target_vcs, &delta).unwrap_or_else(|error| {
+            panic!(
+                "delta application should tolerate missing final patch newline: {error}; log={}",
+                log_path.display()
+            )
+        });
+
+        assert!(
+            result.success,
+            "delta application should succeed; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            read_file(&clone_path, "config.toml"),
+            "enabled = true\n",
+            "working tree should match source unstaged content; log={}",
+            log_path.display()
         );
     }
 

@@ -32,20 +32,22 @@ table below is the machine-checked inventory for package manifests.
 
 Every distributable artifact is composed from these components:
 
-| Component                   | Description                               | Platforms        | Notes                                                                     |
-| --------------------------- | ----------------------------------------- | ---------------- | ------------------------------------------------------------------------- |
-| `ah` CLI                    | Main CLI tool with embedded webui         | All              | Standalone binary; webui assets embedded via `rust-embed`                 |
-| `llm-api-proxy`             | LLM API proxy with routing and metrics    | All              | Request routing, API translation, scenario playback; bundled with CLI     |
-| `agentfs-fuse`              | FUSE filesystem host                      | Linux            | Mounts agent workspaces via FUSE; requires `fuse3` at runtime             |
-| `ah-fs-snapshots-daemon`    | Privileged sandbox daemon                 | All              | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS |
-| `sandbox-tools`             | Non-SIP GNU tools for interpose shims     | macOS only       | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)   |
-| Agent Harbor Electron app   | Desktop GUI (electron-builder)            | Linux, macOS     | On macOS, serves as the host app bundle for the FSKit extension           |
-| `AgentFSKitExtension.appex` | FSKit filesystem extension                | macOS            | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app   |
-| SwiftUI AgentHarbor.app     | Native SwiftUI application                | macOS (dev only) | Development playground; **not** shipped to end users                      |
-| AI coding agents            | Bundled codex, codex-acp, claude-code-acp | Linux, macOS     | Linux: separate package; macOS: in app bundle Resources                   |
-| ah-lib                      | Standard library of prompts and skills    | All              | Review agents, skills, workflow commands, agent system prompts            |
-| Voice runtime               | Whisper GGML model + Piper TTS runtime    | Windows          | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)     |
-| Shell completions           | bash/zsh/fish completions                 | All              | Generated via `clap_complete` at build time                               |
+| Component                   | Description                               | Platforms             | Notes                                                                     |
+| --------------------------- | ----------------------------------------- | --------------------- | ------------------------------------------------------------------------- |
+| `ah` CLI                    | Main CLI tool with embedded webui         | All                   | Standalone binary; webui assets embedded via `rust-embed`                 |
+| `llm-api-proxy`             | LLM API proxy with routing and metrics    | All                   | Request routing, API translation, scenario playback; bundled with CLI     |
+| `agentfs-fuse`              | FUSE filesystem host                      | Linux                 | Mounts agent workspaces via FUSE; requires `fuse3` at runtime             |
+| `agentfs-daemon`            | AgentFS control-plane daemon              | Linux                 | Serves AgentFS branch operations for VM/container interpose sessions      |
+| `agentfs-interpose-shim`    | AgentFS LD_PRELOAD/DLL interpose shim     | Linux, macOS, Windows | Redirects sandboxed file I/O into AgentFS branches                        |
+| `ah-fs-snapshots-daemon`    | Privileged sandbox daemon                 | All                   | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS |
+| `sandbox-tools`             | Non-SIP GNU tools for interpose shims     | macOS only            | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)   |
+| Agent Harbor Electron app   | Desktop GUI (electron-builder)            | Linux, macOS          | On macOS, serves as the host app bundle for the FSKit extension           |
+| `AgentFSKitExtension.appex` | FSKit filesystem extension                | macOS                 | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app   |
+| SwiftUI AgentHarbor.app     | Native SwiftUI application                | macOS (dev only)      | Development playground; **not** shipped to end users                      |
+| AI coding agents            | Bundled codex, codex-acp, claude-code-acp | Linux, macOS          | Linux: separate package; macOS: in app bundle Resources                   |
+| ah-lib                      | Standard library of prompts and skills    | All                   | Review agents, skills, workflow commands, agent system prompts            |
+| Voice runtime               | Whisper GGML model + Piper TTS runtime    | Windows               | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)     |
+| Shell completions           | bash/zsh/fish completions                 | All                   | Generated via `clap_complete` at build time                               |
 
 ---
 
@@ -419,7 +421,7 @@ Linux packages are organized into a unified package with optional sub-packages:
 
 ```
 agent-harbor              (unified — CLI + Electron + fs + daemon + ah-lib)
-├── agent-harbor-fs       (agentfs-fuse only, lightweight)
+├── agent-harbor-fs       (AgentFS filesystem components, lightweight)
 │   └── fuse3 (runtime dependency)
 └── agent-harbor-ai-tools (codex, codex-acp, claude-code-acp)
 ```
@@ -430,11 +432,11 @@ depend on Electron and Playwright, which were previously only in the GUI package
 Maintaining two packages created a confusing situation where the "CLI" package could not
 perform core workflows.
 
-| Package                 | Contents                                                                                                    | Use Case                              |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| `agent-harbor-fs`       | `agentfs-fuse`                                                                                              | Users who only need filesystem mounts |
-| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`                                                                     | AI coding agent integrations          |
-| `agent-harbor`          | `ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentfs-fuse`, Electron app, ah-lib, desktop/browser deps | Full installation                     |
+| Package                 | Contents                                                                                                    | Use Case                                                         |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `agent-harbor-fs`       | `agentfs-fuse`, `agentfs-daemon`, AgentFS interpose shim                                                    | Users who only need filesystem mounts and AgentFS branch support |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`                                                                     | AI coding agent integrations                                     |
+| `agent-harbor`          | `ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentfs-fuse`, Electron app, ah-lib, desktop/browser deps | Full installation                                                |
 
 ### System Dependencies
 
@@ -517,8 +519,10 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
   agent-harbor-portable-x86_64-linux/
     bin/ah
     bin/agentfs-fuse
+    bin/agentfs-daemon
     bin/ah-fs-snapshots-daemon
     bin/llm-api-proxy
+    lib/libagentfs_interpose_shim.so
     lib/libseccomp.so.2
 ```
 

@@ -42,7 +42,7 @@ use ah_rest_server::enrollment::{
     DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS, DEFAULT_SVID_TTL_SECS, EnrollmentService,
 };
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
-use ah_rest_server::handlers::sessions::stop_session;
+use ah_rest_server::handlers::sessions::{delete_session, stop_session};
 use ah_rest_server::handlers::vm_sessions::{VmSessionErrorBody, launch};
 use ah_rest_server::models::SessionStore;
 use ah_rest_server::vm_session_launcher::{StubVmSessionLauncher, VmLaunchSpec};
@@ -786,6 +786,8 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         agent: "claude".to_string(),
         prompt: Some("never runs — shed before launch".to_string()),
         task_label: None,
+        task_id: None,
+        parent_session_id: None,
         cwd: None,
         model: None,
         fs_snapshots: None,
@@ -1050,6 +1052,8 @@ async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_d
         agent: "claude".to_string(),
         prompt: Some("cancelled mid-launch".to_string()),
         task_label: None,
+        task_id: None,
+        parent_session_id: None,
         cwd: None,
         model: None,
         fs_snapshots: None,
@@ -1277,6 +1281,8 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
         agent: "claude".to_string(),
         prompt: Some("concurrent stop while launch is suspended".to_string()),
         task_label: None,
+        task_id: None,
+        parent_session_id: None,
         cwd: None,
         model: None,
         fs_snapshots: None,
@@ -1402,5 +1408,176 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
     assert!(
         state.active_vm_session_launches.lock().await.is_empty(),
         "REST active-launch registry must be drained after mid-launch cancellation"
+    );
+}
+
+// =============================================================================
+// (7) Lifecycle: a concurrent `delete_session` issued while
+//     `launch().await` is still in flight must not be undone by the launch
+//     handler resurrecting the deleted session row in its terminal-recording
+//     path.
+//
+// The launch handler seeds the row once with `SessionStatus::Provisioning`,
+// then records terminal status later. The seed may insert; later recordings
+// must only update. If a tenant/admin DELETE removes the row while launch is
+// suspended, terminal recording must preserve that deletion.
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_session_row() {
+    let deps = MockServerDependencies::new(ServerConfig::default()).await.expect("mock deps");
+    let mut state = deps.into_state();
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer: token_issuer.clone(),
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Lifecycle Concurrent Delete CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+
+    let launcher = StatefulRaceLauncher::new(presence.clone());
+    state.vm_session_launcher = launcher.clone();
+
+    let vm_name = "lifecycle-mid-launch-delete";
+    let secret_prompt = "secret prompt the admin chose to redact via DELETE";
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "tart".to_string(),
+        vm_name: vm_name.to_string(),
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some(secret_prompt.to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: None,
+        cwd: None,
+        model: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: Some(ADMISSION_TEST_TENANT.to_string()),
+        project_id: Some("ah-local-default".to_string()),
+        enrollment_timeout_ms: Some(2_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
+    };
+
+    let state_for_handler = state.clone();
+    let launch_join = tokio::spawn(async move {
+        ah_rest_server::handlers::vm_sessions::launch(
+            Extension(admission_tenant_ctx()),
+            State(state_for_handler),
+            Json(req),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), launcher.launch_reached.notified())
+        .await
+        .expect("launch() must reach its pre-acquire await point");
+
+    let session_id = {
+        let active = state.active_vm_session_launches.lock().await;
+        let (key, _) = active.iter().next().expect("spec registered before launch");
+        key.clone()
+    };
+
+    let provisioning = state
+        .session_store
+        .get_session(&session_id)
+        .await
+        .expect("get session store read must succeed");
+    assert!(
+        provisioning.is_some(),
+        "Provisioning row must be inserted before the launch handler enters launch().await"
+    );
+    assert_eq!(
+        provisioning
+            .as_ref()
+            .and_then(|p| p.session.task.prompt.split_whitespace().next())
+            .map(str::to_string)
+            .unwrap_or_default(),
+        secret_prompt.split_whitespace().next().unwrap(),
+        "Provisioning row must reflect the requested prompt"
+    );
+
+    delete_session(
+        Extension(admission_tenant_ctx()),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("delete_session must succeed against the in-flight Provisioning row");
+
+    assert!(
+        state
+            .session_store
+            .get_session(&session_id)
+            .await
+            .expect("get session")
+            .is_none(),
+        "session row must be deleted by delete_session before the launch handler resumes"
+    );
+    assert!(
+        !state.active_vm_session_launches.lock().await.contains_key(&session_id),
+        "active-launch spec must be removed by delete_session"
+    );
+
+    launcher.launch_unblock.notify_one();
+
+    let response = tokio::time::timeout(Duration::from_secs(10), launch_join)
+        .await
+        .expect("launch handler must terminate after mid-launch delete")
+        .expect("launch handler future must not panic");
+
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read response body");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("response is JSON");
+    assert_eq!(
+        value.get("status").and_then(|v| v.as_str()),
+        Some("cancelled"),
+        "handler must report cancelled status when delete arrives mid-launch; got {value}"
+    );
+
+    assert!(
+        launcher.active.lock().await.is_empty(),
+        "launcher state must be empty after mid-launch deletion"
+    );
+
+    assert!(
+        state
+            .session_store
+            .get_session(&session_id)
+            .await
+            .expect("get session")
+            .is_none(),
+        "deleted session row must NOT be resurrected by the launch handler's terminal-record path"
     );
 }

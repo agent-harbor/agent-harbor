@@ -37,6 +37,7 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
     assert_launcher_entry(&agent_harbor, "/usr/bin/ah-fs-snapshots-daemon", &log);
     assert_launcher_entry(&agent_harbor, "/usr/bin/llm-api-proxy", &log);
     assert_launcher_entry(&agent_harbor, "/usr/bin/agentfs-fuse", &log);
+    assert_launcher_entry(&agent_harbor, "/usr/bin/agentfs-daemon", &log);
     assert_entry_dst(
         &agent_harbor,
         "/usr/lib/agent-harbor/pkg/${VERSION}/bin/ah",
@@ -45,6 +46,16 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
     assert_entry_dst(
         &agent_harbor,
         "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse",
+        &log,
+    );
+    assert_entry_dst(
+        &agent_harbor,
+        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon",
+        &log,
+    );
+    assert_entry_dst(
+        &agent_harbor,
+        "/usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so",
         &log,
     );
     assert_entry_dst(
@@ -78,9 +89,20 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
 
     let fs_pkg = nfpm_entries("packaging/nfpm/agent-harbor-fs.yaml", &log);
     assert_launcher_entry(&fs_pkg, "/usr/bin/agentfs-fuse", &log);
+    assert_launcher_entry(&fs_pkg, "/usr/bin/agentfs-daemon", &log);
     assert_entry_dst(
         &fs_pkg,
         "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse",
+        &log,
+    );
+    assert_entry_dst(
+        &fs_pkg,
+        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon",
+        &log,
+    );
+    assert_entry_dst(
+        &fs_pkg,
+        "/usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so",
         &log,
     );
     assert_no_direct_usr_bin_payloads(&fs_pkg, &log);

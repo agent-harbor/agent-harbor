@@ -270,6 +270,7 @@ impl CookieWriter for ChromiumCookieStore {
             return Ok(0);
         }
 
+        let _sidecar_umask_guard = SqliteSidecarUmaskGuard::new();
         let conn = self.open_readwrite()?;
         let mut written = 0;
 
@@ -391,6 +392,52 @@ fn create_cookie_db_file_owner_only(db_path: &Path) -> Result<bool, CookieError>
 #[cfg(not(unix))]
 fn create_cookie_db_file_owner_only(_db_path: &Path) -> Result<bool, CookieError> {
     Ok(true)
+}
+
+#[cfg(unix)]
+static SQLITE_SIDECAR_UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+struct SqliteSidecarUmaskGuard {
+    previous: libc::mode_t,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl SqliteSidecarUmaskGuard {
+    fn new() -> Self {
+        let lock = SQLITE_SIDECAR_UMASK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SQLite creates journal/WAL/SHM sidecars internally using the
+        // process umask. Hold a process-wide lock while narrowing the umask so
+        // those transient files are owner-only from creation, not merely after
+        // the post-write hardening sweep.
+        let previous = unsafe { libc::umask(0o077) };
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SqliteSidecarUmaskGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::umask(self.previous);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SqliteSidecarUmaskGuard;
+
+#[cfg(not(unix))]
+impl SqliteSidecarUmaskGuard {
+    fn new() -> Self {
+        Self
+    }
 }
 
 #[cfg(unix)]
@@ -774,6 +821,83 @@ mod tests {
 
         let mode = db_path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "existing Cookies DB must be hardened");
+    }
+
+    #[cfg(unix)]
+    struct RestoreUmask(libc::mode_t);
+
+    #[cfg(unix)]
+    impl Drop for RestoreUmask {
+        fn drop(&mut self) {
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_sidecar_umask_guard_pins_owner_only_and_restores() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let original = unsafe { libc::umask(0o000) };
+        let _restore = RestoreUmask(original);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sidecar");
+
+        {
+            let _guard = SqliteSidecarUmaskGuard::new();
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o666)
+                .open(&path)
+                .unwrap();
+        }
+
+        let mode = path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "guarded sidecar-style file creation must be owner-only"
+        );
+        let current = unsafe { libc::umask(0o000) };
+        assert_eq!(
+            current, 0o000,
+            "guard should restore the previous permissive umask"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_cookies_under_permissive_umask_leaves_no_world_readable_files() {
+        let original = unsafe { libc::umask(0o000) };
+        let _restore = RestoreUmask(original);
+        let dir = TempDir::new().unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+
+        let written = store.write_cookies(&[sample_cookie()]).unwrap();
+        assert_eq!(written, 1);
+
+        let mut checked = 0usize;
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if !metadata.is_file() {
+                continue;
+            }
+            checked += 1;
+            let mode = metadata.permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "{} must not be group/world accessible; mode={mode:o}",
+                entry.path().display()
+            );
+        }
+        assert!(
+            checked > 0,
+            "test must inspect at least the Cookies DB file"
+        );
     }
 
     #[test]

@@ -102,16 +102,16 @@ pub struct WorkspacePrepareArgs {
 }
 
 impl WorkspaceArgs {
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
         match self.command {
             WorkspaceCommands::Prepare(args) => args.run().await,
-            WorkspaceCommands::Cleanup(args) => args.run().await,
+            WorkspaceCommands::Cleanup(args) => args.run(fs_snapshots).await,
         }
     }
 }
 
 impl WorkspaceCleanupArgs {
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
         if self.cleanup_token.is_empty() {
             // Mirrors the daemon's local cleanup helper: empty token is a
             // no-op (typical of InPlace or disabled-provider workspaces).
@@ -124,7 +124,9 @@ impl WorkspaceCleanupArgs {
         // intentionally duplicated rather than refactored to avoid
         // perturbing those well-trodden paths in M13d.
         let provider: Box<dyn ah_fs_snapshots::FsSnapshotProvider> =
-            if self.cleanup_token.starts_with("git:") {
+            if let Some(provider) = cleanup_provider_for_explicit_request(fs_snapshots)? {
+                provider
+            } else if self.cleanup_token.starts_with("git:") {
                 Box::new(ah_fs_snapshots::GitProvider::new())
             } else if self.cleanup_token.starts_with("zfs:") {
                 #[cfg(feature = "zfs")]
@@ -157,6 +159,50 @@ impl WorkspaceCleanupArgs {
 
         Ok(())
     }
+}
+
+fn cleanup_provider_for_explicit_request(
+    fs_snapshots: Option<FsSnapshotsType>,
+) -> anyhow::Result<Option<Box<dyn ah_fs_snapshots::FsSnapshotProvider>>> {
+    let Some(fs_snapshots) = fs_snapshots else {
+        return Ok(None);
+    };
+
+    let provider: Box<dyn ah_fs_snapshots::FsSnapshotProvider> = match fs_snapshots {
+        FsSnapshotsType::Auto | FsSnapshotsType::Disable => return Ok(None),
+        FsSnapshotsType::Git => Box::new(ah_fs_snapshots::GitProvider::new()),
+        FsSnapshotsType::Zfs => {
+            #[cfg(feature = "zfs")]
+            {
+                Box::new(ah_fs_snapshots::ZfsProvider::new())
+            }
+            #[cfg(not(feature = "zfs"))]
+            {
+                anyhow::bail!("ZFS provider not compiled in");
+            }
+        }
+        FsSnapshotsType::Btrfs => {
+            #[cfg(feature = "btrfs")]
+            {
+                Box::new(ah_fs_snapshots::BtrfsProvider::new())
+            }
+            #[cfg(not(feature = "btrfs"))]
+            {
+                anyhow::bail!("Btrfs provider not compiled in");
+            }
+        }
+        FsSnapshotsType::Agentfs | FsSnapshotsType::AgentfsFuse => {
+            Box::new(ah_fs_snapshots::AgentFsProvider::new())
+        }
+        FsSnapshotsType::AgentfsInterpose => Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
+            ah_fs_snapshots::AgentFsMode::Interpose,
+        )),
+        FsSnapshotsType::AgentfsFskit => Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
+            ah_fs_snapshots::AgentFsMode::FSKit,
+        )),
+    };
+
+    Ok(Some(provider))
 }
 
 impl WorkspacePrepareArgs {
@@ -1126,6 +1172,19 @@ mod tests {
         );
         assert_eq!(resolved, FsSnapshotsType::Zfs);
         assert!(diagnostic.is_none());
+    }
+
+    #[test]
+    fn cleanup_provider_honors_explicit_agentfs_interpose_request() {
+        let provider =
+            cleanup_provider_for_explicit_request(Some(FsSnapshotsType::AgentfsInterpose))
+                .expect("provider selection should succeed")
+                .expect("explicit AgentFS interpose request should select a provider");
+
+        assert_eq!(
+            provider.kind(),
+            ah_fs_snapshots::SnapshotProviderKind::AgentFs
+        );
     }
 
     #[test]

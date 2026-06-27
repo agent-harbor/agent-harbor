@@ -2407,7 +2407,16 @@ impl VcsRepo {
         // Read patch from stdin (signified by "-").
         args.push("-".to_string());
 
-        self.run_command_with_stdin(&args, patch.as_bytes())?;
+        let patch_bytes: std::borrow::Cow<'_, [u8]> = if patch.as_bytes().last() == Some(&b'\n') {
+            std::borrow::Cow::Borrowed(patch.as_bytes())
+        } else {
+            let mut bytes = Vec::with_capacity(patch.len() + 1);
+            bytes.extend_from_slice(patch.as_bytes());
+            bytes.push(b'\n');
+            std::borrow::Cow::Owned(bytes)
+        };
+
+        self.run_command_with_stdin(&args, patch_bytes.as_ref())?;
         Ok(())
     }
 

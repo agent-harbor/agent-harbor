@@ -1653,10 +1653,29 @@ fn docker_import_changes(config: &DockerImageConfig) -> Vec<String> {
 
 fn docker_env_change(env: &str) -> String {
     if let Some((key, value)) = env.split_once('=') {
-        format!("ENV {key}={}", dockerfile_quote(value))
+        let value = if key == "PATH" {
+            docker_path_prefer_usr_local_bin(value)
+        } else {
+            value.to_string()
+        };
+        format!("ENV {key}={}", dockerfile_quote(&value))
     } else {
         format!("ENV {}", dockerfile_quote(env))
     }
+}
+
+fn docker_path_prefer_usr_local_bin(value: &str) -> String {
+    const USR_LOCAL_BIN: &str = "/usr/local/bin";
+    let mut entries: Vec<&str> = value.split(':').collect();
+    if !entries.contains(&USR_LOCAL_BIN) || entries.first() == Some(&USR_LOCAL_BIN) {
+        return value.to_string();
+    }
+
+    entries.retain(|entry| *entry != USR_LOCAL_BIN);
+    let mut ordered = Vec::with_capacity(entries.len() + 1);
+    ordered.push(USR_LOCAL_BIN);
+    ordered.extend(entries);
+    ordered.join(":")
 }
 
 fn dockerfile_quote(value: &str) -> String {
@@ -2217,7 +2236,7 @@ tags = ["latest"]
     fn docker_import_changes_preserve_runtime_config() {
         let config = DockerImageConfig {
             env: vec![
-                "PATH=/bin:/usr/bin".to_string(),
+                "PATH=/usr/local/bin:/bin:/usr/bin".to_string(),
                 "NIX_SSL_CERT_FILE=/etc/ssl/cert.pem".to_string(),
                 "NIX_CONFIG=experimental-features = nix-command flakes".to_string(),
             ],
@@ -2237,7 +2256,7 @@ tags = ["latest"]
 
         let changes = docker_import_changes(&config);
 
-        assert!(changes.contains(&"ENV PATH=\"/bin:/usr/bin\"".to_string()));
+        assert!(changes.contains(&"ENV PATH=\"/usr/local/bin:/bin:/usr/bin\"".to_string()));
         assert!(changes.contains(&"ENV NIX_SSL_CERT_FILE=\"/etc/ssl/cert.pem\"".to_string()));
         assert!(changes.contains(
             &"ENV NIX_CONFIG=\"experimental-features = nix-command flakes\"".to_string()
@@ -2251,6 +2270,22 @@ tags = ["latest"]
             changes.contains(&"ENTRYPOINT [\"/sbin/tini\",\"--\",\"/entrypoint\"]".to_string())
         );
         assert!(changes.contains(&"CMD [\"/bin/sh\",\"-l\"]".to_string()));
+    }
+
+    #[test]
+    fn docker_import_changes_reorders_usr_local_bin_before_system_bins() {
+        let config = DockerImageConfig {
+            env: vec![
+                "PATH=/bin:/usr/bin:/usr/local/bin".to_string(),
+                "CUSTOM_PATH=/bin:/usr/bin:/usr/local/bin".to_string(),
+            ],
+            ..DockerImageConfig::default()
+        };
+
+        let changes = docker_import_changes(&config);
+
+        assert!(changes.contains(&"ENV PATH=\"/usr/local/bin:/bin:/usr/bin\"".to_string()));
+        assert!(changes.contains(&"ENV CUSTOM_PATH=\"/bin:/usr/bin:/usr/local/bin\"".to_string()));
     }
 
     #[test]

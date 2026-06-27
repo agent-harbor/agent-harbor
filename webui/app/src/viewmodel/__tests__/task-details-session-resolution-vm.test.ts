@@ -4,14 +4,44 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import type { TaskSessionInfo } from '~/lib/api';
-import { resolveSelectedLeafSessionId } from '../task-details-session-resolution-vm';
+import type { Session, TaskSessionInfo } from '~/lib/api';
+import {
+  buildStandaloneSessionDagFromSessionList,
+  resolveSelectedLeafSessionId,
+} from '../task-details-session-resolution-vm';
 
 function session(overrides: Partial<TaskSessionInfo> & { id: string }): TaskSessionInfo {
   return {
     status: 'running',
     started_at: '2026-05-13T10:00:00Z',
     ...overrides,
+  };
+}
+
+function restSession(overrides: Partial<Session> & { id: string }): Session {
+  const { id, ...rest } = overrides;
+  return {
+    id,
+    status: 'running',
+    createdAt: '2026-06-27T08:00:00Z',
+    prompt: 'ah review security-lifecycle reviewer',
+    vcs: {},
+    runtime: { type: 'local' },
+    workspace: {
+      snapshotProvider: 'remote-devcontainer',
+      mountPath: '/work/agent-harbor',
+    },
+    agent: {
+      type: 'claude',
+      version: 'latest',
+      count: 1,
+    },
+    links: {
+      self: `/api/v1/sessions/${id}`,
+      events: `/api/v1/sessions/${id}/events`,
+      logs: `/api/v1/sessions/${id}/logs`,
+    },
+    ...rest,
   };
 }
 
@@ -90,5 +120,36 @@ describe('test_task_details_selected_leaf_session_resolution', () => {
         ],
       }),
     ).toBe('root-session-continuation');
+  });
+
+  it('builds a standalone session DAG from linked VM/devcontainer children', () => {
+    const dag = buildStandaloneSessionDagFromSessionList({
+      routeSessionId: 'review-parent',
+      sessions: [
+        restSession({ id: 'unrelated-session' }),
+        restSession({ id: 'review-parent' }),
+        restSession({
+          id: 'devcontainer-child',
+          createdAt: '2026-06-27T08:01:00Z',
+          runtime: {
+            type: 'devcontainer',
+            devcontainerPath: 'ah-linux-nixos-24.11-agent-harbor:startingpoint',
+          },
+          workspace: {
+            snapshotProvider: 'devcontainer',
+            mountPath: '/home/agent/agent-harbor',
+          },
+          parentSessionIds: ['review-parent'],
+        }),
+      ],
+    });
+
+    expect(dag.map(item => item.id)).toEqual(['review-parent', 'devcontainer-child']);
+    expect(
+      resolveSelectedLeafSessionId({
+        taskId: 'review-parent',
+        sessions: dag,
+      }),
+    ).toBe('devcontainer-child');
   });
 });

@@ -23,7 +23,7 @@ pub enum VcsError {
     #[error("Branch '{0}' does not exist")]
     BranchNotFound(String),
 
-    #[error("Command execution failed: {command} (exit code: {exit_code})")]
+    #[error("Command execution failed: {command} (exit code: {exit_code}): {stderr}")]
     CommandFailed {
         command: String,
         exit_code: i32,

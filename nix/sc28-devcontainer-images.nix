@@ -43,6 +43,7 @@
       # `ah` so the in-VM `InVmLocalServices::execute_agent` can wire an
       # `AgentFsProvider` to it (closes the SC30 in-VM AgentFS gap).
       agentfsDaemonPackage = config.legacyPackages.agentfs-daemon-binary or null;
+      agentfsInterposeShimPackage = config.legacyPackages.agentfs-interpose-shim-binary or null;
       # SC28/SC31: privileged snapshot + FUSE helpers are also part of
       # the usable in-container development surface. Without them the
       # container has sudo but cannot start `ah-fs-snapshots-daemon` or
@@ -97,7 +98,7 @@
         SUDOERS_AGENT
         chmod 0440 $out/etc/sudoers.d/agent
         cat >$out/etc/sudoers.d/ah-enroll-agent <<'SUDOERS_AH_ENROLL_AGENT'
-        Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
+        Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
         ah-enroll ALL=(root) NOPASSWD: SETENV: /bin/ah server drop-privs-exec *
         ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *
         SUDOERS_AH_ENROLL_AGENT
@@ -146,7 +147,7 @@
         fi
 
         if command -v ah >/dev/null 2>&1 && ah server enrollment-agent --help >/dev/null 2>&1; then
-          exec ah server enrollment-agent
+          exec ah server enrollment-agent --idle-shutdown never
         fi
 
         exec /bin/sh -l
@@ -204,6 +205,9 @@
           # falls back to the git-backed branch path).
           ++ lib.optionals (agentfsDaemonPackage != null) [
             agentfsDaemonPackage
+          ]
+          ++ lib.optionals (agentfsInterposeShimPackage != null) [
+            agentfsInterposeShimPackage
           ]
           # SC28/SC31: bake the privileged snapshot daemon and FUSE host
           # into the same base image. The project devcontainer grants

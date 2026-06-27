@@ -56,6 +56,93 @@ const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
 const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+const REMOTE_STARTING_POINT_TOOL_ID: &str = "ah-remote-starting-point";
+
+#[derive(Clone, Debug)]
+struct RecorderLifecycleSink {
+    enabled: bool,
+    task_manager_socket: Option<PathBuf>,
+    session_id: Option<String>,
+}
+
+impl RecorderLifecycleSink {
+    fn from_agent_args(args: &AgentStartArgs, enabled: bool) -> Self {
+        Self {
+            enabled,
+            task_manager_socket: args.task_manager_socket.clone(),
+            session_id: args.session_id.clone(),
+        }
+    }
+
+    async fn log_remote_starting_point(&self, message: impl Into<String>) {
+        if !self.enabled {
+            return;
+        }
+        let (Some(socket_path), Some(session_id)) = (
+            self.task_manager_socket.as_deref(),
+            self.session_id.as_deref(),
+        ) else {
+            return;
+        };
+
+        let message = message.into();
+        if let Err(err) = emit_session_log_to_task_manager_socket(
+            socket_path,
+            session_id,
+            message,
+            Some(REMOTE_STARTING_POINT_TOOL_ID),
+        )
+        .await
+        {
+            tracing::warn!(
+                socket_path = %socket_path.display(),
+                session_id,
+                error = %err,
+                "failed to emit remote starting-point lifecycle event"
+            );
+        }
+    }
+}
+
+async fn emit_session_log_to_task_manager_socket(
+    socket_path: &Path,
+    session_id: &str,
+    message: String,
+    tool_execution_id: Option<&str>,
+) -> anyhow::Result<()> {
+    use ah_core::task_manager_wire::{
+        RUNNER_PROTOCOL_VERSION_CURRENT, RegisterRunnerPayload, TaskManagerMessage,
+    };
+    use ah_rest_api_contract::types::{SessionEvent, SessionLogLevel};
+
+    let mut stream = ah_ipc::connect(socket_path).await.with_context(|| {
+        format!(
+            "connecting to task manager socket {}",
+            socket_path.display()
+        )
+    })?;
+    TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+        last_event_seq: 0,
+    })
+    .write_to(&mut stream)
+    .await
+    .context("sending task manager RegisterRunner frame")?;
+
+    let timestamp = chrono::Utc::now().timestamp_millis() as u64;
+    let event = SessionEvent::log(
+        SessionLogLevel::Info,
+        message,
+        tool_execution_id.map(str::to_string),
+        timestamp,
+    );
+    TaskManagerMessage::SessionEvent(event)
+        .write_to(&mut stream)
+        .await
+        .context("sending task manager lifecycle log event")?;
+    Ok(())
+}
 
 fn clean_guest_cwd(value: Option<&str>) -> Option<String> {
     let trimmed = value?.trim();
@@ -65,11 +152,23 @@ fn clean_guest_cwd(value: Option<&str>) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+fn non_blank_str(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 fn remote_session_task_label_from_env() -> Option<String> {
     std::env::var(RECORD_TASK_PROMPT_ENV)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+fn remote_session_prompt<'a>(
+    config: &'a AgentLaunchConfig,
+    args: &'a AgentStartArgs,
+) -> Option<&'a str> {
+    config.prompt.as_deref().or(args.prompt.as_deref())
 }
 
 async fn resolve_devcontainer_starting_point_image_with<F, Fut>(
@@ -2227,7 +2326,8 @@ impl AgentStartArgs {
             tracing::info!("Devcontainer sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
-            let result = self.run_in_devcontainer(config, agent_software).await;
+            let result =
+                self.run_in_devcontainer(config, agent_software, socket_from_recorder_env).await;
             // Clean up the prepared workspace after devcontainer execution completes
             if let Some(workspace) = prepared_workspace {
                 cleanup_prepared_workspace(&workspace);
@@ -2249,7 +2349,7 @@ impl AgentStartArgs {
             tracing::info!("VM sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
-            let result = self.run_in_vm(config, agent_software).await;
+            let result = self.run_in_vm(config, agent_software, socket_from_recorder_env).await;
             // Clean up the prepared workspace after VM execution completes
             if let Some(workspace) = prepared_workspace {
                 cleanup_prepared_workspace(&workspace);
@@ -5275,6 +5375,7 @@ impl AgentStartArgs {
         &self,
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
+        emit_recorder_lifecycle: bool,
     ) -> anyhow::Result<()> {
         // SC22 D4: the SC10 legacy dual-REST-hop devcontainer path
         // (host daemon → in-container `ah webui` → in-container
@@ -5286,7 +5387,12 @@ impl AgentStartArgs {
         // in-container enrollment-daemon dials the host's fleet QUIC
         // port and the server dispatches `ExecuteAgent` over the
         // retained QUIC connection.
-        self.run_in_devcontainer_via_unified_launcher(config, agent_software).await
+        self.run_in_devcontainer_via_unified_launcher(
+            config,
+            agent_software,
+            emit_recorder_lifecycle,
+        )
+        .await
     }
 
     /// Run legacy agent implementations (not yet migrated to ah-agents).
@@ -5334,6 +5440,7 @@ impl AgentStartArgs {
         &self,
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
+        emit_recorder_lifecycle: bool,
     ) -> anyhow::Result<()> {
         // The "vm_name" we pass into the unified launcher IS the
         // project image's OCI reference. The VM-side code interprets
@@ -5356,7 +5463,11 @@ impl AgentStartArgs {
                 "mcr.microsoft.com/devcontainers/base:ubuntu-24.04".to_string()
             });
         let image_ref = self
-            .resolve_devcontainer_starting_point_image(image_ref, &config.working_dir)
+            .resolve_devcontainer_starting_point_image(
+                image_ref,
+                &config.working_dir,
+                emit_recorder_lifecycle,
+            )
             .await?;
 
         let mut overridden = self.clone();
@@ -5379,16 +5490,25 @@ impl AgentStartArgs {
         &self,
         image_ref: String,
         working_dir: &Path,
+        emit_recorder_lifecycle: bool,
     ) -> anyhow::Result<String> {
         let dirty = matches!(self.starting_point.as_ref(), Some(StartingPointMode::Dirty));
+        let mode = if dirty { "dirty" } else { "clean" };
+        let lifecycle = RecorderLifecycleSink::from_agent_args(self, emit_recorder_lifecycle);
         resolve_devcontainer_starting_point_image_with(
             self.from_snapshot.as_deref(),
             self.starting_point.as_ref(),
             image_ref,
             || {
                 let start_dir = working_dir.to_path_buf();
+                let lifecycle = lifecycle.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || {
+                    lifecycle
+                        .log_remote_starting_point(format!(
+                            "devcontainer {mode} starting-point materialization started"
+                        ))
+                        .await;
+                    let result = tokio::task::spawn_blocking(move || {
                         materialize_devcontainer_starting_point_image(&start_dir, dirty)
                     })
                     .await
@@ -5397,7 +5517,25 @@ impl AgentStartArgs {
                             "{} devcontainer starting-point materialization task panicked: {err}",
                             if dirty { "dirty" } else { "clean" }
                         )
-                    })?
+                    })?;
+                    match result {
+                        Ok(image_ref) => {
+                            lifecycle
+                                .log_remote_starting_point(format!(
+                                    "devcontainer {mode} starting-point materialization completed: {image_ref}"
+                                ))
+                                .await;
+                            Ok(image_ref)
+                        }
+                        Err(err) => {
+                            lifecycle
+                                .log_remote_starting_point(format!(
+                                    "devcontainer {mode} starting-point materialization failed: {err:#}"
+                                ))
+                                .await;
+                            Err(err)
+                        }
+                    }
                 }
             },
         )
@@ -5407,8 +5545,11 @@ impl AgentStartArgs {
     async fn resolve_vm_starting_point_image(
         &self,
         working_dir: &Path,
+        emit_recorder_lifecycle: bool,
     ) -> anyhow::Result<Option<String>> {
         let dirty = matches!(self.starting_point.as_ref(), Some(StartingPointMode::Dirty));
+        let mode = if dirty { "dirty" } else { "clean" };
+        let lifecycle = RecorderLifecycleSink::from_agent_args(self, emit_recorder_lifecycle);
         resolve_vm_starting_point_image_with(
             self.from_snapshot.as_deref(),
             self.starting_point.as_ref(),
@@ -5416,8 +5557,14 @@ impl AgentStartArgs {
             || {
                 let start_dir = working_dir.to_path_buf();
                 let args = self.clone();
+                let lifecycle = lifecycle.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || {
+                    lifecycle
+                        .log_remote_starting_point(format!(
+                            "VM {mode} starting-point materialization started"
+                        ))
+                        .await;
+                    let result = tokio::task::spawn_blocking(move || {
                         let orch = args.create_vm_orchestrator()?;
                         let backend = Some(orch.id().to_string());
                         let orch: Arc<dyn VmOrchestrator> = orch.into();
@@ -5429,7 +5576,25 @@ impl AgentStartArgs {
                             "{} VM starting-point materialization task panicked: {err}",
                             if dirty { "dirty" } else { "clean" }
                         )
-                    })?
+                    })?;
+                    match result {
+                        Ok(image_ref) => {
+                            lifecycle
+                                .log_remote_starting_point(format!(
+                                    "VM {mode} starting-point materialization completed: {image_ref}"
+                                ))
+                                .await;
+                            Ok(image_ref)
+                        }
+                        Err(err) => {
+                            lifecycle
+                                .log_remote_starting_point(format!(
+                                    "VM {mode} starting-point materialization failed: {err:#}"
+                                ))
+                                .await;
+                            Err(err)
+                        }
+                    }
                 }
             },
         )
@@ -5461,9 +5626,11 @@ impl AgentStartArgs {
         &self,
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
+        emit_recorder_lifecycle: bool,
     ) -> anyhow::Result<()> {
-        let starting_point_image =
-            self.resolve_vm_starting_point_image(&config.working_dir).await?;
+        let starting_point_image = self
+            .resolve_vm_starting_point_image(&config.working_dir, emit_recorder_lifecycle)
+            .await?;
 
         // The LR3 daemon endpoint owns bootstrap staging and VM boot. For a
         // daemon-backed temporary VM, pass a stable executor identity plus the
@@ -5683,6 +5850,9 @@ impl AgentStartArgs {
             let tenant_id_env = std::env::var("AH_VM_SESSION_TENANT_ID").ok();
             let project_id_env = std::env::var("AH_VM_SESSION_PROJECT_ID").ok();
             let task_label = remote_session_task_label_from_env();
+            let parent_session_id = args.session_id.as_deref().and_then(non_blank_str);
+            let task_id_env = std::env::var("AH_TASK_ID").ok();
+            let task_id = task_id_env.as_deref().and_then(non_blank_str).or(parent_session_id);
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
@@ -5691,7 +5861,7 @@ impl AgentStartArgs {
                 memory_mb: None,
                 disk_gb: None,
                 agent: &agent_label,
-                prompt: args.prompt.as_deref(),
+                prompt: remote_session_prompt(config, args),
                 task_label: task_label.as_deref(),
                 cwd: cwd_owned.as_deref(),
                 model: remote_model.as_deref(),
@@ -5700,6 +5870,8 @@ impl AgentStartArgs {
                 server_url: &guest_server_url,
                 fleet_url: guest_fleet_url.as_deref(),
                 server_ca_pin_sha256: "",
+                task_id,
+                parent_session_id,
                 tenant_id: tenant_id_env.as_deref(),
                 project_id: project_id_env.as_deref(),
                 enrollment_timeout_ms: None,
@@ -7931,6 +8103,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remote_session_prompt_uses_resolved_launch_config_prompt() {
+        let _log = create_test_log("remote-session-prompt-config");
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.prompt = None;
+        let config =
+            AgentLaunchConfig::new("/tmp/ah-remote-session-home").prompt("review prompt body");
+
+        assert_eq!(
+            remote_session_prompt(&config, &args),
+            Some("review prompt body"),
+            "VM/devcontainer REST launches must forward prompts resolved from --prompt-file"
+        );
+    }
+
+    #[test]
+    fn remote_session_prompt_falls_back_to_agent_args_prompt() {
+        let _log = create_test_log("remote-session-prompt-args-fallback");
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.prompt = Some("inline prompt body".to_string());
+        let config = AgentLaunchConfig::new("/tmp/ah-remote-session-home");
+
+        assert_eq!(
+            remote_session_prompt(&config, &args),
+            Some("inline prompt body"),
+            "legacy callers that populate AgentStartArgs.prompt directly should keep working"
+        );
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         original: Option<std::ffi::OsString>,
@@ -7972,6 +8173,67 @@ mod tests {
         std::fs::write(&path, format!("starting {test_name}\n"))
             .expect("test log should be created");
         path
+    }
+
+    #[tokio::test]
+    async fn remote_starting_point_lifecycle_log_uses_daemon_register_and_unsequenced_event() {
+        let _log = create_test_log("remote-starting-point-lifecycle-log");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = dir.path().join("task-manager.sock");
+        let mut listener = ah_ipc::IpcListener::bind(&socket_path).expect("bind IPC listener");
+
+        let reader = tokio::spawn(async move {
+            let mut stream = listener.accept().await.expect("accept lifecycle connection");
+            let register = ah_core::task_manager_wire::TaskManagerMessage::read_from(&mut stream)
+                .await
+                .expect("read register frame");
+            let event = ah_core::task_manager_wire::TaskManagerMessage::read_from(&mut stream)
+                .await
+                .expect("read event frame");
+            (register, event)
+        });
+
+        emit_session_log_to_task_manager_socket(
+            &socket_path,
+            "session-123",
+            "VM dirty starting-point materialization started".to_string(),
+            Some(REMOTE_STARTING_POINT_TOOL_ID),
+        )
+        .await
+        .expect("emit lifecycle log");
+
+        let (register, event) = tokio::time::timeout(std::time::Duration::from_secs(3), reader)
+            .await
+            .expect("reader should finish")
+            .expect("reader task should not panic");
+
+        match register {
+            ah_core::task_manager_wire::TaskManagerMessage::RegisterRunner(payload) => {
+                assert_eq!(payload.session_id, b"session-123");
+                assert_eq!(
+                    payload.runner_protocol_version,
+                    ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT
+                );
+                assert_eq!(payload.last_event_seq, 0);
+            }
+            other => panic!("expected RegisterRunner frame, got {other:?}"),
+        }
+
+        match event {
+            ah_core::task_manager_wire::TaskManagerMessage::SessionEvent(
+                ah_rest_api_contract::types::SessionEvent::Log(log),
+            ) => {
+                assert_eq!(
+                    log.message.as_slice(),
+                    b"VM dirty starting-point materialization started"
+                );
+                assert_eq!(
+                    log.tool_execution_id.as_deref(),
+                    Some(REMOTE_STARTING_POINT_TOOL_ID.as_bytes())
+                );
+            }
+            other => panic!("expected unsequenced SessionEvent::Log frame, got {other:?}"),
+        }
     }
 
     /// Tests parse_bool handles yes/no, true/false, 1/0, y/n values.

@@ -14,6 +14,8 @@ type ModifiedFilesProps = {
   statusFilter: string;
   onStatusFilterChange: (value: string) => void;
   onFileSelect: (file: ModifiedFile) => void;
+  emptyMessage?: string;
+  emptyTone?: 'muted' | 'warning';
 };
 
 const filters = [
@@ -99,7 +101,14 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
         }}
       </For>
       <Show when={props.files.length === 0}>
-        <div class="py-4 text-center text-sm text-muted">No files match the current filters</div>
+        <div
+          class={`py-4 text-center text-sm ${
+            props.emptyTone === 'warning' ? 'text-status-warning' : 'text-muted'
+          }`}
+          data-testid="modified-files-empty-state"
+        >
+          {props.emptyMessage ?? 'No files match the current filters'}
+        </div>
       </Show>
     </div>
   </div>

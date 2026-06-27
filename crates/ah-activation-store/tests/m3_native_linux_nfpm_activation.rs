@@ -40,6 +40,13 @@ fn native_linux_postinstall_stages_and_activates_installed_version() {
         version_root.display(),
         log.failure_hint()
     );
+    assert!(
+        version_root.join("bin/agentfs-daemon").is_file()
+            && version_root.join("lib/libagentfs_interpose_shim.so").is_file(),
+        "postinstall did not stage AgentFS daemon/shim payloads into {}; {}",
+        version_root.display(),
+        log.failure_hint()
+    );
     assert_file_eq(
         version_root.join("share/agent-harbor/ah-lib/version"),
         "postinstall-ah-lib\n",
@@ -490,6 +497,7 @@ fn assert_child_still_running(child: &mut ChildGuard, log: &TestLog) {
 fn stage_native_package_source(root: &Path, version: &str, marker: &str, log: &mut TestLog) {
     let source = root.join("pkg").join(version);
     fs::create_dir_all(source.join("bin")).expect("create package bin");
+    fs::create_dir_all(source.join("lib")).expect("create package lib");
     fs::create_dir_all(source.join("share/agent-harbor/ah-lib")).expect("create ah-lib");
     let real_ah = assert_cmd::cargo::cargo_bin("ah");
     fs::copy(&real_ah, source.join("bin/ah")).unwrap_or_else(|error| {
@@ -501,6 +509,19 @@ fn stage_native_package_source(root: &Path, version: &str, marker: &str, log: &m
     });
     fs::set_permissions(source.join("bin/ah"), fs::Permissions::from_mode(0o755))
         .expect("chmod copied ah");
+    write_executable(
+        source.join("bin/agentfs-fuse"),
+        &format!("printf '{marker}-agentfs-fuse\\n'\n"),
+    );
+    write_executable(
+        source.join("bin/agentfs-daemon"),
+        &format!("printf '{marker}-agentfs-daemon\\n'\n"),
+    );
+    fs::write(
+        source.join("lib/libagentfs_interpose_shim.so"),
+        format!("{marker}-agentfs-interpose-shim\n"),
+    )
+    .expect("write interpose shim marker");
     fs::write(
         source.join("share/agent-harbor/ah-lib/version"),
         format!("{marker}-ah-lib\n"),

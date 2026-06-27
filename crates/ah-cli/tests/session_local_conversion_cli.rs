@@ -44,9 +44,9 @@ fn assert_fails_with_guidance(test_name: &str, args: &[&str], expected: &[&str])
 }
 
 #[test]
-fn session_export_placeholder_fails_instead_of_succeeding() {
+fn session_export_missing_ahr_fails_with_file_error() {
     assert_fails_with_guidance(
-        "export-placeholder",
+        "export-missing-ahr",
         &[
             "session",
             "export",
@@ -55,8 +55,28 @@ fn session_export_placeholder_fails_instead_of_succeeding() {
             "/tmp/nonexistent-session.ahr",
         ],
         &[
-            "AHR-to-native session export is not implemented yet",
-            "session-file inspect-ahr",
+            "failed to open AHR recording",
+            "/tmp/nonexistent-session.ahr",
+        ],
+    );
+}
+
+#[test]
+fn session_export_rejects_rest_recording_json_with_guidance() {
+    let path = std::env::temp_dir().join(format!(
+        "ah-session-cli-rest-recording-{}.json",
+        LOG_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::write(&path, r#"{"format":"ahr-json","events":[]}"#)
+        .expect("write REST recording JSON fixture");
+    let path_str = path.to_string_lossy().to_string();
+
+    assert_fails_with_guidance(
+        "export-rest-json",
+        &["session", "export", "--format", "codex", &path_str],
+        &[
+            "looks like JSON, not a binary AHR recording",
+            "ah session recording --json",
         ],
     );
 }

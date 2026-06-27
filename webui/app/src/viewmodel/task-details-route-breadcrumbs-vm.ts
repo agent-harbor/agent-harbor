@@ -17,6 +17,21 @@ export interface TaskDetailsRouteBreadcrumbInput {
   workspaceName: string | null | undefined;
 }
 
+function compactOpaqueId(value: string): string {
+  const maxLength = 28;
+  if (value.length <= maxLength) return value;
+
+  return `${value.slice(0, 12)}...${value.slice(-8)}`;
+}
+
+function buildSessionLabel(taskId: string): string {
+  const compact = compactOpaqueId(taskId);
+  if (compact.startsWith('session-') || compact.startsWith('vm-session-')) {
+    return compact;
+  }
+  return `session-${compact}`;
+}
+
 /**
  * Builds the compact app-shell breadcrumb labels for Task Details.
  *
@@ -34,7 +49,7 @@ export function buildTaskDetailsRouteBreadcrumbLabels(
   const workspaceName = input.workspaceName?.trim() || 'Unknown';
   return [
     { kind: 'workspace', label: workspaceName },
-    { kind: 'session', label: `session-${taskId}` },
-    { kind: 'task', label: `Task ${taskId}` },
+    { kind: 'session', label: buildSessionLabel(taskId) },
+    { kind: 'task', label: `Task ${compactOpaqueId(taskId)}` },
   ];
 }

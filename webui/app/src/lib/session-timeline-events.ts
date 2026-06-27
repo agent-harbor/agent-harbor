@@ -49,7 +49,10 @@ export function timelineMomentsToSessionEvents(
   if (!timeline) return [];
 
   return timeline.moments
-    .filter(moment => moment.type === 'status' || moment.type === 'orchestration')
+    .filter(
+      moment =>
+        moment.type === 'status' || moment.type === 'orchestration' || moment.type === 'log',
+    )
     .map((moment): SessionEvent => {
       const timestampSeconds = eventTimestampSeconds(moment);
       if (moment.type === 'status') {
@@ -58,6 +61,16 @@ export function timelineMomentsToSessionEvents(
           sessionId: timeline.sessionId,
           status: statusFromMoment(moment),
           ts: new Date(timestampSeconds * 1000).toISOString(),
+        };
+      }
+
+      if (moment.type === 'log') {
+        return {
+          type: 'orchestration',
+          kind: 'session_metadata',
+          targetSessionId: timeline.sessionId,
+          description: moment.description ?? moment.label,
+          timestamp: timestampSeconds,
         };
       }
 

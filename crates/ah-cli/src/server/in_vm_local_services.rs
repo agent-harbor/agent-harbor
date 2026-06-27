@@ -45,6 +45,7 @@
 //! the impl sits next to the dispatcher.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read as _;
 use std::net::SocketAddr;
@@ -55,8 +56,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use anyhow::Context as _;
 
 use async_trait::async_trait;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::RwLock;
+use clap::Args;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{debug, info, warn};
 
 // SC31: in-VM AgentFS branch wiring. When the host's launch request
@@ -105,6 +107,35 @@ const GIT_WORKSPACE_INSPECTION_TERM_GRACE: std::time::Duration =
     std::time::Duration::from_millis(250);
 const GIT_WORKSPACE_INSPECTION_KILL_GRACE: std::time::Duration =
     std::time::Duration::from_millis(250);
+const LIVE_AHR_UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const NATIVE_SESSION_ROOT_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(200);
+const NATIVE_SESSION_ROOT_WAIT_LOG_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+const NATIVE_SESSION_REPLAY_IDLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(200);
+
+#[derive(Debug, Clone, Args)]
+pub struct NativeSessionEventsArgs {
+    /// Agent whose native session file format should be parsed.
+    #[arg(long = "agent", value_enum)]
+    pub agent: AgentSoftware,
+
+    /// Native session root to scan. Examples:
+    /// `/home/agent/.claude/projects`, `/home/agent/.codex/sessions`.
+    #[arg(long = "session-root")]
+    pub session_root: PathBuf,
+
+    /// Keep watching for newly-created native session files and events.
+    #[arg(long = "follow")]
+    pub follow: bool,
+}
+
+impl NativeSessionEventsArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        run_native_session_events_command(self).await
+    }
+}
 
 /// Production `LocalServices` for the in-VM daemon.
 ///
@@ -255,6 +286,25 @@ impl InVmLocalServices {
     pub fn with_default_cwd(mut self, cwd: PathBuf) -> Self {
         self.default_cwd = Some(cwd);
         self
+    }
+
+    async fn release_session_workspace_state(&self, session_id: &str, reason: &str) {
+        if let Some(session) = self.agentfs_sessions.write().await.remove(session_id) {
+            debug!(
+                component = "in-vm-local-services",
+                session_id,
+                cleanup_token = %session.workspace.cleanup_token,
+                reason,
+                "SC31: releasing AgentFS branch handle for session"
+            );
+            drop(session);
+        }
+        if self.session_workdirs.write().await.remove(session_id).is_some() {
+            debug!(
+                component = "in-vm-local-services",
+                session_id, reason, "SC9: removed session working directory registration"
+            );
+        }
     }
 
     /// SC8: pin the host REST URL the recorder should upload AHR
@@ -1196,9 +1246,10 @@ fn allocate_mitm_proxy_addr() -> std::net::SocketAddr {
 /// - `Some((kind, mode))` when the request asked for an AgentFS-backed
 ///   workspace (variants: `agentfs`, `agentfs-fuse`, `agentfs-interpose`,
 ///   `agentfs-fskit`).
-/// - `Some((SnapshotProviderKind::Auto, AgentFsMode::Auto))` for `auto`
-///   — the caller maps that onto `AgentFsProvider` since the in-VM
-///   substrate is the only one we have here.
+/// - `Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose))` for
+///   `auto` and `agentfs` — the Linux VM/devcontainer bases expose an
+///   `agentfs-daemon` interpose socket at boot, not a pre-mounted FUSE
+///   workspace.
 /// - `None` for `git`, `disable`, an empty string, or an unrecognised
 ///   value (caller falls back to the SC21-D3 git path).
 ///
@@ -1207,12 +1258,12 @@ fn allocate_mitm_proxy_addr() -> std::net::SocketAddr {
 /// path uses the same vocabulary as `ah agent start --fs-snapshots`.
 fn parse_agentfs_request(value: &str) -> Option<(SnapshotProviderKind, AgentFsMode)> {
     match value.trim().to_ascii_lowercase().as_str() {
-        // Auto: prefer AgentFS inside the VM because the daemon was
-        // baked into the SC27/SC28 image. Local hosts have a richer
-        // auto-detect (ZFS, Btrfs, …); inside a VM the picture is
-        // simpler.
-        "auto" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Auto)),
-        "agentfs" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Auto)),
+        // Auto: prefer the AgentFS interpose socket baked into the SC27/SC28
+        // image. `AgentFsMode::Auto` resolves to FUSE on Linux, which only
+        // works after a separate mount has already placed the workspace under
+        // an `.agentfs/control` tree.
+        "auto" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose)),
+        "agentfs" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose)),
         "agentfs-fuse" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Fuse)),
         "agentfs-interpose" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose)),
         // FSKit on macOS guests; on Linux the provider rejects the
@@ -1298,6 +1349,98 @@ fn prepare_agentfs_session(
                 return Ok(None);
             }
             Err(format!("AgentFS prepare_writable_workspace: {e}"))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn agentfs_interpose_preload_var() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepend_launch_path_value(var: &str, path: &Path, existing: Option<&str>) -> String {
+    let sep = if var.eq_ignore_ascii_case("PATH") {
+        if cfg!(windows) { ';' } else { ':' }
+    } else {
+        ':'
+    };
+    let path = path.to_string_lossy();
+    let existing = existing.unwrap_or_default();
+    if existing.split(sep).any(|entry| entry == path) {
+        return existing.to_string();
+    }
+    if existing.is_empty() {
+        path.into_owned()
+    } else {
+        format!("{path}{sep}{existing}")
+    }
+}
+
+fn upsert_launch_env(env_vars: &mut Vec<(String, String)>, key: &str, value: String) {
+    if let Some((_, existing)) = env_vars.iter_mut().find(|(name, _)| name == key) {
+        *existing = value;
+    } else {
+        env_vars.push((key.to_string(), value));
+    }
+}
+
+fn ensure_launch_env(env_vars: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if env_vars.iter().any(|(name, _)| name == key) || std::env::var_os(key).is_some() {
+        return;
+    }
+    env_vars.push((key.to_string(), value.to_string()));
+}
+
+fn ensure_agent_git_identity_env(env_vars: &mut Vec<(String, String)>) {
+    ensure_launch_env(env_vars, "GIT_AUTHOR_NAME", "Agent Harbor Agent");
+    ensure_launch_env(env_vars, "GIT_AUTHOR_EMAIL", "agent@agent-harbor.local");
+    ensure_launch_env(env_vars, "GIT_COMMITTER_NAME", "Agent Harbor Agent");
+    ensure_launch_env(env_vars, "GIT_COMMITTER_EMAIL", "agent@agent-harbor.local");
+}
+
+fn propagate_agentfs_interpose_launch_env(env_vars: &mut Vec<(String, String)>, session_id: &str) {
+    for key in [
+        "AGENTFS_INTERPOSE_SOCKET",
+        "AGENTFS_INTERPOSE_EXE",
+        "AGENTFS_INTERPOSE_RUNTIME_DIR",
+        "AGENTFS_BRANCH_ID",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            upsert_launch_env(env_vars, key, value);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if let Some(shim_path) = crate::sandbox::find_agentfs_interpose_shim() {
+            let preload_var = agentfs_interpose_preload_var();
+            let inherited_preload = std::env::var(preload_var).ok();
+            let existing = env_vars
+                .iter()
+                .find(|(name, _)| name == preload_var)
+                .map(|(_, value)| value.as_str())
+                .or(inherited_preload.as_deref());
+            let merged = prepend_launch_path_value(preload_var, &shim_path, existing);
+            upsert_launch_env(env_vars, preload_var, merged);
+            info!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                shim = %shim_path.display(),
+                preload_var,
+                "SC31: injecting AgentFS interpose shim into VM agent environment"
+            );
+        } else {
+            warn!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                "SC31: AgentFS interpose session prepared but interpose shim was not found; \
+                 agent writes may bypass the AgentFS branch"
+            );
         }
     }
 }
@@ -1407,6 +1550,23 @@ fn pick_recordings_dir(session_id: &str) -> PathBuf {
     fallback
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AhrUploadProgress {
+    total_records: usize,
+    uploaded_records: usize,
+    last_seq: u64,
+}
+
+trait AhrFrameEnqueuer {
+    fn enqueue_frame(&self, session_id: &str, frame: EncodedFrame);
+}
+
+impl AhrFrameEnqueuer for AhrUploader {
+    fn enqueue_frame(&self, session_id: &str, frame: EncodedFrame) {
+        self.enqueue(session_id, frame);
+    }
+}
+
 /// SC8: walk the AHR file and stream every record into the uploader.
 ///
 /// Returns the last enqueued sequence number so the caller can issue
@@ -1417,6 +1577,20 @@ async fn upload_ahr_to_host(
     ahr_path: &std::path::Path,
     upload_seq: &AtomicU64,
 ) -> Result<u64, String> {
+    Ok(
+        upload_ahr_to_host_from_index(uploader, session_id, ahr_path, upload_seq, 0)
+            .await?
+            .last_seq,
+    )
+}
+
+async fn upload_ahr_to_host_from_index(
+    uploader: &AhrUploader,
+    session_id: &str,
+    ahr_path: &std::path::Path,
+    upload_seq: &AtomicU64,
+    start_record_index: usize,
+) -> Result<AhrUploadProgress, String> {
     let mut reader = AhrReader::new(ahr_path)
         .map_err(|e| format!("open AHR file {}: {e}", ahr_path.display()))?;
     let records = reader
@@ -1431,23 +1605,14 @@ async fn upload_ahr_to_host(
         "SC8: uploading recorded AHR records to host"
     );
 
-    let mut last_seq: u64 = 0;
-    for record in records {
-        let seq = next_upload_seq(upload_seq);
-        last_seq = seq;
-        match EncodedFrame::from_record(seq, &record) {
-            Ok(frame) => uploader.enqueue(session_id, frame),
-            Err(err) => {
-                warn!(
-                    component = "in-vm-local-services",
-                    session_id,
-                    seq,
-                    error = %err,
-                    "SC8: failed to encode AHR record for upload; skipping"
-                );
-            }
-        }
-    }
+    let progress = enqueue_ahr_records_to_sink(
+        uploader,
+        session_id,
+        records,
+        upload_seq,
+        start_record_index,
+    );
+    let last_seq = progress.last_seq;
     if last_seq > 0
         && !uploader
             .wait_until_observed_seq(session_id, last_seq, std::time::Duration::from_secs(5))
@@ -1460,35 +1625,184 @@ async fn upload_ahr_to_host(
             "SC8: timed out waiting for AHR uploader ingest task to observe enqueued records"
         );
     }
-    Ok(last_seq)
+    Ok(progress)
+}
+
+fn enqueue_ahr_records_to_sink<S>(
+    sink: &S,
+    session_id: &str,
+    records: Vec<Record>,
+    upload_seq: &AtomicU64,
+    start_record_index: usize,
+) -> AhrUploadProgress
+where
+    S: AhrFrameEnqueuer + ?Sized,
+{
+    let total_records = records.len();
+    let start_record_index = start_record_index.min(total_records);
+    let mut uploaded_records = 0usize;
+    let mut last_seq = 0u64;
+    for record in records.into_iter().skip(start_record_index) {
+        let seq = next_upload_seq(upload_seq);
+        last_seq = seq;
+        match EncodedFrame::from_record(seq, &record) {
+            Ok(frame) => {
+                sink.enqueue_frame(session_id, frame);
+                uploaded_records += 1;
+            }
+            Err(err) => {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id,
+                    seq,
+                    error = %err,
+                    "SC8: failed to encode AHR record for upload; skipping"
+                );
+            }
+        }
+    }
+    AhrUploadProgress {
+        total_records,
+        uploaded_records,
+        last_seq,
+    }
 }
 
 fn next_upload_seq(upload_seq: &AtomicU64) -> u64 {
     upload_seq.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-struct NativeSessionUploadGuard {
+struct LiveAhrUploadGuard {
     stop: Arc<AtomicBool>,
-    handle: tokio::task::JoinHandle<()>,
+    uploaded_records: Arc<AtomicU64>,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl LiveAhrUploadGuard {
+    async fn stop(mut self) -> usize {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        }
+        self.uploaded_records.load(Ordering::SeqCst) as usize
+    }
+}
+
+impl Drop for LiveAhrUploadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn spawn_live_ahr_file_uploader(
+    session_id: String,
+    ahr_path: PathBuf,
+    uploader: Arc<AhrUploader>,
+    upload_seq: Arc<AtomicU64>,
+) -> LiveAhrUploadGuard {
+    let stop = Arc::new(AtomicBool::new(false));
+    let uploaded_records = Arc::new(AtomicU64::new(0));
+    let handle = tokio::spawn(run_live_ahr_file_uploader(
+        session_id,
+        ahr_path,
+        uploader,
+        upload_seq,
+        stop.clone(),
+        uploaded_records.clone(),
+    ));
+    LiveAhrUploadGuard {
+        stop,
+        uploaded_records,
+        handle: Some(handle),
+    }
+}
+
+async fn run_live_ahr_file_uploader(
+    session_id: String,
+    ahr_path: PathBuf,
+    uploader: Arc<AhrUploader>,
+    upload_seq: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    uploaded_records: Arc<AtomicU64>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        let start_record_index = uploaded_records.load(Ordering::SeqCst) as usize;
+        match upload_ahr_to_host_from_index(
+            uploader.as_ref(),
+            &session_id,
+            &ahr_path,
+            upload_seq.as_ref(),
+            start_record_index,
+        )
+        .await
+        {
+            Ok(progress) => {
+                let previous = uploaded_records.load(Ordering::SeqCst) as usize;
+                if progress.total_records > previous {
+                    uploaded_records.store(progress.total_records as u64, Ordering::SeqCst);
+                }
+                if progress.uploaded_records > 0 {
+                    debug!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        uploaded_records = progress.uploaded_records,
+                        total_records = progress.total_records,
+                        "SC8: live-uploaded new AHR records"
+                    );
+                }
+            }
+            Err(err) => {
+                debug!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    ahr = %ahr_path.display(),
+                    error = %err,
+                    "SC8: live AHR upload poll did not find a complete readable file yet"
+                );
+            }
+        }
+        tokio::time::sleep(LIVE_AHR_UPLOAD_INTERVAL).await;
+    }
+}
+
+struct NativeSessionUploadGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+type NativeSessionSeenSet = Arc<AsyncMutex<HashSet<(PathBuf, u64)>>>;
+
 impl NativeSessionUploadGuard {
-    async fn stop(self) {
+    async fn stop(mut self) {
         // Let file watchers pick up transcript writes flushed as the agent exits.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         self.stop.store(true, Ordering::SeqCst);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.handle).await;
+        if let Some(handle) = self.handle.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        }
+    }
+}
+
+impl Drop for NativeSessionUploadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
     }
 }
 
 fn spawn_native_session_event_uploader(
     session_id: String,
-    binary: &str,
+    agent: AgentSoftware,
     agent_home: PathBuf,
     uploader: Arc<AhrUploader>,
     upload_seq: Arc<AtomicU64>,
+    drop_target: Option<AgentPrivilegeWrapper>,
 ) -> Option<NativeSessionUploadGuard> {
-    let agent = agent_software_from_binary(binary)?;
     let session_root = vm_native_session_watch_root(&agent_home, agent)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_task = stop.clone();
@@ -1500,10 +1814,14 @@ fn spawn_native_session_event_uploader(
             uploader,
             upload_seq,
             stop_for_task,
+            drop_target,
         )
         .await;
     });
-    Some(NativeSessionUploadGuard { stop, handle })
+    Some(NativeSessionUploadGuard {
+        stop,
+        handle: Some(handle),
+    })
 }
 
 async fn run_native_session_event_uploader(
@@ -1513,30 +1831,31 @@ async fn run_native_session_event_uploader(
     uploader: Arc<AhrUploader>,
     upload_seq: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    drop_target: Option<AgentPrivilegeWrapper>,
 ) {
-    use ah_agents::session_watchers::SessionFileWatcher;
-    use std::collections::HashSet;
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !stop.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
-        if session_root.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    if let Some(target) = drop_target {
+        run_native_session_event_uploader_via_child(
+            session_id,
+            agent,
+            session_root,
+            uploader,
+            upload_seq,
+            stop,
+            target,
+        )
+        .await;
+        return;
     }
-    if !session_root.exists() {
-        debug!(
-            component = "in-vm-local-services",
-            session_id = %session_id,
-            agent = ?agent,
-            session_root = %session_root.display(),
-            "SC8: native session uploader stopped before session root appeared"
-        );
+
+    use ah_agents::session_watchers::SessionFileWatcher;
+
+    if !wait_for_native_session_root(&session_id, agent, &session_root, &stop).await {
         return;
     }
 
     let mut watched = HashSet::new();
     let mut watcher_tasks = Vec::new();
+    let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
     while !stop.load(Ordering::SeqCst) {
         for path in find_vm_native_session_files(&session_root, agent) {
             if !watched.insert(path.clone()) {
@@ -1574,18 +1893,24 @@ async fn run_native_session_event_uploader(
             let uploader_for_events = uploader.clone();
             let upload_seq_for_events = upload_seq.clone();
             let stop_for_events = stop.clone();
+            let seen_events_for_events = seen_events.clone();
+            let path_for_events = path.clone();
             watcher_tasks.push(tokio::spawn(async move {
                 while !stop_for_events.load(Ordering::SeqCst) {
                     match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
                         .await
                     {
                         Ok(Some(session_file_event)) => {
-                            if let Err(err) = upload_native_session_file_event(
+                            if let Err(err) = upload_native_session_file_event_once(
                                 &uploader_for_events,
                                 &session_id_for_events,
                                 &upload_seq_for_events,
+                                &path_for_events,
+                                &seen_events_for_events,
                                 &session_file_event,
-                            ) {
+                            )
+                            .await
+                            {
                                 warn!(
                                     component = "in-vm-local-services",
                                     session_id = %session_id_for_events,
@@ -1605,8 +1930,200 @@ async fn run_native_session_event_uploader(
     }
 
     for task in watcher_tasks {
-        task.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
     }
+
+    let replayed = replay_native_session_files(
+        &session_id,
+        agent,
+        &session_root,
+        uploader.as_ref(),
+        upload_seq.as_ref(),
+        seen_events,
+    )
+    .await;
+    if replayed > 0 {
+        info!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            agent = ?agent,
+            replayed,
+            "SC8: replayed native session events during final recording sweep"
+        );
+    }
+}
+
+async fn run_native_session_event_uploader_via_child(
+    session_id: String,
+    agent: AgentSoftware,
+    session_root: PathBuf,
+    uploader: Arc<AhrUploader>,
+    upload_seq: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    drop_target: AgentPrivilegeWrapper,
+) {
+    let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+    let mut live_child = match spawn_native_session_events_child(
+        agent,
+        &session_root,
+        true,
+        Some(&drop_target),
+        std::process::Stdio::piped(),
+    ) {
+        Ok(child) => child,
+        Err(err) => {
+            warn!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                agent = ?agent,
+                session_root = %session_root.display(),
+                error = %err,
+                "SC8: failed to spawn dropped native session reader"
+            );
+            return;
+        }
+    };
+
+    let Some(stdout) = live_child.stdout.take() else {
+        warn!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            "SC8: dropped native session reader started without stdout pipe"
+        );
+        let _ = live_child.start_kill();
+        let _ = live_child.wait().await;
+        return;
+    };
+    let stderr_task = live_child.stderr.take().map(|stderr| {
+        tokio::spawn(log_native_session_child_stderr(
+            session_id.clone(),
+            agent,
+            stderr,
+        ))
+    });
+
+    info!(
+        component = "in-vm-local-services",
+        session_id = %session_id,
+        agent = ?agent,
+        session_root = %session_root.display(),
+        "SC8: native session reader running under dropped agent privileges"
+    );
+
+    let mut lines = BufReader::new(stdout).lines();
+    while !stop.load(Ordering::SeqCst) {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if let Err(err) = upload_native_session_event_line_once(
+                    uploader.as_ref(),
+                    &session_id,
+                    upload_seq.as_ref(),
+                    seen_events.as_ref(),
+                    &line,
+                )
+                .await
+                {
+                    warn!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        error = %err,
+                        "SC8: failed to upload native session event from dropped reader"
+                    );
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    error = %err,
+                    "SC8: failed to read dropped native session reader stdout"
+                );
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+
+    let _ = live_child.start_kill();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), live_child.wait()).await;
+    if let Some(task) = stderr_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
+    }
+
+    let replayed = replay_native_session_files_via_child(
+        &session_id,
+        agent,
+        &session_root,
+        uploader.as_ref(),
+        upload_seq.as_ref(),
+        seen_events,
+        &drop_target,
+    )
+    .await;
+    if replayed > 0 {
+        info!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            agent = ?agent,
+            replayed,
+            "SC8: replayed native session events through dropped agent reader"
+        );
+    }
+}
+
+async fn log_native_session_child_stderr(
+    session_id: String,
+    agent: AgentSoftware,
+    stderr: tokio::process::ChildStderr,
+) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        warn!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            agent = ?agent,
+            message = %line,
+            "SC8: dropped native session reader stderr"
+        );
+    }
+}
+
+async fn wait_for_native_session_root(
+    session_id: &str,
+    agent: AgentSoftware,
+    session_root: &Path,
+    stop: &AtomicBool,
+) -> bool {
+    let mut next_log_at = tokio::time::Instant::now() + NATIVE_SESSION_ROOT_WAIT_LOG_INTERVAL;
+    while !stop.load(Ordering::SeqCst) {
+        if session_root.exists() {
+            return true;
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= next_log_at {
+            debug!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                agent = ?agent,
+                session_root = %session_root.display(),
+                "SC8: still waiting for native session root"
+            );
+            next_log_at = now + NATIVE_SESSION_ROOT_WAIT_LOG_INTERVAL;
+        }
+
+        tokio::time::sleep(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
+    }
+
+    debug!(
+        component = "in-vm-local-services",
+        session_id = %session_id,
+        agent = ?agent,
+        session_root = %session_root.display(),
+        "SC8: native session uploader stopped before session root appeared"
+    );
+    false
 }
 
 fn agent_software_from_binary(binary: &str) -> Option<AgentSoftware> {
@@ -1624,6 +2141,11 @@ fn agent_software_from_binary(binary: &str) -> Option<AgentSoftware> {
     }
 }
 
+fn agent_software_from_launch_shape(binary: &str, args: &[String]) -> Option<AgentSoftware> {
+    agent_software_from_binary(binary)
+        .or_else(|| args.iter().find_map(|arg| agent_software_from_binary(arg)))
+}
+
 fn vm_native_session_watch_root(agent_home: &Path, agent: AgentSoftware) -> Option<PathBuf> {
     match agent {
         AgentSoftware::Claude => Some(agent_home.join(".claude").join("projects")),
@@ -1634,6 +2156,157 @@ fn vm_native_session_watch_root(agent_home: &Path, agent: AgentSoftware) -> Opti
         AgentSoftware::Opencode => Some(agent_home.join(".local").join("share").join("opencode")),
         _ => None,
     }
+}
+
+fn native_session_events_child_command(
+    agent: AgentSoftware,
+    session_root: &Path,
+    follow: bool,
+) -> Vec<String> {
+    let mut command = vec![
+        locate_ah_binary().display().to_string(),
+        "server".to_string(),
+        "native-session-events".to_string(),
+        "--agent".to_string(),
+        agent.cli_arg().to_string(),
+        "--session-root".to_string(),
+        session_root.display().to_string(),
+    ];
+    if follow {
+        command.push("--follow".to_string());
+    }
+    command
+}
+
+fn native_session_events_command_parts(
+    agent: AgentSoftware,
+    session_root: &Path,
+    follow: bool,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> (String, Vec<String>) {
+    let mut child_command = native_session_events_child_command(agent, session_root, follow);
+    if let Some(target) = drop_target {
+        return drop_privs_command_for(target, child_command);
+    }
+    let program = child_command.remove(0);
+    (program, child_command)
+}
+
+fn spawn_native_session_events_child(
+    agent: AgentSoftware,
+    session_root: &Path,
+    follow: bool,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+    stdout: std::process::Stdio,
+) -> std::io::Result<tokio::process::Child> {
+    let (program, args) =
+        native_session_events_command_parts(agent, session_root, follow, drop_target);
+    tokio::process::Command::new(program)
+        .args(args)
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct NativeSessionEventLine {
+    path: PathBuf,
+    event: ah_agents::session_watchers::SessionFileEvent,
+}
+
+async fn run_native_session_events_command(args: NativeSessionEventsArgs) -> anyhow::Result<()> {
+    if args.follow {
+        follow_native_session_events_as_json_lines(args.agent, args.session_root).await
+    } else {
+        write_native_session_events_snapshot_as_json_lines(args.agent, &args.session_root).await
+    }
+}
+
+async fn follow_native_session_events_as_json_lines(
+    agent: AgentSoftware,
+    session_root: PathBuf,
+) -> anyhow::Result<()> {
+    use ah_agents::session_watchers::SessionFileWatcher;
+
+    while !session_root.exists() {
+        tokio::time::sleep(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
+    }
+
+    let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
+    let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+    let mut watched = HashSet::new();
+    let mut watcher_tasks = Vec::new();
+
+    loop {
+        for path in find_vm_native_session_files(&session_root, agent) {
+            if !watched.insert(path.clone()) {
+                continue;
+            }
+
+            let mut watcher: Box<dyn SessionFileWatcher> =
+                match native_session_watcher(agent, path.clone()) {
+                    Some(watcher) => watcher,
+                    None => continue,
+                };
+            let mut rx = match watcher.start(false).await {
+                Ok(rx) => rx,
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to start native session watcher"
+                    );
+                    continue;
+                }
+            };
+            let stdout_for_task = stdout.clone();
+            let seen_events_for_task = seen_events.clone();
+            let path_for_task = path.clone();
+            watcher_tasks.push(tokio::spawn(async move {
+                while let Some(event) = rx.recv().await {
+                    if !mark_native_session_event_seen(
+                        &path_for_task,
+                        seen_events_for_task.as_ref(),
+                        &event,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    if let Err(err) =
+                        write_native_session_event_line(&stdout_for_task, &path_for_task, &event)
+                            .await
+                    {
+                        warn!(
+                            path = %path_for_task.display(),
+                            error = %err,
+                            "failed to write native session event"
+                        );
+                        break;
+                    }
+                }
+                drop(watcher);
+            }));
+        }
+        watcher_tasks.retain(|task| !task.is_finished());
+        tokio::time::sleep(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
+    }
+}
+
+async fn write_native_session_events_snapshot_as_json_lines(
+    agent: AgentSoftware,
+    session_root: &Path,
+) -> anyhow::Result<()> {
+    let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
+    let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+    for line in collect_native_session_event_lines_once(agent, session_root, seen_events)
+        .await
+        .map_err(anyhow::Error::msg)?
+    {
+        write_native_session_event_line(&stdout, &line.path, &line.event).await?;
+    }
+    Ok(())
 }
 
 fn native_session_watcher(
@@ -1702,6 +2375,256 @@ fn is_vm_native_session_file(path: &Path, agent: AgentSoftware) -> bool {
         }
         _ => false,
     }
+}
+
+async fn replay_native_session_files(
+    session_id: &str,
+    agent: AgentSoftware,
+    session_root: &Path,
+    uploader: &AhrUploader,
+    upload_seq: &AtomicU64,
+    seen_events: NativeSessionSeenSet,
+) -> usize {
+    let mut uploaded = 0usize;
+    for path in find_vm_native_session_files(session_root, agent) {
+        match collect_unseen_native_session_file_events(agent, &path, seen_events.clone()).await {
+            Ok(events) => {
+                for event in events {
+                    match upload_native_session_file_event(uploader, session_id, upload_seq, &event)
+                    {
+                        Ok(_) => uploaded += 1,
+                        Err(err) => warn!(
+                            component = "in-vm-local-services",
+                            session_id,
+                            path = %path.display(),
+                            error = %err,
+                            "SC8: failed to encode native session event during final replay"
+                        ),
+                    }
+                }
+            }
+            Err(err) => warn!(
+                component = "in-vm-local-services",
+                session_id,
+                path = %path.display(),
+                error = %err,
+                "SC8: failed to replay native session file during final sweep"
+            ),
+        }
+    }
+    uploaded
+}
+
+async fn replay_native_session_files_via_child(
+    session_id: &str,
+    agent: AgentSoftware,
+    session_root: &Path,
+    uploader: &AhrUploader,
+    upload_seq: &AtomicU64,
+    seen_events: NativeSessionSeenSet,
+    drop_target: &AgentPrivilegeWrapper,
+) -> usize {
+    let mut child = match spawn_native_session_events_child(
+        agent,
+        session_root,
+        false,
+        Some(drop_target),
+        std::process::Stdio::piped(),
+    ) {
+        Ok(child) => child,
+        Err(err) => {
+            warn!(
+                component = "in-vm-local-services",
+                session_id,
+                agent = ?agent,
+                error = %err,
+                "SC8: failed to spawn dropped native session replay reader"
+            );
+            return 0;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        warn!(
+            component = "in-vm-local-services",
+            session_id, "SC8: dropped native session replay reader started without stdout pipe"
+        );
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return 0;
+    };
+    let stderr_task = child.stderr.take().map(|stderr| {
+        tokio::spawn(log_native_session_child_stderr(
+            session_id.to_string(),
+            agent,
+            stderr,
+        ))
+    });
+    let mut uploaded = 0usize;
+    let mut lines = BufReader::new(stdout).lines();
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                match upload_native_session_event_line_once(
+                    uploader,
+                    session_id,
+                    upload_seq,
+                    seen_events.as_ref(),
+                    &line,
+                )
+                .await
+                {
+                    Ok(true) => uploaded += 1,
+                    Ok(false) => {}
+                    Err(err) => warn!(
+                        component = "in-vm-local-services",
+                        session_id,
+                        error = %err,
+                        "SC8: failed to replay native event from dropped reader"
+                    ),
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id,
+                    error = %err,
+                    "SC8: failed to read dropped native session replay stdout"
+                );
+                break;
+            }
+        }
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(Ok(status)) => warn!(
+            component = "in-vm-local-services",
+            session_id,
+            status = %status,
+            "SC8: dropped native session replay reader exited unsuccessfully"
+        ),
+        Ok(Err(err)) => warn!(
+            component = "in-vm-local-services",
+            session_id,
+            error = %err,
+            "SC8: failed to wait for dropped native session replay reader"
+        ),
+        Err(_) => {
+            let _ = child.start_kill();
+            warn!(
+                component = "in-vm-local-services",
+                session_id, "SC8: timed out waiting for dropped native session replay reader"
+            );
+        }
+    }
+    if let Some(task) = stderr_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
+    }
+    uploaded
+}
+
+async fn collect_native_session_event_lines_once(
+    agent: AgentSoftware,
+    session_root: &Path,
+    seen_events: NativeSessionSeenSet,
+) -> Result<Vec<NativeSessionEventLine>, String> {
+    let mut lines = Vec::new();
+    for path in find_vm_native_session_files(session_root, agent) {
+        let events =
+            collect_unseen_native_session_file_events(agent, &path, seen_events.clone()).await?;
+        lines.extend(events.into_iter().map(|event| NativeSessionEventLine {
+            path: path.clone(),
+            event,
+        }));
+    }
+    Ok(lines)
+}
+
+async fn collect_unseen_native_session_file_events(
+    agent: AgentSoftware,
+    path: &Path,
+    seen_events: NativeSessionSeenSet,
+) -> std::result::Result<Vec<ah_agents::session_watchers::SessionFileEvent>, String> {
+    let mut watcher = native_session_watcher(agent, path.to_path_buf())
+        .ok_or_else(|| format!("no native session watcher available for {agent:?}"))?;
+    let mut rx = watcher
+        .start(false)
+        .await
+        .map_err(|err| format!("start native session replay watcher: {err}"))?;
+    let mut events = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(NATIVE_SESSION_REPLAY_IDLE_TIMEOUT, rx.recv()).await
+    {
+        if mark_native_session_event_seen(path, seen_events.as_ref(), &event).await {
+            events.push(event);
+        }
+    }
+    watcher
+        .stop()
+        .await
+        .map_err(|err| format!("stop native session replay watcher: {err}"))?;
+    Ok(events)
+}
+
+async fn mark_native_session_event_seen(
+    path: &Path,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    event: &ah_agents::session_watchers::SessionFileEvent,
+) -> bool {
+    seen_events.lock().await.insert((path.to_path_buf(), event.file_offset))
+}
+
+async fn upload_native_session_file_event_once(
+    uploader: &AhrUploader,
+    session_id: &str,
+    upload_seq: &AtomicU64,
+    path: &Path,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    event: &ah_agents::session_watchers::SessionFileEvent,
+) -> std::io::Result<Option<u64>> {
+    if !mark_native_session_event_seen(path, seen_events, event).await {
+        return Ok(None);
+    }
+    upload_native_session_file_event(uploader, session_id, upload_seq, event).map(Some)
+}
+
+async fn upload_native_session_event_line_once(
+    uploader: &AhrUploader,
+    session_id: &str,
+    upload_seq: &AtomicU64,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    line: &str,
+) -> std::result::Result<bool, String> {
+    let event_line: NativeSessionEventLine =
+        serde_json::from_str(line).map_err(|err| format!("parse native event JSON line: {err}"))?;
+    let uploaded = upload_native_session_file_event_once(
+        uploader,
+        session_id,
+        upload_seq,
+        &event_line.path,
+        seen_events,
+        &event_line.event,
+    )
+    .await
+    .map_err(|err| format!("upload native event: {err}"))?
+    .is_some();
+    Ok(uploaded)
+}
+
+async fn write_native_session_event_line(
+    stdout: &Arc<AsyncMutex<tokio::io::Stdout>>,
+    path: &Path,
+    event: &ah_agents::session_watchers::SessionFileEvent,
+) -> anyhow::Result<()> {
+    let line = serde_json::to_string(&NativeSessionEventLine {
+        path: path.to_path_buf(),
+        event: event.clone(),
+    })?;
+    let mut stdout = stdout.lock().await;
+    stdout.write_all(line.as_bytes()).await?;
+    stdout.write_all(b"\n").await?;
+    stdout.flush().await?;
+    Ok(())
 }
 
 fn upload_native_session_file_event(
@@ -2506,6 +3429,10 @@ impl LocalServices for InVmLocalServices {
                 "SC32: attached scoped remote credential env"
             );
         }
+        ensure_agent_git_identity_env(&mut env_vars);
+        if self.agentfs_sessions.read().await.contains_key(&session_id) {
+            propagate_agentfs_interpose_launch_env(&mut env_vars, &session_id);
+        }
         // The in-VM launch chain may execute scripts with
         // `#!/usr/bin/env bash` before the cached devshell has a chance to
         // source its environment. Systemd services and sudo frequently carry a
@@ -2739,6 +3666,17 @@ impl LocalServices for InVmLocalServices {
         if devshell_exec.as_deref() == Some(agent_program.as_str()) {
             mark_cached_agent_devshell_active(&mut env_vars);
         }
+        let native_session_agent = agent_software_from_launch_shape(&agent_program, &agent_argv)
+            .or_else(|| agent_software_from_binary(&binary));
+        if native_session_agent.is_none() {
+            debug!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                request_binary = %binary,
+                launch_program = %agent_program,
+                "SC8: native session upload disabled because agent software could not be inferred"
+            );
+        }
         let (spawn_command, spawn_args) = if let Some(ref target) = drop_target {
             let (user, home, sudo_bridge) = match target {
                 AgentPrivilegeWrapper::DirectDrop { user, home } => (user, home, false),
@@ -2806,10 +3744,21 @@ impl LocalServices for InVmLocalServices {
             ..Default::default()
         };
         let native_session_upload = live_uploader.as_ref().and_then(|uploader| {
-            spawn_native_session_event_uploader(
+            native_session_agent.and_then(|agent| {
+                spawn_native_session_event_uploader(
+                    session_id.clone(),
+                    agent,
+                    agent_home.clone(),
+                    uploader.clone(),
+                    upload_seq.clone(),
+                    drop_target.clone(),
+                )
+            })
+        });
+        let live_ahr_upload = live_uploader.as_ref().map(|uploader| {
+            spawn_live_ahr_file_uploader(
                 session_id.clone(),
-                &binary,
-                agent_home.clone(),
+                ahr_path.clone(),
                 uploader.clone(),
                 upload_seq.clone(),
             )
@@ -2855,12 +3804,10 @@ impl LocalServices for InVmLocalServices {
             })
         });
 
-        let exit_code = match tokio::task::spawn_blocking(move || recorder_join.join())
-            .await
-            .map_err(|e| PullRpcError::internal(format!("recorder join task panicked: {e}")))?
+        let recorder_result = match tokio::task::spawn_blocking(move || recorder_join.join()).await
         {
-            Ok(Ok(code)) => code,
-            Ok(Err(err)) => {
+            Ok(Ok(Ok(code))) => Ok(code),
+            Ok(Ok(Err(err))) => {
                 warn!(
                     component = "in-vm-local-services",
                     agent = %binary,
@@ -2868,16 +3815,36 @@ impl LocalServices for InVmLocalServices {
                     error = %err,
                     "SC8: recorder thread reported error"
                 );
-                return Err(PullRpcError::internal(err));
+                Err(PullRpcError::internal(err))
             }
-            Err(panic) => {
-                return Err(PullRpcError::internal(format!(
-                    "recorder thread panicked: {:?}",
-                    panic
-                )));
-            }
+            Ok(Err(panic)) => Err(PullRpcError::internal(format!(
+                "recorder thread panicked: {:?}",
+                panic
+            ))),
+            Err(err) => Err(PullRpcError::internal(format!(
+                "recorder join task panicked: {err}"
+            ))),
         };
         shutdown_guard.disarm();
+        let exit_code = match recorder_result {
+            Ok(code) => code,
+            Err(err) => {
+                if let Some(guard) = native_session_upload {
+                    guard.stop().await;
+                }
+                if let Some(guard) = live_ahr_upload {
+                    let _ = guard.stop().await;
+                }
+                if let Some(guard) = cmdtrace_handle {
+                    guard.shutdown().await;
+                }
+                if let Some(mitm_handle) = mitm_proxy_handle {
+                    mitm_handle.shutdown().await;
+                }
+                self.release_session_workspace_state(&session_id, "recorder error").await;
+                return Err(err);
+            }
+        };
         info!(
             component = "in-vm-local-services",
             agent = %binary,
@@ -2889,19 +3856,17 @@ impl LocalServices for InVmLocalServices {
         if let Some(guard) = native_session_upload {
             guard.stop().await;
         }
+        let live_uploaded_ahr_records = if let Some(guard) = live_ahr_upload {
+            guard.stop().await
+        } else {
+            0
+        };
 
         // SC21 A2: signal the cmdtrace server to shut down and wait
         // briefly so any in-flight shim events land in the sidecar
         // AHR before we read it for the upload step.
-        if let Some((shutdown_tx, handle)) = cmdtrace_handle {
-            let _ = shutdown_tx.send(());
-            // Bounded wait so a hung handler doesn't pin the dispatcher
-            // task — sidecar AHR may be partially flushed but the main
-            // AHR upload still proceeds.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
-            if let Some(socket) = cmdtrace_socket_path.as_ref() {
-                let _ = std::fs::remove_file(socket);
-            }
+        if let Some(guard) = cmdtrace_handle {
+            guard.shutdown().await;
         }
 
         // SC21 A1 (closed by SC22): tear down the per-session MITM
@@ -2920,19 +3885,36 @@ impl LocalServices for InVmLocalServices {
         let upload_summary = if let (Some(url), Some(uploader)) =
             (self.server_url.as_ref(), live_uploader.as_ref())
         {
-            let last_seq =
-                match upload_ahr_to_host(uploader, &session_id, &ahr_path, &upload_seq).await {
-                    Ok(seq) => seq,
-                    Err(err) => {
-                        warn!(
-                            component = "in-vm-local-services",
-                            session_id = %session_id,
-                            error = %err,
-                            "SC8: AHR upload preparation failed"
-                        );
-                        upload_seq.load(Ordering::SeqCst)
-                    }
-                };
+            let last_seq = match upload_ahr_to_host_from_index(
+                uploader,
+                &session_id,
+                &ahr_path,
+                &upload_seq,
+                live_uploaded_ahr_records,
+            )
+            .await
+            {
+                Ok(progress) => {
+                    info!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        live_uploaded_ahr_records,
+                        final_uploaded_ahr_records = progress.uploaded_records,
+                        total_ahr_records = progress.total_records,
+                        "SC8: completed final AHR upload sweep"
+                    );
+                    upload_seq.load(Ordering::SeqCst)
+                }
+                Err(err) => {
+                    warn!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        error = %err,
+                        "SC8: AHR upload preparation failed"
+                    );
+                    upload_seq.load(Ordering::SeqCst)
+                }
+            };
             // SC21 A2: also upload the cmdtrace sidecar AHR
             // (best-effort — missing sidecar is fine on images that don't ship
             // the shim).
@@ -3035,15 +4017,7 @@ impl LocalServices for InVmLocalServices {
         // (releases the per-session branch). We keep the workspace
         // through the upload window so the SC21 branch-read RPCs
         // still resolve; only the post-upload cleanup releases it.
-        if let Some(session) = self.agentfs_sessions.write().await.remove(&session_id) {
-            debug!(
-                component = "in-vm-local-services",
-                session_id = %session_id,
-                cleanup_token = %session.workspace.cleanup_token,
-                "SC31: releasing AgentFS branch handle for session"
-            );
-            drop(session);
-        }
+        self.release_session_workspace_state(&session_id, "agent exit").await;
 
         Ok(AgentExitPayload {
             exit_code,
@@ -3228,6 +4202,10 @@ struct IntentToAddIndex {
 impl IntentToAddIndex {
     async fn prepare(cwd: &Path) -> Result<Self, String> {
         let index_path = git_index_path(cwd).await?;
+        if git_inspection_drops_privileges() {
+            return Self::prepare_for_dropped_git_user(cwd, &index_path).await;
+        }
+
         let file = tempfile::Builder::new()
             .prefix("index.ah-in-vm-diff.")
             .tempfile()
@@ -3283,16 +4261,59 @@ impl IntentToAddIndex {
         .await
     }
 
+    async fn prepare_for_dropped_git_user(cwd: &Path, index_path: &Path) -> Result<Self, String> {
+        let (scratch, path, path_string) = Self::new_directory_index_scratch()?;
+        match copy_git_index_for_dropped_user(index_path, &path) {
+            Ok(()) => Self::finish_prepare(cwd, scratch, path_string).await,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                let env = [("GIT_INDEX_FILE", path_string.as_str())];
+                let out = run_git_workspace_output_with_env(
+                    cwd,
+                    &["read-tree", "HEAD"],
+                    "git read-tree HEAD",
+                    &env,
+                )
+                .await?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "`git read-tree HEAD` failed (status={:?}): {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Self::finish_prepare(cwd, scratch, path_string).await
+            }
+            Err(err) => Err(format!(
+                "failed to copy git index '{}' to '{}': {err}",
+                index_path.display(),
+                path.display()
+            )),
+        }
+    }
+
     fn new_seed_index_scratch() -> Result<(IntentToAddIndexScratch, String), String> {
+        let (scratch, _path, path_string) = Self::new_directory_index_scratch()?;
+        Ok((scratch, path_string))
+    }
+
+    fn new_directory_index_scratch() -> Result<(IntentToAddIndexScratch, PathBuf, String), String> {
         let dir = tempfile::Builder::new()
             .prefix("ah-in-vm-diff-index.")
             .tempdir()
             .map_err(|err| format!("create temp git diff index directory: {err}"))?;
-        if git_inspection_drops_privileges() {
-            allow_dropped_git_user_to_create_index(dir.path())?;
-        }
-        let path_string = dir.path().join("index").to_string_lossy().to_string();
-        Ok((IntentToAddIndexScratch::Dir { _dir: dir }, path_string))
+        allow_dropped_git_user_to_create_index(dir.path())?;
+        let path = dir.path().join("index");
+        let path_string = path.to_string_lossy().to_string();
+        Ok((
+            IntentToAddIndexScratch::Dir { _dir: dir },
+            path,
+            path_string,
+        ))
     }
 
     async fn finish_prepare(
@@ -3324,6 +4345,27 @@ impl IntentToAddIndex {
 
 fn git_inspection_drops_privileges() -> bool {
     should_drop_to_agent().is_some()
+}
+
+fn copy_git_index_for_dropped_user(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::copy(source, destination)?;
+    allow_dropped_git_user_to_read_index(destination)
+}
+
+fn allow_dropped_git_user_to_read_index(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(path, permissions)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn allow_dropped_git_user_to_create_index(path: &Path) -> Result<(), String> {
@@ -3569,6 +4611,14 @@ impl MitmProxyHandle {
     }
 }
 
+impl Drop for MitmProxyHandle {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+        self.tracker.close();
+        let _ = std::fs::remove_dir_all(&self.ca_dir);
+    }
+}
+
 /// SC21 A1 (closed by SC22): spawn a per-session `TlsMitmProxy` bound
 /// to `listen_addr` and return the env vars the recorder should
 /// inject into the agent's spawn environment + a handle that tears
@@ -3743,11 +4793,38 @@ impl SnapshotTrigger for AgentFsSnapshotTrigger {
 fn spawn_cmdtrace_server(
     socket_path: PathBuf,
     sidecar_ahr_path: PathBuf,
-) -> Option<(
-    tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<()>,
-)> {
+) -> Option<CommandTraceServerGuard> {
     spawn_cmdtrace_server_with_trigger(socket_path, sidecar_ahr_path, None)
+}
+
+struct CommandTraceServerGuard {
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    socket_path: PathBuf,
+}
+
+impl CommandTraceServerGuard {
+    async fn shutdown(mut self) {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for CommandTraceServerGuard {
+    fn drop(&mut self) {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
 }
 
 /// SC31: variant of `spawn_cmdtrace_server` that fires
@@ -3758,10 +4835,7 @@ fn spawn_cmdtrace_server_with_trigger(
     socket_path: PathBuf,
     sidecar_ahr_path: PathBuf,
     trigger: Option<Arc<dyn SnapshotTrigger>>,
-) -> Option<(
-    tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<()>,
-)> {
+) -> Option<CommandTraceServerGuard> {
     use ah_recorder::format::{
         EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_TERMINAL_COMMAND, RecAgentEvent, Record,
     };
@@ -3795,6 +4869,7 @@ fn spawn_cmdtrace_server_with_trigger(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let socket_for_log = socket_path.clone();
+    let socket_for_cleanup = socket_path.clone();
     let writer_for_finalize = writer.clone();
     let handler_writer = writer;
     // Per-shim event-index counter for the AHR `event_idx` field.
@@ -3885,7 +4960,11 @@ fn spawn_cmdtrace_server_with_trigger(
         };
     });
 
-    Some((shutdown_tx, handle))
+    Some(CommandTraceServerGuard {
+        shutdown_tx: Some(shutdown_tx),
+        handle: Some(handle),
+        socket_path: socket_for_cleanup,
+    })
 }
 
 /// Normalize a file path accepted by the in-VM file service.
@@ -4012,20 +5091,44 @@ fn open_regular_file_no_follow(
     workspace: &Path,
     relative_path: &Path,
 ) -> std::io::Result<fs::File> {
+    reject_symlinks_in_workspace_path(workspace, relative_path)?;
     fs::OpenOptions::new().read(true).open(workspace.join(relative_path))
+}
+
+const SYMLINK_TRAVERSAL_ERROR_MESSAGE: &str = "in-VM workspace file path traverses a symlink";
+
+#[cfg(any(not(unix), test))]
+fn reject_symlinks_in_workspace_path(
+    workspace: &Path,
+    relative_path: &Path,
+) -> std::io::Result<()> {
+    let mut current = workspace.to_path_buf();
+    for component in relative_path.components() {
+        let Component::Normal(part) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "in-VM workspace file path must be relative",
+            ));
+        };
+        current.push(part);
+        let metadata = std::fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() {
+            return Err(std::io::Error::other(SYMLINK_TRAVERSAL_ERROR_MESSAGE));
+        }
+    }
+    Ok(())
 }
 
 fn is_symlink_follow_error(err: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(libc::ELOOP)
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return true;
+        }
     }
 
-    #[cfg(not(unix))]
-    {
-        let _ = err;
-        false
-    }
+    err.kind() == std::io::ErrorKind::Other
+        && err.to_string().contains(SYMLINK_TRAVERSAL_ERROR_MESSAGE)
 }
 
 #[cfg(not(unix))]
@@ -4487,6 +5590,67 @@ mod tests {
         path
     }
 
+    #[derive(Default)]
+    struct RecordingAhrSink {
+        frames: StdMutex<Vec<(String, u64, usize)>>,
+    }
+
+    impl AhrFrameEnqueuer for RecordingAhrSink {
+        fn enqueue_frame(&self, session_id: &str, frame: EncodedFrame) {
+            self.frames.lock().unwrap().push((
+                session_id.to_string(),
+                frame.seq,
+                frame.record_bytes.len(),
+            ));
+        }
+    }
+
+    #[test]
+    fn final_ahr_upload_skips_records_already_sent_by_live_tailer() {
+        let log_path = create_test_log("final_ahr_upload_skips_live_prefix");
+        let sink = RecordingAhrSink::default();
+        let upload_seq = AtomicU64::new(7);
+        let records = vec![
+            Record::Resize(ah_recorder::format::RecResize::new(1, 120, 40)),
+            Record::Data(ah_recorder::format::RecData::new(2, 0, b"live".to_vec())),
+            Record::Data(ah_recorder::format::RecData::new(3, 4, b"final".to_vec())),
+        ];
+
+        let progress =
+            enqueue_ahr_records_to_sink(&sink, "vm-session-live", records, &upload_seq, 2);
+
+        assert_eq!(
+            progress,
+            AhrUploadProgress {
+                total_records: 3,
+                uploaded_records: 1,
+                last_seq: 8,
+            },
+            "final sweep should report only records beyond the live-uploaded prefix; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            upload_seq.load(Ordering::SeqCst),
+            8,
+            "final sweep should allocate exactly one new sequence; log={}",
+            log_path.display()
+        );
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(
+            frames.len(),
+            1,
+            "only the unuploaded tail record should be enqueued; log={}",
+            log_path.display()
+        );
+        assert_eq!(frames[0].0, "vm-session-live");
+        assert_eq!(frames[0].1, 8);
+        assert!(
+            frames[0].2 > 0,
+            "encoded AHR frame must not be empty; log={}",
+            log_path.display()
+        );
+    }
+
     /// SC8: the recorder pipeline is too heavy to spin up in a fast
     /// unit test (it allocates a PTY, opens a brotli AHR writer, and
     /// expects a real agent binary on PATH). The previous SC7 unit
@@ -4513,6 +5677,383 @@ mod tests {
             !root.to_string_lossy().contains(".agent-harbor/agents"),
             "in-VM direct launches must watch the HOME the agent actually writes"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_session_events_command_wraps_reader_as_agent() {
+        let _log = create_test_log("native-session-events-drop-privs-command");
+        let session_root = Path::new("/home/agent/.claude/projects");
+        let home = PathBuf::from("/home/agent");
+        let (program, args) = native_session_events_command_parts(
+            AgentSoftware::Claude,
+            session_root,
+            true,
+            Some(&AgentPrivilegeWrapper::SudoDrop {
+                user: "agent".to_string(),
+                home: home.clone(),
+            }),
+        );
+
+        assert_eq!(program, locate_sudo_binary().display().to_string());
+        assert!(
+            args.starts_with(&["-n".to_string(), "-E".to_string(), "--".to_string()]),
+            "native reader should use the non-interactive sudo bridge: {args:?}"
+        );
+        assert!(
+            args.windows(6).any(|window| window
+                == [
+                    "server",
+                    "drop-privs-exec",
+                    "--user",
+                    "agent",
+                    "--home",
+                    home.to_str().expect("utf8 home"),
+                ]),
+            "native reader should drop to the agent account before touching private transcripts: {args:?}"
+        );
+
+        let child_separator =
+            args.iter().rposition(|arg| arg == "--").expect("drop-privs child separator");
+        assert_eq!(
+            &args[child_separator + 1..],
+            &[
+                locate_ah_binary().display().to_string(),
+                "server".to_string(),
+                "native-session-events".to_string(),
+                "--agent".to_string(),
+                "claude".to_string(),
+                "--session-root".to_string(),
+                "/home/agent/.claude/projects".to_string(),
+                "--follow".to_string(),
+            ],
+            "native session helper command should parse as the agent user"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_session_upload_guard_drop_aborts_worker_task_and_signals_stop() {
+        let log_path =
+            create_test_log("native_session_upload_guard_drop_aborts_worker_task_and_signals_stop");
+
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_task = stop.clone();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _notify = NotifyOnDrop(Some(dropped_tx));
+            while !stop_for_task.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let guard = NativeSessionUploadGuard {
+            stop: stop.clone(),
+            handle: Some(handle),
+        };
+        drop(guard);
+
+        assert!(
+            stop.load(Ordering::SeqCst),
+            "dropping the guard must signal the native uploader to stop; log={}",
+            log_path.display()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "dropping the guard did not abort the native uploader task; log={}",
+                    log_path.display()
+                )
+            })
+            .expect("native uploader task should be dropped after abort");
+    }
+
+    #[tokio::test]
+    async fn live_ahr_upload_guard_drop_aborts_worker_task_and_signals_stop() {
+        let log_path =
+            create_test_log("live_ahr_upload_guard_drop_aborts_worker_task_and_signals_stop");
+
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_task = stop.clone();
+        let uploaded_records = Arc::new(AtomicU64::new(0));
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _notify = NotifyOnDrop(Some(dropped_tx));
+            while !stop_for_task.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let guard = LiveAhrUploadGuard {
+            stop: stop.clone(),
+            uploaded_records,
+            handle: Some(handle),
+        };
+        drop(guard);
+
+        assert!(
+            stop.load(Ordering::SeqCst),
+            "dropping the live AHR guard must signal the uploader to stop; log={}",
+            log_path.display()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "dropping the live AHR guard did not abort its task; log={}",
+                    log_path.display()
+                )
+            })
+            .expect("live AHR uploader task should be dropped after abort");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn native_session_events_child_kill_on_drop_kills_os_process() {
+        let log_path = create_test_log("native_session_events_child_kill_on_drop_kills_os_process");
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; sleep 30"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "failed to spawn kill_on_drop probe child; log={}: {err}",
+                    log_path.display()
+                )
+            });
+        let pid = child.id().expect("spawned child should have pid") as libc::pid_t;
+
+        drop(child);
+
+        for _ in 0..20 {
+            let mut status = 0;
+            let wait_result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if wait_result == pid || wait_result == -1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        panic!(
+            "kill_on_drop(true) did not terminate and reap child pid {pid}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_session_root_waits_past_slow_first_agent_write() {
+        let log_path = create_test_log("native_session_root_waits_past_slow_first_agent_write");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let session_root = workspace.path().join(".claude").join("projects");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_wait = stop.clone();
+        let root_for_wait = session_root.clone();
+
+        let wait = tokio::spawn(async move {
+            wait_for_native_session_root(
+                "slow-native-session",
+                AgentSoftware::Claude,
+                &root_for_wait,
+                &stop_for_wait,
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        std::fs::create_dir_all(&session_root).unwrap_or_else(|err| {
+            panic!(
+                "failed to create delayed native session root {}; log={}: {err}",
+                session_root.display(),
+                log_path.display()
+            )
+        });
+        tokio::time::advance(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+                .await
+                .expect("native session root wait should finish; log captured at test path")
+                .expect("native session root wait task should not panic"),
+            "native session root wait must survive slow first agent writes; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_session_final_replay_uploads_existing_unseen_entries() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path =
+            create_test_log("native_session_final_replay_uploads_existing_unseen_entries");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let project_dir = workspace
+            .path()
+            .join(".claude")
+            .join("projects")
+            .join("-home-agent-agent-harbor");
+        std::fs::create_dir_all(&project_dir).unwrap_or_else(|err| {
+            panic!(
+                "failed to create Claude project dir {}; log={}: {err}",
+                project_dir.display(),
+                log_path.display()
+            )
+        });
+        let session_path = project_dir.join("session.jsonl");
+        let first = ah_agents::ClaudeSessionEntry::user_message(
+            "review the session".to_string(),
+            "claude-session".to_string(),
+            "/home/agent/agent-harbor".to_string(),
+            "1.0.0".to_string(),
+            None,
+            None,
+        );
+        let second = ah_agents::ClaudeSessionEntry::assistant_message(
+            "confirmed issue".to_string(),
+            "claude-session".to_string(),
+            "/home/agent/agent-harbor".to_string(),
+            "1.0.0".to_string(),
+            None,
+            Some(first.uuid.clone()),
+            Some("claude-test".to_string()),
+        );
+        let first_line = serde_json::to_string(&first).expect("serialize first Claude entry");
+        let second_line = serde_json::to_string(&second).expect("serialize second Claude entry");
+        let second_offset = first_line.len() as u64 + 1;
+        std::fs::write(&session_path, format!("{first_line}\n{second_line}\n")).unwrap_or_else(
+            |err| {
+                panic!(
+                    "failed to write Claude JSONL {}; log={}: {err}",
+                    session_path.display(),
+                    log_path.display()
+                )
+            },
+        );
+
+        let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+        seen_events.lock().await.insert((session_path.clone(), 0));
+
+        let events = collect_unseen_native_session_file_events(
+            AgentSoftware::Claude,
+            &session_path,
+            seen_events,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!("final replay should collect JSONL entries; log={log_path:?}: {err}")
+        });
+
+        assert_eq!(
+            events.len(),
+            1,
+            "final replay should skip already-seen offsets and recover the unseen line; log={}",
+            log_path.display()
+        );
+        assert_eq!(events[0].file_offset, second_offset);
+        match &events[0].entry_type {
+            SessionEntryType::AgentMessage { content, .. } => {
+                assert_eq!(content, "confirmed issue");
+            }
+            other => panic!(
+                "expected replayed assistant message, got {other:?}; log={}",
+                log_path.display()
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn native_session_event_snapshot_lines_include_path_and_event() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path =
+            create_test_log("native_session_event_snapshot_lines_include_path_and_event");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let project_dir = workspace
+            .path()
+            .join(".claude")
+            .join("projects")
+            .join("-home-agent-agent-harbor");
+        std::fs::create_dir_all(&project_dir).unwrap_or_else(|err| {
+            panic!(
+                "failed to create Claude project dir {}; log={}: {err}",
+                project_dir.display(),
+                log_path.display()
+            )
+        });
+        let session_path = project_dir.join("session.jsonl");
+        let entry = ah_agents::ClaudeSessionEntry::assistant_message(
+            "native helper event".to_string(),
+            "claude-session".to_string(),
+            "/home/agent/agent-harbor".to_string(),
+            "1.0.0".to_string(),
+            None,
+            None,
+            Some("claude-test".to_string()),
+        );
+        std::fs::write(
+            &session_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&entry).expect("serialize entry")
+            ),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to write Claude JSONL {}; log={}: {err}",
+                session_path.display(),
+                log_path.display()
+            )
+        });
+
+        let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+        let lines = collect_native_session_event_lines_once(
+            AgentSoftware::Claude,
+            &workspace.path().join(".claude").join("projects"),
+            seen_events,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!("native helper snapshot should collect JSONL entries; log={log_path:?}: {err}")
+        });
+
+        assert_eq!(
+            lines.len(),
+            1,
+            "snapshot helper should emit one event line; log={}",
+            log_path.display()
+        );
+        assert_eq!(lines[0].path, session_path);
+        match &lines[0].event.entry_type {
+            SessionEntryType::AgentMessage { content, .. } => {
+                assert_eq!(content, "native helper event");
+            }
+            other => panic!(
+                "expected helper line to contain assistant message, got {other:?}; log={}",
+                log_path.display()
+            ),
+        }
     }
 
     #[test]
@@ -4666,6 +6207,93 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinks_in_workspace_path_blocks_leaf_symlink_on_portable_helper() {
+        let log_path =
+            create_test_log("reject_symlinks_in_workspace_path_blocks_leaf_symlink_on_portable");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.txt"), b"victim-secret\n")
+            .expect("write victim secret");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            workspace.path().join("evil.txt"),
+        )
+        .expect("create leaf symlink");
+
+        let err = reject_symlinks_in_workspace_path(workspace.path(), Path::new("evil.txt"))
+            .expect_err("portable helper must reject a workspace symlink leaf");
+
+        assert!(
+            is_symlink_follow_error(&err),
+            "portable symlink rejection must classify as a symlink-follow error; log={}: {err}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinks_in_workspace_path_blocks_intermediate_symlink_on_portable_helper() {
+        let log_path = create_test_log(
+            "reject_symlinks_in_workspace_path_blocks_intermediate_symlink_on_portable",
+        );
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(outside.path().join("hidden")).expect("create hidden dir");
+        std::fs::write(outside.path().join("hidden/secret.txt"), b"victim-secret\n")
+            .expect("write victim secret");
+        std::os::unix::fs::symlink(
+            outside.path().join("hidden"),
+            workspace.path().join("inner"),
+        )
+        .expect("create intermediate symlink");
+
+        let err =
+            reject_symlinks_in_workspace_path(workspace.path(), Path::new("inner/secret.txt"))
+                .expect_err("portable helper must reject an intermediate workspace symlink");
+
+        assert!(
+            is_symlink_follow_error(&err),
+            "intermediate symlink rejection must classify as a symlink-follow error; log={}: {err}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn reject_symlinks_in_workspace_path_accepts_plain_relative_file_for_portable_helper() {
+        let log_path =
+            create_test_log("reject_symlinks_in_workspace_path_accepts_plain_relative_file");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(workspace.path().join("src")).expect("create src");
+        std::fs::write(workspace.path().join("src/lib.rs"), b"// hello\n")
+            .expect("write target file");
+
+        reject_symlinks_in_workspace_path(workspace.path(), Path::new("src/lib.rs"))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "regular relative path must be accepted; log={}: {err}",
+                    log_path.display()
+                )
+            });
+    }
+
+    #[test]
+    fn reject_symlinks_in_workspace_path_rejects_traversal_components_on_portable_helper() {
+        let log_path =
+            create_test_log("reject_symlinks_in_workspace_path_rejects_traversal_components");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let err = reject_symlinks_in_workspace_path(workspace.path(), Path::new("../escape.txt"))
+            .expect_err("path with .. component must be rejected");
+
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "traversal components must fail validation; log={}",
+            log_path.display()
+        );
+    }
+
     #[test]
     fn nix_develop_wrapper_uses_project_shell_for_flake_workspace() {
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -4723,6 +6351,41 @@ mod tests {
                 "-c".to_string(),
                 "echo ready".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn native_session_agent_detection_sees_agent_inside_cached_devshell_prompt_wrapper() {
+        let _log = create_test_log(
+            "native_session_agent_detection_sees_agent_inside_cached_devshell_prompt_wrapper",
+        );
+        let prompt_file = PathBuf::from("/home/agent/.claude/agent-harbor-prompts/test.prompt");
+        let (program, args) = wrap_agent_command_with_prompt_stdin(
+            "claude".to_string(),
+            vec![
+                "--print".to_string(),
+                "--permission-mode".to_string(),
+                "bypassPermissions".to_string(),
+            ],
+            &prompt_file,
+        );
+        let (program, args) = maybe_wrap_agent_command_in_nix_develop(
+            Some(Path::new("/home/agent/agent-harbor")),
+            program,
+            args,
+            |key| match key {
+                "AH_AGENT_NIX_DEVELOP" => Some("always".to_string()),
+                _ => None,
+            },
+            None,
+            Some("/usr/local/bin/ah-agent-devshell-exec".to_string()),
+        );
+
+        assert_eq!(program, "/usr/local/bin/ah-agent-devshell-exec");
+        assert_eq!(
+            agent_software_from_launch_shape(&program, &args),
+            Some(AgentSoftware::Claude),
+            "native AHR upload must still recognize Claude after stdin and devshell wrappers"
         );
     }
 
@@ -5569,6 +7232,51 @@ diff --git a/y b/y
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn dropped_git_user_copied_index_is_readable_in_non_listable_scratch_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _log = create_test_log("git-diff-dropped-user-copied-index-mode");
+        let source_dir = tempfile::tempdir().expect("create source dir");
+        let source = source_dir.path().join("index");
+        std::fs::write(&source, b"DIRC test index").expect("write source index");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))
+            .expect("make source index private");
+
+        let scratch = tempfile::Builder::new()
+            .prefix("ah-in-vm-diff-index-test.")
+            .tempdir()
+            .expect("create scratch dir");
+        allow_dropped_git_user_to_create_index(scratch.path())
+            .expect("make scratch dir usable by dropped git user");
+        let destination = scratch.path().join("index");
+
+        copy_git_index_for_dropped_user(&source, &destination)
+            .expect("copy index for dropped git user");
+
+        assert_eq!(
+            std::fs::read(&destination).expect("read copied index"),
+            b"DIRC test index"
+        );
+        let dir_mode = std::fs::metadata(scratch.path())
+            .expect("stat scratch dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o733,
+            "scratch dir should remain writable/traversable but non-listable"
+        );
+        let file_mode =
+            std::fs::metadata(&destination).expect("stat copied index").permissions().mode()
+                & 0o777;
+        assert_eq!(
+            file_mode, 0o644,
+            "dropped git user needs to read the copied index before writing index.lock"
+        );
+    }
+
     #[tokio::test]
     async fn get_session_diff_reports_git_failure_instead_of_empty_payload() {
         let _log = create_test_log("get-session-diff-git-failure");
@@ -6068,7 +7776,7 @@ diff --git a/y b/y
         let tmp = tempfile::tempdir().expect("tempdir");
         let socket = tmp.path().join("cmdtrace.sock");
         let ahr = tmp.path().join("cmdtrace.ahr");
-        let (shutdown_tx, handle) =
+        let guard =
             super::spawn_cmdtrace_server(socket.clone(), ahr.clone()).expect("spawn server");
 
         // Give the listener a moment to bind. The server's accept loop
@@ -6097,8 +7805,7 @@ diff --git a/y b/y
 
         // Trigger graceful shutdown + wait for the task to drop its
         // writer Arc.
-        let _ = shutdown_tx.send(());
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        guard.shutdown().await;
 
         // The sidecar AHR must exist and contain one `AgentEvent` with
         // tag = EVENT_TAG_FILE_MODIFICATION.
@@ -6130,6 +7837,37 @@ diff --git a/y b/y
                 "payload should mention bytes_written; got {payload_str}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_trace_guard_drop_aborts_server_and_removes_socket() {
+        let log_path = create_test_log("command_trace_guard_drop_aborts_server_and_removes_socket");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("cmdtrace.sock");
+        let ahr = tmp.path().join("cmdtrace.ahr");
+        let guard = super::spawn_cmdtrace_server(socket.clone(), ahr).expect("spawn server");
+
+        for _ in 0..20 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            socket.exists(),
+            "command-trace socket should exist before guard drop; log={}",
+            log_path.display()
+        );
+
+        drop(guard);
+
+        assert!(
+            !socket.exists(),
+            "dropping command-trace guard must remove socket {}; log={}",
+            socket.display(),
+            log_path.display()
+        );
     }
 
     /// SC21 A1 (closed by SC22): `spawn_session_mitm_proxy` binds the
@@ -6183,6 +7921,29 @@ diff --git a/y b/y
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mitm_proxy_handle_drop_removes_per_session_ca_dir() {
+        let tmp = tempfile::tempdir().expect("recordings dir");
+        let session_id = "spawn-mitm-drop-cleanup";
+        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let (_env, handle) = super::spawn_session_mitm_proxy(listen_addr, tmp.path(), session_id)
+            .await
+            .expect("proxy spawn must succeed when recordings dir is writable")
+            .expect("recordings dir is writable so we should get Some");
+
+        let ca_dir = tmp.path().join("mitm");
+        assert!(ca_dir.exists(), "CA dir should exist before handle drop");
+
+        drop(handle);
+
+        assert!(
+            !ca_dir.exists(),
+            "dropping MITM handle must remove CA dir {}; it still exists",
+            ca_dir.display()
+        );
+    }
+
     // =========================================================================
     // SC31: in-VM AgentFS provider wiring
     // =========================================================================
@@ -6194,8 +7955,8 @@ diff --git a/y b/y
     #[test]
     fn sc31_parse_agentfs_request_recognises_canonical_values() {
         let cases = [
-            ("auto", Some(AgentFsMode::Auto)),
-            ("agentfs", Some(AgentFsMode::Auto)),
+            ("auto", Some(AgentFsMode::Interpose)),
+            ("agentfs", Some(AgentFsMode::Interpose)),
             ("agentfs-fuse", Some(AgentFsMode::Fuse)),
             ("agentfs-interpose", Some(AgentFsMode::Interpose)),
             ("agentfs-fskit", Some(AgentFsMode::FSKit)),
@@ -6219,6 +7980,73 @@ diff --git a/y b/y
                 "raw='{raw}' should not be an AgentFS request"
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sc31_prepend_launch_path_value_deduplicates_preload_entries() {
+        let shim = Path::new("/usr/local/lib/libagentfs_interpose.so");
+        let merged = super::prepend_launch_path_value(
+            "LD_PRELOAD",
+            shim,
+            Some("/usr/local/lib/libtrace.so"),
+        );
+        assert_eq!(
+            merged,
+            "/usr/local/lib/libagentfs_interpose.so:/usr/local/lib/libtrace.so"
+        );
+        let deduped = super::prepend_launch_path_value("LD_PRELOAD", shim, Some(&merged));
+        assert_eq!(deduped, merged);
+    }
+
+    #[test]
+    fn sc31_upsert_launch_env_overwrites_existing_value() {
+        let mut env = vec![
+            ("AGENTFS_BRANCH_ID".to_string(), "old".to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ];
+        super::upsert_launch_env(&mut env, "AGENTFS_BRANCH_ID", "new".to_string());
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "AGENTFS_BRANCH_ID")
+                .map(|(_, value)| value.as_str()),
+            Some("new")
+        );
+        assert_eq!(env.len(), 2);
+    }
+
+    #[test]
+    fn agent_git_identity_env_sets_defaults_without_overriding_launch_env() {
+        let mut env = vec![(
+            "GIT_AUTHOR_NAME".to_string(),
+            "Project Specific Agent".to_string(),
+        )];
+        super::ensure_agent_git_identity_env(&mut env);
+
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "GIT_AUTHOR_NAME")
+                .map(|(_, value)| value.as_str()),
+            Some("Project Specific Agent")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "GIT_AUTHOR_EMAIL")
+                .map(|(_, value)| value.as_str()),
+            Some("agent@agent-harbor.local")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "GIT_COMMITTER_NAME")
+                .map(|(_, value)| value.as_str()),
+            Some("Agent Harbor Agent")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "GIT_COMMITTER_EMAIL")
+                .map(|(_, value)| value.as_str()),
+            Some("agent@agent-harbor.local")
+        );
     }
 
     /// SC31 + SC21-D3: when an AgentFS session is registered under a
@@ -6263,6 +8091,47 @@ diff --git a/y b/y
         assert_eq!(fallback, PathBuf::from("/tmp/this-is-the-fallback"));
     }
 
+    /// SC31 + SC9: successful and failed `execute_agent` exits must reap
+    /// both pieces of per-session state. Keeping `session_workdirs` after the
+    /// AgentFS handle is dropped leaves stale file/diff state in a long-lived
+    /// in-VM daemon.
+    #[tokio::test]
+    async fn sc31_release_session_workspace_state_removes_agentfs_and_workdir() {
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-cleanup-state";
+        let overlay_path = PathBuf::from("/tmp/agentfs-branch-cleanup/overlay");
+        let session = InVmAgentFsSession {
+            provider: Arc::new(AgentFsProvider::new()),
+            workspace: PreparedWorkspace {
+                exec_path: overlay_path.clone(),
+                working_copy: WorkingCopyMode::CowOverlay,
+                provider: SnapshotProviderKind::AgentFs,
+                cleanup_token: "cleanup-token".to_string(),
+            },
+        };
+        services.agentfs_sessions.write().await.insert(session_id.to_string(), session);
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), overlay_path);
+
+        services.release_session_workspace_state(session_id, "unit test").await;
+
+        assert!(
+            services.agentfs_sessions.read().await.get(session_id).is_none(),
+            "AgentFS branch handle must be removed"
+        );
+        assert!(
+            services.session_workdirs.read().await.get(session_id).is_none(),
+            "session workdir registration must be removed with the branch handle"
+        );
+
+        services
+            .release_session_workspace_state(session_id, "unit test idempotency")
+            .await;
+    }
+
     /// SC31: drive a `FileWrite` event through the cmdtrace server
     /// with a `SnapshotTrigger` attached and assert the trigger was
     /// invoked exactly once (in addition to the existing sidecar AHR
@@ -6301,7 +8170,7 @@ diff --git a/y b/y
             last_path: last_path.clone(),
             last_bytes: last_bytes.clone(),
         });
-        let (shutdown_tx, handle) =
+        let guard =
             super::spawn_cmdtrace_server_with_trigger(socket.clone(), ahr.clone(), Some(trigger))
                 .expect("spawn server");
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -6322,8 +8191,7 @@ diff --git a/y b/y
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         drop(stream);
 
-        let _ = shutdown_tx.send(());
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        guard.shutdown().await;
 
         assert_eq!(
             count.load(Ordering::Relaxed),

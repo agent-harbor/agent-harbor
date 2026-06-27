@@ -2455,28 +2455,30 @@ function usableOffscreenPaintFrame(
     return { ok: false, reason: `invalid native image size ${size.width}x${size.height}` };
   }
   const bitmap = image.getBitmap();
-  if (bitmap.length >= 8 && !bitmapHasPixelVariation(bitmap)) {
+  if (bitmap.length === 0) {
+    return { ok: false, reason: 'empty native image bitmap' };
+  }
+  if (bitmap.length >= 8 && !bitmapHasVisiblePixelVariation(bitmap)) {
     return { ok: false, reason: 'single-color paint frame' };
   }
   return { ok: true };
 }
 
-function bitmapHasPixelVariation(bitmap: Buffer): boolean {
+function bitmapHasVisiblePixelVariation(bitmap: Buffer): boolean {
   const bytesPerPixel = 4;
   const pixels = Math.floor(bitmap.length / bytesPerPixel);
   if (pixels < 2) {
     return true;
   }
 
-  const first = [bitmap[0], bitmap[1], bitmap[2], bitmap[3]];
+  const first = [bitmap[0], bitmap[1], bitmap[2]];
   const step = Math.max(1, Math.floor(pixels / 4096));
   for (let pixel = 1; pixel < pixels; pixel += step) {
     const offset = pixel * bytesPerPixel;
     if (
       bitmap[offset] !== first[0] ||
       bitmap[offset + 1] !== first[1] ||
-      bitmap[offset + 2] !== first[2] ||
-      bitmap[offset + 3] !== first[3]
+      bitmap[offset + 2] !== first[2]
     ) {
       return true;
     }
@@ -2486,8 +2488,7 @@ function bitmapHasPixelVariation(bitmap: Buffer): boolean {
     return (
       bitmap[offset] !== first[0] ||
       bitmap[offset + 1] !== first[1] ||
-      bitmap[offset + 2] !== first[2] ||
-      bitmap[offset + 3] !== first[3]
+      bitmap[offset + 2] !== first[2]
     );
   }
   return false;

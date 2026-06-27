@@ -23,6 +23,50 @@ ah_project_can_sudo() {
   command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1
 }
 
+ah_project_find_agentfs_interpose_shim() {
+  local source_root="${1:-}"
+  local candidate
+
+  if [[ -n "${AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH:-}" && -f "$AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH" ]]; then
+    printf '%s\n' "$AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH"
+    return 0
+  fi
+
+  for candidate in \
+    "$source_root"/target/debug/libagentfs_interpose_shim.so \
+    "$source_root"/target/debug/deps/libagentfs_interpose_shim*.so \
+    "$source_root"/target/release/libagentfs_interpose_shim.so \
+    "$source_root"/target/release/deps/libagentfs_interpose_shim*.so \
+    /tmp/ah-vm-build/libagentfs_interpose_shim.so \
+    /tmp/ah-vm-build/libagentfs_interpose_shim*.so; do
+    if [[ -f "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+ah_project_install_agentfs_interpose_shim() {
+  local source_root="${1:-}"
+  local shim
+
+  if ! shim="$(ah_project_find_agentfs_interpose_shim "$source_root")"; then
+    echo "WARN: host-built AgentFS interpose shim missing; keeping base-image shim state" >&2
+    return 0
+  fi
+  if ! ah_project_can_sudo; then
+    echo "WARN: passwordless sudo unavailable; cannot install AgentFS interpose shim from $shim" >&2
+    return 0
+  fi
+
+  echo ">>> installing AgentFS interpose shim from $shim" >&2
+  sudo -n install -d -m 0755 /usr/local/lib
+  sudo -n install -m 0644 "$shim" /usr/local/lib/libagentfs_interpose_shim.so
+  echo "    agentfs shim: /usr/local/lib/libagentfs_interpose_shim.so" >&2
+}
+
 ah_project_effective_uid() {
   printf '%s' "${AH_PROJECT_EFFECTIVE_UID_FOR_TEST:-$(id -u)}"
 }
@@ -92,8 +136,10 @@ ah_project_should_sudo_nix() {
   return 1
 }
 
-ah_project_run_nix() {
-  local nix_config="${NIX_CONFIG:-experimental-features = nix-command flakes}"
+ah_project_run_nix_once() {
+  local nix_config="$1"
+  shift
+
   if [[ "$(ah_project_effective_uid)" == "0" ]]; then
     env "NIX_CONFIG=$nix_config" nix "$@"
   elif ah_project_should_sudo_nix; then
@@ -109,6 +155,86 @@ ah_project_run_nix() {
   else
     env "NIX_CONFIG=$nix_config" nix "$@"
   fi
+}
+
+ah_project_nix_retry_attempts() {
+  local attempts="${AH_PROJECT_NIX_RETRY_ATTEMPTS:-3}"
+  case "$attempts" in
+  "" | *[!0-9]*)
+    ah_project_fail "invalid AH_PROJECT_NIX_RETRY_ATTEMPTS='$attempts'"
+    return 2
+    ;;
+  esac
+  if [[ "$attempts" -lt 1 ]]; then
+    attempts=1
+  fi
+  printf '%s\n' "$attempts"
+}
+
+ah_project_nix_retry_delay_seconds() {
+  local delay="${AH_PROJECT_NIX_RETRY_DELAY_SECONDS:-5}"
+  case "$delay" in
+  "" | *[!0-9]*)
+    ah_project_fail "invalid AH_PROJECT_NIX_RETRY_DELAY_SECONDS='$delay'"
+    return 2
+    ;;
+  esac
+  printf '%s\n' "$delay"
+}
+
+ah_project_nix_failure_is_retryable() {
+  local stdout_log="$1"
+  local stderr_log="$2"
+  local combined_log
+  combined_log="$(mktemp)"
+  cat "$stdout_log" "$stderr_log" >"$combined_log" 2>/dev/null || true
+
+  local retryable=1
+  if grep -Eqi \
+    "unable to download 'https://(github\\.com|codeload\\.github\\.com)/[^']+/archive/[^']+': HTTP error 400|HTTP error (408|409|425|429|5[0-9][0-9])|Temporary failure in name resolution|Could not resolve host|Connection reset by peer|Connection timed out|TLS connection|SSL connect|network is unreachable" \
+    "$combined_log"; then
+    retryable=0
+  fi
+
+  rm -f "$combined_log"
+  return "$retryable"
+}
+
+ah_project_run_nix() {
+  local nix_config="${NIX_CONFIG:-experimental-features = nix-command flakes}"
+  local attempts delay attempt status stdout_log stderr_log
+  attempts="$(ah_project_nix_retry_attempts)" || return "$?"
+  delay="$(ah_project_nix_retry_delay_seconds)" || return "$?"
+  stdout_log="$(mktemp)"
+  stderr_log="$(mktemp)"
+  attempt=1
+
+  while true; do
+    : >"$stdout_log"
+    : >"$stderr_log"
+    if ah_project_run_nix_once "$nix_config" "$@" >"$stdout_log" 2>"$stderr_log"; then
+      cat "$stdout_log"
+      cat "$stderr_log" >&2
+      rm -f "$stdout_log" "$stderr_log"
+      return 0
+    fi
+
+    status=$?
+    if [[ "$attempt" -ge "$attempts" ]] ||
+      ! ah_project_nix_failure_is_retryable "$stdout_log" "$stderr_log"; then
+      cat "$stdout_log"
+      cat "$stderr_log" >&2
+      rm -f "$stdout_log" "$stderr_log"
+      return "$status"
+    fi
+
+    echo "WARN: nix command failed with a transient fetch error (attempt $attempt/$attempts); retrying in ${delay}s" >&2
+    tail -20 "$stderr_log" >&2 || true
+    if [[ "$delay" -gt 0 ]]; then
+      sleep "$delay"
+    fi
+    attempt=$((attempt + 1))
+  done
 }
 
 ah_project_develop_ref() {

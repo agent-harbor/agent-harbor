@@ -121,7 +121,7 @@ fi
 
 # Phase 2: enrollment-agent as PID-1 (under tini). This is the
 # long-lived process the host-side server polls via QUIC.
-exec /usr/local/bin/ah server enrollment-agent
+exec /usr/local/bin/ah server enrollment-agent --idle-shutdown never
 SHIM
 
   # Wire ENTRYPOINT so a `docker commit` snapshot uses it. The
@@ -159,7 +159,7 @@ Requires=ah-bootstrap.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never
 Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin
 Environment=AH_AGENT_NIX_DEVELOP=$RUNTIME_NIX_DEVELOP
 UNIT

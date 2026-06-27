@@ -16,8 +16,8 @@ describe('buildTaskDetailsRouteBreadcrumbLabels', () => {
 
     expect(labels.map(label => label.label)).toEqual([
       'agent-harbor',
-      'session-a210f158-5512-49d7-913a-1c815b451eff',
-      'Task a210f158-5512-49d7-913a-1c815b451eff',
+      'session-a210f158-551...5b451eff',
+      'Task a210f158-551...5b451eff',
     ]);
     expect(labels[0]?.label).not.toBe('workspace');
   });
@@ -37,6 +37,20 @@ describe('buildTaskDetailsRouteBreadcrumbLabels', () => {
         taskId: 'session-1',
         workspaceName: '',
       }).map(label => label.label),
-    ).toEqual(['Unknown', 'session-session-1', 'Task session-1']);
+    ).toEqual(['Unknown', 'session-1', 'Task session-1']);
+  });
+
+  it('compacts long VM session identifiers without duplicating the session prefix', () => {
+    const labels = buildTaskDetailsRouteBreadcrumbLabels({
+      taskId:
+        'vm-session-ah-linux-nixos-24.11-agent-harbor-startingpoint-ce783cc5d-dirty-4d94b09c7efd-ecdbce7f-6a66-4bef-8337-37e317a13d41',
+      workspaceName: 'agent-harbor',
+    });
+
+    expect(labels.map(label => label.label)).toEqual([
+      'agent-harbor',
+      'vm-session-a...17a13d41',
+      'Task vm-session-a...17a13d41',
+    ]);
   });
 });

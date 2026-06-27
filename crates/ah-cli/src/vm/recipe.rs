@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use ah_vm::VmOrchestrator;
 use ah_vm_recipe::{
-    BaseKind, BuildOptions, HostFileCacheKeyMode, Recipe, RecipeDriver, Stage, StageEnv,
-    StageHostFile,
+    BaseKind, BuildOptions, BuildVmCleanupWatchdogCommand, HostFileCacheKeyMode, Recipe,
+    RecipeDriver, Stage, StageEnv, StageHostFile,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -403,6 +403,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
 
     let work_dir = vm_recipe_work_dir("build");
     let _ = std::fs::create_dir_all(&work_dir);
+    let cleanup_watchdog = vm_recipe_cleanup_watchdog_command(orch.id());
     let driver = RecipeDriver::new(orch, work_dir);
 
     let opts = BuildOptions {
@@ -411,6 +412,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         keep_on_failure: args.keep_on_failure,
         tag_override: args.tag.clone(),
         verbose: false,
+        cleanup_watchdog,
     };
 
     let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
@@ -465,6 +467,38 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         }
     }
     Ok(out)
+}
+
+fn vm_recipe_cleanup_watchdog_command(
+    orchestrator_id: &str,
+) -> Option<BuildVmCleanupWatchdogCommand> {
+    if orchestrator_id == "mock" {
+        return None;
+    }
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(
+                orchestrator_id,
+                error = %error,
+                "recipe VM cleanup watchdog disabled because the ah executable could not be resolved"
+            );
+            return None;
+        }
+    };
+    Some(BuildVmCleanupWatchdogCommand {
+        executable,
+        args_before_vm_id: vec![
+            OsString::from("vm"),
+            OsString::from("--orchestrator"),
+            OsString::from(orchestrator_id),
+            OsString::from("cleanup-watchdog"),
+        ],
+        args_after_vm_id: vec![
+            OsString::from("--parent-pid"),
+            OsString::from(std::process::id().to_string()),
+        ],
+    })
 }
 
 /// Implementation of `ah vm rebuild`.
@@ -1335,6 +1369,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         .into_bytes();
     let work_dir = vm_recipe_work_dir("starting-point");
     let _ = std::fs::create_dir_all(&work_dir);
+    let cleanup_watchdog = vm_recipe_cleanup_watchdog_command(orch.id());
     let driver = RecipeDriver::new(orch, work_dir);
     let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
     let sp_outcome = driver.build(
@@ -1347,6 +1382,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             keep_on_failure: false,
             tag_override: Some(tag_suffix.clone()),
             verbose: false,
+            cleanup_watchdog,
         },
         &ah_digest,
     )?;

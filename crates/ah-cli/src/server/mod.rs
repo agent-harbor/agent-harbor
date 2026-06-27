@@ -101,6 +101,14 @@ pub enum ServerCommands {
     #[cfg(unix)]
     #[command(name = "drop-privs-exec", hide = true)]
     DropPrivsExec(drop_privs_exec::DropPrivsExecArgs),
+    /// SC8 — Internal helper: read agent-native session files as the
+    /// agent user and stream parsed session events as JSON lines on
+    /// stdout. Invoked by the in-VM enrollment daemon through
+    /// `drop-privs-exec` so private `0600` agent transcripts stay
+    /// private to the agent account while the daemon remains the only
+    /// process that uploads AHR frames to the host.
+    #[command(name = "native-session-events", hide = true)]
+    NativeSessionEvents(in_vm_local_services::NativeSessionEventsArgs),
     /// SC22 C2 — Install the unified Agent Harbor server as a macOS
     /// LaunchAgent (per-user) or LaunchDaemon (system-wide). Copies
     /// `com.agent-harbor.server.plist` into the matching launchd
@@ -118,6 +126,7 @@ impl ServerArgs {
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
+            Some(ServerCommands::NativeSessionEvents(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:

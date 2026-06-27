@@ -11,36 +11,45 @@ import { useBreadcrumbs } from '../../contexts/BreadcrumbContext.jsx';
 export const Breadcrumbs = () => {
   const { breadcrumbs } = useBreadcrumbs();
 
+  const crumbClass = (isLast: boolean) => `
+    block min-w-0 truncate transition-colors
+    ${isLast ? 'max-w-[18rem]' : 'max-w-[10rem]'}
+  `;
+
   return (
-    <div class="flex flex-1 justify-center">
+    <div class="flex min-w-0 flex-1 justify-center px-3">
       <Show when={breadcrumbs().length > 0}>
-        <nav class="flex items-center space-x-1 text-xs text-muted" aria-label="Breadcrumb">
+        <nav
+          class="flex min-w-0 max-w-full items-center space-x-1 overflow-hidden text-xs text-muted"
+          aria-label="Breadcrumb"
+        >
           <For each={breadcrumbs()}>
             {(crumb, index) => (
               <>
-                {index() > 0 && <span class="mx-1 text-muted">/</span>}
+                {index() > 0 && <span class="mx-1 flex-shrink-0 text-muted">/</span>}
                 {crumb.href ? (
                   <A
                     href={crumb.href}
-                    class={`
-                      transition-colors
-                      hover:text-brand hover:underline
-                    `}
+                    title={crumb.label}
+                    class={`${crumbClass(index() === breadcrumbs().length - 1)} hover:text-brand hover:underline`}
                   >
                     {crumb.label}
                   </A>
                 ) : crumb.onClick ? (
                   <button
                     onClick={crumb.onClick}
-                    class={`
-                      transition-colors
-                      hover:text-brand hover:underline
-                    `}
+                    title={crumb.label}
+                    class={`${crumbClass(index() === breadcrumbs().length - 1)} hover:text-brand hover:underline`}
                   >
                     {crumb.label}
                   </button>
                 ) : (
-                  <span class="font-medium text-primary">{crumb.label}</span>
+                  <span
+                    title={crumb.label}
+                    class={`${crumbClass(index() === breadcrumbs().length - 1)} font-medium text-primary`}
+                  >
+                    {crumb.label}
+                  </span>
                 )}
               </>
             )}

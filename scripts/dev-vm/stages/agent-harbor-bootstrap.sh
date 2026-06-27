@@ -86,6 +86,7 @@ if [[ -x "$HOST_AH" ]]; then
     sudo codesign --remove-signature /usr/local/bin/ah 2>/dev/null || true
     sudo codesign --force --sign - /usr/local/bin/ah
   fi
+  hash -r 2>/dev/null || true
   AH_BIN="/usr/local/bin/ah"
   ah --version >&2
 else

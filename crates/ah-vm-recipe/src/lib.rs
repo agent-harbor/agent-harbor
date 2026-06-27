@@ -28,7 +28,10 @@ pub mod schema;
 
 pub use cache::{CacheInputs, CacheKey, ImageCache, compute_cache_key};
 pub use docker::{DockerBuildOptions, DockerBuildOutcome, build_devcontainer_image};
-pub use driver::{BuildOptions, BuildOutcome, MockOrchestrator, RecipeDriver, StageOutcome};
+pub use driver::{
+    BuildOptions, BuildOutcome, BuildVmCleanupWatchdogCommand, MockOrchestrator, RecipeDriver,
+    StageOutcome,
+};
 pub use expr::{Context as ExprContext, Expr};
 pub use schema::{
     BaseKind, BaseRef, HostFileCacheKeyMode, Output, Recipe, RecipeError, RecipeMeta, Retention,

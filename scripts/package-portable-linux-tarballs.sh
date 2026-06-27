@@ -4,9 +4,10 @@
 #
 # Package the portable and musl-static Linux CLI binaries into distributable
 # tarballs. Expects the Nix build result symlinks to already exist in the CWD
-# (result-agentfs-fuse-portable, result-ah-portable, result-ah-fs-snapshots-daemon-portable,
-# result-ah-musl), i.e. run after the corresponding `just build-*portable*` /
-# `just build-musl-ah` targets.
+# (result-agentfs-fuse-portable, result-agentfs-daemon-portable,
+# result-agentfs-interpose-shim-portable, result-ah-portable,
+# result-ah-fs-snapshots-daemon-portable, result-ah-musl), i.e. run after the
+# corresponding `just build-*portable*` / `just build-musl-ah` targets.
 #
 # Usage: package-portable-linux-tarballs.sh <version> [arch]
 #   version  Release version (no leading "v"), e.g. 0.4.0
@@ -24,14 +25,17 @@ echo "==> Portable tarball (${portable_dir})"
 # runs, and a stale tarball dir would let `cp -r ah-lib share/ah-lib` succeed by
 # accident (the `share/` parent must already exist) — masking missing setup.
 rm -rf "${portable_dir}"
-mkdir -p "${portable_dir}/bin" "${portable_dir}/share"
+mkdir -p "${portable_dir}/bin" "${portable_dir}/lib" "${portable_dir}/share"
 cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${portable_dir}/bin/"
+cp -L result-agentfs-daemon-portable/bin/agentfs-daemon "${portable_dir}/bin/"
 cp -L result-ah-portable/bin/ah "${portable_dir}/bin/"
 cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${portable_dir}/bin/"
+cp -L result-agentfs-interpose-shim-portable/lib/libagentfs_interpose_shim.so "${portable_dir}/lib/"
 # M3: bundle the ah-lib standard library.
 cp -r ah-lib "${portable_dir}/share/ah-lib"
 echo "Binary types:"
 file "${portable_dir}/bin/"*
+file "${portable_dir}/lib/"*
 tar -czvf "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz" "${portable_dir}"
 ls -la "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz"
 tar -tvf "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz"

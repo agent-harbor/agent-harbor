@@ -100,6 +100,75 @@ const META_MOUNT_ROOT: &str = "agentfs.mount.root";
 const META_WORKSPACE_PATH: &str = "agentfs.workspace.path";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const ENV_INTERPOSE_PRELOADED: &str = "AGENTFS_INTERPOSE_PRELOADED";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const AGENTFS_INTERPOSE_CLEANUP_PREFIX: &str = "agentfs:interpose:";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn interpose_cleanup_token_for_branch(branch_id: &str) -> String {
+    format!("{AGENTFS_INTERPOSE_CLEANUP_PREFIX}{branch_id}")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn branch_id_from_interpose_cleanup_token(token: &str) -> Option<&str> {
+    token.strip_prefix(AGENTFS_INTERPOSE_CLEANUP_PREFIX).or_else(|| {
+        if token.len() == 16 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Some(token)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cleanup_interpose_branch_from_env(branch_id: &str) -> Result<()> {
+    let socket = std::env::var_os("AGENTFS_INTERPOSE_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            Error::provider(
+                "AGENTFS_INTERPOSE_SOCKET is required to clean an AgentFS interpose branch \
+                 from a fresh process",
+            )
+        })?;
+
+    runtime::close_interpose_session_at_socket(&socket, branch_id)
+        .map_err(|err| Error::provider(format!("AgentFS interpose cleanup via daemon: {err}")))
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod interpose_cleanup_token_tests {
+    use super::*;
+
+    #[test]
+    fn interpose_cleanup_token_round_trips_branch_id() {
+        let branch_id = "0123456789abcdef";
+        let token = interpose_cleanup_token_for_branch(branch_id);
+
+        assert_eq!(token, "agentfs:interpose:0123456789abcdef");
+        assert_eq!(
+            branch_id_from_interpose_cleanup_token(&token),
+            Some(branch_id)
+        );
+    }
+
+    #[test]
+    fn interpose_cleanup_accepts_raw_daemon_branch_id() {
+        let branch_id = "fedcba9876543210";
+
+        assert_eq!(
+            branch_id_from_interpose_cleanup_token(branch_id),
+            Some(branch_id)
+        );
+    }
+
+    #[test]
+    fn interpose_cleanup_rejects_process_local_legacy_tokens() {
+        assert_eq!(
+            branch_id_from_interpose_cleanup_token("ah_1234_5678_1"),
+            None
+        );
+    }
+}
 
 /// Best-effort in-sandbox interpose snapshot path.
 ///
@@ -2083,6 +2152,8 @@ impl FsSnapshotProvider for AgentFsProvider {
                         self.cleanup_fskit_session(fskit_session)?
                     }
                 }
+            } else if let Some(branch_id) = branch_id_from_interpose_cleanup_token(token) {
+                cleanup_interpose_branch_from_env(branch_id)?;
             }
 
             Ok(())
@@ -2346,7 +2417,7 @@ impl AgentFsProvider {
         // not during workspace preparation. The interposition mechanism will
         // handle binding based on environment variables and daemon state.
 
-        let cleanup_token = generate_unique_id();
+        let cleanup_token = interpose_cleanup_token_for_branch(&branch.id);
         let session = AgentFsSession {
             harness: harness.clone(),
             cleanup_token: cleanup_token.clone(),
@@ -4597,6 +4668,20 @@ mod runtime {
         pub fn source_repo(&self) -> &Path {
             &self.inner.source_repo
         }
+    }
+
+    pub fn close_interpose_session_at_socket(socket_path: &Path, branch_id: &str) -> Result<()> {
+        let client_config =
+            ClientConfig::builder("ah-fs-snapshots-provider", env!("CARGO_PKG_VERSION"))
+                .feature("control-plane-only")
+                .build()
+                .context("failed to construct AgentFS client configuration")?;
+        let mut client = AgentFsClient::connect(socket_path, &client_config)
+            .with_context(|| format!("connect to AgentFS daemon at {}", socket_path.display()))?;
+        client
+            .close_session(branch_id)
+            .with_context(|| format!("close AgentFS branch session {branch_id}"))?;
+        Ok(())
     }
 
     /// Serialize AgentFS harness usage across the entire test process.

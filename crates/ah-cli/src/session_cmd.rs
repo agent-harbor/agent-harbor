@@ -12,8 +12,8 @@ use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
     ListSessionFilesResponse, ListSessionFsSnapshotsQuery, Session, SessionBranchFromMomentRequest,
     SessionBranchRequest, SessionDiffResponse, SessionFileDiffQuery, SessionFileDiffResponse,
-    SessionPromptRequest, SessionRecordingQuery, SessionSeekRequest, SessionSummarizeRequest,
-    SessionTimelineResponse,
+    SessionPromptRequest, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest,
+    SessionSummarizeRequest, SessionTimelineResponse,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -24,6 +24,7 @@ use crate::rest_cli::{
     RawDocument, RestTarget, RestTargetArgs, encode_path_segment_path, print_json,
     print_json_value, write_stdout, write_stdout_line,
 };
+use crate::session_file_cmd::export_ahr_to_native_session_file;
 
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
 const DEFAULT_SESSION_LIST_PER_PAGE: u32 = 50;
@@ -317,6 +318,9 @@ pub struct SessionRecordingArgs {
     pub start_time: Option<f64>,
     #[arg(long = "end-time")]
     pub end_time: Option<f64>,
+    /// Write the JSON recording document to this path.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -655,7 +659,25 @@ pub async fn handle_session_command(
                     }),
                 )
                 .await?;
-            if json {
+            if let Some(output) = &args.output {
+                let bytes = write_session_recording_output(output, &response)?;
+                if json {
+                    print_json_value(serde_json::json!({
+                        "format": response.format,
+                        "events": response.events.len(),
+                        "moments": response.moments.len(),
+                        "output": output.display().to_string(),
+                        "outputBytes": bytes,
+                    }))
+                } else {
+                    write_stdout_line(format!(
+                        "wrote {} ({} events, {} bytes)",
+                        output.display(),
+                        response.events.len(),
+                        bytes
+                    ))
+                }
+            } else if json {
                 print_json(&response)
             } else {
                 write_stdout_line(format!("{} events", response.events.len()))
@@ -670,10 +692,23 @@ pub async fn handle_session_command(
             if let Some(output) = &args.output {
                 tracing::info!("Output: {}", output.display());
             }
-            bail!(
-                "AHR-to-native session export is not implemented yet. Use `ah session-file inspect-ahr {}` to inspect this AHR recording, or `ah session-file convert` for native-to-native session file conversion.",
-                args.ahr_file.display()
-            );
+            let result = export_ahr_to_native_session_file(
+                &args.ahr_file,
+                &args.format,
+                args.output.as_deref(),
+            )
+            .await?;
+            if json {
+                print_json(&result)
+            } else {
+                write_stdout_line(format!(
+                    "{} -> {} ({}, {} bytes)",
+                    result.input.display(),
+                    result.output.display(),
+                    result.to.as_str(),
+                    result.output_bytes
+                ))
+            }
         }
         SessionCommands::Import(args) => {
             tracing::info!("Importing {}", args.session_file.display());
@@ -1035,6 +1070,23 @@ fn read_prompt(message: Option<String>, message_file: Option<&PathBuf>) -> Resul
         bail!("prompt cannot be empty");
     }
     Ok(prompt)
+}
+
+fn write_session_recording_output(
+    output: &PathBuf,
+    response: &SessionRecordingResponse,
+) -> Result<u64> {
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(response).context("failed to serialize recording")?;
+    bytes.push(b'\n');
+    std::fs::write(output, &bytes)
+        .with_context(|| format!("failed to write {}", output.display()))?;
+    Ok(bytes.len() as u64)
 }
 
 fn session_list_filters(args: &SessionListArgs) -> FilterQuery {

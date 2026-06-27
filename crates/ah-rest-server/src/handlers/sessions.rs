@@ -387,6 +387,33 @@ fn default_session_agent() -> AgentChoice {
     }
 }
 
+fn validate_create_session_acp_launch_command(
+    request: &CreateSessionRequest,
+    deployment_mode: DeploymentMode,
+) -> ServerResult<()> {
+    let Some(agent) = request.agent.as_ref() else {
+        return Ok(());
+    };
+
+    if agent.acp_stdio_launch_command.is_some()
+        && matches!(deployment_mode, DeploymentMode::MultiTenant)
+    {
+        tracing::warn!("Rejected tenant-supplied ACP stdio launch command in multi-tenant mode");
+        return Err(ServerError::BadRequest(
+            "Tenant-supplied ACP stdio launch commands are not allowed in multi-tenant mode"
+                .to_string(),
+        ));
+    }
+
+    if agent.agent.software == AgentSoftware::Acp && agent.acp_stdio_launch_command.is_none() {
+        return Err(ServerError::BadRequest(
+            "Direct REST sessions using the Acp agent require acp_stdio_launch_command".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 struct LegacySessionMetadataPayload {
     agent: Option<AgentChoice>,
@@ -1192,6 +1219,7 @@ pub async fn create_session(
             "Prompt cannot be empty".to_string(),
         ));
     }
+    validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
 
     // Use workspace path from the request
     let workspace_path = request.workspace_path.clone();
@@ -3815,20 +3843,44 @@ fn open_regular_file_no_follow(
     workspace: &FsPath,
     relative_path: &FsPath,
 ) -> std::io::Result<fs::File> {
+    reject_symlinks_in_workspace_path(workspace, relative_path)?;
     fs::OpenOptions::new().read(true).open(workspace.join(relative_path))
+}
+
+const SYMLINK_TRAVERSAL_ERROR_MESSAGE: &str = "workspace file path traverses a symlink";
+
+#[cfg(any(not(unix), test))]
+fn reject_symlinks_in_workspace_path(
+    workspace: &FsPath,
+    relative_path: &FsPath,
+) -> std::io::Result<()> {
+    let mut current = workspace.to_path_buf();
+    for component in relative_path.components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "workspace file path must be relative",
+            ));
+        };
+        current.push(part);
+        let metadata = std::fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() {
+            return Err(std::io::Error::other(SYMLINK_TRAVERSAL_ERROR_MESSAGE));
+        }
+    }
+    Ok(())
 }
 
 fn is_symlink_follow_error(err: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(libc::ELOOP)
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return true;
+        }
     }
 
-    #[cfg(not(unix))]
-    {
-        let _ = err;
-        false
-    }
+    err.kind() == std::io::ErrorKind::Other
+        && err.to_string().contains(SYMLINK_TRAVERSAL_ERROR_MESSAGE)
 }
 
 fn run_git(workspace: &FsPath, args: &[&str]) -> ServerResult<String> {
@@ -4030,7 +4082,14 @@ pub async fn delete_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let was_terminal = matches!(
+        internal_session.session.status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    );
 
     // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
@@ -4045,6 +4104,16 @@ pub async fn delete_session(
     }
 
     teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
+
+    if !was_terminal {
+        let event = SessionEvent::status(
+            SessionStatus::Cancelled,
+            chrono::Utc::now().timestamp_millis() as u64,
+        );
+        if let Err(e) = state.session_store.add_session_event(&session_id, event).await {
+            maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+        }
+    }
 
     // Delete from database. The session-store write IS the OLTP control write;
     // an outage here is exactly the §4 case the safety path covers.
@@ -4093,19 +4162,22 @@ async fn teardown_active_vm_session_for_lifecycle(
     session_id: &str,
     reason: &str,
 ) -> ServerResult<()> {
-    match crate::handlers::vm_sessions::teardown_active_vm_session_launch(state, session_id, reason)
-        .await
+    let tore_down = match crate::handlers::vm_sessions::teardown_active_vm_session_launch(
+        state, session_id, reason,
+    )
+    .await
     {
-        Ok(true) => {
-            tracing::info!(session_id, reason, "tore down active VM session launch");
-            Ok(())
-        }
-        Ok(false) => Ok(()),
+        Ok(tore_down) => tore_down,
         Err(detail) => {
             warn!(session_id, reason, error = %detail, "active VM session teardown failed");
-            Err(ServerError::Internal(detail))
+            return Err(ServerError::Internal(detail));
         }
+    };
+    if tore_down {
+        tracing::info!(session_id, reason, "tore down active VM session launch");
     }
+
+    Ok(())
 }
 
 /// Map an [`anyhow::Error`] to `true` when it (or a source in its chain) is a
@@ -4423,6 +4495,101 @@ mod session_logs_tests {
     fn log_failure_hint(path: &FsPath) -> String {
         let size = fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
         format!("test log: {} ({size} bytes)", path.display())
+    }
+
+    fn create_session_request_with_agent(agent: Option<AgentChoice>) -> CreateSessionRequest {
+        CreateSessionRequest {
+            task_id: None,
+            prompt: "validate direct ACP session request".to_string(),
+            role: None,
+            workspace_path: Some("/tmp/ah-rest-acp-validation".to_string()),
+            sandbox: None,
+            secret_shielding: None,
+            agent,
+            output: None,
+            task_executor: None,
+            labels: HashMap::new(),
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+            parent_session_ids: Vec::new(),
+            continues_from: None,
+        }
+    }
+
+    fn acp_agent_choice(acp_stdio_launch_command: Option<AcpLaunchCommand>) -> AgentChoice {
+        AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Acp,
+                version: "latest".to_string(),
+            },
+            model: "default".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("sleep-acp".to_string()),
+            acp_stdio_launch_command,
+        }
+    }
+
+    #[test]
+    fn direct_acp_session_requires_launch_command() {
+        let log = write_test_log(
+            "direct-acp-session-requires-launch-command",
+            "verifies REST Acp sessions fail fast when no ACP stdio command is provided\n",
+        );
+        let request = create_session_request_with_agent(Some(acp_agent_choice(None)));
+
+        let err = validate_create_session_acp_launch_command(&request, DeploymentMode::SingleUser)
+            .expect_err("direct Acp sessions without launch command must be rejected");
+
+        assert!(
+            matches!(err, ServerError::BadRequest(ref message) if message.contains("acp_stdio_launch_command")),
+            "unexpected validation error: {err:?}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn direct_acp_session_allows_launch_command_in_single_user_mode() {
+        let log = write_test_log(
+            "direct-acp-session-allows-launch-command-single-user",
+            "verifies local REST Acp sessions may carry a typed ACP stdio command\n",
+        );
+        let request =
+            create_session_request_with_agent(Some(acp_agent_choice(Some(AcpLaunchCommand {
+                binary: PathBuf::from("/bin/sleep"),
+                args: vec!["300".to_string()],
+            }))));
+
+        validate_create_session_acp_launch_command(&request, DeploymentMode::SingleUser)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "single-user Acp sessions with a launch command should be allowed: {err:?}; {}",
+                    log_failure_hint(&log)
+                )
+            });
+    }
+
+    #[test]
+    fn direct_session_rejects_tenant_supplied_acp_launch_command() {
+        let log = write_test_log(
+            "direct-session-rejects-tenant-acp-launch-command",
+            "verifies multi-tenant REST sessions cannot supply host process commands\n",
+        );
+        let request =
+            create_session_request_with_agent(Some(acp_agent_choice(Some(AcpLaunchCommand {
+                binary: PathBuf::from("/bin/sleep"),
+                args: vec!["300".to_string()],
+            }))));
+
+        let err = validate_create_session_acp_launch_command(&request, DeploymentMode::MultiTenant)
+            .expect_err("multi-tenant requests must not provide host launch commands");
+
+        assert!(
+            matches!(err, ServerError::BadRequest(ref message) if message.contains("not allowed in multi-tenant mode")),
+            "unexpected validation error: {err:?}; {}",
+            log_failure_hint(&log)
+        );
     }
 
     #[test]
@@ -4745,6 +4912,60 @@ mod session_logs_tests {
         assert_eq!(session.agent.model, "gpt-5.4-mini");
         assert_eq!(session.workspace.mount_path, "/tmp/live-review-workspace");
         assert!(session.ended_at.is_some());
+    }
+
+    #[test]
+    fn legacy_recording_summary_treats_cancel_event_as_terminal() {
+        let log_path = write_test_log(
+            "legacy-recording-summary-cancel-event-terminal",
+            "verifies AHR running->cancelled replay reconstructs a terminal session\n",
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recordings_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+
+        registry
+            .write_event(
+                "legacy-cancelled",
+                &SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+                0,
+            )
+            .expect("write running");
+        registry
+            .write_event(
+                "legacy-cancelled",
+                &SessionEvent::status(SessionStatus::Cancelled, 1_700_000_002_000),
+                1,
+            )
+            .expect("write cancelled");
+        registry.flush_session("legacy-cancelled");
+
+        let summary = legacy_recording_summary(&recordings_dir, "legacy-cancelled")
+            .expect("summary from cancelled legacy recording");
+        std::fs::write(&log_path, format!("summary={summary:#?}\n")).expect("write diagnostic log");
+        assert_eq!(
+            summary.status,
+            Some(SessionStatus::Cancelled),
+            "DELETE/cancel must append a durable terminal status before the DB row disappears; log={}",
+            log_path.display()
+        );
+
+        let session = legacy_internal_session_from_summary(
+            &TenantContext::default(),
+            "legacy-cancelled",
+            summary,
+        )
+        .session;
+        assert_eq!(session.status, SessionStatus::Cancelled);
+        assert!(
+            session.ended_at.is_some(),
+            "cancelled recording-backed sessions must not be reconstructed as still running; log={}",
+            log_path.display()
+        );
     }
 
     #[test]
@@ -5400,6 +5621,16 @@ fn header_value(value: &str) -> Result<HeaderValue, ServerError> {
 mod tests {
     use super::*;
 
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ah-rest-sessions-{test_name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, format!("starting {test_name}\n"))
+            .expect("test log should be created");
+        path
+    }
+
     fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
         Session {
             id: id.to_string(),
@@ -5697,5 +5928,89 @@ mod tests {
             session_list_page_window(&per_page_too_large, 5),
             Err(ServerError::BadRequest(message)) if message.contains("perPage")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinks_in_workspace_path_blocks_leaf_symlink_escape() {
+        let log_path = create_test_log("reject_symlinks_in_workspace_path_blocks_leaf_symlink");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.txt"), b"victim-secret\n")
+            .expect("write victim secret");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            workspace.path().join("evil.txt"),
+        )
+        .expect("create leaf symlink");
+
+        let err = reject_symlinks_in_workspace_path(workspace.path(), FsPath::new("evil.txt"))
+            .expect_err("leaf symlink must be rejected by the portable helper");
+
+        assert!(
+            is_symlink_follow_error(&err),
+            "portable rejection must classify as a symlink-follow error; log={}: {err}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinks_in_workspace_path_blocks_intermediate_symlink_escape() {
+        let log_path =
+            create_test_log("reject_symlinks_in_workspace_path_blocks_intermediate_symlink");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(outside.path().join("hidden")).expect("create hidden dir");
+        std::fs::write(outside.path().join("hidden/secret.txt"), b"victim-secret\n")
+            .expect("write victim secret");
+        std::os::unix::fs::symlink(
+            outside.path().join("hidden"),
+            workspace.path().join("inner"),
+        )
+        .expect("create intermediate symlink");
+
+        let err =
+            reject_symlinks_in_workspace_path(workspace.path(), FsPath::new("inner/secret.txt"))
+                .expect_err("intermediate symlink must be rejected by the portable helper");
+
+        assert!(
+            is_symlink_follow_error(&err),
+            "intermediate symlink rejection must classify as a symlink-follow error; log={}: {err}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn reject_symlinks_in_workspace_path_allows_plain_relative_file() {
+        let log_path = create_test_log("reject_symlinks_in_workspace_path_plain_relative_file");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(workspace.path().join("src")).expect("create src");
+        std::fs::write(workspace.path().join("src/lib.rs"), b"// hello\n")
+            .expect("write target file");
+
+        reject_symlinks_in_workspace_path(workspace.path(), FsPath::new("src/lib.rs"))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "regular relative path must be accepted; log={}: {err}",
+                    log_path.display()
+                )
+            });
+    }
+
+    #[test]
+    fn reject_symlinks_in_workspace_path_rejects_traversal_components() {
+        let log_path =
+            create_test_log("reject_symlinks_in_workspace_path_rejects_traversal_components");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let err = reject_symlinks_in_workspace_path(workspace.path(), FsPath::new("../escape.txt"))
+            .expect_err("path with .. component must be rejected");
+
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "traversal components must fail validation; log={}",
+            log_path.display()
+        );
     }
 }

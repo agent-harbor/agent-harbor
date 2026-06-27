@@ -132,6 +132,7 @@ struct Harness {
     base_url: String,
     pull_client: Arc<StubPullClient>,
     presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+    router: Arc<StaticExecutorRouter>,
 }
 
 fn ephemeral_addr() -> SocketAddr {
@@ -180,7 +181,7 @@ async fn spawn_server_with_pull_client(
             pull_client_dyn,
         )
         .await;
-    state.executor_session_router = Some(router as Arc<dyn ExecutorSessionRouter>);
+    state.executor_session_router = Some(router.clone() as Arc<dyn ExecutorSessionRouter>);
 
     // Register the executor in the presence registry as Available.
     presence.register(executor_id, executor_id, Instant::now()).await;
@@ -209,6 +210,7 @@ async fn spawn_server_with_pull_client(
         base_url,
         pull_client,
         presence,
+        router,
     }
 }
 
@@ -428,6 +430,29 @@ async fn session_files_routes_to_executor_when_executor_resident() {
         calls,
         vec!["get_session_diff".to_string()],
         "GET /files should dispatch exactly one GetSessionDiff RPC"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_session_forgets_executor_route() {
+    let session_id = "sess-stop-forgets-route";
+    let executor_id = "exec-stop-forgets-route";
+    let diff = fixture_diff(session_id);
+    let harness = spawn_server(session_id, executor_id, diff).await;
+
+    assert!(
+        harness.router.route_session(session_id).await.is_some(),
+        "test setup must begin with a routed executor session"
+    );
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/stop", harness.base_url, session_id);
+    let response = client.post(&url).send().await.expect("send POST /stop");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert!(
+        harness.router.route_session(session_id).await.is_none(),
+        "stopping a routed executor session must reap the stale route"
     );
 }
 

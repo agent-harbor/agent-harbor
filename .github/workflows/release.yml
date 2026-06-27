@@ -246,6 +246,12 @@ jobs:
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
+      - name: Build portable agentfs-daemon binary
+        run: just build-portable-agentfs-daemon
+
+      - name: Build portable AgentFS interpose shim
+        run: just build-portable-agentfs-interpose-shim
+
       - name: Verify portable binaries
         run: |
           just verify-portable-agentfs-fuse
@@ -362,6 +368,12 @@ jobs:
 
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
+
+      - name: Build portable agentfs-daemon binary
+        run: just build-portable-agentfs-daemon
+
+      - name: Build portable AgentFS interpose shim
+        run: just build-portable-agentfs-interpose-shim
 
       - name: Verify portable binaries
         run: |

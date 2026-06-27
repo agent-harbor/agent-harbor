@@ -269,6 +269,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
             && script.contains("$override_root/agentfs-daemon.service.d")
             && script.contains("ExecStart=/usr/local/bin/agentfs-daemon")
+            && script.contains("ExecStartPre=/run/current-system/sw/bin/sh -c")
+            && script.contains("/run/current-system/sw/bin/rm -f /var/lib/agentfs-daemon/agentfs.sock")
             && script.contains("UMask=0007")
             && script.contains("agentfs_group=ah-enroll-client")
             && script.contains("-m 2750 /var/lib/agentfs-daemon")
@@ -283,11 +285,13 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share")
             && script.contains("Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state")
             && script.contains("Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache")
-            && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
+            && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never")
             && script.contains("Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin")
+            && script.contains("Environment=AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock")
             && script.contains("Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell")
             && script.contains("Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell")
             && script.contains("Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop")
+            && script.contains("hash -r 2>/dev/null || true")
             && script.contains("NoNewPrivileges=false")
             && script.contains("ProtectHome=tmpfs")
             && script.contains("ReadWritePaths=/home/agent")
@@ -300,6 +304,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("AmbientCapabilities=CAP_CHOWN")
             && script.contains("/etc/sudoers.d/ah-enroll-local-ah")
             && script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
+            && script.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES")
             && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge authorized and usable"
     );
@@ -452,13 +457,15 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
                 .contains("HOST_AH=\"${AH_HOST_AH_BINARY:-$SOURCE_ROOT/target/debug/ah}\"")
                 && bootstrap_script.contains("HOST_AH=/tmp/ah-vm-build/host-ah")
                 && bootstrap_script.contains("install -d -m 0755 /usr/local/bin")
-                && bootstrap_script.contains("install -m 0755 \"$HOST_AH\" /usr/local/bin/ah"),
-            "devcontainer bootstrap must install the host-built ah binary when present"
+                && bootstrap_script.contains("install -m 0755 \"$HOST_AH\" /usr/local/bin/ah")
+                && bootstrap_script.contains("hash -r 2>/dev/null || true"),
+            "devcontainer bootstrap must install the host-built ah binary when present and clear stale shell command resolution"
         );
         assert!(
             bootstrap_script.contains("/etc/sudoers.d/ah-enroll-local-ah")
                 && bootstrap_script.contains("/usr/local/bin/ah server drop-privs-exec *")
-                && bootstrap_script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
+                && bootstrap_script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
+                && bootstrap_script.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
             "devcontainer bootstrap must grant the narrow drop-privs bridge for the host-built ah binary"
         );
         assert!(
@@ -1385,6 +1392,104 @@ ah_project_run_nix develop path:. --command true
 }
 
 #[test]
+fn agent_harbor_project_common_retries_transient_github_archive_fetch_errors() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    let log_path = temp.path().join("invocations.log");
+    let count_path = temp.path().join("attempt-count");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+count=0
+if [[ -r "$AH_TEST_NIX_ATTEMPT_FILE" ]]; then
+  count="$(cat "$AH_TEST_NIX_ATTEMPT_FILE")"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$AH_TEST_NIX_ATTEMPT_FILE"
+printf 'attempt=%s args=%s\n' "$count" "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "$count" -eq 1 ]]; then
+  cat >&2 <<'ERR'
+error: unable to download 'https://github.com/oxalica/rust-overlay/archive/55660228072f38c64c4d2fd227944334dc3f4326.tar.gz': HTTP error 400
+
+       response body:
+
+       400: Invalid request
+ERR
+  exit 1
+fi
+printf 'nix-success\n'
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_run_nix develop path:.#vm-review --accept-flake-config --command true
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_TEST_NIX_ATTEMPT_FILE", &count_path)
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "2")
+        .env("AH_PROJECT_NIX_RETRY_DELAY_SECONDS", "0")
+        .output()
+        .expect("run helper with transient fake nix failure");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_retries_transient_github_archive_fetch_errors",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("nix-success"),
+        "helper must replay stdout from the successful retry; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("transient fetch error"),
+        "helper should explain why it retried; stderr={stderr:?}"
+    );
+
+    let log = fs::read_to_string(&log_path).expect("read fake nix log");
+    assert_eq!(
+        log.lines().filter(|line| line.starts_with("attempt=")).count(),
+        2,
+        "helper should retry the GitHub archive HTTP 400 once and then return success; log={log:?}"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_uses_sudo_for_root_owned_nix_state_without_daemon() {
     let repo = repo_root();
     let common_script = repo
@@ -2215,7 +2320,8 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             && nix_module.contains("drop-privs-exec *")
             && nix_module.contains("/usr/local/bin/ah server drop-privs-exec *")
             && nix_module.contains("NoNewPrivileges = false")
-            && nix_module.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
+            && nix_module.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
+            && nix_module.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
     assert!(
@@ -2282,12 +2388,40 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS VM base must use the split agentfs-daemon package and must not fall back \
          to the CLI package, which does not provide bin/agentfs-daemon"
     );
+    assert!(
+        nix_base.contains("pkgs.agentfs-interpose-shim"),
+        "NixOS VM base must install the AgentFS interpose shim package so in-VM \
+         AgentFS sessions can preload file-I/O interception without source-tree repair"
+    );
+    assert!(
+        nix_base.contains("--idle-shutdown never"),
+        "NixOS VM base must disable enrollment-daemon idle shutdown because the VM launcher \
+         owns session cleanup and long-running reviews must not lose their control stream"
+    );
+    assert!(
+        nix_base
+            .contains("systemd.services.ah-enrollment-daemon.environment.AGENTFS_INTERPOSE_SOCKET")
+            && nix_base.contains("config.services.agentfs-daemon.socketPath"),
+        "NixOS VM base must pass the AgentFS daemon socket into ah-enrollment-daemon so VM sessions can prepare AgentFS branches"
+    );
+    let packages_nix =
+        fs::read_to_string(repo.join("nix/packages.nix")).expect("read packages.nix");
+    assert!(
+        packages_nix.contains("agentfs-interpose-shim-portable")
+            && packages_nix.contains("agentfs-daemon-portable")
+            && packages_nix.contains("agentfs-interpose-shim-binary")
+            && packages_nix.contains("agentfs-daemon-binary"),
+        "Nix package outputs must expose both Nix-native and portable AgentFS daemon/shim \
+         artifacts for VM images, devcontainers, nFPM packages, and portable tarballs"
+    );
     let sc27_base_images =
         fs::read_to_string(repo.join("nix/sc27-base-images.nix")).expect("read SC27 image wiring");
     assert!(
-        sc27_base_images.contains("agentfs-daemon = self'.packages.agentfs-daemon;"),
-        "SC27 NixOS image overlay must provide the split agentfs-daemon package so the \
-         in-VM AgentFS systemd unit has an executable ExecStart"
+        sc27_base_images.contains("agentfs-daemon = self'.packages.agentfs-daemon;")
+            && sc27_base_images
+                .contains("agentfs-interpose-shim = self'.packages.agentfs-interpose-shim;"),
+        "SC27 NixOS image overlay must provide split AgentFS daemon and shim packages so \
+         in-VM AgentFS services have executable/control-plane and preload payloads"
     );
     let agentfs_module = fs::read_to_string(repo.join("nix/nixos-modules/agentfs-daemon.nix"))
         .expect("read AgentFS daemon module");
@@ -2310,10 +2444,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             && agentfs_module.contains(
                 "\"d /var/lib/agentfs-daemon                 2750 root ${cfg.socketGroup} -\""
             )
+            && agentfs_module.contains("ExecStartPre = [")
+            && agentfs_module.contains("-${pkgs.coreutils}/bin/rm -f ${cfg.socketPath}")
             && agentfs_module.contains("UMask = \"0007\""),
-        "AgentFS daemon NixOS service must create a group-reachable socket directory \
-         and cooperative umask so in-VM enrollment clients can connect without falling \
-         back to raw workspace execution"
+        "AgentFS daemon NixOS service must create and repair a group-reachable socket \
+         directory with a cooperative umask so in-VM enrollment clients can connect \
+         without falling back to raw workspace execution"
     );
     for env in [
         "\"HOME=/var/lib/ah/bootstrap\"",
@@ -2344,6 +2480,21 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS devcontainer sudoers must preserve the review devshell runtime env through the drop-privs bridge"
     );
     assert!(
+        sc28.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+        "NixOS devcontainer sudoers must preserve AgentFS interpose branch and preload env through the drop-privs bridge"
+    );
+    assert!(
+        sc28.contains("agentfsInterposeShimPackage")
+            && sc28.contains("agentfs-interpose-shim-binary"),
+        "NixOS devcontainer images must include the AgentFS interpose shim package so \
+         containerized sessions can preload AgentFS branches without host filesystem access"
+    );
+    assert!(
+        sc28.contains("exec ah server enrollment-agent --idle-shutdown never"),
+        "NixOS devcontainer entrypoint must disable enrollment-daemon idle shutdown so \
+         long-running remote reviews do not lose their ExecuteAgent control stream"
+    );
+    assert!(
         sc28.contains(
             "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"
         ) && sc28.contains("\"PATH=/usr/local/bin:/bin:/usr/bin\""),
@@ -2365,8 +2516,45 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
                 "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *"
             ) && text.contains(
                 "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"
-            ) && text.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
+            ) && text.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
+                && text.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
             "{dockerfile} must grant only the internal drop-privs helper to ah-enroll"
+        );
+    }
+
+    for dockerfile in [
+        "packaging/devcontainers/ubuntu-base/Dockerfile",
+        "packaging/devcontainers/nix-on-ubuntu-base/Dockerfile",
+    ] {
+        let text = fs::read_to_string(repo.join(dockerfile))
+            .unwrap_or_else(|error| panic!("read {dockerfile}: {error}"));
+        assert!(
+            text.contains("AH_AGENTFS_INTERPOSE_SHIM_PATH")
+                && text.contains("install-agentfs-interpose-shim.sh"),
+            "{dockerfile} must accept and install a build-time AgentFS interpose shim \
+             instead of requiring write access to the host source tree"
+        );
+    }
+    let project_common =
+        fs::read_to_string(repo.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"))
+            .expect("read shared project bootstrap helper");
+    assert!(
+        project_common.contains("ah_project_install_agentfs_interpose_shim")
+            && project_common.contains("AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH")
+            && project_common.contains("/usr/local/lib/libagentfs_interpose_shim.so"),
+        "shared VM/devcontainer project bootstrap must install a provided AgentFS interpose \
+         shim at the runtime path used by in-guest ah launches"
+    );
+    for bootstrap in [
+        "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh",
+        "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh",
+    ] {
+        let text = fs::read_to_string(repo.join(bootstrap))
+            .unwrap_or_else(|error| panic!("read {bootstrap}: {error}"));
+        assert!(
+            text.contains("ah_project_install_agentfs_interpose_shim \"$SOURCE_ROOT\""),
+            "{bootstrap} must install the AgentFS interpose shim before sessions prepare \
+             AgentFS branches"
         );
     }
 
@@ -2381,7 +2569,8 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *")
             && postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *")
-            && postinstall.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
+            && postinstall.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
+            && postinstall.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
         "Linux postinstall must install the same narrow drop-privs sudoers bridge"
     );
 
@@ -2389,6 +2578,13 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         repo.join("packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service"),
     )
     .expect("read Ubuntu enrollment-agent unit");
+    assert!(
+        unit.contains(
+            "ExecStart=/usr/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never"
+        ),
+        "Ubuntu session base image must disable enrollment-daemon idle shutdown; \
+         the VM/container launcher owns cleanup for these short-lived executors"
+    );
     assert!(
         unit.contains("SupplementaryGroups=ah-enroll-admin ah-enroll-client"),
         "Ubuntu enrollment-agent unit must start with admin/client supplementary groups"
@@ -2432,7 +2628,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             .expect("read devcontainer daemon install stage");
     assert!(
         devcontainer_stage.contains(
-            "ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon"
+            "ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never"
         ) && devcontainer_stage.contains("User=ah-enroll")
             && devcontainer_stage.contains("Group=ah-enroll")
             && devcontainer_stage
@@ -2440,6 +2636,18 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "devcontainer systemd fallback must run the enrollment daemon with the same \
          dedicated account and group memberships as packaged VM units"
     );
+    for entrypoint in [
+        "packaging/devcontainers/ubuntu-base/scripts/ah-container-entrypoint.sh",
+        "packaging/devcontainers/nix-on-ubuntu-base/scripts/ah-container-entrypoint.sh",
+    ] {
+        let text = fs::read_to_string(repo.join(entrypoint))
+            .unwrap_or_else(|error| panic!("read {entrypoint}: {error}"));
+        assert!(
+            text.contains("exec ah server enrollment-agent --idle-shutdown never"),
+            "{entrypoint} must disable enrollment-daemon idle shutdown for long-running \
+             devcontainer sessions"
+        );
+    }
     assert!(
         devcontainer_stage.contains("NoNewPrivileges=false")
             && devcontainer_stage.contains("RUNTIME_NIX_DEVELOP=\"${AH_AGENT_NIX_DEVELOP:-auto}\"")

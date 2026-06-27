@@ -132,8 +132,9 @@ UNIT
   sudo -n tee "$override_root/ah-enrollment-daemon.service.d/10-local-ah.conf" >/dev/null <<UNIT
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never
 Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin
+Environment=AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock
 Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell
 Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell
 Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop
@@ -154,7 +155,7 @@ UNIT
 
   sudo -n install -d -m 0755 /etc/sudoers.d
   {
-    echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+    echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
     echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'
   } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
   sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah
@@ -222,6 +223,7 @@ ah_linux_vm_install_agentfs_daemon_systemd_override() {
   sudo -n tee "$override_root/agentfs-daemon.service.d/10-local-agentfs-daemon.conf" >/dev/null <<'UNIT'
 [Service]
 ExecStart=
+ExecStartPre=/run/current-system/sw/bin/sh -c 'agentfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentfs_group" -m 2750 /var/lib/agentfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentfs-daemon/agentfs.sock'
 ExecStart=/usr/local/bin/agentfs-daemon /var/lib/agentfs-daemon/agentfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentfs-daemon/backstore
 UMask=0007
 UNIT
@@ -281,12 +283,14 @@ if [[ -x "$HOST_AH" ]]; then
   echo ">>> installing host build of ah from $HOST_AH (baked was: $BAKED_AH_VER)" >&2
   sudo -n install -d -m 0755 /usr/local/bin
   sudo -n install -m 0755 "$HOST_AH" /usr/local/bin/ah
+  hash -r 2>/dev/null || true
   echo "    ah:     $(command -v ah) (after host override)" >&2
   ah --version >&2
   ah_linux_vm_install_local_ah_systemd_overrides
 else
   echo "WARN: host-built ah missing; keeping base-image binary" >&2
 fi
+ah_project_install_agentfs_interpose_shim "$SOURCE_ROOT"
 ah_linux_vm_install_agentfs_daemon_systemd_override no-build
 
 if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then

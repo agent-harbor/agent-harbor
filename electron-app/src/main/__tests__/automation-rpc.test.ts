@@ -218,6 +218,13 @@ function solidPaintFrame(png: Buffer): MockPaintFrame {
   ]);
 }
 
+function alphaOnlyPaintFrame(png: Buffer): MockPaintFrame {
+  return paintFrame(png, [
+    [32, 32, 32, 0],
+    [32, 32, 32, 255],
+  ]);
+}
+
 function variedPaintFrame(png: Buffer): MockPaintFrame {
   return paintFrame(png, [
     [32, 32, 32, 255],
@@ -883,7 +890,7 @@ test.describe('modern browser automation path', () => {
     });
   });
 
-  test('sessionEvalScript skips empty and single-color offscreen paint frames', async () => {
+  test('sessionEvalScript skips unusable offscreen paint frames', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();
       const profilePath = testProfilePath('screenshot-profile-solid-frame');
@@ -891,7 +898,9 @@ test.describe('modern browser automation path', () => {
       const screenshotBytes = Buffer.from('varied-frame');
       state.paintFrameQueue.push(
         { png: Buffer.alloc(0), bitmap: Buffer.alloc(0), empty: true },
+        { png: solidBytes, bitmap: Buffer.alloc(0), empty: false },
         solidPaintFrame(solidBytes),
+        alphaOnlyPaintFrame(solidBytes),
         variedPaintFrame(screenshotBytes),
       );
 
@@ -940,7 +949,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.paintInvalidations).toBe(3);
+      expect(state.paintInvalidations).toBe(5);
       expect(state.capturePageCalls).toBe(0);
     });
   });

@@ -5,14 +5,13 @@
  * Task Details Page
  *
  * Displays a session's details including modified files, agent activity,
- * and file diffs. Integrates with SSE events via `useSessionDetails` for
- * live updates when a session is active, falling back to REST API diff
- * data for completed sessions.
+ * and file diffs. The connected timeline component owns activity SSE events,
+ * while this route subscribes only to modified-file SSE events needed by the
+ * files panel, falling back to REST API diff data for completed sessions.
  *
- * **M0.5 Integration**: The `useSessionDetails` hook orchestrates two
- * SSE-to-ViewModel adapters:
- * - `useActivityTimeline` -> powers the AgentActivity panel
- * - `useModifiedFiles` -> powers the ModifiedFiles panel and file diffs
+ * **M0.5 Integration**:
+ * - `ActivityTimeline` owns `useActivityTimeline` for the center panel.
+ * - `useModifiedFiles` powers the ModifiedFiles panel and file diffs.
  *
  * **M3 Integration**: Feedback badge and inline response panel. Pending
  * feedback is fetched via the REST client and shown as an amber badge in
@@ -51,7 +50,7 @@ import { useNavigate, useParams } from '@solidjs/router';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../../contexts/PlatformContext';
-import { apiClient } from '../../../lib/api.js';
+import { apiClient, ApiClientError } from '../../../lib/api.js';
 import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
@@ -75,10 +74,11 @@ import {
   TaskListItem,
   type TaskListItemProps,
 } from '../../../components/task-details/TaskListItem';
-import { useSessionDetails } from '../../../hooks/useSessionDetails';
+import { useModifiedFiles } from '../../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../../hooks/useManagerFollowup';
+import { fileInspectionEmptyState } from '../../../lib/session-inspection-errors';
 import { timelineMomentsToSessionEvents } from '../../../lib/session-timeline-events';
 import { useSudoApprovals } from '../../../hooks/useSudoApprovals';
 import { SudoApprovalCard } from '../../../components/task-details/cards/SudoApprovalCard';
@@ -97,10 +97,14 @@ import type {
   SnapshotDiffFileStat,
   SnapshotDiffResponse,
   SessionTimelineResponse,
+  TaskSessionsResponse,
 } from '../../../lib/api';
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
-import { resolveSelectedLeafSessionId } from '../../../viewmodel/task-details-session-resolution-vm';
+import {
+  buildStandaloneSessionDagFromSessionList,
+  resolveSelectedLeafSessionId,
+} from '../../../viewmodel/task-details-session-resolution-vm';
 import {
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
@@ -213,6 +217,16 @@ function TaskDetailsNotFoundState(): JSX.Element {
   );
 }
 
+function describeApiError(error: unknown, fallback: string): string {
+  if (error instanceof ApiClientError) {
+    return error.apiError?.detail ?? error.message;
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return fallback;
+}
+
 export default function TaskDetailsPage() {
   const params = useParams();
   const navigate = useNavigate();
@@ -249,6 +263,8 @@ export default function TaskDetailsPage() {
   } | null>(null);
   const [timelineBusyMoment, setTimelineBusyMoment] = createSignal<string | null>(null);
   const [filePreviews, setFilePreviews] = createSignal<Record<string, FilePreviewState>>({});
+  const [diffError, setDiffError] = createSignal<string | null>(null);
+  const [sessionFilesError, setSessionFilesError] = createSignal<string | null>(null);
   const taskDetailsLayout = createMemo(
     () =>
       new TaskDetailsLayoutVM({
@@ -271,12 +287,49 @@ export default function TaskDetailsPage() {
     },
   );
 
+  const standaloneSessionGraphSource = createMemo(() => {
+    const id = browserTaskId();
+    if (!id || taskSessionsData.loading) return undefined;
+    const taskSessions = taskSessionsData();
+    if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
+    return id;
+  });
+
+  const [standaloneSessionGraphData] = createResource(
+    standaloneSessionGraphSource,
+    async (id): Promise<TaskSessionsResponse | null> => {
+      try {
+        const response = await apiClient.listSessions({ perPage: 200 });
+        const sessions = buildStandaloneSessionDagFromSessionList({
+          routeSessionId: id,
+          sessions: response.items,
+        });
+        if (sessions.length === 0) return null;
+        return {
+          task_id: id,
+          sessions,
+          total: sessions.length,
+        };
+      } catch {
+        return null;
+      }
+    },
+  );
+
+  const taskSessionGraph = createMemo(() => {
+    const taskSessions = taskSessionsData();
+    if (taskSessions != null && taskSessions.sessions.length > 0) return taskSessions;
+    return standaloneSessionGraphData();
+  });
+
   const standaloneSessionId = createMemo(() => {
     const id = browserTaskId();
     if (!id) return undefined;
     if (taskSessionsData.loading) return undefined;
     const taskSessions = taskSessionsData();
     if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
+    const fallbackSessions = standaloneSessionGraphData();
+    if (fallbackSessions != null && fallbackSessions.sessions.length > 0) return undefined;
     return id;
   });
 
@@ -298,7 +351,7 @@ export default function TaskDetailsPage() {
   });
 
   const focusedSessionId = createMemo(() => {
-    const taskSessions = taskSessionsData();
+    const taskSessions = taskSessionGraph();
     if (taskSessionsData.loading) {
       return undefined;
     }
@@ -362,7 +415,7 @@ export default function TaskDetailsPage() {
     }
   });
 
-  const sessionOptions = createMemo(() => taskSessionsData()?.sessions ?? []);
+  const sessionOptions = createMemo(() => taskSessionGraph()?.sessions ?? []);
 
   onMount(() => {
     setClientMounted(true);
@@ -501,6 +554,7 @@ export default function TaskDetailsPage() {
   const [diffData] = createResource(
     diffTarget,
     async (target): Promise<SnapshotBackedDiffResponse | null> => {
+      setDiffError(null);
       try {
         const separator = target.indexOf(':');
         if (separator < 0) return null;
@@ -515,7 +569,8 @@ export default function TaskDetailsPage() {
           return await apiClient.diffSession(id);
         }
         return null;
-      } catch {
+      } catch (error) {
+        setDiffError(describeApiError(error, 'Failed to inspect session diff'));
         return null;
       }
     },
@@ -533,13 +588,15 @@ export default function TaskDetailsPage() {
 
   const [sessionFilesData] = createResource(sessionFileBrowsingTarget, async target => {
     if (!target) return null;
+    setSessionFilesError(null);
     try {
       return await apiClient.listSessionFiles(target.sessionId, {
         page: 1,
         perPage: 100,
         ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
       });
-    } catch {
+    } catch (error) {
+      setSessionFilesError(describeApiError(error, 'Failed to inspect session files'));
       return null;
     }
   });
@@ -941,16 +998,10 @@ export default function TaskDetailsPage() {
     }
   };
 
-  // SSE-driven state: subscribes to live session events for both
-  // the activity timeline and modified files panels.
-  const sessionDetails = useSessionDetails(focusedSessionId, {
+  // SSE-driven modified-file state. The ActivityTimeline component owns the
+  // activity subscription, so the route must not mount a second timeline VM.
+  const modifiedFilesResult = useModifiedFiles(focusedSessionId, {
     autoSubscribe: true,
-    onError: err => {
-      console.error('[TaskDetails] SSE error:', err);
-    },
-    onConnectionStateChange: state => {
-      console.log('[TaskDetails] SSE connection:', state);
-    },
   });
 
   // Manager-follow-up: live agents row + chevron + popup at the breadcrumb tail.
@@ -962,7 +1013,7 @@ export default function TaskDetailsPage() {
   const sudoApprovals = useSudoApprovals({ sessionId: focusedSessionId });
 
   const sessionInfos = createMemo((): SessionInfo[] => {
-    const resp = taskScopedId() ? taskSessionsData() : null;
+    const resp = taskSessionGraph();
     if (!resp) return [];
     return resp.sessions.map((s, idx): SessionInfo => {
       const base: SessionInfo = {
@@ -1078,7 +1129,7 @@ export default function TaskDetailsPage() {
   // The VM handles filtering/sorting internally, so we push filter state
   // into the VM and then read the filtered results back.
   createEffect(() => {
-    const vm = sessionDetails.modifiedFiles();
+    const vm = modifiedFilesResult.modifiedFiles();
     vm.setFilterQuery(searchQuery());
 
     const status = statusFilter();
@@ -1097,8 +1148,8 @@ export default function TaskDetailsPage() {
   const hasLiveFiles = createMemo(() => {
     // Access the update trigger to establish a reactive dependency
     // so this memo re-evaluates when SSE events arrive
-    sessionDetails.filesUpdateTrigger();
-    return sessionDetails.modifiedFiles().hasFiles;
+    modifiedFilesResult.updateTrigger();
+    return modifiedFilesResult.modifiedFiles().hasFiles;
   });
 
   /**
@@ -1112,14 +1163,21 @@ export default function TaskDetailsPage() {
   const filteredModifiedFiles = createMemo((): ModifiedFile[] => {
     if (hasLiveFiles()) {
       // Use SSE-driven VM data (already filtered and sorted by the VM)
-      sessionDetails.filesUpdateTrigger(); // reactive dependency
-      return sessionDetails.modifiedFiles().filteredFiles;
+      modifiedFilesResult.updateTrigger(); // reactive dependency
+      return modifiedFilesResult.modifiedFiles().filteredFiles;
     }
 
     // Fallback: use diff-derived files or empty list
     const baseFiles = diffModifiedFiles() ?? [];
     return baseFiles.filter(matchesFileFilters);
   });
+
+  const fileInspectionError = createMemo((): string | null => {
+    if (hasLiveFiles() || filteredModifiedFiles().length > 0) return null;
+    return sessionFilesError() ?? diffError();
+  });
+
+  const modifiedFilesEmptyState = createMemo(() => fileInspectionEmptyState(fileInspectionError()));
 
   const handleFileClick = (filePath: string) => {
     const anchorId = filePath.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
@@ -1181,14 +1239,18 @@ export default function TaskDetailsPage() {
               workspaceName={workspaceName()}
               sessionPath={[
                 {
-                  id: taskId() ?? 'task',
-                  name: promptDisplayTitle(task()?.prompt, `Task ${taskId()}`, 80),
+                  id: focusedSessionId() ?? taskId() ?? 'task',
+                  name: promptDisplayTitle(
+                    task()?.prompt,
+                    `Task ${focusedSessionId() ?? taskId()}`,
+                    80,
+                  ),
                   isActive: true,
                 },
               ]}
               sessions={sessionInfos()}
               sessionGraph={sessionGraph()}
-              currentSessionId={taskId() ?? ''}
+              currentSessionId={focusedSessionId() ?? taskId() ?? ''}
               onNavigate={id => navigate(`/tasks/${id}`)}
               onWorkspaceClick={() => navigate('/')}
               activeAgents={managerFollowup.activeAgents()}
@@ -1494,6 +1556,8 @@ export default function TaskDetailsPage() {
                 statusFilter={statusFilter()}
                 onStatusFilterChange={setStatusFilter}
                 onFileSelect={file => handleFileClick(file.path)}
+                emptyMessage={modifiedFilesEmptyState().message}
+                emptyTone={modifiedFilesEmptyState().tone}
               />
               <ContextFilesPanel
                 grouped={contextFilesGrouped()}

@@ -154,10 +154,11 @@ if [[ -x "$HOST_AH" ]]; then
   echo ">>> installing host build of ah from $HOST_AH (baked was: $BAKED_AH_VER)" >&2
   sudo -n install -d -m 0755 /usr/local/bin
   sudo -n install -m 0755 "$HOST_AH" /usr/local/bin/ah
+  hash -r 2>/dev/null || true
   if [[ -d /etc/sudoers.d ]]; then
     sudo -n install -m 0755 -d /etc/sudoers.d
     {
-      echo 'Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+      echo 'Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
       echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'
     } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
     sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah
@@ -167,6 +168,7 @@ if [[ -x "$HOST_AH" ]]; then
 else
   echo "WARN: host-side target/debug/ah missing; keeping base-image binary" >&2
 fi
+ah_project_install_agentfs_interpose_shim "$SOURCE_ROOT"
 
 if [[ "$NIX_REQUIRED" == "1" ]]; then
   if ! command -v nix >/dev/null 2>&1; then

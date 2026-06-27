@@ -154,8 +154,11 @@ RUN AH_MITM_CA_PEM_PATH="${AH_MITM_CA_PEM_PATH}" /usr/local/sbin/install-ah-mitm
 # otherwise the script leaves a SHIM_MISSING marker and the recorder
 # degrades to PTY-only recording.
 ARG AH_TRACE_SHIM_PATH=""
+ARG AH_AGENTFS_INTERPOSE_SHIM_PATH=""
 COPY --chmod=755 scripts/install-ah-trace-shim.sh /usr/local/sbin/install-ah-trace-shim.sh
+COPY --chmod=755 scripts/install-agentfs-interpose-shim.sh /usr/local/sbin/install-agentfs-interpose-shim.sh
 RUN AH_TRACE_SHIM_PATH="${AH_TRACE_SHIM_PATH}" /usr/local/sbin/install-ah-trace-shim.sh
+RUN AH_AGENTFS_INTERPOSE_SHIM_PATH="${AH_AGENTFS_INTERPOSE_SHIM_PATH}" /usr/local/sbin/install-agentfs-interpose-shim.sh
 
 USER vscode
 

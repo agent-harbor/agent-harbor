@@ -4274,6 +4274,56 @@ fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
 pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
+    if let Some(path) = std::env::var_os("AGENTFS_INTERPOSE_SHIM_PATH").map(PathBuf::from) {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    if let Some(dir) = std::env::var_os("AH_SANDBOX_TOOLS_DIR").map(PathBuf::from) {
+        if let Some(path) = find_agentfs_interpose_shim_in_dir(&dir.join("lib")) {
+            return Some(path);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = exe.canonicalize() {
+            if let Some(bin_dir) = exe.parent() {
+                if let Some(package_dir) = bin_dir.parent() {
+                    if let Some(path) = find_agentfs_interpose_shim_in_dir(&package_dir.join("lib"))
+                    {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(path) = find_agentfs_interpose_shim_in_dir(std::path::Path::new("/usr/local/lib")) {
+        return Some(path);
+    }
+    if let Some(path) =
+        find_agentfs_interpose_shim_in_dir(std::path::Path::new("/run/current-system/sw/lib"))
+    {
+        return Some(path);
+    }
+
+    // Search release first, then debug.
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    for profile in ["release", "debug"] {
+        let root = manifest_root.join("target").join(profile);
+        if let Some(path) = find_agentfs_interpose_shim_in_dir(&root) {
+            return Some(path);
+        }
+        if let Some(path) = find_agentfs_interpose_shim_in_dir(&root.join("deps")) {
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+fn agentfs_interpose_shim_parts() -> (&'static str, &'static str) {
     #[cfg(target_os = "linux")]
     let (prefix, suffix) = ("libagentfs_interpose_shim", ".so");
     #[cfg(target_os = "macos")]
@@ -4281,25 +4331,27 @@ pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     let (prefix, suffix) = ("agentfs_interpose_shim", ".dll");
 
-    // Search release first, then debug.
-    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    (prefix, suffix)
+}
 
-    for profile in ["release", "debug"] {
-        let root = manifest_root.join("target").join(profile);
+fn agentfs_interpose_shim_file_name() -> String {
+    let (prefix, suffix) = agentfs_interpose_shim_parts();
+    format!("{prefix}{suffix}")
+}
 
-        let direct = root.join(format!("{}{}", prefix, suffix));
-        if direct.exists() {
-            return Some(direct);
-        }
+fn find_agentfs_interpose_shim_in_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (prefix, suffix) = agentfs_interpose_shim_parts();
+    let direct = dir.join(agentfs_interpose_shim_file_name());
+    if direct.is_file() {
+        return Some(direct);
+    }
 
-        let deps_dir = root.join("deps");
-        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-                    if name.starts_with(prefix) && name.ends_with(suffix) {
-                        return Some(path);
-                    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+                if name.starts_with(prefix) && name.ends_with(suffix) && path.is_file() {
+                    return Some(path);
                 }
             }
         }
@@ -5123,6 +5175,21 @@ mod tests {
             branch_id: None,
             command: vec!["true".to_string()],
         }
+    }
+
+    #[test]
+    fn agentfs_interpose_shim_lookup_accepts_package_lib_dir() {
+        let tmp = tempfile::tempdir().expect("temp package root");
+        let lib = tmp.path().join("lib");
+        std::fs::create_dir_all(&lib).expect("create package lib dir");
+        let shim = lib.join(agentfs_interpose_shim_file_name());
+        std::fs::write(&shim, b"shim").expect("write fake shim");
+
+        assert_eq!(
+            find_agentfs_interpose_shim_in_dir(&lib).as_deref(),
+            Some(shim.as_path()),
+            "AgentFS interpose lookup must find production package /usr/local/lib and Nix $out/lib layouts"
+        );
     }
 
     #[test]

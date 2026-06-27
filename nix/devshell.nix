@@ -161,6 +161,7 @@
           # The whisper-rs crate uses bindgen which needs libclang to generate
           # Rust FFI bindings from whisper.cpp C headers.
           pkgs.llvmPackages.libclang
+          pkgs.onnxruntime
         ]
         ++ pkgs.lib.optionals isLinux [
           pkgs.vault # HashiCorp Vault for PKI secrets engine tests
@@ -345,6 +346,7 @@
         pkgs.cmake
         pkgs.protobuf
         pkgs.llvmPackages.libclang
+        pkgs.onnxruntime
         pkgs.nodejs
         pkgs.yarn-berry
       ]
@@ -534,6 +536,8 @@
 
         # libclang for bindgen (used by whisper-rs-sys in ah-voice)
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
+        export ORT_LIB_LOCATION="${pkgs.onnxruntime}/lib"
+        export ORT_PREFER_DYNAMIC_LINK=1
 
         # Enable dev mode for worktree-isolated daemon and database paths.
         # This prevents conflicts when multiple git worktrees have different daemon instances.
@@ -674,6 +678,8 @@
       mkVmReviewShellHook = ''
         export PATH="$PWD/dev-bin:$PATH:$PWD/target/debug"
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
+        export ORT_LIB_LOCATION="${pkgs.onnxruntime}/lib"
+        export ORT_PREFER_DYNAMIC_LINK=1
         export AH_DEV_MODE=1
         echo "Agent harbor VM review development environment loaded${
           if isDarwin then
