@@ -2397,6 +2397,7 @@ version = "0.4.0"
 dependencies = [
  "agentfs-client",
  "ah-domain-types",
+ "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session-daemon",
  "anyhow",

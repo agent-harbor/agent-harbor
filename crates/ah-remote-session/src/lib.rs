@@ -73,6 +73,9 @@ pub struct RemoteSession {
     fs_forward: Option<StreamLocalForward>,
     command_exec_forward: Option<StreamLocalForward>,
     local_socket_dir: Option<tempfile::TempDir>,
+    /// SHA-256 of the daemon binary deployed for this session — checksum-pinned
+    /// provenance the caller can record/verify (M7).
+    daemon_sha256: String,
     closed: bool,
 }
 
@@ -110,6 +113,9 @@ impl RemoteSession {
         let remote_binary = format!("{scratch_dir}/ah-remote-session-daemon");
         let outcome = deploy::deploy_daemon(&executor, &daemon_binary, &remote_binary).await?;
         debug!(?outcome, "daemon deploy complete");
+        // Checksum-pinned provenance of the exact binary now serving this
+        // session (M7); deploy_daemon already verified it matches the remote.
+        let daemon_sha256 = deploy::sha256_file(&daemon_binary).unwrap_or_default();
 
         // Launch the daemon detached and capture the ready line.
         let launch_opts = launch::LaunchOptions {
@@ -173,8 +179,15 @@ impl RemoteSession {
             fs_forward: Some(fs_forward),
             command_exec_forward: Some(command_exec_forward),
             local_socket_dir: Some(local_socket_dir),
+            daemon_sha256,
             closed: false,
         })
+    }
+
+    /// SHA-256 (hex) of the daemon binary deployed for this session — the
+    /// checksum-pinned provenance of the code serving it (M7).
+    pub fn daemon_sha256(&self) -> &str {
+        &self.daemon_sha256
     }
 
     /// Local AF_UNIX socket forwarding to the remote FS service.

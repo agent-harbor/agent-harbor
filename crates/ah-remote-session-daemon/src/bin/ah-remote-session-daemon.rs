@@ -58,6 +58,12 @@ struct Cli {
     #[arg(long)]
     fs_shim_path: Option<String>,
 
+    /// Per-session scratch dir to remove recursively on shutdown (M7). The
+    /// launcher passes this so an ungraceful local-side death still leaves
+    /// nothing behind once the daemon idle-times-out.
+    #[arg(long)]
+    cleanup_scratch_dir: Option<String>,
+
     #[command(flatten)]
     logging: CliLoggingArgs,
 }
@@ -87,6 +93,7 @@ fn main() {
         workdir: cli.workdir.as_ref().map(PathBuf::from),
         idle_timeout,
         fs_shim_path: cli.fs_shim_path.as_ref().map(PathBuf::from),
+        cleanup_scratch_dir: cli.cleanup_scratch_dir.as_ref().map(PathBuf::from),
     };
 
     let daemon = match RemoteSessionDaemon::bind(config) {

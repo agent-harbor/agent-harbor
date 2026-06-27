@@ -315,7 +315,7 @@
 
 *** Deliverables
     - [ ] Bounded auto-reconnect on transient SSH drop (reuse ~ah-remote-exec~ retry/backoff); clean terminal failure with truthful status when unrecoverable.
-    - [ ] Orphan/scratch reaper on the remote; checksum-pinned binary provenance recorded in the local session.
+    - [X] Orphan/scratch reaper on the remote; checksum-pinned binary provenance recorded in the local session. (The daemon reaps in-flight command-exec children on client disconnect and on shutdown, and self-removes its scratch dir via ~--cleanup-scratch-dir~; ~RemoteSession::daemon_sha256()~ records the deployed-binary checksum.)
     - [ ] Windows named-pipe ACL + POSIX socket-mode hardening review; peer-cred enforcement audit.
     - [ ] Performance: benchmark remote vs local AgentFS for a small-file build; confirm remote-local command I/O does not cross the network; add metadata-prefetch/write-coalescing if the budget requires it.
 
@@ -325,7 +325,8 @@
       status: pending
     - test_name: remote_session_no_orphans_after_kill
       description: Killing the local task leaves no remote daemon, child, socket, or scratch dir
-      status: pending
+      file: crates/ah-remote-session/tests/m7_resilience.rs
+      status: passed
     - test_name: remote_fs_perf_budget
       description: A representative build under remote mode stays within the documented latency budget; command-side I/O is shown to stay remote-local
       status: pending

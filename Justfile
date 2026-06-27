@@ -120,6 +120,9 @@ CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
 CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
+# The remote-session daemon bin is deployed+launched by the SSH-remote loopback
+# tests (ah-remote-session, ah-cli), so it must be freshly built for them.
+CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
 CARGO_BUILD_AH_CLI := "-p ah-cli"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTFS_FUSE_HOST := "--package agentfs-fuse-host --features fuse"
@@ -153,7 +156,8 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
   CARGO_BUILD_MOCK_SESSION_VIEWER + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
-  CARGO_BUILD_LLM_API_PROXY
+  CARGO_BUILD_LLM_API_PROXY + " " + \
+  CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
 # Windows builds the AgentFS test surface that applies there: the WinFSP
 # adapter host (mounts AgentFS via WinFSP) plus the interpose test crate.

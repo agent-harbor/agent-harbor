@@ -96,6 +96,12 @@ pub async fn launch_daemon(
     if let Some(secs) = opts.idle_timeout_secs {
         daemon_cmd.push_str(&format!(" --idle-timeout {}", secs));
     }
+    // Hand the scratch dir to the daemon so it self-cleans on shutdown even if
+    // the local side dies without calling `RemoteSession::close` (M7).
+    daemon_cmd.push_str(&format!(
+        " --cleanup-scratch-dir {}",
+        shell_quote(opts.scratch_dir.trim_end_matches('/'))
+    ));
 
     // Detach: nohup + background, redirect stdout (ready line) and stderr (log),
     // print the PID. `setsid` fully detaches from the SSH session's controlling

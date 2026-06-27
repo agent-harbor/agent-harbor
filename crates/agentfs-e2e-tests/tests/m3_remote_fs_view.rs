@@ -182,6 +182,7 @@ async fn remote_child_shares_agent_fs_view() {
         workdir: Some(workdir.clone()),
         idle_timeout: None,
         fs_shim_path: Some(shim.clone()),
+        cleanup_scratch_dir: None,
     };
     let daemon = RemoteSessionDaemon::bind(config).expect("bind remote-session daemon");
     let shutdown = daemon.shutdown_handle();

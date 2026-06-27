@@ -73,6 +73,12 @@ pub struct RemoteSessionConfig {
     /// their file I/O interposes to the daemon's loopback FS socket (§4.6).
     /// When `None`, command-exec children run without FS interpose.
     pub fs_shim_path: Option<PathBuf>,
+    /// When set, the daemon recursively removes this directory on shutdown (M7).
+    /// The launcher passes the per-session scratch dir here so an ungraceful
+    /// local-side death (no `RemoteSession::close`) still leaves nothing behind
+    /// once the daemon idle-times-out — the deployed binary, logs, and dir are
+    /// all removed, not just the sockets.
+    pub cleanup_scratch_dir: Option<PathBuf>,
 }
 
 /// Build the machine-readable ready line for the two bound socket paths.
@@ -157,6 +163,46 @@ fn read_peer_uid(stream: &UnixStream) -> Option<u32> {
     }
 }
 
+/// Tracks the PIDs of live command-exec children so the daemon can guarantee no
+/// orphaned remote processes survive its shutdown (SSH-Remote-Sessions M7).
+///
+/// PTY children are session/process-group leaders, so reaping kills the whole
+/// group (the command and any grandchildren it spawned).
+#[derive(Clone, Default)]
+pub struct ChildRegistry {
+    inner: Arc<std::sync::Mutex<std::collections::HashSet<i32>>>,
+}
+
+impl ChildRegistry {
+    /// Record a live child PID.
+    pub fn register(&self, pid: i32) {
+        if pid > 0 {
+            self.inner.lock().unwrap().insert(pid);
+        }
+    }
+
+    /// Forget a child that exited on its own.
+    pub fn unregister(&self, pid: i32) {
+        self.inner.lock().unwrap().remove(&pid);
+    }
+
+    /// SIGKILL every still-registered child (its process group first, then the
+    /// bare PID as a fallback) and clear the set. Best-effort and idempotent.
+    pub fn reap_all(&self) {
+        #[cfg(unix)]
+        for pid in self.inner.lock().unwrap().drain() {
+            // SAFETY: `kill(2)` with SIGKILL is always safe; a stale PID just
+            // returns ESRCH. Negative pid targets the process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        self.inner.lock().unwrap().clear();
+    }
+}
+
 /// Shared shutdown + liveness state for the running daemon.
 struct Shared {
     /// Set when teardown has been requested (signal or idle timeout).
@@ -166,6 +212,8 @@ struct Shared {
     /// Monotonic timestamp (ms since process start) of the last connection
     /// activity, used by the idle-timeout watcher.
     last_activity_ms: AtomicU64,
+    /// Live command-exec child PIDs, reaped on shutdown (M7).
+    children: ChildRegistry,
     start: Instant,
 }
 
@@ -175,6 +223,7 @@ impl Shared {
             shutdown: AtomicBool::new(false),
             active_connections: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(0),
+            children: ChildRegistry::default(),
             start: Instant::now(),
         }
     }
@@ -207,6 +256,9 @@ pub struct RemoteSessionDaemon {
     command_exec_socket: PathBuf,
     /// Scratch directory removed on teardown when the daemon created it.
     owned_scratch_dir: Option<PathBuf>,
+    /// Scratch dir to recursively remove on shutdown regardless of who created
+    /// it (M7 ungraceful-kill cleanup).
+    cleanup_scratch_dir: Option<PathBuf>,
     daemon: Arc<std::sync::Mutex<agentfs_daemon::AgentFsDaemon>>,
     shared: Arc<Shared>,
     idle_timeout: Option<Duration>,
@@ -261,6 +313,7 @@ impl RemoteSessionDaemon {
             fs_socket,
             command_exec_socket,
             owned_scratch_dir,
+            cleanup_scratch_dir: config.cleanup_scratch_dir.clone(),
             daemon: Arc::new(std::sync::Mutex::new(daemon)),
             shared: Arc::new(Shared::new()),
             idle_timeout: config.idle_timeout,
@@ -306,6 +359,7 @@ impl RemoteSessionDaemon {
             fs_socket,
             command_exec_socket,
             owned_scratch_dir,
+            cleanup_scratch_dir,
             daemon,
             shared,
             idle_timeout,
@@ -369,6 +423,11 @@ impl RemoteSessionDaemon {
 
         info!(component = COMPONENT, "shutdown requested; tearing down");
 
+        // Reap any in-flight command-exec children BEFORE draining the runtime,
+        // so no remote command (or its grandchildren) is orphaned by an
+        // idle-timeout or signal-driven shutdown (M7).
+        shared.children.reap_all();
+
         // Join accept threads (they observe the shutdown flag and exit).
         let _ = fs_thread.join();
         let _ = cmd_thread.join();
@@ -380,6 +439,7 @@ impl RemoteSessionDaemon {
             &fs_socket,
             &command_exec_socket,
             owned_scratch_dir.as_deref(),
+            cleanup_scratch_dir.as_deref(),
         );
         Ok(())
     }
@@ -512,8 +572,10 @@ fn command_exec_accept_loop(
         shared.active_connections.fetch_add(1, Ordering::SeqCst);
         let shared = Arc::clone(&shared);
         let loopback = loopback.clone();
+        let children = shared.children.clone();
         runtime.spawn(async move {
-            command_exec::serve_command_exec_connection(tokio_stream, loopback).await;
+            command_exec::serve_command_exec_connection_tracked(tokio_stream, loopback, children)
+                .await;
             shared.active_connections.fetch_sub(1, Ordering::SeqCst);
             shared.mark_activity();
         });
@@ -579,10 +641,21 @@ fn idle_watch_loop(shared: Arc<Shared>, timeout: Duration) {
 }
 
 /// Remove the sockets and, when we created it, the scratch directory.
-fn teardown(fs_socket: &Path, command_exec_socket: &Path, owned_scratch_dir: Option<&Path>) {
+fn teardown(
+    fs_socket: &Path,
+    command_exec_socket: &Path,
+    owned_scratch_dir: Option<&Path>,
+    cleanup_scratch_dir: Option<&Path>,
+) {
     let _ = std::fs::remove_file(fs_socket);
     let _ = std::fs::remove_file(command_exec_socket);
-    if let Some(dir) = owned_scratch_dir {
+    if let Some(dir) = cleanup_scratch_dir {
+        // The launcher explicitly handed us this per-session scratch dir to own,
+        // so remove it recursively (deployed binary, logs, sockets, and all) —
+        // this is what guarantees nothing lingers after an ungraceful local-side
+        // death where `RemoteSession::close` never ran (M7).
+        let _ = std::fs::remove_dir_all(dir);
+    } else if let Some(dir) = owned_scratch_dir {
         // Only remove the directory if it is now empty (best-effort): we never
         // recursively delete a directory we did not create from scratch.
         let _ = std::fs::remove_dir(dir);

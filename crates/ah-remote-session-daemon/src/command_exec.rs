@@ -44,7 +44,23 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+use crate::ChildRegistry;
+
 const COMPONENT: &str = "ah-remote-session-daemon::command-exec";
+
+/// Unregisters a spawned child from the daemon's [`ChildRegistry`] when the
+/// serve loop ends (child exited or client disconnected), so the registry only
+/// ever holds genuinely-live PIDs for the shutdown reaper (M7).
+struct ChildReapGuard {
+    children: ChildRegistry,
+    pid: i32,
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        self.children.unregister(self.pid);
+    }
+}
 
 /// Environment passed to remote children so their file syscalls interpose to
 /// the daemon's loopback FS socket (§4.6).
@@ -104,6 +120,20 @@ impl LoopbackFsEnv {
 /// FS socket. This runs the full lifecycle: handshake → spawn → relay → exit.
 pub async fn serve_command_exec_connection<S>(stream: S, loopback: LoopbackFsEnv)
 where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    serve_command_exec_connection_tracked(stream, loopback, ChildRegistry::default()).await;
+}
+
+/// Like [`serve_command_exec_connection`], but registers the spawned child PID
+/// in `children` so the daemon's shutdown reaper can guarantee no orphaned
+/// remote process survives teardown (M7). The PID is unregistered when the
+/// relay ends (child exited or client disconnected).
+pub async fn serve_command_exec_connection_tracked<S>(
+    stream: S,
+    loopback: LoopbackFsEnv,
+    children: ChildRegistry,
+) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let (mut reader, writer) = tokio::io::split(stream);
@@ -175,6 +205,15 @@ where
     drop(_cwd_guard);
 
     let pid = recorder.child_pid().unwrap_or(0);
+
+    // Register the child so a daemon shutdown reaps it (M7); the guard
+    // unregisters it once this relay ends (child exited / client gone).
+    children.register(pid as i32);
+    let _child_guard = ChildReapGuard {
+        children: children.clone(),
+        pid: pid as i32,
+    };
+
     let pty_writer = recorder.take_writer();
     let (capture_handle, mut child_killer, controller) = recorder.start_capture_and_get_killer();
 
@@ -226,6 +265,23 @@ where
                 Ok(_) => {}
                 Err(e) => {
                     debug!(component = COMPONENT, error = %e, "command-exec control stream closed");
+                    // The client (the local recorder) is gone — e.g. the local
+                    // `ah task` was killed. Terminate the remote child now so a
+                    // silent command (one producing no output, on which the
+                    // relay would otherwise block forever) is not orphaned and
+                    // the serve task can complete so the daemon can idle out (M7).
+                    let _ = ctrl_killer.kill();
+                    // The portable-pty ChildKiller / controlling-terminal SIGHUP
+                    // does not reliably reap a child that ignores SIGHUP, so
+                    // SIGKILL the child's whole process group directly.
+                    #[cfg(unix)]
+                    if pid > 0 {
+                        // SAFETY: SIGKILL is always safe; a dead PID returns ESRCH.
+                        unsafe {
+                            libc::kill(-(pid as i32), libc::SIGKILL);
+                            libc::kill(pid as i32, libc::SIGKILL);
+                        }
+                    }
                     break;
                 }
             }
