@@ -69,6 +69,26 @@ impl DeploymentMode {
     }
 }
 
+/// Return `true` if `url` is a PostgreSQL connection URL. The real-hosted boot
+/// branch is gated on this: forced RLS is a PostgreSQL-only mechanism, so the
+/// server only serves the DB-backed `platform_router` over the request-role pool
+/// when the configured `database_path` is PostgreSQL.
+pub fn is_postgres(url: &str) -> bool {
+    url.starts_with("postgres://")
+        || url.starts_with("postgresql://")
+        || url.starts_with("postgres:")
+        || url.starts_with("postgresql:")
+}
+
+/// Decode a 32-byte enterprise-SSO KEK from an operator-supplied string (hex or
+/// standard base64), delegating to the SHARED decoder in
+/// [`ah_platform_api::hosted_boot::decode_kek`] so the REST server and the
+/// access-point accept byte-identical key encodings. Returns `None` for anything
+/// that does not decode to exactly 32 bytes, so the caller fails closed.
+pub fn decode_sso_kek(raw: &str) -> Option<Vec<u8>> {
+    ah_platform_api::hosted_boot::decode_kek(raw)
+}
+
 // =============================================================================
 // Platform Configuration (Commercial Features)
 // =============================================================================
@@ -92,6 +112,34 @@ pub struct PlatformConfig {
     /// URL of the billing service (e.g., Stripe integration proxy).
     /// Only used when `enabled` is true.
     pub billing_service_url: Option<String>,
+
+    /// The request-role serving PostgreSQL DSN (`ah_request`) the real hosted
+    /// platform plane runs traffic through, so forced-RLS genuinely binds against
+    /// a non-superuser, non-owner role. Sourced from `AH_SERVING_DATABASE_URL`.
+    /// When `None`, the migration-capable `database_path` is reused for serving
+    /// (single-identity deployments); the boot assertion still verifies the RLS
+    /// posture, so isolation is never weakened. Only consulted on the real-hosted
+    /// boot branch (`enabled && MultiTenant && !local_identity_fixtures && PG`).
+    pub serving_database_url: Option<String>,
+
+    /// The enterprise-SSO key-encryption key (KEK) `(kek_bytes, kek_id)` used to
+    /// envelope-encrypt per-org SSO client secrets (M15-G2). Decoded from
+    /// `SSO_SECRETS_KEK` (hex/base64 32 bytes) + `SSO_SECRETS_KEK_ID`. The
+    /// real-hosted plane MUST set this — `validate_security_config` fail-closes
+    /// when it is absent or not exactly 32 bytes, mirroring the access-point's
+    /// fail-closed KEK invariant (the dev/test KEK must never serve production).
+    pub sso_secrets_kek: Option<(Vec<u8>, String)>,
+
+    /// The canonical authenticated front-door origin the M15-G1 front-door layer
+    /// enforces (default `https://agent-harbor.com`). Alias hosts `308`-redirect
+    /// here; logged-out navigations carry a signed return-target against this
+    /// origin. Sourced from `AH_CANONICAL_ORIGIN`.
+    pub canonical_origin: Option<String>,
+
+    /// The marketing/acquisition root a logged-out browser navigation is redirected
+    /// to (default `https://get.agent-harbor.com/`). Sourced from
+    /// `AH_MARKETING_ROOT`.
+    pub marketing_root: Option<String>,
 }
 
 /// Server configuration
@@ -414,6 +462,16 @@ pub struct ServerConfig {
     /// [`crate::matrix_inbound::DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS`];
     /// operators with many homeservers raise this in production.
     pub matrix_max_concurrent_syncs: usize,
+
+    /// Test-only seam: an explicit PostgreSQL schema + role set the real-hosted
+    /// boot serves under. Production leaves this `None` so the boot uses
+    /// [`ah_platform_api::schema::PgNames::production`] (the `public` schema +
+    /// the `ah_request`/`ah_worker`/`ah_maintenance` roles); the
+    /// `hosted_boot_pg` integration test injects a per-run-unique set so the whole
+    /// forced-RLS boot runs inside one isolated schema under the parallel runner.
+    /// Skipped by serde (it never appears in TOML).
+    #[doc(hidden)]
+    pub hosted_pg_names: Option<ah_platform_api::schema::PgNames>,
 }
 
 impl ServerConfig {
@@ -576,6 +634,8 @@ impl Default for ServerConfig {
             zulip_max_concurrent_polls: crate::zulip_inbound::DEFAULT_ZULIP_MAX_CONCURRENT_POLLS,
             // Matrix-Channel M3.
             matrix_max_concurrent_syncs: crate::matrix_inbound::DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS,
+            // Production leaves the hosted PG names unset (→ PgNames::production).
+            hosted_pg_names: None,
         }
     }
 }
@@ -902,6 +962,20 @@ pub struct TomlPlatformConfig {
 
     /// Billing service URL
     pub billing_service_url: Option<String>,
+
+    /// The request-role serving PostgreSQL DSN (`ah_request`) for the real hosted
+    /// plane. The KEK is deliberately NOT a TOML field (it is a secret sourced only
+    /// from the environment); the serving DSN / origin / marketing root are
+    /// operational config and may be set in TOML.
+    pub serving_database_url: Option<String>,
+
+    /// The canonical authenticated front-door origin (default
+    /// `https://agent-harbor.com`).
+    pub canonical_origin: Option<String>,
+
+    /// The marketing root a logged-out navigation is redirected to (default
+    /// `https://get.agent-harbor.com/`).
+    pub marketing_root: Option<String>,
 }
 
 /// Rendezvous section of TOML config
@@ -1073,6 +1147,18 @@ impl ServerConfig {
 
         if let Some(url) = &toml.platform.billing_service_url {
             config.platform.billing_service_url = Some(url.clone());
+        }
+
+        if let Some(url) = &toml.platform.serving_database_url {
+            config.platform.serving_database_url = Some(url.clone());
+        }
+
+        if let Some(origin) = &toml.platform.canonical_origin {
+            config.platform.canonical_origin = Some(origin.clone());
+        }
+
+        if let Some(root) = &toml.platform.marketing_root {
+            config.platform.marketing_root = Some(root.clone());
         }
 
         if let Some(url) = &toml.rendezvous.url {

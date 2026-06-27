@@ -131,6 +131,7 @@ async fn spawn_hosted_server_with_options(
             enabled: true,
             local_identity_fixtures_enabled,
             billing_service_url: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1234,32 +1235,55 @@ async fn hosted_browser_aliases_redirect_before_tenant_auth() {
 
 #[tokio::test]
 async fn hosted_identity_fixtures_are_explicitly_gated() {
+    // The in-memory identity FIXTURE surface is only ever served on the explicit
+    // `local_identity_fixtures_enabled` readiness path. With fixtures DISABLED, a
+    // multi-tenant + platform deployment is the REAL-HOSTED surface, which requires
+    // forced-RLS PostgreSQL: on SQLite it is a misconfiguration and the server
+    // FAILS CLOSED (refuses to construct) rather than silently exposing the
+    // in-memory fixture endpoints. This proves the fixtures are explicitly gated —
+    // there is no SQLite path on which they are served without the flag.
     let mut log = TestLog::new("hosted-identity-fixtures-gated");
-    let (base_url, handle) = spawn_hosted_server_with_fixtures(false).await;
-    let client = Client::new();
-
-    let signup = client
-        .post(format!("{base_url}/api/v1/auth/signup"))
-        .json(&json!({
-            "email": format!("m4-{}@agent-harbor.local", Uuid::new_v4()),
-            "password": "CorrectHorseBatteryStaple1!",
-        }))
-        .send()
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("dynamic loopback bind addr"),
+        // SQLite — the real-hosted (fixtures-off) plane must refuse it.
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["agent-harbor-local-session".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-hosted-api".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            sso_secrets_kek: Some((vec![0x42u8; 32], "readiness-test-kek".to_string())),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+    let err = Server::with_state(config, deps.into_state())
         .await
-        .expect("signup with fixtures disabled");
+        .err()
+        .expect("a fixtures-disabled SQLite hosted deployment must be refused (fail closed)");
     log.record(format!(
-        "signup with fixtures disabled: {}",
-        signup.status()
+        "fixtures-disabled SQLite hosted server refused: {err}"
     ));
-    assert_eq!(signup.status(), StatusCode::NOT_FOUND);
-
-    handle.abort();
+    assert!(
+        err.to_string().to_lowercase().contains("postgres"),
+        "the refusal must cite the PostgreSQL requirement; got {err}"
+    );
 }
 
 #[tokio::test]
 async fn hosted_production_requires_jwt_issuer_and_audience() {
+    // The real-hosted plane (multi-tenant + platform + non-fixtures) requires a
+    // PostgreSQL `database_path` (forced RLS is PostgreSQL-only) + a 32-byte SSO
+    // KEK in addition to JWT issuer/audience trust. Use a PG-shaped URL + a KEK so
+    // the PG/KEK gates pass and the JWT-trust invariant is the one exercised; the
+    // refusal cases return at VALIDATION (before any pool is opened), so no live
+    // PostgreSQL is needed.
     let production_config =
         |issuers: Option<Vec<String>>, audiences: Option<Vec<String>>| ServerConfig {
+            database_path: "postgres://u:p@localhost/db".to_string(),
             deployment_mode: DeploymentMode::MultiTenant,
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             jwt_issuers: issuers,
@@ -1268,6 +1292,8 @@ async fn hosted_production_requires_jwt_issuer_and_audience() {
                 enabled: true,
                 local_identity_fixtures_enabled: false,
                 billing_service_url: None,
+                sso_secrets_kek: Some((vec![0x42u8; 32], "readiness-test-kek".to_string())),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1295,15 +1321,31 @@ async fn hosted_production_requires_jwt_issuer_and_audience() {
         "expected audience configuration error, got {err}"
     );
 
+    // A config that satisfies JWT issuer+audience (plus PG + KEK) PASSES the
+    // fail-closed validation; it then proceeds to the real-hosted boot, which
+    // attempts to open the (non-existent) PostgreSQL and therefore errors with a
+    // DATABASE / boot error — NOT a JWT validation error. That distinction is what
+    // proves validation accepted the JWT trust. (Driving a green real-hosted boot
+    // against a live PostgreSQL is covered by `hosted_boot_pg.rs`.)
     let secure_config = production_config(
         Some(vec!["https://issuer.example.test".to_string()]),
         Some(vec!["agent-harbor-api".to_string()]),
     );
     let deps = MockServerDependencies::new(secure_config.clone()).await.expect("mock deps");
-    assert!(
-        Server::with_state(secure_config, deps.into_state()).await.is_ok(),
-        "hosted production with issuer and audience should start"
-    );
+    match Server::with_state(secure_config, deps.into_state()).await {
+        // No live PostgreSQL at that DSN, so the real-hosted boot fails AFTER
+        // validation — but the error must NOT be the JWT-trust refusal.
+        Err(err) => {
+            let msg = err.to_string().to_lowercase();
+            assert!(
+                !msg.contains("issuer") && !msg.contains("audience"),
+                "validation accepted the JWT trust; the boot error must be a DB/boot error, got {err}"
+            );
+        }
+        // If a PostgreSQL happens to be reachable at that DSN the boot may succeed;
+        // that is equally consistent with validation accepting the JWT trust.
+        Ok(_) => {}
+    }
 }
 
 #[tokio::test]

@@ -108,18 +108,30 @@ impl Server {
     /// Construct a server from an already-built app state (used for custom dependencies)
     pub async fn with_state(config: ServerConfig, mut state: AppState) -> ServerResult<Self> {
         validate_security_config(&config)?;
-        // M0d — wire the M0b RLS foundation into the REAL hosted-server
-        // startup.  On a hosted (multi-tenant) PostgreSQL deployment this
-        // applies the authoritative platform schema + forced-RLS / four-role
-        // layer and then runs the boot assertion, FAILING CLOSED (refusing to
-        // construct a serving `Server`) if tenant isolation is not actually
-        // enforced.  This is the first production caller of
-        // `ah_platform_api::schema::run_migrations` +
-        // `security::ensure_hosted_db_safe`; before M0d those were exercised
-        // only by tests.  Local single-user / SQLite deployments are skipped
-        // (RLS is a PostgreSQL-only mechanism), so this never runs on the OSS
-        // single-node path.
-        ensure_hosted_db_foundation(&config, &state).await?;
+        // The REAL-HOSTED platform surface (the production hosted plane): when the
+        // deployment is multi-tenant + platform-enabled + NOT on the readiness
+        // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted
+        // serving cell and serve the DB-backed `ah_platform_api::platform_router`
+        // over a request-role pool. This subsumes `ensure_hosted_db_foundation`
+        // for this branch: `boot_hosted_serving_cell` itself runs the authoritative
+        // schema migration + the fail-closed boot assertion (over its migration
+        // pool) before composing the request-role serving pool, so a `HostedCell`
+        // returning successfully means tenant isolation is genuinely enforced. Any
+        // boot error maps to `ServerError` so the server fails closed and never
+        // binds. The cell's router + front-door config are threaded into
+        // `build_app` below; the in-memory readiness harness is preserved on the
+        // `local_identity_fixtures_enabled` path (see `build_app`).
+        let hosted_cell = if is_real_hosted(&config) {
+            Some(boot_real_hosted_cell(&config).await?)
+        } else {
+            // M0d — the OTHER hosted path (the SQLite readiness fixtures, and any
+            // non-PG multi-tenant test wiring): apply the M0b RLS foundation +
+            // boot assertion against the server's own pool, failing closed on an
+            // unsafe PostgreSQL but skipping cleanly on SQLite (RLS is a
+            // PostgreSQL-only mechanism). Single-user / OSS deployments are no-ops.
+            ensure_hosted_db_foundation(&config, &state).await?;
+            None
+        };
         // M2: if a platform-bot Telegram client is wired but the
         // ChannelRouter doesn't carry a corresponding TelegramChannel,
         // inject one now so outbound replies on the platform bot path
@@ -347,7 +359,7 @@ impl Server {
         let state = state;
 
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
-        let app = Self::build_app(state.clone(), &config);
+        let app = Self::build_app(state.clone(), &config, hosted_cell);
         // Touch the supervisor so the unused-result warning doesn't fire
         // when no email installs are present.
         let _ = state.email_supervisor.as_ref();
@@ -379,8 +391,20 @@ impl Server {
         self
     }
 
-    /// Build the Axum application with routes and middleware
-    fn build_app(state: AppState, config: &ServerConfig) -> Router {
+    /// Build the Axum application with routes and middleware.
+    ///
+    /// `hosted_cell` is `Some` only on the REAL-HOSTED branch (see
+    /// [`is_real_hosted`]): its `router` is the DB-backed
+    /// `ah_platform_api::platform_router` (composed over the forced-RLS request
+    /// pool) and is merged in AFTER the agent-execution routes, then the WHOLE app
+    /// is wrapped with the M15-G1 front-door layer. On every other path it is
+    /// `None`, and the in-memory `hosted_platform` readiness harness is mounted
+    /// instead when `platform.enabled && local_identity_fixtures_enabled`.
+    fn build_app(
+        state: AppState,
+        config: &ServerConfig,
+        hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
+    ) -> Router {
         // Build auth config for tenant middleware
         let auth_config = AuthConfig {
             api_key: config.api_key.clone(),
@@ -1678,10 +1702,14 @@ impl Server {
             router = router.merge(mock_router.with_state(mock_state.clone()));
         }
 
-        // Add platform routes when platform features are enabled.
-        // In M0 this is an empty router; subsequent milestones will add
-        // auth, billing, teams, and managed executor endpoints.
-        if config.platform.enabled {
+        // Add the IN-MEMORY platform readiness harness ONLY on the OSS / readiness
+        // fixtures path (`platform.enabled && local_identity_fixtures_enabled`).
+        // The REAL-HOSTED surface does NOT mount these in-memory handlers — it
+        // serves the DB-backed `platform_router` from `hosted_cell` (merged after
+        // `with_state` below). Keeping the two surfaces split on the existing
+        // runtime flag means no Cargo feature is needed and the
+        // `hosted_readiness.rs` fixtures suite (SQLite) stays green.
+        if config.platform.enabled && config.platform.local_identity_fixtures_enabled {
             let platform_router: Router<AppState> = Router::new()
                 .route(
                     "/",
@@ -1871,6 +1899,44 @@ impl Server {
             app = app.merge(webui);
         }
 
+        // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
+        // forced-RLS hosted serving cell) onto the assembled app, then wrap the
+        // WHOLE app with the M15-G1 front-door layer. The platform router's
+        // request handlers run over the request-role serving pool the cell opened
+        // (NOT the server's own pool), so forced-RLS genuinely binds; its routes
+        // (auth/orgs/team/executors/usage/billing/sso/vault) do NOT collide with
+        // the agent-execution / enrollment / vm-session routes already mounted (see
+        // the route-collision audit in this file's module docs / the integration
+        // test). A public `/healthz` is added BEFORE the merge so the front-door
+        // layer (which treats it as public) never bounces an ingress liveness probe.
+        if let Some(cell) = hosted_cell {
+            app = app.route("/healthz", get(real_hosted_healthz));
+            app = app.merge(cell.router.clone());
+
+            // The front-door layer enforces the normative Worker-Contract behaviors
+            // on the DEPLOYABLE origin (audit finding M15-G1): alias hosts
+            // `308`-redirect to the canonical origin, an unauthenticated `/api/*`
+            // request gets JSON `401`, and a logged-out app-route browser
+            // navigation is redirected to the marketing site with a SIGNED
+            // return-target. The return-target signing key is DERIVED from the JWT
+            // secret (validated non-empty above) via the front-door KDF, so no
+            // separate secret needs provisioning.
+            let jwt_secret = config.jwt_secret.clone().unwrap_or_default();
+            let signing_key =
+                ah_platform_api::front_door::derive_signing_key(jwt_secret.as_bytes());
+            let canonical_origin = config.platform.canonical_origin.clone().unwrap_or_else(|| {
+                ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN.to_string()
+            });
+            let mut front_door = ah_platform_api::front_door::FrontDoorConfig::production(
+                canonical_origin,
+                signing_key,
+            );
+            if let Some(root) = &config.platform.marketing_root {
+                front_door = front_door.with_marketing_root(root.clone());
+            }
+            app = ah_platform_api::front_door::front_door_layer(front_door, app);
+        }
+
         app
     }
 
@@ -1979,6 +2045,85 @@ fn shutdown_scheduled_tasks_runner_from_state(state: &AppState) {
     }
 }
 
+/// Liveness endpoint for the REAL-HOSTED surface. Returns `200 OK` once the
+/// process is up and serving (which, by construction, means the forced-RLS hosted
+/// serving cell's boot assertion passed). Dependency-free (it does not touch the
+/// DB) so a transient DB blip never fails an L4 ingress liveness check, and the
+/// front-door layer treats `/healthz` as public so the probe is never bounced.
+async fn real_hosted_healthz() -> &'static str {
+    "{\"status\":\"ok\"}"
+}
+
+/// Boot the SHARED forced-RLS hosted serving cell for the REAL-HOSTED surface and
+/// return it for merging into the assembled app.
+///
+/// This delegates the ENTIRE forced-RLS boot sequence — migration pool + the
+/// fail-closed boot assertion, the non-superuser request-role serving pool, the
+/// audited maintenance pool, the KEK-backed enterprise-SSO runtime, and the three
+/// durable-workflow sweepers — to the single shared path
+/// [`ah_platform_api::hosted_boot::boot_hosted_serving_cell`], the SAME sequence
+/// `ah-platform-access-point` runs. The server therefore serves the genuine
+/// DB-backed `platform_router` over a request-role pool (so forced-RLS bites),
+/// NOT its in-memory readiness harness.
+///
+/// Every boot error maps to [`ServerError`] so the server FAILS CLOSED — it never
+/// finishes constructing (and therefore never binds / serves) on an unsafe or
+/// misconfigured database. `validate_security_config` already guaranteed a
+/// PostgreSQL `database_path`, a non-empty JWT secret/issuer/audience, and a
+/// 32-byte SSO KEK before this runs.
+async fn boot_real_hosted_cell(
+    config: &ServerConfig,
+) -> ServerResult<ah_platform_api::hosted_cell::HostedCell> {
+    use ah_platform_api::hosted_boot::{
+        EXECUTOR_ACCRUAL_SWEEP_INTERVAL, EXECUTOR_DRAIN_SWEEP_INTERVAL, HostedServingParams,
+        boot_hosted_serving_cell,
+    };
+
+    // The KEK + JWT trust were validated up front; surface a precise error if a
+    // caller somehow reached here without them rather than panicking.
+    let sso_kek = config.platform.sso_secrets_kek.clone().ok_or_else(|| {
+        ServerError::Internal(
+            "real-hosted boot reached without a configured SSO KEK (validation invariant violated)"
+                .to_string(),
+        )
+    })?;
+
+    let jwt_config = ah_auth::JwtConfig {
+        secret: config.jwt_secret.clone().unwrap_or_default(),
+        access_token_ttl_secs: 900,
+        refresh_token_ttl_secs: 604_800,
+        // The platform auth handlers mint/verify tokens against the FIRST
+        // configured trusted issuer/audience (validation guaranteed at least one
+        // of each is present and non-empty).
+        issuer: config.jwt_issuers.as_ref().and_then(|v| v.first().cloned()),
+        audience: config.jwt_audiences.as_ref().and_then(|v| v.first().cloned()),
+    };
+
+    let params = HostedServingParams {
+        // `database_path` is the migration-capable (schema owner / superuser) DSN.
+        migration_url: config.database_path.clone(),
+        // The request-role serving DSN (`ah_request`); when unset the migration
+        // DSN is reused (the boot assertion still verifies the RLS posture).
+        serving_url: config.platform.serving_database_url.clone(),
+        jwt_config,
+        sso_kek,
+        // Production uses `PgNames::production`; the integration test injects a
+        // per-run-unique set via the `hosted_pg_names` seam.
+        names: config.hosted_pg_names.clone(),
+        accrual_interval: EXECUTOR_ACCRUAL_SWEEP_INTERVAL,
+        drain_interval: EXECUTOR_DRAIN_SWEEP_INTERVAL,
+        billing_client_override: None,
+    };
+
+    boot_hosted_serving_cell(params).await.map_err(|err| {
+        ServerError::Internal(format!(
+            "hosted boot: the forced-RLS hosted serving cell refused to boot \
+             (tenant isolation is not enforced or configuration is unsafe); \
+             refusing to start: {err}"
+        ))
+    })
+}
+
 /// Apply the M0b platform schema + forced-RLS foundation and run the hosted
 /// boot assertion on the real hosted-server startup path.
 ///
@@ -2056,11 +2201,36 @@ async fn ensure_hosted_db_foundation(config: &ServerConfig, state: &AppState) ->
     Ok(())
 }
 
+/// Fail-closed validation for the REAL-HOSTED surface (the DB-backed
+/// `platform_router` served over a forced-RLS PostgreSQL). This fires for the
+/// `MultiTenant && platform.enabled && !local_identity_fixtures_enabled`
+/// combination — the production hosted plane, NOT the OSS readiness fixtures path.
+///
+/// It mirrors the access-point's `AccessPointConfig::validate` invariants so the
+/// two production binaries fail closed identically:
+///
+///   * `database_path` MUST be a PostgreSQL URL — RLS is a PostgreSQL-only
+///     mechanism; the hosted plane refuses to serve over SQLite. (The boot
+///     assertion would also reject a non-PG pool, but rejecting here gives a
+///     precise error and never opens a non-PG serving pool.)
+///   * the JWT signing `secret` + trusted `issuer`(s) + `audience`(s) MUST be
+///     present and non-empty (the M15 invariant; unchanged).
+///   * the enterprise-SSO `sso_secrets_kek` MUST decode to exactly 32 bytes (the
+///     M15-G2 fail-closed analogue: the dev/test KEK must never serve production).
 fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
     if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
         && config.platform.enabled
         && !config.platform.local_identity_fixtures_enabled
     {
+        // The real-hosted plane is forced-RLS PostgreSQL only: refuse SQLite.
+        if !crate::config::is_postgres(&config.database_path) {
+            return Err(ServerError::Internal(
+                "hosted multi-tenant deployments require a PostgreSQL database_path \
+                 (postgres:// or postgresql://); forced-RLS tenant isolation is a PostgreSQL \
+                 mechanism — refusing to serve the hosted platform plane over SQLite"
+                    .to_string(),
+            ));
+        }
         if config.jwt_secret.as_deref().is_none_or(str::is_empty) {
             return Err(ServerError::Internal(
                 "hosted multi-tenant deployments require AH_JWT_SECRET".to_string(),
@@ -2077,8 +2247,33 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
                 "hosted multi-tenant deployments require JWT audience configuration".to_string(),
             ));
         }
+        // M15-G2 fail-closed: the hosted SSO-capable plane MUST carry a real 32-byte
+        // KEK to envelope-encrypt per-org SSO secrets. Refuse to boot without it.
+        match &config.platform.sso_secrets_kek {
+            Some((bytes, _)) if bytes.len() == 32 => {}
+            _ => {
+                return Err(ServerError::Internal(
+                    "hosted multi-tenant deployments require a 32-byte enterprise-SSO KEK \
+                     (set SSO_SECRETS_KEK to a hex/base64 32-byte key); refusing to start"
+                        .to_string(),
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+/// Whether `config` selects the REAL-HOSTED platform surface: the DB-backed
+/// `ah_platform_api::platform_router` served over a forced-RLS PostgreSQL request
+/// pool + the front-door layer. This is the production hosted plane and is
+/// mutually exclusive with the in-memory readiness harness (which requires
+/// `local_identity_fixtures_enabled`). Gated on PostgreSQL so the OSS / SQLite
+/// multi-tenant test fixtures never take this branch.
+fn is_real_hosted(config: &ServerConfig) -> bool {
+    config.platform.enabled
+        && config.deployment_mode == crate::config::DeploymentMode::MultiTenant
+        && !config.platform.local_identity_fixtures_enabled
+        && crate::config::is_postgres(&config.database_path)
 }
 
 impl BoundServer {
@@ -2557,6 +2752,125 @@ mod tests {
         assert!(
             server_disabled.acp_bind_addr().is_none(),
             "gateway should remain disabled when flag is off"
+        );
+    }
+
+    // ========================================================================
+    // Fail-closed validation of the REAL-HOSTED surface (no PostgreSQL needed —
+    // these drive `validate_security_config` directly, before any pool is opened).
+    // ========================================================================
+
+    /// A real-hosted config (multi-tenant + platform + non-fixtures) that, on a
+    /// PostgreSQL `database_path`, satisfies every fail-closed invariant. Each test
+    /// mutates ONE field to assert the corresponding refusal.
+    fn valid_real_hosted_config() -> ServerConfig {
+        ServerConfig {
+            database_path: "postgres://u:p@localhost/db".to_string(),
+            deployment_mode: crate::config::DeploymentMode::MultiTenant,
+            jwt_secret: Some("validate-test-secret-long-enough-for-hmac-256-bits".to_string()),
+            jwt_issuers: Some(vec!["https://issuer.test".to_string()]),
+            jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+            platform: crate::config::PlatformConfig {
+                enabled: true,
+                local_identity_fixtures_enabled: false,
+                sso_secrets_kek: Some((vec![0x42u8; 32], "validate-test-kek".to_string())),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn real_hosted_config_is_accepted() {
+        validate_security_config(&valid_real_hosted_config())
+            .expect("a complete real-hosted PG config must validate");
+        assert!(
+            is_real_hosted(&valid_real_hosted_config()),
+            "the complete config must select the real-hosted surface"
+        );
+    }
+
+    #[test]
+    fn sqlite_real_hosted_is_refused() {
+        // Forced RLS is PostgreSQL-only; the hosted plane must refuse SQLite.
+        let mut c = valid_real_hosted_config();
+        c.database_path = "sqlite::memory:".to_string();
+        let err = validate_security_config(&c)
+            .expect_err("a SQLite real-hosted multi-tenant deployment must be refused");
+        assert!(
+            err.to_string().to_lowercase().contains("postgres"),
+            "got: {err}"
+        );
+        // It also does NOT select the real-hosted (PG-gated) surface.
+        assert!(
+            !is_real_hosted(&c),
+            "a SQLite config must not be real-hosted"
+        );
+    }
+
+    #[test]
+    fn missing_jwt_trust_is_refused() {
+        let mut no_issuer = valid_real_hosted_config();
+        no_issuer.jwt_issuers = None;
+        assert!(
+            validate_security_config(&no_issuer)
+                .unwrap_err()
+                .to_string()
+                .to_lowercase()
+                .contains("issuer"),
+            "missing JWT issuer must be refused (M15 invariant)"
+        );
+
+        let mut no_audience = valid_real_hosted_config();
+        no_audience.jwt_audiences = None;
+        assert!(
+            validate_security_config(&no_audience)
+                .unwrap_err()
+                .to_string()
+                .to_lowercase()
+                .contains("audience"),
+            "missing JWT audience must be refused (M15 invariant)"
+        );
+
+        let mut no_secret = valid_real_hosted_config();
+        no_secret.jwt_secret = None;
+        validate_security_config(&no_secret).expect_err("an empty JWT secret must be refused");
+    }
+
+    #[test]
+    fn missing_or_short_sso_kek_is_refused() {
+        let mut no_kek = valid_real_hosted_config();
+        no_kek.platform.sso_secrets_kek = None;
+        assert!(
+            validate_security_config(&no_kek)
+                .unwrap_err()
+                .to_string()
+                .to_lowercase()
+                .contains("kek"),
+            "a missing SSO KEK must be refused (M15-G2 invariant)"
+        );
+
+        let mut short_kek = valid_real_hosted_config();
+        short_kek.platform.sso_secrets_kek = Some((vec![0u8; 16], "short".to_string()));
+        validate_security_config(&short_kek).expect_err("a non-32-byte SSO KEK must be refused");
+    }
+
+    #[test]
+    fn readiness_fixtures_path_skips_real_hosted_checks() {
+        // The OSS / readiness fixtures path (local_identity_fixtures_enabled) is
+        // NOT subject to the real-hosted invariants — it may run on SQLite without
+        // a KEK / JWT trust, and is never the real-hosted surface.
+        let mut fixtures = valid_real_hosted_config();
+        fixtures.database_path = "sqlite::memory:".to_string();
+        fixtures.platform.local_identity_fixtures_enabled = true;
+        fixtures.platform.sso_secrets_kek = None;
+        fixtures.jwt_issuers = None;
+        fixtures.jwt_audiences = None;
+        validate_security_config(&fixtures)
+            .expect("the readiness fixtures path must not require the hosted invariants");
+        assert!(
+            !is_real_hosted(&fixtures),
+            "the fixtures path must not select the real-hosted surface"
         );
     }
 }

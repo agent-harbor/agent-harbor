@@ -158,6 +158,16 @@ fn hosted_config(db_url: &str) -> ServerConfig {
             enabled: true,
             local_identity_fixtures_enabled: false,
             billing_service_url: None,
+            // Single-URL serving: the migration DSN is reused as the request-role
+            // serving pool (with a per-connection `SET ROLE ah_request`), so no
+            // separate serving DSN is configured. The boot assertion still verifies
+            // the RLS posture, so isolation is never weakened.
+            serving_database_url: None,
+            // M15-G2 fail-closed: the real-hosted plane now requires a 32-byte KEK.
+            // A fixed test KEK (NEVER production) satisfies the invariant.
+            sso_secrets_kek: Some((vec![0x42u8; 32], "hosted-rls-boot-test-kek-v1".to_string())),
+            canonical_origin: None,
+            marketing_root: None,
         },
         ..Default::default()
     }

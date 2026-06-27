@@ -84,6 +84,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("AH_API_KEY").ok(),
     );
 
+    // Real-hosted platform-plane environment. These feed the forced-RLS hosted
+    // serving boot (the request-role serving DSN, the enterprise-SSO KEK) and the
+    // M15-G1 front-door layer (canonical origin + marketing root). They are only
+    // consulted on the real-hosted boot branch; env values OVERRIDE any TOML
+    // values so an operator can inject secrets without a config file. The KEK is
+    // env-only (never read from TOML) and decoded with the shared helper so the
+    // server and the access-point accept byte-identical key encodings.
+    if let Some(url) = std::env::var("AH_SERVING_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
+        config.platform.serving_database_url = Some(url);
+    }
+    if let Some(raw) = std::env::var("SSO_SECRETS_KEK").ok().filter(|s| !s.is_empty()) {
+        match ah_rest_server::config::decode_sso_kek(&raw) {
+            Some(bytes) => {
+                let kek_id = std::env::var("SSO_SECRETS_KEK_ID")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "sso-kek-env-v1".to_string());
+                config.platform.sso_secrets_kek = Some((bytes, kek_id));
+            }
+            None => {
+                // Leave the KEK unset so `validate_security_config` fails closed
+                // with a precise message rather than silently serving without one.
+                tracing::error!(
+                    "SSO_SECRETS_KEK is set but does not decode to a 32-byte hex/base64 key; \
+                     leaving the hosted SSO KEK unset (boot will fail closed)"
+                );
+            }
+        }
+    }
+    if let Some(origin) = std::env::var("AH_CANONICAL_ORIGIN").ok().filter(|s| !s.is_empty()) {
+        config.platform.canonical_origin = Some(origin);
+    }
+    if let Some(root) = std::env::var("AH_MARKETING_ROOT").ok().filter(|s| !s.is_empty()) {
+        config.platform.marketing_root = Some(root);
+    }
+
     tracing::info!(
         bind_addr = %config.bind_addr,
         acp_enabled = config.acp.enabled,
