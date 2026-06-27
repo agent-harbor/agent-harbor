@@ -698,15 +698,22 @@ async fn forget_executor_session_route(
     expected_executor_id: Option<&str>,
     reason: &str,
 ) {
-    if let Some(router) = state.executor_session_router.as_ref() {
-        let mut route_session_ids = vec![session_id.to_string()];
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return;
+    };
+    let parent_route_session_ids: Vec<String> =
         match state.session_store.get_session(session_id).await {
             Ok(Some(internal)) => {
+                let mut parents: Vec<String> = Vec::new();
                 for parent_session_id in &internal.session.parent_session_ids {
-                    push_unique_non_blank(&mut route_session_ids, parent_session_id);
+                    push_unique_non_blank(&mut parents, parent_session_id);
                 }
+                // The own session id is handled separately and must not be
+                // treated as a parent alias.
+                parents.retain(|id| id != session_id);
+                parents
             }
-            Ok(None) => {}
+            Ok(None) => Vec::new(),
             Err(err) => {
                 tracing::warn!(
                     session_id,
@@ -714,30 +721,58 @@ async fn forget_executor_session_route(
                     error = %err,
                     "failed to load VM session metadata while forgetting executor routes"
                 );
+                Vec::new()
             }
-        }
+        };
 
-        for route_session_id in route_session_ids {
-            let removed = if let Some(expected_executor_id) = expected_executor_id {
-                router
-                    .forget_session_route_if_executor_matches(
-                        &route_session_id,
-                        expected_executor_id,
-                    )
-                    .await
-            } else {
-                router.forget_session_route(&route_session_id).await;
-                true
-            };
+    // The session's own route is keyed by its own session id and can only
+    // have been registered by this session's launch — `launch_session_id`
+    // builds the key from the launch's per-VM bootstrap_jti, which is
+    // unique per launch. Unconditional removal is therefore safe and acts
+    // as a defense-in-depth sweep even when `expected_executor_id` is
+    // missing because the launch spec was already drained by an earlier
+    // teardown.
+    router.forget_session_route(session_id).await;
+    tracing::debug!(
+        session_id,
+        launch_session_id = %session_id,
+        expected_executor_id,
+        reason,
+        "forgot executor session route during VM session launch teardown"
+    );
+
+    // Parent-alias routes can be rebound by a different live session that
+    // shares the same parent_session_id. When the launch spec is missing
+    // we cannot prove this teardown still owns the alias, so we MUST NOT
+    // remove it. Unconditional removal here would silently de-route the
+    // current owner's `/api/v1/sessions/{parent}/diff` dispatch and force
+    // it through the host-local fallback, exposing stale or wrong
+    // workspace state to subsequent reads.
+    let Some(expected_executor_id) = expected_executor_id else {
+        if !parent_route_session_ids.is_empty() {
             tracing::debug!(
-                session_id = %route_session_id,
-                launch_session_id = %session_id,
-                expected_executor_id,
-                removed,
+                session_id,
                 reason,
-                "forgot executor session route during VM session launch teardown"
+                parent_count = parent_route_session_ids.len(),
+                "executor parent-alias cleanup skipped: spec already drained by an earlier \
+                 teardown; surviving aliases belong to a different live session"
             );
         }
+        return;
+    };
+
+    for route_session_id in parent_route_session_ids {
+        let removed = router
+            .forget_session_route_if_executor_matches(&route_session_id, expected_executor_id)
+            .await;
+        tracing::debug!(
+            session_id = %route_session_id,
+            launch_session_id = %session_id,
+            expected_executor_id,
+            removed,
+            reason,
+            "forgot executor session route during VM session launch teardown"
+        );
     }
 }
 
@@ -1784,6 +1819,110 @@ mod tests {
                 assert_eq!(executor_session_id, new_session_id);
             }
             other => panic!("rebound parent alias should survive old child teardown: {other:?}"),
+        }
+    }
+
+    /// Lifecycle regression: a second teardown for the same session id MUST
+    /// NOT unconditionally forget executor routes that have since been
+    /// re-registered by a different live session.
+    ///
+    /// Scenario:
+    ///   1. Session A finishes (terminal response) and its launch teardown
+    ///      runs once: the spec is removed and the conditional-forget cleans
+    ///      up the parent alias because executor_id matches.
+    ///   2. Session B launches with the same `parent_session_id` and
+    ///      registers the alias under a different live executor (vm-Y).
+    ///   3. A redundant teardown for session A fires (e.g. follow-up
+    ///      `DELETE /sessions/A`). The spec is now `None`, but session A's
+    ///      row still records `parent_session_ids=[parent_p]`.
+    ///
+    /// Without the fix the second teardown takes the "unconditional forget"
+    /// branch (because there is no expected_executor_id) and removes
+    /// session B's freshly-registered alias, breaking executor dispatch for
+    /// session B's `/api/v1/sessions/{parent}/diff` reads and forcing them
+    /// through the host-local fallback — which can expose the wrong tenant's
+    /// AgentFS state if the host happens to hold a stale local mirror under
+    /// the same parent id.
+    #[tokio::test]
+    async fn redundant_teardown_after_spec_drained_preserves_new_owner_parent_alias() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        state.vm_session_launcher =
+            crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        let old_session_id = "vm-session-old-after-terminal";
+        let new_session_id = "vm-session-new-owner";
+        let new_executor_id = "vm-new-owner-executor";
+        let parent_session_id = "parent-recording-double-teardown";
+
+        // Pre-condition: session A's row still records the parent alias even
+        // though its launch already completed and its routes were cleaned up.
+        let mut old_request = sample_request(Some("terminal session"));
+        old_request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &old_request,
+            old_session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Completed,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+
+        // No active launch spec for session A — the first teardown already
+        // drained it.
+
+        // A different live session (B) now owns the parent alias.
+        router
+            .set_executor_route_alias(parent_session_id, new_session_id, new_executor_id, client)
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let tore_down = teardown_active_vm_session_launch(
+            &state,
+            old_session_id,
+            "redundant delete after terminal teardown",
+        )
+        .await
+        .expect("redundant teardown should succeed");
+
+        assert!(
+            !tore_down,
+            "redundant teardown for an already-drained session must report no spec was reaped"
+        );
+        match router.route_session(parent_session_id).await {
+            Some(crate::executor_routing::ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(
+                    executor_id, new_executor_id,
+                    "parent alias must continue to point at the new owner's executor"
+                );
+                assert_eq!(
+                    executor_session_id, new_session_id,
+                    "parent alias must continue to point at the new owner's child session"
+                );
+            }
+            other => panic!(
+                "redundant teardown after a drained spec must not forget the new owner's \
+                 parent alias: {other:?}"
+            ),
         }
     }
 
