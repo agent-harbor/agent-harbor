@@ -60,7 +60,7 @@ use async_trait::async_trait;
 
 const DEFAULT_VM_SESSION_CPUS: u32 = 4;
 const DEFAULT_VM_SESSION_MEMORY_MB: u32 = 8192;
-const DEFAULT_VM_SESSION_DISK_GB: u32 = 80;
+const DEFAULT_VM_SESSION_DISK_GB: u32 = 160;
 
 /// Production launcher backed by a long-lived [`TartOrchestrator`].
 ///
@@ -692,7 +692,7 @@ mod tests {
     async fn cloud_init_launcher_uses_base_image_identity_and_teardown() {
         let _cpus = EnvGuard::set("AH_VM_SESSION_CPUS", "4");
         let _memory = EnvGuard::set("AH_VM_SESSION_MEMORY_MB", "8192");
-        let _disk = EnvGuard::set("AH_VM_SESSION_DISK_GB", "80");
+        let _disk = EnvGuard::set("AH_VM_SESSION_DISK_GB", "160");
         let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
         let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
         let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
@@ -733,7 +733,7 @@ mod tests {
             "daemon-backed VM sessions must not fall back to QEMU's 2 GiB default, got {create_args:?}"
         );
         assert!(
-            create_args.iter().any(|arg| arg == "disk_gb=80"),
+            create_args.iter().any(|arg| arg == "disk_gb=160"),
             "daemon-backed VM sessions must pass enough disk for Nix/Cargo caches, got {create_args:?}"
         );
         assert!(

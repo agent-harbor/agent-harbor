@@ -36,7 +36,7 @@ new offenders before they land. It serves three downstream readers:
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Host platform                | macOS 26 / Apple Silicon (Darwin arm64).                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Guest image                  | **In production:** `nixos-ah-test-guest` (M34, `agent-harbor/nix/vm-recipes/ah-test-guest/`) booted under **Tart-Linux-ARM** on the macOS host. **2026-06-01 measurement pass (this doc's numbers):** `ghcr.io/cirruslabs/ubuntu:latest` Tart guest (Ubuntu 24.04.4 LTS aarch64, kernel 6.17) with the AH devshell installed inline because the M34 NixOS QCOW2 cannot be realised on the macOS host (see "Triage path actually used" below). |
-| Guest CPU / RAM / disk       | 8 vCPU / 16 GiB RAM / 80 GiB disk (matches M34 defaults; Tart disk was resized from the 20 GiB base via `tart set --disk-size 80`).                                                                                                                                                                                                                                                                                                           |
+| Guest CPU / RAM / disk       | 8 vCPU / 16 GiB RAM / 160 GiB disk (matches the current VM session default; Tart disk is resized from the 20 GiB base via `tart set --disk-size 160`).                                                                                                                                                                                                                                                                                        |
 | Host headroom during the run | host kept idle: editor, browser, mail clients closed; host activity monitor sampled by the harness driving the VM.                                                                                                                                                                                                                                                                                                                            |
 | Test command                 | Per-target `cargo test -p <crate> -- --test-threads=N` driven over SSH from the host. Workspace-wide `just test-all` is NOT invoked even inside the guest during this pass — the goal is to instrument individual offender targets, not produce a workspace-wide JUnit run. The workspace-wide run is the next phase, after the M34 image lands and the offenders have all been cross-checked individually.                                   |
 | Source sync                  | `rsync -aHx` over SSH from host → guest, source-only (excludes `target/`, `node_modules/`, `.git/`, `.mitmproxy/`, `electron-app/`, `nix-out/`, `manual-tests/`, `resources/`, `.opencode/`, `tmp/`, `logs/`, `test-runs/`). 5.06 GB synced in 20s. Production runs use `ah-mutagen-sync` (M24); rsync is sufficient for a measurement-only pass where the source is not edited between runs.                                                 |
@@ -337,12 +337,15 @@ measurement.
 
 ### 2026-06-02 measurement pass — Tart Ubuntu guest under stress-ng
 
-Per-host params files (workstation profile: 8 vCPU / 16 GiB / 100 GiB)
+Per-host params files (workstation profile: 8 vCPU / 16 GiB / 160 GiB)
 were exercised end-to-end on a 2026-06-02 measurement pass against the
 `ah-test-runner` Tart Ubuntu 24.04 ARM guest preserved from the M33
-bring-up. The guest was sized at 8 vCPU / 16 GiB / 80 GiB (one disk-cap
-slot under the M34 reference; this lower cap was chosen to validate the
-"smaller host" failure mode at the same time).
+bring-up. The original guest was sized at 8 vCPU / 16 GiB / 80 GiB to
+validate the "smaller host" failure mode; VM-backed `ah review` sessions
+later reproduced that 80 GiB is not enough for cold package-scoped
+nextest builds because the test harness builds broad helper binaries
+before the package run.
+Use the 160 GiB profile for current development and review sessions.
 
 **Host-side responsiveness benchmark.** The probe used the
 `/usr/bin/time -p sh -c 'yes | head -c 100M >/dev/null'` formulation

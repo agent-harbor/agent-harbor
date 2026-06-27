@@ -28,14 +28,19 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::fs::{File, metadata};
+use std::io::Write as IoWrite;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use ah_local_db::{
     AdmissionController, AdmissionDecision, ConnectionBudget, Database, OperationClass,
-    TenantContext, TenantId, Workload,
+    TaskLaunchParamsRecord, TenantContext, TenantId, Workload,
 };
+use ah_rest_api_contract::SessionStatus as ContractSessionStatus;
 use ah_rest_server::enrollment::svid::SvidIssuer;
 use ah_rest_server::enrollment::tokens::BootstrapTokenIssuer;
 use ah_rest_server::enrollment::{
@@ -44,7 +49,7 @@ use ah_rest_server::enrollment::{
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use ah_rest_server::handlers::sessions::{delete_session, stop_session};
 use ah_rest_server::handlers::vm_sessions::{VmSessionErrorBody, launch};
-use ah_rest_server::models::SessionStore;
+use ah_rest_server::models::{InternalSession, SessionStore};
 use ah_rest_server::vm_session_launcher::{StubVmSessionLauncher, VmLaunchSpec};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, auth::Claims, mock_dependencies::MockServerDependencies,
@@ -55,9 +60,53 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 const TEST_ISSUER_SECRET: &[u8] = b"lr3-vm-session-launch-test-secret";
 const TEST_REST_JWT_SECRET: &str = "vm-session-launch-rest-jwt-secret";
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "ah-vm-session-launch-{name}-{}.log",
+            Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, msg: impl AsRef<str>) {
+        writeln!(self.file, "{}", msg.as_ref()).expect("write test log");
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn size(&self) -> u64 {
+        metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "test log: {} ({} bytes)",
+                self.path.display(),
+                self.size()
+            );
+        }
+    }
+}
 
 struct Harness {
     base_url: String,
@@ -1579,5 +1628,280 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
             .expect("get session")
             .is_none(),
         "deleted session row must NOT be resurrected by the launch handler's terminal-record path"
+    );
+}
+
+// =============================================================================
+// (8) Lifecycle: a concurrent `delete_session` issued between the initial
+//     Provisioning row insert and active-launch spec registration must tear
+//     down the launch instead of letting the handler boot a stale VM.
+// =============================================================================
+
+struct InsertHookSessionStore {
+    inner: Arc<dyn SessionStore>,
+    insert_done: Arc<tokio::sync::Notify>,
+    insert_unblock: Arc<tokio::sync::Notify>,
+    hook_armed: Arc<AtomicBool>,
+}
+
+struct InsertHookHandle {
+    insert_done: Arc<tokio::sync::Notify>,
+    insert_unblock: Arc<tokio::sync::Notify>,
+}
+
+impl InsertHookSessionStore {
+    fn new(inner: Arc<dyn SessionStore>) -> (Arc<Self>, InsertHookHandle) {
+        let insert_done = Arc::new(tokio::sync::Notify::new());
+        let insert_unblock = Arc::new(tokio::sync::Notify::new());
+        let hook_armed = Arc::new(AtomicBool::new(true));
+        let store = Arc::new(Self {
+            inner,
+            insert_done: insert_done.clone(),
+            insert_unblock: insert_unblock.clone(),
+            hook_armed: hook_armed.clone(),
+        });
+        let handle = InsertHookHandle {
+            insert_done,
+            insert_unblock,
+        };
+        (store, handle)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for InsertHookSessionStore {
+    async fn create_session(
+        &self,
+        request: &ah_rest_api_contract::CreateTaskRequest,
+    ) -> anyhow::Result<Vec<String>> {
+        self.inner.create_session(request).await
+    }
+
+    async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
+        self.inner.get_session(session_id).await
+    }
+
+    async fn update_session(
+        &self,
+        session_id: &str,
+        session: &InternalSession,
+    ) -> anyhow::Result<()> {
+        self.inner.update_session(session_id, session).await
+    }
+
+    async fn insert_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        launch_params: Option<TaskLaunchParamsRecord>,
+    ) -> anyhow::Result<()> {
+        self.inner.insert_session(session, task_id, launch_params).await?;
+        if self.hook_armed.swap(false, AtomicOrdering::SeqCst) {
+            self.insert_done.notify_one();
+            self.insert_unblock.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        self.inner.delete_session(session_id).await
+    }
+
+    async fn list_sessions(
+        &self,
+        filters: &ah_rest_api_contract::FilterQuery,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::Session>> {
+        self.inner.list_sessions(filters).await
+    }
+
+    async fn add_session_event(
+        &self,
+        session_id: &str,
+        event: ah_rest_api_contract::SessionEvent,
+    ) -> anyhow::Result<()> {
+        self.inner.add_session_event(session_id, event).await
+    }
+
+    async fn add_session_log(
+        &self,
+        session_id: &str,
+        log: ah_rest_api_contract::LogEntry,
+    ) -> anyhow::Result<()> {
+        self.inner.add_session_log(session_id, log).await
+    }
+
+    async fn get_session_logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::LogEntry>> {
+        self.inner.get_session_logs(session_id, query).await
+    }
+
+    async fn get_session_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::SessionEvent>> {
+        self.inner.get_session_events(session_id).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not_leak_vm_launch() {
+    let mut log = TestLog::new("row-spec-delete-race");
+    log.record("delete in row/spec window must cancel launch");
+
+    let deps = MockServerDependencies::new(ServerConfig::default()).await.expect("mock deps");
+    let mut state = deps.into_state();
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca("Lifecycle Insert Window CA")),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let inner_store: Arc<dyn SessionStore> = state.session_store.clone();
+    let (hook_store, hook_handle) = InsertHookSessionStore::new(inner_store);
+    state.session_store = hook_store.clone() as Arc<dyn SessionStore>;
+
+    let vm_name = "lifecycle-row-spec-delete-race";
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "tart".to_string(),
+        vm_name: vm_name.to_string(),
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("agent must not run under revoked authority".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: None,
+        cwd: None,
+        model: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: Some(ADMISSION_TEST_TENANT.to_string()),
+        project_id: Some("ah-local-default".to_string()),
+        enrollment_timeout_ms: Some(2_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
+    };
+
+    let state_for_handler = state.clone();
+    let launch_join = tokio::spawn(async move {
+        ah_rest_server::handlers::vm_sessions::launch(
+            Extension(admission_tenant_ctx()),
+            State(state_for_handler),
+            Json(req),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), hook_handle.insert_done.notified())
+        .await
+        .expect("launch handler must reach the Provisioning insert");
+
+    let session_id = {
+        let active = state.active_vm_session_launches.lock().await;
+        assert_eq!(
+            active.len(),
+            1,
+            "the launch spec must be registered before the Provisioning row insert returns"
+        );
+        let (session_id, spec) = active.iter().next().expect("active launch spec");
+        assert_eq!(
+            spec.vm_name, vm_name,
+            "registered launch spec must target the requested VM"
+        );
+        session_id.clone()
+    };
+    log.record(format!("session id: {session_id}"));
+
+    let row = hook_store
+        .get_session(&session_id)
+        .await
+        .expect("get session")
+        .expect("Provisioning row must exist before delete");
+    assert_eq!(row.session.status, ContractSessionStatus::Provisioning);
+
+    delete_session(
+        Extension(admission_tenant_ctx()),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("delete_session must succeed during the insert window");
+
+    assert!(
+        hook_store
+            .get_session(&session_id)
+            .await
+            .expect("get session after delete")
+            .is_none(),
+        "delete_session must remove the Provisioning row"
+    );
+
+    hook_handle.insert_unblock.notify_one();
+
+    let response = tokio::time::timeout(Duration::from_secs(15), launch_join)
+        .await
+        .expect("launch handler must terminate after mid-insert delete")
+        .expect("launch handler future must not panic");
+
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read response body");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("response is JSON");
+    let status = value.get("status").and_then(|v| v.as_str()).unwrap_or_default();
+    log.record(format!("final status: {status}"));
+
+    assert_eq!(
+        status,
+        "cancelled",
+        "delete during row/spec interleaving must cancel launch; got status={status:?}. \
+         log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+
+    let teardown_calls = launcher.recorded_teardown_calls().await;
+    assert!(
+        !teardown_calls.is_empty(),
+        "launcher.teardown must run after mid-insert cancellation; got {teardown_calls:?}"
+    );
+    assert!(
+        teardown_calls.iter().all(|name| name == vm_name),
+        "teardown must target the requested VM; got {teardown_calls:?}"
+    );
+    assert!(
+        state.active_vm_session_launches.lock().await.is_empty(),
+        "REST active-launch registry must be drained after mid-insert cancellation"
     );
 }

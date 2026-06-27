@@ -350,20 +350,6 @@ pub async fn launch(
         }
     };
     let session_id = launch_session_id(&req.vm_name, &minted.jti);
-    record_vm_session_state(
-        &state,
-        &req,
-        &session_id,
-        &tenant_id,
-        project_id.as_deref(),
-        VmSessionRecordUpdate::new(
-            SessionStatus::Provisioning,
-            &[],
-            VmSessionRecordMode::InsertOrUpdate,
-        ),
-    )
-    .await;
-
     // (2) Hand the JWT to the pluggable launcher (CLI-side wiring
     //     stages the share + boots the VM).
     let spec = VmLaunchSpec {
@@ -381,16 +367,28 @@ pub async fn launch(
         tenant_id: tenant_id.clone(),
         project_id: project_id.clone(),
     };
-    // Lifecycle: register the spec in the active-launch map BEFORE
-    // calling the launcher. If the request future is cancelled or the
-    // launcher's `launch()` itself yields and is dropped after a
-    // partial boot side-effect, a subsequent `stop`/`delete` on this
-    // session id can still find the spec and route teardown into the
-    // launcher. Pre-registration is safe even when no resource is
-    // created: every production launcher's `teardown` is idempotent
-    // against an unknown VM/lease (Cloud: no lease row → no-op;
-    // Tart/CloudInit: missing `active_vms` entry → no-op).
+    // Lifecycle: register the spec before any await that can expose this
+    // session to concurrent stop/delete handlers. Those handlers first gate on
+    // the session row and then consult the active-launch map; inserting the
+    // row first would let a concurrent delete remove the row while teardown
+    // sees no launch spec, after which this handler could still boot the VM.
+    //
+    // Pre-registration is safe even when no resource exists yet because the
+    // production launchers make teardown idempotent for unknown resources.
     remember_active_vm_session_launch(&state, &session_id, spec.clone()).await;
+    record_vm_session_state(
+        &state,
+        &req,
+        &session_id,
+        &tenant_id,
+        project_id.as_deref(),
+        VmSessionRecordUpdate::new(
+            SessionStatus::Provisioning,
+            &[],
+            VmSessionRecordMode::InsertOrUpdate,
+        ),
+    )
+    .await;
     let launch_result = state.vm_session_launcher.launch(&spec).await;
 
     // Lifecycle: a concurrent `stop_session` / `cancel_session` / `delete`

@@ -230,7 +230,7 @@ ssh_user = "agent"
 # cache-priming stage does not depend on a small local default.
 cpus = 4
 memory_mb = 8192
-disk_gb = 80
+disk_gb = 160
 
 # Optional. Minimum AH binary version required to execute this recipe.
 # Driver refuses to run a recipe whose `min_ah_version` is newer than
