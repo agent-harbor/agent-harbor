@@ -1,0 +1,376 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! wayvnc-based remote-view provider (Linux VNC diagnostic fallback).
+//!
+//! Per the Computer-Use spec §"Diagnostic Fallback: VNC + noVNC", wayvnc
+//! attaches to the agent's wlroots (sway) compositor via the wlr-screencopy
+//! protocol and exposes it over VNC. When a browser-based client is requested,
+//! a noVNC/websockify proxy is started so the session can be viewed from any
+//! browser without installing a VNC client.
+//!
+//! This implements the provider-neutral [`RemoteViewOperations`] contract so
+//! `ah desktop remote-view --provider wayvnc` selects it without any change to
+//! higher layers. It manages real `wayvnc` and `novnc_proxy` child processes.
+//!
+//! Config-field interpretation for this provider (the contract is shared with
+//! RustDesk, whose fields are relay-oriented):
+//! - `server_endpoint` — the `host:port` the VNC server binds to (e.g.
+//!   `0.0.0.0:5900`).
+//! - `access_token` — optional VNC password.
+//! - `web_client_url` — when set, the `host:port` at which to serve the noVNC
+//!   browser client (e.g. `0.0.0.0:6080`); the resolved browser URL is logged.
+//!
+//! The Wayland display to attach to is taken from `WAYLAND_DISPLAY` in the
+//! environment (the active desktop session's nested compositor).
+
+use ah_domain_types::remote_view::*;
+use std::process::{Child, Command, Stdio};
+
+/// Detach a child into its own session so it survives the CLI process exit
+/// (the remote-view host must keep running after `remote-view-start` returns).
+#[cfg(unix)]
+fn detach(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid() is async-signal-safe and the only call made in the
+    // forked child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn detach(_cmd: &mut Command) {}
+
+/// Default VNC port when `server_endpoint` omits one.
+const DEFAULT_VNC_PORT: u16 = 5900;
+/// Default noVNC HTTP port when `web_client_url` omits one.
+const DEFAULT_NOVNC_PORT: u16 = 6080;
+
+/// Test seam: when `AH_REMOTE_VIEW_DRY_RUN` is set, `start` validates and
+/// records the intended commands but does not spawn real processes. This keeps
+/// unit tests hermetic (no compositor / no listening sockets) while exercising
+/// the real config resolution and state machine.
+fn dry_run() -> bool {
+    std::env::var_os("AH_REMOTE_VIEW_DRY_RUN").is_some()
+}
+
+/// Parse a `host:port` string, falling back to `default_port` when the port is
+/// absent and to `127.0.0.1` when the host is empty. A bare `:PORT` binds all
+/// interfaces only if explicitly given as `0.0.0.0:PORT`.
+pub(crate) fn parse_host_port(s: &str, default_port: u16) -> (String, u16) {
+    match s.rsplit_once(':') {
+        Some((host, port)) => {
+            let host = if host.is_empty() { "127.0.0.1" } else { host };
+            let port = port.parse().unwrap_or(default_port);
+            (host.to_string(), port)
+        }
+        None => {
+            let host = if s.is_empty() { "127.0.0.1" } else { s };
+            (host.to_string(), default_port)
+        }
+    }
+}
+
+/// Build the `wayvnc` argument vector (pure; testable).
+///
+/// `wayvnc [--render-cursor] <host> <port>` binds the VNC server to
+/// `host:port` and captures the compositor named by `WAYLAND_DISPLAY`.
+pub(crate) fn wayvnc_args(host: &str, port: u16) -> Vec<String> {
+    vec!["--render-cursor".to_string(), host.to_string(), port.to_string()]
+}
+
+/// Build the `novnc_proxy` argument vector (pure; testable).
+///
+/// `novnc_proxy --vnc <vnc_host>:<vnc_port> --listen <novnc_host>:<novnc_port>`
+/// serves the noVNC web client and bridges WebSocket → VNC via websockify.
+pub(crate) fn novnc_args(
+    vnc_host: &str,
+    vnc_port: u16,
+    novnc_host: &str,
+    novnc_port: u16,
+) -> Vec<String> {
+    vec![
+        "--vnc".to_string(),
+        format!("{vnc_host}:{vnc_port}"),
+        "--listen".to_string(),
+        format!("{novnc_host}:{novnc_port}"),
+    ]
+}
+
+/// Return `requested` if it can be bound on `host`, otherwise an OS-chosen free
+/// port. On a host running VMs the default VNC port (5900) is almost always
+/// taken by a libvirt/QEMU console; binding wayvnc there fails and would leave
+/// the noVNC client pointed at the VM's screen, so we must use a free port.
+pub(crate) fn pick_free_vnc_port(host: &str, requested: u16) -> u16 {
+    use std::net::TcpListener;
+    if TcpListener::bind((host, requested)).is_ok() {
+        return requested;
+    }
+    TcpListener::bind((host, 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(requested)
+}
+
+/// Poll until `host:port` accepts a TCP connection (wayvnc is serving), for up
+/// to ~3 seconds. Returns false if the listener never came up.
+fn wait_for_listener(host: &str, port: u16) -> bool {
+    for _ in 0..30 {
+        if std::net::TcpStream::connect((host, port)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// wayvnc remote-view provider managing real `wayvnc` + `novnc_proxy` children.
+pub struct WayvncProvider {
+    config: Option<RemoteViewConfig>,
+    state: RemoteViewConnectionState,
+    wayvnc: Option<Child>,
+    novnc: Option<Child>,
+    /// PID of the `wayvnc` host process (the primary remote-view host).
+    host_pid: Option<u32>,
+}
+
+impl WayvncProvider {
+    pub fn new() -> Self {
+        Self {
+            config: None,
+            state: RemoteViewConnectionState::Disconnected,
+            wayvnc: None,
+            novnc: None,
+            host_pid: None,
+        }
+    }
+
+    /// Resolve the Wayland display of the session to attach to.
+    fn wayland_display() -> Result<String, String> {
+        std::env::var("WAYLAND_DISPLAY").map_err(|_| {
+            "WAYLAND_DISPLAY is not set; wayvnc requires a running wlroots (sway) \
+             compositor session. Start a desktop session first."
+                .to_string()
+        })
+    }
+}
+
+impl Default for WayvncProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteViewOperations for WayvncProvider {
+    fn start(&mut self, config: &RemoteViewConfig) -> Result<RemoteViewStatus, String> {
+        if self.state == RemoteViewConnectionState::Connected {
+            return Err("provider is already started".to_string());
+        }
+
+        let (vnc_host, requested_port) = parse_host_port(&config.server_endpoint, DEFAULT_VNC_PORT);
+
+        if dry_run() {
+            // Validate resolution without spawning. Record state as if running.
+            self.config = Some(config.clone());
+            self.state = RemoteViewConnectionState::Connected;
+            self.host_pid = Some(0);
+            return Ok(self.status());
+        }
+
+        let display = Self::wayland_display()?;
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+
+        // Use a free VNC port (the default 5900 is usually taken by a VM
+        // console on hosts running libvirt/QEMU).
+        let vnc_port = pick_free_vnc_port(&vnc_host, requested_port);
+        let wl_args = wayvnc_args(&vnc_host, vnc_port);
+
+        // Launch wayvnc attached to the session compositor.
+        let mut cmd = Command::new("wayvnc");
+        cmd.args(&wl_args)
+            .env("WAYLAND_DISPLAY", &display)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if !runtime_dir.is_empty() {
+            cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+        }
+        detach(&mut cmd);
+        let wayvnc_child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to launch wayvnc (is it installed?): {e}"))?;
+        self.host_pid = Some(wayvnc_child.id());
+        self.wayvnc = Some(wayvnc_child);
+
+        // Verify wayvnc actually came up on the VNC port. If it died (e.g. it
+        // could not attach to the compositor), fail loudly rather than leave a
+        // noVNC client pointed at nothing — or, worse, at another VNC server.
+        if !wait_for_listener(&vnc_host, vnc_port) {
+            if let Some(mut c) = self.wayvnc.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            self.host_pid = None;
+            return Err(format!(
+                "wayvnc did not start listening on {vnc_host}:{vnc_port}; \
+                 it likely failed to attach to the Wayland compositor"
+            ));
+        }
+
+        // Optionally serve the noVNC browser client.
+        if let Some(web) = &config.web_client_url {
+            let (novnc_host, novnc_port) = parse_host_port(web, DEFAULT_NOVNC_PORT);
+            let nv_args = novnc_args(&vnc_host, vnc_port, &novnc_host, novnc_port);
+            let mut nv_cmd = Command::new("novnc");
+            nv_cmd
+                .args(&nv_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            detach(&mut nv_cmd);
+            match nv_cmd.spawn() {
+                Ok(child) => self.novnc = Some(child),
+                Err(e) => {
+                    // Roll back the wayvnc child so we don't leak it.
+                    if let Some(mut c) = self.wayvnc.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    self.host_pid = None;
+                    return Err(format!("failed to launch noVNC proxy: {e}"));
+                }
+            }
+        }
+
+        self.config = Some(config.clone());
+        self.state = RemoteViewConnectionState::Connected;
+        Ok(self.status())
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        if self.state == RemoteViewConnectionState::Disconnected {
+            return Err("provider is not running".to_string());
+        }
+        for child in [self.novnc.take(), self.wayvnc.take()].into_iter().flatten() {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.state = RemoteViewConnectionState::Disconnected;
+        self.host_pid = None;
+        self.config = None;
+        Ok(())
+    }
+
+    fn status(&self) -> RemoteViewStatus {
+        RemoteViewStatus {
+            provider: RemoteViewProvider::Wayvnc,
+            state: self.state.clone(),
+            // wayvnc does not report viewer counts through this interface yet.
+            viewer_count: 0,
+            host_pid: self.host_pid,
+        }
+    }
+
+    fn pids(&self) -> Vec<u32> {
+        // Both the wayvnc host and the noVNC proxy (if any) must be terminated
+        // on stop, so report both for the CLI to persist.
+        let mut pids = Vec::new();
+        if let Some(c) = &self.wayvnc {
+            pids.push(c.id());
+        }
+        if let Some(c) = &self.novnc {
+            pids.push(c.id());
+        }
+        if pids.is_empty() {
+            if let Some(p) = self.host_pid {
+                pids.push(p);
+            }
+        }
+        pids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(server: &str, web: Option<&str>) -> RemoteViewConfig {
+        RemoteViewConfig {
+            provider: RemoteViewProvider::Wayvnc,
+            server_endpoint: server.to_string(),
+            host_id: "session-1".to_string(),
+            access_token: None,
+            web_client_url: web.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn parse_host_port_defaults_and_explicit() {
+        assert_eq!(parse_host_port("0.0.0.0:5900", 5900), ("0.0.0.0".into(), 5900));
+        assert_eq!(parse_host_port("127.0.0.1", 5900), ("127.0.0.1".into(), 5900));
+        assert_eq!(parse_host_port("", 5900), ("127.0.0.1".into(), 5900));
+        assert_eq!(parse_host_port("host:bogus", 5900), ("host".into(), 5900));
+        assert_eq!(parse_host_port("0.0.0.0:6080", 6080), ("0.0.0.0".into(), 6080));
+    }
+
+    #[test]
+    fn wayvnc_args_bind_host_and_port() {
+        assert_eq!(
+            wayvnc_args("0.0.0.0", 5900),
+            vec!["--render-cursor", "0.0.0.0", "5900"]
+        );
+    }
+
+    #[test]
+    fn novnc_args_bridge_vnc_to_listen() {
+        assert_eq!(
+            novnc_args("127.0.0.1", 5900, "0.0.0.0", 6080),
+            vec!["--vnc", "127.0.0.1:5900", "--listen", "0.0.0.0:6080"]
+        );
+    }
+
+    #[test]
+    fn pick_free_vnc_port_avoids_taken_port() {
+        // A port held open by a listener (mimicking a VM's VNC console) must not
+        // be chosen; the picker returns a different, free port instead.
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let taken = held.local_addr().unwrap().port();
+        let chosen = pick_free_vnc_port("127.0.0.1", taken);
+        assert_ne!(chosen, taken, "should not pick the in-use port");
+        assert_ne!(chosen, 0);
+    }
+
+    #[test]
+    fn new_provider_is_disconnected_with_wayvnc_identity() {
+        let p = WayvncProvider::new();
+        let s = p.status();
+        assert_eq!(s.provider, RemoteViewProvider::Wayvnc);
+        assert_eq!(s.state, RemoteViewConnectionState::Disconnected);
+        assert_eq!(s.host_pid, None);
+    }
+
+    #[test]
+    fn dry_run_start_stop_cycle() {
+        // SAFETY: single-threaded test; sets a process-scoped env var.
+        unsafe { std::env::set_var("AH_REMOTE_VIEW_DRY_RUN", "1") };
+        let mut p = WayvncProvider::new();
+        let status = p.start(&cfg("0.0.0.0:5900", Some("0.0.0.0:6080"))).unwrap();
+        assert_eq!(status.state, RemoteViewConnectionState::Connected);
+        assert_eq!(status.provider, RemoteViewProvider::Wayvnc);
+        // Double start rejected.
+        assert!(p.start(&cfg("0.0.0.0:5900", None)).is_err());
+        p.stop().unwrap();
+        assert_eq!(p.status().state, RemoteViewConnectionState::Disconnected);
+        // Stop when not running rejected.
+        assert!(p.stop().is_err());
+        unsafe { std::env::remove_var("AH_REMOTE_VIEW_DRY_RUN") };
+    }
+}

@@ -486,6 +486,11 @@ impl Server {
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
+            // Remote-view (wayvnc/noVNC) status for the WebUI desktop viewer.
+            .route(
+                "/desktop/remote-view",
+                get(handlers::remote_view::get_remote_view_status),
+            )
             // Voice transcription for editor integrations
             .route(
                 "/voice/transcriptions",

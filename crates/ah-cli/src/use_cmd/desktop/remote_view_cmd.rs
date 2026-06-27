@@ -12,6 +12,63 @@ use anyhow::Result;
 use clap::Args;
 
 use super::rustdesk_provider::RustdeskProvider;
+use super::wayvnc_provider::WayvncProvider;
+
+/// Remote-view provider selection for the CLI.
+#[derive(clap::ValueEnum, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProviderArg {
+    /// Upstream RustDesk — primary cross-platform remote-intervention path.
+    #[default]
+    Rustdesk,
+    /// wayvnc + noVNC — Linux VNC diagnostic fallback.
+    Wayvnc,
+}
+
+impl ProviderArg {
+    fn make(&self) -> Box<dyn RemoteViewOperations> {
+        match self {
+            ProviderArg::Rustdesk => Box::new(RustdeskProvider::new()),
+            ProviderArg::Wayvnc => Box::new(WayvncProvider::new()),
+        }
+    }
+}
+
+/// Terminate the persisted remote-view host PIDs (SIGTERM then SIGKILL).
+/// Sentinel/placeholder PIDs (`<= 1`) are skipped to avoid signalling the
+/// whole process group or init.
+#[cfg(unix)]
+fn kill_pids(pids: &[u32]) {
+    for &pid in pids.iter().filter(|&&p| p > 1) {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    // Brief grace period, then force-kill any survivors.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    for &pid in pids.iter().filter(|&&p| p > 1) {
+        unsafe {
+            if libc::kill(pid as libc::pid_t, 0) == 0 {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_pids(_pids: &[u32]) {}
+
+/// Whether any of the persisted host PIDs is still alive.
+#[cfg(unix)]
+fn any_pid_alive(pids: &[u32]) -> bool {
+    pids.iter()
+        .filter(|&&p| p > 1)
+        .any(|&pid| unsafe { libc::kill(pid as libc::pid_t, 0) == 0 })
+}
+
+#[cfg(not(unix))]
+fn any_pid_alive(_pids: &[u32]) -> bool {
+    true
+}
 
 // ---------------------------------------------------------------------------
 // CLI args
@@ -20,9 +77,15 @@ use super::rustdesk_provider::RustdeskProvider;
 /// Start a remote-view session (RustDesk host).
 #[derive(Args, Clone, Debug)]
 pub struct RemoteViewStartArgs {
-    /// Relay/signaling server endpoint.
-    #[arg(long, default_value = "localhost:21116")]
-    pub server: String,
+    /// Remote-view provider to use.
+    #[arg(long, value_enum, default_value_t = ProviderArg::Rustdesk)]
+    pub provider: ProviderArg,
+
+    /// Endpoint to bind/connect. For RustDesk this is the relay/signaling
+    /// server (`host:21116`); for wayvnc it is the VNC bind address
+    /// (`host:port`, default `0.0.0.0:5900`).
+    #[arg(long)]
+    pub server: Option<String>,
 
     /// Host ID to register with the relay server.
     #[arg(long, default_value_t = default_host_id())]
@@ -71,33 +134,41 @@ fn default_host_id() -> String {
 /// Honour `AH_REMOTE_VIEW_STATE_PATH` so concurrent test processes (nextest
 /// runs each test in its own process, so `serial_test::serial` cannot
 /// coordinate across them) can each redirect to a unique file.
-fn state_path() -> std::path::PathBuf {
+pub(crate) fn state_path() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("AH_REMOTE_VIEW_STATE_PATH") {
         return std::path::PathBuf::from(path);
     }
     std::env::temp_dir().join("ah-remote-view-state.json")
 }
 
-/// Serialize the provider state to disk so `stop` and `status` can find it.
-fn save_state(status: &RemoteViewStatus, config: &RemoteViewConfig) -> Result<()> {
+/// Serialize the provider state to disk so `stop` and `status` (separate CLI
+/// processes) can find and terminate a detached remote-view host. `pids` are
+/// the detached host process IDs to signal on stop.
+pub(crate) fn save_state(
+    status: &RemoteViewStatus,
+    config: &RemoteViewConfig,
+    pids: &[u32],
+) -> Result<()> {
     let combined = serde_json::json!({
         "status": status,
         "config": config,
+        "pids": pids,
     });
     std::fs::write(state_path(), serde_json::to_string_pretty(&combined)?)?;
     Ok(())
 }
 
 /// Load persisted state.  Returns `None` if no session has been started.
-fn load_state() -> Option<(RemoteViewStatus, RemoteViewConfig)> {
+pub(crate) fn load_state() -> Option<(RemoteViewStatus, RemoteViewConfig, Vec<u32>)> {
     let data = std::fs::read_to_string(state_path()).ok()?;
     let val: serde_json::Value = serde_json::from_str(&data).ok()?;
     let status: RemoteViewStatus = serde_json::from_value(val["status"].clone()).ok()?;
     let config: RemoteViewConfig = serde_json::from_value(val["config"].clone()).ok()?;
-    Some((status, config))
+    let pids: Vec<u32> = serde_json::from_value(val["pids"].clone()).unwrap_or_default();
+    Some((status, config, pids))
 }
 
-fn clear_state() {
+pub(crate) fn clear_state() {
     let _ = std::fs::remove_file(state_path());
 }
 
@@ -107,20 +178,38 @@ fn clear_state() {
 
 impl RemoteViewStartArgs {
     pub async fn run(self) -> Result<()> {
+        let domain_provider = match self.provider {
+            ProviderArg::Rustdesk => RemoteViewProvider::Rustdesk,
+            ProviderArg::Wayvnc => RemoteViewProvider::Wayvnc,
+        };
+        let server_endpoint = self.server.clone().unwrap_or_else(|| match self.provider {
+            ProviderArg::Rustdesk => "localhost:21116".to_string(),
+            ProviderArg::Wayvnc => "0.0.0.0:5900".to_string(),
+        });
+        // For wayvnc, serve a browser client (noVNC) by default so the session
+        // is reachable "through the web interface" without a native VNC client.
+        let web_client_url = self.web_client_url.clone().or_else(|| {
+            if self.provider == ProviderArg::Wayvnc {
+                Some("0.0.0.0:6080".to_string())
+            } else {
+                None
+            }
+        });
+
         let config = RemoteViewConfig {
-            provider: RemoteViewProvider::Rustdesk,
-            server_endpoint: self.server.clone(),
+            provider: domain_provider,
+            server_endpoint,
             host_id: self.host_id.clone(),
             access_token: self.access_token.clone(),
-            web_client_url: self.web_client_url.clone(),
+            web_client_url,
         };
 
-        let mut provider = RustdeskProvider::new();
-
-        // If there's already a running session, restore it so we can detect
-        // double-start.
-        if let Some((prev_status, _prev_config)) = load_state() {
-            if prev_status.state == RemoteViewConnectionState::Connected {
+        // Reject double-start only if a previously persisted session is still
+        // actually alive; otherwise clear the stale state file.
+        if let Some((prev_status, _cfg, prev_pids)) = load_state() {
+            if prev_status.state == RemoteViewConnectionState::Connected
+                && any_pid_alive(&prev_pids)
+            {
                 if self.json {
                     println!(
                         "{}",
@@ -134,25 +223,35 @@ impl RemoteViewStartArgs {
                     anyhow::bail!("A remote-view session is already running. Stop it first.");
                 }
             }
+            clear_state();
         }
 
+        let mut provider = self.provider.make();
         match provider.start(&config) {
             Ok(status) => {
-                save_state(&status, &config)?;
+                let pids = provider.pids();
+                save_state(&status, &config, &pids)?;
                 if self.json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "status": status,
                             "config": config,
+                            "pids": pids,
                         }))?
                     );
                 } else {
                     println!("Remote-view session started.");
                     println!("Provider:  {:?}", status.provider);
                     println!("State:     {:?}", status.state);
-                    println!("Server:    {}", config.server_endpoint);
-                    println!("Host ID:   {}", config.host_id);
+                    println!("Bind:      {}", config.server_endpoint);
+                    if let Some(web) = &config.web_client_url {
+                        if self.provider == ProviderArg::Wayvnc {
+                            println!("Browser:   http://{web}/vnc.html  (noVNC)");
+                        } else {
+                            println!("Web client: {web}");
+                        }
+                    }
                     if let Some(pid) = status.host_pid {
                         println!("Host PID:  {pid}");
                     }
@@ -193,53 +292,39 @@ impl RemoteViewStopArgs {
             }
         }
 
-        let (_prev_status, config) = state.unwrap();
-        let mut provider = RustdeskProvider::new();
-        // Re-start internally so stop() has a valid state to transition from.
-        let _ = provider.start(&config);
-
-        match provider.stop() {
-            Ok(()) => {
-                clear_state();
-                if self.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "stopped",
-                        }))?
-                    );
-                } else {
-                    println!("Remote-view session stopped.");
-                }
-                Ok(())
-            }
-            Err(e) => {
-                if self.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "error": e,
-                        }))?
-                    );
-                    Ok(())
-                } else {
-                    anyhow::bail!("Failed to stop remote-view: {e}");
-                }
-            }
+        let (_prev_status, _config, pids) = state.unwrap();
+        // Terminate the detached host process(es) by PID — the start invocation
+        // that spawned them has already exited, so we cannot rely on in-memory
+        // Child handles.
+        kill_pids(&pids);
+        clear_state();
+        if self.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "status": "stopped" }))?
+            );
+        } else {
+            println!("Remote-view session stopped.");
         }
+        Ok(())
     }
 }
 
 impl RemoteViewStatusArgs {
     pub async fn run(self) -> Result<()> {
         match load_state() {
-            Some((status, config)) => {
+            Some((mut status, config, pids)) => {
+                // Reflect real process liveness, not just the persisted state.
+                if !any_pid_alive(&pids) {
+                    status.state = RemoteViewConnectionState::Disconnected;
+                }
                 if self.json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "status": status,
                             "config": config,
+                            "pids": pids,
                         }))?
                     );
                 } else {
@@ -247,8 +332,10 @@ impl RemoteViewStatusArgs {
                     println!("Provider:     {:?}", status.provider);
                     println!("State:        {:?}", status.state);
                     println!("Viewer count: {}", status.viewer_count);
-                    println!("Server:       {}", config.server_endpoint);
-                    println!("Host ID:      {}", config.host_id);
+                    println!("Bind:         {}", config.server_endpoint);
+                    if let Some(web) = &config.web_client_url {
+                        println!("Web client:   {web}");
+                    }
                     if let Some(pid) = status.host_pid {
                         println!("Host PID:     {pid}");
                     }
@@ -382,10 +469,10 @@ mod tests {
         // Start
         let start_status = provider.start(&config).unwrap();
         assert_eq!(start_status.state, RemoteViewConnectionState::Connected);
-        save_state(&start_status, &config).unwrap();
+        save_state(&start_status, &config, &provider.pids()).unwrap();
 
         // Status — host_id is preserved
-        let (status, loaded_config) = load_state().unwrap();
+        let (status, loaded_config, _pids) = load_state().unwrap();
         assert_eq!(loaded_config.host_id, "session-identity-test");
         assert_eq!(status.state, RemoteViewConnectionState::Connected);
         assert_eq!(status.provider, RemoteViewProvider::Rustdesk);

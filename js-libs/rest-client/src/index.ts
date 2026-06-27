@@ -391,6 +391,7 @@ export type {
   // Desktop session / computer use types
   DesktopSessionStatus,
   DesktopSession,
+  RemoteViewStatusResponse,
   AccessibilityNode,
   // Voice channel types
   VoiceSessionStatus,

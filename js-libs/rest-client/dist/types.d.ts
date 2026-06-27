@@ -2353,6 +2353,34 @@ export interface AccessibilityNode {
     };
 }
 /**
+ * Status of the headless-desktop remote-view (noVNC) session.
+ *
+ * Returned by `GET /api/v1/desktop/remote-view`. A remote view lets a user
+ * see and drive a headless desktop session (e.g. a wayvnc-backed wayland
+ * compositor) from the WebUI — for example to complete an interactive login
+ * such as chatgpt.com. When a session is active and a noVNC web client is
+ * reachable, `webClientUrl` carries a fully-formed viewer URL the WebUI can
+ * load straight into an `<iframe>` (e.g.
+ * `http://host:6080/vnc.html?autoconnect=1&resize=remote`).
+ *
+ * All fields are camelCase to match the platform handler's JSON output.
+ */
+export interface RemoteViewStatusResponse {
+    /** Whether a remote-view session is currently active. */
+    active: boolean;
+    /** Backing remote-view provider (e.g. "wayvnc"), when known. */
+    provider?: string;
+    /** Provider-reported session state (e.g. "running"), when known. */
+    state?: string;
+    /** Number of viewers currently connected to the session. */
+    viewerCount: number;
+    /**
+     * Fully-formed noVNC web-client URL to load in an `<iframe>`. Present only
+     * when a session is active and a viewer endpoint is reachable.
+     */
+    webClientUrl?: string;
+}
+/**
  * Status of a voice session.
  */
 export type VoiceSessionStatus = 'idle' | 'listening' | 'processing' | 'speaking';

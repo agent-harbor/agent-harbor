@@ -49,6 +49,7 @@ pub mod openapi;
 pub mod platform;
 pub mod projects;
 pub mod recording;
+pub mod remote_view;
 pub mod repositories;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.

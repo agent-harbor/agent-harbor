@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod elements;
 pub mod lifecycle;
 pub mod linux_substrate;
+pub mod login_session_cmd;
 pub mod mcp_server;
 pub mod mcp_tools;
 pub mod ocr;
@@ -19,6 +20,7 @@ pub mod pointer;
 pub mod remote_view_cmd;
 pub mod rustdesk_provider;
 pub mod script_runner;
+pub mod wayvnc_provider;
 pub mod session;
 pub mod session_supervisor;
 pub mod speech;
@@ -83,6 +85,9 @@ pub enum DesktopCommands {
     RemoteViewStop(remote_view_cmd::RemoteViewStopArgs),
     /// Query remote-view session status
     RemoteViewStatus(remote_view_cmd::RemoteViewStatusArgs),
+    /// Open an interactive login in a headless desktop session, surfaced
+    /// through the WebUI remote viewer (wayvnc + noVNC).
+    LoginSession(login_session_cmd::LoginSessionArgs),
     /// Run OCR on a screenshot of the desktop or a region
     Ocr(ocr::OcrArgs),
     /// Start speech capture (launch Orca with custom speech-dispatcher output module)

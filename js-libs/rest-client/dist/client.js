@@ -2931,6 +2931,20 @@ export class ApiClient {
         }
         return response.blob();
     }
+    /**
+     * Gets the status of the headless-desktop remote-view (noVNC) session.
+     *
+     * Used by the WebUI Remote View page to discover whether a live desktop
+     * session is available and, if so, the noVNC web-client URL to embed in an
+     * `<iframe>` so the user can see and drive the session (for example to log
+     * into chatgpt.com inside the headless desktop).
+     *
+     * @returns Remote-view status including the embeddable `webClientUrl` when
+     *   a session is active
+     */
+    async getRemoteViewStatus() {
+        return this.request('/desktop/remote-view');
+    }
     // ===========================================================================
     // Voice Channel Operations
     // ===========================================================================

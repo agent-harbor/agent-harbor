@@ -26,7 +26,12 @@ pub enum RemoteViewConnectionState {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteViewProvider {
+    /// Upstream RustDesk — the primary cross-platform remote-intervention path.
     Rustdesk,
+    /// wayvnc — Linux-only VNC diagnostic fallback that attaches to the
+    /// agent's wlroots (sway) compositor, optionally surfaced in a browser via
+    /// noVNC. See Computer-Use spec §"Diagnostic Fallback: VNC + noVNC".
+    Wayvnc,
 }
 
 /// Configuration for a remote-view provider instance.
@@ -70,6 +75,17 @@ pub trait RemoteViewOperations {
     fn stop(&mut self) -> Result<(), String>;
     /// Query current status.
     fn status(&self) -> RemoteViewStatus;
+
+    /// PIDs of all processes this provider spawned for the current session.
+    ///
+    /// The CLI persists these so a later `remote-view-stop` invocation (a
+    /// separate process) can terminate a detached remote-view host it did not
+    /// itself spawn. The default returns the single `host_pid`; providers that
+    /// manage auxiliary processes (e.g. a noVNC proxy) override this. Sentinel
+    /// values (`0`/`1`) are filtered by the caller before signalling.
+    fn pids(&self) -> Vec<u32> {
+        self.status().host_pid.into_iter().collect()
+    }
 }
 
 #[cfg(test)]

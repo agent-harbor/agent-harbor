@@ -64,12 +64,14 @@ use utoipa::OpenApi;
         crate::handlers::health::health_check,
         crate::handlers::health::readiness_check,
         crate::handlers::health::version,
+        crate::handlers::remote_view::get_remote_view_status,
     ),
     components(
         schemas(
             crate::handlers::health::HealthResponse,
             crate::handlers::health::VersionResponse,
             crate::handlers::health::BuildInfo,
+            crate::handlers::remote_view::RemoteViewStatusResponse,
             ErrorResponse,
             UnauthorizedError,
             ForbiddenError,

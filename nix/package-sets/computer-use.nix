@@ -195,6 +195,10 @@
         ]
         ++ pkgs.lib.optionals isLinux [
           pkgs.rustdesk # Remote desktop (pinned by nixpkgs; badPlatforms on darwin)
+          pkgs.rustdesk-server # Self-hosted RustDesk relay (hbbs/hbbr) for remote-view
+          pkgs.wayvnc # VNC server for wlroots/sway (Linux diagnostic-fallback remote-view)
+          pkgs.novnc # Browser-based VNC client served for the wayvnc fallback
+          pkgs.python3Packages.websockify # WebSocket proxy bridging noVNC to wayvnc
           pkgs.sway # Headless Wayland compositor for desktop sessions
           pkgs.cage # Fallback wlroots compositor for desktop sessions
           pkgs.wayland-utils # wayland-info for diagnostics

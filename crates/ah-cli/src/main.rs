@@ -510,6 +510,9 @@ async fn main() -> Result<()> {
             ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStatus(ref args) => {
                 args.clone().run().await
             }
+            ah_cli::use_cmd::desktop::DesktopCommands::LoginSession(ref args) => {
+                args.clone().run().await
+            }
             ah_cli::use_cmd::desktop::DesktopCommands::Ocr(ref args) => args.clone().run().await,
             ah_cli::use_cmd::desktop::DesktopCommands::SrStart(ref args) => {
                 args.clone().run().await

@@ -391,7 +391,11 @@ impl DisplaySession {
     /// Wait for a new wayland-N socket to appear that wasn't in `existing`.
     #[cfg(target_os = "linux")]
     fn detect_new_wayland_socket(runtime_dir: &str, existing: &[String]) -> Result<String> {
-        for _ in 0..50 {
+        // Wait up to 15s: under load (e.g. a remote-view session also starting a
+        // browser + VNC server) headless sway can take several seconds to publish
+        // its socket. Falling back to weston here would break wayvnc, which only
+        // works with wlroots compositors — so prefer to wait for sway.
+        for _ in 0..150 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             let current = Self::list_wayland_sockets(runtime_dir);
             for socket in &current {
@@ -410,15 +414,16 @@ impl DisplaySession {
         }
 
         anyhow::bail!(
-            "Sway did not create a Wayland socket in {} within 5 seconds",
+            "Sway did not create a Wayland socket in {} within 15 seconds",
             runtime_dir
         );
     }
 
     #[cfg(target_os = "linux")]
     fn wait_for_socket(socket_path: &std::path::Path) -> Result<()> {
-        // Poll for the socket to appear (up to 5 seconds)
-        for _ in 0..50 {
+        // Poll for the socket to appear (up to 15 seconds — see the note in
+        // detect_new_wayland_socket about slow startup under load).
+        for _ in 0..150 {
             if socket_path.exists() {
                 return Ok(());
             }
@@ -426,7 +431,7 @@ impl DisplaySession {
         }
 
         anyhow::bail!(
-            "Wayland compositor did not create socket at {} within 5 seconds",
+            "Wayland compositor did not create socket at {} within 15 seconds",
             socket_path.display()
         );
     }

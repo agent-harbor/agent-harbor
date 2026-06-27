@@ -590,7 +590,7 @@ async fn cmd_login(profile: &str, url: Option<&str>, services: Option<&[String]>
 }
 
 /// Find a Chromium-family browser binary on the system.
-fn find_chromium_binary() -> String {
+pub(crate) fn find_chromium_binary() -> String {
     let candidates = [
         "google-chrome",
         "google-chrome-stable",
