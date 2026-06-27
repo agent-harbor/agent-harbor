@@ -5386,7 +5386,9 @@ fn apply_collected_remote_patch_if_needed(
     let Some(patch_file) = remote_patch_file else {
         return Ok(());
     };
-    if workspace_has_commits_since(workspace, base)? {
+    if workspace_has_commits_since(workspace, base)?
+        && missing_claimed_fix_paths(workspace, base, report)?.is_empty()
+    {
         return Ok(());
     }
 
@@ -5584,10 +5586,22 @@ fn validate_workspace_changed_paths_for_fixes(
         return Ok(());
     };
 
-    // Collect the claimed paths (normalize: drop a leading `./` if present).
-    // A claim without a `path` field is silently skipped — the schema
-    // validator handles that case independently.
-    let mut claimed_paths: Vec<String> = Vec::new();
+    let missing = missing_claimed_fix_paths(workspace, base, report)?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "{reviewer} reviewer report lists {n} fix path(s) that are not present in the workspace's actual git diff against base {base} at {workspace}: [{paths}]. \
+         Either make the edit in this turn and commit it, or remove the bogus entries from fixes_applied.",
+        n = missing.len(),
+        workspace = workspace.display(),
+        paths = missing.join(", "),
+    );
+}
+
+fn claimed_fix_paths(report: &ReviewReport) -> Vec<String> {
+    let mut claimed_paths = Vec::new();
     for fix in &report.fixes_applied {
         if let Some(path) = fix.get("path").and_then(Value::as_str) {
             let trimmed = path.trim();
@@ -5598,13 +5612,21 @@ fn validate_workspace_changed_paths_for_fixes(
             claimed_paths.push(normalized);
         }
     }
-    if claimed_paths.is_empty() {
-        return Ok(());
-    }
+    claimed_paths
+}
 
+fn missing_claimed_fix_paths(
+    workspace: &Path,
+    base: &str,
+    report: &ReviewReport,
+) -> anyhow::Result<Vec<String>> {
+    let claimed_paths = claimed_fix_paths(report);
+    if claimed_paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let changed = collect_workspace_changed_paths(workspace, base).with_context(|| {
         format!(
-            "failed to enumerate {reviewer} reviewer workspace diff against base {base} at {}",
+            "failed to enumerate reviewer workspace diff against base {base} at {}",
             workspace.display()
         )
     })?;
@@ -5622,18 +5644,7 @@ fn validate_workspace_changed_paths_for_fixes(
         }
         missing.push(claimed.clone());
     }
-
-    if missing.is_empty() {
-        return Ok(());
-    }
-
-    anyhow::bail!(
-        "{reviewer} reviewer report lists {n} fix path(s) that are not present in the workspace's actual git diff against base {base} at {workspace}: [{paths}]. \
-         Either make the edit in this turn and commit it, or remove the bogus entries from fixes_applied.",
-        n = missing.len(),
-        workspace = workspace.display(),
-        paths = missing.join(", "),
-    );
+    Ok(missing)
 }
 
 /// Run `git diff --name-only <base>..HEAD` and return the set of paths it
@@ -9400,6 +9411,109 @@ mod tests {
         );
         validate_workspace_has_commit_for_fixes("security-auth", &workspace, Some(&base), &report)
             .expect("commit guard should accept the applied remote patch");
+        validate_workspace_changed_paths_for_fixes(
+            "security-auth",
+            &workspace,
+            Some(&base),
+            &report,
+        )
+        .expect("changed-path guard should see the applied remote patch");
+    }
+
+    #[test]
+    fn remote_patch_handoff_applies_when_host_has_unrelated_commit_since_base() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        let base = init_one_commit_repo(&workspace);
+        let remote_workspace = temp.path().join("remote-workspace");
+        run_git_sync(
+            temp.path(),
+            &[
+                "clone",
+                "--no-hardlinks",
+                workspace.to_str().expect("workspace path utf-8"),
+                remote_workspace.to_str().expect("remote workspace path utf-8"),
+            ],
+        );
+        run_git_sync(
+            &remote_workspace,
+            &["config", "user.email", "remote-reviewer@example.invalid"],
+        );
+        run_git_sync(
+            &remote_workspace,
+            &["config", "user.name", "Remote Reviewer"],
+        );
+
+        fs::write(workspace.join("host-only.txt"), "host coordinator work\n")
+            .expect("write unrelated host commit");
+        run_git_sync(&workspace, &["add", "host-only.txt"]);
+        run_git_sync(
+            &workspace,
+            &["commit", "-qm", "fix(rest): unrelated host work"],
+        );
+
+        fs::write(
+            remote_workspace.join("tracked.txt"),
+            "remote reviewer fix\n",
+        )
+        .expect("write remote fix");
+        run_git_sync(&remote_workspace, &["add", "tracked.txt"]);
+        run_git_sync(
+            &remote_workspace,
+            &["commit", "-qm", "review(security-auth): apply remote fix"],
+        );
+
+        let patch_file = temp.path().join("security-auth.patch");
+        let range = format!("{base}..HEAD");
+        let patch = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&remote_workspace)
+            .args(["format-patch", "--stdout", &range])
+            .output()
+            .expect("format remote patch");
+        assert!(
+            patch.status.success(),
+            "format-patch failed: {}",
+            String::from_utf8_lossy(&patch.stderr)
+        );
+        fs::write(&patch_file, &patch.stdout).expect("write collected patch");
+
+        let report = ReviewReport {
+            summary: Some("fixed remotely".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "tracked.txt",
+                "description": "Applied a remote reviewer fix",
+                "verification": "Automated regression test"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        assert!(
+            workspace_has_commits_since(&workspace, &base).expect("query host workspace"),
+            "host workspace should contain unrelated coordinator work beyond the review base"
+        );
+        assert_eq!(
+            missing_claimed_fix_paths(&workspace, &base, &report)
+                .expect("query missing claimed paths"),
+            vec!["tracked.txt".to_string()],
+            "the unrelated host commit must not be mistaken for the remote fix"
+        );
+
+        apply_collected_remote_patch_if_needed(
+            "security-auth",
+            &workspace,
+            Some(&base),
+            Some(&patch_file),
+            &report,
+        )
+        .expect("collected remote patch should apply on top of unrelated host commits");
+
+        assert_eq!(
+            fs::read_to_string(workspace.join("tracked.txt")).expect("read patched file"),
+            "remote reviewer fix\n"
+        );
         validate_workspace_changed_paths_for_fixes(
             "security-auth",
             &workspace,
