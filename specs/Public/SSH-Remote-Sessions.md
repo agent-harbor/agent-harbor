@@ -1,7 +1,7 @@
 ---
 title: SSH Remote Sessions
 status: Draft
-last_updated: 2026-06-24
+last_updated: 2026-06-27
 ---
 
 <!-- cspell:ignore agentfs interpose conpty StreamLocal openpty SCM dyld pwrite pread lseek thrussh ahr cmdtrace -->
@@ -11,46 +11,67 @@ last_updated: 2026-06-24
 ## 1. Overview
 
 This spec describes **running an Agent Harbor agentic session against a remote
-machine over SSH**. The agent (and the `ah` task driver) runs on the _local_
-machine, but the filesystem it sees and the commands it launches execute on a
-_remote_ machine, mediated by an AgentFS session that lives on the remote.
+machine** — the agent (and the `ah` driver) runs on the _local_ machine, but the
+filesystem it sees and the commands it launches resolve on a _remote_ machine.
+The user-facing command is **`ah ssh user@host …`** (with transport flavours, see
+§1.2); it is the remote counterpart of `ah task`.
 
-The mental model is the existing **AgentFS interpose session**, with one
-change: the interpose shim does not connect to a _local_ AgentFS daemon over a
-Unix socket — it connects to a _remote_ daemon over an SSH-tunneled channel.
-Likewise, the command-tracing layer that today rewrites agent-launched commands
-into a local passthrough recorder instead forwards those commands to the remote
-daemon, which executes them under a PTY and streams stdout/stderr/exit back,
-forwarding stdin and resize events — exactly the way the macOS local sandbox
-already forwards a PTY to a process running under another user account.
+The mechanism reuses the **client side** of Agent Harbor's existing interpose
+machinery — the AgentFS interpose shim that intercepts the agent's file syscalls,
+and the command-trace shim that intercepts the agent's launched commands — but
+points them at a **remote session daemon** reached over an SSH-tunnelled channel
+instead of a local one. The agent's file ops and commands are forwarded to the
+remote; their results (stdout/stderr/exit, streamed bytes, FS responses) come
+back. The local machine contributes the agent process and the two shims; the
+remote machine is the source of truth for files and execution.
 
-The premise, restated as a pipeline:
+The key design point is that **the server side is pluggable** (§1.1). By default
+the remote daemon runs in **in-place mode**: a custom server that carries the
+forwarded file operations and commands **directly onto the remote's real
+filesystem** — no overlay, no sandbox. The remote's own working tree *is* the
+workspace, so nothing needs to be synced or populated. The AgentFS-overlay and
+sandbox behaviours are opt-in knobs layered on top of the same transport.
 
-1. Establish an SSH connection to a remote host.
-2. Deploy the AgentFS remote-session daemon binary there.
-3. Start it in **remote-session mode**, where it waits for filesystem
-   operations _and_ command-execution requests.
-4. Run the local agent as a normal interpose session, but point the interpose
-   shim at the remote daemon instead of a local one.
-5. Intercept the agent's launched commands (as we do today to spawn the
-   passthrough recorder) and forward them to the remote daemon for execution,
-   streaming output back and forwarding input.
+### 1.1 Server modes (the pluggable backend)
 
-This is deliberately the most faithful realization of the user model: **the
-remote machine is the source of truth for both files and process execution.**
-The local machine contributes only the agent process and the two interpose
-shims.
+The client-side interpose protocol (`agentfs-proto`'s handle-based `FsRequest`
+verbs + the command-exec service) is identical across modes; only the daemon's
+**backend** differs:
 
-### v1 scope (decided)
+| Mode | Default? | FS backend | Command backend | Use |
+| --- | --- | --- | --- | --- |
+| **in-place** | ✅ yes | forwarded `FsRequest` ops are performed **directly on the remote real filesystem** (real `open`/`read`/`write`/…) | commands run directly on the remote against its real FS | the common case: operate on a checkout that already lives on the remote |
+| **agentfs** | opt-in (`--agentfs`) | the embedded AgentFS overlay (`FsCore`) — copy-on-write, snapshots, branches | remote children interpose to the daemon's loopback FS socket so they share the overlay (§4.6) | isolation / snapshotting on the remote |
+| **sandbox** | opt-in (`--sandbox …`) | agentfs overlay + the platform sandbox profile | sandboxed exec | confined remote sessions |
 
-- **Forwarding scope:** files **and** commands. Every intercepted filesystem
-  syscall and every intercepted command launch is forwarded to the remote
-  daemon. The remote is authoritative.
-- **Invocation:** a new `--remote user@host[:port]` flag (plus auth flags) on
-  `ah task`, reusing the existing branch / recording / sandbox plumbing.
-- **Remote target platforms:** Linux, macOS, and Windows SSH servers are all in
-  scope for v1. The milestone plan sequences them Linux → macOS → Windows for
-  risk control, but all three land within this initiative.
+In-place mode is the simplest and the default: because both the agent's
+forwarded file ops and the remotely-executed commands hit the **same real remote
+filesystem**, consistency is automatic and no workspace population is required.
+The agentfs/sandbox backends are the M2/M3 overlay path, now reframed as the
+opt-in isolated variants.
+
+### 1.2 Command and transport flavours
+
+`ah ssh` is the SSH-transport entry point and covers **Linux and macOS** remote
+targets (macOS ships standard OpenSSH; Apple has no separate command-execution
+protocol). A sibling **`ah winrm`** targets **Windows** hosts over WinRM (Windows
+Remote Management) where SSH is not available or not preferred. The flavours share
+the session model, the daemon, and the modes above; they differ only in the
+transport/auth and the per-OS injection + PTY backends.
+
+### 1.3 v1 scope (decided)
+
+- **Default mode: in-place, no sandbox.** Files and commands are forwarded and
+  applied directly to the remote's real filesystem. `--agentfs` / `--sandbox`
+  select the overlay/sandboxed backends.
+- **Invocation:** `ah ssh user@host[:port] …` (and `ah winrm …` for Windows).
+  `ah task --remote …` is retained as an alias.
+- **Provisioning:** the daemon and (for overlay/sandbox modes) the interpose shim
+  are provisioned on the target. The provisioner uploads them over the transport
+  **or downloads them from a release URL on the target itself** (§4.3) — useful
+  when the local host lacks a binary matching the remote OS/arch.
+- **Remote target platforms:** Linux and macOS over `ah ssh`; Windows over
+  `ah winrm`. The milestone plan sequences Linux → macOS → Windows.
 
 ## 2. Goals and Non-Goals
 
@@ -78,29 +99,39 @@ shims.
   (§11).
 - **No transparent local file caching in v1.** Every file op crosses the
   network. Caching/batching is an explicit performance follow-up (§8, §11).
-- **No remote provisioning of the OS.** We assume an SSH server and a writable
-  working directory exist; we deploy only our own daemon binary.
+- **No remote provisioning of the OS.** We assume a reachable transport (SSH or
+  WinRM) and a writable working directory exist. We provision only our own
+  binaries (daemon, and the interpose shim for overlay/sandbox modes) — uploaded
+  over the transport or fetched from a release URL on the target (§4.3).
 
 ## 3. User-Facing UX
 
 ```
-ah task --remote user@host[:port] \
-        [--remote-key <path> | --remote-password | --remote-agent] \
-        [--remote-os linux|macos|windows] \
-        [--remote-workdir <path>] \
-        --agent claude -- "implement the feature"
+ah ssh user@host[:port] \
+       [--key <path> | --password | --agent] \
+       [--workdir <path>] \
+       [--agentfs | --sandbox <profile>] \
+       --agent claude -- "implement the feature"
+
+ah winrm user@host  …            # Windows targets (WinRM transport)
+ah task --remote user@host  …    # retained alias for `ah ssh`
 ```
 
-- `--remote user@host[:port]` selects the remote target and switches the session
-  into remote mode. Absent the flag, `ah task` behaves exactly as today.
-- Auth flags mirror `ah-remote-exec`'s `AuthMethod`: key file (default, via
-  `--remote-key` or SSH config), password (via `sshpass`), or agent.
-- `--remote-os` is an optional hint; when omitted we probe the remote
-  (`uname` / `$OS`) to choose injection mechanism, shell, and PTY backend.
-- `--remote-workdir` selects where the remote AgentFS session is rooted; defaults
-  to a daemon-managed scratch path under the remote user's home.
+- `ah ssh user@host[:port]` opens a remote session over SSH (Linux/macOS). By
+  default it runs in **in-place mode, no sandbox** — file ops and commands apply
+  directly to the remote's real filesystem under `--workdir` (default: the
+  remote login directory). `ah winrm` is the Windows/WinRM sibling.
+- Auth flags mirror the transport's `AuthMethod`: key file (default, via `--key`
+  or SSH config), password, or agent.
+- **Mode knobs** (opt-in, off by default): `--agentfs` runs the remote daemon
+  with the AgentFS overlay (CoW + snapshots); `--sandbox <profile>` adds the
+  platform sandbox. These select the overlay/sandboxed server backends (§1.1).
+- `--workdir <path>` is the remote directory the session operates in (in-place
+  mode) or roots the overlay at (agentfs mode).
+- The OS is probed (`uname` / Windows equivalents) to choose the injection
+  mechanism, shell, and PTY backend; `--os` overrides the probe.
 
-Everything downstream of launch — branch creation, recording, the dashboard TUI,
+Everything downstream of launch — recording, the dashboard TUI,
 `ah show-sandbox-execution` followers — is unchanged: the local session writes
 the same `.ahr` and exposes the same session socket.
 

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M0 (remote-session daemon skeleton)
-  :last_updated: 2026-06-24
-  :current_milestone: M0
+  :next_steps: M0–M8 (overlay path) + M7 done; design corrected to in-place-default — begin M9 (in-place server backend)
+  :last_updated: 2026-06-27
+  :current_milestone: M9
   :status: draft
   :END:
 
@@ -373,6 +373,86 @@
       status: pending
     - test_name: remote_session_layer1_unit_suite_host_only
       description: The aggregated Layer-1 unit suite passes under just test-rust on the host with no real SSH and no VM
+      status: pending
+
+* Design correction (2026-06-27): in-place default + ~ah ssh~ rebrand
+  :PROPERTIES:
+  :note: Reframes M2/M3 AgentFS overlay as the OPT-IN backend; adds the in-place default server, the ah ssh/ah winrm rebrand, and internet binary provisioning. See SSH-Remote-Sessions.md §1.1–1.3.
+  :END:
+
+  M0–M8 built the remote session on the AgentFS *overlay* server (the daemon
+  embeds ~AgentFsDaemon~ and serves ~FsRequest~ against an in-memory ~FsCore~).
+  Per the corrected design (spec §1.1) the client-side interpose is reused but
+  the server backend is *pluggable*, and the **default is in-place mode**: a
+  custom server that applies the forwarded ~FsRequest~ ops and commands directly
+  to the remote's real filesystem (no overlay, no workspace population). The
+  overlay/sandbox servers become opt-in (~--agentfs~/~--sandbox~). M9–M11 below
+  implement this; M5/M6 (now macOS via ~ah ssh~ / Windows via ~ah winrm~) and
+  M8 Test B remain.
+
+** M9: In-place server backend (default)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   A pluggable daemon backend that serves the existing handle-based ~FsRequest~
+   verbs and the command-exec service **directly against the remote's real
+   filesystem**, selected by default (overlay used only under ~--agentfs~).
+
+*** Deliverables
+    - [ ] Introduce an ~FsBackend~ seam in ~ah-remote-session-daemon~: ~InPlace~ (real syscalls on real paths, rooted at ~--workdir~) vs ~Agentfs~ (the existing ~FsCore~ overlay). The daemon selects per a ~--mode in-place|agentfs~ flag (default ~in-place~).
+    - [ ] In-place FS handlers: ~FsRequest::{Open,Create,Read,Write,Close,GetAttr,Mkdir,Unlink,ReadDir,Truncate}~ performed with real `libc`/`std::fs` calls on the (workdir-resolved) real path; faithful errno propagation; honour the O_TRUNC/append/positional semantics M2 established.
+    - [ ] In-place command-exec: spawn the command directly on the remote against the real FS (no loopback FS-shim injection needed — the agent's forwarded ops and the command both hit the same real FS), reusing the M3 PTY relay.
+    - [ ] Path safety: confine in-place resolution under ~--workdir~ (reject escapes) unless explicitly unconfined.
+    - [ ] Default wiring: ~RemoteSession~/~ah ssh~ launch the daemon in in-place mode and do NOT deploy the interpose shim (only needed for ~--agentfs~/~--sandbox~).
+
+*** Verification
+    - test_name: inplace_fs_handlers_unit_against_tmpdir
+      description: (Layer 1) In-place FsRequest handlers read/write/stat/readdir/truncate a real tempdir with correct bytes + errno, no overlay
+      status: pending
+    - test_name: ah_ssh_inplace_agent_edits_real_remote_fs
+      description: (Layer 2) Over ssh localhost in default in-place mode, the agent's forwarded edits and a remote command both act on the SAME real remote workdir (file written by the agent is read by the command and persists on the real disk)
+      status: pending
+    - test_name: inplace_path_confinement_rejects_escape
+      description: In-place resolution rejects paths escaping --workdir
+      status: pending
+
+** M10: ~ah ssh~ / ~ah winrm~ rebrand + mode knobs
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] New ~ah ssh user@host[:port]~ command (primary remote entry point) wrapping the M4 RemoteSession wiring; default in-place mode + no sandbox.
+    - [ ] ~--agentfs~ and ~--sandbox <profile>~ knobs select the overlay/sandbox backends (M2/M3 path); ~--workdir~, ~--key/--password/--agent~, ~--os~.
+    - [ ] Retain ~ah task --remote~ as an alias mapping to the ~ah ssh~ path.
+    - [ ] Scaffold ~ah winrm~ as the Windows/WinRM sibling (transport stub + shared session model; full Windows support is M6).
+    - [ ] Docs: update ~CLI.md~ + the remote-sessions guide for ~ah ssh~/~ah winrm~ and the modes.
+
+*** Verification
+    - test_name: ah_ssh_command_defaults_to_inplace_no_sandbox
+      description: ah ssh resolves to in-place mode with no sandbox by default; --agentfs/--sandbox flip the backend
+      status: pending
+    - test_name: ah_task_remote_alias_maps_to_ah_ssh
+      description: ah task --remote is accepted as an alias and produces the same resolved remote config as ah ssh
+      status: pending
+
+** M11: Binary provisioning via internet download
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Provisioner can fetch the daemon (and shim, for overlay/sandbox) from a release URL **on the target** (curl/wget/PowerShell) keyed by the probed OS/arch, with checksum verification, as an alternative to SCP upload from the local host.
+    - [ ] Selection policy: prefer a local matching binary (fast SCP); fall back to download when the local host lacks a binary for the remote OS/arch; explicit override flags.
+    - [ ] Cache the downloaded artifact on the target keyed by version+checksum to skip re-download.
+
+*** Verification
+    - test_name: provision_download_from_url_checksum_verified
+      description: The target fetches the daemon from a (test-local) URL, verifies the checksum, and launches it
+      status: pending
+    - test_name: provision_prefers_local_then_falls_back_to_download
+      description: A matching local binary is SCP'd; when absent, the URL path is used
       status: pending
 
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)
