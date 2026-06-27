@@ -8,6 +8,7 @@
 # to avoid duplication and provide a single source of truth for package groupings.
 #
 # Package sets defined here:
+# - reviewCodingAgents: lean agent CLI set for cached VM review shells
 # - aiCodingAgents: AI-powered coding assistants and related tools
 # - terminalMultiplexers: Terminal multiplexer applications (tmux, screen, zellij)
 # - terminalEmulators: Terminal emulator applications (kitty, wezterm, etc.)
@@ -260,10 +261,15 @@
       legacyPackages = {
         inherit wf-recorder-patched;
 
-        # AI-powered coding assistants and related tools
-        # Prefer nixpkgs packages so flake input bumps reuse the official binary
-        # cache instead of compiling pinned upstream agent flakes locally.
-        aiCodingAgents =
+        # AI-powered coding assistants used by lean, cached review shells.
+        #
+        # Keep this set to tools that are expected to come from binary caches
+        # in ordinary Linux VM starting-point builds. The full developer
+        # bundle below can include heavier or less-cached interactive tools,
+        # but putting them in `vm-review` makes first-use VM review sessions
+        # spend minutes building unrelated agent CLIs before the project build
+        # can even start.
+        reviewCodingAgents =
           lib.optional (pkgs ? goose-cli) pkgs.goose-cli
           ++ lib.optional (pkgs ? goose-cli) goose-local
           ++ [
@@ -280,7 +286,13 @@
             claude-code-acp-package
             claude-code-acp-alias
             pkgs.codex-acp
-          ]
+          ];
+
+        # AI-powered coding assistants and related tools
+        # Prefer nixpkgs packages so flake input bumps reuse the official binary
+        # cache instead of compiling pinned upstream agent flakes locally.
+        aiCodingAgents =
+          reviewCodingAgents
           ++ pkgs.lib.optional (!isDarwin) pkgs.crush
           ++ pkgs.lib.optionals (system != "aarch64-linux") [
             pkgs.windsurf

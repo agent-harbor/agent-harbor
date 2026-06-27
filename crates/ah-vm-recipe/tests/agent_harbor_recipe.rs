@@ -561,12 +561,18 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         .expect("read nix/devshell.nix");
     let vm_review_start = devshell.find("vmReviewPackages = [").expect("vmReviewPackages section");
     let vm_review_end = devshell[vm_review_start..]
-        .find("]\n      ++ aiCodingAgents")
+        .find("]\n      ++ reviewCodingAgents")
         .expect("vmReviewPackages package list end");
     let vm_review_packages = &devshell[vm_review_start..vm_review_start + vm_review_end];
     assert!(
         vm_review_packages.contains("pkgs.cargo-nextest"),
         "VM review devshell must include cargo-nextest so documented just test-rust-* targets work inside review VMs"
+    );
+    assert!(
+        devshell.contains("reviewCodingAgents")
+            && devshell.contains("++ reviewCodingAgents")
+            && !vm_review_packages.contains("pkgs.crush"),
+        "VM review devshell must use the lean review agent set so project starting-points do not build unrelated heavy agent CLIs"
     );
     assert!(
         common.contains("ah_project_run_devshell_command")

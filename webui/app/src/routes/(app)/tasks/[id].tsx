@@ -110,7 +110,10 @@ import {
   resolveTaskScopedRouteId,
 } from '../../../viewmodel/task-details-task-scope-vm';
 import { getRepoName, promptDisplayTitle } from '../../../viewmodel/session-card-vm';
-import { buildTaskDetailsRouteBreadcrumbLabels } from '../../../viewmodel/task-details-route-breadcrumbs-vm';
+import {
+  buildTaskDetailsRouteBreadcrumbLabels,
+  buildTaskDetailsSessionOptionLabel,
+} from '../../../viewmodel/task-details-route-breadcrumbs-vm';
 
 type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
@@ -1313,8 +1316,9 @@ export default function TaskDetailsPage() {
 
           <Show when={sessionOptions().length > 1}>
             <select
-              class="rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+              class="min-w-0 max-w-[38vw] truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
               value={focusedSessionId() ?? ''}
+              title={focusedSessionId() ?? ''}
               onInput={event => handleSessionSelection(event.currentTarget.value)}
               onChange={event => handleSessionSelection(event.currentTarget.value)}
               data-testid="task-details-session-selector"
@@ -1322,7 +1326,10 @@ export default function TaskDetailsPage() {
               <For each={sessionOptions()}>
                 {session => (
                   <option value={session.id}>
-                    {session.role ?? 'session'} {session.id}
+                    {buildTaskDetailsSessionOptionLabel({
+                      role: session.role,
+                      id: session.id,
+                    })}
                   </option>
                 )}
               </For>

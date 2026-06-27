@@ -47,6 +47,7 @@
         computerUseRuntimes
         # From tools.nix
         aiCodingAgents
+        reviewCodingAgents
         terminalTestTools
         videoTools
         guiTestTools
@@ -350,7 +351,7 @@
         pkgs.nodejs
         pkgs.yarn-berry
       ]
-      ++ aiCodingAgents
+      ++ reviewCodingAgents
       ++ pkgs.lib.optionals isLinux [
         pkgs.alsa-lib
         pkgs.cloud-utils

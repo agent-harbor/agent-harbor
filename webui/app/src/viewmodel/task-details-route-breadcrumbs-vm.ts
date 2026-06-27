@@ -17,15 +17,23 @@ export interface TaskDetailsRouteBreadcrumbInput {
   workspaceName: string | null | undefined;
 }
 
-function compactOpaqueId(value: string): string {
+export function compactTaskDetailsOpaqueId(value: string): string {
   const maxLength = 28;
   if (value.length <= maxLength) return value;
 
   return `${value.slice(0, 12)}...${value.slice(-8)}`;
 }
 
+export function buildTaskDetailsSessionOptionLabel(input: {
+  role: string | null | undefined;
+  id: string;
+}): string {
+  const role = input.role?.trim() || 'session';
+  return `${role} ${compactTaskDetailsOpaqueId(input.id.trim())}`;
+}
+
 function buildSessionLabel(taskId: string): string {
-  const compact = compactOpaqueId(taskId);
+  const compact = compactTaskDetailsOpaqueId(taskId);
   if (compact.startsWith('session-') || compact.startsWith('vm-session-')) {
     return compact;
   }
@@ -50,6 +58,6 @@ export function buildTaskDetailsRouteBreadcrumbLabels(
   return [
     { kind: 'workspace', label: workspaceName },
     { kind: 'session', label: buildSessionLabel(taskId) },
-    { kind: 'task', label: `Task ${compactOpaqueId(taskId)}` },
+    { kind: 'task', label: `Task ${compactTaskDetailsOpaqueId(taskId)}` },
   ];
 }
