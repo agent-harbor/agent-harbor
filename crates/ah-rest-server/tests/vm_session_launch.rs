@@ -990,3 +990,150 @@ async fn deps_into_state_for_stop() -> ah_rest_server::state::AppState {
         .expect("mock deps for stop")
         .into_state()
 }
+
+/// Lifecycle security regression: a launch request cancelled mid-`launch()`
+/// (request future dropped while the launcher is still booting the VM) must
+/// not leak the VM. The handler tracks the launch in
+/// `AppState::active_vm_session_launches` BEFORE invoking
+/// `VmSessionLauncher::launch`, so a subsequent stop/delete on the session id
+/// can still find the spec and tear the VM down via the launcher.
+///
+/// Without the fix, the spec was inserted into the active map only after
+/// `launch().await` returned successfully, so cancellation between `launch()`
+/// returning Ok (or mid-flight, for async launchers) and the registration
+/// silently leaked any VM the launcher had already created — the REST
+/// `stop`/`delete` paths then found nothing to tear down.
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_does_not_leak_vm() {
+    let deps = MockServerDependencies::new(ServerConfig::default()).await.expect("mock deps");
+    let mut state = deps.into_state();
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer: token_issuer.clone(),
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca("Lifecycle Cancel Test CA")),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+
+    let launcher = StubVmSessionLauncher::new(presence.clone());
+    // Force `launch()` to block long enough that we can drop the request
+    // future while the launcher is still "booting" the VM.
+    launcher.set_launch_delay(Duration::from_secs(30)).await;
+    state.vm_session_launcher = launcher.clone();
+
+    let vm_name = "lifecycle-cancel-during-launch";
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "tart".to_string(),
+        vm_name: vm_name.to_string(),
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("cancelled mid-launch".to_string()),
+        task_label: None,
+        cwd: None,
+        model: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: Some(ADMISSION_TEST_TENANT.to_string()),
+        project_id: Some("ah-local-default".to_string()),
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
+    };
+
+    let state_for_handler = state.clone();
+    let join = tokio::spawn(async move {
+        let _ = ah_rest_server::handlers::vm_sessions::launch(
+            Extension(admission_tenant_ctx()),
+            State(state_for_handler),
+            Json(req),
+        )
+        .await;
+    });
+
+    // Give the handler time to mint the JWT, write the Provisioning row,
+    // register the spec, and reach `launch().await`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !state.active_vm_session_launches.lock().await.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "handler did not register the active VM session launch before the deadline; \
+             cancellation race would still leak the VM resource"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Simulate the request future being dropped (network cancellation, client
+    // disconnect, axum-side request cancellation) while the launcher is still
+    // running.
+    join.abort();
+    let _ = join.await;
+
+    // The spec must still be reachable so stop/delete can tear the VM down.
+    let (session_id, captured_vm_name) = {
+        let active = state.active_vm_session_launches.lock().await;
+        assert_eq!(
+            active.len(),
+            1,
+            "exactly one active VM launch should remain after cancellation, got {}",
+            active.len()
+        );
+        let (key, value) = active.iter().next().expect("active launch entry");
+        (key.clone(), value.vm_name.clone())
+    };
+    assert_eq!(
+        captured_vm_name, vm_name,
+        "the registered spec must reference the requested vm"
+    );
+    assert!(
+        session_id.contains(vm_name),
+        "session id must encode the vm_name; got '{session_id}'"
+    );
+
+    // A subsequent stop_session call routes teardown through the launcher.
+    stop_session(
+        Extension(admission_tenant_ctx()),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("stop_session must succeed after launch cancellation");
+
+    let teardown_calls = launcher.recorded_teardown_calls().await;
+    assert_eq!(
+        teardown_calls,
+        vec![vm_name.to_string()],
+        "stop_session after a cancelled launch must drive launcher teardown exactly once"
+    );
+    assert!(
+        state.active_vm_session_launches.lock().await.is_empty(),
+        "stop_session must drain the active launch registry"
+    );
+}

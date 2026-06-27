@@ -366,8 +366,27 @@ pub async fn launch(
         tenant_id: tenant_id.clone(),
         project_id: project_id.clone(),
     };
+    // Lifecycle: register the spec in the active-launch map BEFORE
+    // calling the launcher. If the request future is cancelled or the
+    // launcher's `launch()` itself yields and is dropped after a
+    // partial boot side-effect, a subsequent `stop`/`delete` on this
+    // session id can still find the spec and route teardown into the
+    // launcher. Pre-registration is safe even when no resource is
+    // created: every production launcher's `teardown` is idempotent
+    // against an unknown VM/lease (Cloud: no lease row → no-op;
+    // Tart/CloudInit: missing `active_vms` entry → no-op).
+    remember_active_vm_session_launch(&state, &session_id, spec.clone()).await;
     if let Err(detail) = state.vm_session_launcher.launch(&spec).await {
         warn!(error = %detail, vm_id = %req.vm_name, "VmSessionLauncher::launch failed");
+        if let Err(cleanup_err) =
+            teardown_active_vm_session_launch(&state, &session_id, "launch failure").await
+        {
+            warn!(
+                vm_id = %req.vm_name,
+                error = %cleanup_err,
+                "VmSessionLauncher::teardown failed while cleaning up after launch failure"
+            );
+        }
         record_vm_session_state(
             &state,
             &req,
@@ -397,7 +416,6 @@ pub async fn launch(
         };
         return (StatusCode::OK, Json(body)).into_response();
     }
-    remember_active_vm_session_launch(&state, &session_id, spec.clone()).await;
 
     // (3) Await the in-VM daemon's enrollment via the LIVE presence
     //     registry. Because the launcher and the handler share the

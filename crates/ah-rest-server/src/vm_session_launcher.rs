@@ -201,6 +201,11 @@ pub struct StubVmSessionLauncher {
     /// Delay before the synthetic enrollment lands. Defaults to zero;
     /// tests use a non-zero value to verify the handler waits.
     pub register_delay: tokio::sync::Mutex<std::time::Duration>,
+    /// Delay inside `launch()` before it records the call and returns.
+    /// Lifecycle/cancellation tests use this to make the handler's
+    /// `launch().await` block long enough to drop the request future
+    /// while a launch is "in flight".
+    pub launch_delay: tokio::sync::Mutex<std::time::Duration>,
 }
 
 impl StubVmSessionLauncher {
@@ -212,6 +217,7 @@ impl StubVmSessionLauncher {
             teardown_calls: tokio::sync::Mutex::new(Vec::new()),
             fail_boot: tokio::sync::Mutex::new(false),
             register_delay: tokio::sync::Mutex::new(std::time::Duration::from_millis(0)),
+            launch_delay: tokio::sync::Mutex::new(std::time::Duration::from_millis(0)),
         })
     }
 
@@ -221,6 +227,10 @@ impl StubVmSessionLauncher {
 
     pub async fn set_register_delay(&self, delay: std::time::Duration) {
         *self.register_delay.lock().await = delay;
+    }
+
+    pub async fn set_launch_delay(&self, delay: std::time::Duration) {
+        *self.launch_delay.lock().await = delay;
     }
 
     pub async fn recorded_calls(&self) -> Vec<(String, String)> {
@@ -248,6 +258,12 @@ impl StubVmSessionLauncher {
 #[async_trait]
 impl VmSessionLauncher for StubVmSessionLauncher {
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        // Lifecycle tests can force `launch()` to block at an `.await` so
+        // the handler future can be dropped mid-launch.
+        let launch_delay = *self.launch_delay.lock().await;
+        if !launch_delay.is_zero() {
+            tokio::time::sleep(launch_delay).await;
+        }
         self.calls.lock().await.push(StubVmSessionLaunchCall {
             vm_name: spec.vm_name.clone(),
             bootstrap_jwt: spec.bootstrap_jwt.clone(),
