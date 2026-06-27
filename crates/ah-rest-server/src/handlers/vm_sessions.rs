@@ -763,7 +763,11 @@ async fn forget_executor_session_route(
 
     for route_session_id in parent_route_session_ids {
         let removed = router
-            .forget_session_route_if_executor_matches(&route_session_id, expected_executor_id)
+            .forget_session_route_if_executor_binding_matches(
+                &route_session_id,
+                expected_executor_id,
+                session_id,
+            )
             .await;
         tracing::debug!(
             session_id = %route_session_id,
@@ -1698,7 +1702,9 @@ mod tests {
         let parent_session_id = "parent-recording-terminal-alias-cleanup";
         let executor_id = "vm-terminal-alias-cleanup";
         router.set_executor_route(session_id, executor_id, client.clone()).await;
-        router.set_executor_route(parent_session_id, executor_id, client).await;
+        router
+            .set_executor_route_alias(parent_session_id, session_id, executor_id, client)
+            .await;
         state.executor_session_router =
             Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
 
@@ -1819,6 +1825,94 @@ mod tests {
                 assert_eq!(executor_session_id, new_session_id);
             }
             other => panic!("rebound parent alias should survive old child teardown: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn teardown_active_vm_session_launch_preserves_same_executor_rebound_parent_alias() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        state.vm_session_launcher =
+            crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        let old_session_id = "vm-session-old-child-same-executor";
+        let new_session_id = "vm-session-new-child-same-executor";
+        let shared_executor_id = "vm-shared-executor";
+        let parent_session_id = "parent-recording-rebound-alias-same-executor";
+
+        router
+            .set_executor_route(old_session_id, shared_executor_id, client.clone())
+            .await;
+        router
+            .set_executor_route_alias(
+                parent_session_id,
+                new_session_id,
+                shared_executor_id,
+                client,
+            )
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let mut request = sample_request(Some("review focus"));
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            old_session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(
+            &state,
+            old_session_id,
+            sample_launch_spec(shared_executor_id),
+        )
+        .await;
+
+        let tore_down = teardown_active_vm_session_launch(
+            &state,
+            old_session_id,
+            "terminal VM session response",
+        )
+        .await
+        .expect("teardown should succeed");
+
+        assert!(tore_down, "old launch spec should be torn down");
+        assert!(
+            router.route_session(old_session_id).await.is_none(),
+            "old child route should be removed"
+        );
+        match router.route_session(parent_session_id).await {
+            Some(crate::executor_routing::ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(executor_id, shared_executor_id);
+                assert_eq!(
+                    executor_session_id, new_session_id,
+                    "parent alias must still point at the new child session on the same executor"
+                );
+            }
+            other => panic!(
+                "same-executor rebound parent alias should survive old child teardown: {other:?}"
+            ),
         }
     }
 

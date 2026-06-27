@@ -169,6 +169,34 @@ pub trait ExecutorSessionRouter: Send + Sync {
         }
     }
 
+    /// Drop a route only if it still points at the exact executor binding
+    /// that registered it.
+    ///
+    /// Parent-recording aliases can move between child sessions on the same
+    /// executor. Checking only `executor_id` is not enough in that case: a
+    /// stale child teardown must not remove an alias that now forwards to a
+    /// newer child session on the same VM.
+    async fn forget_session_route_if_executor_binding_matches(
+        &self,
+        session_id: &str,
+        expected_executor_id: &str,
+        expected_executor_session_id: &str,
+    ) -> bool {
+        match self.route_session(session_id).await {
+            Some(ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) if executor_id == expected_executor_id
+                && executor_session_id == expected_executor_session_id =>
+            {
+                self.forget_session_route(session_id).await;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Look up the tenant_id that owns the executor route for `id`.
     /// Returns `None` when the router does not track tenant bindings
     /// or the id is not registered.
@@ -560,6 +588,24 @@ impl StaticExecutorRouter {
         }
         should_remove
     }
+
+    pub async fn forget_session_route_if_executor_binding_matches(
+        &self,
+        session_id: &str,
+        expected_executor_id: &str,
+        expected_executor_session_id: &str,
+    ) -> bool {
+        let mut routes = self.routes.write().await;
+        let should_remove = routes.get(session_id).is_some_and(|entry| {
+            entry.executor_id.as_deref() == Some(expected_executor_id)
+                && entry.executor_session_id.as_deref().unwrap_or(session_id)
+                    == expected_executor_session_id
+        });
+        if should_remove {
+            routes.remove(session_id);
+        }
+        should_remove
+    }
 }
 
 impl Default for StaticExecutorRouter {
@@ -638,6 +684,21 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
         expected_executor_id: &str,
     ) -> bool {
         Self::forget_session_route_if_executor_matches(self, session_id, expected_executor_id).await
+    }
+
+    async fn forget_session_route_if_executor_binding_matches(
+        &self,
+        session_id: &str,
+        expected_executor_id: &str,
+        expected_executor_session_id: &str,
+    ) -> bool {
+        Self::forget_session_route_if_executor_binding_matches(
+            self,
+            session_id,
+            expected_executor_id,
+            expected_executor_session_id,
+        )
+        .await
     }
 
     async fn route_tenant_id(&self, id: &str) -> Option<String> {
@@ -1066,6 +1127,65 @@ mod tests {
                 .forget_session_route_if_executor_matches("parent-session", "executor-b")
                 .await,
             "current owner teardown should remove the alias"
+        );
+        assert!(router.route_session("parent-session").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn exact_binding_forget_preserves_alias_rebound_to_new_child_on_same_executor() {
+        let router = StaticExecutorRouter::new();
+        let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
+            diff: SessionDiffPayload {
+                session_id: "ignored".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "".into(),
+                stat: "".into(),
+                files_changed: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        });
+
+        router
+            .set_executor_route_alias("parent-session", "vm-child-a", "executor-a", stub.clone())
+            .await;
+        router
+            .set_executor_route_alias("parent-session", "vm-child-b", "executor-a", stub)
+            .await;
+
+        assert!(
+            !router
+                .forget_session_route_if_executor_binding_matches(
+                    "parent-session",
+                    "executor-a",
+                    "vm-child-a"
+                )
+                .await,
+            "stale child teardown must not remove a parent alias rebound on the same executor"
+        );
+        match router.route_session("parent-session").await {
+            Some(ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(executor_id, "executor-a");
+                assert_eq!(executor_session_id, "vm-child-b");
+            }
+            other => panic!("same-executor rebound alias corrupted: {other:?}"),
+        }
+
+        assert!(
+            router
+                .forget_session_route_if_executor_binding_matches(
+                    "parent-session",
+                    "executor-a",
+                    "vm-child-b"
+                )
+                .await,
+            "current child teardown should remove the alias"
         );
         assert!(router.route_session("parent-session").await.is_none());
     }
