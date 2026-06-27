@@ -235,6 +235,7 @@ async fn try_dispatch_read_branch_file(
         DispatchDecision::Dispatch {
             executor_id,
             client,
+            ..
         } => {
             let payload = client
                 .read_branch_file(branch_id.to_string(), path.to_string())
@@ -306,6 +307,7 @@ async fn try_dispatch_write_branch_file(
         DispatchDecision::Dispatch {
             executor_id,
             client,
+            ..
         } => {
             use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
             let bytes_b64 = B64.encode(body);

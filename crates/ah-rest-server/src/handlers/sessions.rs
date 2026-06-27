@@ -2465,10 +2465,11 @@ async fn try_dispatch_session_diff(
         } => Ok(Some(executor_unreachable_response(&executor_id, presence))),
         DispatchDecision::Dispatch {
             executor_id,
+            executor_session_id,
             client,
         } => {
             let payload = client
-                .session_diff(session_id.to_string())
+                .session_diff(executor_session_id)
                 .await
                 .map_err(|e| map_pull_error("get_session_diff", &executor_id, e))?;
             // Shape the executor's payload into the existing SessionDiffResponse.
@@ -2742,6 +2743,7 @@ async fn try_dispatch_session_files(
     };
     let crate::executor_routing::DispatchDecision::Dispatch {
         executor_id,
+        executor_session_id,
         client,
     } = decision
     else {
@@ -2749,7 +2751,7 @@ async fn try_dispatch_session_files(
     };
 
     let payload = client
-        .session_diff(session_id.to_string())
+        .session_diff(executor_session_id)
         .await
         .map_err(|err| map_pull_error("list_session_files", &executor_id, err))?;
 
@@ -2906,6 +2908,7 @@ async fn try_dispatch_session_file_metadata(
     };
     let crate::executor_routing::DispatchDecision::Dispatch {
         executor_id,
+        executor_session_id,
         client,
     } = decision
     else {
@@ -2913,7 +2916,7 @@ async fn try_dispatch_session_file_metadata(
     };
 
     let payload = client
-        .session_diff(session_id.to_string())
+        .session_diff(executor_session_id)
         .await
         .map_err(|err| map_pull_error("get_session_file_metadata", &executor_id, err))?;
     let (base_snapshot, snapshot) = session_diff_payload_snapshots(&payload);
@@ -2949,6 +2952,7 @@ async fn try_dispatch_session_file_diff(
     };
     let crate::executor_routing::DispatchDecision::Dispatch {
         executor_id,
+        executor_session_id,
         client,
     } = decision
     else {
@@ -2956,7 +2960,7 @@ async fn try_dispatch_session_file_diff(
     };
 
     let payload = client
-        .session_diff(session_id.to_string())
+        .session_diff(executor_session_id.clone())
         .await
         .map_err(|err| map_pull_error("get_session_file_diff", &executor_id, err))?;
     let (base_snapshot, snapshot) = session_diff_payload_snapshots(&payload);
@@ -2972,7 +2976,7 @@ async fn try_dispatch_session_file_diff(
         ))
     })?;
     let path_payload = client
-        .session_diff_path(session_id.to_string(), requested_path.to_string())
+        .session_diff_path(executor_session_id, requested_path.to_string())
         .await
         .map_err(|err| map_pull_error("get_session_diff_path", &executor_id, err))?;
 
@@ -3006,6 +3010,7 @@ async fn try_dispatch_session_file_content(
     };
     let crate::executor_routing::DispatchDecision::Dispatch {
         executor_id,
+        executor_session_id,
         client,
     } = decision
     else {
@@ -3013,7 +3018,7 @@ async fn try_dispatch_session_file_content(
     };
 
     let payload = client
-        .session_diff(session_id.to_string())
+        .session_diff(executor_session_id.clone())
         .await
         .map_err(|err| map_pull_error("read_session_file", &executor_id, err))?;
     let files = payload
@@ -3035,7 +3040,7 @@ async fn try_dispatch_session_file_content(
     }
 
     let payload = client
-        .read_session_file(session_id.to_string(), stat.path.clone())
+        .read_session_file(executor_session_id, stat.path.clone())
         .await
         .map_err(|err| map_pull_error("read_session_file", &executor_id, err))?;
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -3051,7 +3056,7 @@ async fn try_dispatch_session_file_content(
         &payload.content_type,
         payload.size_bytes,
         &[
-            ("x-ah-session-id", payload.session_id),
+            ("x-ah-session-id", session_id.to_string()),
             ("x-ah-snapshot-id", payload.snapshot_id),
             ("x-ah-file-path", payload.path),
         ],

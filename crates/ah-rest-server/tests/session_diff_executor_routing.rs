@@ -65,6 +65,7 @@ struct StubPullClient {
     diff: SessionDiffPayload,
     transport_error: Option<String>,
     calls: Mutex<Vec<String>>,
+    session_ids: Mutex<Vec<String>>,
 }
 
 impl StubPullClient {
@@ -73,6 +74,7 @@ impl StubPullClient {
             diff,
             transport_error: None,
             calls: Mutex::new(Vec::new()),
+            session_ids: Mutex::new(Vec::new()),
         }
     }
 
@@ -81,11 +83,16 @@ impl StubPullClient {
             diff,
             transport_error: Some(message.into()),
             calls: Mutex::new(Vec::new()),
+            session_ids: Mutex::new(Vec::new()),
         }
     }
 
     async fn calls(&self) -> Vec<String> {
         self.calls.lock().await.clone()
+    }
+
+    async fn session_ids(&self) -> Vec<String> {
+        self.session_ids.lock().await.clone()
     }
 }
 
@@ -97,10 +104,12 @@ impl ExecutorPullClient for StubPullClient {
             return Err(PullClientError::Transport(message.clone()));
         }
         match request {
-            PullRpcRequest::GetSessionDiff { .. } => {
+            PullRpcRequest::GetSessionDiff { session_id } => {
+                self.session_ids.lock().await.push(session_id);
                 Ok(PullRpcResponse::SessionDiff(self.diff.clone()))
             }
             PullRpcRequest::GetSessionDiffPath { session_id, path } => {
+                self.session_ids.lock().await.push(session_id.clone());
                 Ok(PullRpcResponse::SessionDiffPath(SessionDiffPathPayload {
                     session_id,
                     path,
@@ -108,6 +117,7 @@ impl ExecutorPullClient for StubPullClient {
                 }))
             }
             PullRpcRequest::ReadSessionFile { session_id, path } => {
+                self.session_ids.lock().await.push(session_id.clone());
                 Ok(PullRpcResponse::SessionFile(SessionFilePayload {
                     session_id,
                     path,
@@ -152,6 +162,15 @@ async fn spawn_server_with_pull_client(
     executor_id: &str,
     pull_client: Arc<StubPullClient>,
 ) -> Harness {
+    spawn_server_with_route(session_id, session_id, executor_id, pull_client).await
+}
+
+async fn spawn_server_with_route(
+    route_session_id: &str,
+    executor_session_id: &str,
+    executor_id: &str,
+    pull_client: Arc<StubPullClient>,
+) -> Harness {
     let addr = ephemeral_addr();
     let config = ServerConfig {
         bind_addr: addr,
@@ -175,9 +194,10 @@ async fn spawn_server_with_pull_client(
     let pull_client_dyn: Arc<dyn ExecutorPullClient> = pull_client.clone();
     let router = Arc::new(StaticExecutorRouter::new());
     router
-        .set_executor_route(
-            session_id.to_string(),
-            executor_id.to_string(),
+        .set_executor_route_alias(
+            route_session_id,
+            executor_session_id,
+            executor_id,
             pull_client_dyn,
         )
         .await;
@@ -190,7 +210,7 @@ async fn spawn_server_with_pull_client(
     // `require_tenant_session` gate passes.
     test_insert_minimal_session_row(
         state.db.pool(),
-        session_id,
+        route_session_id,
         "00000000-0000-0000-0000-000000000000",
     )
     .await
@@ -563,6 +583,109 @@ async fn session_file_content_routes_to_executor_when_executor_resident() {
             "read_session_file".to_string()
         ],
         "GET /files/content/{{path}} should verify diff membership before reading remote content"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parent_session_alias_forwards_canonical_executor_session_id() {
+    let parent_session_id = "sess-parent-recording";
+    let child_session_id = "vm-session-child-executor";
+    let executor_id = "exec-parent-alias";
+    let diff = fixture_diff(child_session_id);
+    let pull_client = Arc::new(StubPullClient::new(diff.clone()));
+    let harness = spawn_server_with_route(
+        parent_session_id,
+        child_session_id,
+        executor_id,
+        pull_client,
+    )
+    .await;
+
+    let client = Client::new();
+
+    let diff_response = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/diff",
+            harness.base_url, parent_session_id
+        ))
+        .send()
+        .await
+        .expect("send parent GET /diff");
+    assert_eq!(diff_response.status(), StatusCode::OK);
+    let diff_body: Value = diff_response.json().await.expect("decode diff");
+    assert_eq!(
+        diff_body["subject"]["id"], parent_session_id,
+        "REST response must remain keyed by the parent session URL id"
+    );
+    assert_eq!(diff_body["diff"], diff.diff);
+
+    let files_response = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/files",
+            harness.base_url, parent_session_id
+        ))
+        .send()
+        .await
+        .expect("send parent GET /files");
+    assert_eq!(files_response.status(), StatusCode::OK);
+    let files_body: Value = files_response.json().await.expect("decode files");
+    assert_eq!(files_body["items"][0]["sessionId"], parent_session_id);
+
+    let metadata_response = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/files/x",
+            harness.base_url, parent_session_id
+        ))
+        .send()
+        .await
+        .expect("send parent GET /files/x");
+    assert_eq!(metadata_response.status(), StatusCode::OK);
+    let metadata_body: Value = metadata_response.json().await.expect("decode metadata");
+    assert_eq!(metadata_body["sessionId"], parent_session_id);
+
+    let file_diff_response = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/diff/x",
+            harness.base_url, parent_session_id
+        ))
+        .send()
+        .await
+        .expect("send parent GET /diff/x");
+    assert_eq!(file_diff_response.status(), StatusCode::OK);
+    let file_diff_body: Value = file_diff_response.json().await.expect("decode file diff");
+    assert_eq!(file_diff_body["sessionId"], parent_session_id);
+
+    let content_response = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/files/content/x",
+            harness.base_url, parent_session_id
+        ))
+        .send()
+        .await
+        .expect("send parent GET /files/content/x");
+    assert_eq!(content_response.status(), StatusCode::OK);
+    assert_eq!(
+        content_response
+            .headers()
+            .get("x-ah-session-id")
+            .and_then(|value| value.to_str().ok()),
+        Some(parent_session_id),
+        "REST response headers must remain keyed by the parent session URL id"
+    );
+
+    let session_ids = harness.pull_client.session_ids().await;
+    assert_eq!(
+        session_ids,
+        vec![
+            child_session_id.to_string(),
+            child_session_id.to_string(),
+            child_session_id.to_string(),
+            child_session_id.to_string(),
+            child_session_id.to_string(),
+            child_session_id.to_string(),
+            child_session_id.to_string(),
+        ],
+        "all pull-RPCs for the parent route alias must use the child executor session id"
     );
 }
 

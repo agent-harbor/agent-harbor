@@ -63,6 +63,11 @@ pub enum ExecutorRoute {
     /// dispatch a pull-RPC over the bound [`ExecutorPullClient`].
     Executor {
         executor_id: String,
+        /// Session id understood by the executor-side workspace service.
+        /// This differs from the route key for parent-recording aliases:
+        /// REST callers use the parent id, but the VM registered its cwd
+        /// under the child session id created by `/vm-sessions/launch`.
+        executor_session_id: String,
         client: Arc<dyn ExecutorPullClient>,
     },
 }
@@ -102,6 +107,19 @@ pub trait ExecutorSessionRouter: Send + Sync {
         _executor_id: &str,
         _client: Arc<dyn ExecutorPullClient>,
     ) {
+    }
+
+    /// Register `route_session_id` as an alias for a canonical executor-side
+    /// session. Implementations that do not track aliases fall back to a
+    /// regular route, preserving the existing trait contract.
+    async fn register_executor_route_alias(
+        &self,
+        route_session_id: &str,
+        _executor_session_id: &str,
+        executor_id: &str,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
+        self.register_executor_route(route_session_id, executor_id, client).await;
     }
 
     /// SC9: drop any registered route for `session_id`. Companion to
@@ -349,6 +367,7 @@ pub struct StaticExecutorRouter {
 #[derive(Clone)]
 struct RouteEntry {
     executor_id: Option<String>,
+    executor_session_id: Option<String>,
     client: Option<Arc<dyn ExecutorPullClient>>,
     /// Tenant_id that owns the route, when known. `None` means
     /// "no tenant binding recorded"; consumers in multi-tenant mode
@@ -373,13 +392,30 @@ impl StaticExecutorRouter {
         client: Arc<dyn ExecutorPullClient>,
     ) {
         let session_id = session_id.into();
+        self.set_executor_route_alias(session_id.clone(), session_id, executor_id, client)
+            .await;
+    }
+
+    /// Mark `route_session_id` as executor-resident while forwarding RPCs
+    /// with `executor_session_id`.
+    pub async fn set_executor_route_alias(
+        &self,
+        route_session_id: impl Into<String>,
+        executor_session_id: impl Into<String>,
+        executor_id: impl Into<String>,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
+        let route_session_id = route_session_id.into();
+        let executor_session_id = executor_session_id.into();
         let executor_id = executor_id.into();
         let mut routes = self.routes.write().await;
-        let previous_tenant = routes.get(&session_id).and_then(|entry| entry.tenant_id.clone());
+        let previous_tenant =
+            routes.get(&route_session_id).and_then(|entry| entry.tenant_id.clone());
         routes.insert(
-            session_id,
+            route_session_id,
             RouteEntry {
                 executor_id: Some(executor_id),
+                executor_session_id: Some(executor_session_id),
                 client: Some(client),
                 tenant_id: previous_tenant,
             },
@@ -402,6 +438,7 @@ impl StaticExecutorRouter {
             session_id.into(),
             RouteEntry {
                 executor_id: Some(executor_id.into()),
+                executor_session_id: None,
                 client: Some(client),
                 tenant_id: Some(tenant_id.into()),
             },
@@ -414,6 +451,7 @@ impl StaticExecutorRouter {
             session_id.into(),
             RouteEntry {
                 executor_id: None,
+                executor_session_id: None,
                 client: None,
                 tenant_id: None,
             },
@@ -458,6 +496,9 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
         let entry = self.routes.read().await.get(session_id).cloned()?;
         match (entry.executor_id, entry.client) {
             (Some(executor_id), Some(client)) => Some(ExecutorRoute::Executor {
+                executor_session_id: entry
+                    .executor_session_id
+                    .unwrap_or_else(|| session_id.to_string()),
                 executor_id,
                 client,
             }),
@@ -473,6 +514,22 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
     ) {
         self.set_executor_route(session_id.to_string(), executor_id.to_string(), client)
             .await;
+    }
+
+    async fn register_executor_route_alias(
+        &self,
+        route_session_id: &str,
+        executor_session_id: &str,
+        executor_id: &str,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
+        self.set_executor_route_alias(
+            route_session_id.to_string(),
+            executor_session_id.to_string(),
+            executor_id.to_string(),
+            client,
+        )
+        .await;
     }
 
     async fn forget_session_route(&self, session_id: &str) {
@@ -492,6 +549,7 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
                 id.to_string(),
                 RouteEntry {
                     executor_id: None,
+                    executor_session_id: None,
                     client: None,
                     tenant_id: Some(tenant_id.to_string()),
                 },
@@ -511,6 +569,7 @@ pub enum DispatchDecision<'a> {
     /// Forward the RPC; presence is `Available` or `Degraded`.
     Dispatch {
         executor_id: String,
+        executor_session_id: String,
         client: TypedPullClient<'a>,
     },
     /// Return `503` with the structured body. `presence` is the
@@ -536,6 +595,7 @@ pub fn resolve_executor_dispatch<'a>(
         ExecutorRoute::Local => DispatchDecision::LocalFallback,
         ExecutorRoute::Executor {
             executor_id,
+            executor_session_id,
             client,
         } => match presence {
             Some(ExecutorPresence::Lost) => DispatchDecision::Unreachable {
@@ -551,6 +611,7 @@ pub fn resolve_executor_dispatch<'a>(
             // executor is unreachable mid-flight.
             _ => DispatchDecision::Dispatch {
                 executor_id: executor_id.clone(),
+                executor_session_id: executor_session_id.clone(),
                 client: TypedPullClient::new(client.as_ref()),
             },
         },
@@ -669,9 +730,14 @@ impl std::fmt::Debug for ExecutorRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExecutorRoute::Local => f.write_str("ExecutorRoute::Local"),
-            ExecutorRoute::Executor { executor_id, .. } => f
+            ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            } => f
                 .debug_struct("ExecutorRoute::Executor")
                 .field("executor_id", executor_id)
+                .field("executor_session_id", executor_session_id)
                 .finish(),
         }
     }

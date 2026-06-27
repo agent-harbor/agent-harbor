@@ -991,7 +991,9 @@ async fn register_executor_session_routes(
     };
 
     for route_session_id in executor_route_session_ids_for_request(session_id, req) {
-        router.register_executor_route(&route_session_id, vm_id, client.clone()).await;
+        router
+            .register_executor_route_alias(&route_session_id, session_id, vm_id, client.clone())
+            .await;
         debug!(
             vm_id = %vm_id,
             session_id = %route_session_id,
