@@ -190,6 +190,7 @@ async fn remote_session_child_shares_agent_fs_view() {
         // This e2e asserts the AgentFS overlay FS view (the M2/M3/M8 path).
         mode: ServerMode::Agentfs,
         workdir: None,
+        provision_source: Default::default(),
     })
     .await
     .expect("open remote session over loopback ssh");

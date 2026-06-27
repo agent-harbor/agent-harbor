@@ -1679,12 +1679,32 @@ impl TaskCreateArgs {
             )
         })?;
 
-        let daemon_binary = remote::find_remote_session_daemon().ok_or_else(|| {
-            anyhow::anyhow!(
-                "ah-remote-session-daemon binary not found; it is required to serve the \
-                 remote session. Build it or set AH_REMOTE_SESSION_DAEMON_BIN."
-            )
-        })?;
+        // M11: resolve how the daemon binary is sourced (SCP-upload a local
+        // artifact, or download it on the target from a release URL).
+        let remote_provision_source = remote::resolve_provision_source(&self.remote)?;
+        let has_download_fallback = matches!(
+            &remote_provision_source,
+            ah_remote_session::deploy::ProvisionSource::Auto { fallback: Some(_) }
+        );
+
+        // The local daemon is required UNLESS a download fallback URL is set: with
+        // `--daemon-url`, the target fetches the binary itself when the local host
+        // lacks one for the remote OS/arch.
+        let daemon_binary = match remote::find_remote_session_daemon() {
+            Some(p) => p,
+            None if has_download_fallback => {
+                // A non-existent path: `provision_daemon` sees no usable local
+                // binary and takes the download path.
+                PathBuf::from("ah-remote-session-daemon")
+            }
+            None => {
+                return Err(anyhow::anyhow!(
+                    "ah-remote-session-daemon binary not found; it is required to serve the \
+                     remote session. Build it, set AH_REMOTE_SESSION_DAEMON_BIN, or pass \
+                     --daemon-url/--daemon-sha256 to download it on the target."
+                ));
+            }
+        };
 
         tracing::info!(
             host = %target.host.connection_string(),
@@ -1716,6 +1736,11 @@ impl TaskCreateArgs {
                 // Default in-place; `--agentfs`/`--sandbox` flip to the overlay.
                 mode: mode.server_mode,
                 workdir: target.workdir.as_ref().map(|p| p.display().to_string()),
+                // M11: prefer a local matching binary, fall back to an on-target
+                // download when configured. `--daemon-url`/`--daemon-sha256` flow
+                // in here as an `Auto { fallback }`; absent them this is the
+                // historical SCP-only behavior.
+                provision_source: remote_provision_source,
             })
             .await
             .map_err(|e| anyhow::anyhow!("Failed to open remote session: {e}"))?;

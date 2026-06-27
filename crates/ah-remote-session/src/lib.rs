@@ -71,6 +71,20 @@ pub struct RemoteSessionConfig {
     /// Remote working directory the session operates in (in-place real-FS root /
     /// overlay root). `None` leaves the daemon's default.
     pub workdir: Option<String>,
+    /// How the daemon (and shim) binaries are sourced (SSH-Remote-Sessions §4.3):
+    /// SCP-upload a local artifact, download it from a release URL **on the
+    /// target**, or [`Auto`](deploy::ProvisionSource::Auto) (local-if-available-
+    /// else-download). Defaults to `Auto` with no download fallback, which is the
+    /// historical SCP-only behavior.
+    pub provision_source: deploy::ProvisionSource,
+}
+
+impl RemoteSessionConfig {
+    /// Set the [`provision_source`](Self::provision_source) (builder-style).
+    pub fn with_provision_source(mut self, source: deploy::ProvisionSource) -> Self {
+        self.provision_source = source;
+        self
+    }
 }
 
 /// A live remote session: connected, daemon deployed + launched, sockets
@@ -109,6 +123,7 @@ impl RemoteSession {
             idle_timeout_secs,
             mode,
             workdir,
+            provision_source,
         } = config;
 
         // In-place mode (the default, §1.1) does NOT deploy the interpose shim:
@@ -143,13 +158,30 @@ impl RemoteSession {
             )
             .await?;
 
-        // Deploy the daemon binary into the scratch dir (checksum-verified).
+        // Provision the daemon binary into the scratch dir (checksum-verified):
+        // SCP-upload the local artifact, or download it on the target from a
+        // release URL, per `provision_source` (§4.3).
         let remote_binary = format!("{scratch_dir}/ah-remote-session-daemon");
-        let outcome = deploy::deploy_daemon(&executor, &daemon_binary, &remote_binary).await?;
-        debug!(?outcome, "daemon deploy complete");
+        let method = deploy::provision_daemon(
+            &executor,
+            "ah-remote-session-daemon",
+            Some(daemon_binary.as_path()),
+            &provision_source,
+            &remote_binary,
+        )
+        .await?;
+        debug!(?method, "daemon provision complete");
+
         // Checksum-pinned provenance of the exact binary now serving this
-        // session (M7); deploy_daemon already verified it matches the remote.
-        let daemon_sha256 = deploy::sha256_file(&daemon_binary).unwrap_or_default();
+        // session (M7). For an upload it is the local file's hash; for a download
+        // it is the verified expected checksum (already enforced on the target).
+        let daemon_sha256 = match (&method, deploy::provisioned_sha256(&provision_source)) {
+            (deploy::ProvisionMethod::LocalUpload(_), _) => {
+                deploy::sha256_file(&daemon_binary).unwrap_or_default()
+            }
+            (_, Some(expected)) => expected,
+            _ => deploy::remote_sha256(&executor, &remote_binary).await?.unwrap_or_default(),
+        };
 
         // Deploy the FS interpose shim alongside the daemon (checksum-verified)
         // so command-exec children share the agent's FsCore via the daemon's
@@ -160,8 +192,19 @@ impl RemoteSession {
         let remote_fs_shim = match &fs_shim_binary {
             Some(shim) => {
                 let remote_shim = format!("{scratch_dir}/agentfs-interpose-shim");
-                let outcome = deploy::deploy_shim(&executor, shim, &remote_shim).await?;
-                debug!(?outcome, remote = %remote_shim, "fs interpose shim deploy complete");
+                // The shim provisions from its local path (see
+                // `shim_provision_source`); the daemon's download checksum cannot
+                // be reused for the shim artifact.
+                let shim_source = deploy::shim_provision_source(&provision_source);
+                let method = deploy::provision_daemon(
+                    &executor,
+                    "agentfs-interpose-shim",
+                    Some(shim.as_path()),
+                    &shim_source,
+                    &remote_shim,
+                )
+                .await?;
+                debug!(?method, remote = %remote_shim, "fs interpose shim provision complete");
                 Some(remote_shim)
             }
             None => {

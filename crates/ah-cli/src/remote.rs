@@ -67,6 +67,22 @@ pub struct RemoteTaskArgs {
     #[arg(long = "remote-workdir", value_name = "PATH")]
     pub remote_workdir: Option<PathBuf>,
 
+    /// Release URL the **remote target** downloads the daemon binary from when
+    /// the local host has no binary matching the remote OS/arch (M11, §4.3).
+    ///
+    /// With `--daemon-url` set the provisioner uses the spec's
+    /// "local-if-available-else-download" policy: a matching local binary is
+    /// SCP-uploaded; otherwise the target fetches this URL with `curl`/`wget`.
+    /// Requires `--daemon-sha256` so the downloaded artifact is checksum-verified
+    /// before launch.
+    #[arg(long = "daemon-url", value_name = "URL", requires = "daemon_sha256")]
+    pub daemon_url: Option<String>,
+
+    /// Expected SHA-256 (lowercase hex) of the daemon artifact at `--daemon-url`.
+    /// A mismatch on the target is a hard error (the artifact is never launched).
+    #[arg(long = "daemon-sha256", value_name = "HEX")]
+    pub daemon_sha256: Option<String>,
+
     /// Server-backend mode for the remote session (in-place by default).
     ///
     /// Not parsed as `ah task --remote` flags (the bare `--sandbox`/`--agentfs`
@@ -418,6 +434,34 @@ pub fn resolve_remote_target(
     }))
 }
 
+/// Resolve the binary [`ProvisionSource`](ah_remote_session::deploy::ProvisionSource)
+/// from the `--daemon-url`/`--daemon-sha256` flags (M11, §4.3).
+///
+/// * Neither flag → `Auto { fallback: None }`: SCP-upload the local binary;
+///   error if absent (the historical behavior).
+/// * Both flags → `Auto { fallback: Some(..) }`: prefer the local binary, fall
+///   back to the on-target download (checksum-verified) when the local host has
+///   no binary matching the remote OS/arch.
+///
+/// `--daemon-url` requires `--daemon-sha256` (enforced by clap and re-checked
+/// here for programmatic callers).
+pub fn resolve_provision_source(
+    args: &RemoteTaskArgs,
+) -> Result<ah_remote_session::deploy::ProvisionSource> {
+    use ah_remote_session::deploy::{DownloadDescriptor, ProvisionSource};
+    match (&args.daemon_url, &args.daemon_sha256) {
+        (Some(url), Some(sha)) => Ok(ProvisionSource::Auto {
+            fallback: Some(DownloadDescriptor {
+                url: url.clone(),
+                sha256: sha.clone(),
+                version: None,
+            }),
+        }),
+        (Some(_), None) => bail!("--daemon-url requires --daemon-sha256 for checksum verification"),
+        (None, _) => Ok(ProvisionSource::Auto { fallback: None }),
+    }
+}
+
 /// Build the [`SshConfig`] used for a remote task session.
 ///
 /// ControlMaster is always on (the forwards ride it). Host-key checking is left
@@ -658,6 +702,43 @@ mod tests {
         assert_eq!(r2.host.host, "flag-host");
         assert_eq!(r2.host.username, "eve");
         assert_eq!(r2.host.os, OperatingSystem::Linux);
+    }
+
+    /// `--daemon-url`/`--daemon-sha256` resolve to an `Auto { fallback }`
+    /// provision source; their absence yields upload-only `Auto`.
+    ///
+    /// @tag ah-cli ssh-remote-sessions m11 provision
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn resolve_provision_source_from_flags() {
+        use ah_remote_session::deploy::ProvisionSource;
+
+        // No flags → Auto, no fallback (historical SCP-only behavior).
+        let none = resolve_provision_source(&RemoteTaskArgs::default()).unwrap();
+        assert_eq!(none, ProvisionSource::Auto { fallback: None });
+
+        // Both flags → Auto with a download fallback carrying url + checksum.
+        let both = RemoteTaskArgs {
+            remote: Some("u@h".into()),
+            daemon_url: Some("http://h/daemon".into()),
+            daemon_sha256: Some("deadbeef".into()),
+            ..Default::default()
+        };
+        match resolve_provision_source(&both).unwrap() {
+            ProvisionSource::Auto { fallback: Some(d) } => {
+                assert_eq!(d.url, "http://h/daemon");
+                assert_eq!(d.sha256, "deadbeef");
+            }
+            other => panic!("expected Auto with fallback, got {other:?}"),
+        }
+
+        // URL without checksum → error (re-checked beyond clap's `requires`).
+        let url_only = RemoteTaskArgs {
+            remote: Some("u@h".into()),
+            daemon_url: Some("http://h/daemon".into()),
+            ..Default::default()
+        };
+        assert!(resolve_provision_source(&url_only).is_err());
     }
 
     /// Reads `[remote]` defaults out of the merged config JSON.

@@ -60,6 +60,17 @@ pub struct SshArgs {
     #[arg(long = "workdir", value_name = "PATH")]
     pub workdir: Option<PathBuf>,
 
+    /// Release URL the remote target downloads the daemon binary from when the
+    /// local host lacks one for the remote OS/arch (M11, §4.3). Requires
+    /// `--daemon-sha256`.
+    #[arg(long = "daemon-url", value_name = "URL", requires = "daemon_sha256")]
+    pub daemon_url: Option<String>,
+
+    /// Expected SHA-256 (lowercase hex) of the artifact at `--daemon-url`,
+    /// verified on the target before launch.
+    #[arg(long = "daemon-sha256", value_name = "HEX")]
+    pub daemon_sha256: Option<String>,
+
     /// Server-backend mode knobs (`--agentfs` / `--sandbox <profile>`). Off by
     /// default (in-place, no sandbox).
     #[command(flatten)]
@@ -102,6 +113,8 @@ impl SshArgs {
             remote_agent: self.agent_auth,
             remote_os: self.os,
             remote_workdir: self.workdir.clone(),
+            daemon_url: self.daemon_url.clone(),
+            daemon_sha256: self.daemon_sha256.clone(),
             mode: RemoteModeArgs {
                 agentfs: self.mode.agentfs,
                 sandbox: self.mode.sandbox.clone(),

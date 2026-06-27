@@ -108,6 +108,7 @@ async fn remote_fs_perf_budget() {
         idle_timeout_secs: None,
         mode: ServerMode::Agentfs,
         workdir: None,
+        provision_source: Default::default(),
     })
     .await
     .expect("open remote session");

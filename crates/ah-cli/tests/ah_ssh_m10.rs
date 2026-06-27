@@ -33,6 +33,8 @@ fn ssh_args(target: &str, key: Option<&str>, mode: RemoteModeArgs) -> SshArgs {
         agent_auth: false,
         os: None,
         workdir: None,
+        daemon_url: None,
+        daemon_sha256: None,
         mode,
         agents: Vec::new(),
         prompt: None,

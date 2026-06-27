@@ -407,6 +407,7 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
                 // the M9 loopback test.
                 mode: ServerMode::Agentfs,
                 workdir: None,
+                provision_source: Default::default(),
             })
             .await
             .expect("open remote session over loopback ssh");

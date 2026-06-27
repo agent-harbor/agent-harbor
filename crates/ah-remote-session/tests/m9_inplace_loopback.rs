@@ -113,6 +113,7 @@ async fn ah_ssh_inplace_agent_edits_real_remote_fs() {
         idle_timeout_secs: None,
         mode: ServerMode::default(), // in-place (the spec default)
         workdir: Some(workdir.clone()),
+        provision_source: Default::default(),
     })
     .await
     .expect("open in-place remote session");

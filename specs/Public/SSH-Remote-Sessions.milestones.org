@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M10 done (ah ssh / ah winrm rebrand + in-place-default/--agentfs/--sandbox mode knobs landed); next is M11 (internet binary provisioning); M5/M6 (macOS via ah ssh / Windows via ah winrm) + M8 Test B remain
+  :next_steps: M0–M11 done (M11: download-on-target binary provisioning with checksum verify + local-vs-download Auto policy + target-side version+checksum cache landed); M5/M6 (macOS via ah ssh / Windows via ah winrm) + M8 Test B remain
   :last_updated: 2026-06-27
   :current_milestone: M11
   :status: draft
@@ -448,21 +448,23 @@
 
 ** M11: Binary provisioning via internet download
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Provisioner can fetch the daemon (and shim, for overlay/sandbox) from a release URL **on the target** (curl/wget/PowerShell) keyed by the probed OS/arch, with checksum verification, as an alternative to SCP upload from the local host.
-    - [ ] Selection policy: prefer a local matching binary (fast SCP); fall back to download when the local host lacks a binary for the remote OS/arch; explicit override flags.
-    - [ ] Cache the downloaded artifact on the target keyed by version+checksum to skip re-download.
+    - [X] Provisioner can fetch the daemon (and shim, for overlay/sandbox) from a release URL **on the target** (curl/wget) keyed by the probed OS/arch, with checksum verification, as an alternative to SCP upload from the local host. ~download_to_target~ (~crates/ah-remote-session/src/deploy.rs~) runs a single POSIX script over the ~RemoteExecutor~ that downloads via ~curl -fSL~ (falling back to ~wget -O~, ~exit 127~ if neither is present), then verifies the artifact's SHA-256 **on the target** with ~sha256sum~ before it is accepted; a mismatch deletes the file and errors (never launched). Wired into ~RemoteSession::open~ (~crates/ah-remote-session/src/lib.rs~) via ~provision_daemon~, keyed by the probed ~RemotePlatform::daemon_artifact~ basename.
+    - [X] Selection policy: prefer a local matching binary (fast SCP); fall back to download when the local host lacks a binary for the remote OS/arch; explicit override flags. ~ProvisionSource::{LocalUpload, Download{url,sha256,version}, Auto{fallback}}~ (~crates/ah-remote-session/src/deploy.rs~) threaded through ~RemoteSessionConfig~/~open~; ~Auto~ = local-if-available-else-download (~provision_daemon~ checks ~Path::exists~ then falls back to the descriptor). Override flags ~--daemon-url~/~--daemon-sha256~ on ~ah ssh~ and ~ah task --remote~ resolve via ~resolve_provision_source~ (~crates/ah-cli/src/remote.rs~); ~--daemon-url~ requires ~--daemon-sha256~.
+    - [X] Cache the downloaded artifact on the target keyed by version+checksum to skip re-download. ~cache_remote_path~ keys a stable ~${XDG_CACHE_HOME:-$HOME/.cache}/agent-harbor/remote-bin/<name>-<version>-<sha256>~ path; a second session with the same version+checksum verifies the cached file's checksum and ~cp~'s it into the scratch dir (~ProvisionMethod::DownloadCacheHit~) with no re-download.
 
 *** Verification
     - test_name: provision_download_from_url_checksum_verified
-      description: The target fetches the daemon from a (test-local) URL, verifies the checksum, and launches it
-      status: pending
+      description: The target fetches the daemon from a (test-local) HTTP server over real ssh localhost, verifies the SHA-256 on the target, lands it in the scratch dir; a second same-version request hits the on-target cache (no download); a checksum mismatch is rejected and does not land
+      file: crates/ah-remote-session/tests/provision_download.rs
+      status: passed
     - test_name: provision_prefers_local_then_falls_back_to_download
-      description: A matching local binary is SCP'd; when absent, the URL path is used
-      status: pending
+      description: With Auto, a present local binary is SCP-uploaded (no HTTP download); when no usable local binary exists the on-target download fallback runs (asserts which path ran via ProvisionMethod and the body-transfer count of the test HTTP server)
+      file: crates/ah-remote-session/tests/provision_download.rs
+      status: passed
 
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)
 

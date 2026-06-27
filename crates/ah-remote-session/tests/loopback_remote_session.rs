@@ -146,6 +146,7 @@ async fn remote_streamlocal_forward_roundtrip() {
         idle_timeout_secs: None,
         mode: ServerMode::default(),
         workdir: None,
+        provision_source: Default::default(),
     })
     .await
     .expect("open remote session over loopback ssh");
@@ -198,6 +199,7 @@ async fn remote_session_lifecycle_teardown() {
         idle_timeout_secs: None,
         mode: ServerMode::default(),
         workdir: None,
+        provision_source: Default::default(),
     })
     .await
     .expect("open remote session");
