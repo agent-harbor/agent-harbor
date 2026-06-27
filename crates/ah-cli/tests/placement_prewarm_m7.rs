@@ -18,19 +18,43 @@
 //! Both drive production code paths (the policy used by the cloud session
 //! launcher, and the pre-warmer reading the real `ScheduledTasksStore`), with
 //! meaningful assertions and no skips.
+//!
+//! As of the M7 production-wiring closure, the two gates additionally exercise
+//! the REAL launch/daemon entry points rather than the libraries in isolation:
+//!
+//! - `placement_reaches_durable_lease_through_launcher` drives placement
+//!   THROUGH the production wiring: the same `PlacementFleetConfig::inputs_for`
+//!   builder the daemon uses feeds `CloudVmSessionLauncher::with_placement`, and
+//!   the REAL `launch_via_outbox` path commits the chosen `PlacementDecision`
+//!   into the durable lease `attributes` — proving `PlacementPolicy::choose` now
+//!   runs in production (`compute_placement` returns `Some`), not just in a unit
+//!   test.
+//! - `prewarm_loop_spawn_warms_before_fire` drives the SPAWNED pre-warm cadence
+//!   loop (`prewarm::spawn_prewarmer`) — the same detached-task entry point the
+//!   daemon runtime uses — rather than only `PreWarmer::tick` in isolation.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use ah_cli::agent::cloud_vm_session_launcher::{
+    CloudVmSessionLauncher, LeaseIdentity, PlacementFleetConfig,
+};
 use ah_cli::agent::placement::{
     PlacementError, PlacementPolicy, SessionProfile, SubstrateCandidate, TenantBudget,
 };
-use ah_cli::agent::prewarm::{PreWarmConfig, PreWarmer, WarmOutcome, WarmPool};
+use ah_cli::agent::prewarm::{PreWarmConfig, PreWarmer, WarmOutcome, WarmPool, spawn_prewarmer};
+use ah_cloud_bootstrap::BootstrapPayload;
+use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, ScheduleSpec, ScheduleTrigger,
     ScheduledTask, ScheduledTaskSpec, ScheduledTaskStatus,
 };
-use ah_local_db::{Database, ScheduledTasksStore};
+use ah_local_db::{Database, LeaseStore, ScheduledTasksStore};
+use ah_rest_server::vm_session_launcher::VmLaunchSpec;
 use ah_scheduled_tasks_runtime::stubs::StubClock;
+use ah_vm::{
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::json;
@@ -60,6 +84,209 @@ fn candidate(cloud: &str, cached: bool, cost: f64) -> SubstrateCandidate {
         hourly_cost_usd: cost,
         caches_starting_point: cached,
     }
+}
+
+// A minimal mock cloud adapter for the through-the-launcher placement check.
+// The launcher's `launch` path commits the lease intent + a create op via the
+// operations outbox; it never calls the provider inline (the worker does), so
+// this mock only needs to satisfy the `CloudOrchestrator` shape with a stable
+// `cloud_id`.
+struct MockCloud {
+    cloud_id: &'static str,
+}
+
+impl VmOrchestrator for MockCloud {
+    fn id(&self) -> &'static str {
+        self.cloud_id
+    }
+    fn name(&self) -> &'static str {
+        "Mock Cloud"
+    }
+    fn supported_platforms(&self) -> &'static [&'static str] {
+        &["linux"]
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn list_images(&self) -> Result<Vec<String>, VmError> {
+        Ok(vec![])
+    }
+    fn create_vm(&self, _opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        Err(VmError::NotAvailable(self.cloud_id))
+    }
+    fn start_vm(&self, _vm: &VmId) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn stop_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn delete_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn get_vm(&self, _vm: &VmId) -> Result<VmInfo, VmError> {
+        Err(VmError::NotAvailable(self.cloud_id))
+    }
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+        Ok(vec![])
+    }
+    fn exec(&self, _vm: &VmId, _cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        Err(VmError::NotAvailable(self.cloud_id))
+    }
+    fn copy_to_vm(&self, _vm: &VmId, _host: &std::path::Path, _guest: &str) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn copy_from_vm(
+        &self,
+        _vm: &VmId,
+        _guest: &str,
+        _host: &std::path::Path,
+    ) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
+        Err(VmError::NotAvailable(self.cloud_id))
+    }
+}
+
+impl CloudOrchestrator for MockCloud {
+    fn cloud_id(&self) -> &'static str {
+        self.cloud_id
+    }
+    fn create_vm_with_bootstrap(
+        &self,
+        _opts: &VmCreateOptions,
+        _bootstrap: &BootstrapPayload,
+        _tags: &BTreeMap<String, String>,
+    ) -> Result<VmId, VmError> {
+        Ok(format!("{}-vm", self.cloud_id))
+    }
+    fn list_tagged(&self, _filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        Ok(vec![])
+    }
+}
+
+fn launch_spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
+    VmLaunchSpec {
+        vm_orchestrator: orchestrator.to_string(),
+        vm_name: format!("vm-{jti}"),
+        base_image: None,
+        cpus: Some(2),
+        memory_mb: Some(4096),
+        disk_gb: None,
+        bootstrap_jwt: "jwt".to_string(),
+        bootstrap_jti: jti.to_string(),
+        server_url: "https://127.0.0.1:4111".to_string(),
+        fleet_url: Some("https://127.0.0.1:4433".to_string()),
+        server_ca_pin_sha256: String::new(),
+        tenant_id: "tenant-1".to_string(),
+        project_id: Some("proj-1".to_string()),
+    }
+}
+
+fn launcher_identity() -> LeaseIdentity {
+    LeaseIdentity {
+        deployment_id: "deploy-m7".to_string(),
+        tenant_id: "tenant-1".to_string(),
+        team_id: "org-1".to_string(),
+        region: Some("us-east-1".to_string()),
+        tenant_trust: ah_cli::agent::session_isolation::TenantTrust::MutuallyUntrusted,
+    }
+}
+
+/// M7 production-wiring gate: placement must run THROUGH the launcher and the
+/// chosen substrate must reach the durable lease `attributes`. This drives the
+/// SAME wiring the daemon now uses — the production `PlacementFleetConfig`
+/// builds the `PlacementInputs`, those inputs construct the launcher via
+/// `CloudVmSessionLauncher::with_placement`, and the REAL `launch_via_outbox`
+/// path commits the decision — proving `compute_placement` returns `Some` in
+/// production (the gap this closes) rather than `Ok(None)`.
+///
+/// The fleet offers a cheap-uncached `gcp-compute` and a pricier-cached
+/// `aws-ec2`; locality must win, and the lease attrs must record `aws-ec2`.
+#[tokio::test]
+async fn placement_reaches_durable_lease_through_launcher() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+
+    // The fleet describes BOTH eligible substrates so the policy has a real
+    // choice; aws-ec2 caches the starting point and must win despite costing
+    // more, exactly as the locality preference dictates.
+    let fleet = PlacementFleetConfig {
+        candidates: vec![
+            SubstrateCandidate {
+                cloud_id: "gcp-compute".to_string(),
+                instance_type: "e2-standard-2".to_string(),
+                region: "us-east-1".to_string(),
+                cpus: 4,
+                memory_mb: 8192,
+                hourly_cost_usd: 0.10,
+                caches_starting_point: false,
+            },
+            SubstrateCandidate {
+                cloud_id: "aws-ec2".to_string(),
+                instance_type: "m6i.large".to_string(),
+                region: "us-east-1".to_string(),
+                cpus: 4,
+                memory_mb: 8192,
+                hourly_cost_usd: 0.50,
+                caches_starting_point: true,
+            },
+        ],
+        budget: TenantBudget::unlimited(),
+    };
+
+    let spec = launch_spec("aws-ec2", "jti-placement-1");
+
+    // Production builder: turn the fleet + the launch spec into the exact
+    // `PlacementInputs` the daemon hands to `with_placement` for each launch.
+    let inputs = fleet
+        .inputs_for(&spec, Some("us-east-1"))
+        .expect("fleet is non-empty so placement inputs must be Some");
+
+    // Inject a mock substrate (instead of a live cloud) but build the launcher
+    // through the SAME `with_placement` constructor the daemon uses.
+    let orchestrator: Arc<dyn CloudOrchestrator> = Arc::new(MockCloud {
+        cloud_id: "aws-ec2",
+    });
+    let launcher = CloudVmSessionLauncher::with_placement(
+        orchestrator,
+        pool.clone(),
+        launcher_identity(),
+        inputs,
+    );
+
+    // Sanity: with placement wired, the launcher computes a real placement
+    // (Some), not Ok(None) — the exact regression the M7 wiring closes.
+    let decision = launcher
+        .compute_placement()
+        .expect("placement should succeed")
+        .expect("placement must be Some in production (fleet wired)");
+    assert_eq!(
+        decision.cloud_id, "aws-ec2",
+        "the cached substrate must win through the launcher's PlacementPolicy"
+    );
+    assert!(decision.starting_point_cached);
+
+    // Drive the REAL outbox launch path end-to-end and assert the placement
+    // landed on the durable lease attributes (where `intend_via_outbox` merges
+    // it), so the decision is observable in production state, not just returned.
+    launcher.launch_via_outbox(&spec).await.expect("cloud launch via outbox");
+
+    let lease_id = format!("lease-{}", spec.bootstrap_jti);
+    let lease = LeaseStore::new(&pool)
+        .get(&lease_id)
+        .await
+        .expect("read lease")
+        .expect("lease row must exist after launch");
+    let attrs: serde_json::Value =
+        serde_json::from_str(lease.attributes.as_deref().expect("lease has attributes"))
+            .expect("attributes are JSON");
+    assert_eq!(
+        attrs["placement"]["cloud_id"], "aws-ec2",
+        "the placement decision must be recorded on the durable lease attributes"
+    );
+    assert_eq!(attrs["placement"]["instance_type"], "m6i.large");
+    assert_eq!(attrs["placement"]["starting_point_cached"], true);
 }
 
 // =============================================================================
@@ -325,5 +552,65 @@ async fn prewarm_before_scheduled_task_fires() {
         warm_pool.warmed.lock().unwrap().len(),
         1,
         "the warm pool must remain idempotent across ticks for the same fire"
+    );
+}
+
+/// M7 production-wiring gate: drive the SPAWNED pre-warm cadence loop
+/// (`prewarm::spawn_prewarmer`) — the SAME detached-task entry point
+/// `daemon::runtime` now uses — rather than calling `PreWarmer::tick` in
+/// isolation. This proves the loop the daemon spawns actually warms capacity
+/// ahead of a scheduled-task fire. The clock is still a `StubClock` (pinned
+/// inside the lead window) so the "warmed BEFORE the fire" property stays
+/// deterministic; only the DRIVER differs (the real spawn loop, on a short
+/// cadence, vs. a hand-called tick).
+#[tokio::test]
+async fn prewarm_loop_spawn_warms_before_fire() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let store = ScheduledTasksStore::new(db.pool());
+
+    let fire_at = t0() + ChronoDuration::hours(1);
+    let imminent = enabled_task_firing_at("nightly-build", fire_at);
+    store.create_task(&imminent).await.expect("create imminent task");
+
+    // MOCK CLOCK pinned 3 minutes before the fire (inside the 5-min window).
+    let clock = StubClock::new(fire_at - ChronoDuration::minutes(3));
+    let warm_pool = RecordingWarmPool::new(clock.clone());
+
+    // Spawn the REAL cadence loop on a short interval so the test is fast.
+    let handle = spawn_prewarmer(
+        db.pool().clone(),
+        warm_pool.clone(),
+        clock.clone(),
+        PreWarmConfig {
+            lead: ChronoDuration::minutes(5),
+        },
+        std::time::Duration::from_millis(20),
+    );
+
+    // Poll until the spawned loop warms the imminent task (bounded so a
+    // regression fails rather than hangs).
+    let mut warmed_at: Option<DateTime<Utc>> = None;
+    for _ in 0..200 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let recorded = warm_pool.warmed.lock().unwrap();
+        if let Some((tenant, _key, at)) = recorded.first() {
+            assert_eq!(tenant, TENANT_A);
+            warmed_at = Some(*at);
+            break;
+        }
+    }
+    handle.abort();
+
+    let warmed_at = warmed_at.expect("the spawned pre-warm loop must warm the imminent task");
+    assert!(
+        warmed_at < fire_at,
+        "the spawned loop must warm capacity BEFORE the task fires (warmed_at={warmed_at} fire_at={fire_at})"
+    );
+
+    // Idempotency across the loop's repeated ticks: still exactly one warm.
+    assert_eq!(
+        warm_pool.warmed.lock().unwrap().len(),
+        1,
+        "the spawned loop must stay idempotent across its repeated cadence ticks"
     );
 }

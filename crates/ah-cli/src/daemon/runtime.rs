@@ -1001,6 +1001,126 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
 
+        // Durable-Execution-State-and-HA M7 (§7): spawn the predictive
+        // pre-warm cadence loop. AH knows, from the Scheduled-Tasks queue, when
+        // a task will fire and therefore when it will need executor capacity;
+        // the PreWarmer reads that queue and warms a tagged idle VM ahead of
+        // each imminent fire (`now ∈ [fire - lead, fire)`), so the capacity is
+        // hot BEFORE the task runs. This loop is the production wiring that
+        // closes the library-only gap: the `PreWarmer` + `CloudWarmPool` were
+        // real + tested but NEVER spawned in `src/`, so no production pre-warm
+        // happened. The spawn mirrors the M3/M4/M5 workers above (detached
+        // task, fixed cadence, errors caught + logged at warn, never panics).
+        //
+        // Opt-in via `AH_PREWARM_ENABLED` (default ON: the M7 deliverable
+        // implies pre-warm runs in production). The warm pool drives ONE
+        // substrate — `AH_PREWARM_CLOUD` (default `aws-ec2`) — resolved from the
+        // SAME per-cloud env credentials the session launcher uses; if that
+        // cloud is not configured the loop is skipped with a clear log rather
+        // than failing startup.
+        //
+        // The whole setup runs in a DETACHED task so it never adds latency to
+        // the pre-PID-file critical startup path (resolving a cloud adapter can
+        // do blocking credential I/O, and opening the lease DB is async): the
+        // daemon must publish its PID file + accept loop promptly regardless of
+        // pre-warm. The orchestrator resolution itself is done on a blocking
+        // thread, matching the M4 operations-worker discipline.
+        {
+            let prewarm_enabled = std::env::var("AH_PREWARM_ENABLED")
+                .ok()
+                .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
+            if !prewarm_enabled {
+                tracing::info!(
+                    "M7: predictive pre-warm disabled via AH_PREWARM_ENABLED; the warm pool loop is not started"
+                );
+            } else {
+                let prewarm_db_path = lease_db_path.clone();
+                let server_url = format!("http://{}:{}", rest_host, bound.port());
+                tokio::spawn(async move {
+                    let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "aws-ec2".to_string());
+                    let resolve_cloud = prewarm_cloud.clone();
+                    let orchestrator = match tokio::task::spawn_blocking(move || {
+                        crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(
+                            &resolve_cloud,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(orch)) => orch,
+                        Ok(Err(err)) => {
+                            tracing::info!(
+                                cloud = %prewarm_cloud,
+                                reason = %err,
+                                "M7: pre-warm substrate not configured; predictive pre-warm loop not started"
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "M7: pre-warm orchestrator resolution task failed; pre-warm loop not started"
+                            );
+                            return;
+                        }
+                    };
+                    let db = match ah_local_db::Database::open(
+                        &format!("sqlite:{prewarm_db_path}"),
+                        &Default::default(),
+                    )
+                    .await
+                    {
+                        Ok(db) => db,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "M7: could not open the lease DB; predictive pre-warm loop not started"
+                            );
+                            return;
+                        }
+                    };
+                    // The cloned pool is an Arc-backed handle that keeps the
+                    // file-backed connections alive after `db` drops — same
+                    // pattern as the M4/M5 workers.
+                    let pool = db.pool().clone();
+                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                        .unwrap_or_else(|_| "ah-local".to_string());
+                    // Deployment-wide enrollment coordinates the warm VM dials
+                    // once booted. `server_url` is this daemon's REST endpoint;
+                    // the leaf-cert pin is a deployment secret
+                    // (`AH_SERVER_CA_PIN_SHA256`), empty disables pinning
+                    // (mock-cloud / dev lanes).
+                    let ca_pin = std::env::var("AH_SERVER_CA_PIN_SHA256").unwrap_or_default();
+                    let warm_pool = crate::agent::prewarm::CloudWarmPool::new(
+                        orchestrator,
+                        deployment_id,
+                        server_url,
+                        ca_pin,
+                    );
+                    let lead_secs = std::env::var("AH_PREWARM_LEAD_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .filter(|s| *s > 0);
+                    let config = match lead_secs {
+                        Some(secs) => crate::agent::prewarm::PreWarmConfig {
+                            lead: chrono::Duration::seconds(secs),
+                        },
+                        None => crate::agent::prewarm::PreWarmConfig::default(),
+                    };
+                    crate::agent::prewarm::spawn_prewarmer_with_system_clock(
+                        pool, warm_pool, config,
+                    );
+                    tracing::info!(
+                        cloud = %prewarm_cloud,
+                        "M7: predictive pre-warm loop running (warms capacity ahead of scheduled-task fires)"
+                    );
+                });
+            }
+        }
+
         // Durable-Execution-State-and-HA M8b (§4): recovery import hook. On
         // Postgres recovery, emergency safety actions recorded during an outage
         // must land in the M4 operations ledger. Spawn a background loop that

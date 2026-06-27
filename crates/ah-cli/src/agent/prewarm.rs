@@ -39,16 +39,26 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
 use ah_cloud_vm::{CloudOrchestrator, LEASE_OWNER_KEY, ListFilter};
 use ah_local_db::{AnyPool, ScheduledTasksStore};
-use ah_scheduled_tasks_runtime::Clock;
+use ah_scheduled_tasks_runtime::{Clock, SystemClock};
 use ah_vm::VmCreateOptions;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tracing::{debug, info, warn};
+
+/// Default cadence between [`PreWarmer::tick`] passes in production. A task is
+/// warmed once `now ∈ [fire_at - lead, fire_at)` (a 5-minute lead window by
+/// default), so a 30-second tick is frequent enough to catch a fire within the
+/// window with margin, yet far cheaper than the per-second scheduler poll. The
+/// tick is idempotent (the [`WarmPool`] coalesces per `(task, fire)`), so a
+/// slightly eager cadence never stands up duplicate capacity.
+pub const DEFAULT_PREWARM_TICK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The tag key stamped onto every pre-warmed instance so it is
 /// distinguishable from a live session's VM in the substrate inventory.
@@ -384,6 +394,76 @@ impl<C: Clock> PreWarmer<C> {
         debug!(count = warmed.len(), now = %now, "M7: pre-warm tick complete");
         Ok(warmed)
     }
+}
+
+/// Durable-Execution-State-and-HA **M7**: spawn the production predictive
+/// pre-warm cadence loop as a detached background task, mirroring the M3/M4/M5
+/// durable-HA workers' spawn pattern in `daemon::runtime` (detached tokio task,
+/// fixed-cadence interval with `Skip` missed-tick behaviour, every error caught
+/// + logged at `warn`, never panics, runs for the lifetime of the daemon).
+///
+/// This is the wiring that closes the library-only gap: before this, the
+/// [`PreWarmer`] was a real, tested type that was NEVER spawned anywhere in
+/// `src/`, so no production pre-warm ever happened. With this loop running next
+/// to the reconciler + operations/command workers, the daemon reads the
+/// Scheduled-Tasks queue on a cadence and warms capacity ahead of each imminent
+/// task's fire, exactly as the M7 deliverable claims.
+///
+/// `clock` is injected (the [`Clock`] trait shared with the scheduler runtime)
+/// so production passes [`SystemClock`] while tests pin a `StubClock`; this
+/// keeps the predictive-warm property ("warmed BEFORE the fire") deterministic.
+/// Returns the [`tokio::task::JoinHandle`] so the caller can hold/abort it.
+pub fn spawn_prewarmer<C: Clock + Send + Sync + 'static>(
+    pool: AnyPool,
+    warm_pool: Arc<dyn WarmPool>,
+    clock: C,
+    config: PreWarmConfig,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let prewarmer = PreWarmer::new(pool, warm_pool, clock, config);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            // A whole-tick failure (e.g. the scheduled-tasks query failed) is
+            // non-fatal: log + continue so a transient DB hiccup never kills the
+            // loop. Per-task warm failures are already swallowed inside `tick`.
+            match prewarmer.tick().await {
+                Ok(warmed) if !warmed.is_empty() => {
+                    info!(
+                        count = warmed.len(),
+                        "M7: predictive pre-warm pass warmed capacity ahead of scheduled tasks"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "M7: predictive pre-warm tick failed; will retry next cadence"
+                    );
+                }
+            }
+        }
+    })
+}
+
+/// Convenience over [`spawn_prewarmer`] for the production daemon: a
+/// [`SystemClock`] and the [`DEFAULT_PREWARM_TICK_INTERVAL`] cadence. Kept so
+/// the daemon-runtime wiring stays a single call mirroring `spawn_reconciler` /
+/// `spawn_operations_worker`.
+pub fn spawn_prewarmer_with_system_clock(
+    pool: AnyPool,
+    warm_pool: Arc<dyn WarmPool>,
+    config: PreWarmConfig,
+) -> tokio::task::JoinHandle<()> {
+    spawn_prewarmer(
+        pool,
+        warm_pool,
+        SystemClock,
+        config,
+        DEFAULT_PREWARM_TICK_INTERVAL,
+    )
 }
 
 #[cfg(test)]

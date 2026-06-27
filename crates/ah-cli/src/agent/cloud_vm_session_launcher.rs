@@ -186,6 +186,182 @@ pub struct PlacementInputs {
     pub budget: TenantBudget,
 }
 
+/// Durable-Execution-State-and-HA **M7**: the deployment's multi-cloud
+/// placement fleet — the static description of every substrate the daemon may
+/// place a session on, plus the per-tenant budget signal. This is the
+/// production source the daemon builds [`PlacementInputs`] from for each launch,
+/// closing the gap where placement was wired in the library + tests but never
+/// reached the real launch path (`with_placement` had zero production callers).
+///
+/// One of these is resolved once at daemon startup
+/// ([`PlacementFleetConfig::from_env`]) and held on the
+/// [`DaemonCloudVmSessionLauncher`]. For every cloud launch it is combined with
+/// the per-launch [`VmLaunchSpec`] to produce the [`PlacementInputs`] handed to
+/// [`CloudVmSessionLauncher::with_placement`], so [`PlacementPolicy::choose`]
+/// runs in production and the [`PlacementDecision`] is merged into the durable
+/// lease attributes by [`CloudVmSessionLauncher::intend_via_outbox`] exactly as
+/// before.
+#[derive(Debug, Clone)]
+pub struct PlacementFleetConfig {
+    /// The candidate substrates the deployment may place a session on. Empty
+    /// ⇒ placement is disabled (the launcher stays on the single-substrate
+    /// path, `placement: None`), so an unconfigured deployment behaves exactly
+    /// as before M7.
+    pub candidates: Vec<SubstrateCandidate>,
+    /// The tenant's remaining hourly budget signal. Defaults to
+    /// [`TenantBudget::unlimited`] until per-tenant budget accounting is wired
+    /// (see the residual-gap note on [`PlacementFleetConfig::from_env`]).
+    pub budget: TenantBudget,
+}
+
+impl Default for PlacementFleetConfig {
+    /// An empty, unbudgeted fleet — placement disabled (pre-M7 single-substrate
+    /// behaviour). `TenantBudget` has no `Default`, so the default budget is the
+    /// explicit "unlimited" rather than a derived one.
+    fn default() -> Self {
+        Self {
+            candidates: Vec::new(),
+            budget: TenantBudget::unlimited(),
+        }
+    }
+}
+
+impl PlacementFleetConfig {
+    /// Resolve the placement fleet from the deployment environment.
+    ///
+    /// `AH_PLACEMENT_FLEET` carries a comma-separated list of candidate
+    /// substrates, each
+    /// `cloud_id:instance_type:region:cpus:memory_mb:hourly_cost_usd[:cached]`
+    /// (the trailing `cached` flag — `true`/`1` — marks a substrate that
+    /// already holds the repo's starting-point snapshot; default `false`).
+    /// Malformed entries are skipped with a warning so a typo never takes down
+    /// daemon startup. With the var unset/empty the fleet is empty and
+    /// placement stays disabled (pre-M7 single-substrate behaviour).
+    ///
+    /// `AH_TENANT_HOURLY_BUDGET_USD`, when set to a parseable float, caps the
+    /// per-tenant hourly spend the policy may commit; unset ⇒ unbudgeted.
+    ///
+    /// ## Residual gap (documented, not silently dropped)
+    ///
+    /// Two [`PlacementInputs`]/[`SessionProfile`] signals are NOT yet available
+    /// at the daemon launch site and are therefore approximated here:
+    ///
+    /// * **Starting-point locality oracle.** [`VmLaunchSpec`] carries no
+    ///   `repo_url` / `starting_point_id`, and the daemon has no per-substrate
+    ///   snapshot-cache index, so `caches_starting_point` comes from the static
+    ///   `AH_PLACEMENT_FLEET` flag rather than a live cache probe. The policy's
+    ///   locality preference still fires for substrates the operator marks
+    ///   cached; a dynamic cache oracle is the single follow-up.
+    /// * **Per-tenant budget accounting.** There is no live "hourly cost already
+    ///   committed by this tenant's live sessions" tally in the daemon yet, so
+    ///   the budget is the static ceiling from `AH_TENANT_HOURLY_BUDGET_USD`
+    ///   (or unlimited), not ceiling-minus-committed. The over-budget guard
+    ///   (`PlacementError::OverBudget`) still fires against the static ceiling.
+    pub fn from_env() -> Self {
+        let candidates = std::env::var("AH_PLACEMENT_FLEET")
+            .ok()
+            .map(|raw| Self::parse_fleet(&raw))
+            .unwrap_or_default();
+        let budget = match std::env::var("AH_TENANT_HOURLY_BUDGET_USD")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+        {
+            Some(usd) if usd.is_finite() && usd >= 0.0 => TenantBudget::with_remaining(usd),
+            _ => TenantBudget::unlimited(),
+        };
+        Self { candidates, budget }
+    }
+
+    /// Parse the `AH_PLACEMENT_FLEET` value into candidate substrates, skipping
+    /// (with a warning) any entry that is malformed so one typo never disables
+    /// the whole fleet or aborts daemon startup.
+    fn parse_fleet(raw: &str) -> Vec<SubstrateCandidate> {
+        let mut out = Vec::new();
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parts: Vec<&str> = entry.split(':').collect();
+            if parts.len() < 6 {
+                tracing::warn!(
+                    entry,
+                    "M7: skipping malformed AH_PLACEMENT_FLEET entry (expected \
+                     cloud_id:instance_type:region:cpus:memory_mb:hourly_cost_usd[:cached])"
+                );
+                continue;
+            }
+            let (Ok(cpus), Ok(memory_mb), Ok(hourly_cost_usd)) = (
+                parts[3].parse::<u32>(),
+                parts[4].parse::<u32>(),
+                parts[5].parse::<f64>(),
+            ) else {
+                tracing::warn!(
+                    entry,
+                    "M7: skipping AH_PLACEMENT_FLEET entry with unparseable numeric field"
+                );
+                continue;
+            };
+            let caches_starting_point =
+                parts.get(6).map(|s| matches!(s.trim(), "true" | "1" | "yes")).unwrap_or(false);
+            out.push(SubstrateCandidate {
+                cloud_id: parts[0].to_string(),
+                instance_type: parts[1].to_string(),
+                region: parts[2].to_string(),
+                cpus,
+                memory_mb,
+                hourly_cost_usd,
+                caches_starting_point,
+            });
+        }
+        out
+    }
+
+    /// `true` when the fleet describes at least one candidate substrate, i.e.
+    /// placement is enabled for this deployment.
+    pub fn is_enabled(&self) -> bool {
+        !self.candidates.is_empty()
+    }
+
+    /// Build the [`PlacementInputs`] for a launch by combining this static fleet
+    /// with the per-launch [`VmLaunchSpec`]. The session's resource floor comes
+    /// from the spec (`cpus`/`memory_mb`, defaulting to a conservative
+    /// 2 vCPU / 4 GiB floor when the spec leaves them open), and every
+    /// configured cloud id is eligible. Returns `None` when the fleet is empty
+    /// (placement disabled) so the caller stays on the single-substrate path.
+    ///
+    /// The `region` constraint is taken from the launcher's [`LeaseIdentity`]
+    /// (the deployment's `AH_CLOUD_REGION`) as the *preferred* — not hard —
+    /// region, so a session still places on another region's cheaper/cached
+    /// substrate when its own region has none eligible.
+    pub fn inputs_for(
+        &self,
+        spec: &VmLaunchSpec,
+        preferred_region: Option<&str>,
+    ) -> Option<PlacementInputs> {
+        if self.candidates.is_empty() {
+            return None;
+        }
+        let eligible_substrates: Vec<String> =
+            self.candidates.iter().map(|c| c.cloud_id.clone()).collect();
+        // The starting-point id is not carried on the spec yet (see the
+        // residual-gap note on `from_env`); derive a stable per-session token
+        // from the bootstrap JTI so the decision is recorded against a concrete
+        // value rather than an empty string.
+        let starting_point_id = format!("sp-{}", spec.bootstrap_jti);
+        let profile = SessionProfile {
+            repo_url: spec.project_id.clone().unwrap_or_default(),
+            starting_point_id,
+            min_cpus: spec.cpus.unwrap_or(2),
+            min_memory_mb: spec.memory_mb.unwrap_or(4096),
+            eligible_substrates,
+            required_region: None,
+            preferred_region: preferred_region.map(str::to_string),
+        };
+        Some(PlacementInputs {
+            profile,
+            candidates: self.candidates.clone(),
+            budget: self.budget,
+        })
+    }
+}
+
 /// Durable cloud VM session launcher (M2). Holds the cloud orchestrator
 /// it drives, the connection pool it writes leases through, and the
 /// deployment-wide [`LeaseIdentity`].
@@ -992,12 +1168,38 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
 pub struct DaemonCloudVmSessionLauncher {
     pool: AnyPool,
     identity: LeaseIdentity,
+    /// **M7**: the deployment's multi-cloud placement fleet + budget signal.
+    /// When non-empty, every per-launch [`CloudVmSessionLauncher`] is built via
+    /// [`CloudVmSessionLauncher::with_placement`] so [`PlacementPolicy`] runs in
+    /// production and the [`PlacementDecision`] reaches the durable lease attrs.
+    /// Empty ⇒ the pre-M7 single-substrate path (placement disabled).
+    fleet: PlacementFleetConfig,
 }
 
 impl DaemonCloudVmSessionLauncher {
-    /// Build the daemon cloud launcher over a connection pool + identity.
+    /// Build the daemon cloud launcher over a connection pool + identity,
+    /// resolving the M7 placement fleet from the environment
+    /// ([`PlacementFleetConfig::from_env`]). With no `AH_PLACEMENT_FLEET` set
+    /// the fleet is empty and placement stays on the pre-M7 single-substrate
+    /// path, so existing deployments are unaffected.
     pub fn new(pool: AnyPool, identity: LeaseIdentity) -> Arc<Self> {
-        Arc::new(Self { pool, identity })
+        Self::with_fleet(pool, identity, PlacementFleetConfig::from_env())
+    }
+
+    /// **M7**: build the daemon cloud launcher with an explicit placement fleet.
+    /// Used by callers/tests that supply the fleet directly rather than via the
+    /// environment, so placement-through-the-launcher can be exercised
+    /// deterministically.
+    pub fn with_fleet(
+        pool: AnyPool,
+        identity: LeaseIdentity,
+        fleet: PlacementFleetConfig,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            identity,
+            fleet,
+        })
     }
 }
 
@@ -1020,11 +1222,28 @@ impl DaemonCloudVmSessionLauncher {
                 spec.vm_orchestrator
             )
         })?;
-        Ok(CloudVmSessionLauncher::new(
-            orchestrator,
-            self.pool.clone(),
-            self.identity.clone(),
-        ))
+        // M7: when the deployment configured a multi-cloud placement fleet,
+        // build the per-launch launcher via `with_placement` so the
+        // `PlacementPolicy` actually runs in production (the `compute_placement`
+        // call inside `intend_via_outbox` returns `Some` and merges the
+        // `PlacementDecision` into the durable lease attrs). This is the wiring
+        // that closes the library-only gap: before M7's fleet config,
+        // `with_placement` had ZERO production callers and `compute_placement`
+        // always returned `Ok(None)`. With no fleet configured the launcher
+        // stays on the pre-M7 single-substrate path.
+        match self.fleet.inputs_for(spec, self.identity.region.as_deref()) {
+            Some(inputs) => Ok(CloudVmSessionLauncher::with_placement(
+                orchestrator,
+                self.pool.clone(),
+                self.identity.clone(),
+                inputs,
+            )),
+            None => Ok(CloudVmSessionLauncher::new(
+                orchestrator,
+                self.pool.clone(),
+                self.identity.clone(),
+            )),
+        }
     }
 }
 
