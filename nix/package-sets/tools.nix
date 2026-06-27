@@ -258,7 +258,7 @@
 
     in
     {
-      legacyPackages = {
+      legacyPackages = rec {
         inherit wf-recorder-patched;
 
         # AI-powered coding assistants used by lean, cached review shells.

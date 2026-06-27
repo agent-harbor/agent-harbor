@@ -1134,6 +1134,86 @@ fn nix_wrapper_creates_runner_runtime_pin() {
 
 #[cfg(unix)]
 #[test]
+fn nix_package_sets_export_review_coding_agents_for_flake_eval() {
+    let mut log = TestLog::new("nix_package_sets_export_review_coding_agents_for_flake_eval");
+    let tools_path = repo_root().join("nix/package-sets/tools.nix");
+    let expr = r#"
+let
+  lib = {
+    optional = cond: elem: if cond then [ elem ] else [ ];
+    optionals = cond: elems: if cond then elems else [ ];
+    platforms = { unix = [ ]; };
+  };
+  pkg = name: {
+    inherit name;
+    pname = name;
+    version = "0";
+    outPath = "/nix/store/00000000000000000000000000000000-${name}";
+  };
+  pkgs = rec {
+    inherit lib;
+    stdenv = { hostPlatform = { isDarwin = false; isLinux = true; }; };
+    symlinkJoin = args: pkg args.name;
+    runCommand = name: env: script: pkg name;
+    writeShellScriptBin = name: script: pkg name;
+    makeWrapper = pkg "makeWrapper";
+    claude-code-acp = pkg "claude-code-acp";
+    claude-agent-acp = pkg "claude-agent-acp";
+    claude-code = pkg "claude-code";
+    gemini-cli = pkg "gemini-cli";
+    opencode = pkg "opencode";
+    qwen-code = pkg "qwen-code";
+    cursor-cli = pkg "cursor-cli";
+    codex = pkg "codex";
+    github-copilot-cli = pkg "github-copilot-cli";
+    amp = pkg "amp";
+    codex-acp = pkg "codex-acp";
+    goose-cli = pkg "goose-cli";
+    crush = pkg "crush";
+    windsurf = pkg "windsurf";
+    playwright-driver = { browsers = "/nix/store/00000000000000000000000000000000-playwright-browsers"; };
+    chromium = pkg "chromium";
+    nodejs = pkg "nodejs";
+    wf-recorder = { overrideAttrs = f: pkg "wf-recorder-patched"; };
+    emacs = pkg "emacs";
+  };
+  module = import @TOOLS_PATH@ { inherit lib; };
+  result = module.perSystem { inherit pkgs; system = "x86_64-linux"; };
+in {
+  review = builtins.isList result.legacyPackages.reviewCodingAgents;
+  ai = builtins.isList result.legacyPackages.aiCodingAgents;
+}
+"#
+    .replace("@TOOLS_PATH@", &tools_path.display().to_string());
+
+    let output = Command::new("nix-instantiate")
+        .args(["--eval", "--strict", "--json", "-E", &expr])
+        .output()
+        .unwrap_or_else(|error| panic!("run nix-instantiate: {error}; {}", log.failure_hint()));
+    write_output(&mut log, "legacy_package_sets_eval", &output);
+    assert!(
+        output.status.success(),
+        "flake legacyPackages review agent sets must evaluate for VM/devcontainer starting-point builds; {}",
+        log.failure_hint()
+    );
+
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("parse nix eval JSON: {error}; {}", log.failure_hint()));
+    let review_is_list = value["review"]
+        .as_bool()
+        .unwrap_or_else(|| panic!("review list check missing; {}", log.failure_hint()));
+    let ai_is_list = value["ai"]
+        .as_bool()
+        .unwrap_or_else(|| panic!("ai list check missing; {}", log.failure_hint()));
+    assert!(
+        review_is_list && ai_is_list,
+        "reviewCodingAgents and aiCodingAgents must evaluate to package lists; value={value}; {}",
+        log.failure_hint()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn nix_agent_harbor_package_includes_linux_vm_session_runtime_tools() {
     let mut log = TestLog::new("nix_agent_harbor_package_includes_linux_vm_session_runtime_tools");
     let package_path = repo_root().join("nix/packages.nix");
