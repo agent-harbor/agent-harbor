@@ -115,6 +115,7 @@ async fn remote_session_survives_transient_disconnect() {
         host: sshd.remote_host(),
         ssh_config: sshd.ssh_config(),
         daemon_binary: daemon,
+        fs_shim_binary: None,
         idle_timeout_secs: None,
     })
     .await
@@ -246,6 +247,7 @@ async fn remote_session_no_orphans_after_kill() {
         host: sshd.remote_host(),
         ssh_config: sshd.ssh_config(),
         daemon_binary: daemon,
+        fs_shim_binary: None,
         idle_timeout_secs: Some(2),
     })
     .await

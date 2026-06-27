@@ -92,6 +92,7 @@ async fn open_session(sshd: &LocalSshd, host: ah_remote_exec::RemoteHost) -> Rem
         host,
         ssh_config: sshd.ssh_config(),
         daemon_binary: require_daemon(),
+        fs_shim_binary: None,
         idle_timeout_secs: None,
     })
     .await

@@ -457,6 +457,8 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-passthrough-protocol",
  "ah-recorder",
+ "ah-remote-exec",
+ "ah-remote-session",
  "ah-remote-session-daemon",
  "anyhow",
  "core-foundation 0.10.1",

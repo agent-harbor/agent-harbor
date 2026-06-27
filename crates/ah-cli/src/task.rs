@@ -1654,6 +1654,11 @@ impl TaskCreateArgs {
                 host: target.host.clone(),
                 ssh_config: remote::ssh_config_for_remote(),
                 daemon_binary,
+                // Deploy the same interpose shim the local agent preloads so the
+                // remote command-exec children share the agent's FsCore over the
+                // daemon's loopback socket (§4.6). For a loopback session this is
+                // ABI-compatible; cross-arch deploys are an M5/M6 concern.
+                fs_shim_binary: Some(shim_path.clone()),
                 // Reap the remote daemon after the agent disconnects (the agent
                 // runs detached past this `ah task` invocation; M7 owns
                 // supervised teardown on agent exit).

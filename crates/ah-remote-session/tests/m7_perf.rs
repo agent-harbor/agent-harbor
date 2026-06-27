@@ -104,6 +104,7 @@ async fn remote_fs_perf_budget() {
         host: sshd.remote_host(),
         ssh_config: sshd.ssh_config(),
         daemon_binary: daemon,
+        fs_shim_binary: None,
         idle_timeout_secs: None,
     })
     .await

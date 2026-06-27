@@ -142,6 +142,7 @@ async fn remote_streamlocal_forward_roundtrip() {
         host: sshd.remote_host(),
         ssh_config: SshConfig::for_testing(),
         daemon_binary: daemon,
+        fs_shim_binary: None,
         idle_timeout_secs: None,
     })
     .await
@@ -191,6 +192,7 @@ async fn remote_session_lifecycle_teardown() {
         host: sshd.remote_host(),
         ssh_config: SshConfig::for_testing(),
         daemon_binary: daemon,
+        fs_shim_binary: None,
         idle_timeout_secs: None,
     })
     .await

@@ -50,6 +50,13 @@ pub struct RemoteSessionConfig {
     pub ssh_config: SshConfig,
     /// Local path of the `ah-remote-session-daemon` binary to deploy.
     pub daemon_binary: PathBuf,
+    /// Local path of the `agentfs-interpose-shim` shared library to deploy
+    /// alongside the daemon. When set, it is uploaded to the remote scratch dir
+    /// and wired into the daemon via `--fs-shim-path` so command-exec children
+    /// preload it and share the agent's `FsCore` over the daemon's loopback FS
+    /// socket (§4.6). When `None`, command-exec children run without FS
+    /// interpose (used only when no shim is available).
+    pub fs_shim_binary: Option<PathBuf>,
     /// Optional idle-timeout (seconds) passed to the remote daemon.
     pub idle_timeout_secs: Option<u64>,
 }
@@ -86,6 +93,7 @@ impl RemoteSession {
             host,
             mut ssh_config,
             daemon_binary,
+            fs_shim_binary,
             idle_timeout_secs,
         } = config;
 
@@ -117,6 +125,29 @@ impl RemoteSession {
         // session (M7); deploy_daemon already verified it matches the remote.
         let daemon_sha256 = deploy::sha256_file(&daemon_binary).unwrap_or_default();
 
+        // Deploy the FS interpose shim alongside the daemon (checksum-verified)
+        // so command-exec children share the agent's FsCore via the daemon's
+        // loopback socket (§4.6). Without this, remote commands run with NO FS
+        // interpose and cannot see files the agent wrote through the forwarded
+        // FS. For a loopback session the local shim is ABI-compatible with the
+        // remote child, so we deploy the same artifact the local agent preloads.
+        let remote_fs_shim = match &fs_shim_binary {
+            Some(shim) => {
+                let remote_shim = format!("{scratch_dir}/agentfs-interpose-shim");
+                let outcome = deploy::deploy_shim(&executor, shim, &remote_shim).await?;
+                debug!(?outcome, remote = %remote_shim, "fs interpose shim deploy complete");
+                Some(remote_shim)
+            }
+            None => {
+                warn!(
+                    "no FS interpose shim configured for the remote session; \
+                     command-exec children will run WITHOUT FS interpose and will \
+                     not share the agent's forwarded FsCore"
+                );
+                None
+            }
+        };
+
         // Launch the daemon detached and capture the ready line.
         let launch_opts = launch::LaunchOptions {
             remote_binary,
@@ -124,6 +155,7 @@ impl RemoteSession {
             fs_socket: format!("{scratch_dir}/fs.sock"),
             command_exec_socket: format!("{scratch_dir}/command-exec.sock"),
             idle_timeout_secs,
+            fs_shim_path: remote_fs_shim,
             ready_timeout: Duration::from_secs(20),
         };
         let launched = launch::launch_daemon(&executor, &launch_opts).await?;

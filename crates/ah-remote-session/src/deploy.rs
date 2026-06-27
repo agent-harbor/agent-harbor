@@ -138,6 +138,25 @@ pub async fn deploy_daemon(
     }
 }
 
+/// Deploy the FS interpose shared library to the remote, skipping the upload
+/// when the remote already holds a byte-identical copy.
+///
+/// This is the [`deploy_daemon`] flow applied to the `agentfs-interpose-shim`
+/// shared object: the command-exec service preloads this library into every
+/// remote child so the child's file I/O interposes to the daemon's loopback FS
+/// socket and shares the agent's `FsCore` (SSH-Remote-Sessions §4.6). For a
+/// loopback (same-host) session the local shim is ABI-compatible with the
+/// remote child, so the same artifact the local agent preloads is deployed.
+///
+/// Returns whether the shim was uploaded or the upload was skipped.
+pub async fn deploy_shim(
+    executor: &dyn RemoteExecutor,
+    local_shim: &Path,
+    remote_path: &str,
+) -> Result<DeployOutcome> {
+    deploy_daemon(executor, local_shim, remote_path).await
+}
+
 /// Minimal single-quote shell escaping for paths embedded in remote commands.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))

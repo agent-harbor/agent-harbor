@@ -64,6 +64,11 @@ pub struct LaunchOptions {
     pub command_exec_socket: String,
     /// Optional idle timeout in seconds (forwarded to `--idle-timeout`).
     pub idle_timeout_secs: Option<u64>,
+    /// Remote path of the deployed FS interpose shared library, forwarded to the
+    /// daemon's `--fs-shim-path` so command-exec children preload it and their
+    /// file I/O interposes to the daemon's loopback FS socket (§4.6). `None`
+    /// leaves command-exec children running without FS interpose.
+    pub fs_shim_path: Option<String>,
     /// How long to wait for the ready line to appear.
     pub ready_timeout: Duration,
 }
@@ -87,21 +92,7 @@ pub async fn launch_daemon(
     let ready_file = format!("{}/daemon.ready", opts.scratch_dir.trim_end_matches('/'));
     let log_file = format!("{}/daemon.log", opts.scratch_dir.trim_end_matches('/'));
 
-    let mut daemon_cmd = format!(
-        "{} {} --command-exec-socket {}",
-        shell_quote(&opts.remote_binary),
-        shell_quote(&opts.fs_socket),
-        shell_quote(&opts.command_exec_socket),
-    );
-    if let Some(secs) = opts.idle_timeout_secs {
-        daemon_cmd.push_str(&format!(" --idle-timeout {}", secs));
-    }
-    // Hand the scratch dir to the daemon so it self-cleans on shutdown even if
-    // the local side dies without calling `RemoteSession::close` (M7).
-    daemon_cmd.push_str(&format!(
-        " --cleanup-scratch-dir {}",
-        shell_quote(opts.scratch_dir.trim_end_matches('/'))
-    ));
+    let daemon_cmd = build_daemon_command(opts);
 
     // Detach: nohup + background, redirect stdout (ready line) and stderr (log),
     // print the PID. `setsid` fully detaches from the SSH session's controlling
@@ -169,6 +160,36 @@ pub async fn launch_daemon(
     }
 }
 
+/// Build the daemon invocation (without the `setsid nohup … &` wrapper) from
+/// [`LaunchOptions`]. Factored out so the flag wiring — in particular the
+/// `--fs-shim-path` deployment flag (M8 Part 1, §4.6) — has lowest-layer test
+/// coverage without a live SSH connection.
+fn build_daemon_command(opts: &LaunchOptions) -> String {
+    let mut daemon_cmd = format!(
+        "{} {} --command-exec-socket {}",
+        shell_quote(&opts.remote_binary),
+        shell_quote(&opts.fs_socket),
+        shell_quote(&opts.command_exec_socket),
+    );
+    if let Some(secs) = opts.idle_timeout_secs {
+        daemon_cmd.push_str(&format!(" --idle-timeout {}", secs));
+    }
+    // Wire the deployed FS interpose shim so the command-exec service injects it
+    // into every remote child (loopback FS interpose, §4.6). Without this the
+    // daemon runs command-exec children with no FS interpose and they would NOT
+    // share the agent's forwarded FsCore.
+    if let Some(ref shim) = opts.fs_shim_path {
+        daemon_cmd.push_str(&format!(" --fs-shim-path {}", shell_quote(shim)));
+    }
+    // Hand the scratch dir to the daemon so it self-cleans on shutdown even if
+    // the local side dies without calling `RemoteSession::close` (M7).
+    daemon_cmd.push_str(&format!(
+        " --cleanup-scratch-dir {}",
+        shell_quote(opts.scratch_dir.trim_end_matches('/'))
+    ));
+    daemon_cmd
+}
+
 /// Minimal single-quote shell escaping for paths embedded in remote commands.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -193,5 +214,49 @@ mod tests {
     #[test]
     fn rejects_non_ready_line() {
         assert!(parse_ready_line("some other log line").is_none());
+    }
+
+    fn opts_with_shim(shim: Option<&str>) -> LaunchOptions {
+        LaunchOptions {
+            remote_binary: "/scratch/ah-remote-session-daemon".into(),
+            scratch_dir: "/scratch".into(),
+            fs_socket: "/scratch/fs.sock".into(),
+            command_exec_socket: "/scratch/command-exec.sock".into(),
+            idle_timeout_secs: None,
+            fs_shim_path: shim.map(|s| s.to_string()),
+            ready_timeout: Duration::from_secs(20),
+        }
+    }
+
+    /// (M8 Part 1) When a deployed FS shim path is set, the daemon command wires
+    /// it via `--fs-shim-path` so the command-exec service injects it into remote
+    /// children (loopback FS interpose, §4.6).
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions m8 launch fs-shim
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn daemon_command_includes_fs_shim_path_when_set() {
+        let cmd = build_daemon_command(&opts_with_shim(Some("/scratch/agentfs-interpose-shim")));
+        assert!(
+            cmd.contains("--fs-shim-path '/scratch/agentfs-interpose-shim'"),
+            "daemon command must wire the deployed shim via --fs-shim-path; got: {cmd}"
+        );
+        // Sanity: the FS + command-exec sockets are still wired.
+        assert!(cmd.contains("--command-exec-socket '/scratch/command-exec.sock'"));
+        assert!(cmd.contains("'/scratch/fs.sock'"));
+    }
+
+    /// (M8 Part 1) When no shim path is set, `--fs-shim-path` is absent (the
+    /// daemon then runs command-exec children without FS interpose).
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions m8 launch fs-shim
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn daemon_command_omits_fs_shim_path_when_unset() {
+        let cmd = build_daemon_command(&opts_with_shim(None));
+        assert!(
+            !cmd.contains("--fs-shim-path"),
+            "no shim path → no --fs-shim-path flag; got: {cmd}"
+        );
     }
 }

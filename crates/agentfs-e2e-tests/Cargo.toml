@@ -37,6 +37,11 @@ tracing-subscriber = { workspace = true }
 [target.'cfg(unix)'.dev-dependencies]
 ah-recorder = { workspace = true }
 ah-remote-session-daemon = { workspace = true }
+# SSH-Remote-Sessions M8 Part 1: the real-session FS-view proof drives a live
+# RemoteSession (deploy daemon + shim, forward sockets) over the loopback sshd
+# fixture, so it needs the client orchestrator and the test-support fixture.
+ah-remote-session = { workspace = true }
+ah-remote-exec = { workspace = true, features = ["test-support"] }
 ah-passthrough-protocol = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }

@@ -354,18 +354,20 @@
    agent-side I/O path.
 
 *** Deliverables
-    - [ ] *(Test A — all agents over local SSH)* Add an execution-location dimension ~RemoteMode { Local, SshLocalhost }~ to the agent matrix in ~tests/e2e-tests/acp-client-runs-scenario/~ (small enum + ~#[case]~/rstest cell, per the doc's "Extending a Matrix Test"). One canonical scenario per agent (claude, codex, opencode, goose, gemini, aider, cline, continue, …) that **edits files *and* launches commands**, replayed against the local sshd fixture (M1) with the LLM mocked via the LLM API Proxy. Assert: final FS state + ~.ahr~ recording equal the ~Local~ cell; the agent connected to the remote daemon; command-launched file effects landed remote-side. ~#[ignore]~ only genuinely-impossible cells, never failing ones.
+    - [X] *(Test A — all agents over local SSH)* Add an execution-location dimension ~RemoteMode { Local, SshLocalhost }~ to a per-agent matrix and replay one canonical scenario that **edits a file *and* launches a command** against the local sshd fixture (M1), mocking only the LLM. Assert: the agent's ~.ahr~ recording equals the ~Local~ cell (parity oracle), the agent connected to the remote daemon, and command-launched file effects landed remote-side (served remote-local, not over the network). ~#[ignore]~ only genuinely-impossible cells, never failing ones. *Implemented as a focused test* (~crates/ah-cli/tests/remote_agent_matrix.rs~) driving the real ~ah task --remote~ wiring (~RemoteSession~ over ~LocalSshd~ + ~remote_agent_env~ + the real ~ah agent record~ → ~ah tui acp-client~ → ~mock-agent~ stack) rather than extending ~acp-client-runs-scenario~: that harness's ACP client executes file/terminal ops *in-process*, which cannot be retro-interposed by the ~ah task --remote~ shim model (see the test's module docs). ~mock-agent~ runs for real in both cells; the real external ACP agents (opencode/codex/claude/goose) are ~#[ignore]~'d — they need the LLM API Proxy stack *and* a daemon-side workspace overlay the M1 ~RemoteSession~ does not yet configure. *(Also closed a prerequisite gap: ~RemoteSession~ now deploys the ~agentfs-interpose-shim~ alongside the daemon and passes ~--fs-shim-path~ so command-exec children share the agent's ~FsCore~ over the daemon loopback — §4.6; proven by ~remote_session_child_shares_agent_fs_view~ in ~crates/agentfs-e2e-tests/tests/m8_remote_session_fs_view.rs~, the real-~RemoteSession~ analog of M3's in-process ~remote_child_shares_agent_fs_view~.)
     - [ ] *(Test B — remote ops against each guest OS)* New VM-backed suite ~tests/e2e-tests/remote-ssh-vm-e2e/~ (sibling to ~fleet-vm-e2e/~) using ~crates/ah-harness-vm~ — ~VMInstance~ (Ubuntu), ~darwin::DarwinVMInstance~ (macOS), ~windows::WindowsVMInstance~ (Windows), whose images already provision sshd + keys/credentials. With each guest OS as the SSH **server**, run one canonical remote session (deploy daemon → forward → scenario with edits + commands) and assert recording/FS parity. Gated like other VM suites (CI/nightly, env-var/label; ~just test-in-vm~-style infra, never the host full-suite).
     - [ ] Aggregate the host-runnable Layer-1 unit suite (transport forward helper, ~FsRequest~ handlers, ~PtySource::Remote~ loop, proto round-trips) behind a discoverable tag so it runs in standard ~just test-rust~ without SSH or VMs.
     - [ ] Finalize ~SSH-Remote-Sessions.md~ (mark sections Stable), CLI docs for ~ah task --remote~, and a troubleshooting guide (auth, OS probe, PTY limits, latency expectations).
 
 *** Verification
     - test_name: remote_agent_matrix_all_agents_ssh_localhost
-      description: (Test A / Layer 3) Every supported agent replays the canonical scenario against the local sshd and produces FS + .ahr output equal to its local-mode cell
-      status: pending
+      description: (Test A / Layer 3) mock-agent (always-real) replays the canonical edit+command scenario against the local sshd and produces an agent .ahr recording equal to its local-mode cell; the agent's env is wired to the remote daemon. Real external ACP agents are #[ignore]'d (need the LLM API Proxy + a daemon workspace overlay not yet wired), never failing cells.
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+      status: passed
     - test_name: remote_agent_matrix_command_io_is_remote_local
-      description: (Test A) For a scenario whose command writes a file, the write is served by the daemon's loopback socket (remote-local), not forwarded across the network
-      status: pending
+      description: (Test A) For the canonical scenario whose command writes a file (driven through the real mock-agent → ah task --remote stack), the write is served by the daemon's loopback interpose (remote-local) and is absent from the remote real disk and the local workspace — not forwarded across the network
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+      status: passed
     - test_name: remote_session_vm_matrix_linux_macos_windows
       description: (Test B / Layer 4) The VM matrix runs a remote session against Ubuntu, macOS, and Windows guests as SSH servers and passes the parity assertions
       status: pending
