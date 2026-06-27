@@ -65,7 +65,10 @@ impl RemoteViewStatusResponse {
 /// temp directory. The two crates do not share code here on purpose — the CLI
 /// owns the writer, this handler is a read-only consumer — but the resolution
 /// rule must stay identical for them to agree on the same file.
-fn state_path() -> std::path::PathBuf {
+///
+/// Shared at crate visibility so the same-origin noVNC reverse proxy
+/// (`handlers::novnc_proxy`) reads exactly the same file.
+pub(crate) fn state_path() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("AH_REMOTE_VIEW_STATE_PATH") {
         return std::path::PathBuf::from(path);
     }
@@ -77,15 +80,18 @@ fn state_path() -> std::path::PathBuf {
 /// Sentinel/placeholder PIDs (`<= 1`) are skipped so we never probe init or the
 /// whole process group. Uses `kill(pid, 0)` which performs the permission /
 /// existence check without delivering a signal.
+///
+/// Shared at crate visibility so the noVNC reverse proxy can apply the same
+/// liveness gate before forwarding a request to the upstream noVNC server.
 #[cfg(unix)]
-fn any_pid_alive(pids: &[u32]) -> bool {
+pub(crate) fn any_pid_alive(pids: &[u32]) -> bool {
     pids.iter()
         .filter(|&&p| p > 1)
         .any(|&pid| unsafe { libc::kill(pid as libc::pid_t, 0) == 0 })
 }
 
 #[cfg(not(unix))]
-fn any_pid_alive(_pids: &[u32]) -> bool {
+pub(crate) fn any_pid_alive(_pids: &[u32]) -> bool {
     // Liveness probing via signals is Unix-only; on other platforms assume the
     // persisted session is authoritative.
     true
@@ -93,7 +99,10 @@ fn any_pid_alive(_pids: &[u32]) -> bool {
 
 /// Deserialize the persisted `{status, config, pids}` triple from the state
 /// file. Returns `None` when the file is absent or malformed.
-fn load_state() -> Option<(RemoteViewStatus, RemoteViewConfig, Vec<u32>)> {
+///
+/// Shared at crate visibility so the noVNC reverse proxy can resolve the live
+/// upstream bind from the same persisted state this handler reports on.
+pub(crate) fn load_state() -> Option<(RemoteViewStatus, RemoteViewConfig, Vec<u32>)> {
     let data = std::fs::read_to_string(state_path()).ok()?;
     let val: serde_json::Value = serde_json::from_str(&data).ok()?;
     let status: RemoteViewStatus = serde_json::from_value(val["status"].clone()).ok()?;
@@ -102,13 +111,24 @@ fn load_state() -> Option<(RemoteViewStatus, RemoteViewConfig, Vec<u32>)> {
     Some((status, config, pids))
 }
 
-/// Compose a browser-ready noVNC URL from a `host:port` web-client endpoint.
+/// Same-origin noVNC web-client URL served through the in-process reverse proxy
+/// (`handlers::novnc_proxy`).
 ///
-/// noVNC serves `vnc.html`; `autoconnect=1` connects immediately and
+/// The WebUI shell ships a strict CSP (`default-src 'self'`, with `frame-src`
+/// and `connect-src` effectively `'self'`), so the iframe and the VNC WebSocket
+/// must both be same-origin. Rather than point the iframe at the noVNC server's
+/// own `host:port` (a cross-origin URL the CSP would block), we return a
+/// relative URL under `/novnc/`, which the server reverse-proxies to the local
+/// noVNC bind. `path=novnc/websockify` tells the noVNC client to open its VNC
+/// WebSocket at `/novnc/websockify` (same origin), which the proxy upgrades and
+/// relays to the upstream `/websockify`. `autoconnect=1` connects immediately;
 /// `resize=remote` asks the server to match the viewer's geometry.
-fn novnc_url(host_port: &str) -> String {
-    format!("http://{host_port}/vnc.html?autoconnect=1&resize=remote")
-}
+///
+/// The `host:port` persisted in `config.web_client_url` is intentionally not
+/// embedded here — it is only used server-side by the proxy to reach the
+/// upstream — so the URL is independent of where noVNC happens to be bound.
+const NOVNC_SAME_ORIGIN_URL: &str =
+    "/novnc/vnc.html?path=novnc/websockify&autoconnect=1&resize=remote";
 
 /// Build the WebUI response from persisted state, accounting for process
 /// liveness and provider-specific web-client URL composition.
@@ -121,11 +141,12 @@ fn build_response(
         return RemoteViewStatusResponse::inactive();
     }
 
-    // For wayvnc the persisted `web_client_url` is the noVNC bind `host:port`;
-    // turn it into the browser-loadable `vnc.html` URL. RustDesk persists an
-    // already-usable web client URL, so pass it through unchanged.
+    // For wayvnc the persisted `web_client_url` is the noVNC bind `host:port`,
+    // reachable only by the in-process reverse proxy; the browser instead loads
+    // the same-origin proxied URL so it passes the WebUI CSP. RustDesk persists
+    // an already-usable web client URL, so pass it through unchanged.
     let web_client_url = config.web_client_url.as_ref().map(|wc| match config.provider {
-        RemoteViewProvider::Wayvnc => novnc_url(wc),
+        RemoteViewProvider::Wayvnc => NOVNC_SAME_ORIGIN_URL.to_string(),
         RemoteViewProvider::Rustdesk => wc.clone(),
     });
 
@@ -260,9 +281,12 @@ mod tests {
         assert!(resp.active);
         assert_eq!(resp.provider.as_deref(), Some("wayvnc"));
         assert_eq!(resp.state.as_deref(), Some("connected"));
+        // wayvnc sessions are surfaced as a same-origin relative URL so the
+        // iframe + its VNC WebSocket pass the WebUI CSP; the proxy resolves the
+        // real upstream bind server-side.
         assert_eq!(
             resp.web_client_url.as_deref(),
-            Some("http://0.0.0.0:6080/vnc.html?autoconnect=1&resize=remote")
+            Some("/novnc/vnc.html?path=novnc/websockify&autoconnect=1&resize=remote")
         );
     }
 

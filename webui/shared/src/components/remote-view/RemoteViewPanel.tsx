@@ -22,7 +22,7 @@
  * - Status colors: green (connected), amber (starting), gray (inactive)
  */
 
-import { Show, type JSX } from 'solid-js';
+import { createMemo, Show, type JSX } from 'solid-js';
 
 import type { RemoteViewStatusResponse } from '@agent-harbor/rest-client';
 import {
@@ -96,6 +96,19 @@ export function RemoteViewPanel(props: RemoteViewPanelProps): JSX.Element {
     props.loading && !props.status ? 'Loading…' : getRemoteViewStatusLabel(props.status);
   const active = (): boolean => isRemoteViewActive(props.status);
 
+  // Stable embed URL. The page re-polls status every few seconds, producing a
+  // fresh status object each time; without memoizing on the *value* of the URL,
+  // the `<Show>` below would re-run (re-mounting the <iframe>) on every poll,
+  // tearing down and reconnecting the live noVNC session and causing a visible
+  // flicker. `createMemo` only notifies downstream when the string actually
+  // changes (Solid's default equality is `===`), so the iframe is created once
+  // and kept stable for the lifetime of a session's URL. It only re-mounts when
+  // the URL genuinely changes (a new/different session) or clears (session
+  // ended), which is exactly when a fresh iframe is warranted.
+  const embedUrl = createMemo<string | undefined>(() =>
+    active() ? (props.status?.webClientUrl ?? undefined) : undefined,
+  );
+
   return (
     <div class="flex h-full w-full flex-col" data-testid="remote-view-panel">
       {/* Header */}
@@ -133,7 +146,8 @@ export function RemoteViewPanel(props: RemoteViewPanelProps): JSX.Element {
       {/* Body: embedded viewer or placeholder */}
       <div class="relative min-h-[480px] flex-1 overflow-hidden rounded-lg border border-bdr bg-surface-hover">
         <Show
-          when={active() && props.status?.webClientUrl}
+          when={embedUrl()}
+          keyed
           fallback={
             <div
               class="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center"
@@ -155,9 +169,17 @@ export function RemoteViewPanel(props: RemoteViewPanelProps): JSX.Element {
             </div>
           }
         >
+          {/*
+            `keyed` makes this block re-render only when the URL value changes,
+            so the <iframe> mounts once per session URL (no per-poll flicker).
+            The callback therefore receives the resolved string directly rather
+            than an accessor. The src is now a same-origin relative URL
+            (`/novnc/vnc.html?...`), reverse-proxied to the local noVNC server,
+            so the iframe + its VNC WebSocket pass the WebUI CSP.
+          */}
           {webClientUrl => (
             <iframe
-              src={webClientUrl()}
+              src={webClientUrl}
               class="h-full w-full border-0"
               allow="clipboard-read; clipboard-write"
               title="Remote desktop"

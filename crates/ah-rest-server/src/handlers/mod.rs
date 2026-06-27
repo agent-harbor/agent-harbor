@@ -44,6 +44,7 @@ pub mod matrix_oauth;
 pub mod messages;
 pub mod metrics;
 pub mod milestones;
+pub mod novnc_proxy;
 pub mod onboard;
 pub mod openapi;
 pub mod platform;

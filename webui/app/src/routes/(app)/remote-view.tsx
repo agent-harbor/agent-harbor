@@ -51,7 +51,17 @@ export default function RemoteView() {
           </p>
         </div>
         <div class="min-h-0 flex-1">
-          <RemoteViewPanel status={status()} loading={status.loading} />
+          {/*
+            Read `status.latest` rather than `status()`. The page polls on an
+            interval via `refetch()`; reading the resource getter under the
+            app-level `<Suspense>` boundary (see app.tsx) re-suspends on every
+            refetch, which detaches and re-attaches this route's subtree —
+            silently reloading the embedded noVNC <iframe> (and tearing down the
+            live VNC connection) on each poll. `latest` returns the most recent
+            resolved value without suspending on refetch, so the iframe mounts
+            once and stays connected for the lifetime of the session.
+          */}
+          <RemoteViewPanel status={status.latest} loading={status.loading} />
         </div>
       </div>
     </>

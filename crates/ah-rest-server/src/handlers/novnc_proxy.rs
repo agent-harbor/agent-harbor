@@ -1,0 +1,311 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Same-origin noVNC reverse proxy.
+//!
+//! The WebUI shell ships a strict CSP (`default-src 'self'`, with `frame-src`
+//! and `connect-src` effectively `'self'`). To embed the noVNC client in the
+//! `/remote-view` page without relaxing that policy, the iframe and its VNC
+//! WebSocket must both be same-origin. The noVNC server (`websockify` serving
+//! the static client at `/` plus a WebSocket VNC bridge at `/websockify`) is
+//! started out-of-band by `ah desktop login-session` and bound to loopback, so
+//! the browser cannot reach it directly anyway.
+//!
+//! This module bridges that gap: a single handler at `/novnc/{*path}` serves
+//! everything the noVNC client needs from the *same* origin as the WebUI:
+//!
+//! - **WebSocket upgrades** (the VNC stream, `/novnc/websockify`) are detected
+//!   via the optional [`WebSocketUpgrade`] extractor and proxied bidirectionally
+//!   to `ws://<upstream>/<path>`, translating between axum's WebSocket message
+//!   types and `tokio-tungstenite`'s (Text / Binary / Ping / Pong / Close). The
+//!   relay is modelled on the ACP transport bridge in [`crate::acp::transport`].
+//! - **Plain HTTP** (the `vnc.html` page, JS/CSS/asset chunks) is fetched from
+//!   `http://<upstream>/<path>` with `reqwest` and streamed back, preserving the
+//!   status code and `Content-Type`.
+//!
+//! The upstream `host:port` is read from the remote-view state file written by
+//! the CLI — the same file [`crate::handlers::remote_view`] reports on — so the
+//! proxy and the status endpoint always agree on the live session. When no
+//! session is active (no state file, a dead host PID, or a non-wayvnc provider),
+//! the proxy returns `503 Service Unavailable`.
+//!
+//! The `/novnc/` prefix is stripped before forwarding, so `/novnc/vnc.html` maps
+//! to upstream `/vnc.html` and `/novnc/websockify` to upstream `/websockify`. A
+//! bare `/novnc/` (or `/novnc`) maps to the upstream root.
+
+use std::time::Duration;
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{
+        Path, RawQuery,
+        ws::{CloseFrame, Message as AxumMessage, WebSocket, WebSocketUpgrade},
+    },
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::any,
+};
+use ah_domain_types::remote_view::RemoteViewProvider;
+use futures::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message as WsClientMessage;
+use tracing::{debug, warn};
+
+use crate::handlers::remote_view;
+
+/// Connect/read timeout for the plain-HTTP leg of the proxy. noVNC's static
+/// assets are tiny and served from loopback, so this is deliberately short.
+const HTTP_PROXY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Connect timeout for opening the upstream WebSocket. The stream itself is
+/// long-lived (the VNC session), so only the handshake is bounded.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Build the stateless router exposing the noVNC reverse proxy.
+///
+/// Returned as a `Router<()>` so the caller can merge it onto the main app
+/// **before** the WebUI SPA fallback (and outside the `/api/v1` nest).
+pub fn router() -> Router {
+    Router::new()
+        // Root of the proxied client (`/novnc/` or `/novnc`).
+        .route("/novnc/", any(proxy_root))
+        .route("/novnc", any(proxy_root))
+        // Everything else under the prefix, including `vnc.html`, asset chunks,
+        // and the `websockify` WebSocket.
+        .route("/novnc/*path", any(proxy_path))
+}
+
+/// Handle a bare `/novnc/` (or `/novnc`) request — map it to the upstream root,
+/// which `websockify` serves as the noVNC index (`vnc.html`).
+async fn proxy_root(RawQuery(query): RawQuery, ws: Option<WebSocketUpgrade>) -> Response {
+    proxy(ws, String::new(), query).await
+}
+
+/// Handle `/novnc/{*path}` — strip the prefix and forward `path` upstream.
+async fn proxy_path(
+    Path(path): Path<String>,
+    RawQuery(query): RawQuery,
+    ws: Option<WebSocketUpgrade>,
+) -> Response {
+    proxy(ws, path, query).await
+}
+
+/// Resolve the live upstream noVNC bind (`host:port`) from the persisted
+/// remote-view state.
+///
+/// Returns `None` (→ `503`) unless there is a state file describing a wayvnc
+/// session whose host PID is still alive and which carries a `web_client_url`
+/// noVNC bind. RustDesk sessions are not proxied here (RustDesk surfaces its own
+/// already-usable web client URL).
+fn upstream_authority() -> Option<String> {
+    let (_status, config, pids) = remote_view::load_state()?;
+    if !matches!(config.provider, RemoteViewProvider::Wayvnc) {
+        return None;
+    }
+    if !remote_view::any_pid_alive(&pids) {
+        return None;
+    }
+    config.web_client_url
+}
+
+/// Shared entry point: dispatch to the WebSocket relay or the HTTP proxy.
+///
+/// `path` is the already-prefix-stripped upstream path (no leading slash);
+/// `query` is the raw query string (without the leading `?`), forwarded
+/// verbatim so cache-busting / client params survive the hop.
+async fn proxy(ws: Option<WebSocketUpgrade>, path: String, query: Option<String>) -> Response {
+    let Some(authority) = upstream_authority() else {
+        return service_unavailable();
+    };
+
+    match ws {
+        Some(upgrade) => proxy_websocket(upgrade, authority, path, query),
+        None => proxy_http(authority, path, query).await,
+    }
+}
+
+/// Proxy a plain HTTP `GET http://<authority>/<path>` to the upstream noVNC
+/// server, streaming the response body back and preserving the status code and
+/// `Content-Type`.
+async fn proxy_http(authority: String, path: String, query: Option<String>) -> Response {
+    let url = match &query {
+        Some(q) if !q.is_empty() => format!("http://{authority}/{path}?{q}"),
+        _ => format!("http://{authority}/{path}"),
+    };
+
+    let client = match reqwest::Client::builder().timeout(HTTP_PROXY_TIMEOUT).build() {
+        Ok(client) => client,
+        Err(err) => {
+            warn!(%err, "novnc proxy: failed to build HTTP client");
+            return bad_gateway();
+        }
+    };
+
+    let upstream = match client.get(&url).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            debug!(%url, %err, "novnc proxy: upstream HTTP request failed");
+            return bad_gateway();
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    // Stream the body back rather than buffering it whole.
+    let stream = upstream.bytes_stream();
+    let body = Body::from_stream(stream);
+
+    let mut builder = Response::builder().status(status);
+    if let Some(ct) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    }
+    builder.body(body).unwrap_or_else(|err| {
+        warn!(%err, "novnc proxy: failed to build HTTP response");
+        bad_gateway()
+    })
+}
+
+/// Upgrade the client WebSocket and proxy it bidirectionally to the upstream
+/// noVNC `ws://<authority>/<path>` endpoint.
+fn proxy_websocket(
+    upgrade: WebSocketUpgrade,
+    authority: String,
+    path: String,
+    query: Option<String>,
+) -> Response {
+    let upstream_url = match &query {
+        Some(q) if !q.is_empty() => format!("ws://{authority}/{path}?{q}"),
+        _ => format!("ws://{authority}/{path}"),
+    };
+    // noVNC speaks the bare RFB-over-WebSocket subprotocol historically
+    // advertised as `binary`; websockify accepts a missing/!binary subprotocol
+    // too, so we don't force one here and let the client negotiate.
+    upgrade.on_upgrade(move |socket| async move {
+        if let Err(err) = relay_websocket(socket, &upstream_url).await {
+            debug!(%upstream_url, %err, "novnc proxy: websocket relay ended");
+        }
+    })
+}
+
+/// Connect to the upstream WebSocket and relay frames in both directions until
+/// either side closes or errors.
+async fn relay_websocket(client: WebSocket, upstream_url: &str) -> Result<(), String> {
+    let connect = tokio::time::timeout(
+        WS_CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(upstream_url),
+    )
+    .await
+    .map_err(|_| "upstream websocket connect timed out".to_string())?
+    .map_err(|err| format!("upstream websocket connect failed: {err}"))?;
+    let (upstream, _resp) = connect;
+
+    let (mut client_tx, mut client_rx) = client.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+
+    // Browser → upstream. Each browser frame is translated to its tungstenite
+    // equivalent and forwarded. A Close frame is forwarded too (so the upstream
+    // sees the same code/reason) and then ends this direction.
+    let client_to_upstream = async {
+        while let Some(msg) = client_rx.next().await {
+            let msg = msg.map_err(|err| format!("client recv error: {err}"))?;
+            let is_close = matches!(msg, AxumMessage::Close(_));
+            let out = axum_to_client(msg);
+            upstream_tx
+                .send(out)
+                .await
+                .map_err(|err| format!("upstream send error: {err}"))?;
+            if is_close {
+                break;
+            }
+        }
+        Ok::<(), String>(())
+    };
+
+    // Upstream → browser. Mirror image of the above; tungstenite frames are
+    // translated to axum frames and forwarded, terminating on Close.
+    let upstream_to_client = async {
+        while let Some(msg) = upstream_rx.next().await {
+            let msg = msg.map_err(|err| format!("upstream recv error: {err}"))?;
+            // `Frame` is only produced by the low-level API, never from a read
+            // stream — skip it defensively rather than translate.
+            if matches!(msg, WsClientMessage::Frame(_)) {
+                continue;
+            }
+            let is_close = matches!(msg, WsClientMessage::Close(_));
+            let out = client_to_axum(msg);
+            client_tx
+                .send(out)
+                .await
+                .map_err(|err| format!("client send error: {err}"))?;
+            if is_close {
+                break;
+            }
+        }
+        Ok::<(), String>(())
+    };
+
+    // Run both directions concurrently; the first to finish (close or error)
+    // tears the whole relay down.
+    tokio::select! {
+        res = client_to_upstream => res,
+        res = upstream_to_client => res,
+    }
+}
+
+/// Translate an axum (browser-side) WebSocket message into its tungstenite
+/// (upstream-side) equivalent, preserving Close code/reason.
+fn axum_to_client(msg: AxumMessage) -> WsClientMessage {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungCloseFrame;
+
+    match msg {
+        AxumMessage::Text(text) => WsClientMessage::Text(text),
+        AxumMessage::Binary(bin) => WsClientMessage::Binary(bin),
+        AxumMessage::Ping(data) => WsClientMessage::Ping(data),
+        AxumMessage::Pong(data) => WsClientMessage::Pong(data),
+        AxumMessage::Close(frame) => WsClientMessage::Close(frame.map(|f| TungCloseFrame {
+            code: CloseCode::from(f.code),
+            reason: f.reason,
+        })),
+    }
+}
+
+/// Translate a tungstenite (upstream-side) WebSocket message into its axum
+/// (browser-side) equivalent, preserving Close code/reason.
+///
+/// The caller filters out the low-level `Frame` variant (never produced by a
+/// read stream) before invoking this, so it is treated as an empty binary frame
+/// defensively here.
+fn client_to_axum(msg: WsClientMessage) -> AxumMessage {
+    match msg {
+        WsClientMessage::Text(text) => AxumMessage::Text(text),
+        WsClientMessage::Binary(bin) => AxumMessage::Binary(bin),
+        WsClientMessage::Ping(data) => AxumMessage::Ping(data),
+        WsClientMessage::Pong(data) => AxumMessage::Pong(data),
+        WsClientMessage::Close(frame) => AxumMessage::Close(frame.map(|f| CloseFrame {
+            code: f.code.into(),
+            reason: f.reason,
+        })),
+        WsClientMessage::Frame(_) => AxumMessage::Binary(Vec::new()),
+    }
+}
+
+/// `503` returned when there is no active wayvnc session to proxy to.
+fn service_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no active remote-view (wayvnc/noVNC) session",
+    )
+        .into_response()
+}
+
+/// `502` returned when the upstream noVNC server is unreachable or misbehaves.
+fn bad_gateway() -> Response {
+    (StatusCode::BAD_GATEWAY, "noVNC upstream unavailable").into_response()
+}

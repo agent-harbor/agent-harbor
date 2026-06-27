@@ -1891,6 +1891,16 @@ impl Server {
             app = app.merge(nr_router);
         }
 
+        // Same-origin noVNC reverse proxy. Sits at the bare `/novnc/...` path
+        // (NOT under `/api/v1`) so the WebUI `/remote-view` iframe and its VNC
+        // WebSocket are same-origin and pass the WebUI CSP. The router is
+        // stateless (`Router<()>`) and reads the live upstream noVNC bind from
+        // the remote-view state file at request time, so it is merged here —
+        // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
+        // so `/novnc/*` is handled by the proxy rather than swallowed by the
+        // SPA's catch-all. See `crate::handlers::novnc_proxy`.
+        app = app.merge(crate::handlers::novnc_proxy::router());
+
         // When webui serving is enabled, merge the static asset router as a
         // fallback so the API routes (/api/v1/...) always take precedence.
         // The webui router is stateless (Router<()>), so we merge it after

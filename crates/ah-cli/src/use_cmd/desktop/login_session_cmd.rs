@@ -70,7 +70,12 @@ pub struct LoginSessionArgs {
     pub service: LoginService,
 
     /// noVNC web-client bind address (`host:port`).
-    #[arg(long, default_value = "0.0.0.0:6080")]
+    ///
+    /// Defaults to loopback: the noVNC server is reached only by the in-process
+    /// same-origin reverse proxy in `ah-rest-server` (which serves it under
+    /// `/novnc/` so the WebUI iframe passes its CSP), so it need not — and for
+    /// safety should not — be exposed on an external interface.
+    #[arg(long, default_value = "127.0.0.1:6080")]
     pub novnc: String,
 
     /// VNC server bind address (`host:port`).
@@ -198,7 +203,10 @@ impl LoginSessionArgs {
         println!("  Profile:     {}", self.profile);
         println!("  Browser PID: {browser_pid}");
         println!("  VNC bind:    {}", self.vnc);
-        println!("  noVNC:       http://{}/vnc.html  (browser client)", self.novnc);
+        println!(
+            "  noVNC:       {}  (loopback; reached via the WebUI same-origin /novnc/ proxy)",
+            self.novnc
+        );
         println!();
         println!("Open the WebUI → /remote-view to view and drive the login.");
         println!("Press Ctrl-C when you have finished logging in to tear down the session.");
