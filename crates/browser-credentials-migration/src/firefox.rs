@@ -242,13 +242,9 @@ fn discover_firefox_profiles(firefox_dir: &Path) -> Vec<BrowserProfileInfo> {
         if line.starts_with('[') {
             // Flush previous section
             if let (Some(name), Some(rel_path)) = (current_name.take(), current_path.take()) {
-                let profile_path = if is_relative.unwrap_or(true) {
-                    firefox_dir.join(&rel_path)
-                } else {
-                    PathBuf::from(&rel_path)
-                };
-
-                if profile_path.join("cookies.sqlite").exists() {
+                if let Some(profile_path) =
+                    resolve_firefox_profile_path(firefox_dir, &rel_path, is_relative)
+                {
                     profiles.push(BrowserProfileInfo {
                         name,
                         path: profile_path,
@@ -271,13 +267,9 @@ fn discover_firefox_profiles(firefox_dir: &Path) -> Vec<BrowserProfileInfo> {
 
     // Flush last section
     if let (Some(name), Some(rel_path)) = (current_name, current_path) {
-        let profile_path = if is_relative.unwrap_or(true) {
-            firefox_dir.join(&rel_path)
-        } else {
-            PathBuf::from(&rel_path)
-        };
-
-        if profile_path.join("cookies.sqlite").exists() {
+        if let Some(profile_path) =
+            resolve_firefox_profile_path(firefox_dir, &rel_path, is_relative)
+        {
             profiles.push(BrowserProfileInfo {
                 name,
                 path: profile_path,
@@ -286,6 +278,49 @@ fn discover_firefox_profiles(firefox_dir: &Path) -> Vec<BrowserProfileInfo> {
     }
 
     profiles
+}
+
+fn resolve_firefox_profile_path(
+    firefox_dir: &Path,
+    profile_path: &str,
+    is_relative: Option<bool>,
+) -> Option<PathBuf> {
+    let candidate = if is_relative.unwrap_or(true) {
+        firefox_dir.join(profile_path)
+    } else {
+        PathBuf::from(profile_path)
+    };
+
+    let profile_dir = match candidate.canonicalize() {
+        Ok(path) => path,
+        Err(err) => {
+            debug!("Could not canonicalize Firefox profile path {candidate:?}: {err}");
+            return None;
+        }
+    };
+
+    let root = match firefox_dir.canonicalize() {
+        Ok(path) => path,
+        Err(err) => {
+            debug!("Could not canonicalize Firefox profile root {firefox_dir:?}: {err}");
+            return None;
+        }
+    };
+
+    if !profile_dir.starts_with(&root) {
+        debug!(
+            ?profile_dir,
+            ?root,
+            "Ignoring Firefox profile outside the profile root"
+        );
+        return None;
+    }
+
+    if !profile_dir.join("cookies.sqlite").exists() {
+        return None;
+    }
+
+    Some(profile_dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -447,5 +482,55 @@ Path=def456.work
         assert_eq!(profiles.len(), 2);
         assert_eq!(profiles[0].name, "default-release");
         assert_eq!(profiles[1].name, "work");
+    }
+
+    #[test]
+    fn test_profiles_ini_accepts_absolute_path_inside_profile_root() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("abc123.default-release");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("cookies.sqlite"), "").unwrap();
+
+        let ini_content = format!(
+            "\
+[Profile0]
+Name=default-release
+IsRelative=0
+Path={}
+",
+            profile.display()
+        );
+        std::fs::write(dir.path().join("profiles.ini"), ini_content).unwrap();
+
+        let profiles = discover_firefox_profiles(dir.path());
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "default-release");
+        assert_eq!(profiles[0].path, profile.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn test_profiles_ini_rejects_absolute_path_outside_profile_root() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let profile = outside.path().join("stolen.default-release");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("cookies.sqlite"), "").unwrap();
+
+        let ini_content = format!(
+            "\
+[Profile0]
+Name=outside
+IsRelative=0
+Path={}
+",
+            profile.display()
+        );
+        std::fs::write(dir.path().join("profiles.ini"), ini_content).unwrap();
+
+        let profiles = discover_firefox_profiles(dir.path());
+        assert!(
+            profiles.is_empty(),
+            "absolute Firefox profile redirects outside the profile root must not be offered for migration"
+        );
     }
 }

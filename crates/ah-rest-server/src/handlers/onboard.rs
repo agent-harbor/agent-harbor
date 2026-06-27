@@ -7,9 +7,10 @@
 //! allowing the Electron GUI to use the same backend as the CLI wizard.
 
 use crate::{ServerError, ServerResult, config::DeploymentMode, state::AppState};
-use ah_core::onboard::{OnboardingState, UserSelections};
+use ah_core::onboard::{DetectedBrowserProfile, OnboardingState, UserSelections};
 use axum::extract::{Json, State};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use utoipa::ToSchema;
 
 /// Response for GET /api/onboard/status
@@ -255,6 +256,39 @@ fn ensure_local_browser_profile_onboarding(state: &AppState) -> ServerResult<()>
     }
 
     Ok(())
+}
+
+fn authorize_migration_profile_path(
+    requested: &str,
+    detected_profiles: &[DetectedBrowserProfile],
+) -> Result<PathBuf, String> {
+    let requested_path = PathBuf::from(requested);
+    if !requested_path.is_absolute() {
+        return Err("browser profile path must be absolute".to_string());
+    }
+
+    let requested_path = canonicalize_profile_path(&requested_path).map_err(|err| {
+        format!("browser profile path must resolve to a discovered local profile: {err}")
+    })?;
+
+    let is_allowed = detected_profiles.iter().any(|profile| {
+        canonicalize_profile_path(&profile.profile_path)
+            .map(|allowed_path| allowed_path == requested_path)
+            .unwrap_or(false)
+    });
+
+    if !is_allowed {
+        return Err(
+            "browser profile path must match a currently discovered local browser profile"
+                .to_string(),
+        );
+    }
+
+    Ok(requested_path)
+}
+
+fn canonicalize_profile_path(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
 }
 
 /// GET /api/onboard/status - Get comprehensive onboarding status
@@ -515,9 +549,21 @@ pub async fn migrate_cookies(
 ) -> ServerResult<Json<MigrateCookiesResponse>> {
     ensure_local_browser_profile_onboarding(&state)?;
     let mut results = Vec::new();
+    let detected_profiles = ah_core::onboard::detect_browser_profiles();
 
     for path_str in &req.profile_paths {
-        let path = std::path::PathBuf::from(path_str);
+        let path = match authorize_migration_profile_path(path_str, &detected_profiles) {
+            Ok(path) => path,
+            Err(err) => {
+                results.push(MigrationResultInfo {
+                    source: path_str.clone(),
+                    cookies_written: 0,
+                    cookies_skipped: 0,
+                    warnings: vec![format!("Migration failed: {err}")],
+                });
+                continue;
+            }
+        };
         match ah_core::onboard::migrate_browser_cookies(&path) {
             Ok(result) => results.push(MigrationResultInfo {
                 source: result.source,
@@ -584,5 +630,74 @@ pub async fn enable_fskit() -> ServerResult<Json<EnableFskitResponse>> {
             activated: false,
             error: Some(e.to_string()),
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_core::onboard::ServiceCookieStatus;
+
+    fn detected_profile(path: &Path) -> DetectedBrowserProfile {
+        DetectedBrowserProfile {
+            browser_name: "Firefox".to_string(),
+            profile_name: "default-release".to_string(),
+            profile_path: path.to_path_buf(),
+            services: vec![ServiceCookieStatus {
+                service: "ChatGPT".to_string(),
+                has_cookies: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn authorize_migration_profile_path_accepts_discovered_canonical_alias() {
+        let root = tempfile::tempdir().expect("create temp root");
+        let profile = root.path().join("abc123.default-release");
+        std::fs::create_dir_all(&profile).expect("create profile");
+        let detected = vec![detected_profile(&profile)];
+        let requested = profile.join(".").to_string_lossy().to_string();
+
+        let authorized = authorize_migration_profile_path(&requested, &detected)
+            .expect("canonical alias for discovered profile should be allowed");
+
+        assert_eq!(
+            authorized,
+            profile.canonicalize().expect("canonical profile")
+        );
+    }
+
+    #[test]
+    fn authorize_migration_profile_path_rejects_relative_path() {
+        let root = tempfile::tempdir().expect("create temp root");
+        let profile = root.path().join("abc123.default-release");
+        std::fs::create_dir_all(&profile).expect("create profile");
+        let detected = vec![detected_profile(&profile)];
+
+        let err = authorize_migration_profile_path("abc123.default-release", &detected)
+            .expect_err("relative profile paths must be rejected");
+
+        assert!(
+            err.contains("must be absolute"),
+            "unexpected validation error: {err}"
+        );
+    }
+
+    #[test]
+    fn authorize_migration_profile_path_rejects_undiscovered_absolute_path() {
+        let root = tempfile::tempdir().expect("create temp root");
+        let allowed = root.path().join("abc123.default-release");
+        let outside = root.path().join("outside.default-release");
+        std::fs::create_dir_all(&allowed).expect("create allowed profile");
+        std::fs::create_dir_all(&outside).expect("create outside profile");
+        let detected = vec![detected_profile(&allowed)];
+
+        let err = authorize_migration_profile_path(&outside.to_string_lossy(), &detected)
+            .expect_err("undiscovered absolute profile paths must be rejected");
+
+        assert!(
+            err.contains("discovered local browser profile"),
+            "unexpected validation error: {err}"
+        );
     }
 }
