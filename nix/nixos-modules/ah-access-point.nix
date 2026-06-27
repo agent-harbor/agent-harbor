@@ -27,9 +27,50 @@
 let
   cfg = config.services.agent-harbor.access-point;
 
-  # Generate TOML configuration file from Nix options
-  configFile = pkgs.writeText "ah-access-point.toml" (
-    lib.generators.toINI { } {
+  tomlFormat = pkgs.formats.toml { };
+
+  # The `[auth]` section feeds ah-rest-server's `TomlAuthConfig`. The Rust
+  # loader expects `jwt_issuers`/`jwt_audiences` as `Option<Vec<String>>`, so a
+  # single configured issuer/audience is rendered as a one-element array. These
+  # validate the `iss`/`aud` claims on multi-tenant JWTs.
+  authSection =
+    lib.optionalAttrs (cfg.settings.jwtIssuer != null) {
+      jwt_issuers = [ cfg.settings.jwtIssuer ];
+    }
+    // lib.optionalAttrs (cfg.settings.jwtAudience != null) {
+      jwt_audiences = [ cfg.settings.jwtAudience ];
+    };
+
+  # The `[platform]` section drives the real hosted surface (platform_router +
+  # front-door). `enabled = true` + multi-tenant + a PostgreSQL `database_path`
+  # + `local_identity_fixtures_enabled = false` selects the real-hosted boot
+  # branch in ah-rest-server. The secrets that gate it (SSO_SECRETS_KEK,
+  # AH_JWT_SECRET, and optionally AH_SERVING_DATABASE_URL) arrive via the
+  # EnvironmentFile, never the config file; env values OVERRIDE these TOML keys.
+  platformSection = lib.optionalAttrs cfg.settings.platform.enable (
+    {
+      enabled = true;
+      local_identity_fixtures_enabled = cfg.settings.platform.localIdentityFixturesEnabled;
+      canonical_origin = cfg.settings.canonicalOrigin;
+      marketing_root = cfg.settings.marketingRoot;
+    }
+    // lib.optionalAttrs (cfg.settings.platform.billingServiceUrl != null) {
+      billing_service_url = cfg.settings.platform.billingServiceUrl;
+    }
+    // lib.optionalAttrs (cfg.settings.servingDatabaseUrl != null) {
+      serving_database_url = cfg.settings.servingDatabaseUrl;
+    }
+  );
+
+  # Generate the ah-rest-server TOML configuration from Nix options.
+  #
+  # Uses `pkgs.formats.toml` (real TOML) rather than `lib.generators.toINI`:
+  # the Rust loader parses with the strict `toml` crate, which rejects the
+  # unquoted `host:port` values an INI generator would emit. This also lets the
+  # `[auth]` issuers/audiences and `[platform]` keys serialize as proper TOML
+  # arrays/values.
+  configFile = tomlFormat.generate "ah-access-point.toml" (
+    {
       server = {
         port = cfg.settings.port;
         database_path = cfg.settings.databaseUrl;
@@ -46,7 +87,7 @@ let
         fs_snapshots_enabled = cfg.settings.execution.fsSnapshotsEnabled;
       }
       // lib.optionalAttrs (cfg.settings.execution.allowedWorkspacePrefixes != [ ]) {
-        allowed_workspace_prefixes = lib.concatStringsSep "," cfg.settings.execution.allowedWorkspacePrefixes;
+        allowed_workspace_prefixes = cfg.settings.execution.allowedWorkspacePrefixes;
       }
       // lib.optionalAttrs (cfg.settings.execution.defaultAgent != null) {
         default_agent = cfg.settings.execution.defaultAgent;
@@ -70,6 +111,8 @@ let
         burst_size = cfg.settings.rateLimit.burstSize;
       };
     }
+    // lib.optionalAttrs (authSection != { }) { auth = authSection; }
+    // lib.optionalAttrs (platformSection != { }) { platform = platformSection; }
   );
 
   # Environment variables for runtime configuration
@@ -180,6 +223,110 @@ in
 
           See specs/Public/Multi-Tenant-Access-Point.status.org for details.
         '';
+      };
+
+      jwtIssuer = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "https://agent-harbor.com";
+        description = ''
+          Expected JWT issuer (`iss` claim) for multi-tenant token validation.
+
+          Rendered into the server's `[auth].jwt_issuers` TOML array. When set,
+          tokens whose `iss` claim does not match are rejected. Leave null to
+          accept any issuer (not recommended for multi-tenant production).
+        '';
+      };
+
+      jwtAudience = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "agent-harbor-api";
+        description = ''
+          Expected JWT audience (`aud` claim) for multi-tenant token validation.
+
+          Rendered into the server's `[auth].jwt_audiences` TOML array. When set,
+          tokens whose `aud` claim does not match are rejected.
+        '';
+      };
+
+      servingDatabaseUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "postgresql://ah_request@db.internal:5432/agent_harbor";
+        description = ''
+          Request-role (`ah_request`) serving PostgreSQL DSN the real hosted
+          plane runs traffic through, so forced-RLS binds against a
+          non-superuser, non-owner role distinct from the migration role.
+
+          Rendered to `AH_SERVING_DATABASE_URL`. When null, the server reuses
+          the migration-capable databaseUrl for serving (the boot assertion
+          still verifies the forced-RLS posture, so isolation is never weakened).
+
+          Security: prefer injecting the DSN via secretsFile (the env value
+          overrides this config value) so credentials are not stored in the Nix
+          store.
+        '';
+      };
+
+      canonicalOrigin = lib.mkOption {
+        type = lib.types.str;
+        default = "https://agent-harbor.com";
+        description = ''
+          Canonical authenticated front-door origin the front-door layer
+          enforces. Alias hosts 308-redirect here; logged-out navigations carry
+          a signed return-target against this origin.
+
+          Rendered to `AH_CANONICAL_ORIGIN` (and the `[platform]` TOML section).
+        '';
+      };
+
+      marketingRoot = lib.mkOption {
+        type = lib.types.str;
+        default = "https://get.agent-harbor.com/";
+        description = ''
+          Marketing/acquisition root a logged-out browser navigation is
+          redirected to.
+
+          Rendered to `AH_MARKETING_ROOT` (and the `[platform]` TOML section).
+        '';
+      };
+
+      platform = {
+        enable = lib.mkEnableOption ''
+          the commercial/hosted platform surface (real platform_router +
+          front-door over forced-RLS PostgreSQL).
+
+          When enabled together with deploymentMode = "multi-tenant", a
+          PostgreSQL databaseUrl, and platform.localIdentityFixturesEnabled =
+          false, ah-rest-server boots the REAL hosted serving plane. That branch
+          REQUIRES a valid 32-byte SSO_SECRETS_KEK in the secretsFile and the
+          four forced-RLS roles to be provisioned on the database; the server
+          fail-closes otherwise (validation lives in the binary).
+        '';
+
+        localIdentityFixturesEnabled = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Serve the in-memory signup/signin/SAML/passkey identity fixture
+            surface instead of the real hosted plane. Keep false for production;
+            enabling it selects the readiness-fixtures boot branch (used by local
+            Incus/readiness topologies), NOT the real forced-RLS hosted plane.
+          '';
+        };
+
+        billingServiceUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "http://127.0.0.1:4100";
+          description = ''
+            Base URL of the platform billing service the access-point's billing
+            client forwards usage/checkout to. Rendered to
+            `[platform].billing_service_url`. Point this at the sibling
+            ah-billing systemd service.
+          '';
+        };
       };
 
       execution = {
@@ -328,6 +475,9 @@ in
           AH_JWT_SECRET=your-secret-key-here
           AH_API_KEY=your-api-key-here
           AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
+          AH_SERVING_DATABASE_URL=postgresql://ah_request:pass@host:port/dbname
+          SSO_SECRETS_KEK=<base64-or-hex of exactly 32 bytes>
+          SSO_SECRETS_KEK_ID=sso-kek-v1
 
         For production deployments, use sops-nix to encrypt secrets:
 
@@ -342,9 +492,25 @@ in
             config.sops.secrets."agent-harbor/secrets".path;
 
         Available environment variables:
-        - AH_JWT_SECRET: JWT signing secret (required for multi-tenant mode)
+        - AH_JWT_SECRET: JWT signing secret (REQUIRED for multi-tenant mode)
         - AH_API_KEY: API key for basic authentication
-        - AH_DATABASE_URL: Override databaseUrl setting
+        - AH_DATABASE_URL: Override databaseUrl setting (migration-role DSN)
+        - AH_SERVING_DATABASE_URL: request-role (ah_request) serving DSN; falls
+          back to AH_DATABASE_URL when unset. Overrides settings.servingDatabaseUrl.
+        - SSO_SECRETS_KEK: REQUIRED in the real hosted plane
+          (platform.enable + multi-tenant + PostgreSQL +
+          localIdentityFixturesEnabled = false). A 32-byte key encoded as
+          base64 or hex, used to envelope-encrypt per-org SSO client secrets.
+          The server REFUSES to boot if it is absent or not exactly 32 bytes.
+        - SSO_SECRETS_KEK_ID: optional identifier for the active KEK
+          (defaults to "sso-kek-env-v1").
+        - AH_CANONICAL_ORIGIN / AH_MARKETING_ROOT: optionally override the
+          settings.canonicalOrigin / settings.marketingRoot values.
+
+        The hosted plane requires the DB to already have the four forced-RLS
+        roles (ah_schema_owner / ah_request / ah_worker / ah_maintenance)
+        provisioned; role creation is owned by the database bootstrap, not this
+        module.
       '';
     };
 

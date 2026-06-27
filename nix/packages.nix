@@ -1190,6 +1190,45 @@
         };
       };
 
+      # ==========================================================================
+      # Platform billing service (Stripe integration)
+      # ==========================================================================
+      # Builds the `ah-billing` binary from the platform crate that is overlaid
+      # into the workspace at platform/crates/ah-billing (see rustWorkspaceSource
+      # above). This is the sibling service the access-point's billing client
+      # forwards usage/checkout/meter events to. It reads BILLING_PORT (default
+      # 4100), BILLING_DATABASE_URL, STRIPE_SECRET_KEY, STRIPE_API_URL, and
+      # STRIPE_WEBHOOK_SECRET from the environment.
+      # ==========================================================================
+      ah-billing-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-billing";
+        version = "0.0.1";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "-p"
+          "ah-billing"
+          "--bin"
+          "ah-billing"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "Agent Harbor billing service (Stripe integration) for hosted deployments";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-billing";
+          platforms = platforms.linux;
+        };
+      };
+
       # Durable-Execution-State-and-HA M5 system-test harness binary. Drives the
       # real M5 stores against a shared Postgres so the
       # `nixos_test_sharded_two_replicas_failover` VM test can assert two
@@ -1626,6 +1665,8 @@
         ah-rest-server = ah-rest-server-binary;
         # M14: Admin Dashboard Backend API for tenant management
         ah-admin-api = ah-admin-api-binary;
+        # Platform billing service (Stripe integration) for hosted deployments
+        ah-billing = ah-billing-binary;
         # Durable-Execution-State-and-HA M5: two-replica failover system-test harness
         ah-m5-failover-check = ah-m5-failover-check-binary;
         # Durable-Execution-State-and-HA M8: fault-injection gate harness

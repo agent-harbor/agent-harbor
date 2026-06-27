@@ -155,11 +155,24 @@ let
     SELECT 'CREATE DATABASE agent_harbor'
     WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'agent_harbor')\gexec
 
-    -- Create role if it doesn't exist
+    -- Create role if it doesn't exist.
+    --
+    -- CREATEROLE is required: in hosted (multi-tenant) mode the application's
+    -- migration step applies `rls.sql`, which emits `CREATE ROLE` for the four
+    -- forced-RLS roles (ah_schema_owner / ah_request / ah_worker /
+    -- ah_maintenance) and the per-role GRANTs. The migration connection runs as
+    -- `agent_harbor`, so it must be able to create those roles. This mirrors the
+    -- test bootstrap (`scripts/with-ephemeral-postgres.sh`), which connects with
+    -- SUPERUSER/CREATEROLE to run the same migrations. Serving connections then
+    -- `SET ROLE ah_request` (a NOSUPERUSER/NOBYPASSRLS role with no CREATEROLE),
+    -- so every request is still executed under forced RLS — CREATEROLE here is
+    -- exercised only during boot/migration, never on the served request path.
     DO $$
     BEGIN
       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'agent_harbor') THEN
-        CREATE ROLE "agent_harbor" WITH LOGIN;
+        CREATE ROLE "agent_harbor" WITH LOGIN CREATEROLE;
+      ELSE
+        ALTER ROLE "agent_harbor" WITH CREATEROLE;
       END IF;
     END
     $$;
