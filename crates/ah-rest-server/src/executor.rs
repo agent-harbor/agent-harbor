@@ -2312,10 +2312,13 @@ impl TaskExecutor {
                         let session_store_for_events = Arc::clone(&session_store);
                         tokio::spawn(async move {
                             while let Some(session_event) = rx.recv().await {
-                                let api_event = session_file_event_to_api_event(&session_event);
-                                let _ = session_store_for_events
-                                    .add_session_event(&session_id_for_events, api_event)
-                                    .await;
+                                if let Some(api_event) =
+                                    session_file_event_to_api_event(&session_event)
+                                {
+                                    let _ = session_store_for_events
+                                        .add_session_event(&session_id_for_events, api_event)
+                                        .await;
+                                }
                             }
                         });
                         watchers.push(watcher);
@@ -2398,10 +2401,11 @@ impl TaskExecutor {
                     event = rx.recv() => {
                         match event {
                             Some(session_event) => {
-                                let api_event = session_file_event_to_api_event(&session_event);
-                                let _ = session_store
-                                    .add_session_event(&session_id_owned, api_event)
-                                    .await;
+                                if let Some(api_event) = session_file_event_to_api_event(&session_event) {
+                                    let _ = session_store
+                                        .add_session_event(&session_id_owned, api_event)
+                                        .await;
+                                }
                             }
                             None => {
                                 debug!(
@@ -3215,28 +3219,28 @@ fn split_session_file_tool_result_id(tool_id: &str) -> (String, String) {
     ("unknown".to_string(), tool_id.to_string())
 }
 
-fn session_file_event_to_api_event(session_event: &SessionFileEvent) -> SessionEvent {
+fn session_file_event_to_api_event(session_event: &SessionFileEvent) -> Option<SessionEvent> {
     let ts = session_event.detected_at.timestamp_millis() as u64;
 
     match &session_event.entry_type {
-        SessionEntryType::UserMessage { content } => SessionEvent::user_input(
+        SessionEntryType::UserMessage { content } => Some(SessionEvent::user_input(
             content.clone(),
             "text",
             None,
             Some("native-session".into()),
             ts,
-        ),
+        )),
         SessionEntryType::ToolUse {
             tool_name,
             tool_id,
             args,
-        } => SessionEvent::tool_use(
+        } => Some(SessionEvent::tool_use(
             tool_name.clone(),
             args.to_string(),
             tool_id.clone().unwrap_or_else(|| session_event.event_id.clone()),
             SessionToolStatus::Started,
             ts,
-        ),
+        )),
         SessionEntryType::ToolResult {
             tool_id,
             content,
@@ -3248,40 +3252,39 @@ fn session_file_event_to_api_event(session_event: &SessionFileEvent) -> SessionE
             } else {
                 SessionToolStatus::Completed
             };
-            SessionEvent::tool_result(tool_name, content.clone(), execution_id, status, ts)
+            Some(SessionEvent::tool_result(
+                tool_name,
+                content.clone(),
+                execution_id,
+                status,
+                ts,
+            ))
         }
         SessionEntryType::AgentMessage {
             content,
             is_thinking,
         } => {
+            if content.trim().is_empty() {
+                return None;
+            }
             let message = if *is_thinking {
                 format!("[session-file:thinking] {}", truncate_str(content, 200))
             } else {
                 format!("[session-file:agent] {}", truncate_str(content, 200))
             };
-            SessionEvent::log(
+            Some(SessionEvent::log(
                 ah_rest_api_contract::SessionLogLevel::Info,
                 message,
                 None,
                 ts,
-            )
+            ))
         }
         SessionEntryType::SessionHeader {
-            session_id,
+            session_id: _,
             cwd: _,
             metadata: _,
-        } => SessionEvent::log(
-            ah_rest_api_contract::SessionLogLevel::Info,
-            format!("[session-file:header] session_id={session_id}"),
-            None,
-            ts,
-        ),
-        SessionEntryType::Unknown { description } => SessionEvent::log(
-            ah_rest_api_contract::SessionLogLevel::Info,
-            format!("[session-file:unknown] {description}"),
-            None,
-            ts,
-        ),
+        } => None,
+        SessionEntryType::Unknown { description: _ } => None,
     }
 }
 
@@ -3930,7 +3933,8 @@ mod tests {
             0,
             AgentType::OpenCode,
         );
-        let api_user_event = session_file_event_to_api_event(&user_event);
+        let api_user_event =
+            session_file_event_to_api_event(&user_event).expect("user event should convert");
         match api_user_event {
             SessionEvent::UserInput(user_input) => {
                 assert_eq!(
@@ -3957,7 +3961,8 @@ mod tests {
             1,
             AgentType::OpenCode,
         );
-        let api_tool_event = session_file_event_to_api_event(&tool_event);
+        let api_tool_event =
+            session_file_event_to_api_event(&tool_event).expect("tool event should convert");
         match api_tool_event {
             SessionEvent::ToolResult(tool_result) => {
                 assert_eq!(
@@ -3972,6 +3977,53 @@ mod tests {
             }
             other => panic!("expected ToolResult event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_file_metadata_and_empty_agent_rows_do_not_become_rest_events() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+
+        let unknown_event = SessionFileEvent::new(
+            "native-unknown".to_string(),
+            SessionEntryType::Unknown {
+                description: "Unknown entry type: queue-operation".to_string(),
+            },
+            0,
+            AgentType::ClaudeCode,
+        );
+        assert!(
+            session_file_event_to_api_event(&unknown_event).is_none(),
+            "Claude metadata rows should stay out of user-visible REST timelines"
+        );
+
+        let header_event = SessionFileEvent::new(
+            "native-header".to_string(),
+            SessionEntryType::SessionHeader {
+                session_id: "session-123".to_string(),
+                cwd: "/workspace".to_string(),
+                metadata: serde_json::json!({"model": "claude"}),
+            },
+            1,
+            AgentType::ClaudeCode,
+        );
+        assert!(
+            session_file_event_to_api_event(&header_event).is_none(),
+            "session headers are already represented by session metadata"
+        );
+
+        let empty_agent_event = SessionFileEvent::new(
+            "native-empty-agent".to_string(),
+            SessionEntryType::AgentMessage {
+                content: "   \n".to_string(),
+                is_thinking: false,
+            },
+            2,
+            AgentType::ClaudeCode,
+        );
+        assert!(
+            session_file_event_to_api_event(&empty_agent_event).is_none(),
+            "empty assistant block rows should not render as blank activity cards"
+        );
     }
 
     /// Verifies recorder session events are persisted to store and broadcast.

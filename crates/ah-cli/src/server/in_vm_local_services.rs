@@ -2529,7 +2529,8 @@ async fn replay_native_session_files(
                 for event in events {
                     match upload_native_session_file_event(uploader, session_id, upload_seq, &event)
                     {
-                        Ok(_) => uploaded += 1,
+                        Ok(Some(_)) => uploaded += 1,
+                        Ok(None) => {}
                         Err(err) => warn!(
                             component = "in-vm-local-services",
                             session_id,
@@ -2722,7 +2723,7 @@ async fn upload_native_session_file_event_once(
     if !mark_native_session_event_seen(path, seen_events, event).await {
         return Ok(None);
     }
-    upload_native_session_file_event(uploader, session_id, upload_seq, event).map(Some)
+    upload_native_session_file_event(uploader, session_id, upload_seq, event)
 }
 
 async fn upload_native_session_event_line_once(
@@ -2769,54 +2770,67 @@ fn upload_native_session_file_event(
     session_id: &str,
     upload_seq: &AtomicU64,
     event: &ah_agents::session_watchers::SessionFileEvent,
-) -> std::io::Result<u64> {
+) -> std::io::Result<Option<u64>> {
+    let Some(rest_event) = native_session_file_event_to_rest_event(event) else {
+        return Ok(None);
+    };
     let seq = next_upload_seq(upload_seq);
-    let record = native_session_file_event_to_ahr_record(event, seq)
+    let record = native_session_rest_event_to_ahr_record(&rest_event, seq)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     let frame = EncodedFrame::from_record(seq, &record)?;
     uploader.enqueue(session_id, frame);
-    Ok(seq)
+    Ok(Some(seq))
 }
 
+#[cfg(test)]
 fn native_session_file_event_to_ahr_record(
     event: &ah_agents::session_watchers::SessionFileEvent,
     seq: u64,
+) -> Result<Option<Record>, serde_json::Error> {
+    let Some(rest_event) = native_session_file_event_to_rest_event(event) else {
+        return Ok(None);
+    };
+    native_session_rest_event_to_ahr_record(&rest_event, seq).map(Some)
+}
+
+fn native_session_rest_event_to_ahr_record(
+    rest_event: &RestSessionEvent,
+    seq: u64,
 ) -> Result<Record, serde_json::Error> {
-    let rest_event = native_session_file_event_to_rest_event(event);
     let payload = serde_json::to_vec(&rest_event)?;
     Ok(Record::AgentEvent(RecAgentEvent::new(
         now_ns(),
         seq.min(u32::MAX as u64) as u32,
-        rest_session_event_kind_tag(&rest_event),
+        rest_session_event_kind_tag(rest_event),
         payload,
     )))
 }
 
 fn native_session_file_event_to_rest_event(
     event: &ah_agents::session_watchers::SessionFileEvent,
-) -> RestSessionEvent {
+) -> Option<RestSessionEvent> {
     use ah_agents::session_watchers::SessionEntryType;
 
     let ts = event.detected_at.timestamp_millis() as u64;
     match &event.entry_type {
-        SessionEntryType::UserMessage { content } => RestSessionEvent::user_input(
+        SessionEntryType::UserMessage { content } => Some(RestSessionEvent::user_input(
             content.clone(),
             "text",
             None,
             Some("native-session".into()),
             ts,
-        ),
+        )),
         SessionEntryType::ToolUse {
             tool_name,
             tool_id,
             args,
-        } => RestSessionEvent::tool_use(
+        } => Some(RestSessionEvent::tool_use(
             tool_name.clone(),
             args.to_string(),
             tool_id.clone().unwrap_or_else(|| event.event_id.clone()),
             SessionToolStatus::Started,
             ts,
-        ),
+        )),
         SessionEntryType::ToolResult {
             tool_id,
             content,
@@ -2828,40 +2842,39 @@ fn native_session_file_event_to_rest_event(
             } else {
                 SessionToolStatus::Completed
             };
-            RestSessionEvent::tool_result(tool_name, content.clone(), execution_id, status, ts)
+            Some(RestSessionEvent::tool_result(
+                tool_name,
+                content.clone(),
+                execution_id,
+                status,
+                ts,
+            ))
         }
         SessionEntryType::AgentMessage {
             content,
             is_thinking,
         } => {
+            if content.trim().is_empty() {
+                return None;
+            }
             let prefix = if *is_thinking {
                 "[session-file:thinking]"
             } else {
                 "[session-file:agent]"
             };
-            RestSessionEvent::log(
+            Some(RestSessionEvent::log(
                 SessionLogLevel::Info,
                 format!("{prefix} {}", truncate_native_session_text(content, 200)),
                 None,
                 ts,
-            )
+            ))
         }
         SessionEntryType::SessionHeader {
-            session_id,
+            session_id: _,
             cwd: _,
             metadata: _,
-        } => RestSessionEvent::log(
-            SessionLogLevel::Info,
-            format!("[session-file:header] session_id={session_id}"),
-            None,
-            ts,
-        ),
-        SessionEntryType::Unknown { description } => RestSessionEvent::log(
-            SessionLogLevel::Info,
-            format!("[session-file:unknown] {description}"),
-            None,
-            ts,
-        ),
+        } => None,
+        SessionEntryType::Unknown { description: _ } => None,
     }
 }
 
@@ -6209,7 +6222,8 @@ mod tests {
         );
 
         let record = native_session_file_event_to_ahr_record(&event, 42)
-            .expect("native event should encode as AHR");
+            .expect("native event should encode as AHR")
+            .expect("tool event should be uploaded");
 
         let Record::AgentEvent(agent_event) = record else {
             panic!("native session events must be encoded as AHR AgentEvent records");
@@ -6230,6 +6244,45 @@ mod tests {
             }
             other => panic!("expected ToolUse event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn native_session_file_metadata_is_not_uploaded_as_rest_events() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+        use ah_core::observed_events::AgentType;
+
+        let unknown_event = SessionFileEvent::new(
+            "unknown-event".to_string(),
+            SessionEntryType::Unknown {
+                description: "Unknown entry type: last-prompt".to_string(),
+            },
+            0,
+            AgentType::ClaudeCode,
+        );
+        assert!(
+            native_session_file_event_to_rest_event(&unknown_event).is_none(),
+            "Claude metadata rows should not be uploaded as visible REST log events"
+        );
+        assert!(
+            native_session_file_event_to_ahr_record(&unknown_event, 42)
+                .expect("metadata conversion should not be an encoding error")
+                .is_none(),
+            "metadata rows should not allocate an AHR AgentEvent"
+        );
+
+        let empty_agent_event = SessionFileEvent::new(
+            "empty-agent-event".to_string(),
+            SessionEntryType::AgentMessage {
+                content: "\n\t ".to_string(),
+                is_thinking: false,
+            },
+            1,
+            AgentType::ClaudeCode,
+        );
+        assert!(
+            native_session_file_event_to_rest_event(&empty_agent_event).is_none(),
+            "empty assistant block rows should not render as blank activity cards"
+        );
     }
 
     #[test]
