@@ -751,25 +751,40 @@ fn zfs_clone_cleanup_actions(clone: &str) -> Vec<ZfsCleanupAction> {
     actions
 }
 
+fn zfs_owned_clone_id(clone: &str) -> bool {
+    let clone = clone.trim();
+    !clone.is_empty() && ZfsProvider::zfs_clone_suffix(clone).is_some()
+}
+
 fn zfs_partial_cleanup_plan(
     snapshot_to_delete: Option<&str>,
     clone_to_delete: Option<&str>,
-) -> Vec<ZfsCleanupAction> {
+) -> Result<Vec<ZfsCleanupAction>> {
     let mut actions = Vec::new();
     if let Some(clone) = clone_to_delete {
+        if !zfs_owned_clone_id(clone) {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Invalid ZFS cleanup clone token: {clone}"
+            )));
+        }
         actions.extend(zfs_clone_cleanup_actions(clone));
     }
     if let Some(snapshot) = snapshot_to_delete {
+        if !zfs_owned_snapshot_id(snapshot) {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Invalid ZFS cleanup snapshot token: {snapshot}"
+            )));
+        }
         actions.push(ZfsCleanupAction::Delete(snapshot.to_string()));
     }
-    actions
+    Ok(actions)
 }
 
-fn zfs_cow_cleanup_plan(snapshot: &str, clone: &str) -> Vec<ZfsCleanupAction> {
+fn zfs_cow_cleanup_plan(snapshot: &str, clone: &str) -> Result<Vec<ZfsCleanupAction>> {
     zfs_partial_cleanup_plan(Some(snapshot), Some(clone))
 }
 
-fn zfs_branch_cleanup_plan(clone: &str) -> Vec<ZfsCleanupAction> {
+fn zfs_branch_cleanup_plan(clone: &str) -> Result<Vec<ZfsCleanupAction>> {
     zfs_partial_cleanup_plan(None, Some(clone))
 }
 
@@ -840,10 +855,21 @@ impl<'a, E: ZfsCleanupExecutor + ?Sized> PartialZfsCleanup<'a, E> {
 
 impl<E: ZfsCleanupExecutor + ?Sized> Drop for PartialZfsCleanup<'_, E> {
     fn drop(&mut self) {
-        let plan = zfs_partial_cleanup_plan(
+        let plan = match zfs_partial_cleanup_plan(
             self.snapshot_to_delete.as_deref(),
             self.clone_to_delete.as_deref(),
-        );
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    snapshot = ?self.snapshot_to_delete,
+                    clone = ?self.clone_to_delete,
+                    "refusing to roll back unowned ZFS cleanup target"
+                );
+                return;
+            }
+        };
         if !plan.is_empty() {
             tracing::warn!(
                 actions = ?plan,
@@ -1408,14 +1434,14 @@ impl FsSnapshotProvider for ZfsProvider {
             if parts.len() >= 4 {
                 let snapshot = parts[2];
                 let clone = parts[3];
-                let plan = zfs_cow_cleanup_plan(snapshot, clone);
+                let plan = zfs_cow_cleanup_plan(snapshot, clone)?;
                 execute_zfs_cleanup_plan(&self.daemon_client, &plan)?;
             }
             Ok(())
         } else if token.starts_with("zfs:branch:") {
             // Format: zfs:branch:clone_name
             let clone = token.strip_prefix("zfs:branch:").unwrap_or(token);
-            let plan = zfs_branch_cleanup_plan(clone);
+            let plan = zfs_branch_cleanup_plan(clone)?;
             execute_zfs_cleanup_plan(&self.daemon_client, &plan)?;
             Ok(())
         } else if token.starts_with("zfs:reuse:") {
@@ -1669,7 +1695,7 @@ mod tests {
             "verifies failed cleanup actions are surfaced after the full plan is attempted\n",
         );
         let clone = "pool/work-ah_clone_cleanup_failure";
-        let plan = zfs_branch_cleanup_plan(clone);
+        let plan = zfs_branch_cleanup_plan(clone).expect("AH-owned clone is cleanable");
         let executor = FailingZfsCleanupExecutor::new(true, true);
 
         let error = execute_zfs_cleanup_plan(&executor, &plan)
@@ -1726,7 +1752,10 @@ mod tests {
 
         let actions = recorder.actions();
         write_test_log("partial-cow-rollback", &format!("actions={actions:#?}\n"));
-        assert_eq!(actions, zfs_cow_cleanup_plan(snapshot, clone));
+        assert_eq!(
+            actions,
+            zfs_cow_cleanup_plan(snapshot, clone).expect("AH-owned CoW resources are cleanable")
+        );
         assert_eq!(
             actions.last(),
             Some(&ZfsCleanupAction::Delete(snapshot.to_string())),
@@ -1773,12 +1802,62 @@ mod tests {
             "partial-branch-rollback",
             &format!("source_snapshot={source_snapshot}\nactions={actions:#?}\n"),
         );
-        assert_eq!(actions, zfs_branch_cleanup_plan(branch_clone));
+        assert_eq!(
+            actions,
+            zfs_branch_cleanup_plan(branch_clone).expect("AH-owned branch clone is cleanable")
+        );
         assert!(
             !actions
                 .iter()
                 .any(|action| matches!(action, ZfsCleanupAction::Delete(target) if target == source_snapshot)),
             "branch rollback must not delete the source snapshot"
+        );
+    }
+
+    /// Verifies branch cleanup cannot be used as a privileged arbitrary ZFS
+    /// dataset destroy capability by supplying a non-AH clone name.
+    #[test]
+    fn zfs_branch_cleanup_rejects_non_ah_clone_ids() {
+        let _log_path = write_test_log(
+            "branch-cleanup-rejects-non-ah-clone",
+            "verifies arbitrary ZFS datasets are rejected before cleanup actions are planned\n",
+        );
+        let clone = "pool/important_dataset";
+
+        let result = zfs_branch_cleanup_plan(clone);
+
+        assert!(
+            result.is_err(),
+            "non-AH clone names must not produce destructive cleanup actions"
+        );
+        assert!(
+            ZfsProvider::new().cleanup(&format!("zfs:branch:{clone}")).is_err(),
+            "public cleanup must reject non-AH ZFS branch cleanup tokens"
+        );
+    }
+
+    /// Verifies CoW cleanup validates both the AH-owned snapshot and AH-owned
+    /// clone before planning any unmount/delete operations.
+    #[test]
+    fn zfs_cow_cleanup_rejects_non_ah_snapshot_or_clone_ids() {
+        let _log_path = write_test_log(
+            "cow-cleanup-rejects-non-ah-targets",
+            "verifies arbitrary ZFS snapshot or clone ids cannot be cleaned by token\n",
+        );
+
+        assert!(
+            zfs_cow_cleanup_plan("pool/work@manual_backup", "pool/work-ah_clone_owned").is_err(),
+            "non-AH snapshots must not be accepted in CoW cleanup tokens"
+        );
+        assert!(
+            zfs_cow_cleanup_plan("pool/work@ah_snapshot_owned", "pool/important_dataset").is_err(),
+            "non-AH clone names must not be accepted in CoW cleanup tokens"
+        );
+        assert!(
+            ZfsProvider::new()
+                .cleanup("zfs:cow:pool/work@ah_snapshot_owned:pool/important_dataset")
+                .is_err(),
+            "public cleanup must reject CoW tokens with non-AH clone names"
         );
     }
 
