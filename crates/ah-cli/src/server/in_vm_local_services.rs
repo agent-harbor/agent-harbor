@@ -114,6 +114,7 @@ const NATIVE_SESSION_ROOT_WAIT_LOG_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(60);
 const NATIVE_SESSION_REPLAY_IDLE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(200);
+const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Args)]
 pub struct NativeSessionEventsArgs {
@@ -2856,9 +2857,10 @@ fn native_session_file_event_to_rest_event(
             } else {
                 SessionToolStatus::Completed
             };
+            let tool_output = truncate_native_session_tool_output(content);
             Some(RestSessionEvent::tool_result(
                 tool_name,
-                content.clone(),
+                tool_output,
                 execution_id,
                 status,
                 ts,
@@ -2906,6 +2908,18 @@ fn truncate_native_session_text(value: &str, max_chars: usize) -> String {
     let truncated: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+fn truncate_native_session_tool_output(value: &str) -> String {
+    let mut chars = value.chars();
+    let truncated: String = chars.by_ref().take(NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!(
+            "{truncated}\n\n[... truncated native session tool output to {NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS} characters ...]"
+        )
     } else {
         truncated
     }
@@ -4095,8 +4109,9 @@ impl LocalServices for InVmLocalServices {
             // time we return.
             uploader.flush_all_for_shutdown(std::time::Duration::from_secs(30)).await;
             let final_seq = upload_seq.load(Ordering::SeqCst);
+            let mut acknowledged_seq = 0;
             if final_seq > 0 {
-                let acknowledged_seq = uploader.acknowledged_seq(&session_id).await;
+                acknowledged_seq = uploader.acknowledged_seq(&session_id).await;
                 if let Err(err) = uploader.finalize(&session_id, acknowledged_seq).await {
                     warn!(
                         component = "in-vm-local-services",
@@ -4109,7 +4124,7 @@ impl LocalServices for InVmLocalServices {
                 }
             }
             Some(format!(
-                "uploaded {last_seq} final AHR sequence to {url} session {session_id}"
+                "uploaded local final AHR sequence {last_seq} to {url} session {session_id}; host acknowledged sequence {acknowledged_seq}"
             ))
         } else if let Some(error) = uploader_init_error {
             Some(error)
@@ -6344,6 +6359,59 @@ mod tests {
             }
             other => panic!("expected ToolUse event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn native_session_tool_result_payload_is_bounded_before_ahr_upload() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+        use ah_core::observed_events::AgentType;
+
+        let hidden_tail = "SECRET_AFTER_NATIVE_SESSION_CAP";
+        let content = format!(
+            "{}{}",
+            "x".repeat(NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS + 4096),
+            hidden_tail
+        );
+        let event = SessionFileEvent::new(
+            "large-tool-result".to_string(),
+            SessionEntryType::ToolResult {
+                tool_id: "shell:call-large".to_string(),
+                content: content.clone(),
+                is_error: false,
+            },
+            0,
+            AgentType::ClaudeCode,
+        );
+
+        let record = native_session_file_event_to_ahr_record(&event, 7)
+            .expect("native event should encode as AHR")
+            .expect("tool result should be uploaded");
+
+        let Record::AgentEvent(agent_event) = record else {
+            panic!("native session events must be encoded as AHR AgentEvent records");
+        };
+        assert_eq!(agent_event.event_idx, 7);
+        assert_eq!(agent_event.event_kind_tag, EVENT_TAG_TOOL_EXECUTION);
+
+        let decoded: RestSessionEvent =
+            serde_json::from_slice(&agent_event.payload).expect("decode REST session event");
+        let RestSessionEvent::ToolResult(tool_result) = decoded else {
+            panic!("expected ToolResult event");
+        };
+        let output =
+            String::from_utf8(tool_result.tool_output).expect("tool output should remain utf8");
+        assert!(
+            output.len() < content.len(),
+            "large native tool outputs must be capped before enqueue"
+        );
+        assert!(
+            output.contains("truncated native session tool output"),
+            "truncated output should make the loss explicit"
+        );
+        assert!(
+            !output.contains(hidden_tail),
+            "bounded recording payload must not include content past the cap"
+        );
     }
 
     #[test]

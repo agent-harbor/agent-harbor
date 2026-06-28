@@ -41,6 +41,7 @@ use tracing::{debug, error, info, warn};
 use uuid;
 
 const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
+const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
@@ -3067,10 +3068,24 @@ async fn ingest_event_frame(
 /// Log events for SSE streaming to clients.
 /// Truncate a string to at most `max_len` characters, appending "..." if truncated.
 fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(max_len).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
     } else {
-        format!("{}...", &s[..max_len])
+        truncated
+    }
+}
+
+fn truncate_native_session_tool_output(value: &str) -> String {
+    let mut chars = value.chars();
+    let truncated: String = chars.by_ref().take(NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!(
+            "{truncated}\n\n[... truncated native session tool output to {NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS} characters ...]"
+        )
+    } else {
+        truncated
     }
 }
 
@@ -3252,9 +3267,10 @@ fn session_file_event_to_api_event(session_event: &SessionFileEvent) -> Option<S
             } else {
                 SessionToolStatus::Completed
             };
+            let tool_output = truncate_native_session_tool_output(content);
             Some(SessionEvent::tool_result(
                 tool_name,
-                content.clone(),
+                tool_output,
                 execution_id,
                 status,
                 ts,
@@ -3842,6 +3858,14 @@ mod tests {
     }
 
     #[test]
+    fn session_file_agent_message_truncation_is_utf8_safe() {
+        let truncated = truncate_str(&"é".repeat(201), 200);
+
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 203);
+    }
+
+    #[test]
     fn claude_session_watcher_uses_projects_root_for_canonicalized_workspace_paths() {
         let native_home = PathBuf::from("/tmp/ah-home/agents/claude");
         let workspace = PathBuf::from("/var/folders/test/workspace");
@@ -3977,6 +4001,48 @@ mod tests {
             }
             other => panic!("expected ToolResult event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_file_tool_result_payload_is_bounded_for_rest_replay() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+
+        let hidden_tail = "SECRET_AFTER_REST_REPLAY_CAP";
+        let content = format!(
+            "{}{}",
+            "x".repeat(NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS + 4096),
+            hidden_tail
+        );
+        let tool_event = SessionFileEvent::new(
+            "large-native-tool".to_string(),
+            SessionEntryType::ToolResult {
+                tool_id: "read:call-large".to_string(),
+                content: content.clone(),
+                is_error: false,
+            },
+            1,
+            AgentType::OpenCode,
+        );
+
+        let api_tool_event =
+            session_file_event_to_api_event(&tool_event).expect("tool event should convert");
+        let SessionEvent::ToolResult(tool_result) = api_tool_event else {
+            panic!("expected ToolResult event");
+        };
+        let output =
+            String::from_utf8(tool_result.tool_output).expect("tool output should remain utf8");
+        assert!(
+            output.len() < content.len(),
+            "REST replay should cap large native tool outputs before storing them"
+        );
+        assert!(
+            output.contains("truncated native session tool output"),
+            "truncated output should make the loss explicit"
+        );
+        assert!(
+            !output.contains(hidden_tail),
+            "bounded REST replay payload must not include content past the cap"
+        );
     }
 
     #[test]
