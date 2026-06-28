@@ -262,10 +262,116 @@ ah_project_run_devshell_command() {
   fi
 }
 
+ah_project_cached_devshell_required_commands() {
+  printf '%s\n' codex cargo-nextest just rg
+}
+
+ah_project_bash_shebang() {
+  local bash_path
+  bash_path="$(command -v bash 2>/dev/null || true)"
+  if [[ "$bash_path" == /* ]]; then
+    printf '#!%s\n' "$bash_path"
+  else
+    printf '#!/usr/bin/env bash\n'
+  fi
+}
+
+ah_project_codex_sanitized_path() {
+  if [[ -n "${AH_PROJECT_CODEX_SANITIZED_PATH:-}" ]]; then
+    printf '%s\n' "$AH_PROJECT_CODEX_SANITIZED_PATH"
+    return 0
+  fi
+
+  local user_name
+  user_name="$(id -un 2>/dev/null || printf '%s' "${USER:-agent}")"
+  printf '%s\n' "/run/wrappers/bin:$HOME/.nix-profile/bin:/nix/profile/bin:$HOME/.local/state/nix/profile/bin:/etc/profiles/per-user/$user_name/bin:$(ah_project_nix_global_state_dir)/profiles/default/bin:/run/current-system/sw/bin"
+}
+
+ah_project_install_dir() {
+  local dir="$1"
+
+  if [[ -d "$dir" && -w "$dir" ]]; then
+    return 0
+  fi
+
+  if [[ "$dir" == "$HOME/"* || "$dir" == "$HOME" ]]; then
+    install -d -m 0755 "$dir" 2>/dev/null
+    return
+  fi
+
+  if ah_project_can_sudo; then
+    sudo -n install -d -m 0755 "$dir"
+    return
+  fi
+
+  return 1
+}
+
+ah_project_select_sanitized_tool_bin_dir() {
+  local candidate
+
+  if [[ -n "${AH_AGENT_SANITIZED_TOOL_BIN_DIR:-}" ]]; then
+    ah_project_install_dir "$AH_AGENT_SANITIZED_TOOL_BIN_DIR" || return 1
+    printf '%s\n' "$AH_AGENT_SANITIZED_TOOL_BIN_DIR"
+    return 0
+  fi
+
+  for candidate in \
+    "$HOME/.local/state/nix/profile/bin" \
+    "$HOME/.nix-profile/bin" \
+    /nix/profile/bin; do
+    if ah_project_install_dir "$candidate" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+ah_project_install_cached_devshell_tool_shims() {
+  local wrapper_path="$1"
+  local shell_name="$2"
+  local shim_dir wrapper_quoted shell_quoted cmd cmd_quoted shim_tmp
+
+  if ! shim_dir="$(ah_project_select_sanitized_tool_bin_dir)"; then
+    ah_project_fail "could not install cached devshell tool shims into a Codex sanitized PATH directory"
+    return 1
+  fi
+
+  printf -v wrapper_quoted '%q' "$wrapper_path"
+  printf -v shell_quoted '%q' "$shell_name"
+
+  while IFS= read -r cmd; do
+    [[ -n "$cmd" ]] || continue
+    printf -v cmd_quoted '%q' "$cmd"
+    shim_tmp="$(mktemp)"
+    ah_project_bash_shebang >"$shim_tmp"
+    cat >>"$shim_tmp" <<EOF
+set -euo pipefail
+
+default_shell=$shell_quoted
+export AH_AGENT_NIX_DEVSHELL="\${AH_AGENT_NIX_DEVSHELL:-\${AH_NIX_DEVSHELL:-\$default_shell}}"
+exec $wrapper_quoted $cmd_quoted "\$@"
+EOF
+    chmod 0755 "$shim_tmp"
+    if [[ -w "$shim_dir" ]]; then
+      install -m 0755 "$shim_tmp" "$shim_dir/$cmd"
+    elif ah_project_can_sudo; then
+      sudo -n install -m 0755 "$shim_tmp" "$shim_dir/$cmd"
+    else
+      rm -f "$shim_tmp"
+      ah_project_fail "cached devshell shim directory '$shim_dir' is not writable"
+      return 1
+    fi
+    rm -f "$shim_tmp"
+  done < <(ah_project_cached_devshell_required_commands)
+}
+
 ah_project_install_cached_devshell() {
   local build_root="$1"
   local shell_name="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-default}}"
-  local safe_name out_dir env_tmp wrapper_tmp
+  local safe_name out_dir env_tmp wrapper_tmp wrapper_path
 
   if [[ ! -f "$build_root/flake.nix" ]]; then
     return 0
@@ -280,12 +386,12 @@ ah_project_install_cached_devshell() {
   (cd "$build_root" && ah_project_run_nix print-dev-env "$(ah_project_develop_ref)" --accept-flake-config) >"$env_tmp"
   chmod 0644 "$env_tmp"
 
-  cat >"$wrapper_tmp" <<'EOF'
-#!/usr/bin/env bash
+  ah_project_bash_shebang >"$wrapper_tmp"
+  cat >>"$wrapper_tmp" <<'EOF'
 set -euo pipefail
 
 shell_name="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-lean}}"
-safe_name="$(printf '%s' "$shell_name" | tr -c 'A-Za-z0-9_.-' '_')"
+safe_name="${shell_name//[!A-Za-z0-9_.-]/_}"
 env_file="${AH_AGENT_DEVSHELL_ENV_FILE:-${AH_AGENT_DEVSHELL_DIR:-/opt/agent-harbor/devshells}/${safe_name}.sh}"
 
 if [[ "$#" -eq 0 ]]; then
@@ -314,14 +420,17 @@ EOF
     sudo -n install -m 0644 "$env_tmp" "$out_dir/$safe_name.sh"
     sudo -n install -d -m 0755 /usr/local/bin
     sudo -n install -m 0755 "$wrapper_tmp" /usr/local/bin/ah-agent-devshell-exec
+    wrapper_path="/usr/local/bin/ah-agent-devshell-exec"
   else
     install -d -m 0755 "$out_dir"
     install -m 0644 "$env_tmp" "$out_dir/$safe_name.sh"
     install -d -m 0755 "$HOME/.local/bin"
     install -m 0755 "$wrapper_tmp" "$HOME/.local/bin/ah-agent-devshell-exec"
+    wrapper_path="$HOME/.local/bin/ah-agent-devshell-exec"
   fi
 
   rm -f "$env_tmp" "$wrapper_tmp"
+  ah_project_install_cached_devshell_tool_shims "$wrapper_path" "$shell_name"
 }
 
 ah_project_verify_cached_devshell_agent_clis() {
@@ -340,7 +449,26 @@ ah_project_verify_cached_devshell_agent_clis() {
       fi
     done
     exit "$missing"
-  '
+  ' || return
+
+  ah_project_log "verifying cached review devshell shims on Codex sanitized PATH"
+  local sanitized_path bash_bin
+  sanitized_path="$(ah_project_codex_sanitized_path)"
+  bash_bin="${BASH:-bash}"
+  env \
+    "AH_AGENT_NIX_DEVSHELL=${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-default}}" \
+    "PATH=$sanitized_path" \
+    "$bash_bin" -c '
+      set -euo pipefail
+      missing=0
+      for cmd in codex cargo-nextest just rg; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+          echo "FAIL: cached review devshell sanitized PATH cannot resolve $cmd" >&2
+          missing=1
+        fi
+      done
+      exit "$missing"
+    '
 }
 
 ah_project_source_nix_profiles() {

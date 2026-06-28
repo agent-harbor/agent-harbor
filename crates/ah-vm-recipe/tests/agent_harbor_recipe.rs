@@ -570,8 +570,11 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     assert!(
         common.contains("ah_project_verify_cached_devshell_agent_clis")
             && common.contains("cached review devshell cannot resolve $cmd")
+            && common.contains("ah_project_install_cached_devshell_tool_shims")
+            && common.contains("$HOME/.local/state/nix/profile/bin")
+            && common.contains("cached review devshell sanitized PATH cannot resolve $cmd")
             && common.contains("for cmd in codex cargo-nextest just rg"),
-        "shared project helper must fail image materialization when the cached review devshell cannot resolve reviewer agent CLIs, test-runner tools, and fast search tools"
+        "shared project helper must fail image materialization when the cached review devshell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, and fast search tools"
     );
     let devshell = std::fs::read_to_string(repo.join("nix").join("devshell.nix"))
         .expect("read nix/devshell.nix");
@@ -1421,6 +1424,205 @@ printf 'unexpected success\n'
     assert!(
         !stdout.contains("unexpected success"),
         "caller must stop after the verifier failure; stdout={stdout:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_cached_devshell_tool_shims_work_from_codex_sanitized_path() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let project = temp.path().join("project");
+    let bin_dir = temp.path().join("bin");
+    let home = temp.path().join("home");
+    let devshell_dir = temp.path().join("devshells");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    fs::create_dir_all(&project).expect("create fake project");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&home).expect("create fake home");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+    fs::write(project.join("flake.nix"), "{}").expect("write fake flake");
+
+    for cmd in ["codex", "cargo-nextest", "just", "rg"] {
+        write_fake_executable(&devshell_bin_dir, cmd);
+    }
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+if [[ "${1:-}" == "print-dev-env" ]]; then
+  printf 'export PATH="%s:${PATH:-}"\n' "$AH_TEST_FAKE_DEVSHELL_PATH"
+  exit 0
+fi
+exit 42
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        r#"#!/usr/bin/env bash
+exit 1
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let sanitized_path = format!(
+        "{}:{}:{}:/bin:/usr/bin",
+        home.join(".nix-profile/bin").display(),
+        temp.path().join("missing-nix-profile/bin").display(),
+        home.join(".local/state/nix/profile/bin").display()
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_install_cached_devshell "$2"
+export PATH="$HOME/.local/bin:$PATH"
+export AH_PROJECT_CODEX_SANITIZED_PATH="$3"
+ah_project_verify_cached_devshell_agent_clis
+PATH="$3" command -v just
+PATH="$3" command -v rg
+PATH="$3" just
+PATH="$3" rg
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&project)
+        .arg(&sanitized_path)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("HOME", &home)
+        .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
+        .env("AH_AGENT_NIX_DEVSHELL", "lean")
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .output()
+        .expect("install and execute cached devshell tool shims");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_cached_devshell_tool_shims_work_from_codex_sanitized_path",
+            &output,
+        );
+        panic!(
+            "cached devshell shim test failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let shim_bin_dir = home.join(".local/state/nix/profile/bin");
+    assert!(
+        stdout.contains(&shim_bin_dir.join("just").display().to_string()),
+        "sanitized PATH should resolve just through the installed shim; stdout={stdout:?}"
+    );
+    assert!(
+        stdout.contains(&shim_bin_dir.join("rg").display().to_string()),
+        "sanitized PATH should resolve rg through the installed shim; stdout={stdout:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_missing_codex_sanitized_path_shims() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    let sanitized_bin_dir = temp.path().join("sanitized-bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+    fs::create_dir_all(&sanitized_bin_dir).expect("create fake sanitized bin dir");
+
+    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &devshell_script,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
+  shift 2
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
+"#,
+    )
+    .expect("write fake devshell wrapper");
+    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake devshell wrapper");
+
+    for cmd in ["codex", "cargo-nextest", "just", "rg"] {
+        write_fake_executable(&devshell_bin_dir, cmd);
+    }
+
+    let sanitized_path = format!("{}:/bin:/usr/bin", sanitized_bin_dir.display());
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+export AH_PROJECT_CODEX_SANITIZED_PATH="$2"
+ah_project_verify_cached_devshell_agent_clis
+printf 'unexpected success\n'
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&sanitized_path)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .output()
+        .expect("run helper with fake devshell wrapper and missing sanitized shims");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "cached devshell verification must fail when Codex sanitized PATH shims are missing; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("cached review devshell sanitized PATH cannot resolve just")
+            && stderr.contains("cached review devshell sanitized PATH cannot resolve rg"),
+        "failure should name tools that are present in the devshell but absent from Codex's sanitized PATH; stderr={stderr:?}"
+    );
+    assert!(
+        !stderr.contains("cached review devshell cannot resolve just")
+            && !stderr.contains("cached review devshell cannot resolve rg"),
+        "the first-stage devshell check should pass before the sanitized PATH check fails; stderr={stderr:?}"
+    );
+    assert!(
+        !stdout.contains("unexpected success"),
+        "caller must stop after the sanitized PATH verifier failure; stdout={stdout:?}"
     );
 }
 
