@@ -91,7 +91,7 @@ async fn e2e_daemon_runs_elevated_with_pty() {
 
     let uid = unsafe { libc::geteuid() };
     let gid = unsafe { libc::getegid() };
-    let canonical = b"/bin/sh -c printf PTYHELLO; exit 7".to_vec();
+    let canonical = b"/bin/sh -c 'printf PTYHELLO; exit 7'".to_vec();
     let token = b"tok-pty-12345".to_vec();
 
     // Register the decision token (in a blocking context: the client is sync).
@@ -311,6 +311,107 @@ async fn test_daemon_rejects_invalid_decision_token() {
     assert!(
         second.is_err(),
         "a second use of an already-consumed token must be refused, got {second:?}"
+    );
+
+    daemon.abort();
+}
+
+/// A registered decision token must authorize the argv the daemon actually
+/// executes, not just a caller-supplied display string. This covers the attack
+/// where a bearer of a token approved for a harmless command submits a matching
+/// `canonical_command` label but swaps `argv` to run a different payload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_daemon_rejects_argv_swap_for_valid_decision_token() {
+    let log_dir = PathBuf::from("target/test-logs/ah-fs-snapshots-daemon");
+    std::fs::create_dir_all(&log_dir).expect("create test log dir");
+    let log_path = log_dir.join(format!(
+        "run_elevated_argv_swap_{}_{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock before unix epoch")
+            .as_nanos()
+    ));
+    std::fs::write(
+        &log_path,
+        "verifies RunElevated binds decision tokens to the executed argv\n",
+    )
+    .expect("write test log");
+
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let socket_path = tmp.path().join("daemon.sock");
+    let marker = tmp.path().join("argv-swap-marker");
+    let state = test_state(tmp.path());
+    let daemon = spawn_daemon(socket_path.clone(), state).await;
+    for _ in 0..100 {
+        if socket_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let canonical = b"/bin/sh -c :".to_vec();
+    let token = b"argv-swap-token".to_vec();
+    let client = DaemonClient::with_socket_path(&socket_path);
+    let reg = DecisionTokenRegistration {
+        decision_token: token.clone(),
+        canonical_command: canonical.clone(),
+        run_as_uid: uid,
+        run_as_gid: gid,
+    };
+    let client_reg = client.clone();
+    tokio::task::spawn_blocking(move || client_reg.register_decision_token(reg))
+        .await
+        .expect("join")
+        .expect("register token");
+
+    let req = RunElevatedRequest {
+        argv: vec![
+            b"/bin/sh".to_vec(),
+            b"-c".to_vec(),
+            format!("printf swapped > {}", marker.display()).into_bytes(),
+        ],
+        env: vec![(b"PATH".to_vec(), b"/usr/bin:/bin".to_vec())],
+        workdir: b"/".to_vec(),
+        run_as_uid: uid,
+        run_as_gid: gid,
+        decision_token: token,
+        canonical_command: canonical,
+        stdio_mode: 1,
+        fd_count: 3,
+        session_socket: vec![],
+    };
+
+    let fds: Vec<i32> = (0..3)
+        .map(|_| std::fs::File::open("/dev/null").unwrap().into_raw_fd())
+        .collect();
+    let client_run = client.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let result = client_run.run_elevated_with_fds(req, &fds);
+        for fd in fds {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        result
+    })
+    .await
+    .expect("join");
+
+    assert!(
+        result.is_err(),
+        "argv swap must be refused before spawn; got {result:?}; log={} ({} bytes)",
+        log_path.display(),
+        std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+    );
+    assert!(
+        !marker.exists(),
+        "unauthorized argv payload must not execute; marker={} log={} ({} bytes)",
+        marker.display(),
+        log_path.display(),
+        std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
     );
 
     daemon.abort();

@@ -138,7 +138,7 @@ fn run_via_daemon(
     // status relay. Created in a fresh temp path; removed on drop.
     let exit_listener = ExitStatusListener::bind()?;
 
-    let argv: Vec<Vec<u8>> = std::iter::once(inv.argv.first().cloned().unwrap_or_default())
+    let argv: Vec<Vec<u8>> = std::iter::once(inv.program.to_string_lossy().into_owned())
         .chain(inv.argv.iter().skip(1).cloned())
         .map(|s| s.into_bytes())
         .collect();

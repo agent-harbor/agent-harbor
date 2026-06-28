@@ -266,6 +266,20 @@ pub(crate) fn authorize_elevated_identity(requested_uid: u32) -> std::result::Re
     }
 }
 
+fn canonical_command_from_argv_bytes(argv: &[Vec<u8>]) -> std::result::Result<Vec<u8>, String> {
+    if argv.is_empty() {
+        return Err("argv is empty".to_string());
+    }
+
+    let parts = argv
+        .iter()
+        .map(|part| String::from_utf8(part.clone()).map_err(|e| format!("invalid argv: {e}")))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    shlex::try_join(parts.iter().map(|s| s.as_str()))
+        .map(|s| s.into_bytes())
+        .map_err(|e| format!("failed to canonicalize argv: {e}"))
+}
+
 const SANDBOX_CHROOT_STAGING_ENV: &str = "AH_SANDBOX_CHROOT_STAGING";
 const SANDBOX_CHROOT_STAGING_DIR: &str = "ah-sandbox-chroot";
 const SANDBOX_CHROOT_ENTRY_PREFIX: &str = "sandbox-";
@@ -1445,10 +1459,39 @@ impl DaemonState {
                 // Authorize by the broker-minted single-use decision_token, not
                 // the raw peer uid: the broker owns sudo policy. The token must
                 // already be registered (RegisterDecisionToken) and bound to
-                // this exact command + identity; validation consumes it.
+                // the exact command + identity; validation consumes it.
+                //
+                // SECURITY: derive the canonical command from the argv the
+                // daemon is about to execute. The request's `canonical_command`
+                // is a caller-supplied label, so using it as the authorization
+                // subject would let a bearer of a valid token keep the approved
+                // label while swapping `argv` to a different executable.
+                let actual_canonical = match canonical_command_from_argv_bytes(&req.argv) {
+                    Ok(canonical) => canonical,
+                    Err(msg) => {
+                        warn!(
+                            operation = "run_elevated_denied",
+                            requested_uid = req.run_as_uid,
+                            reason = %msg,
+                            "Rejected RunElevated: argv canonicalization failed"
+                        );
+                        return Response::error(msg);
+                    }
+                };
+                if req.canonical_command != actual_canonical {
+                    let msg =
+                        "RunElevated refused: canonical_command does not match argv".to_string();
+                    warn!(
+                        operation = "run_elevated_denied",
+                        requested_uid = req.run_as_uid,
+                        reason = %msg,
+                        "Rejected RunElevated: caller-supplied canonical command diverged from argv"
+                    );
+                    return Response::error(msg);
+                }
                 if let Err(msg) = self.decision_tokens.validate_and_consume(
                     &req.decision_token,
-                    &req.canonical_command,
+                    &actual_canonical,
                     req.run_as_uid,
                     req.run_as_gid,
                 ) {
