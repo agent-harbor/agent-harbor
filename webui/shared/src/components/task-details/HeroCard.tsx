@@ -58,8 +58,8 @@ export interface HeroCardProps {
  * @returns Formatted time string (e.g., "01:23", "00:05")
  */
 export function formatElapsedTime(elapsedMs: number): string {
-  // Handle negative values
-  if (elapsedMs < 0) {
+  // Handle invalid or negative values from incomplete live event timestamps.
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
     elapsedMs = 0;
   }
 

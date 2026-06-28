@@ -78,4 +78,24 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('emptyMessage={modifiedFilesEmptyState().message}');
     expect(source, `log: ${logPath}`).toContain('emptyTone={modifiedFilesEmptyState().tone}');
   });
+
+  it('constrains the live session selector so long VM ids cannot overlap breadcrumbs', () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const routePath = resolve(testDir, '../tasks/[id].tsx');
+    const source = readFileSync(routePath, 'utf8');
+
+    const logPath = writeTestLog(
+      'task-details-session-selector-width',
+      [
+        `route=${routePath}`,
+        `has_selector=${source.includes('data-testid="task-details-session-selector"')}`,
+        `uses_fixed_width=${source.includes('w-56 max-w-full flex-none truncate')}`,
+        `uses_growing_selector=${source.includes('flex-[1_1_14rem]')}`,
+      ].join('\n'),
+    );
+
+    expect(source, `log: ${logPath}`).toContain('data-testid="task-details-session-selector"');
+    expect(source, `log: ${logPath}`).toContain('w-56 max-w-full flex-none truncate');
+    expect(source, `log: ${logPath}`).not.toContain('flex-[1_1_14rem]');
+  });
 });

@@ -1323,7 +1323,7 @@ export default function TaskDetailsPage() {
 
             <Show when={sessionOptions().length > 1}>
               <select
-                class="min-w-[10rem] max-w-72 flex-[1_1_14rem] truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                class="w-56 max-w-full flex-none truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
                 value={focusedSessionId() ?? ''}
                 title={focusedSessionId() ?? ''}
                 onInput={event => handleSessionSelection(event.currentTarget.value)}

@@ -532,6 +532,21 @@ describe('useActivityTimeline - Event Conversion', () => {
 
         expect(card!.type).toBe('user');
       });
+
+      it('test_user_input_event_accepts_epoch_millis_timestamp_without_ts', () => {
+        const event = {
+          type: 'user_input',
+          sessionId: 'test-session',
+          content: 'Review the VM child session',
+          input_type: 'text',
+          timestamp: 1735689600123,
+        } as unknown as SessionUserInputEvent;
+        const card = convertSessionEventToCard(event);
+
+        expect(card).not.toBeNull();
+        expect(card!.type).toBe('user');
+        expect(card!.timestamp.toISOString()).toBe('2025-01-01T00:00:00.123Z');
+      });
     });
 
     describe('SessionTurnCompleteEvent conversion', () => {
@@ -588,6 +603,17 @@ describe('useActivityTimeline - Event Conversion', () => {
           description: 'Agent Harbor foreground session metadata',
           targetSessionId: 'test-session',
         } satisfies OrchestrationContent);
+      });
+
+      it('test_orchestration_event_accepts_epoch_millis_timestamp', () => {
+        const event = {
+          ...createOrchestrationEvent(),
+          timestamp: 1735689600456,
+        };
+        const card = convertSessionEventToCard(event);
+
+        expect(card).not.toBeNull();
+        expect(card!.timestamp.toISOString()).toBe('2025-01-01T00:00:00.456Z');
       });
     });
 

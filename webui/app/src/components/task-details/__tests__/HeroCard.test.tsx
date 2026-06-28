@@ -49,6 +49,11 @@ describe('M0.6: HeroCard Component Tests', () => {
       expect(formatElapsedTime(-5000)).toBe('00:00');
     });
 
+    it('handles non-finite values as zero', () => {
+      expect(formatElapsedTime(Number.NaN)).toBe('00:00');
+      expect(formatElapsedTime(Number.POSITIVE_INFINITY)).toBe('00:00');
+    });
+
     it('handles large values', () => {
       expect(formatElapsedTime(3600000)).toBe('60:00'); // 1 hour
       expect(formatElapsedTime(7200000)).toBe('120:00'); // 2 hours

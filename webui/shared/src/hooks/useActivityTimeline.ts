@@ -139,13 +139,57 @@ function hashString(value: string): string {
 }
 
 function generateCardId(event: SessionEvent): string {
-  const ts =
-    'ts' in event ? event.ts : 'timestamp' in event ? event.timestamp : new Date().toISOString();
+  const ts = eventTimestampKey(event);
   return `card-${event.type}-${ts}-${hashString(JSON.stringify(event))}`;
 }
 
+function validDate(date: Date): Date | null {
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+function dateFromEpochNumber(value: number): Date | null {
+  if (!Number.isFinite(value)) return null;
+
+  // Historical REST events used epoch seconds, while current live session
+  // ingestion emits epoch milliseconds for several event families. Accept both
+  // so durable recordings and live SSE produce valid activity cards.
+  const millis = Math.abs(value) >= 1_000_000_000_000 ? value : value * 1000;
+  return validDate(new Date(millis));
+}
+
+function dateFromTimestampValue(value: unknown): Date | null {
+  if (value instanceof Date) {
+    return validDate(value);
+  }
+
+  if (typeof value === 'number') {
+    return dateFromEpochNumber(value);
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      return dateFromEpochNumber(Number(trimmed));
+    }
+
+    return validDate(new Date(trimmed));
+  }
+
+  return null;
+}
+
+function eventDate(event: { ts?: unknown; timestamp?: unknown }): Date {
+  return dateFromTimestampValue(event.ts) ?? dateFromTimestampValue(event.timestamp) ?? new Date();
+}
+
+function eventTimestampKey(event: SessionEvent): string {
+  return eventDate(event).toISOString();
+}
+
 function eventTimestamp(event: DelegationEvent | OrchestrationEvent): Date {
-  return new Date(event.timestamp * 1000);
+  return eventDate(event);
 }
 
 /**
@@ -155,7 +199,7 @@ function convertThinkingEvent(event: ThinkingEvent): ActivityCard {
   return {
     id: generateCardId(event),
     type: 'thought',
-    timestamp: new Date(event.ts),
+    timestamp: eventDate(event),
     content: { text: event.thought },
   };
 }
@@ -172,7 +216,7 @@ function convertToolExecutionEvent(event: ToolExecutionEvent): ActivityCard {
   return {
     id: generateCardId(event),
     type: 'ran',
-    timestamp: new Date(event.ts),
+    timestamp: eventDate(event),
     content: {
       command,
       output: event.tool_output ?? event.last_line ?? '',
@@ -225,7 +269,7 @@ function convertFileEditEvent(event: FileEditEvent): ActivityCard {
   return {
     id: generateCardId(event),
     type: 'edited',
-    timestamp: new Date(event.ts),
+    timestamp: eventDate(event),
     content: {
       files: [
         {
@@ -245,7 +289,7 @@ function convertFileReadEvent(event: SessionFileReadEvent): ActivityCard {
   return {
     id: generateCardId(event),
     type: 'read',
-    timestamp: new Date(event.ts),
+    timestamp: eventDate(event),
     content: {
       files: [
         {
@@ -267,7 +311,7 @@ function convertUserInputEvent(event: SessionUserInputEvent): ActivityCard {
   return {
     id: generateCardId(event),
     type: 'user',
-    timestamp: new Date(event.ts),
+    timestamp: eventDate(event),
     content: {
       message: event.content,
       isConfirmed: true, // User input events from SSE are already confirmed
@@ -282,7 +326,7 @@ function convertTurnCompleteEvent(event: SessionTurnCompleteEvent): ActivityCard
   return {
     id: generateCardId(event),
     type: 'completed',
-    timestamp: new Date(event.ts),
+    timestamp: eventDate(event),
     content: {
       summary: `Turn completed: ${event.stop_reason}`,
       accomplishments: [
@@ -298,9 +342,9 @@ function convertTurnCompleteEvent(event: SessionTurnCompleteEvent): ActivityCard
  */
 function convertLlmRequestEvent(event: LlmRequestEvent): ActivityCard {
   return {
-    id: `llm-request-${event.timestamp}`,
+    id: `llm-request-${eventTimestampKey(event)}`,
     type: 'llm-request',
-    timestamp: new Date(event.timestamp),
+    timestamp: eventDate(event),
     content: {
       model: event.model,
       messageCount: event.messageCount,
@@ -529,7 +573,7 @@ export function useActivityTimeline(
       const subAgentCard: ActivityCard = {
         id: `sub-agent-${event.subAgentId}`,
         type: 'sub-agent',
-        timestamp: new Date(event.timestamp),
+        timestamp: eventDate(event),
         content: {
           subAgentId: vm.subAgentId,
           parentSessionId: vm.parentSessionId,
