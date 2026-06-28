@@ -21,10 +21,12 @@
 //! recipe-author's choice of `host_env` / `host_file` SOURCE (which is
 //! part of the recipe TOML at step 2).
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
 
+use fs2::FileExt;
 use sha2::{Digest, Sha256};
 
 use crate::expr::{Context, Expr};
@@ -384,6 +386,70 @@ pub struct ImageCache {
     root: PathBuf,
 }
 
+/// Exclusive lock for one image-cache key.
+///
+/// The lock is both in-process and filesystem-backed. The in-process
+/// side makes unit tests and multi-threaded callers deterministic; the
+/// filesystem lock coordinates separate `ah` processes in normal use.
+pub struct ImageCacheKeyLock {
+    _inner: ImageCacheFileLock,
+}
+
+struct ImageCacheFileLock {
+    file: Option<File>,
+    _in_process: Option<InProcessCacheLock>,
+}
+
+impl Drop for ImageCacheFileLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
+        let _ = self._in_process.take();
+    }
+}
+
+struct InProcessCacheLock {
+    lock_id: PathBuf,
+}
+
+struct InProcessCacheLockRegistry {
+    held: Mutex<BTreeSet<PathBuf>>,
+    available: Condvar,
+}
+
+static IN_PROCESS_CACHE_LOCKS: OnceLock<InProcessCacheLockRegistry> = OnceLock::new();
+
+fn in_process_cache_lock_registry() -> &'static InProcessCacheLockRegistry {
+    IN_PROCESS_CACHE_LOCKS.get_or_init(|| InProcessCacheLockRegistry {
+        held: Mutex::new(BTreeSet::new()),
+        available: Condvar::new(),
+    })
+}
+
+fn acquire_in_process_cache_lock(lock_id: PathBuf) -> anyhow::Result<InProcessCacheLock> {
+    let registry = in_process_cache_lock_registry();
+    let mut held = registry.held.lock().map_err(|e| anyhow::anyhow!("cache lock poisoned: {e}"))?;
+    loop {
+        if held.insert(lock_id.clone()) {
+            return Ok(InProcessCacheLock { lock_id });
+        }
+        held = registry
+            .available
+            .wait(held)
+            .map_err(|e| anyhow::anyhow!("cache lock poisoned while waiting: {e}"))?;
+    }
+}
+
+impl Drop for InProcessCacheLock {
+    fn drop(&mut self) {
+        let registry = in_process_cache_lock_registry();
+        let mut held = registry.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.remove(&self.lock_id);
+        registry.available.notify_all();
+    }
+}
+
 impl ImageCache {
     /// Open (or initialize) the on-disk cache under the AH cache root.
     pub fn open_default() -> anyhow::Result<Self> {
@@ -408,6 +474,57 @@ impl ImageCache {
         self.root.join("index.json")
     }
 
+    fn index_lock_path(&self) -> PathBuf {
+        self.root.join("index.lock")
+    }
+
+    fn key_lock_path(&self, key: &str) -> PathBuf {
+        self.root
+            .join("locks")
+            .join(format!("{}.lock", sanitize_cache_key_fragment(key)))
+    }
+
+    fn acquire_file_lock(
+        &self,
+        path: PathBuf,
+        description: &str,
+    ) -> anyhow::Result<ImageCacheFileLock> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| anyhow::anyhow!("create cache lock dir {parent:?}: {e}"))?;
+        }
+        let in_process = acquire_in_process_cache_lock(path.clone())?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| anyhow::anyhow!("open {description} cache lock {path:?}: {e}"))?;
+        file.lock_exclusive()
+            .map_err(|e| anyhow::anyhow!("lock {description} cache lock {path:?}: {e}"))?;
+        Ok(ImageCacheFileLock {
+            file: Some(file),
+            _in_process: Some(in_process),
+        })
+    }
+
+    fn lock_index(&self) -> anyhow::Result<ImageCacheFileLock> {
+        self.acquire_file_lock(self.index_lock_path(), "image index")
+    }
+
+    /// Acquire the build lock for a cache key.
+    ///
+    /// Callers hold this across the cache-miss build and final `put`.
+    /// A waiter for the same key re-checks the index after acquiring
+    /// the lock and should normally observe the image built by the
+    /// first process.
+    pub fn lock_key(&self, key: &str) -> anyhow::Result<ImageCacheKeyLock> {
+        Ok(ImageCacheKeyLock {
+            _inner: self.acquire_file_lock(self.key_lock_path(key), "image key")?,
+        })
+    }
+
     /// Load the index (returns an empty index if no file exists yet).
     pub fn load_index(&self) -> anyhow::Result<ImageCacheIndex> {
         let path = self.index_path();
@@ -424,22 +541,55 @@ impl ImageCache {
     pub fn save_index(&self, index: &ImageCacheIndex) -> anyhow::Result<()> {
         let path = self.index_path();
         let bytes = serde_json::to_vec_pretty(index)?;
-        fs::write(&path, bytes).map_err(|e| anyhow::anyhow!("write {path:?}: {e}"))?;
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            timestamp_nanos()
+        ));
+        fs::write(&tmp, bytes).map_err(|e| anyhow::anyhow!("write {tmp:?}: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| anyhow::anyhow!("rename {tmp:?} to {path:?}: {e}"))?;
         Ok(())
     }
 
     /// Look up an image by its cache key.
     pub fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let _lock = self.lock_index()?;
         let idx = self.load_index()?;
         Ok(idx.entries.get(key).cloned())
     }
 
     /// Record an image's cache key (overwriting any prior entry).
     pub fn put(&self, key: &str, image_name: &str) -> anyhow::Result<()> {
+        let _lock = self.lock_index()?;
         let mut idx = self.load_index()?;
         idx.entries.insert(key.to_string(), image_name.to_string());
         self.save_index(&idx)
     }
+}
+
+fn sanitize_cache_key_fragment(key: &str) -> String {
+    let sanitized: String = key
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "empty".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn timestamp_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
 }
 
 fn default_cache_dir() -> anyhow::Result<PathBuf> {

@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -836,26 +837,33 @@ impl ReviewInvocation {
             if execution.concurrent_sessions <= 1 {
                 return run_prepared_reviewers_directly(&plans).await;
             }
-            let mux = build_review_multiplexer(self.common.multiplexer.as_ref())?;
-            let mut failures = Vec::new();
-            for chunk in plans.chunks(execution.concurrent_sessions) {
-                if let Err(error) =
-                    launch_parallel_review_panes(mux.as_ref(), run_dir, repo_root, chunk)
-                {
-                    failures.push(format!("{error:#}"));
-                    continue;
+            run_parallel_review_phase_until_done_or_interrupted(async {
+                let mux = build_review_multiplexer(self.common.multiplexer.as_ref())?;
+                let mut failures = Vec::new();
+                for chunk in plans.chunks(execution.concurrent_sessions) {
+                    if let Err(error) =
+                        launch_parallel_review_panes(mux.as_ref(), run_dir, repo_root, chunk)
+                    {
+                        failures.push(format!("{error:#}"));
+                        continue;
+                    }
+                    if let Err(error) = wait_for_parallel_reviewers(chunk).await {
+                        failures.push(format!("{error:#}"));
+                    }
                 }
-                if let Err(error) = wait_for_parallel_reviewers(chunk).await {
-                    failures.push(format!("{error:#}"));
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("{}", failures.join("\n")))
                 }
-            }
-            if failures.is_empty() {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!("{}", failures.join("\n")))
-            }
+            })
+            .await
         }
         .await;
+        let review_interrupted = run_result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is::<ParallelReviewInterrupted>());
 
         // Coordinator merge step (spec
         // `specs/Public/Long-Horizon-Task-Execution.md:1072`): for every
@@ -871,9 +879,12 @@ impl ReviewInvocation {
         // surfaced as a *warning* on a failed run and as a *hard error*
         // only when nothing else has failed.
         let review_original_head = capture_original_head(repo_root);
-        let merge_result =
+        let merge_result = if review_interrupted {
+            Ok(ReviewMergeOutcome::NothingToMerge)
+        } else {
             merge_review_branches_from_plans(repo_root, run_dir, &plans, self.common.merge_policy)
-                .await;
+                .await
+        };
 
         let post_completion_result = if run_result.is_ok() {
             apply_review_completion_policy(
@@ -3002,6 +3013,41 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
         anyhow::bail!("{}", failures.join("\n"));
     }
 }
+
+async fn run_parallel_review_phase_until_done_or_interrupted<F>(phase: F) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let mut shutdown_signals = ReviewerShutdownSignals::new()
+        .context("failed to listen for parallel reviewer shutdown signals")?;
+    tokio::pin!(phase);
+    tokio::select! {
+        result = &mut phase => result,
+        interrupt = shutdown_signals.wait() => {
+            let signal_name = match interrupt {
+                Ok(signal_name) => signal_name,
+                Err(err) => {
+                    tracing::debug!(error = %err, "failed to listen for parallel reviewer interrupt");
+                    "unknown shutdown signal"
+                }
+            };
+            Err(ParallelReviewInterrupted { signal_name }.into())
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ParallelReviewInterrupted {
+    signal_name: &'static str,
+}
+
+impl std::fmt::Display for ParallelReviewInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "parallel reviewers interrupted by {}", self.signal_name)
+    }
+}
+
+impl std::error::Error for ParallelReviewInterrupted {}
 
 async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
     for plan in plans {
@@ -8483,6 +8529,42 @@ mod tests {
             "SIGTERM-interrupted reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
             log_file.display(),
             size
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(parallel_review_sigterm)]
+    async fn parallel_review_phase_sigterm_returns_error_for_cleanup_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log_file = dir.path().join(format!(
+            "parallel-review-sigterm-cleanup-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &log_file,
+            "starting parallel review SIGTERM cleanup regression\n",
+        )
+        .expect("write log");
+
+        let signaler = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let rc = unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
+            assert_eq!(rc, 0, "failed to signal current process with SIGTERM");
+        });
+
+        let err = run_parallel_review_phase_until_done_or_interrupted(async {
+            std::future::pending::<anyhow::Result<()>>().await
+        })
+        .await
+        .expect_err("SIGTERM should interrupt the parallel review phase");
+        signaler.await.expect("signaler task should finish");
+
+        assert!(
+            err.to_string().contains("parallel reviewers interrupted by SIGTERM"),
+            "unexpected interrupt error: {err:#}; full log: {} ({} bytes)",
+            log_file.display(),
+            fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0)
         );
     }
 

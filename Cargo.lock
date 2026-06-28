@@ -3196,6 +3196,7 @@ dependencies = [
  "ah-vm",
  "anyhow",
  "chrono",
+ "fs2",
  "glob",
  "regex",
  "serde",

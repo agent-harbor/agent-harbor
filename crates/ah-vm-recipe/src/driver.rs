@@ -278,6 +278,12 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // cache-hit fast paths.
         let stage_cache_keys = compute_per_stage_cache_keys(&cache_inputs)?;
 
+        let cache_key_lock = if !opts.no_cache && opts.from_stage.is_none() {
+            self.cache.as_ref().map(|cache| cache.lock_key(&cache_key)).transpose()?
+        } else {
+            None
+        };
+
         // 3. Cache lookup.
         //
         // SC22 C1e: `--from-stage X` and `--no-cache` BOTH skip the
@@ -315,6 +321,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 }
             }
         }
+        let _cache_key_lock = cache_key_lock;
 
         // 3.5 SC11 — devcontainer recipes (`[base] kind = "devcontainer"`)
         // dispatch through the Docker build pipeline. This bypasses the
@@ -1298,6 +1305,7 @@ pub struct MockOrchestrator {
     graceful_stop_timeout_secs: Mutex<Vec<Option<u64>>>,
     stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
     image_capture_hygiene_users: Mutex<Vec<String>>,
+    create_vm_delay: Mutex<Option<Duration>>,
 }
 
 impl Default for MockOrchestrator {
@@ -1317,6 +1325,7 @@ impl MockOrchestrator {
             graceful_stop_timeout_secs: Mutex::new(Vec::new()),
             stage_exec_timeout_secs: Mutex::new(Vec::new()),
             image_capture_hygiene_users: Mutex::new(Vec::new()),
+            create_vm_delay: Mutex::new(None),
         }
     }
 
@@ -1338,6 +1347,11 @@ impl MockOrchestrator {
     /// Return timeout budgets passed to actual stage-script exec calls.
     pub fn stage_exec_timeout_secs(&self) -> Vec<Option<u64>> {
         self.stage_exec_timeout_secs.lock().unwrap().clone()
+    }
+
+    /// Delay VM creation in tests that need concurrent cache misses to overlap.
+    pub fn delay_create_vm(&self, delay: Duration) {
+        *self.create_vm_delay.lock().unwrap() = Some(delay);
     }
 
     /// Return the ordered list of method invocations (inner + SC4 extensions).
@@ -1380,6 +1394,9 @@ impl VmOrchestrator for MockOrchestrator {
         self.inner.delete_image(image)
     }
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        if let Some(delay) = *self.create_vm_delay.lock().unwrap() {
+            std::thread::sleep(delay);
+        }
         self.inner.create_vm(opts)
     }
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
@@ -2467,6 +2484,79 @@ tags = ["latest"]
             latest_report["outcome"],
             "cache-hit",
             "latest report should describe the most recent invocation; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn concurrent_builds_for_same_cache_key_coalesce() {
+        let log_path = test_log_path("concurrent-build-cache-lock");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        write(&root.join("second.sh"), "#!/bin/sh\necho second\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        mock.delay_create_vm(Duration::from_millis(200));
+        let cache_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let recipe = Recipe::from_str(TWO_STAGE_RECIPE).unwrap();
+        let start = Arc::new(std::sync::Barrier::new(2));
+
+        let spawn_build = |worker: &'static str| {
+            let mock = mock.clone();
+            let cache_root = cache_dir.path().to_path_buf();
+            let work_root = work_dir.path().join(worker);
+            let recipe = recipe.clone();
+            let recipe_root = root.to_path_buf();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(mock, work_root)
+                    .with_cache(ImageCache::open_at(cache_root).unwrap());
+                start.wait();
+                driver
+                    .build(
+                        &recipe,
+                        TWO_STAGE_RECIPE.as_bytes(),
+                        recipe_root,
+                        BuildOptions::default(),
+                        "sha256:test-ah",
+                    )
+                    .unwrap()
+            })
+        };
+
+        let first = spawn_build("first");
+        let second = spawn_build("second");
+        let outcomes = vec![
+            first.join().expect("first build thread should not panic"),
+            second.join().expect("second build thread should not panic"),
+        ];
+        let cache_hits = outcomes.iter().filter(|outcome| outcome.cache_hit).count();
+        let builds = outcomes.iter().filter(|outcome| !outcome.cache_hit).count();
+        let create_calls = mock.inner.calls_for("create_vm");
+        write(
+            &log_path,
+            &format!("outcomes={outcomes:?}\ncreate_calls={create_calls:?}\n"),
+        );
+
+        assert_eq!(
+            builds,
+            1,
+            "exactly one concurrent caller should perform the build; diagnostic log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            cache_hits,
+            1,
+            "the other concurrent caller should observe the populated cache; diagnostic log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            create_calls.len(),
+            1,
+            "concurrent cache misses for the same key must not allocate duplicate build VMs; \
+             diagnostic log: {}",
             log_path.display()
         );
     }

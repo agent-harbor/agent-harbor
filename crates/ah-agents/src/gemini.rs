@@ -8,7 +8,11 @@ use crate::traits::*;
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
@@ -468,6 +472,79 @@ impl GeminiAgent {
     }
 }
 
+async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
+    let prompt_dir = home_dir.join(".gemini").join("agent-harbor-prompts");
+    tokio::fs::create_dir_all(&prompt_dir).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create Gemini prompt directory {:?}: {}",
+            prompt_dir, e
+        ))
+    })?;
+
+    let prompt_file = prompt_dir.join(format!("{}.prompt", uuid::Uuid::new_v4()));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(&prompt_file).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create Gemini prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+    file.write_all(prompt.as_bytes()).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to write Gemini prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+    file.flush().await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to flush Gemini prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+
+    Ok(prompt_file)
+}
+
+fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
+    let program = original.as_std().get_program().to_os_string();
+    let args: Vec<OsString> = original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
+    let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
+    let envs: Vec<(OsString, Option<OsString>)> = original
+        .as_std()
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(|value| value.to_os_string())))
+        .collect();
+
+    let mut wrapped = Command::new("sh");
+    if let Some(current_dir) = current_dir {
+        wrapped.current_dir(current_dir);
+    }
+    for (key, value) in envs {
+        if let Some(value) = value {
+            wrapped.env(key, value);
+        } else {
+            wrapped.env_remove(key);
+        }
+    }
+
+    wrapped
+        .arg("-c")
+        .arg(
+            r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
+        )
+        .arg("ah-gemini-stdin-prompt")
+        .arg(prompt_file)
+        .arg(program)
+        .args(args);
+    wrapped
+}
+
 impl Default for GeminiAgent {
     fn default() -> Self {
         Self::new()
@@ -653,12 +730,13 @@ impl AgentExecutor for GeminiAgent {
             cmd.stderr(Stdio::piped());
         }
 
+        let mut prompt_file = None;
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
                 if config.interactive {
                     cmd.arg(format!("--prompt-interactive={prompt}"));
                 } else {
-                    cmd.arg(format!("--prompt={prompt}"));
+                    prompt_file = Some(write_prompt_stdin_file(&config.home_dir, prompt).await?);
                 }
             }
         }
@@ -707,6 +785,13 @@ impl AgentExecutor for GeminiAgent {
                 "Gemini CLI: Activating MCP servers: {}",
                 server_names.join(", ")
             );
+        }
+
+        if let Some(prompt_file) = prompt_file {
+            cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
+            cmd.stdin(Stdio::piped());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
         }
 
         debug!("Gemini CLI command prepared successfully");
@@ -2048,33 +2133,11 @@ mod tests {
         );
     }
 
-    /// Verifies non-interactive prompt launch uses Gemini's print-mode flag.
+    /// Regression: generated review prompts can include sensitive context and
+    /// must not be exposed through `/proc/<pid>/cmdline` or `ps`.
     #[tokio::test]
-    async fn test_prepare_launch_uses_prompt_flag_for_non_interactive_mode() {
-        let agent = GeminiAgent::new();
-        let temp_dir = tempfile::tempdir().unwrap();
-        let home_dir = temp_dir.path();
-
-        let config = AgentLaunchConfig::new(home_dir)
-            .working_dir(temp_dir.path())
-            .prompt("test prompt")
-            .interactive(false);
-
-        let cmd = agent.prepare_launch(config).await.unwrap();
-        let args_vec: Vec<String> =
-            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
-
-        assert!(args_vec.contains(&"--prompt=test prompt".to_string()));
-        assert!(
-            !args_vec.iter().any(
-                |arg| arg == "--prompt-interactive" || arg.starts_with("--prompt-interactive=")
-            )
-        );
-    }
-
-    /// Verifies dash-prefixed prompts are passed as option values, not parsed as flags.
-    #[tokio::test]
-    async fn test_prepare_launch_keeps_dash_prefixed_prompt_as_prompt_value() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_launch_uses_stdin_file_for_non_interactive_prompt() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
         let home_dir = temp_dir.path();
@@ -2086,18 +2149,79 @@ mod tests {
             .interactive(false);
 
         let cmd = agent.prepare_launch(config).await.unwrap();
+        assert_eq!(
+            cmd.as_std().get_program().to_string_lossy(),
+            "sh",
+            "non-interactive prompt launches should use the stdin wrapper"
+        );
         let args_vec: Vec<String> =
             cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
         assert!(
-            args_vec.iter().any(|arg| arg == &format!("--prompt={prompt}")),
-            "dash-prefixed prompt should be attached to --prompt=, got {args_vec:?}"
+            !args_vec.iter().any(|arg| arg == prompt),
+            "prompt body must not appear in argv: {args_vec:?}"
         );
         assert!(
-            !args_vec
-                .windows(2)
-                .any(|window| window[0] == "--prompt" && window[1].starts_with('-')),
-            "dash-prefixed prompts must not be passed as a separate option-looking argument: {args_vec:?}"
+            !args_vec.iter().any(|arg| arg == "--prompt" || arg.starts_with("--prompt=")),
+            "stdin prompt launches should not pass prompt values through Gemini argv: {args_vec:?}"
+        );
+        assert!(
+            !args_vec.iter().any(
+                |arg| arg == "--prompt-interactive" || arg.starts_with("--prompt-interactive=")
+            ),
+            "non-interactive launches should not use interactive prompt flags: {args_vec:?}"
+        );
+
+        let prompt_file = args_vec.get(3).map(PathBuf::from).unwrap_or_else(|| {
+            panic!("prompt file argument missing from wrapper argv: {args_vec:?}")
+        });
+        assert_eq!(
+            std::fs::read_to_string(&prompt_file).expect("prompt file should be readable"),
+            prompt
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&prompt_file)
+                .expect("prompt file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "prompt file should be owner-only");
+        }
+    }
+
+    /// Regression: the stdin wrapper should delete the temporary prompt file
+    /// after Gemini consumes it, avoiding durable prompt residue.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prompt_stdin_wrapper_feeds_prompt_and_cleans_file() {
+        let temp_home = tempfile::tempdir().unwrap();
+        let temp_work = tempfile::tempdir().unwrap();
+        let prompt = "sensitive gemini review context\n";
+        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt).await.unwrap();
+        let captured_prompt = temp_work.path().join("captured-prompt.txt");
+
+        let mut original = Command::new("sh");
+        original
+            .current_dir(temp_work.path())
+            .arg("-c")
+            .arg(r#"cat > "$1""#)
+            .arg("capture-stdin")
+            .arg(&captured_prompt);
+
+        let mut wrapped = wrap_command_with_prompt_stdin(original, &prompt_file);
+        let status = wrapped.status().await.unwrap();
+
+        assert!(status.success(), "wrapper command failed: {status:?}");
+        assert_eq!(
+            tokio::fs::read_to_string(&captured_prompt).await.unwrap(),
+            prompt
+        );
+        assert!(
+            !prompt_file.exists(),
+            "prompt file should be removed after the wrapped command exits"
         );
     }
 
