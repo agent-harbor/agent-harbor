@@ -498,7 +498,7 @@ impl VmArgs {
                 print!("{output}");
             }
             VmCommands::Gc(args) => {
-                let output = recipe::run_vm_gc(&orch_refs, &args)?;
+                let output = recipe::run_vm_gc_with_format(&orch_refs, &args, self.json)?;
                 print!("{output}");
             }
             VmCommands::Promote(args) => {

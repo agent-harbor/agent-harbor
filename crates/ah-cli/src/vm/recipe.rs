@@ -580,14 +580,28 @@ pub fn run_vm_list_family(
 /// behavior so the command stays useful across mixed-backend
 /// workstations.
 pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Result<String> {
+    run_vm_gc_with_format(orchestrators, args, false)
+}
+
+pub fn run_vm_gc_with_format(
+    orchestrators: &[&dyn VmOrchestrator],
+    args: &VmGcArgs,
+    json: bool,
+) -> Result<String> {
     struct GcCandidate {
         image: String,
         label: String,
         created_at: Option<chrono::DateTime<chrono::Utc>>,
     }
 
+    struct GcTarget<'a> {
+        image: String,
+        label: String,
+        orch: &'a dyn VmOrchestrator,
+    }
+
     let mut out = String::new();
-    let mut to_delete: Vec<(String, String, &dyn VmOrchestrator)> = Vec::new();
+    let mut to_delete: Vec<GcTarget<'_>> = Vec::new();
     let mut older_than_skipped_backends: Vec<&str> = Vec::new();
 
     // Resolve --older-than into an absolute cutoff. Bail loudly on a
@@ -655,32 +669,91 @@ pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Resu
             if candidates.len() > keep {
                 let drop_count = candidates.len() - keep;
                 for image in candidates.into_iter().take(drop_count) {
-                    to_delete.push((image.image, image.label, *orch));
+                    to_delete.push(GcTarget {
+                        image: image.image,
+                        label: image.label,
+                        orch: *orch,
+                    });
                 }
             }
         } else if cutoff.is_some() {
             // --older-than without --keep: queue every age-filtered
             // candidate for deletion.
             for image in candidates {
-                to_delete.push((image.image, image.label, *orch));
+                to_delete.push(GcTarget {
+                    image: image.image,
+                    label: image.label,
+                    orch: *orch,
+                });
             }
         }
+    }
+
+    if json {
+        let candidates = to_delete
+            .iter()
+            .map(|target| {
+                serde_json::json!({
+                    "image": target.image.as_str(),
+                    "label": target.label.as_str(),
+                    "orchestrator": target.orch.id(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut deleted = Vec::new();
+        let mut failures = Vec::new();
+        if !args.dry_run {
+            for target in &to_delete {
+                match target.orch.delete_image(&target.image) {
+                    Ok(()) => deleted.push(serde_json::json!({
+                        "image": target.image.as_str(),
+                        "label": target.label.as_str(),
+                        "orchestrator": target.orch.id(),
+                    })),
+                    Err(e) => failures.push(serde_json::json!({
+                        "image": target.image.as_str(),
+                        "label": target.label.as_str(),
+                        "orchestrator": target.orch.id(),
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+        }
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "command": "ah vm gc",
+            "dry_run": args.dry_run,
+            "keep": args.keep,
+            "older_than": args.older_than,
+            "candidate_count": candidates.len(),
+            "candidates": candidates,
+            "deleted_count": deleted.len(),
+            "deleted": deleted,
+            "failure_count": failures.len(),
+            "failures": failures,
+            "timestamp_skipped_backends": older_than_skipped_backends,
+        }))? + "\n");
     }
 
     if to_delete.is_empty() {
         out.push_str("Nothing to GC.\n");
     } else if args.dry_run {
         out.push_str("Would delete:\n");
-        for (_, name, orch) in &to_delete {
-            out.push_str(&format!("  {} ({})\n", name, orch.id()));
+        for target in &to_delete {
+            out.push_str(&format!("  {} ({})\n", target.label, target.orch.id()));
         }
     } else {
-        for (image, name, orch) in &to_delete {
-            match orch.delete_image(image) {
-                Ok(()) => out.push_str(&format!("Deleted {} ({}).\n", name, orch.id())),
-                Err(e) => {
-                    out.push_str(&format!("Failed to delete {} ({}): {e}\n", name, orch.id()))
-                }
+        for target in &to_delete {
+            match target.orch.delete_image(&target.image) {
+                Ok(()) => out.push_str(&format!(
+                    "Deleted {} ({}).\n",
+                    target.label,
+                    target.orch.id()
+                )),
+                Err(e) => out.push_str(&format!(
+                    "Failed to delete {} ({}): {e}\n",
+                    target.label,
+                    target.orch.id()
+                )),
             }
         }
     }
@@ -3157,6 +3230,41 @@ tags = ["latest"]
         assert!(
             !out.contains("ah-new"),
             "the <7d image must be preserved: {out}"
+        );
+    }
+
+    #[test]
+    fn run_vm_gc_dry_run_json_is_structured() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(10);
+        let new_ts = chrono::Utc::now();
+        let mock = MockVmOrchestrator::new()
+            .with_image_at("ah-old", old_ts)
+            .with_image_at("ah-new", new_ts);
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let args = VmGcArgs {
+            keep: None,
+            older_than: Some("7d".to_string()),
+            dry_run: true,
+        };
+
+        let out = run_vm_gc_with_format(&orchs, &args, true).expect("gc json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).expect("gc dry-run output must be JSON");
+
+        assert_eq!(parsed["command"], "ah vm gc");
+        assert_eq!(parsed["dry_run"], true);
+        assert_eq!(parsed["older_than"], "7d");
+        assert_eq!(parsed["candidate_count"], 1);
+        assert_eq!(parsed["deleted_count"], 0);
+        assert_eq!(parsed["failure_count"], 0);
+        assert_eq!(parsed["candidates"][0]["image"], "ah-old");
+        assert_eq!(parsed["candidates"][0]["label"], "ah-old");
+        assert_eq!(parsed["candidates"][0]["orchestrator"], "mock");
+        assert_eq!(
+            mock.calls_for("delete_image").len(),
+            0,
+            "dry-run JSON must not delete images"
         );
     }
 
