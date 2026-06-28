@@ -31,6 +31,41 @@ pub struct PtyRecorderConfig {
     pub env_vars: Vec<(String, String)>,
 }
 
+pub const RECORDED_CHILD_DEFAULT_RUST_LOG: &str = "error";
+pub const RECORDED_CHILD_DEFAULT_RUST_BACKTRACE: &str = "0";
+
+fn has_env_var(env_vars: &[(String, String)], key: &str) -> bool {
+    env_vars.iter().any(|(name, _)| name.eq_ignore_ascii_case(key))
+}
+
+/// Add safe logging defaults for a recorded child process.
+///
+/// PTY-launched children inherit the recorder daemon's ambient environment.
+/// Production enrollment services intentionally use verbose daemon logging, but
+/// third-party agents can echo user/account metadata at INFO/DEBUG during
+/// startup. Pin recorded children back to quiet Rust logging unless the caller
+/// explicitly configured a per-recording value.
+pub fn apply_recorded_child_logging_defaults(env_vars: &mut Vec<(String, String)>) {
+    if !has_env_var(env_vars, "RUST_LOG") {
+        env_vars.push((
+            "RUST_LOG".to_string(),
+            RECORDED_CHILD_DEFAULT_RUST_LOG.to_string(),
+        ));
+    }
+    if !has_env_var(env_vars, "RUST_BACKTRACE") {
+        env_vars.push((
+            "RUST_BACKTRACE".to_string(),
+            RECORDED_CHILD_DEFAULT_RUST_BACKTRACE.to_string(),
+        ));
+    }
+    if !has_env_var(env_vars, "RUST_LIB_BACKTRACE") {
+        env_vars.push((
+            "RUST_LIB_BACKTRACE".to_string(),
+            RECORDED_CHILD_DEFAULT_RUST_BACKTRACE.to_string(),
+        ));
+    }
+}
+
 impl Default for PtyRecorderConfig {
     fn default() -> Self {
         Self {

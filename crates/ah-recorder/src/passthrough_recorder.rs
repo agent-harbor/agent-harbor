@@ -74,6 +74,7 @@
 //! }
 //! ```
 
+use crate::apply_recorded_child_logging_defaults;
 #[cfg(unix)]
 use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
 use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
@@ -290,8 +291,10 @@ fn append_to_output_buffer(buffer: &Arc<Mutex<Vec<u8>>>, data: &[u8], max_bytes:
 ///
 ///   1. `config.env_vars` — caller-provided baseline (PWD,
 ///      AH_CMDTRACE_SOCKET, etc.).
-///   2. `config.mitm_proxy_env` entries.
-///   3. `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` derived from
+///   2. Recorded-child logging defaults for unset variables (`RUST_LOG=error`,
+///      backtraces off), so the child does not inherit verbose daemon logging.
+///   3. `config.mitm_proxy_env` entries.
+///   4. `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` derived from
 ///      `config.trace_shim_path`. If the caller had already set the
 ///      same variable in `env_vars`, the shim path is *prepended*
 ///      (preserving the caller's value) to keep stackable-hooks
@@ -302,6 +305,7 @@ fn append_to_output_buffer(buffer: &Arc<Mutex<Vec<u8>>>, data: &[u8], max_bytes:
 /// merged env for logging / SC17 capability events.
 pub fn compose_recorder_env(config: &PassthroughRecorderConfig) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = config.env_vars.clone();
+    apply_recorded_child_logging_defaults(&mut env);
 
     let upsert = |env: &mut Vec<(String, String)>, key: &str, value: String| {
         if let Some(existing) = env.iter_mut().find(|(k, _)| k == key) {
@@ -1602,6 +1606,7 @@ impl PassthroughRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG};
     use std::io::Write as _;
 
     fn create_test_log(test_name: &str) -> PathBuf {
@@ -1927,6 +1932,88 @@ mod tests {
                 "compose_recorder_env produced duplicate key {key}"
             );
         }
+    }
+
+    #[test]
+    fn compose_recorder_env_quiets_recorded_child_logging_by_default() {
+        let mut log = TestLog::new("compose-recorder-env-quiets-recorded-child-logging");
+        let config = PassthroughRecorderConfig {
+            command: "agent".to_string(),
+            env_vars: vec![("PWD".to_string(), "/work".to_string())],
+            ..Default::default()
+        };
+
+        let merged = compose_recorder_env(&config);
+        log.record(format!("merged env: {merged:?}"));
+
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key == "RUST_LOG")
+                .map(|(_, value)| value.as_str()),
+            Some(RECORDED_CHILD_DEFAULT_RUST_LOG),
+            "recorded agents must not inherit verbose daemon logging; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key == "RUST_BACKTRACE")
+                .map(|(_, value)| value.as_str()),
+            Some(RECORDED_CHILD_DEFAULT_RUST_BACKTRACE),
+            "recorded agents should not inherit ambient backtrace settings; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key == "RUST_LIB_BACKTRACE")
+                .map(|(_, value)| value.as_str()),
+            Some(RECORDED_CHILD_DEFAULT_RUST_BACKTRACE),
+            "recorded agents should not inherit ambient library backtrace settings; log={}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn compose_recorder_env_preserves_explicit_recorded_child_logging() {
+        let mut log = TestLog::new("compose-recorder-env-preserves-explicit-logging");
+        let config = PassthroughRecorderConfig {
+            command: "agent".to_string(),
+            env_vars: vec![
+                ("RUST_LOG".to_string(), "ah_cli=debug".to_string()),
+                ("RUST_BACKTRACE".to_string(), "1".to_string()),
+            ],
+            ..Default::default()
+        };
+
+        let merged = compose_recorder_env(&config);
+        log.record(format!("merged env: {merged:?}"));
+
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key == "RUST_LOG")
+                .map(|(_, value)| value.as_str()),
+            Some("ah_cli=debug"),
+            "explicit per-recording RUST_LOG should remain available for debugging; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key == "RUST_BACKTRACE")
+                .map(|(_, value)| value.as_str()),
+            Some("1"),
+            "explicit per-recording RUST_BACKTRACE should remain available; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            merged.iter().filter(|(key, _)| key == "RUST_LOG").count(),
+            1,
+            "logging defaults must not duplicate an explicit RUST_LOG; log={}",
+            log.path.display()
+        );
     }
 
     /// SC17: when a trace-shim path is provided, the recorder injects

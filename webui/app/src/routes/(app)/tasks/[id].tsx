@@ -1237,7 +1237,7 @@ export default function TaskDetailsPage() {
             active={taskDetailsLayout().isTaskListVisible}
             onClick={() => setTaskListVisible(visible => !visible)}
           />
-          <div class="flex-1 min-w-0">
+          <div class="min-w-0 flex-1 overflow-hidden">
             <SessionBreadcrumbs
               workspaceName={workspaceName()}
               sessionPath={[
@@ -1316,7 +1316,7 @@ export default function TaskDetailsPage() {
 
           <Show when={sessionOptions().length > 1}>
             <select
-              class="min-w-0 max-w-[38vw] truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+              class="min-w-0 w-72 max-w-xs truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
               value={focusedSessionId() ?? ''}
               title={focusedSessionId() ?? ''}
               onInput={event => handleSessionSelection(event.currentTarget.value)}
@@ -1338,7 +1338,7 @@ export default function TaskDetailsPage() {
 
           <Show when={branchOptions().length > 0}>
             <select
-              class="rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+              class="max-w-48 truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
               value={selectedBranchId() ?? ''}
               onInput={event => handleBranchSelection(event.currentTarget.value)}
               onChange={event => handleBranchSelection(event.currentTarget.value)}

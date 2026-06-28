@@ -95,6 +95,8 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       ));
 
       const dropdown = screen.getByTestId('breadcrumb-dropdown-vm-session-ah-agent-long-id');
+      const nav = screen.getByTestId('session-breadcrumbs');
+      expect(nav.className).toContain('overflow-hidden');
       expect(dropdown.className).toContain('min-w-0');
       expect(dropdown.className).toContain('max-w-[150px]');
       const label = dropdown.querySelector('span');

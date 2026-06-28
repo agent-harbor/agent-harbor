@@ -41,7 +41,10 @@ pub use ipc::{
     IpcClient, IpcCommand, IpcServer, IpcServerConfig, Request as IpcRequest,
     Response as IpcResponse,
 };
-pub use pty::{PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession};
+pub use pty::{
+    PtyEvent, PtyRecorder, PtyRecorderConfig, RECORDED_CHILD_DEFAULT_RUST_BACKTRACE,
+    RECORDED_CHILD_DEFAULT_RUST_LOG, RecordingSession, apply_recorded_child_logging_defaults,
+};
 pub use pty_utils::{
     // SCM_RIGHTS helpers for FD transfer
     MAX_FDS_PER_MESSAGE,

@@ -1920,7 +1920,17 @@ impl NativeSessionUploadGuard {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            // The worker's shutdown path performs the final native transcript
+            // replay. Do not cut it short: a large Codex/Claude JSONL can take
+            // longer than a small fixed timeout, and aborting here leaves the
+            // host AHR missing late tool/message events.
+            if let Err(err) = handle.await {
+                warn!(
+                    component = "in-vm-local-services",
+                    error = %err,
+                    "SC8: native session uploader task failed during graceful shutdown"
+                );
+            }
         }
     }
 }
@@ -5945,6 +5955,76 @@ mod tests {
                 )
             })
             .expect("native uploader task should be dropped after abort");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_session_upload_guard_stop_waits_for_final_replay_worker() {
+        let log_path =
+            create_test_log("native_session_upload_guard_stop_waits_for_final_replay_worker");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_task = stop.clone();
+        let (started_tx, mut started_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            while !stop_for_task.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let _ = started_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            let _ = finished_tx.send(());
+        });
+        tokio::task::yield_now().await;
+
+        let guard = NativeSessionUploadGuard {
+            stop: stop.clone(),
+            handle: Some(handle),
+        };
+        let stop_task = tokio::spawn(async move {
+            guard.stop().await;
+        });
+
+        let mut replay_started = false;
+        for _ in 0..10 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            match started_rx.try_recv() {
+                Ok(()) => {
+                    replay_started = true;
+                    break;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
+            }
+        }
+        assert!(
+            replay_started,
+            "worker should observe graceful stop and begin final replay; log={}",
+            log_path.display()
+        );
+
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !stop_task.is_finished(),
+            "graceful stop must not abandon the final native replay at the old 5s cutoff; log={}",
+            log_path.display()
+        );
+
+        tokio::time::advance(std::time::Duration::from_millis(1001)).await;
+        tokio::task::yield_now().await;
+        finished_rx.await.unwrap_or_else(|_| {
+            panic!(
+                "worker should finish its final replay; log={}",
+                log_path.display()
+            )
+        });
+        stop_task.await.unwrap_or_else(|err| {
+            panic!(
+                "stop task should complete cleanly; log={}: {err}",
+                log_path.display()
+            )
+        });
     }
 
     #[tokio::test]

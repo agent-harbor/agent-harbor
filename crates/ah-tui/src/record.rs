@@ -28,7 +28,7 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_recorder::{
     AhrWriter, InMemoryLineIndex, LineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig,
-    RecordingSession, TerminalState, WriterConfig,
+    RecordingSession, TerminalState, WriterConfig, apply_recorded_child_logging_defaults,
     format::{EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, RecAgentEvent},
 };
 use ah_rest_api_contract::types::SessionEvent;
@@ -3846,6 +3846,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         env_vars,
         ..Default::default()
     };
+    apply_recorded_child_logging_defaults(&mut pty_config.env_vars);
 
     if args.passthrough {
         if let Some(ref socket) = args.session_socket {
