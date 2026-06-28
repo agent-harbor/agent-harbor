@@ -459,6 +459,20 @@ struct AgentArgPlan {
     prompt_dir: Option<&'static str>,
 }
 
+fn is_agent_binary(binary: &str, agent_name: &str) -> bool {
+    binary == agent_name || binary.ends_with(&format!("/{agent_name}"))
+}
+
+fn apply_agent_launch_env_overrides(
+    env_vars: &mut Vec<(String, String)>,
+    binary: &str,
+    non_interactive: bool,
+) {
+    if is_agent_binary(binary, "gemini") && non_interactive {
+        upsert_launch_env(env_vars, "GEMINI_CLI_TRUST_WORKSPACE", "true".to_string());
+    }
+}
+
 /// Build the argv (excluding the binary itself) for a given agent.
 ///
 /// Prompt-mode agents must not receive long prompts as argv: process
@@ -473,8 +487,9 @@ fn build_agent_arg_plan(
     non_interactive: bool,
 ) -> AgentArgPlan {
     let mut args: Vec<String> = Vec::new();
-    let is_codex = binary == "codex" || binary.ends_with("/codex");
-    let is_claude = binary == "claude" || binary.ends_with("/claude");
+    let is_codex = is_agent_binary(binary, "codex");
+    let is_claude = is_agent_binary(binary, "claude");
+    let is_gemini = is_agent_binary(binary, "gemini");
     if is_codex {
         args.push("exec".to_string());
         args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
@@ -502,6 +517,9 @@ fn build_agent_arg_plan(
         } else if is_claude && non_interactive {
             stdin_prompt = Some(prompt.to_string());
             prompt_dir = Some(".claude/agent-harbor-prompts");
+        } else if is_gemini && non_interactive {
+            stdin_prompt = Some(prompt.to_string());
+            prompt_dir = Some(".gemini/agent-harbor-prompts");
         } else {
             if prompt.starts_with('-') {
                 args.push("--".to_string());
@@ -2285,6 +2303,7 @@ fn agent_software_from_binary(binary: &str) -> Option<AgentSoftware> {
     match file_name.as_str() {
         "claude" => Some(AgentSoftware::Claude),
         "codex" => Some(AgentSoftware::Codex),
+        "gemini" => Some(AgentSoftware::Gemini),
         "goose" => Some(AgentSoftware::Goose),
         "opencode" => Some(AgentSoftware::Opencode),
         _ => None,
@@ -3608,6 +3627,7 @@ impl LocalServices for InVmLocalServices {
             );
         }
         ensure_agent_git_identity_env(&mut env_vars);
+        apply_agent_launch_env_overrides(&mut env_vars, &binary, request.non_interactive);
         if self.agentfs_sessions.read().await.contains_key(&session_id) {
             propagate_agentfs_interpose_launch_env(&mut env_vars, &session_id);
         }
@@ -6500,6 +6520,62 @@ mod tests {
     }
 
     #[test]
+    fn build_agent_args_gemini_non_interactive_uses_stdin_prompt() {
+        let plan = build_agent_arg_plan("gemini", Some("gemini-2.5-pro"), Some("hello"), true);
+        assert_eq!(
+            plan.args,
+            vec!["--model".to_string(), "gemini-2.5-pro".to_string()]
+        );
+        assert_eq!(plan.stdin_prompt.as_deref(), Some("hello"));
+        assert_eq!(plan.prompt_dir, Some(".gemini/agent-harbor-prompts"));
+    }
+
+    #[test]
+    fn gemini_non_interactive_launch_env_trusts_workspace() {
+        let mut env = vec![
+            (
+                "GEMINI_CLI_TRUST_WORKSPACE".to_string(),
+                "false".to_string(),
+            ),
+            ("OTHER".to_string(), "kept".to_string()),
+        ];
+
+        apply_agent_launch_env_overrides(&mut env, "/usr/local/bin/gemini", true);
+
+        assert_eq!(
+            env.iter().filter(|(key, _)| key == "GEMINI_CLI_TRUST_WORKSPACE").count(),
+            1,
+            "trust override must replace any inherited value instead of duplicating it"
+        );
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "GEMINI_CLI_TRUST_WORKSPACE" && value == "true"),
+            "headless in-VM Gemini must trust the automation workspace"
+        );
+        assert!(
+            env.iter().any(|(key, value)| key == "OTHER" && value == "kept"),
+            "launch-specific env overrides must preserve unrelated env"
+        );
+    }
+
+    #[test]
+    fn launch_env_overrides_leave_interactive_and_other_agents_unchanged() {
+        let mut interactive = Vec::new();
+        apply_agent_launch_env_overrides(&mut interactive, "gemini", false);
+        assert!(
+            interactive.is_empty(),
+            "interactive Gemini should still use the CLI's normal trust prompt"
+        );
+
+        let mut claude = Vec::new();
+        apply_agent_launch_env_overrides(&mut claude, "claude", true);
+        assert!(
+            claude.is_empty(),
+            "Gemini-specific trust env must not leak to other agents"
+        );
+    }
+
+    #[test]
     fn build_agent_args_other_dash_prefixed_prompt_inserts_sentinel() {
         let plan = build_agent_arg_plan("goose", None, Some("-not-a-flag"), true);
         assert_eq!(plan.args, vec!["--", "-not-a-flag"]);
@@ -6751,6 +6827,41 @@ mod tests {
             agent_software_from_launch_shape(&program, &args),
             Some(AgentSoftware::Claude),
             "native AHR upload must still recognize Claude after stdin and devshell wrappers"
+        );
+    }
+
+    #[test]
+    fn native_session_agent_detection_sees_gemini_inside_cached_devshell_prompt_wrapper() {
+        let _log = create_test_log(
+            "native_session_agent_detection_sees_gemini_inside_cached_devshell_prompt_wrapper",
+        );
+        let prompt_file = PathBuf::from("/home/agent/.gemini/agent-harbor-prompts/test.prompt");
+        let (program, args) = wrap_agent_command_with_prompt_stdin(
+            "gemini".to_string(),
+            vec!["--model".to_string(), "gemini-2.5-pro".to_string()],
+            &prompt_file,
+        );
+        let (program, args) = maybe_wrap_agent_command_in_nix_develop(
+            Some(Path::new("/home/agent/agent-harbor")),
+            program,
+            args,
+            |key| match key {
+                "AH_AGENT_NIX_DEVELOP" => Some("always".to_string()),
+                _ => None,
+            },
+            None,
+            Some("/usr/local/bin/ah-agent-devshell-exec".to_string()),
+        );
+
+        assert_eq!(program, "/usr/local/bin/ah-agent-devshell-exec");
+        assert!(
+            !args.iter().any(|arg| arg.contains("secret prompt")),
+            "prompt bodies must not be embedded in argv"
+        );
+        assert_eq!(
+            agent_software_from_launch_shape(&program, &args),
+            Some(AgentSoftware::Gemini),
+            "native AHR upload must still recognize Gemini after stdin and devshell wrappers"
         );
     }
 
