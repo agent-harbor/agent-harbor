@@ -118,7 +118,8 @@ impl VmAdapter for OrchestratorAdapter {
     }
 
     async fn provision(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
-        // Required fields: image, name (the latter encodes the attempt id).
+        // Required fields: image and either an explicit name or the
+        // manager-injected attempt tag used to derive the name.
         let image = field(request, "image").ok_or_else(|| AdapterError {
             code: ErrorCode::ProtocolError,
             message: "missing `image` field in local orchestrator provision request".into(),
@@ -126,20 +127,27 @@ impl VmAdapter for OrchestratorAdapter {
             retry_hint_ms: None,
             details: None,
         })?;
-        let name = field(request, "name").ok_or_else(|| AdapterError {
-            code: ErrorCode::ProtocolError,
-            message: "missing `name` field (use vm_name_for_attempt())".into(),
-            permanent: true,
-            retry_hint_ms: None,
-            details: None,
-        })?;
+        let derived_name = request
+            .get("tags")
+            .and_then(|tags| tags.get(crate::AH_ATTEMPT_ID_TAG_KEY))
+            .and_then(|value| value.as_str())
+            .map(Self::vm_name_for_attempt);
+        let name =
+            field(request, "name").map(str::to_string).or(derived_name).ok_or_else(|| {
+                AdapterError {
+                    code: ErrorCode::ProtocolError,
+                    message: "missing `name` field and `ah-attempt-id` tag".into(),
+                    permanent: true,
+                    retry_hint_ms: None,
+                    details: None,
+                }
+            })?;
 
         // The orchestrator trait is synchronous; we run it on the
         // current task. `create_vm`/`start_vm` are short-lived for
         // mocks and for Tart they internally enforce timeouts.
         let orch = Arc::clone(&self.inner);
         let image = image.to_string();
-        let name = name.to_string();
         let id = tokio::task::spawn_blocking(move || {
             let opts = VmCreateOptions {
                 name: Some(&name),

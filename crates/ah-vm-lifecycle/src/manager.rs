@@ -37,7 +37,7 @@ use ah_local_db::VmLifecycleStore;
 use async_trait::async_trait;
 use serde_json::Value as Json;
 
-use crate::{ListedVm, Result, VmLifecycleError};
+use crate::{AH_ATTEMPT_ID_TAG_KEY, ListedVm, Result, VmLifecycleError};
 
 /// Adapter-protocol surface the manager talks to.
 ///
@@ -68,10 +68,9 @@ pub trait VmAdapter: Send + Sync {
     /// `vm_provisioning_attempts.adapter_name`.
     fn adapter_name(&self) -> &str;
 
-    /// Provision a new VM. The manager hands the adapter the same
-    /// JSON it persisted; the adapter MUST inject the
-    /// `ah-attempt-id` tag (the caller is the one who knows the
-    /// attempt id — it's threaded back via `request`'s `tags` map).
+    /// Provision a new VM. The manager injects the canonical
+    /// `ah-attempt-id` tag before handing the request to the adapter;
+    /// the adapter MUST propagate that tag onto the created resource.
     async fn provision(
         &self,
         request: &Json,
@@ -145,10 +144,10 @@ impl<'a, A: VmAdapter + ?Sized> VmLifecycleManager<'a, A> {
     /// 3. Update the row to `success` (+ stash response) or `failed`
     ///    (+ stash the canonical CV13 error code).
     ///
-    /// The returned tuple is `(attempt_id, response_json)`. Callers
-    /// SHOULD ensure `request.tags["ah-attempt-id"]` is the returned
-    /// `attempt_id` if they want the reconciler to find this VM on
-    /// crash; the adapter contract requires the tag to be propagated.
+    /// The returned tuple is `(attempt_id, response_json)`. The
+    /// manager injects `request.tags["ah-attempt-id"] = attempt_id`
+    /// before invoking the adapter, so crash recovery can discover a
+    /// VM that was created but not yet recorded as succeeded.
     pub async fn provision(
         &self,
         request: &Json,
@@ -164,7 +163,9 @@ impl<'a, A: VmAdapter + ?Sized> VmLifecycleManager<'a, A> {
             )
             .await?;
 
-        match self.adapter.provision(request).await {
+        let adapter_request = request_with_attempt_tag(request, &attempt_id);
+
+        match self.adapter.provision(&adapter_request).await {
             Ok(response) => {
                 let response_str = serde_json::to_string(&response)?;
                 let vm_id = extract_vm_id(&response);
@@ -351,6 +352,42 @@ impl<'a, A: VmAdapter + ?Sized> VmLifecycleManager<'a, A> {
             error: err,
         })
     }
+}
+
+fn request_with_attempt_tag(request: &Json, attempt_id: &str) -> Json {
+    let mut request = request.clone();
+    match &mut request {
+        Json::Object(map) => {
+            let tags = map.entry("tags").or_insert_with(|| Json::Object(serde_json::Map::new()));
+            match tags {
+                Json::Object(tags) => {
+                    tags.insert(
+                        AH_ATTEMPT_ID_TAG_KEY.to_string(),
+                        Json::String(attempt_id.to_string()),
+                    );
+                }
+                other => {
+                    let mut replacement = serde_json::Map::new();
+                    replacement.insert(
+                        AH_ATTEMPT_ID_TAG_KEY.to_string(),
+                        Json::String(attempt_id.to_string()),
+                    );
+                    *other = Json::Object(replacement);
+                }
+            }
+        }
+        _ => {
+            let mut map = serde_json::Map::new();
+            let mut tags = serde_json::Map::new();
+            tags.insert(
+                AH_ATTEMPT_ID_TAG_KEY.to_string(),
+                Json::String(attempt_id.to_string()),
+            );
+            map.insert("tags".to_string(), Json::Object(tags));
+            request = Json::Object(map);
+        }
+    }
+    request
 }
 
 /// Best-effort lookup of `vm_id` in a `provision` response. Honours

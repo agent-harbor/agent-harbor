@@ -24,6 +24,20 @@ use ah_vm_lifecycle::{
     local_orchestrator::OrchestratorAdapter, noop::InProcessNoopAdapter, reconcile_orphans,
 };
 
+fn create_test_log(test_name: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-logs/ah-vm-lifecycle");
+    std::fs::create_dir_all(&dir).expect("create test log directory");
+    let path = dir.join(format!(
+        "{}-{}-{}.log",
+        test_name,
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    std::fs::write(&path, format!("test={test_name}\n")).expect("write test log");
+    path
+}
+
 /// (1) The in-flight row exists BEFORE the adapter returns.
 ///
 /// We install a `provision_gate` on the noop so its `provision`
@@ -117,6 +131,47 @@ async fn persistence_records_success_after_call() {
     assert_eq!(events.len(), 1, "exactly one provision event recorded");
     assert_eq!(events[0].op, "provision");
     assert!(events[0].error_code.is_none());
+}
+
+#[tokio::test]
+async fn manager_injects_attempt_tag_for_crash_reconciliation() {
+    let _log = create_test_log("manager-injects-attempt-tag-for-crash-reconciliation");
+    let pool = open_in_memory_cv14_only().await.unwrap();
+    let adapter = InProcessNoopAdapter::new("noop");
+    let store = VmLifecycleStore::new(&pool);
+    let manager = VmLifecycleManager::new(&adapter, store);
+
+    let (attempt_id, response) = manager
+        .provision(
+            &json!({"image_ref": {"kind": "concrete", "id": "ami-noop"}}),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let calls = adapter.calls();
+    let provision_request = calls
+        .iter()
+        .find(|call| call.op == "provision")
+        .expect("adapter provision call recorded")
+        .request
+        .clone();
+    let propagated_attempt = provision_request
+        .get("tags")
+        .and_then(|tags| tags.get(AH_ATTEMPT_ID_TAG_KEY))
+        .and_then(|value| value.as_str());
+
+    assert_eq!(
+        propagated_attempt,
+        Some(attempt_id.as_str()),
+        "manager must stamp the persisted attempt id into the adapter request so orphan reconciliation can find crash-created VMs"
+    );
+    let expected_vm_id = format!("noop-vm-{attempt_id}");
+    assert_eq!(
+        response.get("vm_id").and_then(|value| value.as_str()),
+        Some(expected_vm_id.as_str()),
+        "noop adapter derives its VM id from the propagated attempt tag"
+    );
 }
 
 /// (3) Failure → `state='failed'` with canonical CV13 error code.
@@ -259,14 +314,8 @@ async fn local_backend_wrapped_by_manager_persists_too() {
     let store = VmLifecycleStore::new(&pool);
     let manager = VmLifecycleManager::new(&adapter, store);
 
-    // Seed an attempt-id by creating it first — the manager hands us
-    // the id and we re-feed it into the next provision request as
-    // the VM name (orchestrator-side encoding of the tag).
-    let placeholder_attempt = "00000000-aaaa-bbbb-cccc-000000000001";
-    let vm_name = OrchestratorAdapter::vm_name_for_attempt(placeholder_attempt);
     let request = json!({
         "image": "ubuntu:24.04",
-        "name": vm_name,
     });
     let (attempt_id, response) = manager.provision(&request, Some("sess-local")).await.unwrap();
     assert!(response.get("vm_id").is_some());
@@ -282,6 +331,13 @@ async fn local_backend_wrapped_by_manager_persists_too() {
     let calls = orch.calls();
     assert!(calls.iter().any(|c| c == "create_vm"));
     assert!(calls.iter().any(|c| c == "start_vm"));
+    let created = orch.list_vms().unwrap();
+    assert!(
+        created
+            .iter()
+            .any(|vm| vm.name == OrchestratorAdapter::vm_name_for_attempt(&attempt_id)),
+        "local orchestrator adapter must derive the VM name from the manager-injected attempt tag"
+    );
 
     // Confirm reconciliation can find an orphan local VM. We hand-
     // insert a second in_flight row, register the VM in the mock's
