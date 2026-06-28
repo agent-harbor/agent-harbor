@@ -30,6 +30,53 @@ use ah_sandbox_macos::{SbplBuilder, apply_builder};
 #[cfg(target_os = "macos")]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 
+#[cfg(unix)]
+fn lchown_socket_path(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a Unix socket", path.display()),
+        ));
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} contains an interior NUL byte", path.display()),
+        )
+    })?;
+    // SAFETY: `c_path` is a valid NUL-terminated path. `lchown` changes the
+    // socket pathname itself and does not follow a symlink that may have been
+    // raced into place.
+    let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn chown_socket_path_to_parent_owner(socket_path: &Path) -> std::io::Result<Option<(u32, u32)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent) = socket_path.parent() else {
+        return Ok(None);
+    };
+    let dir_meta = std::fs::metadata(parent)?;
+    let (uid, gid) = (dir_meta.uid(), dir_meta.gid());
+    let sock_meta = std::fs::symlink_metadata(socket_path)?;
+    if sock_meta.uid() == uid && sock_meta.gid() == gid {
+        return Ok(None);
+    }
+    lchown_socket_path(socket_path, uid, gid)?;
+    Ok(Some((uid, gid)))
+}
+
 /// Credentials of the peer process connected over the Unix socket
 /// (from SO_PEERCRED).  Used by privileged operations like the btrfs
 /// clone to chown the result back to the requesting user instead of
@@ -530,7 +577,6 @@ impl DaemonServer {
         // shutting out unprivileged user accounts.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
             use std::os::unix::fs::PermissionsExt;
             debug!(operation = "server_set_socket_permissions", socket_path = %socket_path.display(), "Setting socket permissions to 0o660");
             let mut perms = std::fs::metadata(&socket_path)?.permissions();
@@ -555,32 +601,18 @@ impl DaemonServer {
             // never widens access beyond that user. When the socket dir is
             // root-owned (macOS LaunchDaemon / a system-wide daemon) the parent
             // owner is root and this is a no-op, preserving existing behavior.
-            if let Some(parent) = socket_path.parent() {
-                if let Ok(dir_meta) = std::fs::metadata(parent) {
-                    let (uid, gid) = (dir_meta.uid(), dir_meta.gid());
-                    let sock_meta = std::fs::metadata(&socket_path)?;
-                    if sock_meta.uid() != uid || sock_meta.gid() != gid {
-                        // SECURITY: chown the bound socket via its file
-                        // descriptor (`fchown`), NOT by path (`chown`).
-                        // The privileged (often root) daemon must never
-                        // follow a symlink planted at `socket_path` and
-                        // chown an attacker-chosen file to the runtime-dir
-                        // owner. The listener fd refers to the exact inode
-                        // we just bound, so there is no TOCTOU/symlink
-                        // window.
-                        use std::os::fd::AsRawFd as _;
-                        let fd = listener.as_raw_fd();
-                        // SAFETY: `fd` is the live, bound listener socket
-                        // owned by `listener`; uid/gid come from its parent
-                        // dir. fchown does not follow symlinks.
-                        let rc = unsafe { libc::fchown(fd, uid, gid) };
-                        if rc != 0 {
-                            let err = std::io::Error::last_os_error();
-                            warn!(operation = "server_socket_chown_failed", socket_path = %socket_path.display(), uid, gid, error = %err, "Failed to chown socket to runtime-dir owner; unprivileged clients may be unable to connect");
-                        } else {
-                            debug!(operation = "server_socket_chown", socket_path = %socket_path.display(), uid, gid, "Socket ownership set to runtime-dir owner");
-                        }
-                    }
+            // SECURITY: change ownership of the bound socket path with
+            // `lchown`, not `chown`. The privileged daemon must never follow a
+            // symlink planted at `socket_path` and chown an attacker-chosen file
+            // to the runtime-dir owner. We verify the path is a Unix socket
+            // before lchowning it, and lchown itself does not follow symlinks.
+            match chown_socket_path_to_parent_owner(&socket_path) {
+                Ok(Some((uid, gid))) => {
+                    debug!(operation = "server_socket_chown", socket_path = %socket_path.display(), uid, gid, "Socket ownership set to runtime-dir owner");
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(operation = "server_socket_chown_failed", socket_path = %socket_path.display(), error = %err, "Failed to chown socket to runtime-dir owner; unprivileged clients may be unable to connect");
                 }
             }
         }
@@ -3309,7 +3341,7 @@ mod tests {
 #[cfg(all(test, unix))]
 mod security_regression_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tempfile::tempdir;
 
     /// Attack scenario captured as a test:
@@ -3499,6 +3531,54 @@ mod security_regression_tests {
             "socket must not be world-writable (regression of 0o666 default)"
         );
         drop(server);
+    }
+
+    /// A root daemon started from a user's runtime directory must hand the
+    /// socket pathname to that runtime-dir owner; otherwise unprivileged `ah`
+    /// clients get `EACCES` even though the daemon is running. This assertion
+    /// also covers the non-root test process case, where the ownership already
+    /// matches and the helper is a no-op.
+    #[tokio::test]
+    async fn socket_owner_matches_runtime_directory_owner() {
+        let dir = tempdir().expect("tempdir");
+        let socket_path = dir.path().join("ah-fs-snapshots-daemon.sock");
+        let state = Arc::new(DaemonState::new(
+            "info".to_string(),
+            false,
+            dir.path().to_path_buf(),
+            vec![],
+            vec![],
+        ));
+        let server = DaemonServer::new(socket_path.clone(), state).expect("create server");
+
+        let dir_meta = std::fs::metadata(dir.path()).expect("runtime dir metadata");
+        let socket_meta = std::fs::symlink_metadata(&socket_path).expect("socket metadata");
+        assert_eq!(
+            (socket_meta.uid(), socket_meta.gid()),
+            (dir_meta.uid(), dir_meta.gid()),
+            "socket should be owned by its runtime directory owner"
+        );
+        drop(server);
+    }
+
+    /// The socket ownership helper must never follow a symlink planted at the
+    /// socket path. `lchown_socket_path` first verifies the path itself is a
+    /// Unix socket via `symlink_metadata`, so a symlink is rejected before any
+    /// ownership change is attempted.
+    #[test]
+    fn socket_lchown_rejects_symlink_paths() {
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("target-file");
+        let link = dir.path().join("socket-link");
+        std::fs::write(&target, "not a socket").expect("write target");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let error = lchown_socket_path(&link, unsafe { libc::geteuid() }, unsafe {
+            libc::getegid()
+        })
+        .expect_err("symlink path must not be accepted as a socket");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn state_with_allowlist(
