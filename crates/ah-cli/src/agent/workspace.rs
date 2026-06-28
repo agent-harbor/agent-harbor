@@ -901,6 +901,24 @@ fn workspace_prepare_provider_error(
     match fs_snapshots {
         FsSnapshotsType::Auto => anyhow::anyhow!("{source}"),
         FsSnapshotsType::Disable => anyhow::anyhow!("{source}"),
+        FsSnapshotsType::Zfs => anyhow::anyhow!(
+            "Provider 'zfs' failed to prepare {} working-copy mode: {}. \
+             Start the privileged filesystem snapshots daemon with \
+             `just start-ah-fs-snapshots-daemon` or install and enable the \
+             ah-fs-snapshots-daemon system service; use --fs-snapshots=auto \
+             only if falling back to another provider is acceptable",
+            working_copy.as_str(),
+            source
+        ),
+        FsSnapshotsType::Btrfs => anyhow::anyhow!(
+            "Provider 'btrfs' failed to prepare {} working-copy mode: {}. \
+             Start the privileged filesystem snapshots daemon with \
+             `just start-ah-fs-snapshots-daemon` or install and enable the \
+             ah-fs-snapshots-daemon system service; use --fs-snapshots=auto \
+             only if falling back to another provider is acceptable",
+            working_copy.as_str(),
+            source
+        ),
         provider => anyhow::anyhow!(
             "Provider '{}' failed to prepare {} working-copy mode: {}. \
              Try --fs-snapshots=git or --fs-snapshots=auto",
@@ -1424,6 +1442,47 @@ mod tests {
         );
         assert_eq!(resolved, FsSnapshotsType::Zfs);
         assert!(diagnostic.is_none());
+    }
+
+    #[test]
+    fn explicit_zfs_prepare_error_points_to_snapshot_daemon_setup() {
+        let err = workspace_prepare_provider_error(
+            &FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            &ah_fs_snapshots::Error::provider(
+                "ZFS daemon not available - required for privileged operations",
+            ),
+        );
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("Provider 'zfs' failed to prepare isolated working-copy mode"),
+            "error should retain the explicit provider context: {message}"
+        );
+        assert!(
+            message.contains("just start-ah-fs-snapshots-daemon")
+                && message.contains("system service"),
+            "explicit ZFS failures should point at daemon setup: {message}"
+        );
+        assert!(
+            !message.contains("Try --fs-snapshots=git"),
+            "explicit ZFS failures must not suggest switching to git: {message}"
+        );
+    }
+
+    #[test]
+    fn generic_explicit_provider_error_keeps_fallback_hint() {
+        let err = workspace_prepare_provider_error(
+            &FsSnapshotsType::Agentfs,
+            WorkingCopyMode::Isolated,
+            &ah_fs_snapshots::Error::provider("AgentFS mount unavailable"),
+        );
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("Try --fs-snapshots=git or --fs-snapshots=auto"),
+            "non-privileged provider failures should retain the generic fallback hint: {message}"
+        );
     }
 
     #[test]
