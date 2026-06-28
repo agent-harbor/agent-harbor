@@ -73,14 +73,26 @@ const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah.exe";
 const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah";
 const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
     "CODEX_API_KEY",
     "COPILOT_GITHUB_TOKEN",
     "CURSOR_API_KEY",
+    "CURSOR_AUTH_TOKEN",
     "GEMINI_API_KEY",
+    "GITHUB_COPILOT_TOKEN",
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "GOOGLE_API_KEY",
+    "GOOSE_ANTHROPIC_API_KEY",
+    "GOOSE_GEMINI_API_KEY",
+    "GOOSE_GOOGLE_API_KEY",
+    "GOOSE_OPENAI_API_KEY",
+    "GOOSE_OPENROUTER_API_KEY",
+    "GOOSE_PROVIDER__API_KEY",
+    "OPENCODE_API_KEY",
     "OPENAI_API_KEY",
+    "OPENAI_API_KEY_FILE",
+    "QWEN_API_KEY",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -708,7 +720,7 @@ impl ReviewInvocation {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        apply_review_recording_daemon_reviewer_env(&mut command, &recording_env);
+        apply_review_recording_daemon_reviewer_env(&mut command, self.common.agent, &recording_env);
         let status = run_reviewer_process(&mut command, &run.reviewer, &recording_env).await?;
 
         if !status.success() {
@@ -737,6 +749,7 @@ impl ReviewInvocation {
             cwd: repo_root.to_path_buf(),
             base_commit: None,
             remote_patch_file: None,
+            agent: self.common.agent,
             recording_env,
         });
         let outcome = run_reviewer_schema_gate(&run.output_file, &mut driver).await?;
@@ -1119,6 +1132,7 @@ impl ReviewInvocation {
                 );
             let command = build_review_shell_command(
                 &args,
+                self.common.agent,
                 &workspace.exec_path,
                 &output_file,
                 &status_file,
@@ -1134,6 +1148,7 @@ impl ReviewInvocation {
                 archived_output_file,
                 remote_patch_file,
                 status_file,
+                agent: self.common.agent,
                 args,
                 command,
                 recording_env: recording_env.clone(),
@@ -2012,7 +2027,16 @@ fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
     )
 }
 
-fn apply_review_recording_daemon_reviewer_env(command: &mut Command, env: &[(OsString, OsString)]) {
+fn apply_review_recording_daemon_reviewer_env(
+    command: &mut Command,
+    agent: AgentSoftware,
+    env: &[(OsString, OsString)],
+) {
+    for key in REVIEW_CREDENTIAL_ENV_VARS {
+        if !review_preserved_credential_env_vars(agent).contains(key) {
+            command.env_remove(key);
+        }
+    }
     for (key, value) in env {
         command.env(key, value);
     }
@@ -2101,8 +2125,17 @@ fn review_recording_daemon_options(
         paths.control_sock_path,
         paths.acp_sock_path,
         paths.task_manager_sock_path,
-        std::env::vars_os().collect(),
+        scrub_review_daemon_spawn_env(std::env::vars_os().collect()),
     ))
+}
+
+fn scrub_review_daemon_spawn_env(mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    env.retain(|(key, _)| {
+        !REVIEW_CREDENTIAL_ENV_VARS
+            .iter()
+            .any(|credential| key == OsStr::new(credential))
+    });
+    env
 }
 
 fn review_recording_daemon_options_for(
@@ -2935,6 +2968,7 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
                 cwd: plan.workspace.exec_path.clone(),
                 base_commit: plan.workspace.base_commit.clone(),
                 remote_patch_file: plan.remote_patch_file.clone(),
+                agent: plan.agent,
                 recording_env: plan.recording_env.clone(),
             });
             let outcome = match run_reviewer_schema_gate(&plan.output_file, &mut driver).await {
@@ -3063,7 +3097,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        apply_review_recording_daemon_reviewer_env(&mut command, &plan.recording_env);
+        apply_review_recording_daemon_reviewer_env(&mut command, plan.agent, &plan.recording_env);
         let status =
             run_reviewer_process(&mut command, &plan.reviewer, &plan.recording_env).await?;
         let status_code = status.status_code();
@@ -3094,6 +3128,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             cwd: plan.workspace.exec_path.clone(),
             base_commit: plan.workspace.base_commit.clone(),
             remote_patch_file: plan.remote_patch_file.clone(),
+            agent: plan.agent,
             recording_env: plan.recording_env.clone(),
         });
         let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
@@ -4952,6 +4987,7 @@ fn unmerged_paths(repo_root: &Path) -> anyhow::Result<Vec<String>> {
 
 fn build_review_shell_command(
     args: &[String],
+    agent: AgentSoftware,
     cwd: &Path,
     output_file: &Path,
     status_file: &Path,
@@ -4967,7 +5003,7 @@ fn build_review_shell_command(
         output_file,
         status_file,
         return_cwd,
-        &review_shell_env_prelude(recording_env),
+        &review_shell_env_prelude(agent, recording_env),
     );
     Ok(format!("sh -lc {}", shell_escape(&script)))
 }
@@ -5076,14 +5112,19 @@ exec ${{SHELL:-sh}}"#,
     )
 }
 
-fn review_shell_env_unset_prelude() -> String {
-    review_shell_env_unset_prelude_for(REVIEW_CREDENTIAL_ENV_VARS, |key| {
-        std::env::var_os(key).is_some()
-    })
+fn review_shell_env_unset_prelude(agent: AgentSoftware) -> String {
+    review_shell_env_unset_prelude_for(
+        REVIEW_CREDENTIAL_ENV_VARS,
+        review_preserved_credential_env_vars(agent),
+        |key| std::env::var_os(key).is_some(),
+    )
 }
 
-fn review_shell_env_prelude(recording_env: &[(OsString, OsString)]) -> String {
-    let mut prelude = review_shell_env_unset_prelude();
+fn review_shell_env_prelude(
+    agent: AgentSoftware,
+    recording_env: &[(OsString, OsString)],
+) -> String {
+    let mut prelude = review_shell_env_unset_prelude(agent);
     prelude.push_str(&review_shell_env_export_prelude(recording_env));
     prelude
 }
@@ -5100,16 +5141,55 @@ fn review_shell_env_export_prelude(recording_env: &[(OsString, OsString)]) -> St
     prelude
 }
 
-fn review_shell_env_unset_prelude_for(keys: &[&str], is_present: impl Fn(&str) -> bool) -> String {
+fn review_shell_env_unset_prelude_for(
+    keys: &[&str],
+    preserved_keys: &[&str],
+    is_present: impl Fn(&str) -> bool,
+) -> String {
     let mut prelude = String::new();
     for key in keys {
-        if !is_present(key) {
+        if !preserved_keys.contains(key) || !is_present(key) {
             prelude.push_str("unset ");
             prelude.push_str(key);
             prelude.push('\n');
         }
     }
     prelude
+}
+
+fn review_preserved_credential_env_vars(agent: AgentSoftware) -> &'static [&'static str] {
+    match agent {
+        AgentSoftware::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY_FILE"],
+        AgentSoftware::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        AgentSoftware::Qwen => &["QWEN_API_KEY", "OPENAI_API_KEY"],
+        AgentSoftware::Goose => &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GOOGLE_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOSE_OPENAI_API_KEY",
+            "GOOSE_ANTHROPIC_API_KEY",
+            "GOOSE_GOOGLE_API_KEY",
+            "GOOSE_GEMINI_API_KEY",
+            "GOOSE_OPENROUTER_API_KEY",
+            "GOOSE_PROVIDER__API_KEY",
+        ],
+        AgentSoftware::Opencode => &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GOOGLE_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENCODE_API_KEY",
+        ],
+        AgentSoftware::Copilot => &[
+            "GITHUB_TOKEN",
+            "GITHUB_COPILOT_TOKEN",
+            "COPILOT_GITHUB_TOKEN",
+        ],
+        AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+        _ => &[],
+    }
 }
 
 fn format_executable_command(executable: &Path, args: &[String]) -> String {
@@ -5441,6 +5521,7 @@ struct ParallelReviewerRun {
     archived_output_file: PathBuf,
     remote_patch_file: Option<PathBuf>,
     status_file: PathBuf,
+    agent: AgentSoftware,
     args: Vec<String>,
     command: String,
     recording_env: Vec<(OsString, OsString)>,
@@ -6303,6 +6384,7 @@ pub(crate) struct LocalReviewerGateDriver {
     cwd: PathBuf,
     base_commit: Option<String>,
     remote_patch_file: Option<PathBuf>,
+    agent: AgentSoftware,
     recording_env: Vec<(OsString, OsString)>,
     /// Nudges sent so far; the count is used to disambiguate the temporary
     /// nudge prompt files written for each retry so we don't trample the
@@ -6318,6 +6400,7 @@ pub(crate) struct LocalReviewerGateDriverParams {
     cwd: PathBuf,
     base_commit: Option<String>,
     remote_patch_file: Option<PathBuf>,
+    agent: AgentSoftware,
     recording_env: Vec<(OsString, OsString)>,
 }
 
@@ -6331,6 +6414,7 @@ impl LocalReviewerGateDriver {
             cwd: params.cwd,
             base_commit: params.base_commit,
             remote_patch_file: params.remote_patch_file,
+            agent: params.agent,
             recording_env: params.recording_env,
             nudge_count: 0,
         }
@@ -6470,7 +6554,7 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        apply_review_recording_daemon_reviewer_env(&mut command, &self.recording_env);
+        apply_review_recording_daemon_reviewer_env(&mut command, self.agent, &self.recording_env);
         let status =
             run_reviewer_process(&mut command, &self.reviewer, &self.recording_env).await?;
         if !status.success() {
@@ -6897,7 +6981,11 @@ mod tests {
             "-c",
             "printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \"$AH_BIN\" \"$AH_DAEMON_PID_FILE\" \"$AH_DAEMON_CONTROL_SOCK\" \"$AH_SOCKET_DIR\" \"$AH_TASK_MANAGER_SOCKET\" \"$AH_HOME\" \"$AH_DAEMON_DB_PATH\"",
         ]);
-        apply_review_recording_daemon_reviewer_env(&mut command, &recording_env);
+        apply_review_recording_daemon_reviewer_env(
+            &mut command,
+            AgentSoftware::Codex,
+            &recording_env,
+        );
 
         let output = command.output().await.expect("run child");
         assert!(
@@ -6926,6 +7014,30 @@ mod tests {
             lines[6],
             daemon_home.join("daemon.sqlite").display().to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn reviewer_process_env_scrubs_unrelated_credentials() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf '%s\n%s\n%s\n%s\n' \"${GEMINI_API_KEY:-}\" \"${GOOGLE_API_KEY:-}\" \"${OPENAI_API_KEY:-}\" \"${GITHUB_TOKEN:-}\"",
+        ]);
+        command.env("GEMINI_API_KEY", "gemini-selected");
+        command.env("GOOGLE_API_KEY", "google-selected");
+        command.env("OPENAI_API_KEY", "openai-unrelated");
+        command.env("GITHUB_TOKEN", "github-unrelated");
+        apply_review_recording_daemon_reviewer_env(&mut command, AgentSoftware::Gemini, &[]);
+
+        let output = command.output().await.expect("run child");
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        let lines = stdout.lines().collect::<Vec<_>>();
+        assert_eq!(lines, ["gemini-selected", "google-selected", "", ""]);
     }
 
     #[test]
@@ -7889,6 +8001,7 @@ mod tests {
             archived_output_file: PathBuf::from(format!("/tmp/arch-o-{idx}.json")),
             remote_patch_file: None,
             status_file: PathBuf::from(format!("/tmp/s-{idx}.status")),
+            agent: AgentSoftware::Codex,
             args: Vec::new(),
             command: format!("echo {reviewer}"),
             recording_env: Vec::new(),
@@ -8188,14 +8301,44 @@ mod tests {
     }
 
     #[test]
-    fn review_shell_env_prelude_unsets_absent_credential_variables() {
-        let prelude =
-            review_shell_env_unset_prelude_for(&["GEMINI_API_KEY", "OPENAI_API_KEY"], |key| {
-                key == "OPENAI_API_KEY"
-            });
+    fn review_shell_env_prelude_preserves_only_selected_agent_credentials() {
+        let prelude = review_shell_env_unset_prelude_for(
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"],
+            review_preserved_credential_env_vars(AgentSoftware::Gemini),
+            |key| key == "GEMINI_API_KEY" || key == "OPENAI_API_KEY",
+        );
 
-        assert!(prelude.contains("unset GEMINI_API_KEY\n"));
-        assert!(!prelude.contains("unset OPENAI_API_KEY\n"));
+        assert!(!prelude.contains("unset GEMINI_API_KEY\n"));
+        assert!(prelude.contains("unset GOOGLE_API_KEY\n"));
+        assert!(prelude.contains("unset OPENAI_API_KEY\n"));
+    }
+
+    #[test]
+    fn review_recording_daemon_spawn_env_scrubs_all_credentials() {
+        let scrubbed = scrub_review_daemon_spawn_env(vec![
+            (
+                OsString::from("OPENAI_API_KEY"),
+                OsString::from("sk-openai"),
+            ),
+            (
+                OsString::from("GEMINI_API_KEY"),
+                OsString::from("AIza-gemini"),
+            ),
+            (OsString::from("GITHUB_TOKEN"), OsString::from("ghp-test")),
+            (OsString::from("PATH"), OsString::from("/bin:/usr/bin")),
+        ]);
+
+        assert!(
+            scrubbed.iter().all(|(key, _)| key != OsStr::new("OPENAI_API_KEY")
+                && key != OsStr::new("GEMINI_API_KEY")
+                && key != OsStr::new("GITHUB_TOKEN"))
+        );
+        assert!(
+            scrubbed
+                .iter()
+                .any(|(key, value)| key == OsStr::new("PATH")
+                    && value == OsStr::new("/bin:/usr/bin"))
+        );
     }
 
     #[test]
@@ -8225,6 +8368,7 @@ mod tests {
         ];
         let command = build_review_shell_command(
             &["gemini".to_string(), "--non-interactive".to_string()],
+            AgentSoftware::Gemini,
             Path::new("/workspace/repo"),
             Path::new("/workspace/repo/target/ah-review/run/ah-review-security.json"),
             Path::new("/tmp/ah-review/run/ah-review-security.status"),
@@ -8716,6 +8860,7 @@ mod tests {
                 archived_output_file,
                 remote_patch_file: None,
                 status_file: run_dir.path().join(format!("ah-review-{reviewer}.status")),
+                agent: AgentSoftware::Codex,
                 args: vec!["claude".to_string()],
                 command: "true".to_string(),
                 recording_env: Vec::new(),
@@ -8779,6 +8924,7 @@ mod tests {
             archived_output_file: archived_output_file.clone(),
             remote_patch_file: None,
             status_file: run_dir.path().join("ah-review-security-secrets.status"),
+            agent: AgentSoftware::Codex,
             args: Vec::new(),
             command: String::new(),
             recording_env: Vec::new(),
@@ -8817,6 +8963,7 @@ mod tests {
             archived_output_file: run_dir.path().join("reports/ah-review-security.json"),
             remote_patch_file: Some(workspace_path.join("target/ah-review/run/security.patch")),
             status_file: run_dir.path().join("ah-review-security.status"),
+            agent: AgentSoftware::Codex,
             args: vec!["claude".to_string()],
             command: "true".to_string(),
             recording_env: Vec::new(),
@@ -9016,6 +9163,7 @@ mod tests {
                 archived_output_file: dir.join(format!("{reviewer}.archived.json")),
                 remote_patch_file: None,
                 status_file,
+                agent: AgentSoftware::Codex,
                 args: Vec::new(),
                 command: String::new(),
                 recording_env: Vec::new(),
@@ -9073,6 +9221,7 @@ mod tests {
             archived_output_file: dir.path().join("security-delayed.archived.json"),
             remote_patch_file: None,
             status_file: status_file.clone(),
+            agent: AgentSoftware::Codex,
             args: Vec::new(),
             command: String::new(),
             recording_env: Vec::new(),
@@ -10153,6 +10302,7 @@ mod tests {
             cwd: workspace.clone(),
             base_commit: Some(base.clone()),
             remote_patch_file: Some(patch_file.clone()),
+            agent: AgentSoftware::Codex,
             recording_env: Vec::new(),
         });
 
