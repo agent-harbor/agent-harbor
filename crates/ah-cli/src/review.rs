@@ -1283,6 +1283,13 @@ fn append_remote_patch_handoff_instructions(
          - After you create a fix commit and before writing the JSON report, run:\n\
          `git format-patch --stdout {base_commit}..HEAD > {patch_file}`\n\
          - Use that exact base commit and output path.\n\
+         - For every security fix, `fixes_applied[].verification` must cite the exact \
+           automated regression test or concrete `just ...` command you ran. \
+           Do not rely on phrases like \"verified manually\" or \"tests pass\" without \
+           naming the automated command.\n\
+         - When a follow-up prompt asks you to correct only report metadata, preserve \
+           any real committed fix and non-empty patch handoff; do not replace it with \
+           an empty patch or a clean-pass/fail report unless you have disproven the fix.\n\
          - If you made no changes and `fixes_applied` is empty, no patch file is required.\n\
          - If the patch command fails, report a blocking infrastructure issue instead of \
          claiming the fix was applied.\n",
@@ -6034,6 +6041,113 @@ fn format_reviewer_nudge(output_file: &Path, validation_errors: &str) -> String 
         .replace("{validation_errors}", validation_errors)
 }
 
+const REVIEWER_NUDGE_CONTEXT_MAX_BYTES: usize = 16 * 1024;
+
+fn reviewer_nudge_backup_path(path: &Path, attempt: usize) -> PathBuf {
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("artifact");
+    path.with_file_name(format!("{file_name}.attempt-{attempt}.before-nudge"))
+}
+
+fn backup_existing_reviewer_artifact(
+    path: &Path,
+    attempt: usize,
+) -> anyhow::Result<Option<PathBuf>> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            let backup = reviewer_nudge_backup_path(path, attempt);
+            fs::copy(path, &backup).with_context(|| {
+                format!(
+                    "failed to back up reviewer artifact {} before nudge attempt {attempt}",
+                    path.display()
+                )
+            })?;
+            Ok(Some(backup))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed to inspect reviewer artifact {} before nudge attempt {attempt}",
+                path.display()
+            )
+        }),
+    }
+}
+
+fn read_text_artifact_excerpt(path: &Path, max_bytes: usize) -> anyhow::Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let truncated = bytes.len() > max_bytes;
+            let slice = &bytes[..bytes.len().min(max_bytes)];
+            let mut text = String::from_utf8_lossy(slice).to_string();
+            if truncated {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    text,
+                    "\n\n[truncated after {max_bytes} bytes; original size {} bytes]",
+                    bytes.len()
+                );
+            }
+            Ok(Some(text))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to read reviewer artifact {}", path.display()))
+        }
+    }
+}
+
+fn format_reviewer_nudge_attempt_context(
+    output_file: &Path,
+    output_backup: Option<&Path>,
+    previous_report: Option<&str>,
+    remote_patch_file: Option<&Path>,
+    patch_backup: Option<&Path>,
+    patch_size: Option<u64>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut context = String::new();
+    context.push_str("## Previous Attempt Context\n\n");
+    let _ = writeln!(
+        context,
+        "- Previous report path: `{}`",
+        output_file.display()
+    );
+    if let Some(backup) = output_backup {
+        let _ = writeln!(context, "- Previous report backup: `{}`", backup.display());
+    }
+    if let Some(patch) = remote_patch_file {
+        let _ = writeln!(
+            context,
+            "- Previous patch handoff path: `{}`",
+            patch.display()
+        );
+        if let Some(size) = patch_size {
+            let _ = writeln!(context, "- Previous patch handoff size: {size} bytes");
+        }
+        if let Some(backup) = patch_backup {
+            let _ = writeln!(context, "- Previous patch backup: `{}`", backup.display());
+        }
+    }
+    context.push_str(
+        "\nIf the validator rejected only the report wording, keep the real committed fix and \
+         patch handoff intact, then rewrite the report with concrete automated verification. \
+         For security fixes, name the exact regression test or `just ...` command. Do not \
+         replace a real fix report with empty `fixes_applied`, an empty patch, or a generic \
+         failure report unless you have actually disproven the fix.\n",
+    );
+    if let Some(report) = previous_report {
+        context.push_str("\nPrevious report content:\n\n```json\n");
+        context.push_str(report);
+        if !report.ends_with('\n') {
+            context.push('\n');
+        }
+        context.push_str("```\n");
+    }
+    context
+}
+
 /// Outcome of running the reviewer schema gate.
 #[derive(Debug, PartialEq)]
 #[allow(dead_code)]
@@ -6234,6 +6348,27 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
 
     async fn nudge_and_await_next_turn(&mut self, nudge: &str) -> anyhow::Result<()> {
         self.nudge_count += 1;
+        let output_backup = backup_existing_reviewer_artifact(&self.output_file, self.nudge_count)?;
+        let previous_report =
+            read_text_artifact_excerpt(&self.output_file, REVIEWER_NUDGE_CONTEXT_MAX_BYTES)?;
+        let patch_size = self
+            .remote_patch_file
+            .as_ref()
+            .and_then(|path| fs::metadata(path).ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len());
+        let patch_backup = match self.remote_patch_file.as_deref() {
+            Some(path) => backup_existing_reviewer_artifact(path, self.nudge_count)?,
+            None => None,
+        };
+        let attempt_context = format_reviewer_nudge_attempt_context(
+            &self.output_file,
+            output_backup.as_deref(),
+            previous_report.as_deref(),
+            self.remote_patch_file.as_deref(),
+            patch_backup.as_deref(),
+            patch_size,
+        );
         // Build a follow-up prompt file alongside the original so the
         // reviewer sees the same instructions plus the System Error
         // message. We write into the prompt file's parent directory to
@@ -6256,9 +6391,10 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             )
         })?;
         let body = format!(
-            "{original}\n\n---\n\n# SYSTEM FOLLOW-UP (attempt #{n})\n\n{nudge}\n",
+            "{original}\n\n---\n\n# SYSTEM FOLLOW-UP (attempt #{n})\n\n{nudge}\n\n{attempt_context}\n",
             original = original_body,
             n = self.nudge_count,
+            attempt_context = attempt_context,
         );
         write_owner_only_file(&nudge_path, body)
             .with_context(|| format!("failed to write nudge prompt {}", nudge_path.display()))?;
@@ -9376,6 +9512,94 @@ mod tests {
                         or contains invalid JSON. Please ensure you write the final report to \
                         this file matching the required schema. Errors: missing 'verdict' field";
         assert_eq!(nudge, expected);
+    }
+
+    #[test]
+    fn reviewer_nudge_attempt_context_preserves_previous_report_and_patch() {
+        let log_path = write_test_log(
+            "reviewer-nudge-attempt-context",
+            "verifies remote review nudges preserve previous collected report and patch artifacts\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let report = temp.path().join("security-lifecycle.json");
+        let patch = temp.path().join("security-lifecycle.patch");
+        fs::write(
+            &report,
+            r#"{"summary":"fixed","fixes_applied":[{"path":"src/lib.rs","verification":"tests pass"}],"blocking_issues":[],"warnings":[],"verdict":"pass"}"#,
+        )
+        .expect("write report");
+        fs::write(&patch, "From abc Mon Sep 17 00:00:00 2001\npatch body\n").expect("write patch");
+
+        let report_backup = backup_existing_reviewer_artifact(&report, 1).expect("backup report");
+        let patch_backup = backup_existing_reviewer_artifact(&patch, 1).expect("backup patch");
+        let previous_report = read_text_artifact_excerpt(&report, 1024)
+            .expect("read report excerpt")
+            .expect("report excerpt");
+        let context = format_reviewer_nudge_attempt_context(
+            &report,
+            report_backup.as_deref(),
+            Some(&previous_report),
+            Some(&patch),
+            patch_backup.as_deref(),
+            Some(fs::metadata(&patch).expect("patch metadata").len()),
+        );
+
+        assert!(
+            report_backup.as_ref().is_some_and(|path| path.exists()),
+            "report backup missing; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            patch_backup.as_ref().is_some_and(|path| path.exists()),
+            "patch backup missing; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            context.contains("Previous report content"),
+            "context must carry prior report excerpt; context={context}; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            context.contains("concrete automated verification"),
+            "context must tell the reviewer how to repair weak security verification; context={context}; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            context.contains("Do not replace a real fix report with empty `fixes_applied`"),
+            "context must prevent destructive clean/fail rewrites; context={context}; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn remote_patch_handoff_prompt_requires_exact_security_test_command() {
+        let log_path = write_test_log(
+            "remote-patch-handoff-prompt-security-verification",
+            "verifies remote reviewer prompt asks for exact automated security verification commands\n",
+        );
+        let mut prompt = String::new();
+        append_remote_patch_handoff_instructions(
+            &mut prompt,
+            "abc123",
+            Path::new("target/ah-review/security.patch"),
+        );
+
+        assert!(
+            prompt.contains("fixes_applied[].verification"),
+            "handoff prompt must mention the report field; prompt={prompt}; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            prompt.contains("exact automated regression test")
+                && prompt.contains("concrete `just ...` command"),
+            "handoff prompt must require exact automated test commands; prompt={prompt}; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            prompt.contains("do not replace it with") && prompt.contains("empty patch"),
+            "handoff prompt must warn against erasing a real patch during metadata nudges; prompt={prompt}; {}",
+            log_failure_hint(&log_path)
+        );
     }
 
     #[test]
