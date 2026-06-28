@@ -881,6 +881,10 @@ impl AgentExecutor for CodexAgent {
             || config.output_config.output_format != OutputFormat::Text;
         if needs_exec {
             cmd.arg("exec");
+            // AH-managed sessions curate PATH and tool env before launching
+            // Codex; preserve that environment for Codex tool subprocesses.
+            cmd.arg("-c");
+            cmd.arg("shell_environment_policy.inherit=all");
         }
 
         // Add custom API server if specified, including the legacy environment
@@ -1735,6 +1739,10 @@ mod tests {
         assert!(
             args.iter().any(|arg| arg == "exec"),
             "wrapped Codex argv should preserve exec mode: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "shell_environment_policy.inherit=all"),
+            "non-interactive Codex launches must preserve the AH-managed runtime env for tool commands: {args:?}"
         );
         assert!(
             args.iter().any(|arg| arg == "-"),

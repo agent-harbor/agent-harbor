@@ -477,6 +477,10 @@ fn build_agent_arg_plan(
     if is_codex {
         args.push("exec".to_string());
         args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+        // The enrollment daemon builds a curated runtime env for VM/container
+        // sessions; Codex tool subprocesses must inherit it to see project tools.
+        args.push("-c".to_string());
+        args.push("shell_environment_policy.inherit=all".to_string());
     }
     if is_claude && non_interactive {
         args.push("--print".to_string());
@@ -6290,7 +6294,13 @@ mod tests {
         let plan = build_agent_arg_plan("codex", None, Some("hello"), true);
         assert_eq!(
             plan.args,
-            vec!["exec", "--dangerously-bypass-approvals-and-sandbox", "-"]
+            vec![
+                "exec",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "shell_environment_policy.inherit=all",
+                "-"
+            ]
         );
         assert_eq!(plan.stdin_prompt.as_deref(), Some("hello"));
         assert_eq!(plan.prompt_dir, Some(".codex/agent-harbor-prompts"));
@@ -6304,6 +6314,8 @@ mod tests {
             vec![
                 "exec",
                 "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "shell_environment_policy.inherit=all",
                 "--model",
                 "gpt-5",
                 "-"
