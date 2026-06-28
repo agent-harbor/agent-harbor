@@ -38,6 +38,7 @@ tokio = { version = "1.0", features = [
   "rt-multi-thread",
 ] }
 tracing = { workspace = true }
+uuid = { workspace = true }
 
 [build-dependencies]
 tracing = "0.1"

@@ -527,9 +527,10 @@ impl AgentFsClient {
         let response =
             self.send_request(Request::branch_create(from_snapshot.to_string(), name))?;
         match response {
-            Response::BranchCreate(BranchCreateResponse { branch }) => {
-                Ok(BranchRecord::from_proto(branch))
-            }
+            Response::BranchCreate(BranchCreateResponse {
+                branch,
+                cleanup_token,
+            }) => Ok(BranchRecord::from_proto(branch, cleanup_token)),
             Response::Error(err) => Err(anyhow!(
                 "AgentFS branch_create failed: {}",
                 String::from_utf8_lossy(&err.error)
@@ -552,9 +553,10 @@ impl AgentFsClient {
     pub fn branch_create_blank(&mut self, name: Option<String>) -> Result<BranchRecord> {
         let response = self.send_request(Request::branch_create(String::new(), name))?;
         match response {
-            Response::BranchCreate(BranchCreateResponse { branch }) => {
-                Ok(BranchRecord::from_proto(branch))
-            }
+            Response::BranchCreate(BranchCreateResponse {
+                branch,
+                cleanup_token,
+            }) => Ok(BranchRecord::from_proto(branch, cleanup_token)),
             Response::Error(err) => Err(anyhow!(
                 "AgentFS branch_create_blank failed: {}",
                 String::from_utf8_lossy(&err.error)
@@ -570,9 +572,10 @@ impl AgentFsClient {
     pub fn branch_list(&mut self) -> Result<Vec<BranchRecord>> {
         let response = self.send_request(Request::branch_list())?;
         match response {
-            Response::BranchList(BranchListResponse { branches }) => {
-                Ok(branches.into_iter().map(BranchRecord::from_proto).collect())
-            }
+            Response::BranchList(BranchListResponse { branches }) => Ok(branches
+                .into_iter()
+                .map(|branch| BranchRecord::from_proto(branch, None))
+                .collect()),
             Response::Error(err) => Err(anyhow!(
                 "AgentFS branch_list failed: {}",
                 String::from_utf8_lossy(&err.error)
@@ -724,14 +727,16 @@ pub struct BranchRecord {
     pub id: String,
     pub parent: Option<String>,
     pub name: Option<String>,
+    pub cleanup_token: Option<String>,
 }
 
 impl BranchRecord {
-    fn from_proto(proto: ProtoBranchInfo) -> Self {
+    fn from_proto(proto: ProtoBranchInfo, cleanup_token: Option<Vec<u8>>) -> Self {
         Self {
             id: bytes_to_string(proto.id),
             parent: Some(bytes_to_string(proto.parent)).filter(|s| !s.is_empty()),
             name: proto.name.map(bytes_to_string),
+            cleanup_token: cleanup_token.map(bytes_to_string),
         }
     }
 }

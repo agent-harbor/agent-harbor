@@ -319,6 +319,7 @@ fn test_cli_branch_create_response() {
             name: Some(b"my-branch".to_vec()),
             parent: b"01HXXXXXXXXXXXXXXXXXXXXX".to_vec(),
         },
+        cleanup_token: None,
     });
 
     assert_valid_response(&response);

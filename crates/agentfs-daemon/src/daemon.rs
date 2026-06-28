@@ -546,6 +546,11 @@ struct SessionState {
     branch_id: BranchId,
 }
 
+pub struct BranchCreateOutcome {
+    pub info: ProtoBranchInfo,
+    pub cleanup_token: Vec<u8>,
+}
+
 /// Real AgentFS daemon using the core filesystem
 pub struct AgentFsDaemon {
     core: Arc<Mutex<FsCore>>,
@@ -2269,7 +2274,7 @@ impl AgentFsDaemon {
         &mut self,
         name: Option<String>,
         session_id: &str,
-    ) -> Result<ProtoBranchInfo, String> {
+    ) -> Result<BranchCreateOutcome, String> {
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
 
         let branch_id = self
@@ -2287,11 +2292,14 @@ impl AgentFsDaemon {
             "blank branch created"
         );
 
-        Ok(ProtoBranchInfo {
-            id: branch_id_to_vec(branch_id),
-            name: name_bytes,
-            parent: Vec::new(),
-        })
+        Ok(self.branch_create_outcome(
+            branch_id,
+            ProtoBranchInfo {
+                id: branch_id_to_vec(branch_id),
+                name: name_bytes,
+                parent: Vec::new(),
+            },
+        ))
     }
 
     pub fn handle_branch_create(
@@ -2299,7 +2307,7 @@ impl AgentFsDaemon {
         snapshot_id: SnapshotId,
         name: Option<String>,
         session_id: &str,
-    ) -> Result<ProtoBranchInfo, String> {
+    ) -> Result<BranchCreateOutcome, String> {
         self.handle_branch_create_with_prefix(snapshot_id, name, None, session_id)
     }
 
@@ -2309,7 +2317,7 @@ impl AgentFsDaemon {
         name: Option<String>,
         workspace_prefix: Option<String>,
         session_id: &str,
-    ) -> Result<ProtoBranchInfo, String> {
+    ) -> Result<BranchCreateOutcome, String> {
         self.handle_branch_create_with_policy(snapshot_id, name, workspace_prefix, None, session_id)
     }
 
@@ -2320,7 +2328,7 @@ impl AgentFsDaemon {
         workspace_prefix: Option<String>,
         path_policy: Option<agentfs_core::PathPolicyConfig>,
         session_id: &str,
-    ) -> Result<ProtoBranchInfo, String> {
+    ) -> Result<BranchCreateOutcome, String> {
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
 
         let branch_id = self
@@ -2344,11 +2352,27 @@ impl AgentFsDaemon {
             "branch created"
         );
 
-        Ok(ProtoBranchInfo {
-            id: branch_id_to_vec(branch_id),
-            name: name_bytes,
-            parent: snapshot_id_to_vec(snapshot_id),
-        })
+        Ok(self.branch_create_outcome(
+            branch_id,
+            ProtoBranchInfo {
+                id: branch_id_to_vec(branch_id),
+                name: name_bytes,
+                parent: snapshot_id_to_vec(snapshot_id),
+            },
+        ))
+    }
+
+    fn branch_create_outcome(
+        &mut self,
+        branch_id: BranchId,
+        info: ProtoBranchInfo,
+    ) -> BranchCreateOutcome {
+        let cleanup_token = format!("agentfs-session:{}", uuid::Uuid::new_v4()).into_bytes();
+        self.sessions.insert(cleanup_token.clone(), SessionState { branch_id });
+        BranchCreateOutcome {
+            info,
+            cleanup_token,
+        }
     }
 
     pub fn handle_branch_list(&self) -> Vec<ProtoBranchInfo> {
@@ -2375,12 +2399,9 @@ impl AgentFsDaemon {
     /// close-session, 2026-06-01).
     ///
     /// Drops the session associated with `cleanup_token` and frees
-    /// the branch's storage.  In Stage A, the cleanup_token is the
-    /// branch's `BranchId` encoded as 16 hex characters (see
-    /// `BranchId::Display`); the handler parses the bytes as a
-    /// `BranchId` and calls `FsCore::drop_branch_with_hook` to walk
-    /// the branch's node tree through the per-session cleanup hook
-    /// (no-op in Stage A) and remove the branch entry.
+    /// the branch's storage. The cleanup token is an opaque
+    /// daemon-issued value returned by branch creation, not the
+    /// listable branch id.
     ///
     /// Idempotency: the handler returns `Ok(())` whether or not the
     /// daemon has any state for the token.  This makes teardown
@@ -2392,36 +2413,18 @@ impl AgentFsDaemon {
     /// adding cached-fd eviction is a single closure body change
     /// rather than a refactor of the session-teardown flow.
     pub fn handle_close_session(&mut self, cleanup_token: Vec<u8>) -> Result<(), String> {
-        // Decode the cleanup_token.  Garbage tokens (non-UTF-8 or not
-        // a 16-hex-char BranchId) are treated as unknown sessions —
-        // success-with-noop — for idempotency.  A real ABI break
-        // would surface elsewhere; we deliberately don't gatekeep
-        // close_session on token format.
-        let branch_id = match std::str::from_utf8(&cleanup_token)
-            .ok()
-            .and_then(|s| BranchId::from_str(s).ok())
-        {
-            Some(id) => id,
+        let branch_id = match self.sessions.remove(&cleanup_token) {
+            Some(session) => session.branch_id,
             None => {
                 debug!(
                     component = COMPONENT,
                     operation = "close_session",
                     token_len = cleanup_token.len(),
-                    "cleanup_token does not parse as BranchId; treating as unknown (idempotent success)"
+                    "cleanup_token is unknown; treating as idempotent success"
                 );
-                // Drop any session entry that happens to be keyed by
-                // this token (shouldn't exist, but stay defensive).
-                self.sessions.remove(&cleanup_token);
                 return Ok(());
             }
         };
-
-        // Stage A: synthesize the session entry on-the-fly if it
-        // wasn't registered (e.g., the daemon was restarted between
-        // branch_create and close_session).  Milestone 2's fd_open
-        // path will pre-populate this map so cached fds can be
-        // looked up by branch id during the per-node hook.
-        self.sessions.entry(cleanup_token.clone()).or_insert(SessionState { branch_id });
 
         // Per-session cleanup hook — walks the branch's node tree
         // through `drop_branch_with_hook`'s closure.  Stage A's hook
@@ -2430,10 +2433,6 @@ impl AgentFsDaemon {
         // the EBUSY-on-umount that future cached-fd work would
         // otherwise produce.
         self.evict_session_resources(branch_id)?;
-
-        // Cleanup hook ran, branch is gone — remove the session
-        // entry.
-        self.sessions.remove(&cleanup_token);
 
         debug!(
             component = COMPONENT,
@@ -4645,7 +4644,10 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
 
                                 match result {
                                     Ok(branch_info) => {
-                                        let response = Response::branch_create(branch_info);
+                                        let response = Response::branch_create_with_cleanup_token(
+                                            branch_info.info,
+                                            branch_info.cleanup_token,
+                                        );
                                         send_response(&mut stream, &response);
                                     }
                                     Err(err) => {

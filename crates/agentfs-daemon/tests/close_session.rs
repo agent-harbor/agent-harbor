@@ -9,12 +9,13 @@
 //!   2. Connect a client.
 //!   3. Create a blank branch — the simulated "session begin".
 //!   4. Verify the branch appears in `branch_list`.
-//!   5. Call `close_session(branch_id_as_token)` — the simulated
-//!      "session end".
-//!   6. Verify the branch no longer appears in `branch_list`.
-//!   7. Call `close_session` AGAIN with the same token; verify the
+//!   5. Verify a public branch id learned from branch_list is not a valid
+//!      close_session capability.
+//!   6. Call `close_session(cleanup_token)` — the simulated "session end".
+//!   7. Verify the branch no longer appears in `branch_list`.
+//!   8. Call `close_session` AGAIN with the same token; verify the
 //!      handler is idempotent (returns success).
-//!   8. Call `close_session` with an unknown / garbage token; verify
+//!   9. Call `close_session` with an unknown / garbage token; verify
 //!      the handler is idempotent there too.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -79,6 +80,10 @@ fn close_session_drops_branch_and_is_idempotent() {
         .branch_create_blank(Some("close-session-regression".to_string()))
         .expect("branch_create_blank failed");
     let branch_id = branch.id.clone();
+    let cleanup_token = branch
+        .cleanup_token
+        .clone()
+        .expect("branch_create_blank should return a cleanup token");
     let _ = writeln!(io::stdout(), "close_session: created branch {}", branch_id);
 
     // Confirm the branch is visible to branch_list before
@@ -91,8 +96,23 @@ fn close_session_drops_branch_and_is_idempotent() {
         branches_before.iter().map(|b| &b.id).collect::<Vec<_>>(),
     );
 
-    // First close_session: should succeed and drop the branch.
-    client.close_session(&branch_id).expect("close_session (first call) failed");
+    // A public branch id is observable through branch_list, so it must not act as
+    // a close_session capability. This used to drop the victim branch.
+    client
+        .close_session(&branch_id)
+        .expect("close_session with public branch id must be idempotent");
+    let branches_after_public_id =
+        client.branch_list().expect("branch_list failed after public-id close attempt");
+    assert!(
+        branches_after_public_id.iter().any(|b| b.id == branch_id),
+        "public branch id must not close branch {}; got {:?}",
+        branch_id,
+        branches_after_public_id.iter().map(|b| &b.id).collect::<Vec<_>>(),
+    );
+
+    // First close_session with the private cleanup token: should succeed and
+    // drop the branch.
+    client.close_session(&cleanup_token).expect("close_session (first call) failed");
     let _ = writeln!(io::stdout(), "close_session: first close succeeded");
 
     // The branch must be gone after close_session.  This is what
@@ -112,7 +132,7 @@ fn close_session_drops_branch_and_is_idempotent() {
     // is the contract the launcher depends on for partial-failure
     // retries).
     client
-        .close_session(&branch_id)
+        .close_session(&cleanup_token)
         .expect("close_session (second call, same token) must be idempotent");
     let _ = writeln!(
         io::stdout(),
@@ -121,10 +141,7 @@ fn close_session_drops_branch_and_is_idempotent() {
 
     // Close-session with a totally unknown token must succeed too
     // (idempotent across the "daemon never saw this session" case —
-    // happens after a daemon restart).  The token below is a valid
-    // 16-hex-char string that will parse as BranchId(0xdeadbeefdeadbeef);
-    // the branch doesn't exist, so the handler should fall through to
-    // success.
+    // happens after a daemon restart).
     client
         .close_session("deadbeefdeadbeef")
         .expect("close_session (unknown token, parseable) must be idempotent");

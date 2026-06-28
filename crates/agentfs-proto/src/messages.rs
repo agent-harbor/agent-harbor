@@ -164,11 +164,9 @@ pub enum Request {
     ///
     /// Wire format: `(Vec<u8> version, CloseSessionRequest)`.  The
     /// `cleanup_token` field of `CloseSessionRequest` is the daemon-
-    /// recognized opaque session identifier.  In Stage A the
-    /// cleanup_token is the branch's `BranchId` encoded as its
-    /// 16-character hex representation (see
-    /// `BranchId::Display`/`FromStr`) — the daemon uses it to drop
-    /// the per-session branch via `FsCore::branch_delete(.., true)`.
+    /// recognized opaque session identifier returned by branch
+    /// creation. The daemon uses it to drop the per-session branch
+    /// via `FsCore::branch_delete(.., true)`.
     ///
     /// Idempotency: the handler returns success whether or not the
     /// daemon has any state for the provided token.  This makes the
@@ -506,6 +504,11 @@ pub struct BranchCreateRequest {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct BranchCreateResponse {
     pub branch: BranchInfo,
+    /// Daemon-issued opaque cleanup token for the created branch session.
+    ///
+    /// Branch ids are listable, so they must not double as teardown
+    /// capabilities.
+    pub cleanup_token: Option<Vec<u8>>,
 }
 
 /// Branch information
@@ -576,10 +579,9 @@ pub struct BranchDeleteResponse {
 /// Sent by the sandbox launcher to drop a session's daemon-side
 /// resources before the workspace is unmounted.  The
 /// `cleanup_token` is the daemon-recognized opaque session
-/// identifier.  In Stage A it is the session's `BranchId` encoded
-/// as its 16-character hex string (see `BranchId::Display`/
-/// `FromStr`); the daemon parses the bytes as a `BranchId` and
-/// drops the branch via `FsCore::branch_delete(.., force = true)`.
+/// identifier returned by branch creation; the daemon maps it to the
+/// session branch and drops that branch via
+/// `FsCore::branch_delete(.., force = true)`.
 ///
 /// The handler is idempotent: an unknown token (no current branch
 /// matches the parsed id, or the bytes don't parse as a `BranchId`
@@ -588,11 +590,7 @@ pub struct BranchDeleteResponse {
 /// side.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct CloseSessionRequest {
-    /// Daemon-recognized session identifier.  Stage A: the bytes
-    /// of `BranchId::to_string()` (16 hex characters).  Future
-    /// milestones may use a daemon-issued opaque token instead;
-    /// the doc-comment on `Request::CloseSession` is the source of
-    /// truth for the current encoding.
+    /// Daemon-recognized opaque session identifier.
     pub cleanup_token: Vec<u8>,
 }
 
@@ -2093,11 +2091,9 @@ impl Request {
     /// close-session, 2026-06-01).
     ///
     /// The `cleanup_token` is the daemon-recognized opaque session
-    /// identifier.  In Stage A it MUST be the session's branch ID
-    /// encoded as 16 hex characters (see `BranchId::Display`); the
-    /// daemon parses the bytes as a `BranchId` and drops the
-    /// branch.  The handler is idempotent — see the wire-format
-    /// documentation on `Request::CloseSession`.
+    /// identifier returned by branch creation. The handler is
+    /// idempotent — see the wire-format documentation on
+    /// `Request::CloseSession`.
     pub fn close_session(cleanup_token: String) -> Self {
         Self::CloseSession((
             b"1".to_vec(),
@@ -2740,7 +2736,17 @@ impl Response {
     }
 
     pub fn branch_create(branch: BranchInfo) -> Self {
-        Self::BranchCreate(BranchCreateResponse { branch })
+        Self::BranchCreate(BranchCreateResponse {
+            branch,
+            cleanup_token: None,
+        })
+    }
+
+    pub fn branch_create_with_cleanup_token(branch: BranchInfo, cleanup_token: Vec<u8>) -> Self {
+        Self::BranchCreate(BranchCreateResponse {
+            branch,
+            cleanup_token: Some(cleanup_token),
+        })
     }
 
     pub fn branch_list(branches: Vec<BranchInfo>) -> Self {
