@@ -19,7 +19,7 @@ use ah_core::{
     AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionFileContent, SessionMetadata, ToolResult,
 };
-use ah_recorder::{AhrEvent, AhrReader};
+use ah_recorder::{AhrEvent, AhrReader, Record};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -105,6 +105,9 @@ pub struct SessionFileInspectAhrArgs {
     /// Print every decoded AHR event as JSONL.
     #[arg(long)]
     pub events: bool,
+    /// Print every raw AHR record as metadata-only JSONL.
+    #[arg(long = "raw-records", conflicts_with = "events")]
+    pub raw_records: bool,
     /// Maximum number of events to print with --events.
     #[arg(long)]
     pub limit: Option<usize>,
@@ -178,14 +181,81 @@ enum AhrEventJson {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AhrRawRecordJson {
+    Data {
+        index: usize,
+        timestamp_ns: u64,
+        byte_offset: u64,
+        byte_len: usize,
+    },
+    Resize {
+        index: usize,
+        timestamp_ns: u64,
+        cols: u16,
+        rows: u16,
+    },
+    Input {
+        index: usize,
+        timestamp_ns: u64,
+        byte_len: usize,
+    },
+    Mark {
+        index: usize,
+        timestamp_ns: u64,
+        code: u32,
+        value: u32,
+    },
+    Snapshot {
+        index: usize,
+        timestamp_ns: u64,
+        snapshot_id: u64,
+        anchor_byte: u64,
+        expected_event_index: Option<u32>,
+        observed_event_index: u32,
+        label: Option<String>,
+    },
+    AgentEvent {
+        index: usize,
+        timestamp_ns: u64,
+        event_idx: u32,
+        event_kind_tag: u8,
+        payload_bytes: usize,
+    },
+    SnapshotManifest {
+        index: usize,
+        timestamp_ns: u64,
+        json_bytes: usize,
+    },
+    SnapshotBlob {
+        index: usize,
+        timestamp_ns: u64,
+        algorithm: String,
+        hash: String,
+        compressed: bool,
+        compressed_size: u64,
+        uncompressed_size: u64,
+    },
+    SnapshotIndex {
+        index: usize,
+        timestamp_ns: u64,
+        entries: usize,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct AhrSummary {
     path: PathBuf,
     event_count: usize,
+    raw_record_count: usize,
     data_events: usize,
     resize_events: usize,
     snapshot_events: usize,
     agent_events: usize,
     total_data_bytes: usize,
+    raw_data_bytes: usize,
+    raw_input_bytes: usize,
+    raw_record_type_counts: BTreeMap<String, usize>,
     first_timestamp_ns: Option<u64>,
     last_timestamp_ns: Option<u64>,
 }
@@ -313,8 +383,20 @@ impl SessionFileConvertArgs {
 
 impl SessionFileInspectAhrArgs {
     async fn run(self, json: bool) -> Result<()> {
-        let events = read_ahr_events(&self.path)?;
-        if self.events {
+        if self.raw_records {
+            let records = read_ahr_records(&self.path)?;
+            let iter = records.iter().enumerate().take(self.limit.unwrap_or(usize::MAX));
+            if json {
+                let values = iter.map(ahr_raw_record_json).collect::<Vec<_>>();
+                print_json(&values)
+            } else {
+                for value in iter.map(ahr_raw_record_json) {
+                    write_stdout_line(serde_json::to_string(&value)?)?;
+                }
+                Ok(())
+            }
+        } else if self.events {
+            let events = read_ahr_events(&self.path)?;
             let iter = events.iter().enumerate().take(self.limit.unwrap_or(usize::MAX));
             if json {
                 let values = iter.map(ahr_event_json).collect::<Vec<_>>();
@@ -326,7 +408,9 @@ impl SessionFileInspectAhrArgs {
                 Ok(())
             }
         } else {
-            let summary = summarize_ahr_events(&self.path, &events);
+            let events = read_ahr_events(&self.path)?;
+            let records = read_ahr_records(&self.path)?;
+            let summary = summarize_ahr_file(&self.path, &events, &records);
             if json {
                 print_json(&summary)
             } else {
@@ -374,6 +458,19 @@ pub async fn export_ahr_to_native_session_file(
         .unwrap_or_else(|| default_ahr_export_output_filename(input, target_agent));
     let events = read_ahr_events(input)?;
     let timeline = ahr_events_to_timeline(input, target_agent.to_agent_type(), &events)?;
+    if timeline.is_empty() {
+        let raw_record_count = read_ahr_records(input)?.len();
+        if raw_record_count > 0 {
+            bail!(
+                "{} contains {} raw AHR records but no native-agent timeline events; inspect it with `ah session-file inspect-ahr {}` or `ah session-file inspect-ahr --raw-records {}` instead of exporting it as a {} session file",
+                input.display(),
+                raw_record_count,
+                input.display(),
+                input.display(),
+                target_agent.as_str()
+            );
+        }
+    }
     let writer = writer_for_agent(target_agent, None);
     let content = writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
     write_session_content(&output, &content, false)?;
@@ -920,6 +1017,15 @@ fn read_ahr_events(path: &Path) -> Result<Vec<AhrEvent>> {
         .with_context(|| format!("failed to read AHR recording {}", path.display()))
 }
 
+fn read_ahr_records(path: &Path) -> Result<Vec<Record>> {
+    reject_json_recording_file(path)?;
+    let mut reader = AhrReader::new(path)
+        .with_context(|| format!("failed to open AHR recording {}", path.display()))?;
+    reader
+        .read_all_records()
+        .with_context(|| format!("failed to read raw AHR records from {}", path.display()))
+}
+
 fn reject_json_recording_file(path: &Path) -> Result<()> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -975,18 +1081,116 @@ fn ahr_event_json((index, event): (usize, &AhrEvent)) -> AhrEventJson {
     }
 }
 
-fn summarize_ahr_events(path: &Path, events: &[AhrEvent]) -> AhrSummary {
+fn ahr_raw_record_json((index, record): (usize, &Record)) -> AhrRawRecordJson {
+    match record {
+        Record::Data(record) => AhrRawRecordJson::Data {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            byte_offset: record.start_byte_off,
+            byte_len: record.bytes.len(),
+        },
+        Record::Resize(record) => AhrRawRecordJson::Resize {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            cols: record.cols,
+            rows: record.rows,
+        },
+        Record::Input(record) => AhrRawRecordJson::Input {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            byte_len: record.bytes.len(),
+        },
+        Record::Mark(record) => AhrRawRecordJson::Mark {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            code: record.code,
+            value: record.val,
+        },
+        Record::Snapshot(record) => AhrRawRecordJson::Snapshot {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            snapshot_id: record.snapshot_id,
+            anchor_byte: record.anchor_byte,
+            expected_event_index: record.expected_event_index(),
+            observed_event_index: record.observed_event_idx,
+            label: (!record.label.is_empty()).then(|| record.label.clone()),
+        },
+        Record::AgentEvent(record) => AhrRawRecordJson::AgentEvent {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            event_idx: record.event_idx,
+            event_kind_tag: record.event_kind_tag,
+            payload_bytes: record.payload.len(),
+        },
+        Record::SnapshotManifest(record) => AhrRawRecordJson::SnapshotManifest {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            json_bytes: record.json.len(),
+        },
+        Record::SnapshotBlob(record) => AhrRawRecordJson::SnapshotBlob {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            algorithm: record.algorithm.clone(),
+            hash: record.hash.clone(),
+            compressed: record.compressed,
+            compressed_size: record.compressed_size,
+            uncompressed_size: record.uncompressed_size,
+        },
+        Record::SnapshotIndex(record) => AhrRawRecordJson::SnapshotIndex {
+            index,
+            timestamp_ns: record.header.ts_ns,
+            entries: record.entries.len(),
+        },
+    }
+}
+
+fn ahr_raw_record_type(record: &Record) -> &'static str {
+    match record {
+        Record::Data(_) => "data",
+        Record::Resize(_) => "resize",
+        Record::Input(_) => "input",
+        Record::Mark(_) => "mark",
+        Record::Snapshot(_) => "snapshot",
+        Record::AgentEvent(_) => "agent_event",
+        Record::SnapshotManifest(_) => "snapshot_manifest",
+        Record::SnapshotBlob(_) => "snapshot_blob",
+        Record::SnapshotIndex(_) => "snapshot_index",
+    }
+}
+
+fn summarize_ahr_file(path: &Path, events: &[AhrEvent], records: &[Record]) -> AhrSummary {
     let mut summary = AhrSummary {
         path: path.to_path_buf(),
         event_count: events.len(),
+        raw_record_count: records.len(),
         data_events: 0,
         resize_events: 0,
         snapshot_events: 0,
         agent_events: 0,
         total_data_bytes: 0,
+        raw_data_bytes: 0,
+        raw_input_bytes: 0,
+        raw_record_type_counts: BTreeMap::new(),
         first_timestamp_ns: None,
         last_timestamp_ns: None,
     };
+    for record in records {
+        *summary
+            .raw_record_type_counts
+            .entry(ahr_raw_record_type(record).to_string())
+            .or_insert(0) += 1;
+        match record {
+            Record::Data(record) => summary.raw_data_bytes += record.bytes.len(),
+            Record::Input(record) => summary.raw_input_bytes += record.bytes.len(),
+            Record::Resize(_)
+            | Record::Mark(_)
+            | Record::Snapshot(_)
+            | Record::AgentEvent(_)
+            | Record::SnapshotManifest(_)
+            | Record::SnapshotBlob(_)
+            | Record::SnapshotIndex(_) => {}
+        }
+    }
     for event in events {
         let ts = match event {
             AhrEvent::Data { ts_ns, data, .. } => {
@@ -1015,15 +1219,18 @@ fn summarize_ahr_events(path: &Path, events: &[AhrEvent]) -> AhrSummary {
 }
 
 fn format_ahr_summary(summary: &AhrSummary) -> String {
-    format!(
-        "Path:         {}\nEvents:       {}\nData:         {} ({} bytes)\nResize:       {}\nSnapshots:    {}\nAgent events: {}\nFirst ts ns:  {}\nLast ts ns:   {}\n",
+    let mut out = format!(
+        "Path:         {}\nEvents:       {}\nRaw records:  {}\nData:         {} ({} bytes)\nResize:       {}\nSnapshots:    {}\nAgent events: {}\nRaw data:     {} bytes\nRaw input:    {} bytes\nFirst ts ns:  {}\nLast ts ns:   {}\n",
         summary.path.display(),
         summary.event_count,
+        summary.raw_record_count,
         summary.data_events,
         summary.total_data_bytes,
         summary.resize_events,
         summary.snapshot_events,
         summary.agent_events,
+        summary.raw_data_bytes,
+        summary.raw_input_bytes,
         summary
             .first_timestamp_ns
             .map(|ts| ts.to_string())
@@ -1032,7 +1239,14 @@ fn format_ahr_summary(summary: &AhrSummary) -> String {
             .last_timestamp_ns
             .map(|ts| ts.to_string())
             .unwrap_or_else(|| "-".to_string()),
-    )
+    );
+    if !summary.raw_record_type_counts.is_empty() {
+        out.push_str("Raw record types:\n");
+        for (record_type, count) in &summary.raw_record_type_counts {
+            out.push_str(&format!("  {record_type}: {count}\n"));
+        }
+    }
+    out
 }
 
 impl SessionFileAgent {
@@ -1092,7 +1306,7 @@ mod tests {
     use ah_core::{ObservedEventKind, ToolResult};
     use ah_recorder::format::{
         EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
-        Record,
+        RecData, RecInput, RecMark, Record,
     };
     use ah_recorder::{AhrWriter, WriterConfig};
     use tempfile::TempDir;
@@ -1245,11 +1459,64 @@ mod tests {
         std::fs::write(&ahr, []).expect("empty ahr");
 
         let events = read_ahr_events(&ahr).expect("read empty ahr");
-        let summary = summarize_ahr_events(&ahr, &events);
+        let records = read_ahr_records(&ahr).expect("read empty raw records");
+        let summary = summarize_ahr_file(&ahr, &events, &records);
 
         assert_eq!(summary.event_count, 0);
+        assert_eq!(summary.raw_record_count, 0);
         assert_eq!(summary.total_data_bytes, 0);
         assert_eq!(summary.first_timestamp_ns, None);
+    }
+
+    #[test]
+    fn summarizes_raw_ahr_records_that_do_not_decode_to_events() {
+        let temp = TempDir::new().expect("temp dir");
+        let ahr = temp.path().join("raw-only/events.ahr");
+        let mut writer = AhrWriter::create(&ahr, WriterConfig::default()).expect("create AHR");
+        writer
+            .append_record_sync(Record::Input(RecInput::new(10, b"secret".to_vec())))
+            .expect("append input");
+        writer
+            .append_record_sync(Record::Mark(RecMark::new(20, 7, 8)))
+            .expect("append mark");
+        drop(writer);
+
+        let events = read_ahr_events(&ahr).expect("read events");
+        let records = read_ahr_records(&ahr).expect("read raw records");
+        let summary = summarize_ahr_file(&ahr, &events, &records);
+
+        assert_eq!(
+            summary.event_count, 0,
+            "raw input/mark records are intentionally not decoded as timeline events"
+        );
+        assert_eq!(summary.raw_record_count, 2);
+        assert_eq!(summary.raw_input_bytes, 6);
+        assert_eq!(summary.raw_record_type_counts.get("input"), Some(&1));
+        assert_eq!(summary.raw_record_type_counts.get("mark"), Some(&1));
+    }
+
+    #[test]
+    fn raw_record_json_omits_input_and_output_payloads() {
+        let input_record = Record::Input(RecInput::new(10, b"typed-secret".to_vec()));
+        let data_record = Record::Data(RecData::new(20, 5, b"terminal output".to_vec()));
+
+        let input_json = serde_json::to_value(ahr_raw_record_json((0, &input_record)))
+            .expect("serialize input record");
+        let data_json = serde_json::to_value(ahr_raw_record_json((1, &data_record)))
+            .expect("serialize data record");
+
+        assert_eq!(input_json["type"], "input");
+        assert_eq!(input_json["byte_len"], "typed-secret".len());
+        assert!(
+            !input_json.to_string().contains("typed-secret"),
+            "raw input bytes must not be emitted by the metadata view"
+        );
+        assert_eq!(data_json["type"], "data");
+        assert_eq!(data_json["byte_len"], "terminal output".len());
+        assert!(
+            !data_json.to_string().contains("terminal output"),
+            "raw PTY output bytes must not be emitted by the metadata view"
+        );
     }
 
     #[test]
@@ -1337,5 +1604,35 @@ mod tests {
         assert!(output_text.contains("Checking credential handling."));
         assert!(output_text.contains("rg token"));
         assert!(output_text.contains("token.rs"));
+    }
+
+    #[tokio::test]
+    async fn export_rejects_raw_ahr_without_native_timeline_events() {
+        let temp = TempDir::new().expect("temp dir");
+        let ahr = temp.path().join("recordings/raw-only/events.ahr");
+        let mut writer = AhrWriter::create(&ahr, WriterConfig::default()).expect("create AHR");
+        writer
+            .append_record_sync(Record::Input(RecInput::new(10, b"typed command".to_vec())))
+            .expect("append raw input");
+        drop(writer);
+
+        let output = temp.path().join("exported.rollout.jsonl");
+        let err = export_ahr_to_native_session_file(&ahr, "codex", Some(&output))
+            .await
+            .expect_err("raw-only AHR must not silently export as an empty native session");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("contains 1 raw AHR records but no native-agent timeline events"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("ah session-file inspect-ahr --raw-records"),
+            "error should point at raw record inspection: {message}"
+        );
+        assert!(
+            !output.exists(),
+            "failed export must not create a misleading native session file"
+        );
     }
 }
