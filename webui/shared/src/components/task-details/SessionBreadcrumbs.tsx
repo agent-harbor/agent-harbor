@@ -183,14 +183,14 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
               {/* Last: current session with SessionGraph dropdown */}
               <Show when={isLast() && !isEllipsis()}>
-                <div class="relative">
+                <div class="relative min-w-0">
                   <button
                     onClick={e => {
                       e.stopPropagation();
                       setIsDropdownOpen(!isDropdownOpen());
                     }}
                     class={`
-                      flex items-center gap-1 px-1.5 py-1 rounded text-xs transition-colors
+                      flex min-w-0 max-w-[150px] items-center gap-1 px-1.5 py-1 rounded text-xs transition-colors
                       ${session.isActive ? 'text-cyan-300 font-medium' : 'text-secondary'}
                       hover:bg-surface-hover cursor-pointer
                     `}
@@ -199,7 +199,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                     aria-haspopup="true"
                     data-testid={`breadcrumb-dropdown-${session.id}`}
                   >
-                    <span class="truncate max-w-[150px]">{session.name}</span>
+                    <span class="min-w-0 flex-1 truncate">{session.name}</span>
 
                     <Show when={session.compactionSegment}>
                       <span class="text-[9px] text-muted font-normal">

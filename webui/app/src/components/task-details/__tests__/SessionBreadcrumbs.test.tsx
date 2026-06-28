@@ -77,6 +77,30 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(session2).toBeTruthy();
       expect(session2.textContent).toContain('Implementation');
     });
+
+    it('constrains the current session dropdown inside compact task toolbars', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="agent-harbor"
+          sessionPath={[
+            {
+              id: 'vm-session-ah-agent-long-id',
+              name: 'ah review security-lifecycle reviewer',
+              isActive: true,
+            },
+          ]}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+
+      const dropdown = screen.getByTestId('breadcrumb-dropdown-vm-session-ah-agent-long-id');
+      expect(dropdown.className).toContain('min-w-0');
+      expect(dropdown.className).toContain('max-w-[150px]');
+      const label = dropdown.querySelector('span');
+      expect(label?.className).toContain('flex-1');
+      expect(label?.className).toContain('truncate');
+    });
   });
 
   describe('Workspace Navigation', () => {
