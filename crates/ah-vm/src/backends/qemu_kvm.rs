@@ -414,6 +414,7 @@ impl QemuKvmOrchestrator {
     /// Returns [`VmError::NotFound`] if the VM directory or config file
     /// does not exist.
     fn load_vm_config(&self, vm_id: &str) -> Result<QemuVmConfig, VmError> {
+        validate_qemu_vm_id(vm_id)?;
         let config_path = self.vm_config_path(vm_id);
         if !config_path.exists() {
             return Err(VmError::NotFound(vm_id.to_owned()));
@@ -1413,6 +1414,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
     }
 
     fn collect_diagnostics(&self, vm: &VmId, dest_dir: &Path) -> Result<Option<PathBuf>, VmError> {
+        validate_qemu_vm_id(vm)?;
         let vm_dir = self.vm_dir(vm);
         if !vm_dir.is_dir() {
             return Ok(None);
@@ -2201,6 +2203,23 @@ fn sanitize_diagnostics_component(value: &str) -> String {
     }
 }
 
+fn validate_qemu_vm_id(vm_id: &str) -> Result<(), VmError> {
+    let valid = !vm_id.is_empty()
+        && vm_id != "."
+        && vm_id != ".."
+        && vm_id != "images"
+        && vm_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.');
+    if valid {
+        Ok(())
+    } else {
+        Err(VmError::OperationFailed(format!(
+            "QEMU VM id '{vm_id}' must match [A-Za-z0-9._-] and must not be '.', '..', or 'images'"
+        )))
+    }
+}
+
 /// Check whether a process with the given PID is alive.
 ///
 /// Uses `kill -0` which checks for the existence of a process without
@@ -2718,7 +2737,7 @@ mod tests {
             qemu_binary: "qemu-system-x86_64".to_owned(),
             host_arch: "x86_64".to_owned(),
         };
-        let vm_id = "vm/with unsafe component";
+        let vm_id = "vm.with-safe_component";
         let vm_dir = orch.vm_dir(vm_id);
         fs::create_dir_all(&vm_dir).expect("create fake VM dir");
         fs::write(vm_dir.join(VM_CONFIG_FILENAME), b"{\"id\":\"vm\"}").expect("write vm config");
@@ -2735,7 +2754,7 @@ mod tests {
 
         assert_eq!(
             copied.file_name().and_then(|name| name.to_str()),
-            Some("vm-with-unsafe-component")
+            Some("vm.with-safe_component")
         );
         assert_eq!(
             fs::read(copied.join("serial.log")).expect("read copied serial log"),
@@ -2755,6 +2774,54 @@ mod tests {
             !copied.join(CLOUD_INIT_ISO_FILENAME).exists(),
             "NoCloud ISO can embed user-data and must stay out of diagnostics"
         );
+    }
+
+    #[test]
+    fn qemu_rejects_path_traversal_vm_ids_before_filesystem_ops() {
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let base_dir = temp.path().join("store");
+        let escaped_vm_dir = temp.path().join("escaped-vm");
+        fs::create_dir_all(&escaped_vm_dir).expect("create escaped vm dir");
+        fs::create_dir_all(&base_dir).expect("create qemu base dir");
+        fs::write(
+            escaped_vm_dir.join(VM_CONFIG_FILENAME),
+            r#"{
+  "id": "escaped-vm",
+  "name": "escaped-vm",
+  "base_image": "/images/base.qcow2",
+  "cpus": 2,
+  "memory_mb": 2048,
+  "disk_gb": 20,
+  "ssh_port": null,
+  "ssh_user": "ah",
+  "has_cloud_init": true,
+  "arch": "x86_64",
+  "mounts": []
+}"#,
+        )
+        .expect("write escaped vm config");
+        let orch = QemuKvmOrchestrator {
+            base_dir,
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+
+        for forged_id in [
+            "../escaped-vm",
+            escaped_vm_dir.to_str().expect("utf8 temp path"),
+        ] {
+            let err = orch
+                .delete_vm(&forged_id.to_owned(), true)
+                .expect_err("forged VM id must be rejected before directory removal");
+            assert!(
+                err.to_string().contains("QEMU VM id"),
+                "unexpected error for forged id {forged_id}: {err}"
+            );
+            assert!(
+                escaped_vm_dir.exists(),
+                "delete_vm must not remove directories outside the QEMU base dir"
+            );
+        }
     }
 
     #[test]
