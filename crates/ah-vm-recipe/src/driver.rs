@@ -346,12 +346,17 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             &self.arch,
             recipe.base.flavor,
         );
-        let working_vm_name = format!(
-            "{}-{}-build-{}",
-            final_image_name,
-            sanitize_name_component(&tag),
-            chrono_like_timestamp(),
-        );
+        let timestamp = chrono_like_timestamp();
+        let working_vm_name = if recipe.recipe.output_image_pattern.contains("{tag}") {
+            format!("{final_image_name}-build-{timestamp}")
+        } else {
+            format!(
+                "{}-{}-build-{}",
+                final_image_name,
+                sanitize_name_component(&tag),
+                timestamp,
+            )
+        };
 
         // Build the per-stage share specification by taking the union of
         // every `[[stage.share]]` (Lima requirement; harmless for Tart).
@@ -1680,10 +1685,12 @@ tags = ["latest"]
         let args_file = root.join("watchdog-args.txt");
 
         let mock = Arc::new(MockOrchestrator::new());
+        let cache_dir = tempfile::tempdir().unwrap();
         let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
             mock.clone(),
             tempfile::tempdir().unwrap().path().to_path_buf(),
-        );
+        )
+        .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
         let recipe = Recipe::from_str(TWO_STAGE_RECIPE).unwrap();
         let outcome = driver
             .build(
@@ -2554,6 +2561,79 @@ tags = ["latest"]
         assert!(
             create_names[1].contains("-startingpoint-abc123-deadbeef-build-"),
             "starting-point build name should include sanitized tag: {create_names:?}"
+        );
+    }
+
+    #[test]
+    fn vm_working_name_does_not_duplicate_tag_when_output_pattern_already_contains_tag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}-{tag}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .unwrap();
+        let tag = "startingpoint-abc123-deadbeef";
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+
+        let outcome = driver
+            .build(
+                &recipe,
+                b"recipe-with-tag",
+                root.to_path_buf(),
+                BuildOptions {
+                    tag_override: Some(tag.to_string()),
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )
+            .expect("build starting point");
+        assert!(!outcome.cache_hit);
+
+        let create_names: Vec<String> = mock
+            .inner
+            .calls_for("create_vm")
+            .into_iter()
+            .filter_map(|call| {
+                call.args
+                    .into_iter()
+                    .find_map(|arg| arg.strip_prefix("name=").map(str::to_string))
+            })
+            .collect();
+        assert_eq!(create_names.len(), 1, "expected one VM build");
+        assert_eq!(
+            create_names[0].matches(tag).count(),
+            1,
+            "temporary VM name must not duplicate a tag already rendered by output_image_pattern: {create_names:?}"
+        );
+        assert!(
+            create_names[0].contains(&format!("{tag}-build-")),
+            "temporary VM name should keep the tag before the build suffix: {create_names:?}"
         );
     }
 }
