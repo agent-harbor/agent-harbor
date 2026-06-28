@@ -1605,14 +1605,14 @@ impl AgentStartArgs {
     ) -> anyhow::Result<Vec<AgentCredentialFile>> {
         let relative = Self::agent_home_credential_relative_path(agent);
         let path = config.home_dir.join(&relative);
-        if let Some(file) = Self::remote_credential_file_from_path(&relative, &path).await? {
+        if let Some(file) = Self::remote_credential_file_from_path(agent, &relative, &path).await? {
             return Ok(vec![file]);
         }
 
         if config.copy_credentials {
             for candidate in Self::external_host_credential_candidate_paths(agent) {
                 if let Some(file) =
-                    Self::remote_credential_file_from_path(&relative, &candidate).await?
+                    Self::remote_credential_file_from_path(agent, &relative, &candidate).await?
                 {
                     return Ok(vec![file]);
                 }
@@ -1623,6 +1623,7 @@ impl AgentStartArgs {
     }
 
     async fn remote_credential_file_from_path(
+        agent: AgentSoftware,
         relative: &Path,
         path: &Path,
     ) -> anyhow::Result<Option<AgentCredentialFile>> {
@@ -1652,10 +1653,150 @@ impl AgentStartArgs {
                 path.display()
             )
         })?;
+        if !Self::remote_credential_file_is_usable(agent, path, &contents)? {
+            return Ok(None);
+        }
         Ok(Some(AgentCredentialFile {
             relative_path: Self::wire_relative_path(relative),
             contents_utf8: contents,
         }))
+    }
+
+    fn remote_credential_file_is_usable(
+        agent: AgentSoftware,
+        path: &Path,
+        contents: &str,
+    ) -> anyhow::Result<bool> {
+        if agent != AgentSoftware::Claude {
+            return Ok(true);
+        }
+
+        let credentials: serde_json::Value = serde_json::from_str(contents).with_context(|| {
+            format!(
+                "Claude credential file '{}' exists but does not contain valid JSON",
+                path.display()
+            )
+        })?;
+
+        Ok(Self::claude_remote_credentials_are_usable(
+            &credentials,
+            path,
+        ))
+    }
+
+    fn claude_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
+        if Self::json_string_at(credentials, &["api_key"])
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+            .or_else(|| Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["primaryApiKey"]))
+            .is_some()
+        {
+            return true;
+        }
+
+        let Some(access_token) =
+            Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"])
+        else {
+            tracing::warn!(
+                path = %path.display(),
+                "Skipping Claude credential file for remote executor because it has no supported auth material"
+            );
+            return false;
+        };
+
+        let has_refresh_token =
+            Self::json_string_at(credentials, &["claudeAiOauth", "refreshToken"]).is_some();
+        let Some(expires_at) =
+            Self::json_timestamp_at(credentials, &["claudeAiOauth", "expiresAt"])
+                .or_else(|| Self::json_timestamp_at(credentials, &["claudeAiOauth", "expires_at"]))
+        else {
+            return true;
+        };
+
+        let now = chrono::Utc::now().timestamp();
+        if expires_at <= now && !has_refresh_token {
+            tracing::warn!(
+                path = %path.display(),
+                expires_at,
+                access_token_len = access_token.len(),
+                "Skipping expired Claude OAuth credentials without a refresh token for remote executor"
+            );
+            return false;
+        }
+
+        true
+    }
+
+    fn remote_credential_env_has_agent_auth(
+        agent: AgentSoftware,
+        credential_env: &[AgentCredentialEnv],
+    ) -> bool {
+        let auth_names: &[&str] = match agent {
+            AgentSoftware::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+            AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY_FILE"],
+            AgentSoftware::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            AgentSoftware::Qwen => &["QWEN_API_KEY", "OPENAI_API_KEY"],
+            AgentSoftware::Goose => &[
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GOOGLE_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOSE_OPENAI_API_KEY",
+                "GOOSE_ANTHROPIC_API_KEY",
+                "GOOSE_GOOGLE_API_KEY",
+                "GOOSE_GEMINI_API_KEY",
+            ],
+            AgentSoftware::Opencode => &[
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GOOGLE_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENCODE_API_KEY",
+            ],
+            AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
+            AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+            _ => &[],
+        };
+        credential_env.iter().any(|entry| {
+            auth_names.contains(&entry.name.as_str()) && !entry.value.trim().is_empty()
+        })
+    }
+
+    fn ensure_remote_noninteractive_credentials(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        credential_files: &[AgentCredentialFile],
+        credential_env: &[AgentCredentialEnv],
+    ) -> anyhow::Result<()> {
+        if config.interactive {
+            return Ok(());
+        }
+
+        let needs_scoped_auth = matches!(
+            agent,
+            AgentSoftware::Claude
+                | AgentSoftware::Codex
+                | AgentSoftware::Gemini
+                | AgentSoftware::Qwen
+                | AgentSoftware::Goose
+                | AgentSoftware::Opencode
+                | AgentSoftware::Copilot
+                | AgentSoftware::CursorCli
+        );
+        if !needs_scoped_auth
+            || !credential_files.is_empty()
+            || Self::remote_credential_env_has_agent_auth(agent, credential_env)
+        {
+            return Ok(());
+        }
+
+        anyhow::bail!(
+            "No usable scoped credentials found for non-interactive remote {} launch. \
+             Refresh or select an Agent Harbor credential account, provide a supported API-key \
+             environment variable, or use an agent with active credentials before starting a \
+             VM/devcontainer session.",
+            agent.cli_arg()
+        );
     }
 
     async fn remote_credentials_for_config(
@@ -5847,6 +5988,12 @@ impl AgentStartArgs {
             let runtime_env = args.vm_session_runtime_env(&config.working_dir);
             let (credential_files, credential_env) =
                 Self::remote_credentials_for_config(agent_software, config).await?;
+            Self::ensure_remote_noninteractive_credentials(
+                agent_software,
+                config,
+                &credential_files,
+                &credential_env,
+            )?;
             let remote_model = Self::remote_model_for_config(agent_software, config).await?;
             let output_files = args.collect_output_files_as_wire_paths()?;
             tracing::info!(
@@ -9023,6 +9170,91 @@ mod tests {
             files.is_empty(),
             "copy_credentials(false) must not send host credentials to a remote executor"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_skips_expired_claude_oauth_without_refresh() {
+        let _log = create_test_log("remote-credentials-expired-claude-oauth");
+        let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_credentials = host_home.path().join(".claude/.credentials.json");
+        tokio::fs::create_dir_all(host_credentials.parent().unwrap())
+            .await
+            .expect("host credentials parent should be created");
+        tokio::fs::write(
+            &host_credentials,
+            r#"{"claudeAiOauth":{"accessToken":"expired-access","expiresAt":1000000000000}}"#,
+        )
+        .await
+        .expect("expired host Claude credentials should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Claude, &config)
+                .await
+                .expect("remote credentials should build");
+
+        assert!(
+            files.is_empty(),
+            "expired OAuth credentials without a refresh token must not be sent to a remote executor"
+        );
+        let err = AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Claude,
+            &config,
+            &files,
+            &env,
+        )
+        .expect_err("remote non-interactive Claude launch should fail before VM boot");
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_keeps_refreshable_expired_claude_oauth() {
+        let _log = create_test_log("remote-credentials-refreshable-claude-oauth");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_credentials = host_home.path().join(".claude/.credentials.json");
+        tokio::fs::create_dir_all(host_credentials.parent().unwrap())
+            .await
+            .expect("host credentials parent should be created");
+        tokio::fs::write(
+            &host_credentials,
+            r#"{"claudeAiOauth":{"accessToken":"expired-access","refreshToken":"refreshable","expiresAt":1000000000000}}"#,
+        )
+        .await
+        .expect("refreshable host Claude credentials should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Claude, &config)
+                .await
+                .expect("remote credentials should build");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, ".claude/.credentials.json");
+        assert!(files[0].contents_utf8.contains("refreshable"));
+        AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Claude,
+            &config,
+            &files,
+            &env,
+        )
+        .expect("refreshable OAuth credentials should satisfy remote preflight");
     }
 
     /// Verifies remote VM/devcontainer launches use the already-resolved
