@@ -23,6 +23,16 @@ use std::{
 
 use ah_vm_recipe::{BaseKind, CacheInputs, ExprContext, Recipe, compute_cache_key};
 
+const REQUIRED_REVIEW_DEVSHELL_TOOLS: &[&str] = &[
+    "codex",
+    "cargo-nextest",
+    "just",
+    "rg",
+    "prek",
+    "prettier",
+    "addlicense",
+];
+
 fn repo_root() -> PathBuf {
     // CARGO_MANIFEST_DIR points at crates/ah-vm-recipe/; walk up two
     // levels to reach the workspace root.
@@ -46,6 +56,95 @@ fn write_fake_executable(dir: &Path, name: &str) {
             path.display()
         )
     });
+}
+
+fn write_fake_required_review_devshell_tools_except(dir: &Path, missing: Option<&str>) {
+    for cmd in REQUIRED_REVIEW_DEVSHELL_TOOLS {
+        if Some(*cmd) == missing {
+            continue;
+        }
+        write_fake_executable(dir, cmd);
+    }
+}
+
+fn assert_cached_devshell_missing_tool_is_reported(missing: &str) {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+
+    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &devshell_script,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
+  shift 2
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
+"#,
+    )
+    .expect("write fake devshell wrapper");
+    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake devshell wrapper");
+
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some(missing));
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_verify_cached_devshell_agent_clis
+printf 'unexpected success\n'
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .output()
+        .expect("run helper with fake devshell wrapper");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "cached devshell verification must fail when {missing} is missing; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains(&format!("cached agent devshell cannot resolve {missing}")),
+        "failure should name the missing required agent devshell tool {missing}; stderr={stderr:?}"
+    );
+    for cmd in REQUIRED_REVIEW_DEVSHELL_TOOLS {
+        if *cmd == missing {
+            continue;
+        }
+        assert!(
+            !stderr.contains(&format!("cached agent devshell cannot resolve {cmd}")),
+            "fake tool {cmd} should prove this failure is specifically for {missing}; stderr={stderr:?}"
+        );
+    }
+    assert!(
+        !stdout.contains("unexpected success"),
+        "caller must stop after the verifier failure; stdout={stdout:?}"
+    );
 }
 
 #[test]
@@ -226,13 +325,13 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert_eq!(
         stage.env.0.get("AH_NIX_DEVSHELL").map(String::as_str),
-        Some("vm-review"),
-        "Linux VM recipe must use the small VM review devshell"
+        Some("ci"),
+        "Linux VM recipe must use the test-capable CI devshell"
     );
     assert_eq!(
         stage.env.0.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
         Some("always"),
-        "Linux VM recipe must require runtime agent launches to enter the cached review devshell"
+        "Linux VM recipe must require runtime agent launches to enter the cached agent devshell"
     );
     assert_eq!(
         stage.env.0.get("AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT").map(String::as_str),
@@ -385,7 +484,7 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert!(
             stage.cache_key_inputs.iter().any(|g| g == "nix/devshell.nix"),
-            "{recipe_name} must include nix/devshell.nix in cache_key_inputs because the recipe warms the vm-review shell"
+            "{recipe_name} must include nix/devshell.nix in cache_key_inputs because the recipe warms the cached agent devshell"
         );
 
         let source_root = stage
@@ -454,13 +553,13 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         if recipe_name == ".ah/devcontainer-recipe.toml" {
             assert_eq!(
                 stage.env.0.get("AH_NIX_DEVSHELL").map(String::as_str),
-                Some("vm-review"),
-                "Nix devcontainer recipe must use the small VM review devshell"
+                Some("ci"),
+                "Nix devcontainer recipe must use the test-capable CI devshell"
             );
             assert_eq!(
                 recipe.output.env.0.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
                 Some("always"),
-                "Nix devcontainer recipe must require runtime agent launches through the cached review devshell"
+                "Nix devcontainer recipe must require runtime agent launches through the cached agent devshell"
             );
         }
 
@@ -569,41 +668,24 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     );
     assert!(
         common.contains("ah_project_verify_cached_devshell_agent_clis")
-            && common.contains("cached review devshell cannot resolve $cmd")
+            && common.contains("cached agent devshell cannot resolve $cmd")
             && common.contains("ah_project_install_cached_devshell_tool_shims")
             && common.contains("$HOME/.local/state/nix/profile/bin")
-            && common.contains("cached review devshell sanitized PATH cannot resolve $cmd")
-            && common.contains("for cmd in codex cargo-nextest just rg prek"),
-        "shared project helper must fail image materialization when the cached review devshell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, and fast search tools"
+            && common.contains("cached agent devshell sanitized PATH cannot resolve $cmd")
+            && common.contains("ah_project_cached_devshell_required_commands")
+            && common.contains("prettier addlicense"),
+        "shared project helper must fail image materialization when the cached agent devshell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, fast search tools, and review-time hook tools"
     );
     let devshell = std::fs::read_to_string(repo.join("nix").join("devshell.nix"))
         .expect("read nix/devshell.nix");
-    let vm_review_start = devshell.find("vmReviewPackages = [").expect("vmReviewPackages section");
-    let vm_review_end = devshell[vm_review_start..]
-        .find("]\n      ++ reviewCodingAgents")
-        .expect("vmReviewPackages package list end");
-    let vm_review_packages = &devshell[vm_review_start..vm_review_start + vm_review_end];
     assert!(
-        vm_review_packages.contains("pkgs.cargo-nextest"),
-        "VM review devshell must include cargo-nextest so documented just test-rust-* targets work inside review VMs"
-    );
-    assert!(
-        vm_review_packages.contains("pkgs.just"),
-        "VM review devshell must include just so review agents can use documented project test wrappers"
-    );
-    assert!(
-        vm_review_packages.contains("pkgs.prek"),
-        "VM review devshell must include prek so review agents can run the documented pre-commit checks"
-    );
-    assert!(
-        vm_review_packages.contains("pkgs.ripgrep"),
-        "VM review devshell must include ripgrep so review agents can use the expected fast code search path"
-    );
-    assert!(
-        devshell.contains("reviewCodingAgents")
-            && devshell.contains("++ reviewCodingAgents")
-            && !vm_review_packages.contains("pkgs.crush"),
-        "VM review devshell must use the lean review agent set so project starting-points do not build unrelated heavy agent CLIs"
+        devshell.contains(
+            "allPackages = corePackages ++ terminalTestTools ++ videoToolsOverride ++ guiTestTools;",
+        ) && devshell.contains("ciPackages = allPackages;")
+            && devshell.contains("devShells.ci = ciShell;")
+            && devshell.contains("devShells.vm-review = ciShell;")
+            && !devshell.contains("vmReviewPackages = ["),
+        "CI devshell must use the full test-capable package set, including terminal, video, and GUI test tools; vm-review should remain only as a compatibility alias"
     );
     assert!(
         common.contains("ah_project_run_devshell_command")
@@ -620,7 +702,7 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     );
     assert!(
         stage.contains("ah_project_verify_cached_devshell_agent_clis"),
-        "starting-point stage must validate the cached review shell before handing it to runtime review agents"
+        "starting-point stage must validate the cached agent devshell before handing it to runtime review agents"
     );
     assert!(
         !stage.contains("ah_project_run_devshell_command bash -lc"),
@@ -997,6 +1079,80 @@ AH_NIX_DEVSHELL=lean ah_project_run_devshell_command bash -lc 'cargo check --wor
 }
 
 #[test]
+fn agent_harbor_project_common_cached_devshell_exec_defaults_to_default_shell() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    let log_path = temp.path().join("invocations.log");
+
+    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &devshell_script,
+        r#"#!/usr/bin/env bash
+{
+  printf 'shell=%s\n' "${AH_AGENT_NIX_DEVSHELL:-}"
+  printf 'args=%s\n' "$*"
+} >> "$AH_TEST_NIX_LOG"
+"#,
+    )
+    .expect("write fake devshell wrapper");
+    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake devshell wrapper");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_run_devshell_command true
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .env_remove("AH_AGENT_NIX_DEVSHELL")
+        .env_remove("AH_NIX_DEVSHELL")
+        .output()
+        .expect("run helper with fake devshell wrapper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_cached_devshell_exec_defaults_to_default_shell",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let log = fs::read_to_string(&log_path).expect("read invocation log");
+    assert!(
+        log.contains("shell=default"),
+        "helper should use the same default shell name for cached execution and cached installation; log={log:?}"
+    );
+    assert!(
+        log.contains("args=true"),
+        "helper should preserve command arguments for the cached wrapper; log={log:?}"
+    );
+}
+
+#[test]
 fn agent_harbor_cached_devshell_wrapper_marks_shell_active() {
     let repo = repo_root();
     let common_script = repo
@@ -1137,10 +1293,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
     fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
         .expect("chmod fake devshell wrapper");
 
-    write_fake_executable(&devshell_bin_dir, "cargo-nextest");
-    write_fake_executable(&devshell_bin_dir, "just");
-    write_fake_executable(&devshell_bin_dir, "prek");
-    write_fake_executable(&devshell_bin_dir, "rg");
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("codex"));
 
     let output = Command::new("bash")
         .arg("-c")
@@ -1173,13 +1326,15 @@ printf 'unexpected success\n'
         "cached devshell verification must fail when codex is missing; stdout={stdout:?} stderr={stderr:?}"
     );
     assert!(
-        stderr.contains("cached review devshell cannot resolve codex"),
+        stderr.contains("cached agent devshell cannot resolve codex"),
         "failure should name the missing agent CLI; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve cargo-nextest")
-            && !stderr.contains("cached review devshell cannot resolve prek")
-            && !stderr.contains("cached review devshell cannot resolve rg"),
+        !stderr.contains("cached agent devshell cannot resolve cargo-nextest")
+            && !stderr.contains("cached agent devshell cannot resolve prek")
+            && !stderr.contains("cached agent devshell cannot resolve rg")
+            && !stderr.contains("cached agent devshell cannot resolve prettier")
+            && !stderr.contains("cached agent devshell cannot resolve addlicense"),
         "fake test/search tools should prove this failure is specifically for codex; stderr={stderr:?}"
     );
     assert!(
@@ -1218,10 +1373,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
     fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
         .expect("chmod fake devshell wrapper");
 
-    write_fake_executable(&devshell_bin_dir, "codex");
-    write_fake_executable(&devshell_bin_dir, "just");
-    write_fake_executable(&devshell_bin_dir, "prek");
-    write_fake_executable(&devshell_bin_dir, "rg");
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("cargo-nextest"));
 
     let output = Command::new("bash")
         .arg("-c")
@@ -1254,24 +1406,32 @@ printf 'unexpected success\n'
         "cached devshell verification must fail when cargo-nextest is missing; stdout={stdout:?} stderr={stderr:?}"
     );
     assert!(
-        stderr.contains("cached review devshell cannot resolve cargo-nextest"),
+        stderr.contains("cached agent devshell cannot resolve cargo-nextest"),
         "failure should name the missing cargo-nextest test runner; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve codex"),
+        !stderr.contains("cached agent devshell cannot resolve codex"),
         "fake codex should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve just"),
+        !stderr.contains("cached agent devshell cannot resolve just"),
         "fake just should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve prek"),
+        !stderr.contains("cached agent devshell cannot resolve prek"),
         "fake prek should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve rg"),
+        !stderr.contains("cached agent devshell cannot resolve rg"),
         "fake rg should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
+    );
+    assert!(
+        !stderr.contains("cached agent devshell cannot resolve prettier"),
+        "fake prettier should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
+    );
+    assert!(
+        !stderr.contains("cached agent devshell cannot resolve addlicense"),
+        "fake addlicense should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
     );
     assert!(
         !stdout.contains("unexpected success"),
@@ -1309,10 +1469,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
     fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
         .expect("chmod fake devshell wrapper");
 
-    write_fake_executable(&devshell_bin_dir, "codex");
-    write_fake_executable(&devshell_bin_dir, "cargo-nextest");
-    write_fake_executable(&devshell_bin_dir, "prek");
-    write_fake_executable(&devshell_bin_dir, "rg");
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("just"));
 
     let output = Command::new("bash")
         .arg("-c")
@@ -1345,14 +1502,16 @@ printf 'unexpected success\n'
         "cached devshell verification must fail when just is missing; stdout={stdout:?} stderr={stderr:?}"
     );
     assert!(
-        stderr.contains("cached review devshell cannot resolve just"),
+        stderr.contains("cached agent devshell cannot resolve just"),
         "failure should name the missing just wrapper; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve codex")
-            && !stderr.contains("cached review devshell cannot resolve cargo-nextest")
-            && !stderr.contains("cached review devshell cannot resolve prek")
-            && !stderr.contains("cached review devshell cannot resolve rg"),
+        !stderr.contains("cached agent devshell cannot resolve codex")
+            && !stderr.contains("cached agent devshell cannot resolve cargo-nextest")
+            && !stderr.contains("cached agent devshell cannot resolve prek")
+            && !stderr.contains("cached agent devshell cannot resolve rg")
+            && !stderr.contains("cached agent devshell cannot resolve prettier")
+            && !stderr.contains("cached agent devshell cannot resolve addlicense"),
         "fake agent/test/search tools should prove this failure is specifically for just; stderr={stderr:?}"
     );
     assert!(
@@ -1391,10 +1550,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
     fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
         .expect("chmod fake devshell wrapper");
 
-    write_fake_executable(&devshell_bin_dir, "codex");
-    write_fake_executable(&devshell_bin_dir, "cargo-nextest");
-    write_fake_executable(&devshell_bin_dir, "just");
-    write_fake_executable(&devshell_bin_dir, "prek");
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("rg"));
 
     let output = Command::new("bash")
         .arg("-c")
@@ -1427,14 +1583,16 @@ printf 'unexpected success\n'
         "cached devshell verification must fail when rg is missing; stdout={stdout:?} stderr={stderr:?}"
     );
     assert!(
-        stderr.contains("cached review devshell cannot resolve rg"),
+        stderr.contains("cached agent devshell cannot resolve rg"),
         "failure should name the missing ripgrep binary; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve codex")
-            && !stderr.contains("cached review devshell cannot resolve cargo-nextest")
-            && !stderr.contains("cached review devshell cannot resolve just")
-            && !stderr.contains("cached review devshell cannot resolve prek"),
+        !stderr.contains("cached agent devshell cannot resolve codex")
+            && !stderr.contains("cached agent devshell cannot resolve cargo-nextest")
+            && !stderr.contains("cached agent devshell cannot resolve just")
+            && !stderr.contains("cached agent devshell cannot resolve prek")
+            && !stderr.contains("cached agent devshell cannot resolve prettier")
+            && !stderr.contains("cached agent devshell cannot resolve addlicense"),
         "fake agent/test tools should prove this failure is specifically for rg; stderr={stderr:?}"
     );
     assert!(
@@ -1473,10 +1631,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
     fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
         .expect("chmod fake devshell wrapper");
 
-    write_fake_executable(&devshell_bin_dir, "codex");
-    write_fake_executable(&devshell_bin_dir, "cargo-nextest");
-    write_fake_executable(&devshell_bin_dir, "just");
-    write_fake_executable(&devshell_bin_dir, "rg");
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("prek"));
 
     let output = Command::new("bash")
         .arg("-c")
@@ -1509,20 +1664,32 @@ printf 'unexpected success\n'
         "cached devshell verification must fail when prek is missing; stdout={stdout:?} stderr={stderr:?}"
     );
     assert!(
-        stderr.contains("cached review devshell cannot resolve prek"),
+        stderr.contains("cached agent devshell cannot resolve prek"),
         "failure should name the missing pre-commit runner; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve codex")
-            && !stderr.contains("cached review devshell cannot resolve cargo-nextest")
-            && !stderr.contains("cached review devshell cannot resolve just")
-            && !stderr.contains("cached review devshell cannot resolve rg"),
+        !stderr.contains("cached agent devshell cannot resolve codex")
+            && !stderr.contains("cached agent devshell cannot resolve cargo-nextest")
+            && !stderr.contains("cached agent devshell cannot resolve just")
+            && !stderr.contains("cached agent devshell cannot resolve rg")
+            && !stderr.contains("cached agent devshell cannot resolve prettier")
+            && !stderr.contains("cached agent devshell cannot resolve addlicense"),
         "fake agent/test/search tools should prove this failure is specifically for prek; stderr={stderr:?}"
     );
     assert!(
         !stdout.contains("unexpected success"),
         "caller must stop after the verifier failure; stdout={stdout:?}"
     );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_cached_devshell_without_prettier() {
+    assert_cached_devshell_missing_tool_is_reported("prettier");
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_cached_devshell_without_addlicense() {
+    assert_cached_devshell_missing_tool_is_reported("addlicense");
 }
 
 #[test]
@@ -1545,9 +1712,7 @@ fn agent_harbor_cached_devshell_tool_shims_work_from_codex_sanitized_path() {
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
     fs::write(project.join("flake.nix"), "{}").expect("write fake flake");
 
-    for cmd in ["codex", "cargo-nextest", "just", "rg", "prek"] {
-        write_fake_executable(&devshell_bin_dir, cmd);
-    }
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
 
     let nix_script = bin_dir.join("nix");
     fs::write(
@@ -1593,9 +1758,13 @@ ah_project_verify_cached_devshell_agent_clis
 PATH="$3" command -v just
 PATH="$3" command -v rg
 PATH="$3" command -v prek
+PATH="$3" command -v prettier
+PATH="$3" command -v addlicense
 PATH="$3" just
 PATH="$3" rg
 PATH="$3" prek
+PATH="$3" prettier
+PATH="$3" addlicense
 "#,
         )
         .arg("--")
@@ -1643,6 +1812,14 @@ PATH="$3" prek
         stdout.contains(&shim_bin_dir.join("prek").display().to_string()),
         "sanitized PATH should resolve prek through the installed shim; stdout={stdout:?}"
     );
+    assert!(
+        stdout.contains(&shim_bin_dir.join("prettier").display().to_string()),
+        "sanitized PATH should resolve prettier through the installed shim; stdout={stdout:?}"
+    );
+    assert!(
+        stdout.contains(&shim_bin_dir.join("addlicense").display().to_string()),
+        "sanitized PATH should resolve addlicense through the installed shim; stdout={stdout:?}"
+    );
 }
 
 #[test]
@@ -1677,9 +1854,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
     fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
         .expect("chmod fake devshell wrapper");
 
-    for cmd in ["codex", "cargo-nextest", "just", "rg", "prek"] {
-        write_fake_executable(&devshell_bin_dir, cmd);
-    }
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
 
     let sanitized_path = format!("{}:/bin:/usr/bin", sanitized_bin_dir.display());
     let output = Command::new("bash")
@@ -1715,15 +1890,19 @@ printf 'unexpected success\n'
         "cached devshell verification must fail when Codex sanitized PATH shims are missing; stdout={stdout:?} stderr={stderr:?}"
     );
     assert!(
-        stderr.contains("cached review devshell sanitized PATH cannot resolve just")
-            && stderr.contains("cached review devshell sanitized PATH cannot resolve rg")
-            && stderr.contains("cached review devshell sanitized PATH cannot resolve prek"),
+        stderr.contains("cached agent devshell sanitized PATH cannot resolve just")
+            && stderr.contains("cached agent devshell sanitized PATH cannot resolve rg")
+            && stderr.contains("cached agent devshell sanitized PATH cannot resolve prek")
+            && stderr.contains("cached agent devshell sanitized PATH cannot resolve prettier")
+            && stderr.contains("cached agent devshell sanitized PATH cannot resolve addlicense"),
         "failure should name tools that are present in the devshell but absent from Codex's sanitized PATH; stderr={stderr:?}"
     );
     assert!(
-        !stderr.contains("cached review devshell cannot resolve just")
-            && !stderr.contains("cached review devshell cannot resolve rg")
-            && !stderr.contains("cached review devshell cannot resolve prek"),
+        !stderr.contains("cached agent devshell cannot resolve just")
+            && !stderr.contains("cached agent devshell cannot resolve rg")
+            && !stderr.contains("cached agent devshell cannot resolve prek")
+            && !stderr.contains("cached agent devshell cannot resolve prettier")
+            && !stderr.contains("cached agent devshell cannot resolve addlicense"),
         "the first-stage devshell check should pass before the sanitized PATH check fails; stderr={stderr:?}"
     );
     assert!(
@@ -1764,7 +1943,7 @@ printf 'args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
             r#"
 set -euo pipefail
 source "$1"
-AH_NIX_DEVSHELL=vm-review ah_project_warm_nix_develop "$2"
+AH_NIX_DEVSHELL=ci ah_project_warm_nix_develop "$2"
 "#,
         )
         .arg("--")
@@ -1796,12 +1975,12 @@ AH_NIX_DEVSHELL=vm-review ah_project_warm_nix_develop "$2"
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("warming nix develop path:.#vm-review"),
+        stderr.contains("warming nix develop path:.#ci"),
         "helper should report the configured devshell ref; stderr={stderr:?}"
     );
     let log = fs::read_to_string(&log_path).expect("read invocation log");
     assert!(
-        log.contains("args=develop path:.#vm-review --accept-flake-config --command true"),
+        log.contains("args=develop path:.#ci --accept-flake-config --command true"),
         "helper should warm the configured devshell ref; log={log:?}"
     );
 }
@@ -1954,7 +2133,7 @@ printf 'nix-success\n'
             r#"
 set -euo pipefail
 source "$1"
-ah_project_run_nix develop path:.#vm-review --accept-flake-config --command true
+ah_project_run_nix develop path:.#ci --accept-flake-config --command true
 "#,
         )
         .arg("--")
@@ -2993,7 +3172,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         sc28.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
-        "NixOS devcontainer sudoers must preserve the review devshell runtime env through the drop-privs bridge"
+        "NixOS devcontainer sudoers must preserve the agent devshell runtime env through the drop-privs bridge"
     );
     assert!(
         sc28.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),

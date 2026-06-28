@@ -3612,14 +3612,14 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
     fn test_build_remote_command_with_env_and_user() {
         let opts = ExecOptions {
             cwd: Some("/tmp/ah-vm-build/bootstrap"),
-            env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "vm-review")]),
+            env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "ci")]),
             user: Some("agent"),
             ..ExecOptions::default()
         };
         let cmd = build_remote_command(&["/tmp/script.sh"], &opts);
         assert_eq!(
             cmd,
-            "cd '/tmp/ah-vm-build/bootstrap' && sudo -u 'agent' -- env 'AH_NIX_DEVSHELL=vm-review' '/tmp/script.sh'"
+            "cd '/tmp/ah-vm-build/bootstrap' && sudo -u 'agent' -- env 'AH_NIX_DEVSHELL=ci' '/tmp/script.sh'"
         );
     }
 

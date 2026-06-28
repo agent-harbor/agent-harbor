@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn build_run_argv_carries_env_and_image() {
         let mut spec = sample_spec();
-        spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "vm-review".to_string());
+        spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "ci".to_string());
         spec.runtime_env
             .insert("AH_AGENT_NIX_DEVELOP".to_string(), "always".to_string());
         let launcher = DevcontainerSessionLauncher::with_runtime("docker");
@@ -666,7 +666,7 @@ mod tests {
             "carrier bootstrap must not inherit /home/agent while running as root: {argv:?}"
         );
         assert!(
-            argv.windows(2).any(|pair| pair == ["--env", "AH_NIX_DEVSHELL=vm-review"]),
+            argv.windows(2).any(|pair| pair == ["--env", "AH_NIX_DEVSHELL=ci"]),
             "runtime env must expose the recipe devshell selector to the enrollment daemon: {argv:?}"
         );
         assert!(

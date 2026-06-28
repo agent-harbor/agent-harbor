@@ -1,7 +1,7 @@
 ---
 title: Project VM Recipes — Layer-3 build pipeline driven by `ah vm build`
 status: Draft, Needs-Implementation
-last_updated: 2026-06-12
+last_updated: 2026-06-29
 ---
 
 <!--
@@ -14,6 +14,11 @@ Revision 2 (2026-06-12) — schema additions in response to spec review:
   * §"Interaction with backends" downgraded Lima and KubeVirt from
     FULL to PARTIAL with explicit rationale.
   * §"Future work" appended at the end of the file.
+
+Revision 3 (2026-06-29) — clarified runtime devshell selection:
+  * Review-capable project images SHOULD persist a runtime shell selector
+    that can run the complete project test suite, because review agents are
+    expected to create automated regression tests for confirmed issues.
 -->
 
 ## Summary
@@ -513,10 +518,12 @@ retention = { keep_count = 5, keep_for = "30d" }
 
 # Optional. Non-secret runtime environment persisted into the finalized
 # image. Use this for stable project selectors such as devshell names.
+# Review-capable project images SHOULD choose a shell that can run the
+# complete project test suite; for agent-harbor itself this is .#ci.
 # Do not put credentials here; use runtime env/secrets or forwarded
 # sockets for secrets.
 [output.env]
-AH_NIX_DEVSHELL = "lean"
+AH_NIX_DEVSHELL = "ci"
 AH_AGENT_NIX_DEVELOP = "auto"
 
 # Optional. Cloud destinations to push the finalized image to. Each

@@ -970,8 +970,7 @@ mod tests {
 
     #[test]
     fn rest_launch_request_serializes_fs_snapshots() {
-        let runtime_env =
-            BTreeMap::from([("AH_NIX_DEVSHELL".to_string(), "vm-review".to_string())]);
+        let runtime_env = BTreeMap::from([("AH_NIX_DEVSHELL".to_string(), "ci".to_string())]);
         let request = VmSessionLaunchRestRequest {
             vm_orchestrator: "devcontainer",
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test",
@@ -1011,7 +1010,7 @@ mod tests {
         assert_eq!(encoded["cpus"], 6);
         assert_eq!(encoded["memory_mb"], 12_288);
         assert_eq!(encoded["disk_gb"], 96);
-        assert_eq!(encoded["runtime_env"]["AH_NIX_DEVSHELL"], "vm-review");
+        assert_eq!(encoded["runtime_env"]["AH_NIX_DEVSHELL"], "ci");
         assert_eq!(encoded["output_files"][0], "target/ah-review/report.json");
     }
 }

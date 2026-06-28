@@ -325,54 +325,18 @@
       # tools for faster shell startup. Some tests may fail in this environment.
       corePackages = commonPackages ++ linuxPackages ++ darwinPackages;
 
-      # VM starting-point review shell. This is intentionally much smaller
-      # than .#lean: it is meant to be cached inside Layer-3 project images so
-      # security-review sessions can start with a usable Rust workspace without
-      # pulling browser automation, Electron, package publishing, and
-      # desktop-test closures into every VM. Agent CLIs are included because
-      # `ah review --sandbox-type vm` executes the selected reviewer inside
-      # this cached shell when a project image sets AH_AGENT_NIX_DEVELOP to
-      # `always` or when `auto` detects a flake workspace.
-      vmReviewPackages = [
-        rustToolchain
-        pkgs.cargo-nextest
-        pkgs.git
-        pkgs.just
-        pkgs.prek
-        pkgs.ripgrep
-        pkgs.pkg-config
-        pkgs.openssl
-        pkgs.sqlite
-        pkgs.zlib
-        pkgs.zstd
-        pkgs.bzip2
-        pkgs.cmake
-        pkgs.protobuf
-        pkgs.llvmPackages.libclang
-        pkgs.onnxruntime
-        pkgs.nodejs
-        pkgs.yarn-berry
-      ]
-      ++ reviewCodingAgents
-      ++ pkgs.lib.optionals isLinux [
-        pkgs.alsa-lib
-        pkgs.cloud-utils
-        pkgs.dbus
-        pkgs.fontconfig
-        pkgs.fontconfig.dev
-        pkgs.freetype
-        pkgs.freetype.dev
-        pkgs.libseccomp
-        pkgs.openssh
-        pkgs.qemu
-        pkgs.systemd
-        pkgs.tpm2-tss
-      ];
-
       # All packages combined — used by the default devShell.
       # Includes terminal test tools (editors, emulators, multiplexers),
       # video recording tools, and GUI test tools needed to run the full test suite.
       allPackages = corePackages ++ terminalTestTools ++ videoToolsOverride ++ guiTestTools;
+
+      # CI/test-capable devShell used by project VM and devcontainer
+      # starting-points. It intentionally matches the default package set for
+      # now: review agents are expected to create regression tests for any
+      # confirmed issue, so this shell must be able to run every project test.
+      # Keeping a named .#ci shell gives us a stable selector if we later prove
+      # that a smaller package set still preserves full test coverage.
+      ciPackages = allPackages;
 
       # Dynamically detect Chromium revision from playwright-driver.browsers
       # This prevents hardcoded revision numbers from going stale when nixpkgs is updated.
@@ -678,21 +642,10 @@
         echo "📊 AI Agent Benchmarks: just evals-install-deps && just evals-list"
       '';
 
-      mkVmReviewShellHook = ''
-        export PATH="$PWD/dev-bin:$PATH:$PWD/target/debug"
-        export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
-        export ORT_LIB_LOCATION="${pkgs.onnxruntime}/lib"
-        export ORT_PREFER_DYNAMIC_LINK=1
-        export AH_DEV_MODE=1
-        echo "Agent harbor VM review development environment loaded${
-          if isDarwin then
-            " (macOS)"
-          else if isLinux then
-            " (Linux)"
-          else
-            ""
-        }"
-      '';
+      ciShell = pkgs.mkShell {
+        buildInputs = ciPackages;
+        shellHook = mkDevShellHook "CI/test environment";
+      };
 
     in
     {
@@ -713,10 +666,12 @@
         shellHook = mkDevShellHook "lean development environment";
       };
 
-      devShells.vm-review = pkgs.mkShell {
-        buildInputs = vmReviewPackages;
-        shellHook = mkVmReviewShellHook;
-      };
+      devShells.ci = ciShell;
+
+      # Compatibility alias for existing recipes or long-lived session
+      # artifacts that still name the old shell. New Agent Harbor project
+      # recipes use .#ci directly.
+      devShells.vm-review = ciShell;
 
       # Azure devShell: default environment plus the Azure CLI.
       # Used by release engineers for one-time Azure Artifact Signing setup

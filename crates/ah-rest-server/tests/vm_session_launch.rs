@@ -299,7 +299,7 @@ async fn rest_endpoint_launches_vm_session() {
         "tenant_id": "lr3-test-tenant",
         "project_id": "lr3-test-project",
         "runtime_env": {
-            "AH_NIX_DEVSHELL": "vm-review",
+            "AH_NIX_DEVSHELL": "ci",
             "AH_AGENT_NIX_DEVELOP": "always"
         },
         "enrollment_timeout_ms": 5_000,
@@ -354,7 +354,7 @@ async fn rest_endpoint_launches_vm_session() {
     assert_eq!(launch_calls[0].disk_gb, Some(96));
     assert_eq!(
         launch_calls[0].runtime_env.get("AH_NIX_DEVSHELL").map(String::as_str),
-        Some("vm-review"),
+        Some("ci"),
         "handler must forward project runtime env into the VM launcher"
     );
     assert_eq!(

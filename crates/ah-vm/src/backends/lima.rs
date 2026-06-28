@@ -945,14 +945,14 @@ mod tests {
     #[test]
     fn test_build_shell_command_with_env_and_user() {
         let opts = ExecOptions {
-            env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "vm-review")]),
+            env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "ci")]),
             user: Some("agent"),
             ..ExecOptions::default()
         };
         let cmd = build_shell_command(&["/tmp/script.sh"], &opts);
         assert_eq!(
             cmd,
-            "sudo -u 'agent' -- env 'AH_NIX_DEVSHELL=vm-review' '/tmp/script.sh'"
+            "sudo -u 'agent' -- env 'AH_NIX_DEVSHELL=ci' '/tmp/script.sh'"
         );
     }
 

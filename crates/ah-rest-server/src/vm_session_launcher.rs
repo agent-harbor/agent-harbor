@@ -91,7 +91,7 @@ pub struct VmLaunchSpec {
     /// Non-secret runtime environment needed before the executor-side
     /// agent process exists. Project VM recipes use this for selectors
     /// such as `AH_NIX_DEVSHELL` so the enrollment daemon can launch
-    /// agents inside the cached review shell.
+    /// agents inside the cached agent devshell.
     pub runtime_env: BTreeMap<String, String>,
 }
 

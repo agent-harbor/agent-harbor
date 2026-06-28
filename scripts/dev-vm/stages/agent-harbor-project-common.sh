@@ -255,7 +255,7 @@ ah_project_run_nix_develop() {
 
 ah_project_run_devshell_command() {
   if command -v ah-agent-devshell-exec >/dev/null 2>&1; then
-    local shell_name="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-lean}}"
+    local shell_name="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-default}}"
     env "AH_AGENT_NIX_DEVSHELL=$shell_name" ah-agent-devshell-exec "$@"
   else
     ah_project_run_nix_develop "$@"
@@ -263,7 +263,7 @@ ah_project_run_devshell_command() {
 }
 
 ah_project_cached_devshell_required_commands() {
-  printf '%s\n' codex cargo-nextest just rg prek
+  printf '%s\n' codex cargo-nextest just rg prek prettier addlicense
 }
 
 ah_project_bash_shebang() {
@@ -390,7 +390,7 @@ ah_project_install_cached_devshell() {
   cat >>"$wrapper_tmp" <<'EOF'
 set -euo pipefail
 
-shell_name="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-lean}}"
+shell_name="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-default}}"
 safe_name="${shell_name//[!A-Za-z0-9_.-]/_}"
 env_file="${AH_AGENT_DEVSHELL_ENV_FILE:-${AH_AGENT_DEVSHELL_DIR:-/opt/agent-harbor/devshells}/${safe_name}.sh}"
 
@@ -438,32 +438,37 @@ ah_project_verify_cached_devshell_agent_clis() {
     return 0
   fi
 
-  ah_project_log "verifying cached review devshell agent CLIs"
-  ah_project_run_devshell_command bash -c '
+  ah_project_log "verifying cached agent devshell command surface"
+  local required_commands
+  required_commands="$(ah_project_cached_devshell_required_commands | tr "\n" " ")"
+  AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS="$required_commands" ah_project_run_devshell_command bash -c '
     set -euo pipefail
     missing=0
-    for cmd in codex cargo-nextest just rg prek; do
+    for cmd in $AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS; do
+      [[ -n "$cmd" ]] || continue
       if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "FAIL: cached review devshell cannot resolve $cmd" >&2
+        echo "FAIL: cached agent devshell cannot resolve $cmd" >&2
         missing=1
       fi
     done
     exit "$missing"
   ' || return
 
-  ah_project_log "verifying cached review devshell shims on Codex sanitized PATH"
+  ah_project_log "verifying cached agent devshell shims on Codex sanitized PATH"
   local sanitized_path bash_bin
   sanitized_path="$(ah_project_codex_sanitized_path)"
   bash_bin="${BASH:-bash}"
   env \
     "AH_AGENT_NIX_DEVSHELL=${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-default}}" \
+    "AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS=$required_commands" \
     "PATH=$sanitized_path" \
     "$bash_bin" -c '
       set -euo pipefail
       missing=0
-      for cmd in codex cargo-nextest just rg prek; do
+      for cmd in $AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS; do
+        [[ -n "$cmd" ]] || continue
         if ! command -v "$cmd" >/dev/null 2>&1; then
-          echo "FAIL: cached review devshell sanitized PATH cannot resolve $cmd" >&2
+          echo "FAIL: cached agent devshell sanitized PATH cannot resolve $cmd" >&2
           missing=1
         fi
       done

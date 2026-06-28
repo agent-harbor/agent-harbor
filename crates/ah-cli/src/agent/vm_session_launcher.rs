@@ -919,9 +919,9 @@ mod tests {
     }
 
     #[test]
-    fn cloud_init_runtime_env_writes_systemd_dropin_for_review_shell() {
+    fn cloud_init_runtime_env_writes_systemd_dropin_for_ci_shell() {
         let mut spec = sample_spec();
-        spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "vm-review".to_string());
+        spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "ci".to_string());
         spec.runtime_env
             .insert("AH_AGENT_NIX_DEVELOP".to_string(), "always".to_string());
         let payload =
@@ -937,8 +937,8 @@ mod tests {
             "cloud-init must install an enrollment-daemon systemd drop-in: {user_data}"
         );
         assert!(
-            user_data.contains("AH_NIX_DEVSHELL=vm-review"),
-            "drop-in must preserve the project review devshell selector: {user_data}"
+            user_data.contains("AH_NIX_DEVSHELL=ci"),
+            "drop-in must preserve the project CI devshell selector: {user_data}"
         );
         assert!(
             user_data.contains("AH_AGENT_NIX_DEVELOP=always"),
@@ -953,10 +953,7 @@ mod tests {
     #[test]
     fn cloud_init_runtime_env_rejects_multiline_values() {
         let mut env = BTreeMap::new();
-        env.insert(
-            "AH_NIX_DEVSHELL".to_string(),
-            "vm-review\nBAD=1".to_string(),
-        );
+        env.insert("AH_NIX_DEVSHELL".to_string(), "ci\nBAD=1".to_string());
 
         let err = systemd_runtime_env_dropin(&env).expect_err("newlines must be rejected");
 

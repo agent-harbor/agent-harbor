@@ -94,7 +94,7 @@ ah_linux_vm_install_local_ah_systemd_overrides() {
     return 0
   fi
 
-  local runtime_nix_devshell="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-vm-review}}"
+  local runtime_nix_devshell="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-ci}}"
   local runtime_nix_develop="${AH_AGENT_NIX_DEVELOP:-auto}"
   case "$runtime_nix_devshell" in
   "" | *[!A-Za-z0-9_.:-]*)

@@ -11766,7 +11766,7 @@ user = "agent"
 tags = ["latest"]
 
 [output.env]
-AH_NIX_DEVSHELL = "vm-review"
+AH_NIX_DEVSHELL = "ci"
 AH_AGENT_NIX_DEVELOP = "always"
 "#,
         )
@@ -11775,10 +11775,7 @@ AH_AGENT_NIX_DEVELOP = "always"
         let vm = vm_orch_test_args("vm", "qemu", "linux");
         let env = vm.vm_session_runtime_env(root.path());
 
-        assert_eq!(
-            env.get("AH_NIX_DEVSHELL").map(String::as_str),
-            Some("vm-review")
-        );
+        assert_eq!(env.get("AH_NIX_DEVSHELL").map(String::as_str), Some("ci"));
         assert_eq!(
             env.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
             Some("always")
@@ -11813,7 +11810,7 @@ user = "agent"
 tags = ["latest"]
 
 [output.env]
-AH_NIX_DEVSHELL = "vm-review"
+AH_NIX_DEVSHELL = "ci"
 AH_AGENT_NIX_DEVELOP = "always"
 "#,
         )
@@ -11822,10 +11819,7 @@ AH_AGENT_NIX_DEVELOP = "always"
         let devcontainer = vm_orch_test_args("devcontainer", "devcontainer", "linux");
         let env = devcontainer.vm_session_runtime_env(root.path());
 
-        assert_eq!(
-            env.get("AH_NIX_DEVSHELL").map(String::as_str),
-            Some("vm-review")
-        );
+        assert_eq!(env.get("AH_NIX_DEVSHELL").map(String::as_str), Some("ci"));
         assert_eq!(
             env.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
             Some("always")

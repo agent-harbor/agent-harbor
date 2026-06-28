@@ -7185,7 +7185,7 @@ mod tests {
             vec!["-c".to_string(), "codex --version".to_string()],
             |key| match key {
                 "AH_AGENT_NIX_DEVELOP" => Some("always".to_string()),
-                "AH_AGENT_NIX_DEVSHELL" => Some("vm-review".to_string()),
+                "AH_AGENT_NIX_DEVSHELL" => Some("ci".to_string()),
                 _ => None,
             },
             None,

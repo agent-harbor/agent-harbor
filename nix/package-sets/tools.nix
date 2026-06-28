@@ -8,7 +8,7 @@
 # to avoid duplication and provide a single source of truth for package groupings.
 #
 # Package sets defined here:
-# - reviewCodingAgents: lean agent CLI set for cached VM review shells
+# - reviewCodingAgents: shared agent CLI subset reused by aiCodingAgents
 # - aiCodingAgents: AI-powered coding assistants and related tools
 # - terminalMultiplexers: Terminal multiplexer applications (tmux, screen, zellij)
 # - terminalEmulators: Terminal emulator applications (kitty, wezterm, etc.)
@@ -261,14 +261,13 @@
       legacyPackages = rec {
         inherit wf-recorder-patched;
 
-        # AI-powered coding assistants used by lean, cached review shells.
+        # AI-powered coding assistants reused by the full developer and CI
+        # package sets.
         #
         # Keep this set to tools that are expected to come from binary caches
-        # in ordinary Linux VM starting-point builds. The full developer
-        # bundle below can include heavier or less-cached interactive tools,
-        # but putting them in `vm-review` makes first-use VM review sessions
-        # spend minutes building unrelated agent CLIs before the project build
-        # can even start.
+        # in ordinary Linux VM starting-point builds. The full developer and
+        # CI bundles below can include heavier or less-cached interactive tools,
+        # but this shared subset keeps the common agent surface consistent.
         reviewCodingAgents =
           lib.optional (pkgs ? goose-cli) pkgs.goose-cli
           ++ lib.optional (pkgs ? goose-cli) goose-local
