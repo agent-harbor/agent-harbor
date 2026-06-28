@@ -12,8 +12,8 @@
 //!
 //! # Pipeline
 //!
-//! For each `launch()` call the launcher ensures one long-lived
-//! container exists for the requested project image:
+//! For each `launch()` call the launcher ensures one fresh container
+//! exists for the requested project image:
 //!
 //! 1. Builds the BI1 [`BootstrapPayload`] using the JWT the handler
 //!    minted against the live token issuer (identical to
@@ -24,9 +24,8 @@
 //!    [`crate::server::bootstrap_from_carrier`] reads this env var
 //!    BEFORE the canonical §4 paths and proceeds identically to the
 //!    in-VM path.
-//! 3. Reuses the already-running container for `spec.vm_name` when
-//!    present. Otherwise removes any stale stopped container with the
-//!    stable name and starts the project image (interpreted as an OCI
+//! 3. Removes any container with the stable name, including a still-
+//!    running one, then starts the project image (interpreted as an OCI
 //!    image reference; the field is reused verbatim to keep the
 //!    `VmLaunchSpec` shape stable across substrates) with `--network
 //!    host` so the in-container enrollment-daemon can dial the host's
@@ -348,13 +347,12 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
         let container_name = container_name_for_vm_name(&spec.vm_name);
 
         if self.container_is_running(&container_name).await? {
-            info!(
+            warn!(
                 vm_id = %spec.vm_name,
                 container = %container_name,
                 runtime = %self.runtime_bin,
-                "SC10: reusing running devcontainer executor"
+                "SC10: replacing running devcontainer executor to avoid stale bootstrap state"
             );
-            return Ok(());
         }
         self.remove_stale_container(&container_name).await;
 
@@ -563,6 +561,7 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
 
     fn sample_spec() -> VmLaunchSpec {
         VmLaunchSpec {
@@ -795,5 +794,80 @@ mod tests {
             .teardown(&sample_spec())
             .await
             .expect("missing container should be a no-op teardown");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn launch_replaces_running_container_before_staging_new_bootstrap_capability() {
+        let log_path = {
+            let dir = PathBuf::from("target/test-logs/ah-cli-devcontainer-session-launcher");
+            fs::create_dir_all(&dir).expect("create test log dir");
+            dir.join(format!(
+                "launch-replaces-running-container-{}-{}.log",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("system time")
+                    .as_nanos()
+            ))
+        };
+        fs::write(
+            &log_path,
+            "verifies a stale running devcontainer is removed before a new bootstrap JWT is staged\n",
+        )
+        .expect("write test log");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = temp.path().join("runtime");
+        let calls = temp.path().join("calls.log");
+        fs::write(
+            &runtime,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" >> '{calls}'\n\
+                 case \"$1\" in\n\
+                   inspect) printf 'true\\n' ;;\n\
+                   rm) exit 0 ;;\n\
+                   run) exit 0 ;;\n\
+                   *) exit 99 ;;\n\
+                 esac\n",
+                calls = calls.display()
+            ),
+        )
+        .expect("write fake runtime");
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake runtime");
+
+        let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
+        launcher.launch(&sample_spec()).await.unwrap_or_else(|err| {
+            panic!(
+                "launch should replace stale container: {err}; log={} ({} bytes)",
+                log_path.display(),
+                fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+            )
+        });
+
+        let recorded = fs::read_to_string(&calls).expect("read runtime call log");
+        let commands = recorded.lines().collect::<Vec<_>>();
+        let rm_pos = commands
+            .windows(3)
+            .position(|window| window == ["rm", "-f", "ah-dc-ah-linux-debian-12-test-latest"])
+            .expect("running stale container must be removed before launch");
+        let run_pos = commands
+            .iter()
+            .position(|line| *line == "run")
+            .expect("fresh container should be launched");
+        assert!(
+            rm_pos < run_pos,
+            "rm -f must happen before docker run so stale enrollment state cannot authorize the new session: {commands:?}; log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            commands.iter().any(|line| line.starts_with("AH_BOOTSTRAP_PAYLOAD_BASE64=")),
+            "fresh launch must stage the new bootstrap capability into the replacement container: {commands:?}; log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
     }
 }
