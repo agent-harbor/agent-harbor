@@ -3553,6 +3553,7 @@ async fn merge_review_run(args: ReviewMergeArgs) -> anyhow::Result<()> {
         }
         ReviewMergeOutcome::Conflict {
             branch,
+            worktree,
             merged,
             conflicted_with,
             conflicts,
@@ -3563,8 +3564,8 @@ async fn merge_review_run(args: ReviewMergeArgs) -> anyhow::Result<()> {
                  Resolve manually with `git -C {} status` then `git -C {} commit` to finish.",
                 conflicts.len(),
                 merged.len(),
-                repo_root.display(),
-                repo_root.display()
+                worktree.display(),
+                worktree.display()
             );
         }
     }
@@ -4222,6 +4223,7 @@ pub(crate) enum ReviewMergeOutcome {
     /// `conflicted_with`.
     Conflict {
         branch: String,
+        worktree: PathBuf,
         merged: Vec<String>,
         conflicted_with: String,
         conflicts: Vec<String>,
@@ -4248,6 +4250,50 @@ fn merge_targets_from_plans(plans: &[ParallelReviewerRun]) -> Vec<ReviewMergeBra
 
 fn pick_merge_base_commit(plans: &[ParallelReviewerRun]) -> Option<String> {
     plans.iter().find_map(|plan| plan.workspace.base_commit.clone())
+}
+
+fn coordinator_worktree_path(repo_root: &Path, branch: &str) -> PathBuf {
+    let safe_branch: String = branch
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    repo_root
+        .join("target")
+        .join("ah-review")
+        .join("coordinator-worktrees")
+        .join(safe_branch)
+}
+
+fn remove_coordinator_worktree(repo_root: &Path, worktree: &Path) -> anyhow::Result<()> {
+    if !worktree.exists() {
+        return Ok(());
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "remove", "--force"])
+        .arg(worktree)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to remove stale coordinator worktree {}",
+                worktree.display()
+            )
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "git worktree remove --force {} failed: {}",
+        worktree.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 }
 
 async fn merge_review_branches_from_plans(
@@ -4312,25 +4358,39 @@ async fn merge_review_branches(
     // campaign findings).
     let original_head = capture_original_head(repo_root);
 
-    // Refuse to operate when the merge would be unsafe: the parent repo
-    // must not be mid-rebase/merge already, and we must be allowed to
-    // create or reset `branch`. We use `git switch -C` to (re)create the
-    // branch at `base`; if that fails we surface the error to the caller.
-    let switch = std::process::Command::new("git")
+    // Build the coordinator merge in a dedicated worktree. This keeps the
+    // caller's checkout untouched, which matters when the review runner is
+    // invoked from a reviewer workspace that just committed fixes or when the
+    // user has unrelated local edits in the original checkout.
+    let coordinator_worktree = coordinator_worktree_path(repo_root, branch);
+    if let Some(parent) = coordinator_worktree.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create coordinator worktree parent {}",
+                parent.display()
+            )
+        })?;
+    }
+    remove_coordinator_worktree(repo_root, &coordinator_worktree)?;
+
+    let add_worktree = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["switch", "-C", branch, base])
+        .args(["worktree", "add", "--force", "-B", branch])
+        .arg(&coordinator_worktree)
+        .arg(base)
         .output()
         .with_context(|| {
             format!(
-                "failed to run git switch -C {branch} {base} in {}",
-                repo_root.display()
+                "failed to create coordinator worktree {} at {base}",
+                coordinator_worktree.display()
             )
         })?;
-    if !switch.status.success() {
+    if !add_worktree.status.success() {
         anyhow::bail!(
-            "git switch -C {branch} {base} failed: {}",
-            String::from_utf8_lossy(&switch.stderr).trim()
+            "git worktree add -B {branch} {} {base} failed: {}",
+            coordinator_worktree.display(),
+            String::from_utf8_lossy(&add_worktree.stderr).trim()
         );
     }
 
@@ -4341,7 +4401,7 @@ async fn merge_review_branches(
         // as a distinct merge in `git log` so the user can audit it.
         let merge = std::process::Command::new("git")
             .arg("-C")
-            .arg(repo_root)
+            .arg(&coordinator_worktree)
             .args([
                 "merge",
                 "--no-ff",
@@ -4368,7 +4428,7 @@ async fn merge_review_branches(
         // and surface the error.
         let unmerged_output = std::process::Command::new("git")
             .arg("-C")
-            .arg(repo_root)
+            .arg(&coordinator_worktree)
             .args(["diff", "--name-only", "--diff-filter=U"])
             .output()
             .with_context(|| {
@@ -4391,9 +4451,10 @@ async fn merge_review_branches(
             // repo is usable again.
             let _ = std::process::Command::new("git")
                 .arg("-C")
-                .arg(repo_root)
+                .arg(&coordinator_worktree)
                 .args(["merge", "--abort"])
                 .output();
+            let _ = remove_coordinator_worktree(repo_root, &coordinator_worktree);
             anyhow::bail!(
                 "git merge --no-ff {} into {branch} failed (not a conflict): {}",
                 target.task_branch,
@@ -4418,28 +4479,26 @@ async fn merge_review_branches(
         }
         let status = std::process::Command::new("git")
             .arg("-C")
-            .arg(repo_root)
+            .arg(&coordinator_worktree)
             .args(["status"])
             .output();
         if let Ok(status) = status {
             println!(
                 "\n--- git -C {} status ---\n{}",
-                repo_root.display(),
+                coordinator_worktree.display(),
                 String::from_utf8_lossy(&status.stdout)
             );
         }
         println!(
-            "\nResolve the conflict in {}, then `git -C {} commit` to finish the merge \
-             and switch back to your branch with `git -C {} switch <your-branch> && \
-             git -C {} merge {branch}`.",
-            repo_root.display(),
-            repo_root.display(),
-            repo_root.display(),
-            repo_root.display(),
+            "\nResolve the conflict in {}, then `git -C {} commit` to finish the merge. \
+             The coordinator branch {branch} can then be merged from your original checkout.",
+            coordinator_worktree.display(),
+            coordinator_worktree.display(),
         );
 
         return Ok(ReviewMergeOutcome::Conflict {
             branch: branch.to_string(),
+            worktree: coordinator_worktree,
             merged,
             conflicted_with: target.task_branch.clone(),
             conflicts,
@@ -4448,7 +4507,7 @@ async fn merge_review_branches(
 
     let head_commit = std::process::Command::new("git")
         .arg("-C")
-        .arg(repo_root)
+        .arg(&coordinator_worktree)
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()
@@ -4459,13 +4518,14 @@ async fn merge_review_branches(
                 None
             }
         });
-    // Restore the user's original HEAD before printing the next-step
-    // message. If we can't restore (no branch captured, restore command
-    // fails), leave them where they are and print a self-recovery hint.
-    let restored = restore_original_head(repo_root, original_head.as_ref());
-    if let RestoreOutcome::Failed(err) = &restored {
-        tracing::warn!("failed to restore your original checkout after coordinator merge: {err}");
-    }
+    remove_coordinator_worktree(repo_root, &coordinator_worktree)?;
+
+    // The dedicated coordinator worktree leaves the user's checkout untouched.
+    let restored = original_head
+        .as_ref()
+        .map(original_head_label)
+        .map(RestoreOutcome::Restored)
+        .unwrap_or(RestoreOutcome::NoOriginalCaptured);
     let display = repo_root.display();
     match (head_commit.as_deref(), &restored) {
         (Some(commit), RestoreOutcome::Restored(target)) => match mode {
@@ -4571,6 +4631,13 @@ fn capture_original_head(repo_root: &Path) -> Option<OriginalHead> {
         None
     } else {
         Some(OriginalHead::DetachedCommit(sha))
+    }
+}
+
+fn original_head_label(original: &OriginalHead) -> String {
+    match original {
+        OriginalHead::Branch(name) => name.clone(),
+        OriginalHead::DetachedCommit(sha) => format!("detached @ {sha}"),
     }
 }
 
@@ -10328,6 +10395,7 @@ mod tests {
         match outcome {
             ReviewMergeOutcome::Conflict {
                 branch,
+                worktree,
                 merged,
                 conflicted_with,
                 conflicts,
@@ -10339,12 +10407,28 @@ mod tests {
                     conflicts.iter().any(|p| p == "tracked.txt"),
                     "tracked.txt must appear in the conflict list: {conflicts:?}"
                 );
+
+                let merge_head_output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&worktree)
+                    .args(["rev-parse", "--git-path", "MERGE_HEAD"])
+                    .output()
+                    .expect("rev-parse MERGE_HEAD path");
+                assert!(merge_head_output.status.success());
+                let merge_head = PathBuf::from(
+                    String::from_utf8_lossy(&merge_head_output.stdout).trim().to_string(),
+                );
+                assert!(
+                    merge_head.exists(),
+                    ".git/MERGE_HEAD must exist in the coordinator worktree: looked at {}",
+                    merge_head.display()
+                );
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
 
-        // Repo must still be on the coordinator branch and in MERGING
-        // state — the user resolves by hand.
+        // The user's checkout stays on its original branch; conflict
+        // resolution happens in the dedicated coordinator worktree.
         let branch = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo)
@@ -10353,14 +10437,7 @@ mod tests {
             .expect("rev-parse abbrev-ref");
         assert!(branch.status.success());
         let current = String::from_utf8_lossy(&branch.stdout).trim().to_string();
-        assert_eq!(current, "ah-review/run-CONFLICT");
-
-        let merge_head = repo.join(".git/MERGE_HEAD");
-        assert!(
-            merge_head.exists(),
-            ".git/MERGE_HEAD must exist (partial merge preserved): looked at {}",
-            merge_head.display()
-        );
+        assert_eq!(current, "main");
     }
 
     #[tokio::test]
@@ -10495,6 +10572,62 @@ mod tests {
         assert!(
             coord_exists.success(),
             "coordinator branch must still exist for the user to merge later"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_review_branches_succeeds_with_dirty_caller_checkout() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+
+        create_reviewer_branch(&repo, &base, "ah-review-dirty-r1", "fix.txt", "fix\n");
+        run_git_sync(&repo, &["switch", "main"]);
+        fs::write(repo.join("tracked.txt"), "dirty caller edit\n").expect("dirty tracked file");
+
+        let targets = vec![ReviewMergeBranch {
+            reviewer: "dirty".to_string(),
+            task_branch: "ah-review-dirty-r1".to_string(),
+        }];
+        let outcome = merge_review_branches(
+            &repo,
+            "ah-review/run-DIRTY",
+            &base,
+            &targets,
+            CoordinatorBranchMode::ManualHandoff,
+        )
+        .await
+        .expect("coordinator merge must not require a clean caller checkout");
+
+        match outcome {
+            ReviewMergeOutcome::Success { branch, merged, .. } => {
+                assert_eq!(branch, "ah-review/run-DIRTY");
+                assert_eq!(merged, vec!["ah-review-dirty-r1".to_string()]);
+            }
+            other => panic!("expected Success, got {other:?}"),
+        }
+
+        let current = current_branch_name(&repo).expect("current branch");
+        assert_eq!(current, "main");
+        assert_eq!(
+            fs::read_to_string(repo.join("tracked.txt")).expect("dirty file"),
+            "dirty caller edit\n",
+            "coordinator merge must not overwrite caller worktree edits"
+        );
+        let is_ancestor = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                "ah-review-dirty-r1",
+                "ah-review/run-DIRTY",
+            ])
+            .status()
+            .expect("merge-base --is-ancestor");
+        assert!(
+            is_ancestor.success(),
+            "reviewer branch must be merged into coordinator branch"
         );
     }
 

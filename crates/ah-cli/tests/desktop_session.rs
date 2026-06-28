@@ -781,6 +781,112 @@ fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running() {
+    let env = TestEnv::new("e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running");
+    let (endpoint, server) = spawn_empty_tree_webdriver_server();
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let launch_log = env._tmp.path().join("launch-env.log");
+    let fake_app = fake_bin.join("fake-long-running-app");
+    write_executable(
+        &fake_app,
+        "#!/bin/sh\nset -eu\nprintf 'pid=%s\\nargs=%s\\nwayland=%s\\ndisplay=%s\\n' \"$$\" \"$*\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" > \"$FAKE_LAUNCH_LOG\"\nsleep 5\n",
+    );
+
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("launch-tree-unavailable", &endpoint);
+    let metadata_dir = env._tmp.path().join("metadata");
+    fs::create_dir_all(&metadata_dir).expect("metadata dir");
+    let metadata = DesktopSession {
+        session_id: session_id.clone(),
+        host_id: "test-host".to_string(),
+        execution_mode: ExecutionMode::IsolatedExecutorSession,
+        owner_account: "agent".to_string(),
+        display_handle: "wayland-launch-timeout-test".to_string(),
+        accessibility_handle: "unix:path=/tmp/ah-launch-timeout-at-spi-bus".to_string(),
+        appium_endpoint: endpoint.clone(),
+        remote_view: RemoteView {
+            provider: "rustdesk".to_string(),
+            state: RemoteViewState::Stopped,
+        },
+        artifacts_dir: env._tmp.path().display().to_string(),
+        state: DesktopSessionState::Ready,
+        platform_account: None,
+        platform_bindings: Vec::new(),
+        fingerprint: None,
+    };
+    fs::write(
+        metadata_dir.join(format!("{session_id}.json")),
+        serde_json::to_vec_pretty(&metadata).expect("metadata json"),
+    )
+    .expect("write metadata");
+
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "launch",
+            "--json",
+            "--session",
+            &session_id,
+            "--timeout",
+            "0",
+            fake_app.to_str().expect("fake app path utf8"),
+        ])
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_LAUNCH_LOG", &launch_log)
+        .env("WAYLAND_DISPLAY", "host-wayland")
+        .env("DISPLAY", ":42")
+        .output()
+        .expect("run desktop launch");
+    env.log_output(
+        "launch-tree-timeout-running-process",
+        &["desktop", "launch", "--json", "--timeout", "0"],
+        &output,
+    );
+    env.assert_success(
+        "desktop launch should not fail for running app hidden from tree",
+        &output,
+    );
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "launch output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["success"], true);
+    assert_eq!(report["data"]["tree_confirmed"], false);
+    assert_eq!(report["data"]["launch_method"], "direct");
+    let pid = report["data"]["pid"].as_u64().expect("running launch should report pid");
+    assert!(
+        wait_until(Duration::from_secs(2), || launch_log.exists()),
+        "fake app should have started and written launch log; log={}",
+        env.log_path.display()
+    );
+    let launch_env = fs::read_to_string(&launch_log).expect("launch env log");
+    assert!(
+        launch_env.contains("wayland=wayland-launch-timeout-test"),
+        "fallback success must still launch inside the target desktop session; log={launch_env}"
+    );
+
+    let requests = server.join().expect("join fake WebDriver").expect("server ok");
+    assert_eq!(requests.len(), 4, "unexpected requests: {requests:#?}");
+
+    let _ = Command::new("kill").arg(pid.to_string()).output();
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
     let env = TestEnv::new("e2e_desktop_launch_uses_sway_exec_for_managed_session");
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -872,7 +978,7 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
     });
     assert_eq!(report["success"], true);
     assert_eq!(report["data"]["launch_method"], "swaymsg");
-    assert_eq!(report["data"]["pid"], Value::Null);
+    assert!(report["data"]["pid"].is_u64());
     assert_eq!(report["data"]["app_name"], "Agent Harbor");
     assert_eq!(report["data"]["app_id"], "fake-app");
     assert_eq!(report["data"]["app_role"], "application");
@@ -913,6 +1019,9 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
         .output();
+    if let Some(pid) = report["data"]["pid"].as_u64() {
+        let _ = Command::new("kill").arg(pid.to_string()).output();
+    }
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -1803,6 +1912,23 @@ struct HttpRequest {
 fn spawn_tree_webdriver_server(
     app_name: &'static str,
 ) -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+    spawn_tree_webdriver_server_with_source(format!(
+        r#"<node role="desktop frame" name="main"><node role="application" name="{app_name}"/></node>"#
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_empty_tree_webdriver_server()
+-> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+    spawn_tree_webdriver_server_with_source(
+        r#"<node role="desktop frame" name="main"/>"#.to_string(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_tree_webdriver_server_with_source(
+    source: String,
+) -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
     listener.set_nonblocking(true).expect("set nonblocking");
     let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
@@ -1826,9 +1952,6 @@ fn spawn_tree_webdriver_server(
         )?;
         requests.push(request);
 
-        let source = format!(
-            r#"<node role="desktop frame" name="main"><node role="application" name="{app_name}"/></node>"#
-        );
         let body = serde_json::json!({ "value": source }).to_string();
         let (mut stream, request) = accept_http_request(&listener, timeout)?;
         write_http_response(&mut stream, "200 OK", &body)?;

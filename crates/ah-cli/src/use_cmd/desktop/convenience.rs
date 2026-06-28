@@ -94,7 +94,7 @@ impl LaunchArgs {
         .await?;
 
         // 1. Spawn the process (detached).
-        let launched = spawn_app_for_target(&target, &self.command, &self.args)?;
+        let mut launched = spawn_app_for_target(&target, &self.command, &self.args)?;
 
         if !self.json {
             eprintln!(
@@ -142,6 +142,36 @@ impl LaunchArgs {
             }
 
             if Instant::now() >= deadline {
+                if launched.is_confirmed_running() {
+                    if self.json {
+                        let dr = DesktopResult {
+                            session_id: target.entity.id.clone(),
+                            command: "desktop_launch".into(),
+                            success: true,
+                            data: Some(serde_json::json!({
+                                "launched": self.command,
+                                "args": self.args,
+                                "pid": launched.pid,
+                                "launch_method": launched.method,
+                                "tree_confirmed": false,
+                                "warning": format!(
+                                    "App '{}' is running but did not appear in the accessibility tree within {}s",
+                                    self.command,
+                                    self.timeout
+                                ),
+                            })),
+                            error: None,
+                        };
+                        println!("{}", serde_json::to_string_pretty(&dr)?);
+                    } else {
+                        println!(
+                            "Application '{}' is running, but did not appear in the accessibility tree within {}s.",
+                            self.command, self.timeout
+                        );
+                    }
+                    return Ok(());
+                }
+
                 if self.json {
                     let dr = DesktopResult {
                         session_id: target.entity.id.clone(),
@@ -243,6 +273,7 @@ impl ListAppsArgs {
 struct LaunchedApp {
     pid: Option<u32>,
     method: &'static str,
+    child: Option<std::process::Child>,
 }
 
 #[cfg(target_os = "linux")]
@@ -251,6 +282,22 @@ impl LaunchedApp {
         self.pid
             .map(|pid| format!("pid {pid}"))
             .unwrap_or_else(|| format!("method {}", self.method))
+    }
+
+    fn is_confirmed_running(&mut self) -> bool {
+        if let Some(child) = self.child.as_mut() {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return false;
+            }
+
+            // A zero-second launch timeout can race very short-lived commands.
+            // Confirm once more after a small grace period so `true`/`false`
+            // do not look like long-running GUI applications.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            return matches!(child.try_wait(), Ok(None));
+        }
+
+        self.pid.is_some_and(process_id_is_active)
     }
 }
 
@@ -275,9 +322,11 @@ fn spawn_app_for_target(
     configure_detached_app_process(&mut cmd);
 
     let child = cmd.spawn().with_context(|| format!("Failed to launch '{command}'"))?;
+    let pid = child.id();
     Ok(LaunchedApp {
-        pid: Some(child.id()),
+        pid: Some(pid),
         method: "direct",
+        child: Some(child),
     })
 }
 
@@ -288,7 +337,9 @@ fn spawn_app_via_sway(
     command: &str,
     args: &[String],
 ) -> Result<LaunchedApp> {
-    let command_line = sway_exec_command_line(target, command, args)?;
+    let launch_wrapper = SwayLaunchWrapper::new()
+        .context("create temporary wrapper for compositor-launched desktop application")?;
+    let command_line = sway_exec_command_line(target, command, args, Some(launch_wrapper.path()))?;
     let output = std::process::Command::new("swaymsg")
         .env("SWAYSOCK", sway_socket)
         .arg("exec")
@@ -308,10 +359,58 @@ fn spawn_app_via_sway(
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    let pid = read_sway_launch_pid(
+        launch_wrapper.pid_marker(),
+        std::time::Duration::from_secs(2),
+    )?;
     Ok(LaunchedApp {
-        pid: None,
+        pid,
         method: "swaymsg",
+        child: None,
     })
+}
+
+#[cfg(target_os = "linux")]
+struct SwayLaunchWrapper {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    pid_marker: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl SwayLaunchWrapper {
+    fn new() -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new().prefix("ah-desktop-launch-").tempdir()?;
+        let path = dir.path().join("launch-wrapper");
+        let pid_marker = dir.path().join("pid");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > {}\nexec \"$@\"\n",
+            shell_words::quote(pid_marker.to_string_lossy().as_ref())
+        );
+        std::fs::write(&path, script)
+            .with_context(|| format!("write desktop launch wrapper {}", path.display()))?;
+        let mut permissions = std::fs::metadata(&path)
+            .with_context(|| format!("stat desktop launch wrapper {}", path.display()))?
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&path, permissions)
+            .with_context(|| format!("chmod desktop launch wrapper {}", path.display()))?;
+        Ok(Self {
+            _dir: dir,
+            path,
+            pid_marker,
+        })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn pid_marker(&self) -> &std::path::Path {
+        &self.pid_marker
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -319,6 +418,7 @@ fn sway_exec_command_line(
     target: &super::session::DesktopTargetSession,
     command: &str,
     args: &[String],
+    launch_wrapper: Option<&std::path::Path>,
 ) -> Result<String> {
     let mut words = vec![
         "env".to_string(),
@@ -346,9 +446,57 @@ fn sway_exec_command_line(
         }
     }
 
+    if let Some(launch_wrapper) = launch_wrapper {
+        words.push(launch_wrapper.display().to_string());
+    }
+
     words.push(command.to_string());
     words.extend(args.iter().cloned());
     Ok(shell_words::join(words.iter().map(String::as_str)))
+}
+
+#[cfg(target_os = "linux")]
+fn read_sway_launch_pid(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<Option<u32>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => {
+                let trimmed = contents.trim();
+                if !trimmed.is_empty() {
+                    let pid = trimmed.parse::<u32>().with_context(|| {
+                        format!("parse compositor launch pid marker {trimmed:?}")
+                    })?;
+                    return Ok(Some(pid));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("read compositor launch pid marker {}", path.display())
+                });
+            }
+        }
+
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_id_is_active(pid: u32) -> bool {
+    let stat_path = format!("/proc/{pid}/stat");
+    let Ok(stat) = std::fs::read_to_string(stat_path) else {
+        return false;
+    };
+    let Some((_, after_name)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    after_name.chars().next().is_some_and(|state| state != 'Z')
 }
 
 #[cfg(target_os = "linux")]
