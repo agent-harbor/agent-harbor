@@ -151,6 +151,14 @@ pub struct VmGcArgs {
     /// Print what would be deleted, exit 0.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Also remove stopped Agent Harbor devcontainer executor containers.
+    ///
+    /// These ephemeral `ah-dc-*` containers can pin old starting-point image
+    /// layers after a crashed or interrupted session. Running executors and
+    /// non-Agent-Harbor containers are never removed.
+    #[arg(long)]
+    pub prune_stopped_executors: bool,
 }
 
 /// Arguments for `ah vm promote`.
@@ -600,6 +608,20 @@ pub fn run_vm_gc_with_format(
         orch: &'a dyn VmOrchestrator,
     }
 
+    struct StoppedExecutorTarget<'a> {
+        vm_id: String,
+        name: String,
+        image: Option<String>,
+        orch: &'a dyn VmOrchestrator,
+    }
+
+    struct StoppedExecutorFailure {
+        vm_id: Option<String>,
+        name: Option<String>,
+        orchestrator: String,
+        error: String,
+    }
+
     let mut out = String::new();
     let mut to_delete: Vec<GcTarget<'_>> = Vec::new();
     let mut older_than_skipped_backends: Vec<&str> = Vec::new();
@@ -689,6 +711,49 @@ pub fn run_vm_gc_with_format(
         }
     }
 
+    let mut stopped_executor_targets: Vec<StoppedExecutorTarget<'_>> = Vec::new();
+    let mut stopped_executor_failures = Vec::new();
+    if args.prune_stopped_executors {
+        for orch in orchestrators {
+            let vms = match orch.list_vms() {
+                Ok(vms) => vms,
+                Err(e) => {
+                    stopped_executor_failures.push(StoppedExecutorFailure {
+                        vm_id: None,
+                        name: None,
+                        orchestrator: orch.id().to_string(),
+                        error: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            for vm in vms {
+                if vm.state != ah_vm::VmState::Stopped || !vm.name.starts_with("ah-dc-") {
+                    continue;
+                }
+                let image = match orch.vm_image(&vm.id) {
+                    Ok(image) => image,
+                    Err(e) => {
+                        stopped_executor_failures.push(StoppedExecutorFailure {
+                            vm_id: Some(vm.id.clone()),
+                            name: Some(vm.name.clone()),
+                            orchestrator: orch.id().to_string(),
+                            error: e.to_string(),
+                        });
+                        None
+                    }
+                };
+                stopped_executor_targets.push(StoppedExecutorTarget {
+                    vm_id: vm.id,
+                    name: vm.name,
+                    image,
+                    orch: *orch,
+                });
+            }
+        }
+    }
+
     if json {
         let candidates = to_delete
             .iter()
@@ -700,9 +765,49 @@ pub fn run_vm_gc_with_format(
                 })
             })
             .collect::<Vec<_>>();
+        let stopped_executor_candidates = stopped_executor_targets
+            .iter()
+            .map(|target| {
+                serde_json::json!({
+                    "vm_id": target.vm_id.as_str(),
+                    "name": target.name.as_str(),
+                    "image": target.image.as_deref(),
+                    "orchestrator": target.orch.id(),
+                })
+            })
+            .collect::<Vec<_>>();
         let mut deleted = Vec::new();
         let mut failures = Vec::new();
+        let mut pruned_stopped_executors = Vec::new();
+        let mut stopped_executor_failures_json = stopped_executor_failures
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "vm_id": failure.vm_id.as_deref(),
+                    "name": failure.name.as_deref(),
+                    "orchestrator": failure.orchestrator.as_str(),
+                    "error": failure.error.as_str(),
+                })
+            })
+            .collect::<Vec<_>>();
         if !args.dry_run {
+            for target in &stopped_executor_targets {
+                match target.orch.delete_vm(&target.vm_id, true) {
+                    Ok(()) => pruned_stopped_executors.push(serde_json::json!({
+                        "vm_id": target.vm_id.as_str(),
+                        "name": target.name.as_str(),
+                        "image": target.image.as_deref(),
+                        "orchestrator": target.orch.id(),
+                    })),
+                    Err(e) => stopped_executor_failures_json.push(serde_json::json!({
+                        "vm_id": target.vm_id.as_str(),
+                        "name": target.name.as_str(),
+                        "image": target.image.as_deref(),
+                        "orchestrator": target.orch.id(),
+                        "error": e.to_string(),
+                    })),
+                }
+            }
             for target in &to_delete {
                 match target.orch.delete_image(&target.image) {
                     Ok(()) => deleted.push(serde_json::json!({
@@ -724,8 +829,15 @@ pub fn run_vm_gc_with_format(
             "dry_run": args.dry_run,
             "keep": args.keep,
             "older_than": args.older_than,
+            "prune_stopped_executors": args.prune_stopped_executors,
             "candidate_count": candidates.len(),
             "candidates": candidates,
+            "stopped_executor_candidate_count": stopped_executor_candidates.len(),
+            "stopped_executor_candidates": stopped_executor_candidates,
+            "pruned_stopped_executor_count": pruned_stopped_executors.len(),
+            "pruned_stopped_executors": pruned_stopped_executors,
+            "stopped_executor_failure_count": stopped_executor_failures_json.len(),
+            "stopped_executor_failures": stopped_executor_failures_json,
             "deleted_count": deleted.len(),
             "deleted": deleted,
             "failure_count": failures.len(),
@@ -734,14 +846,57 @@ pub fn run_vm_gc_with_format(
         }))? + "\n");
     }
 
-    if to_delete.is_empty() {
+    let has_gc_work = !to_delete.is_empty()
+        || !stopped_executor_targets.is_empty()
+        || !stopped_executor_failures.is_empty();
+    if !has_gc_work {
         out.push_str("Nothing to GC.\n");
     } else if args.dry_run {
         out.push_str("Would delete:\n");
         for target in &to_delete {
             out.push_str(&format!("  {} ({})\n", target.label, target.orch.id()));
         }
+        if args.prune_stopped_executors {
+            for target in &stopped_executor_targets {
+                let image = target.image.as_deref().unwrap_or("<unknown image>");
+                out.push_str(&format!(
+                    "  stopped executor {} ({}, {}, {})\n",
+                    target.name,
+                    target.vm_id,
+                    image,
+                    target.orch.id()
+                ));
+            }
+            for failure in &stopped_executor_failures {
+                out.push_str(&format!(
+                    "  Failed to inspect stopped executor on {}: {}\n",
+                    failure.orchestrator, failure.error
+                ));
+            }
+        }
     } else {
+        for target in &stopped_executor_targets {
+            match target.orch.delete_vm(&target.vm_id, true) {
+                Ok(()) => out.push_str(&format!(
+                    "Deleted stopped executor {} ({}, {}).\n",
+                    target.name,
+                    target.vm_id,
+                    target.orch.id()
+                )),
+                Err(e) => out.push_str(&format!(
+                    "Failed to delete stopped executor {} ({}, {}): {e}\n",
+                    target.name,
+                    target.vm_id,
+                    target.orch.id()
+                )),
+            }
+        }
+        for failure in &stopped_executor_failures {
+            out.push_str(&format!(
+                "Failed to inspect stopped executor on {}: {}\n",
+                failure.orchestrator, failure.error
+            ));
+        }
         for target in &to_delete {
             match target.orch.delete_image(&target.image) {
                 Ok(()) => out.push_str(&format!(
@@ -3221,6 +3376,7 @@ tags = ["latest"]
             keep: None,
             older_than: Some("7d".to_string()),
             dry_run: true,
+            prune_stopped_executors: false,
         };
         let out = run_vm_gc(&orchs, &args).expect("gc");
         assert!(
@@ -3246,6 +3402,7 @@ tags = ["latest"]
             keep: None,
             older_than: Some("7d".to_string()),
             dry_run: true,
+            prune_stopped_executors: false,
         };
 
         let out = run_vm_gc_with_format(&orchs, &args, true).expect("gc json");
@@ -3255,7 +3412,11 @@ tags = ["latest"]
         assert_eq!(parsed["command"], "ah vm gc");
         assert_eq!(parsed["dry_run"], true);
         assert_eq!(parsed["older_than"], "7d");
+        assert_eq!(parsed["prune_stopped_executors"], false);
         assert_eq!(parsed["candidate_count"], 1);
+        assert_eq!(parsed["stopped_executor_candidate_count"], 0);
+        assert_eq!(parsed["pruned_stopped_executor_count"], 0);
+        assert_eq!(parsed["stopped_executor_failure_count"], 0);
         assert_eq!(parsed["deleted_count"], 0);
         assert_eq!(parsed["failure_count"], 0);
         assert_eq!(parsed["candidates"][0]["image"], "ah-old");
@@ -3286,6 +3447,7 @@ tags = ["latest"]
             keep: Some(1),
             older_than: None,
             dry_run: false,
+            prune_stopped_executors: false,
         };
 
         let out = run_vm_gc(&orchs, &args).expect("gc");
@@ -3319,5 +3481,88 @@ tags = ["latest"]
             mock.calls_for("delete_vm").is_empty(),
             "GC must not delete VMs when applying image retention"
         );
+    }
+
+    #[test]
+    fn run_vm_gc_prunes_only_stopped_devcontainer_executors_when_requested() {
+        use ah_vm::mock::MockVmOrchestrator;
+        use ah_vm::{VmCreateOptions, VmOrchestrator as _};
+
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(10);
+        let mock = MockVmOrchestrator::new().with_image_at("ah-old", old_ts);
+        let stale_executor = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("ah-dc-old-executor"),
+                image: "ah-old",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create stale devcontainer executor");
+        let running_executor = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("ah-dc-running-executor"),
+                image: "ah-old",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create running devcontainer executor");
+        mock.start_vm(&running_executor).expect("start running executor");
+        let user_vm = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("user-container"),
+                image: "ah-old",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create non-AH container");
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let args = VmGcArgs {
+            keep: None,
+            older_than: Some("7d".to_string()),
+            dry_run: false,
+            prune_stopped_executors: true,
+        };
+
+        let out = run_vm_gc(&orchs, &args).expect("gc");
+
+        assert!(
+            out.contains("Deleted stopped executor ah-dc-old-executor"),
+            "stopped AH devcontainer executor should be pruned first: {out}"
+        );
+        assert!(
+            !out.contains("ah-dc-running-executor") && !out.contains("user-container"),
+            "running executors and non-AH containers must not be pruned: {out}"
+        );
+        assert!(
+            matches!(
+                mock.get_vm(&stale_executor),
+                Err(ah_vm::VmError::NotFound(_))
+            ),
+            "stopped AH devcontainer executor should be deleted"
+        );
+        assert!(
+            mock.get_vm(&running_executor).is_ok(),
+            "running AH devcontainer executor must be preserved"
+        );
+        assert!(
+            mock.get_vm(&user_vm).is_ok(),
+            "non-AH container must be preserved"
+        );
+        let delete_calls = mock.calls_for("delete_vm");
+        assert_eq!(delete_calls.len(), 1, "only the stale executor is removed");
+        assert_eq!(delete_calls[0].args[0], stale_executor);
+        assert_eq!(delete_calls[0].args[1], "force=true");
     }
 }

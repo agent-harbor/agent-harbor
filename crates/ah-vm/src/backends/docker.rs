@@ -342,6 +342,23 @@ impl VmOrchestrator for DockerOrchestrator {
         Ok(parse_ps_output(&raw).into_iter().map(row_to_vm_info).collect())
     }
 
+    fn vm_image(&self, vm: &VmId) -> Result<Option<String>, VmError> {
+        let raw = self.run_ok(&["inspect", vm.as_str()])?;
+        #[derive(Deserialize)]
+        struct Inspect {
+            #[serde(rename = "Config")]
+            config: InspectConfig,
+        }
+        #[derive(Deserialize)]
+        struct InspectConfig {
+            #[serde(rename = "Image")]
+            image: String,
+        }
+        let rows: Vec<Inspect> = serde_json::from_str(&raw)
+            .map_err(|e| VmError::OperationFailed(format!("parsing docker inspect output: {e}")))?;
+        Ok(rows.into_iter().next().map(|row| row.config.image))
+    }
+
     fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
         let mut args: Vec<String> = vec!["exec".to_string()];
         if let Some(user) = opts.user {

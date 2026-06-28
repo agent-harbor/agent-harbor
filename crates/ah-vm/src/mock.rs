@@ -76,6 +76,8 @@ use crate::{
 struct MockVm {
     /// Current VM metadata and state.
     info: VmInfo,
+    /// Image used to create this VM.
+    image: String,
     /// Named snapshots stored for this VM, keyed by snapshot name.
     /// The value is the snapshot identifier string returned to callers.
     snapshots: HashMap<String, String>,
@@ -416,6 +418,7 @@ impl VmOrchestrator for MockVmOrchestrator {
 
         let mock_vm = MockVm {
             info,
+            image: opts.image.to_owned(),
             snapshots: HashMap::new(),
         };
 
@@ -505,6 +508,15 @@ impl VmOrchestrator for MockVmOrchestrator {
 
         let vms = self.vms.lock().expect("lock poisoned");
         Ok(vms.values().map(|m| m.info.clone()).collect())
+    }
+
+    fn vm_image(&self, vm: &VmId) -> Result<Option<String>, VmError> {
+        self.record("vm_image", vec![vm.clone()]);
+
+        let vms = self.vms.lock().expect("lock poisoned");
+        vms.get(vm)
+            .map(|mock_vm| Some(mock_vm.image.clone()))
+            .ok_or_else(|| VmError::NotFound(vm.clone()))
     }
 
     fn exec(&self, vm: &VmId, cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {

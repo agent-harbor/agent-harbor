@@ -507,6 +507,16 @@ pub trait VmOrchestrator: Send + Sync {
     /// states (stopped, running, paused, error).
     fn list_vms(&self) -> Result<Vec<VmInfo>, VmError>;
 
+    /// Return the backing image for a VM/container when the backend can expose it.
+    ///
+    /// Container-backed session executors may keep old starting-point images alive
+    /// after they have stopped. Backends that do not have an image concept, or
+    /// cannot report it cheaply, should keep the default `Ok(None)` behavior.
+    fn vm_image(&self, vm: &VmId) -> Result<Option<String>, VmError> {
+        let _ = vm;
+        Ok(None)
+    }
+
     /// Execute a command inside the VM and wait for it to complete.
     ///
     /// The `cmd` slice contains the program and its arguments (e.g.,
