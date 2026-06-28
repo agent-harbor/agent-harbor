@@ -1541,7 +1541,15 @@ impl ReviewExecution {
 }
 
 fn uses_remote_review_sandbox(common: &ReviewCommonArgs) -> bool {
-    !common.no_sandbox && matches!(common.sandbox_type.as_str(), "vm" | "devcontainer")
+    !common.no_sandbox && matches!(review_launcher_sandbox_type(common), "vm" | "devcontainer")
+}
+
+fn review_launcher_sandbox_type(common: &ReviewCommonArgs) -> &str {
+    match common.sandbox_type.as_str() {
+        "remote-vm" => "vm",
+        "remote-devcontainer" => "devcontainer",
+        other => other,
+    }
 }
 
 fn review_recording_workspace_provider(
@@ -1549,7 +1557,7 @@ fn review_recording_workspace_provider(
     working_copy: WorkingCopyMode,
 ) -> Option<String> {
     if uses_remote_review_sandbox(common) {
-        Some(format!("remote-{}", common.sandbox_type))
+        Some(format!("remote-{}", review_launcher_sandbox_type(common)))
     } else if !matches!(working_copy, WorkingCopyMode::InPlace) {
         Some(working_copy.as_str().to_string())
     } else {
@@ -2468,9 +2476,10 @@ fn build_launcher_args_with_account(
     if common.no_sandbox {
         args.push("--no-sandbox".to_string());
     }
-    if common.sandbox_type != "local" {
+    let launcher_sandbox_type = review_launcher_sandbox_type(common);
+    if launcher_sandbox_type != "local" {
         args.push("--sandbox-type".to_string());
-        args.push(common.sandbox_type.clone());
+        args.push(launcher_sandbox_type.to_string());
     }
     if let Some(allow_network) = effective_review_allow_network(common) {
         args.push("--allow-network".to_string());
@@ -2692,7 +2701,7 @@ async fn prepare_review_workspace(
             exec_path: repo_root.to_path_buf(),
             cleanup_token: None,
             working_copy: working_copy.as_str().to_string(),
-            provider: format!("remote-{}", common.sandbox_type),
+            provider: format!("remote-{}", review_launcher_sandbox_type(common)),
             task_branch: None,
             base_commit,
         });
@@ -7996,6 +8005,40 @@ mod tests {
     }
 
     #[test]
+    fn launcher_args_normalize_remote_vm_sandbox_alias() {
+        let mut args = common_args();
+        args.sandbox_type = "remote-vm".to_string();
+        args.vm_orchestrator = "qemu".to_string();
+        args.vm_guest_os = "linux".to_string();
+        args.starting_point = Some(ah_domain_types::starting_point::StartingPointMode::Dirty);
+
+        let command_args = build_launcher_args(
+            &args,
+            Path::new("/tmp/review.prompt.md"),
+            Path::new("/workspace/repo"),
+            WorkingCopyMode::Isolated,
+        )
+        .expect("args");
+
+        assert!(
+            uses_remote_review_sandbox(&args),
+            "remote-vm must be treated as a remote review sandbox"
+        );
+        assert_eq!(
+            review_recording_workspace_provider(&args, WorkingCopyMode::Isolated).as_deref(),
+            Some("remote-vm")
+        );
+        assert!(command_args.windows(2).any(|w| w == ["--sandbox-type", "vm"]));
+        assert!(
+            !command_args.windows(2).any(|w| w == ["--sandbox-type", "remote-vm"]),
+            "remote-vm is a review-level alias; child launchers accept vm"
+        );
+        assert!(command_args.windows(2).any(|w| w == ["--vm-orchestrator", "qemu"]));
+        assert!(command_args.windows(2).any(|w| w == ["--vm-guest-os", "linux"]));
+        assert!(command_args.windows(2).any(|w| w == ["--starting-point", "dirty"]));
+    }
+
+    #[test]
     fn remote_review_launcher_preserves_requested_working_copy() {
         let mut args = common_args();
         args.sandbox_type = "devcontainer".to_string();
@@ -8058,6 +8101,29 @@ mod tests {
         assert_eq!(workspace.exec_path, repo.path());
         assert_eq!(workspace.cleanup_token, None);
         assert_eq!(workspace.provider, "remote-devcontainer");
+        assert_eq!(workspace.working_copy, "isolated");
+    }
+
+    #[tokio::test]
+    async fn remote_vm_alias_skips_host_workspace_snapshot_prepare() {
+        let mut args = common_args();
+        args.sandbox_type = "remote-vm".to_string();
+        args.vm_orchestrator = "qemu".to_string();
+        args.fs_snapshots = crate::tui::FsSnapshotsType::Zfs;
+        let repo = tempfile::tempdir().expect("temp repo should be created");
+
+        let workspace = prepare_review_workspace(
+            &args,
+            repo.path(),
+            "security-lifecycle",
+            WorkingCopyMode::Isolated,
+        )
+        .await
+        .expect("remote-vm review alias must not require host ZFS workspace preparation");
+
+        assert_eq!(workspace.exec_path, repo.path());
+        assert_eq!(workspace.cleanup_token, None);
+        assert_eq!(workspace.provider, "remote-vm");
         assert_eq!(workspace.working_copy, "isolated");
     }
 
