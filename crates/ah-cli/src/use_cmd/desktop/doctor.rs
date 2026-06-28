@@ -7,9 +7,13 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
+#[cfg(target_os = "linux")]
+use ah_automation_sessions::{EntityKind, Registry};
 use anyhow::Result;
 use clap::Args;
 use serde::Serialize;
+#[cfg(target_os = "linux")]
+use std::net::ToSocketAddrs;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
@@ -134,6 +138,42 @@ fn appium_default_endpoint_reachable() -> bool {
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok()
 }
 
+#[cfg(target_os = "linux")]
+fn appium_endpoint_reachable(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    addrs.into_iter().any(|addr| {
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn managed_appium_endpoint_reachable() -> bool {
+    let Ok(registry) = Registry::open(EntityKind::Desktop) else {
+        return false;
+    };
+    let Ok(entities) = registry.list() else {
+        return false;
+    };
+    entities.iter().any(|entity| {
+        entity
+            .rpc_endpoint
+            .as_deref()
+            .and_then(|endpoint| endpoint.strip_prefix("appium:"))
+            .is_some_and(appium_endpoint_reachable)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Report builder
 // ---------------------------------------------------------------------------
@@ -157,7 +197,8 @@ fn build_linux_report() -> CapabilityReport {
     let has_node = has_binary("node");
     let has_appium = has_binary("appium");
     let has_linux_desktop_webdriver = has_linux_desktop_webdriver_runtime();
-    let appium_server_running = appium_default_endpoint_reachable();
+    let appium_server_running =
+        appium_default_endpoint_reachable() || managed_appium_endpoint_reachable();
     let has_ffmpeg = has_binary("ffmpeg");
     let has_grim = has_binary("grim");
     let has_screenshot_capture =
@@ -351,6 +392,57 @@ impl DoctorArgs {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use ah_automation_sessions::{NewEntity, read_process_info};
+    use std::fs;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn write_test_log(name: &str, body: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("desktop-doctor");
+        fs::create_dir_all(&dir).expect("create desktop doctor test log dir");
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("system time").as_nanos();
+        let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+        fs::write(&path, body).expect("write desktop doctor test log");
+        path
+    }
+
+    fn log_failure_hint(path: &PathBuf) -> String {
+        format!(
+            "log={} size={} bytes",
+            path.display(),
+            fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+        )
+    }
 
     #[test]
     fn ffmpeg_formats_parser_requires_input_demuxer_token() {
@@ -438,5 +530,61 @@ mod tests {
         assert_eq!(entry.state, CapabilityState::Unavailable);
         assert_eq!(entry.reason_code.as_deref(), Some("service_not_running"));
         assert_eq!(entry.details.as_deref(), Some("Not running: appium-server"));
+    }
+
+    #[test]
+    #[serial_test::serial(desktop_doctor_env)]
+    fn managed_desktop_session_satisfies_appium_server_probe() {
+        let log = write_test_log(
+            "managed-desktop-session-appium-probe",
+            "verifies ah desktop doctor treats a live managed WebDriver endpoint as tree service availability\n",
+        );
+        let temp = tempfile::tempdir().expect("temp registry dir");
+        let _env = EnvGuard::set("AH_AUTOMATION_SESSIONS_DIR", temp.path());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake WebDriver listener");
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let process = read_process_info(std::process::id())
+            .expect("read current process")
+            .expect("current process should be visible");
+        let registry = Registry::open(EntityKind::Desktop).expect("open desktop registry");
+        registry
+            .register(NewEntity {
+                id: "d-managed-doctor-test".to_string(),
+                name: None,
+                profile: "local".to_string(),
+                pid: process.pid,
+                pid_start_time: process.start_time,
+                owner_pid: process.pid,
+                owner_pid_start_time: process.start_time,
+                rpc_endpoint: Some(format!("appium:{endpoint}")),
+                idle_timeout: Duration::from_secs(1800),
+            })
+            .expect("register fake managed desktop session");
+
+        assert!(
+            managed_appium_endpoint_reachable(),
+            "managed Appium endpoint should satisfy doctor service probe; {}",
+            log_failure_hint(&log)
+        );
+
+        let entry = build_entry(
+            "tree.read",
+            &[
+                ("atspi-2", true),
+                ("appium", true),
+                ("selenium-webdriver-at-spi", true),
+                ("appium-server", managed_appium_endpoint_reachable()),
+                ("node", true),
+            ],
+        );
+        assert_eq!(
+            entry.state,
+            CapabilityState::Available,
+            "tree.read should be available when a managed WebDriver session is alive; {}",
+            log_failure_hint(&log)
+        );
     }
 }

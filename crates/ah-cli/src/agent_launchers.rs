@@ -55,16 +55,29 @@ use crate::common_agent_flags::CommonAgentFlags;
 
 /// Compute an auto-generated AHR recording output path.
 ///
-/// Recordings are stored under `<data_dir>/agent-harbor/recordings/YYYY/MM/<session_id>.ahr`.
+/// The root honors the same isolation knobs as the daemon recording store:
+/// `AH_RECORDINGS_DIR`, then `AH_HOME/recordings`, then the platform default
+/// `<data_dir>/agent-harbor/recordings`.
 fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
     let id = session_id
         .map(|s| s.to_string())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now();
-    let recordings_dir = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("agent-harbor")
-        .join("recordings")
+    let recordings_root = std::env::var_os("AH_RECORDINGS_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("AH_HOME")
+                .filter(|value| !value.is_empty())
+                .map(|value| PathBuf::from(value).join("recordings"))
+        })
+        .unwrap_or_else(|| {
+            dirs::data_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("agent-harbor")
+                .join("recordings")
+        });
+    let recordings_dir = recordings_root
         .join(now.format("%Y").to_string())
         .join(now.format("%m").to_string());
     std::fs::create_dir_all(&recordings_dir).ok()?;
@@ -1285,6 +1298,75 @@ mod tests {
         assert!(
             !env_vars.iter().any(|value| value == "AH_SESSION_ID=stale-parent-session"),
             "ambient AH_SESSION_ID must not override the recorder-owned session id; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn computed_recording_path_honors_ah_home() {
+        let log = write_test_log(
+            "computed-recording-path-ah-home",
+            "verifies direct launcher fallback recordings stay inside isolated AH_HOME\n",
+        );
+        let home = tempfile::tempdir().expect("temp AH_HOME");
+        let _recordings = EnvGuard::unset("AH_RECORDINGS_DIR");
+        let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
+
+        let path = compute_ahr_path(Some("session-under-test")).unwrap_or_else(|| {
+            panic!(
+                "recording path should resolve under AH_HOME; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert!(
+            path.starts_with(home.path().join("recordings")),
+            "direct launcher recording path should remain in the isolated daemon home; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("session-under-test.ahr")
+        );
+        assert!(
+            path.parent().is_some_and(Path::exists),
+            "recording directory should be created eagerly; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn computed_recording_path_prefers_recordings_dir_over_ah_home() {
+        let log = write_test_log(
+            "computed-recording-path-recordings-dir",
+            "verifies explicit AH_RECORDINGS_DIR wins over AH_HOME for direct launcher recordings\n",
+        );
+        let home = tempfile::tempdir().expect("temp AH_HOME");
+        let recordings = tempfile::tempdir().expect("temp recordings dir");
+        let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
+        let _recordings = EnvGuard::set("AH_RECORDINGS_DIR", &recordings.path().to_string_lossy());
+
+        let path = compute_ahr_path(Some("session-under-test")).unwrap_or_else(|| {
+            panic!(
+                "recording path should resolve under AH_RECORDINGS_DIR; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert!(
+            path.starts_with(recordings.path()),
+            "explicit recording root must override AH_HOME; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("session-under-test.ahr")
+        );
+        assert!(
+            !path.starts_with(home.path()),
+            "recording path must not fall back to AH_HOME when AH_RECORDINGS_DIR is set; {}",
             log_failure_hint(&log)
         );
     }
