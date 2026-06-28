@@ -85,6 +85,7 @@ fn sample_spec(orchestrator: &str) -> VmLaunchSpec {
         server_ca_pin_sha256: String::new(),
         tenant_id: "ah-local".to_string(),
         project_id: Some("ah-local-default".to_string()),
+        runtime_env: std::collections::BTreeMap::new(),
     }
 }
 

@@ -40,7 +40,7 @@
 //! deployment by exporting `AH_VM_BASE_IMAGE` before starting the
 //! daemon.
 
-use std::collections::{HashMap, hash_map::DefaultHasher, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher, hash_map::Entry};
 use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -266,7 +266,7 @@ impl VmSessionLauncher for CloudInitVmSessionLauncher {
 
         let payload =
             build_bootstrap_payload(spec, "agent", "break-glass (LR3 cloud-init VM launcher)");
-        let user_data = render_cloud_init_yaml(&payload)
+        let user_data = render_cloud_init_yaml_for_vm_session(&payload, &spec.runtime_env)
             .map_err(|e| format!("render cloud-init bootstrap for '{}': {e}", spec.vm_name))?;
         let temp = tempfile::tempdir().map_err(|e| {
             format!(
@@ -388,6 +388,120 @@ fn build_bootstrap_payload(spec: &VmLaunchSpec, ssh_user: &str, purpose: &str) -
         creator,
         enrollment,
     )
+}
+
+fn render_cloud_init_yaml_for_vm_session(
+    payload: &BootstrapPayload,
+    runtime_env: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    if runtime_env.is_empty() {
+        return render_cloud_init_yaml(payload).map_err(|error| error.to_string());
+    }
+
+    let bootstrap_json = serde_json::to_string(payload).map_err(|error| error.to_string())?;
+    let dropin = systemd_runtime_env_dropin(runtime_env)?;
+    let mut write_files = vec![cloud_init_write_file(
+        "/var/lib/ah/bootstrap.json",
+        "0600",
+        "ah-enroll:ah-enroll",
+        &bootstrap_json,
+    )];
+    write_files.push(cloud_init_write_file(
+        "/etc/systemd/system/ah-enrollment-daemon.service.d/10-agent-harbor-runtime-env.conf",
+        "0644",
+        "root:root",
+        &dropin,
+    ));
+
+    let mut root = serde_yaml::Mapping::new();
+    root.insert(
+        serde_yaml::Value::String("write_files".to_string()),
+        serde_yaml::Value::Sequence(write_files),
+    );
+    root.insert(
+        serde_yaml::Value::String("runcmd".to_string()),
+        serde_yaml::Value::Sequence(vec![
+            serde_yaml::Value::Sequence(vec![
+                serde_yaml::Value::String("systemctl".to_string()),
+                serde_yaml::Value::String("daemon-reload".to_string()),
+            ]),
+            serde_yaml::Value::Sequence(vec![
+                serde_yaml::Value::String("systemctl".to_string()),
+                serde_yaml::Value::String("try-restart".to_string()),
+                serde_yaml::Value::String("--no-block".to_string()),
+                serde_yaml::Value::String("ah-enrollment-daemon.service".to_string()),
+            ]),
+        ]),
+    );
+    let yaml = serde_yaml::to_string(&serde_yaml::Value::Mapping(root))
+        .map_err(|error| error.to_string())?;
+    Ok(format!("#cloud-config\n{yaml}"))
+}
+
+fn cloud_init_write_file(
+    path: &str,
+    permissions: &str,
+    owner: &str,
+    content: &str,
+) -> serde_yaml::Value {
+    let mut file = serde_yaml::Mapping::new();
+    file.insert(
+        serde_yaml::Value::String("path".to_string()),
+        serde_yaml::Value::String(path.to_string()),
+    );
+    file.insert(
+        serde_yaml::Value::String("permissions".to_string()),
+        serde_yaml::Value::String(permissions.to_string()),
+    );
+    file.insert(
+        serde_yaml::Value::String("owner".to_string()),
+        serde_yaml::Value::String(owner.to_string()),
+    );
+    file.insert(
+        serde_yaml::Value::String("content".to_string()),
+        serde_yaml::Value::String(content.to_string()),
+    );
+    serde_yaml::Value::Mapping(file)
+}
+
+fn systemd_runtime_env_dropin(runtime_env: &BTreeMap<String, String>) -> Result<String, String> {
+    let mut dropin = String::from("[Service]\n");
+    for (key, value) in runtime_env {
+        validate_runtime_env_key(key)?;
+        if value.contains(['\0', '\n', '\r']) {
+            return Err(format!(
+                "runtime env value for {key} must not contain NUL or newlines"
+            ));
+        }
+        dropin.push_str("Environment=\"");
+        dropin.push_str(key);
+        dropin.push('=');
+        dropin.push_str(&systemd_environment_value_escape(value));
+        dropin.push_str("\"\n");
+    }
+    Ok(dropin)
+}
+
+fn validate_runtime_env_key(key: &str) -> Result<(), String> {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return Err("runtime env key must not be empty".to_string());
+    };
+    if !(first == '_' || first.is_ascii_alphabetic()) {
+        return Err(format!(
+            "runtime env key '{key}' is not a valid env identifier"
+        ));
+    }
+    if chars.any(|ch| !(ch == '_' || ch.is_ascii_alphanumeric())) {
+        return Err(format!(
+            "runtime env key '{key}' is not a valid env identifier"
+        ));
+    }
+    Ok(())
+}
+
+fn systemd_environment_value_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%")
 }
 
 fn active_vm_key(spec: &VmLaunchSpec) -> String {
@@ -691,6 +805,7 @@ mod tests {
             server_ca_pin_sha256: String::new(),
             tenant_id: "00000000-0000-0000-0000-000000000000".to_string(),
             project_id: Some("ah-local-default".to_string()),
+            runtime_env: BTreeMap::new(),
         }
     }
 
@@ -800,6 +915,54 @@ mod tests {
         assert!(
             expected_cancel_file.exists(),
             "normal teardown should signal the watchdog only after deleting the VM"
+        );
+    }
+
+    #[test]
+    fn cloud_init_runtime_env_writes_systemd_dropin_for_review_shell() {
+        let mut spec = sample_spec();
+        spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "vm-review".to_string());
+        spec.runtime_env
+            .insert("AH_AGENT_NIX_DEVELOP".to_string(), "always".to_string());
+        let payload =
+            build_bootstrap_payload(&spec, "agent", "break-glass (LR3 cloud-init VM launcher)");
+
+        let user_data = render_cloud_init_yaml_for_vm_session(&payload, &spec.runtime_env)
+            .expect("runtime env cloud-init renders");
+
+        assert!(
+            user_data.contains(
+                "/etc/systemd/system/ah-enrollment-daemon.service.d/10-agent-harbor-runtime-env.conf"
+            ),
+            "cloud-init must install an enrollment-daemon systemd drop-in: {user_data}"
+        );
+        assert!(
+            user_data.contains("AH_NIX_DEVSHELL=vm-review"),
+            "drop-in must preserve the project review devshell selector: {user_data}"
+        );
+        assert!(
+            user_data.contains("AH_AGENT_NIX_DEVELOP=always"),
+            "drop-in must force runtime agent launches into the cached shell: {user_data}"
+        );
+        assert!(
+            user_data.contains("try-restart") && user_data.contains("ah-enrollment-daemon.service"),
+            "cloud-init must reload/restart an already-active enrollment daemon: {user_data}"
+        );
+    }
+
+    #[test]
+    fn cloud_init_runtime_env_rejects_multiline_values() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "AH_NIX_DEVSHELL".to_string(),
+            "vm-review\nBAD=1".to_string(),
+        );
+
+        let err = systemd_runtime_env_dropin(&env).expect_err("newlines must be rejected");
+
+        assert!(
+            err.contains("must not contain NUL or newlines"),
+            "unexpected error: {err}"
         );
     }
 

@@ -5,7 +5,7 @@
 
 use clap::Args;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -1409,6 +1409,38 @@ impl AgentStartArgs {
         Ok(stage_build_root
             .or(output_build_root)
             .and_then(|value| clean_guest_cwd(Some(value))))
+    }
+
+    fn vm_session_runtime_env(&self, start_dir: &Path) -> BTreeMap<String, String> {
+        let recipe_path = match self.sandbox_type.as_str() {
+            "vm" if self.sandbox => discover_linux_vm_recipe(start_dir),
+            "devcontainer" if self.sandbox => discover_devcontainer_recipe(start_dir),
+            _ => return BTreeMap::new(),
+        };
+        let Ok(recipe_path) = recipe_path else {
+            return BTreeMap::new();
+        };
+        match Self::vm_session_runtime_env_from_recipe(&recipe_path) {
+            Ok(env) => env,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    recipe = %recipe_path.display(),
+                    "VM session runtime env: failed to read project recipe"
+                );
+                BTreeMap::new()
+            }
+        }
+    }
+
+    fn vm_session_runtime_env_from_recipe(
+        recipe_path: &Path,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        let text = fs::read_to_string(recipe_path)
+            .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+        let recipe = ah_vm_recipe::Recipe::from_str(&text)
+            .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
+        Ok(recipe.output.env.0)
     }
 
     fn devcontainer_image_workdir(&self, image_ref: &str) -> Option<String> {
@@ -5812,6 +5844,7 @@ impl AgentStartArgs {
                 _ => None,
             };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
+            let runtime_env = args.vm_session_runtime_env(&config.working_dir);
             let (credential_files, credential_env) =
                 Self::remote_credentials_for_config(agent_software, config).await?;
             let remote_model = Self::remote_model_for_config(agent_software, config).await?;
@@ -5890,6 +5923,7 @@ impl AgentStartArgs {
                 enrollment_timeout_ms: None,
                 credential_files,
                 credential_env,
+                runtime_env,
                 output_files,
             };
             let response = vm_provisioning::launch_vm_session_via_rest(&base_url, &req).await?;
@@ -11470,6 +11504,99 @@ tags = ["latest"]
                 .as_deref(),
             Some("/home/agent/demo"),
             "recipe-backed VM sessions should send the recipe's guest build root, not the host cwd"
+        );
+    }
+
+    #[test]
+    fn vm_session_runtime_env_uses_project_recipe_output_env() {
+        let root = tempfile::tempdir().expect("temp project root");
+        let ah_dir = root.path().join(".ah");
+        std::fs::create_dir_all(&ah_dir).expect("create .ah");
+        std::fs::write(
+            ah_dir.join("vm-recipe-linux.toml"),
+            r#"
+[recipe]
+name = "demo"
+description = "demo linux vm"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "vm"
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "bootstrap.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+
+[output.env]
+AH_NIX_DEVSHELL = "vm-review"
+AH_AGENT_NIX_DEVELOP = "always"
+"#,
+        )
+        .expect("write recipe");
+
+        let vm = vm_orch_test_args("vm", "qemu", "linux");
+        let env = vm.vm_session_runtime_env(root.path());
+
+        assert_eq!(
+            env.get("AH_NIX_DEVSHELL").map(String::as_str),
+            Some("vm-review")
+        );
+        assert_eq!(
+            env.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
+            Some("always")
+        );
+    }
+
+    #[test]
+    fn devcontainer_session_runtime_env_uses_project_recipe_output_env() {
+        let root = tempfile::tempdir().expect("temp project root");
+        let ah_dir = root.path().join(".ah");
+        std::fs::create_dir_all(&ah_dir).expect("create .ah");
+        std::fs::write(
+            ah_dir.join("devcontainer-recipe.toml"),
+            r#"
+[recipe]
+name = "demo"
+description = "demo linux devcontainer"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-agents-base-nixos:latest"
+family = "linux-nixos-24.11"
+flavor = "nixos"
+
+[[stage]]
+name = "bootstrap"
+script = "bootstrap.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+
+[output.env]
+AH_NIX_DEVSHELL = "vm-review"
+AH_AGENT_NIX_DEVELOP = "always"
+"#,
+        )
+        .expect("write recipe");
+
+        let devcontainer = vm_orch_test_args("devcontainer", "devcontainer", "linux");
+        let env = devcontainer.vm_session_runtime_env(root.path());
+
+        assert_eq!(
+            env.get("AH_NIX_DEVSHELL").map(String::as_str),
+            Some("vm-review")
+        );
+        assert_eq!(
+            env.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
+            Some("always")
         );
     }
 

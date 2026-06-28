@@ -180,6 +180,7 @@ fn launch_spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         server_ca_pin_sha256: String::new(),
         tenant_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
+        runtime_env: BTreeMap::new(),
     }
 }
 

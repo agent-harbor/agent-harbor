@@ -213,6 +213,7 @@ fn spec(orchestrator: &str, jti: &str, vm_name: &str) -> VmLaunchSpec {
         server_ca_pin_sha256: String::new(),
         tenant_id: "ignored-by-launcher".to_string(),
         project_id: Some("proj-1".to_string()),
+        runtime_env: std::collections::BTreeMap::new(),
     }
 }
 

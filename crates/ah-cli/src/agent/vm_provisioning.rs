@@ -62,6 +62,7 @@
 //! that drive `vm_provisioning` end-to-end without spinning up a
 //! REST server.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -875,6 +876,8 @@ pub struct VmSessionLaunchRestRequest<'a> {
     pub credential_files: Vec<AgentCredentialFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_env: Vec<AgentCredentialEnv>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_files: Vec<String>,
 }
@@ -967,6 +970,8 @@ mod tests {
 
     #[test]
     fn rest_launch_request_serializes_fs_snapshots() {
+        let runtime_env =
+            BTreeMap::from([("AH_NIX_DEVSHELL".to_string(), "vm-review".to_string())]);
         let request = VmSessionLaunchRestRequest {
             vm_orchestrator: "devcontainer",
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test",
@@ -991,6 +996,7 @@ mod tests {
             enrollment_timeout_ms: Some(1_000),
             credential_files: Vec::new(),
             credential_env: Vec::new(),
+            runtime_env,
             output_files: vec!["target/ah-review/report.json".to_string()],
         };
 
@@ -1005,6 +1011,7 @@ mod tests {
         assert_eq!(encoded["cpus"], 6);
         assert_eq!(encoded["memory_mb"], 12_288);
         assert_eq!(encoded["disk_gb"], 96);
+        assert_eq!(encoded["runtime_env"]["AH_NIX_DEVSHELL"], "vm-review");
         assert_eq!(encoded["output_files"][0], "target/ah-review/report.json");
     }
 }

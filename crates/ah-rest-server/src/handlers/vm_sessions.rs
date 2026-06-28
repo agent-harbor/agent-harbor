@@ -26,7 +26,7 @@
 //! elapses (`"timeout"`), the agent exits (`"agent_exited"`), or the
 //! launcher/dispatch path reports an error (`"error"`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -185,6 +185,11 @@ pub struct VmSessionLaunchRequest {
     /// agent process.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_env: Vec<AgentCredentialEnv>,
+    /// Non-secret runtime environment needed by the executor host before
+    /// it launches the scoped agent process. Unlike `credential_env`, these
+    /// values may affect the enrollment daemon itself.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_env: BTreeMap<String, String>,
     /// Relative files to collect from the executor-side cwd after the
     /// agent exits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -382,6 +387,7 @@ pub async fn launch(
         server_ca_pin_sha256: req.server_ca_pin_sha256.clone(),
         tenant_id: tenant_id.clone(),
         project_id: project_id.clone(),
+        runtime_env: req.runtime_env.clone(),
     };
     // Lifecycle: register the spec before any await that can expose this
     // session to concurrent stop/delete handlers. Those handlers first gate on
@@ -1573,6 +1579,7 @@ mod tests {
             enrollment_timeout_ms: Some(1_000),
             credential_files: Vec::new(),
             credential_env: Vec::new(),
+            runtime_env: BTreeMap::new(),
             output_files: Vec::new(),
         }
     }
@@ -1592,6 +1599,7 @@ mod tests {
             server_ca_pin_sha256: String::new(),
             tenant_id: DEFAULT_TENANT_ID.to_string(),
             project_id: Some(DEFAULT_PROJECT_ID.to_string()),
+            runtime_env: BTreeMap::new(),
         }
     }
 

@@ -157,6 +157,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         enrollment_timeout_ms: Some(5_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: vec!["target/ah-review/report.json".to_string()],
     };
 
@@ -229,6 +230,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
         enrollment_timeout_ms: None,
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -333,6 +335,7 @@ async fn cli_thin_client_propagates_timeout_status() {
         enrollment_timeout_ms: None,
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -369,6 +372,7 @@ async fn cli_thin_client_propagates_error_status() {
         enrollment_timeout_ms: None,
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 

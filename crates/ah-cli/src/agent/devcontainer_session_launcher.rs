@@ -202,6 +202,10 @@ impl DevcontainerSessionLauncher {
             "--env".to_string(),
             "XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache".to_string(),
         ]);
+        for (key, value) in &spec.runtime_env {
+            argv.push("--env".to_string());
+            argv.push(format!("{key}={value}"));
+        }
 
         // Recipe-authoring projects may want to inject extra env vars
         // via `AH_DEVCONTAINER_EXTRA_ENV` (semicolon-separated
@@ -575,6 +579,7 @@ mod tests {
             server_ca_pin_sha256: String::new(),
             tenant_id: "ah-local".to_string(),
             project_id: Some("project-x".to_string()),
+            runtime_env: std::collections::BTreeMap::new(),
         }
     }
 
@@ -635,7 +640,10 @@ mod tests {
     /// background.
     #[test]
     fn build_run_argv_carries_env_and_image() {
-        let spec = sample_spec();
+        let mut spec = sample_spec();
+        spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "vm-review".to_string());
+        spec.runtime_env
+            .insert("AH_AGENT_NIX_DEVELOP".to_string(), "always".to_string());
         let launcher = DevcontainerSessionLauncher::with_runtime("docker");
         let argv = launcher.build_run_argv(&spec, "BASE64_BLOB");
         assert!(argv.contains(&"run".to_string()));
@@ -657,6 +665,14 @@ mod tests {
         assert!(
             argv.iter().any(|a| a == "HOME=/var/lib/ah/bootstrap"),
             "carrier bootstrap must not inherit /home/agent while running as root: {argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|pair| pair == ["--env", "AH_NIX_DEVSHELL=vm-review"]),
+            "runtime env must expose the recipe devshell selector to the enrollment daemon: {argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|pair| pair == ["--env", "AH_AGENT_NIX_DEVELOP=always"]),
+            "runtime env must preserve the recipe nix-develop mode: {argv:?}"
         );
         assert!(
             argv.iter().any(|a| a == "XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share"),

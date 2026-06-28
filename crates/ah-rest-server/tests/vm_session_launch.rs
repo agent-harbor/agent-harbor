@@ -298,6 +298,10 @@ async fn rest_endpoint_launches_vm_session() {
         "server_ca_pin_sha256": "0123456789abcdef",
         "tenant_id": "lr3-test-tenant",
         "project_id": "lr3-test-project",
+        "runtime_env": {
+            "AH_NIX_DEVSHELL": "vm-review",
+            "AH_AGENT_NIX_DEVELOP": "always"
+        },
         "enrollment_timeout_ms": 5_000,
     });
 
@@ -348,6 +352,16 @@ async fn rest_endpoint_launches_vm_session() {
     assert_eq!(launch_calls[0].cpus, Some(6));
     assert_eq!(launch_calls[0].memory_mb, Some(12_288));
     assert_eq!(launch_calls[0].disk_gb, Some(96));
+    assert_eq!(
+        launch_calls[0].runtime_env.get("AH_NIX_DEVSHELL").map(String::as_str),
+        Some("vm-review"),
+        "handler must forward project runtime env into the VM launcher"
+    );
+    assert_eq!(
+        launch_calls[0].runtime_env.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
+        Some("always"),
+        "handler must forward the runtime nix-develop mode into the VM launcher"
+    );
 
     let enrolled_calls = harness.launcher.recorded_on_enrolled_calls().await;
     assert_eq!(
@@ -852,6 +866,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -1033,6 +1048,7 @@ fn vm_launch_spec_for_stop(vm_name: &str) -> VmLaunchSpec {
         server_ca_pin_sha256: String::new(),
         tenant_id: ADMISSION_TEST_TENANT.to_string(),
         project_id: Some("ah-local-default".to_string()),
+        runtime_env: std::collections::BTreeMap::new(),
     }
 }
 
@@ -1118,6 +1134,7 @@ async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_d
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -1347,6 +1364,7 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
         enrollment_timeout_ms: Some(2_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -1537,6 +1555,7 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
         enrollment_timeout_ms: Some(2_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -1814,6 +1833,7 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
         enrollment_timeout_ms: Some(2_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -2020,6 +2040,7 @@ async fn launch_rejects_parent_session_owned_by_another_tenant() {
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -2158,6 +2179,7 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 
@@ -2298,6 +2320,7 @@ async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
         credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
         output_files: Vec::new(),
     };
 

@@ -27,6 +27,7 @@
 //! [`crate::state::AppState`] at startup. The handler then drives the
 //! flow against that trait, owning steps 1 + 4 itself.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -87,6 +88,11 @@ pub struct VmLaunchSpec {
     /// Optional project id stamped into the JWT scope and the BI1
     /// payload.
     pub project_id: Option<String>,
+    /// Non-secret runtime environment needed before the executor-side
+    /// agent process exists. Project VM recipes use this for selectors
+    /// such as `AH_NIX_DEVSHELL` so the enrollment daemon can launch
+    /// agents inside the cached review shell.
+    pub runtime_env: BTreeMap<String, String>,
 }
 
 /// Pluggable hook the [`crate::handlers::vm_sessions::launch`] handler
@@ -175,6 +181,7 @@ pub struct StubVmSessionLaunchCall {
     pub cpus: Option<u32>,
     pub memory_mb: Option<u32>,
     pub disk_gb: Option<u32>,
+    pub runtime_env: BTreeMap<String, String>,
 }
 
 /// Test launcher that records every `launch()` invocation and registers
@@ -273,6 +280,7 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             cpus: spec.cpus,
             memory_mb: spec.memory_mb,
             disk_gb: spec.disk_gb,
+            runtime_env: spec.runtime_env.clone(),
         });
         if *self.fail_boot.lock().await {
             return Err(format!(
