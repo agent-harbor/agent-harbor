@@ -1639,6 +1639,20 @@ pub async fn get_task_sessions(
         .map_err(|err| ServerError::Internal(format!("Failed to look up task: {err}")))?
         .is_none()
     {
+        let session = state
+            .session_store
+            .get_session_for_tenant(&task_id, tenant_ctx.tenant_id().as_ref(), false)
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("Failed to look up standalone session: {err}"))
+            })?;
+        if session.is_some() {
+            return Ok(Json(TaskSessionsResponse {
+                task_id,
+                sessions: Vec::new(),
+                total: 0,
+            }));
+        }
         return Err(ServerError::TaskNotFound(task_id));
     }
 

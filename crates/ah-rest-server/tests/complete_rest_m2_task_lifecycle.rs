@@ -18,7 +18,7 @@ use ah_local_db::{CreateTaskParams, Database, TaskStore, TenantContext};
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, PauseTaskRequest, RepoConfig, RepoMode, ResumeTaskRequest,
     RuntimeConfig, RuntimeType, SessionEvent, SessionLogLevel, SessionStatus, TaskControlResponse,
-    TaskControlStatus,
+    TaskControlStatus, TaskSessionsResponse,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -531,6 +531,62 @@ async fn wait_for_log_count(client: &RestClient, session_id: &str, min_count: us
 
 fn response_ids(response: &TaskControlResponse) -> HashSet<String> {
     response.affected_sessions.iter().map(|session| session.id.clone()).collect()
+}
+
+#[tokio::test]
+async fn get_task_sessions_treats_existing_session_id_as_standalone_route() -> anyhow::Result<()> {
+    let mut log = TestLog::new("standalone-session-task-sessions");
+    let server = spawn_m2_server().await?;
+    let standalone_ids = server.store.create_session(&sample_task_request(1)).await?;
+    let standalone_session_id = standalone_ids.first().expect("standalone session id").clone();
+    log.record(format!("standalone_session_id={standalone_session_id}"));
+
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/tasks/{standalone_session_id}/sessions",
+            server.base_url
+        ))
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    log.record(format!("standalone response status={status} body={body}"));
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "standalone session routes should resolve without task-not-found 404s; log={}",
+        log.path.display()
+    );
+    let task_sessions: TaskSessionsResponse = serde_json::from_str(&body)?;
+    assert_eq!(task_sessions.task_id, standalone_session_id);
+    assert!(
+        task_sessions.sessions.is_empty(),
+        "standalone session fallback should not invent a task DAG; log={}",
+        log.path.display()
+    );
+    assert_eq!(task_sessions.total, 0);
+
+    let missing_id = format!("missing-{}", Uuid::new_v4());
+    let missing = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/tasks/{missing_id}/sessions",
+            server.base_url
+        ))
+        .send()
+        .await?;
+    let missing_status = missing.status();
+    let missing_body = missing.text().await?;
+    log.record(format!(
+        "missing response status={missing_status} body={missing_body}"
+    ));
+    assert_eq!(
+        missing_status,
+        reqwest::StatusCode::NOT_FOUND,
+        "genuinely missing task/session ids must remain 404; log={}",
+        log.path.display()
+    );
+
+    Ok(())
 }
 
 #[tokio::test]
