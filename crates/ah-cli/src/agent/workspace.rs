@@ -20,6 +20,7 @@ use ah_local_db::{
 };
 use anyhow::Context;
 use clap::{Args, Subcommand};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -308,6 +309,12 @@ impl WorkspacePrepareArgs {
                     base_branch = ?self.base_branch,
                     "Creating task branch in restored starting-point workspace"
                 );
+                if !matches!(
+                    workspace.provider,
+                    ah_fs_snapshots::SnapshotProviderKind::Git
+                ) {
+                    normalize_cloned_linked_worktree_gitdir(&workspace.exec_path)?;
+                }
                 match ensure_task_branch(&workspace.exec_path, task_id, self.base_branch.as_deref())
                 {
                     Ok(()) => Some(task_id.clone()),
@@ -540,6 +547,12 @@ impl WorkspacePrepareArgs {
                 base_branch = ?self.base_branch,
                 "Creating task branch in prepared workspace"
             );
+            if !matches!(
+                workspace.provider,
+                ah_fs_snapshots::SnapshotProviderKind::Git
+            ) {
+                normalize_cloned_linked_worktree_gitdir(&workspace.exec_path)?;
+            }
             match ensure_task_branch(&workspace.exec_path, task_id, self.base_branch.as_deref()) {
                 Ok(()) => {
                     tracing::info!(
@@ -898,6 +911,175 @@ fn workspace_prepare_provider_error(
     }
 }
 
+/// Filesystem snapshot providers can clone a Git linked worktree byte-for-byte.
+/// In that case the cloned workspace inherits a `.git` file pointing at the
+/// source worktree's private gitdir. Running `git checkout -b` in the clone
+/// would then rewrite the source worktree's HEAD/index and violate workspace
+/// isolation. Rehome that private gitdir into the cloned workspace while keeping
+/// the shared common object store/ref database.
+fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<()> {
+    let workspace = workspace
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize workspace {}", workspace.display()))?;
+    let git_file = workspace.join(".git");
+    if !git_file.is_file() {
+        return Ok(());
+    }
+
+    let content = fs::read_to_string(&git_file)
+        .with_context(|| format!("failed to read {}", git_file.display()))?;
+    let Some(raw_gitdir) = content.trim().strip_prefix("gitdir:") else {
+        return Ok(());
+    };
+    let raw_gitdir = raw_gitdir.trim();
+    if raw_gitdir.is_empty() {
+        return Ok(());
+    }
+
+    let gitdir = resolve_gitdir_path(&workspace, raw_gitdir)
+        .with_context(|| format!("failed to resolve gitdir target {raw_gitdir:?}"))?;
+    if gitdir.starts_with(&workspace) {
+        return Ok(());
+    }
+
+    let Some(common_dir) = resolve_linked_worktree_common_dir(&gitdir)? else {
+        return Ok(());
+    };
+
+    let local_gitdir = workspace.join(".ah-git").join("worktree");
+    if local_gitdir.exists() {
+        fs::remove_dir_all(&local_gitdir).with_context(|| {
+            format!(
+                "failed to replace existing local gitdir {}",
+                local_gitdir.display()
+            )
+        })?;
+    }
+    copy_dir_recursively(&gitdir, &local_gitdir).with_context(|| {
+        format!(
+            "failed to copy linked worktree gitdir from {} to {}",
+            gitdir.display(),
+            local_gitdir.display()
+        )
+    })?;
+    fs::write(
+        local_gitdir.join("commondir"),
+        format!("{}\n", common_dir.display()),
+    )
+    .with_context(|| {
+        format!(
+            "failed to rewrite {}",
+            local_gitdir.join("commondir").display()
+        )
+    })?;
+    fs::write(
+        local_gitdir.join("gitdir"),
+        format!("{}\n", git_file.display()),
+    )
+    .with_context(|| {
+        format!(
+            "failed to rewrite {}",
+            local_gitdir.join("gitdir").display()
+        )
+    })?;
+    fs::write(&git_file, format!("gitdir: {}\n", local_gitdir.display()))
+        .with_context(|| format!("failed to rewrite {}", git_file.display()))?;
+
+    Ok(())
+}
+
+fn resolve_gitdir_path(workspace: &Path, raw_gitdir: &str) -> anyhow::Result<PathBuf> {
+    let path = PathBuf::from(raw_gitdir);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        workspace.join(path)
+    };
+    Ok(path.canonicalize()?)
+}
+
+fn resolve_linked_worktree_common_dir(gitdir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let commondir_file = gitdir.join("commondir");
+    if !commondir_file.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&commondir_file)
+        .with_context(|| format!("failed to read {}", commondir_file.display()))?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let common_dir = PathBuf::from(raw);
+    let common_dir = if common_dir.is_absolute() {
+        common_dir
+    } else {
+        gitdir.join(common_dir)
+    };
+    Ok(Some(common_dir.canonicalize().with_context(|| {
+        format!(
+            "failed to canonicalize common git dir from {}",
+            commondir_file.display()
+        )
+    })?))
+}
+
+fn copy_dir_recursively(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("failed to create {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = dst.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_recursively(&source, &target)?;
+        } else if file_type.is_file() {
+            fs::copy(&source, &target).with_context(|| {
+                format!(
+                    "failed to copy {} to {}",
+                    source.display(),
+                    target.display()
+                )
+            })?;
+        } else if file_type.is_symlink() {
+            copy_symlink(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_symlink(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let target =
+        fs::read_link(src).with_context(|| format!("failed to read symlink {}", src.display()))?;
+    std::os::unix::fs::symlink(&target, dst).with_context(|| {
+        format!(
+            "failed to copy symlink {} to {}",
+            src.display(),
+            dst.display()
+        )
+    })
+}
+
+#[cfg(windows)]
+fn copy_symlink(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let target =
+        fs::read_link(src).with_context(|| format!("failed to read symlink {}", src.display()))?;
+    let target_metadata = fs::metadata(src)
+        .with_context(|| format!("failed to read symlink target metadata {}", src.display()))?;
+    if target_metadata.is_dir() {
+        std::os::windows::fs::symlink_dir(&target, dst)
+    } else {
+        std::os::windows::fs::symlink_file(&target, dst)
+    }
+    .with_context(|| {
+        format!(
+            "failed to copy symlink {} to {}",
+            src.display(),
+            dst.display()
+        )
+    })
+}
+
 /// Ensure a git branch for the task exists and is checked out.
 ///
 /// This function creates a new branch with the given task_id as name if it doesn't
@@ -1092,6 +1274,76 @@ mod tests {
             .and_then(|v| v.to_str())
             .unwrap_or_else(|| panic!("--{flag} has no default_value attribute"))
             .to_string()
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap_or_else(|error| panic!("failed to run git {args:?}: {error}"));
+        assert!(
+            output.status.success(),
+            "git {:?} in {} failed\nstdout:\n{}\nstderr:\n{}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn cloned_linked_worktree_gitdir_is_rehomed_before_task_branch_checkout() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(
+            &repo,
+            &["config", "user.email", "workspace@example.invalid"],
+        );
+        run_git(&repo, &["config", "user.name", "Workspace Test"]);
+        fs::write(repo.join("tracked.txt"), "base\n").expect("write tracked file");
+        run_git(&repo, &["add", "tracked.txt"]);
+        run_git(&repo, &["commit", "-qm", "initial"]);
+
+        let source_worktree = temp.path().join("source-worktree");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "source-review-base",
+                source_worktree.to_str().expect("worktree path is utf-8"),
+                "HEAD",
+            ],
+        );
+        let cloned_workspace = temp.path().join("cloned-workspace");
+        copy_dir_recursively(&source_worktree, &cloned_workspace).expect("copy linked worktree");
+
+        normalize_cloned_linked_worktree_gitdir(&cloned_workspace)
+            .expect("normalize cloned gitdir");
+        ensure_task_branch(&cloned_workspace, "ah-review-linked-gitdir-isolation", None)
+            .expect("create task branch in cloned workspace");
+
+        assert_eq!(
+            run_git(&source_worktree, &["branch", "--show-current"]),
+            "source-review-base",
+            "checking out a task branch in the clone must not move the source worktree"
+        );
+        assert_eq!(
+            run_git(&cloned_workspace, &["branch", "--show-current"]),
+            "ah-review-linked-gitdir-isolation"
+        );
+        let cloned_git_file =
+            fs::read_to_string(cloned_workspace.join(".git")).expect("read cloned .git file");
+        assert!(
+            cloned_git_file.contains(".ah-git"),
+            "cloned workspace should point at clone-local git metadata: {cloned_git_file}"
+        );
     }
 
     #[test]

@@ -3500,7 +3500,6 @@ struct ReviewWorkspaceCleanupTarget {
     #[serde(alias = "workspace")]
     exec_path: PathBuf,
     cleanup_token: Option<String>,
-    provider: Option<String>,
     task_branch: Option<String>,
     /// Snapshot HEAD recorded at workspace-prepare time. Optional for
     /// backward compatibility with manifests written before Issue C.
@@ -3517,7 +3516,6 @@ fn review_cleanup_targets_from_plans(
             reviewer: plan.reviewer.clone(),
             exec_path: plan.workspace.exec_path.clone(),
             cleanup_token: plan.workspace.cleanup_token.clone(),
-            provider: Some(plan.workspace.provider.clone()),
             task_branch: plan.workspace.task_branch.clone(),
             base_commit: plan.workspace.base_commit.clone(),
         })
@@ -4138,39 +4136,37 @@ async fn cleanup_review_workspaces(
             }
         }
 
-        if target.provider.as_deref() == Some("git") {
-            if let Some(branch) =
-                target.task_branch.as_deref().filter(|branch| branch.starts_with("ah-review-"))
-            {
-                if dry_run {
-                    println!("Would delete temporary review branch: {branch}");
-                } else {
-                    let exists = Command::new("git")
-                        .arg("-C")
-                        .arg(repo_root)
-                        .args(["show-ref", "--verify", "--quiet"])
-                        .arg(format!("refs/heads/{branch}"))
-                        .status()
-                        .await
-                        .with_context(|| format!("failed to check review branch {branch}"))?;
-                    if !exists.success() {
-                        continue;
-                    }
-                    let output = Command::new("git")
-                        .arg("-C")
-                        .arg(repo_root)
-                        .args(["branch", "-D", branch])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::piped())
-                        .output()
-                        .await
-                        .with_context(|| format!("failed to delete review branch {branch}"))?;
-                    if !output.status.success() {
-                        failures.push(format!(
-                            "failed to delete review branch {branch}: {}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ));
-                    }
+        if let Some(branch) =
+            target.task_branch.as_deref().filter(|branch| branch.starts_with("ah-review-"))
+        {
+            if dry_run {
+                println!("Would delete temporary review branch: {branch}");
+            } else {
+                let exists = Command::new("git")
+                    .arg("-C")
+                    .arg(repo_root)
+                    .args(["show-ref", "--verify", "--quiet"])
+                    .arg(format!("refs/heads/{branch}"))
+                    .status()
+                    .await
+                    .with_context(|| format!("failed to check review branch {branch}"))?;
+                if !exists.success() {
+                    continue;
+                }
+                let output = Command::new("git")
+                    .arg("-C")
+                    .arg(repo_root)
+                    .args(["branch", "-D", branch])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .await
+                    .with_context(|| format!("failed to delete review branch {branch}"))?;
+                if !output.status.success() {
+                    failures.push(format!(
+                        "failed to delete review branch {branch}: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
                 }
             }
         }
@@ -8565,7 +8561,6 @@ mod tests {
             targets[0].cleanup_token.as_deref(),
             Some("git:/tmp/workspace")
         );
-        assert_eq!(targets[0].provider.as_deref(), Some("git"));
         assert_eq!(
             targets[0].task_branch.as_deref(),
             Some("ah-review-security-12345678")
@@ -8820,7 +8815,6 @@ mod tests {
             reviewer: "security-auth".to_string(),
             exec_path: dir.path().join("missing-worktree"),
             cleanup_token: None,
-            provider: Some("git".to_string()),
             task_branch: Some("ah-review-security-auth-missing".to_string()),
             base_commit: None,
         };
@@ -8828,6 +8822,32 @@ mod tests {
         cleanup_review_workspaces(&[target], Path::new("."), false, false)
             .await
             .expect("missing review branch should be treated as already clean");
+    }
+
+    #[tokio::test]
+    async fn review_cleanup_deletes_temp_review_branch_for_zfs_provider() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_orphan_repo(&repo);
+        let branch = "ah-review-security-lifecycle-zfs-cleanup";
+        run_git_sync(&repo, &["branch", branch]);
+
+        let target = ReviewWorkspaceCleanupTarget {
+            reviewer: "security-lifecycle".to_string(),
+            exec_path: dir.path().join("zfs-workspace"),
+            cleanup_token: None,
+            task_branch: Some(branch.to_string()),
+            base_commit: None,
+        };
+
+        cleanup_review_workspaces(&[target], &repo, false, false)
+            .await
+            .expect("zfs review branch should be cleaned");
+
+        assert!(
+            !list_branches(&repo).iter().any(|existing| existing == branch),
+            "temporary review branch {branch} should be deleted for non-git providers"
+        );
     }
 
     #[test]
