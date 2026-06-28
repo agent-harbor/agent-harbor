@@ -21,7 +21,7 @@ set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypas
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
-PRECOMMIT_CMD := if os_family() == "windows" { "prek" } else { "pre-commit" }
+PRECOMMIT_CMD := "prek"
 PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre-commit-config.yaml" } else { "" }
 
 # Per-platform AgentFS provider list passed to `bench/ah_bench.py --fs`.

@@ -705,22 +705,38 @@ enum ZfsCleanupAction {
 }
 
 trait ZfsCleanupExecutor {
-    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction);
+    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) -> Result<()>;
 }
 
 impl ZfsCleanupExecutor for DaemonClient {
-    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) {
+    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) -> Result<()> {
         match action {
             ZfsCleanupAction::Unmount(dataset) => {
-                let _ = self.unmount_zfs(dataset);
+                self.unmount_zfs(dataset).map_err(|err| {
+                    ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                        "failed to unmount ZFS dataset {dataset}: {err}"
+                    ))
+                })?;
             }
-            ZfsCleanupAction::RemoveDirectory(path) => {
-                let _ = std::fs::remove_dir_all(path);
-            }
+            ZfsCleanupAction::RemoveDirectory(path) => match std::fs::remove_dir_all(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                        "failed to remove temporary ZFS mountpoint {}: {err}",
+                        path.display()
+                    )));
+                }
+            },
             ZfsCleanupAction::Delete(target) => {
-                let _ = self.delete_zfs(target);
+                self.delete_zfs(target).map_err(|err| {
+                    ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                        "failed to delete ZFS target {target}: {err}"
+                    ))
+                })?;
             }
         }
+        Ok(())
     }
 }
 
@@ -777,9 +793,19 @@ fn zfs_snapshot_cleanup_plan(snapshot: &str) -> Result<Vec<ZfsCleanupAction>> {
 fn execute_zfs_cleanup_plan<E: ZfsCleanupExecutor + ?Sized>(
     executor: &E,
     actions: &[ZfsCleanupAction],
-) {
+) -> Result<()> {
+    let mut failures = Vec::new();
     for action in actions {
-        executor.execute_zfs_cleanup_action(action);
+        if let Err(error) = executor.execute_zfs_cleanup_action(action) {
+            failures.push(format!("{action:?}: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(
+            failures.join("; "),
+        ))
     }
 }
 
@@ -823,7 +849,13 @@ impl<E: ZfsCleanupExecutor + ?Sized> Drop for PartialZfsCleanup<'_, E> {
                 actions = ?plan,
                 "rolling back partially prepared ZFS resources"
             );
-            execute_zfs_cleanup_plan(self.executor, &plan);
+            if let Err(error) = execute_zfs_cleanup_plan(self.executor, &plan) {
+                tracing::warn!(
+                    error = %error,
+                    actions = ?plan,
+                    "failed to roll back partially prepared ZFS resources"
+                );
+            }
         }
     }
 }
@@ -1377,14 +1409,14 @@ impl FsSnapshotProvider for ZfsProvider {
                 let snapshot = parts[2];
                 let clone = parts[3];
                 let plan = zfs_cow_cleanup_plan(snapshot, clone);
-                execute_zfs_cleanup_plan(&self.daemon_client, &plan);
+                execute_zfs_cleanup_plan(&self.daemon_client, &plan)?;
             }
             Ok(())
         } else if token.starts_with("zfs:branch:") {
             // Format: zfs:branch:clone_name
             let clone = token.strip_prefix("zfs:branch:").unwrap_or(token);
             let plan = zfs_branch_cleanup_plan(clone);
-            execute_zfs_cleanup_plan(&self.daemon_client, &plan);
+            execute_zfs_cleanup_plan(&self.daemon_client, &plan)?;
             Ok(())
         } else if token.starts_with("zfs:reuse:") {
             // Format: zfs:reuse:branch_id
@@ -1396,7 +1428,7 @@ impl FsSnapshotProvider for ZfsProvider {
             Ok(())
         } else if zfs_owned_snapshot_id(token) {
             let plan = zfs_snapshot_cleanup_plan(token)?;
-            execute_zfs_cleanup_plan(&self.daemon_client, &plan);
+            execute_zfs_cleanup_plan(&self.daemon_client, &plan)?;
             Ok(())
         } else {
             Err(ah_fs_snapshots_traits::Error::provider(format!(
@@ -1426,8 +1458,44 @@ mod tests {
     }
 
     impl ZfsCleanupExecutor for RecordingZfsCleanupExecutor {
-        fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) {
+        fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) -> Result<()> {
             self.actions.lock().expect("cleanup actions mutex").push(action.clone());
+            Ok(())
+        }
+    }
+
+    struct FailingZfsCleanupExecutor {
+        actions: Mutex<Vec<ZfsCleanupAction>>,
+        fail_unmount: bool,
+        fail_delete: bool,
+    }
+
+    impl FailingZfsCleanupExecutor {
+        fn new(fail_unmount: bool, fail_delete: bool) -> Self {
+            Self {
+                actions: Mutex::new(Vec::new()),
+                fail_unmount,
+                fail_delete,
+            }
+        }
+
+        fn actions(&self) -> Vec<ZfsCleanupAction> {
+            self.actions.lock().expect("cleanup actions mutex").clone()
+        }
+    }
+
+    impl ZfsCleanupExecutor for FailingZfsCleanupExecutor {
+        fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) -> Result<()> {
+            self.actions.lock().expect("cleanup actions mutex").push(action.clone());
+            match action {
+                ZfsCleanupAction::Unmount(_) if self.fail_unmount => Err(
+                    ah_fs_snapshots_traits::Error::snapshot_cleanup("simulated unmount failure"),
+                ),
+                ZfsCleanupAction::Delete(_) if self.fail_delete => Err(
+                    ah_fs_snapshots_traits::Error::snapshot_cleanup("simulated delete failure"),
+                ),
+                _ => Ok(()),
+            }
         }
     }
 
@@ -1562,8 +1630,9 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// Verifies that cleanup removes the temporary clone mountpoint path
-    /// used by the ZFS daemon/provider fallback.
+    /// Verifies that cleanup removes the temporary clone mountpoint path used
+    /// by the ZFS daemon/provider fallback even when the fake dataset cannot
+    /// ultimately be destroyed.
     #[test]
     fn test_cleanup_removes_temporary_clone_mountpoint() {
         let _log = std::fs::File::create(format!(
@@ -1579,11 +1648,42 @@ mod tests {
 
         let result = provider.cleanup(&format!("zfs:branch:{clone}"));
 
-        assert!(result.is_ok());
+        assert!(
+            result.is_err(),
+            "fake ZFS clone deletion should fail instead of being silently ignored"
+        );
         assert!(
             !mountpoint.exists(),
             "cleanup must remove temporary ZFS clone mountpoint {}",
             mountpoint.display()
+        );
+    }
+
+    /// Verifies cleanup executes the whole teardown plan but reports any
+    /// failing action instead of returning success while leaving ZFS resources
+    /// behind.
+    #[test]
+    fn zfs_cleanup_plan_reports_failures_after_attempting_all_actions() {
+        let _log_path = write_test_log(
+            "cleanup-plan-reports-failures",
+            "verifies failed cleanup actions are surfaced after the full plan is attempted\n",
+        );
+        let clone = "pool/work-ah_clone_cleanup_failure";
+        let plan = zfs_branch_cleanup_plan(clone);
+        let executor = FailingZfsCleanupExecutor::new(true, true);
+
+        let error = execute_zfs_cleanup_plan(&executor, &plan)
+            .expect_err("failed unmount/delete actions must make cleanup fail");
+
+        assert_eq!(executor.actions(), plan);
+        let message = error.to_string();
+        assert!(
+            message.contains("simulated unmount failure"),
+            "cleanup error should include unmount failure: {message}"
+        );
+        assert!(
+            message.contains("simulated delete failure"),
+            "cleanup error should include delete failure: {message}"
         );
     }
 
@@ -1699,8 +1799,10 @@ mod tests {
             vec![ZfsCleanupAction::Delete(snapshot.to_string())]
         );
         assert!(
-            ZfsProvider::new().cleanup(snapshot).is_ok(),
-            "cleanup must accept stored AH-owned raw ZFS snapshot IDs"
+            !ZfsProvider::new()
+                .cleanup(snapshot)
+                .is_err_and(|error| error.to_string().contains("Invalid ZFS cleanup token")),
+            "public cleanup must route AH-owned raw snapshot IDs to deletion instead of rejecting them"
         );
     }
 

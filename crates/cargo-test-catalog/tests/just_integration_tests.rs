@@ -161,6 +161,45 @@ fn cargo_test_catalog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_cargo-test-catalog")
 }
 
+/// Verifies the pre-commit hook runner used by Justfile recipes matches the
+/// Nix-managed developer environment, which packages `prek` rather than the
+/// Python `pre-commit` executable.
+#[test]
+fn just_precommit_cmd_defaults_to_prek() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "just-precommit-cmd-defaults-to-prek");
+
+    append_to_log(&log, "Testing PRECOMMIT_CMD Justfile default...")?;
+
+    if !just_is_available() {
+        append_to_log(&log, "ERROR: just command not available")?;
+        panic_with_log("just command is required for this regression test", &log);
+    }
+
+    let workspace_root = match find_workspace_root() {
+        Ok(root) => root,
+        Err(e) => {
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this regression test", &log);
+        }
+    };
+
+    let precommit_cmd = just_evaluate(&workspace_root, "PRECOMMIT_CMD")?;
+    append_to_log(&log, &format!("PRECOMMIT_CMD={precommit_cmd}"))?;
+
+    if precommit_cmd != "prek" {
+        append_to_log(
+            &log,
+            "ERROR: PRECOMMIT_CMD must default to the Nix-packaged `prek` executable",
+        )?;
+        panic_with_log("PRECOMMIT_CMD should default to prek", &log);
+    }
+
+    append_to_log(&log, "just_precommit_cmd_defaults_to_prek: PASSED")?;
+
+    Ok(())
+}
+
 /// Verifies that TUI helper programs required by workspace tests are present in
 /// the shared Rust test-binary build list.
 #[test]
