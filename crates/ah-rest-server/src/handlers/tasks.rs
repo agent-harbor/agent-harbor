@@ -24,6 +24,7 @@ use crate::fleet_assignment::{
     AvailableHost, FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet,
 };
 use crate::handlers::agentfs::require_agentfs_branch_access;
+use crate::handlers::sessions::legacy_session_material_exists;
 use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
 use crate::state::AppState;
 use ah_core::task_executor::TaskExecutor as _;
@@ -1646,7 +1647,9 @@ pub async fn get_task_sessions(
             .map_err(|err| {
                 ServerError::Internal(format!("Failed to look up standalone session: {err}"))
             })?;
-        if session.is_some() {
+        if session.is_some()
+            || legacy_session_material_exists(&state, &tenant_ctx, &task_id).await?
+        {
             return Ok(Json(TaskSessionsResponse {
                 task_id,
                 sessions: Vec::new(),

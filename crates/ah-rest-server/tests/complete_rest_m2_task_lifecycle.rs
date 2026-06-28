@@ -195,6 +195,12 @@ impl Drop for M2Server {
 }
 
 async fn spawn_m2_server() -> anyhow::Result<M2Server> {
+    spawn_m2_server_with_recordings_dir(None).await
+}
+
+async fn spawn_m2_server_with_recordings_dir(
+    recordings_dir: Option<std::path::PathBuf>,
+) -> anyhow::Result<M2Server> {
     let db = Arc::new(Database::open_in_memory().await?);
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     let harness = Arc::new(LifecycleHarness::default());
@@ -202,6 +208,7 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         enable_cors: true,
+        recordings_dir,
         ..ServerConfig::default()
     };
 
@@ -585,6 +592,77 @@ async fn get_task_sessions_treats_existing_session_id_as_standalone_route() -> a
         "genuinely missing task/session ids must remain 404; log={}",
         log.path.display()
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_task_sessions_treats_ahr_only_session_id_as_standalone_route() -> anyhow::Result<()> {
+    let mut log = TestLog::new("ahr-only-session-task-sessions");
+    let temp = tempfile::tempdir()?;
+    let recordings_dir = temp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir)?;
+    let session_id = format!("ahr-only-{}", Uuid::new_v4());
+
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        recordings_dir.clone(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    registry.write_event(
+        &session_id,
+        &SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+        0,
+    )?;
+    registry.flush_session(&session_id);
+    log.record(format!(
+        "wrote AHR-only session {session_id} under {}",
+        recordings_dir.display()
+    ));
+
+    let server = spawn_m2_server_with_recordings_dir(Some(recordings_dir)).await?;
+    let sessions_response = reqwest::Client::new()
+        .get(format!("{}/api/v1/sessions?perPage=50", server.base_url))
+        .send()
+        .await?;
+    let sessions_status = sessions_response.status();
+    let sessions_body = sessions_response.text().await?;
+    log.record(format!(
+        "session list status={sessions_status} body={sessions_body}"
+    ));
+    assert_eq!(
+        sessions_status,
+        reqwest::StatusCode::OK,
+        "session listing should see AHR-only recordings; log={}",
+        log.path.display()
+    );
+    assert!(
+        sessions_body.contains(&session_id),
+        "test setup must reproduce an AHR-only session visible to /api/v1/sessions; log={}",
+        log.path.display()
+    );
+
+    let task_sessions_response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/tasks/{session_id}/sessions",
+            server.base_url
+        ))
+        .send()
+        .await?;
+    let task_sessions_status = task_sessions_response.status();
+    let task_sessions_body = task_sessions_response.text().await?;
+    log.record(format!(
+        "task sessions status={task_sessions_status} body={task_sessions_body}"
+    ));
+    assert_eq!(
+        task_sessions_status,
+        reqwest::StatusCode::OK,
+        "task-session route should accept AHR-only standalone session ids; log={}",
+        log.path.display()
+    );
+    let task_sessions: TaskSessionsResponse = serde_json::from_str(&task_sessions_body)?;
+    assert_eq!(task_sessions.task_id, session_id);
+    assert!(task_sessions.sessions.is_empty());
+    assert_eq!(task_sessions.total, 0);
 
     Ok(())
 }
