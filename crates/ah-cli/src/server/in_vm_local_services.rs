@@ -4580,6 +4580,19 @@ async fn git_head_present(cwd: &Path) -> Result<bool, String> {
     .map(|out| out.status.success())
 }
 
+async fn git_worktree_present(cwd: &Path) -> Result<bool, String> {
+    let out = run_git_workspace_output(
+        cwd,
+        &["rev-parse", "--is-inside-work-tree"],
+        "git rev-parse --is-inside-work-tree",
+    )
+    .await?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
 /// Run `git -C <cwd> diff HEAD` and return the captured stdout.
 ///
 /// When `HEAD` is unborn (a brand-new `git init` with no commits) we
@@ -4687,6 +4700,9 @@ async fn run_git_diff_path(cwd: &Path, path: &str) -> Result<String, String> {
         return Ok(String::from_utf8_lossy(&out.stdout).to_string());
     }
 
+    if !git_worktree_present(cwd).await? {
+        return Err("workspace is not a Git worktree".to_string());
+    }
     if !cwd.join(path).is_file() {
         return Ok(String::new());
     }

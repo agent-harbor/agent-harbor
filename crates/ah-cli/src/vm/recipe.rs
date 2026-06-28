@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use ah_vm::VmOrchestrator;
 use ah_vm_recipe::{
     BaseKind, BuildOptions, BuildVmCleanupWatchdogCommand, HostFileCacheKeyMode, Recipe,
-    RecipeDriver, Stage, StageEnv, StageHostFile,
+    RecipeDriver, Retention, Stage, StageEnv, StageHostFile,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -1620,7 +1620,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let work_dir = vm_recipe_work_dir("starting-point");
     let _ = std::fs::create_dir_all(&work_dir);
     let cleanup_watchdog = vm_recipe_cleanup_watchdog_command(orch.id());
-    let driver = RecipeDriver::new(orch, work_dir);
+    let driver = RecipeDriver::new(orch.clone(), work_dir);
     let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
     let sp_outcome = driver.build(
         &sp_recipe,
@@ -1638,6 +1638,12 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     )?;
     let sp_image = sp_outcome.image_name.clone();
     let sp_cache_key = sp_outcome.cache_key.clone();
+    let retention = apply_starting_point_retention(
+        orch.as_ref(),
+        &sp_image,
+        &tag_suffix,
+        recipe.output.retention.as_ref(),
+    )?;
     let starting_point_build = serde_json::json!({
         "image": sp_image.clone(),
         "cache_key": sp_cache_key,
@@ -1663,15 +1669,155 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             "materialization_key": materialization_key,
             "layer3": layer3_build,
             "build": starting_point_build,
+            "retention": {
+                "deleted_count": retention.deleted.len(),
+                "deleted": retention.deleted,
+                "failure_count": retention.failures.len(),
+                "failures": retention.failures,
+            },
         }))? + "\n")
     } else {
+        let retention_line = if retention.deleted.is_empty() && retention.failures.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "retention: deleted {} old starting-point image(s), {} failure(s)\n",
+                retention.deleted.len(),
+                retention.failures.len()
+            )
+        };
         Ok(format!(
             "ah vm starting-point: mode={mode} ref={target_ref} sha={sha_output}\n\
              layer3 image: {layer3_image}\n\
-             starting-point image: {}\n",
-            sp_image
+             starting-point image: {}\n\
+             {}",
+            sp_image, retention_line
         ))
     }
+}
+
+#[derive(Default)]
+struct StartingPointRetentionOutcome {
+    deleted: Vec<String>,
+    failures: Vec<String>,
+}
+
+#[derive(Clone)]
+struct StartingPointRetentionEntry {
+    image: String,
+    label: String,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    is_current: bool,
+}
+
+fn apply_starting_point_retention<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    current_image: &str,
+    tag_suffix: &str,
+    retention: Option<&Retention>,
+) -> Result<StartingPointRetentionOutcome> {
+    let Some(retention) = retention else {
+        return Ok(StartingPointRetentionOutcome::default());
+    };
+    if retention.keep_count.is_none() && retention.keep_for.is_none() {
+        return Ok(StartingPointRetentionOutcome::default());
+    }
+    let Some(prefix) = starting_point_image_prefix(current_image, tag_suffix) else {
+        return Ok(StartingPointRetentionOutcome::default());
+    };
+    let cutoff = match &retention.keep_for {
+        Some(duration) => Some(chrono::Utc::now() - parse_human_duration(duration)?),
+        None => None,
+    };
+
+    let mut outcome = StartingPointRetentionOutcome::default();
+    let images = match orch.list_images() {
+        Ok(images) => images,
+        Err(error) => {
+            outcome.failures.push(format!("list images on {}: {error}", orch.id()));
+            return Ok(outcome);
+        }
+    };
+    let mut entries = images
+        .into_iter()
+        .filter(|image| image_reference_starts_with(image, &prefix))
+        .map(|image| {
+            let label = image_gc_label(&image);
+            let created_at = orch.image_created_at(&image).ok();
+            let is_current = image_reference_equals(&image, current_image);
+            StartingPointRetentionEntry {
+                image,
+                label,
+                created_at,
+                is_current,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    entries.sort_by(|a, b| match (a.created_at, b.created_at) {
+        (Some(a_ts), Some(b_ts)) => a_ts.cmp(&b_ts).then_with(|| a.label.cmp(&b.label)),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => a.label.cmp(&b.label),
+    });
+
+    let keep_start = retention.keep_count.map(|keep| entries.len().saturating_sub(keep));
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.is_current {
+            continue;
+        }
+        let outside_count_retention = keep_start.map(|start| idx < start).unwrap_or(true);
+        let outside_age_retention = match (cutoff, entry.created_at) {
+            (Some(cutoff), Some(created_at)) => created_at <= cutoff,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let should_delete = match (retention.keep_count, cutoff) {
+            (Some(_), Some(_)) => outside_count_retention && outside_age_retention,
+            (Some(_), None) => outside_count_retention,
+            (None, Some(_)) => outside_age_retention,
+            (None, None) => false,
+        };
+        if !should_delete {
+            continue;
+        }
+
+        match orch.delete_image(&entry.image) {
+            Ok(()) => outcome.deleted.push(entry.label.clone()),
+            Err(error) => {
+                outcome
+                    .failures
+                    .push(format!("delete {} on {}: {error}", entry.label, orch.id()))
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+fn starting_point_image_prefix(current_image: &str, tag_suffix: &str) -> Option<String> {
+    let base = current_image.strip_suffix(tag_suffix)?;
+    Some(format!("{base}startingpoint-"))
+}
+
+fn image_reference_starts_with(image: &str, prefix: &str) -> bool {
+    image_reference_variants(image)
+        .into_iter()
+        .any(|value| value.starts_with(prefix))
+}
+
+fn image_reference_equals(image: &str, target: &str) -> bool {
+    image_reference_variants(image).into_iter().any(|value| value == target)
+}
+
+fn image_reference_variants(image: &str) -> Vec<String> {
+    let label = image_gc_label(image);
+    let stem = Path::new(&label).file_stem().and_then(|stem| stem.to_str()).map(str::to_string);
+    let mut variants = vec![image.to_string(), label];
+    if let Some(stem) = stem {
+        variants.push(stem);
+    }
+    variants
 }
 
 fn starting_point_tag_suffix(mode: &str, sha_output: &str, materialization_key: &str) -> String {
@@ -3506,6 +3652,95 @@ tags = ["latest"]
     }
 
     #[test]
+    fn starting_point_image_prefix_handles_vm_filenames_and_oci_tags() {
+        assert_eq!(
+            starting_point_image_prefix(
+                "ah-linux-nixos-24.11-agent-harbor-startingpoint-abc123-deadbeef",
+                "startingpoint-abc123-deadbeef"
+            )
+            .as_deref(),
+            Some("ah-linux-nixos-24.11-agent-harbor-startingpoint-")
+        );
+        assert_eq!(
+            starting_point_image_prefix(
+                "ah-linux-nixos-agent-harbor:startingpoint-abc123-deadbeef",
+                "startingpoint-abc123-deadbeef"
+            )
+            .as_deref(),
+            Some("ah-linux-nixos-agent-harbor:startingpoint-")
+        );
+    }
+
+    #[test]
+    fn starting_point_retention_prunes_only_old_layer4_images_for_current_recipe() {
+        use ah_vm::VmOrchestrator as _;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let prefix = "/store/ah-linux-nixos-24.11-agent-harbor-startingpoint-";
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(5);
+        let mid_ts = chrono::Utc::now() - chrono::Duration::days(4);
+        let recent_ts = chrono::Utc::now() - chrono::Duration::days(1);
+        let current_ts = chrono::Utc::now();
+        let current_image = "ah-linux-nixos-24.11-agent-harbor-startingpoint-current";
+        let mock = MockVmOrchestrator::new()
+            .with_image_at("/store/ah-linux-nixos-24.11-agent-harbor.qcow2", old_ts)
+            .with_image_at("/store/ah-linux-nixos-base.qcow2", old_ts)
+            .with_image_at("/store/ah-other-project-startingpoint-old.qcow2", old_ts)
+            .with_image_at(&format!("{prefix}old.qcow2"), old_ts)
+            .with_image_at(&format!("{prefix}mid.qcow2"), mid_ts)
+            .with_image_at(&format!("{prefix}recent.qcow2"), recent_ts)
+            .with_image_at(&format!("/store/{current_image}.qcow2"), current_ts);
+        let retention = Retention {
+            keep_count: Some(2),
+            keep_for: None,
+        };
+
+        let outcome = apply_starting_point_retention(
+            &mock,
+            current_image,
+            "startingpoint-current",
+            Some(&retention),
+        )
+        .expect("starting-point retention should run");
+
+        assert_eq!(
+            outcome.deleted,
+            vec![
+                "ah-linux-nixos-24.11-agent-harbor-startingpoint-old.qcow2".to_string(),
+                "ah-linux-nixos-24.11-agent-harbor-startingpoint-mid.qcow2".to_string()
+            ],
+            "only old Layer-4 images for this recipe should be pruned"
+        );
+        assert!(
+            outcome.failures.is_empty(),
+            "unexpected failures: {:?}",
+            outcome.failures
+        );
+        let images = mock.list_images().expect("list images after retention");
+        assert!(
+            images.contains(&"/store/ah-linux-nixos-24.11-agent-harbor.qcow2".to_string()),
+            "Layer-3 project image must not be matched by Layer-4 retention"
+        );
+        assert!(
+            images.contains(&"/store/ah-linux-nixos-base.qcow2".to_string()),
+            "base image must not be matched by Layer-4 retention"
+        );
+        assert!(
+            images.contains(&"/store/ah-other-project-startingpoint-old.qcow2".to_string()),
+            "other recipes' starting-point images must not be pruned"
+        );
+        assert!(
+            images.contains(&format!("/store/{current_image}.qcow2")),
+            "the just-built starting-point image must always be preserved"
+        );
+        assert_eq!(
+            mock.calls_for("delete_image").len(),
+            2,
+            "retention should delete exactly the two old matching images"
+        );
+    }
+
+    #[test]
     fn run_vm_gc_prunes_only_stopped_devcontainer_executors_when_requested() {
         use ah_vm::mock::MockVmOrchestrator;
         use ah_vm::{VmCreateOptions, VmOrchestrator as _};
@@ -3631,9 +3866,19 @@ tags = ["latest"]
             2,
             "only stopped AH devcontainer resources are removed"
         );
-        assert_eq!(delete_calls[0].args[0], stale_executor);
-        assert_eq!(delete_calls[0].args[1], "force=true");
-        assert_eq!(delete_calls[1].args[0], stale_flatten_helper);
-        assert_eq!(delete_calls[1].args[1], "force=true");
+        let mut actual_delete_calls: Vec<_> = delete_calls
+            .iter()
+            .map(|call| (call.args[0].clone(), call.args[1].clone()))
+            .collect();
+        actual_delete_calls.sort();
+        let mut expected_delete_calls = vec![
+            (stale_executor.clone(), "force=true".to_string()),
+            (stale_flatten_helper.clone(), "force=true".to_string()),
+        ];
+        expected_delete_calls.sort();
+        assert_eq!(
+            actual_delete_calls, expected_delete_calls,
+            "only stopped AH devcontainer executors/helpers should be force-deleted"
+        );
     }
 }

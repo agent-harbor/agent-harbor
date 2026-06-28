@@ -173,6 +173,13 @@ const QEMU_DIAGNOSTIC_FILES: &[&str] = &[
     SSH_PUB_KEY_FILENAME,
 ];
 
+/// Extra headroom required before flattening a stopped VM disk into the QEMU
+/// image store. `qemu-img measure` reports the destination image's expected
+/// bytes, but conversion still needs metadata updates and short-lived cache
+/// flushes. Keeping an explicit margin avoids starting a large conversion on a
+/// nearly-full filesystem and then corrupting the surrounding AH run artifacts.
+const FINALIZE_IMAGE_SPACE_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Persistent VM configuration
 // ---------------------------------------------------------------------------
@@ -1659,6 +1666,16 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             fs::remove_file(&tmp).map_err(VmError::Io)?;
         }
 
+        let required_bytes = qemu_img_measure_required_bytes(&source_disk)?;
+        let available_bytes = fs2::available_space(self.images_dir()).map_err(VmError::Io)?;
+        ensure_qemu_finalize_space_available(
+            vm,
+            image_name,
+            &dest,
+            required_bytes,
+            available_bytes,
+        )?;
+
         let output = host_tool_command("qemu-img")
             .args([
                 "convert",
@@ -2342,6 +2359,61 @@ fn is_disk_image(path: &Path) -> bool {
     matches!(ext, "qcow2" | "img" | "raw" | "qcow" | "vmdk" | "vdi")
 }
 
+fn qemu_img_measure_required_bytes(source_disk: &Path) -> Result<u64, VmError> {
+    let output = host_tool_command("qemu-img")
+        .args([
+            "measure",
+            "-O",
+            "qcow2",
+            "--output=json",
+            &source_disk.to_string_lossy(),
+        ])
+        .output()
+        .map_err(VmError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(VmError::OperationFailed(format!(
+            "qemu-img measure failed for {}: {}",
+            source_disk.display(),
+            stderr.trim()
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+        VmError::OperationFailed(format!(
+            "qemu-img measure returned invalid JSON for {}: {error}",
+            source_disk.display()
+        ))
+    })?;
+    parsed.get("required").and_then(serde_json::Value::as_u64).ok_or_else(|| {
+        VmError::OperationFailed(format!(
+            "qemu-img measure output for {} did not include numeric 'required' bytes",
+            source_disk.display()
+        ))
+    })
+}
+
+fn ensure_qemu_finalize_space_available(
+    vm: &VmId,
+    image_name: &str,
+    dest: &Path,
+    required_bytes: u64,
+    available_bytes: u64,
+) -> Result<(), VmError> {
+    let required_with_margin = required_bytes.saturating_add(FINALIZE_IMAGE_SPACE_MARGIN_BYTES);
+    if available_bytes >= required_with_margin {
+        return Ok(());
+    }
+
+    Err(VmError::OperationFailed(format!(
+        "insufficient free space to finalize QEMU VM '{vm}' as image '{image_name}' at {}: \
+         qemu-img measure requires {required_bytes} bytes plus {} bytes of safety margin, \
+         but only {available_bytes} bytes are available; run `ah vm gc --orchestrator qemu --keep <N>` \
+         or free space before retrying",
+        dest.display(),
+        FINALIZE_IMAGE_SPACE_MARGIN_BYTES
+    )))
+}
+
 fn image_alias_file_name(alias: &str) -> Result<String, VmError> {
     if alias.is_empty() || alias == "." || alias == ".." {
         return Err(VmError::OperationFailed(
@@ -2887,6 +2959,32 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(outside.exists(), "outside image must not be deleted");
+    }
+
+    #[test]
+    fn qemu_finalize_space_check_fails_before_convert_when_store_is_too_full() {
+        let dest = Path::new("/home/tester/.ah-vm/qemu/images/ah-demo.qcow2");
+        let err = ensure_qemu_finalize_space_available(
+            &"build-vm".to_string(),
+            "ah-demo",
+            dest,
+            40 * 1024 * 1024 * 1024,
+            8 * 1024 * 1024 * 1024,
+        )
+        .expect_err("finalization must fail before qemu-img convert starts");
+        let message = err.to_string();
+        assert!(
+            message.contains("insufficient free space to finalize QEMU VM"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("qemu-img measure requires"),
+            "error must surface the preflight basis: {message}"
+        );
+        assert!(
+            message.contains("ah vm gc --orchestrator qemu --keep <N>"),
+            "error must give the operator a targeted recovery command: {message}"
+        );
     }
 
     #[test]

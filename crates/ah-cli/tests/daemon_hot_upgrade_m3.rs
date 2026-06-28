@@ -195,9 +195,13 @@ struct RunnerProc {
     pid: u32,
 }
 
+fn request_runner_stop(stop_file: &Path) -> std::io::Result<()> {
+    std::fs::write(stop_file, b"stop")
+}
+
 impl RunnerProc {
     fn request_stop(&self) -> Result<()> {
-        std::fs::write(&self.stop_file, b"stop")?;
+        request_runner_stop(&self.stop_file)?;
         Ok(())
     }
 
@@ -219,6 +223,7 @@ impl RunnerProc {
 
 impl Drop for RunnerProc {
     fn drop(&mut self) {
+        let _ = request_runner_stop(&self.stop_file);
         if let Some(pid) = self.child.id() {
             let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
         }
@@ -583,29 +588,72 @@ async fn fetch_sse_history(
     rest: &ah_cli::daemon::RestEndpoint,
     session_id: &str,
     after: usize,
+    expected_min: usize,
 ) -> Result<Vec<(usize, Value)>> {
     let url = format!(
         "http://{}:{}/api/v1/sessions/{}/events?after={}",
         rest.host, rest.port, session_id, after
     );
-    let body = reqwest::get(&url).await?.error_for_status()?.text().await?;
+    let mut response = reqwest::get(&url).await?.error_for_status()?;
+    let mut body = String::new();
     let mut events = Vec::new();
-    for frame in body.split("\n\n") {
-        let mut id = None;
-        let mut data = None;
-        for line in frame.lines() {
-            if let Some(raw) = line.strip_prefix("id:") {
-                id = Some(raw.trim().parse::<usize>()?);
-            } else if let Some(raw) = line.strip_prefix("data:") {
-                data = Some(serde_json::from_str(raw.trim())?);
+
+    loop {
+        let idle_timeout = if events.len() >= expected_min {
+            Duration::from_millis(750)
+        } else {
+            Duration::from_secs(10)
+        };
+        match tokio::time::timeout(idle_timeout, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                body.push_str(&String::from_utf8_lossy(&chunk));
+                drain_sse_frames(&mut body, &mut events)?;
+            }
+            Ok(Ok(None)) => {
+                drain_sse_frames(&mut body, &mut events)?;
+                break;
+            }
+            Ok(Err(err)) => return Err(err).context("reading SSE session event chunk"),
+            Err(_) if events.len() >= expected_min => break,
+            Err(_) => {
+                bail!(
+                    "timed out waiting for at least {expected_min} SSE event(s) from {url}; got ids {:?}; partial body: {:?}",
+                    events.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    body
+                );
             }
         }
-        if let Some(data) = data {
-            let id = id.with_context(|| format!("SSE frame missing id in body: {body}"))?;
-            events.push((id, data));
+    }
+
+    Ok(events)
+}
+
+fn drain_sse_frames(buffer: &mut String, events: &mut Vec<(usize, Value)>) -> Result<()> {
+    while let Some(end) = buffer.find("\n\n") {
+        let frame = buffer[..end].to_string();
+        buffer.drain(..end + 2);
+        if let Some(event) = parse_sse_frame(&frame)? {
+            events.push(event);
         }
     }
-    Ok(events)
+    Ok(())
+}
+
+fn parse_sse_frame(frame: &str) -> Result<Option<(usize, Value)>> {
+    let mut id = None;
+    let mut data = None;
+    for line in frame.lines() {
+        if let Some(raw) = line.strip_prefix("id:") {
+            id = Some(raw.trim().parse::<usize>()?);
+        } else if let Some(raw) = line.strip_prefix("data:") {
+            data = Some(serde_json::from_str(raw.trim())?);
+        }
+    }
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    let id = id.with_context(|| format!("SSE frame missing id: {frame}"))?;
+    Ok(Some((id, data)))
 }
 
 async fn acp_connectable(path: &Path) -> bool {
@@ -793,6 +841,32 @@ fn assert_transcript_markers(session_id: &str, transcript: &str) {
     );
 }
 
+#[tokio::test]
+async fn runner_proc_drop_requests_stop_file_for_early_failure_cleanup() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let stop_file = tmp.path().join("runner.stop");
+    let mut child = Command::new("sleep");
+    child.arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let child = child.spawn().context("spawn dummy runner child")?;
+    let pid = child.id().context("dummy runner child has no pid")?;
+
+    let runner = RunnerProc {
+        session_id: "drop-cleanup-test".to_string(),
+        manifest: tmp.path().join("runner.json"),
+        session_sock: tmp.path().join("runner.sock"),
+        stop_file: stop_file.clone(),
+        child,
+        pid,
+    };
+    drop(runner);
+
+    assert!(
+        stop_file.exists(),
+        "dropping a runner must create its stop file so shell payloads can exit during early test failures"
+    );
+    Ok(())
+}
+
 fn stage_activation_payload(store: &ActivationStore, version: &VersionId) -> Result<PathBuf> {
     let staged = store.stage_version(version.clone())?;
     std::fs::create_dir_all(staged.path().join("bin"))?;
@@ -941,7 +1015,7 @@ async fn run_m3_scenario(test_name: &str) -> Result<ScenarioEvidence> {
         let events = wait_for_events(&env, session, 1).await?;
         assert_contiguous_events(&events, 1);
     }
-    let sse_before = fetch_sse_history(&rest_n, "m3-session-a", 0).await?;
+    let sse_before = fetch_sse_history(&rest_n, "m3-session-a", 0, 1).await?;
     assert_eq!(
         sse_before.len(),
         1,
@@ -1029,15 +1103,15 @@ async fn run_m3_scenario(test_name: &str) -> Result<ScenarioEvidence> {
     }
 
     let rest_np1 = pid_np1.rest.clone().context("daemon N+1 rest endpoint")?;
-    let sse_after = fetch_sse_history(&rest_np1, "m3-session-a", 1).await?;
+    let sse_after = fetch_sse_history(&rest_np1, "m3-session-a", 1, 1).await?;
     assert_eq!(
         sse_after.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         vec![2],
         "SSE reconnect from cursor 1 must return only event id 2"
     );
-    let sse_window_full = fetch_sse_history(&rest_np1, "m3-session-b", 0).await?;
-    let sse_window_after_running = fetch_sse_history(&rest_np1, "m3-session-b", 1).await?;
-    let sse_window_after_completed = fetch_sse_history(&rest_np1, "m3-session-b", 2).await?;
+    let sse_window_full = fetch_sse_history(&rest_np1, "m3-session-b", 0, 2).await?;
+    let sse_window_after_running = fetch_sse_history(&rest_np1, "m3-session-b", 1, 1).await?;
+    let sse_window_after_completed = fetch_sse_history(&rest_np1, "m3-session-b", 2, 0).await?;
     assert_eq!(
         sse_window_full.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         vec![1, 2],

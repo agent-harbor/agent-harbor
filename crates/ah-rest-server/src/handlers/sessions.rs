@@ -760,14 +760,53 @@ fn merge_session_event_sources(
         return sql_events;
     }
 
+    let mut sql_status_counts = status_counts(&sql_events);
     let mut seen = HashSet::new();
     let mut merged = Vec::with_capacity(sql_events.len() + ahr_events.len());
-    for event in sql_events.into_iter().chain(ahr_events) {
+    for event in sql_events {
+        if seen.insert(history_replay_key(&event)) {
+            merged.push(event);
+        }
+    }
+    for event in ahr_events {
+        if let SessionEvent::Status(status) = &event {
+            if consume_status_count(&mut sql_status_counts, &status.status) {
+                continue;
+            }
+        }
         if seen.insert(history_replay_key(&event)) {
             merged.push(event);
         }
     }
     merged
+}
+
+fn status_counts(events: &[SessionEvent]) -> Vec<(SessionStatus, usize)> {
+    let mut counts = Vec::new();
+    for event in events {
+        let SessionEvent::Status(status) = event else {
+            continue;
+        };
+        if let Some((_, count)) =
+            counts.iter_mut().find(|(candidate, _)| candidate == &status.status)
+        {
+            *count += 1;
+        } else {
+            counts.push((status.status.clone(), 1));
+        }
+    }
+    counts
+}
+
+fn consume_status_count(counts: &mut Vec<(SessionStatus, usize)>, status: &SessionStatus) -> bool {
+    let Some((_, count)) = counts.iter_mut().find(|(candidate, _)| candidate == status) else {
+        return false;
+    };
+    *count -= 1;
+    if *count == 0 {
+        counts.retain(|(_, count)| *count > 0);
+    }
+    true
 }
 
 async fn session_snapshot_records(
@@ -5758,6 +5797,31 @@ mod tests {
         assert!(
             merged.contains(&running) && merged.contains(&uploaded),
             "merged event set must preserve both status and uploaded activity; log={}; merged={merged:?}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn mixed_sql_and_ahr_statuses_are_deduplicated_across_timestamp_skew() {
+        let log_path = create_test_log("mixed-sql-and-ahr-status-skew-dedup");
+        let sql_running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
+        let ahr_running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_500);
+        let ahr_completed = SessionEvent::status(SessionStatus::Completed, 1_700_000_001_000);
+        let ahr_running_again = SessionEvent::status(SessionStatus::Running, 1_700_000_002_000);
+
+        let merged = merge_session_event_sources(
+            vec![sql_running.clone()],
+            vec![
+                ahr_running,
+                ahr_completed.clone(),
+                ahr_running_again.clone(),
+            ],
+        );
+
+        assert_eq!(
+            merged,
+            vec![sql_running, ahr_completed, ahr_running_again],
+            "SQL-backed lifecycle statuses and uploaded AHR statuses can carry slightly different timestamps; matching status transitions should still collapse while AHR-only statuses remain; log={}",
             log_path.display()
         );
     }
