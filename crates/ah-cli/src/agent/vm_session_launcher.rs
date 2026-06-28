@@ -40,7 +40,7 @@
 //! deployment by exporting `AH_VM_BASE_IMAGE` before starting the
 //! daemon.
 
-use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::collections::{HashMap, hash_map::DefaultHasher, hash_map::Entry};
 use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -405,11 +405,18 @@ fn remember_active_vm(
     spec: &VmLaunchSpec,
     active_vm: ActiveVm,
 ) -> Result<(), String> {
-    active_vms
-        .lock()
-        .map_err(|_| "active VM map lock poisoned".to_string())?
-        .insert(active_vm_key(spec), active_vm);
-    Ok(())
+    let key = active_vm_key(spec);
+    let mut guard = active_vms.lock().map_err(|_| "active VM map lock poisoned".to_string())?;
+    match guard.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(active_vm);
+            Ok(())
+        }
+        Entry::Occupied(_) => Err(format!(
+            "VM session '{}' with bootstrap token '{}' is already active",
+            spec.vm_name, spec.bootstrap_jti
+        )),
+    }
 }
 
 fn take_active_vm(
@@ -793,6 +800,83 @@ mod tests {
         assert!(
             expected_cancel_file.exists(),
             "normal teardown should signal the watchdog only after deleting the VM"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_vm_map_rejects_duplicate_session_without_replacing_original() {
+        let log_path = {
+            let dir = PathBuf::from("target/test-logs/ah-cli-vm-session-launcher");
+            fs::create_dir_all(&dir).expect("create test log dir");
+            let path = dir.join(format!(
+                "active-vm-map-rejects-duplicate-{}-{}.log",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("system time")
+                    .as_nanos()
+            ));
+            fs::write(
+                &path,
+                "verifies duplicate active VM session keys cannot replace the original teardown handle\n",
+            )
+            .expect("write test log");
+            path
+        };
+        let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
+        let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
+        let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
+        let watchdog_root = tempfile::tempdir().expect("watchdog root");
+        let cleanup_watchdog = VmSessionCleanupWatchdog::recording_for_tests(
+            watchdog_root.path().to_path_buf(),
+            5150,
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let launcher =
+            CloudInitVmSessionLauncher::new_with_test_runtime(orchestrator, None, cleanup_watchdog);
+        let spec = sample_spec();
+        let original_cancel = watchdog_root.path().join("original.cancel");
+        remember_active_vm(
+            &launcher.active_vms,
+            &spec,
+            ActiveVm {
+                vm_id: "original-vm".to_string(),
+                cleanup_cancel_file: original_cancel.clone(),
+            },
+        )
+        .expect("preload original active VM");
+
+        let err = launcher.launch(&spec).await.expect_err("duplicate active key must be rejected");
+
+        assert!(
+            err.contains("already active"),
+            "duplicate launch should explain the active-session collision: {err}; log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        let delete_calls = mock.calls_for("delete_vm");
+        assert_eq!(
+            delete_calls.len(),
+            1,
+            "duplicate launch must delete the newly created VM instead of orphaning it; log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert_eq!(
+            delete_calls[0].args[0], "mock-vm-1",
+            "only the duplicate VM created by this launch should be deleted"
+        );
+
+        let active = take_active_vm(&launcher.active_vms, &spec)
+            .expect("take active VM")
+            .expect("original active VM should remain registered");
+        assert_eq!(
+            active.vm_id, "original-vm",
+            "duplicate launch must not replace the original teardown handle"
+        );
+        assert!(
+            !original_cancel.exists(),
+            "rejecting a duplicate must not signal the original session's watchdog"
         );
     }
 
