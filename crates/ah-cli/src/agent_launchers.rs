@@ -182,6 +182,12 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         .collect()
 }
 
+fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String> {
+    let mut env_vars = recording_infrastructure_env_vars();
+    env_vars.push(format!("AH_SESSION_ID={session_id}"));
+    env_vars
+}
+
 fn recording_task_prompt(prompt: Option<String>) -> Option<String> {
     std::env::var("AH_RECORD_TASK_PROMPT")
         .ok()
@@ -930,7 +936,7 @@ macro_rules! define_agent_launcher {
                 let workspace_provider = recording_workspace_provider();
 
                 let mut env_vars = recording_env_vars_for_agent($agent);
-                env_vars.extend(recording_infrastructure_env_vars());
+                env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
                 if let Some(socket) = notification_socket.as_ref() {
                     // The direct launcher records an `ah <agent> --no-record`
                     // child. When transparent request capture was explicitly
@@ -1257,6 +1263,29 @@ mod tests {
         assert!(
             !env_vars.iter().any(|value| value.starts_with("AH_DAEMON_PAYLOAD_VERSION=")),
             "the child should compute its own payload version for the ah binary it is running"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn recording_infrastructure_env_for_session_forwards_recorder_session_id() {
+        let log = write_test_log(
+            "recording-infrastructure-session-id",
+            "verifies recorded children inherit the recorder-owned session id used as a remote parent alias\n",
+        );
+        let _stale = EnvGuard::set("AH_SESSION_ID", "stale-parent-session");
+
+        let env_vars = recording_infrastructure_env_vars_for_session("review-recording-session");
+
+        assert!(
+            env_vars.contains(&"AH_SESSION_ID=review-recording-session".to_string()),
+            "recorded child must inherit the recorder-owned session id; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            !env_vars.iter().any(|value| value == "AH_SESSION_ID=stale-parent-session"),
+            "ambient AH_SESSION_ID must not override the recorder-owned session id; {}",
+            log_failure_hint(&log)
         );
     }
 
