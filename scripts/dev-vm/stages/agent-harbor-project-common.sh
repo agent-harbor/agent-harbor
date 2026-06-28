@@ -263,7 +263,7 @@ ah_project_run_devshell_command() {
 }
 
 ah_project_cached_devshell_required_commands() {
-  printf '%s\n' codex cargo-nextest just rg
+  printf '%s\n' codex cargo-nextest just rg prek
 }
 
 ah_project_bash_shebang() {
@@ -442,7 +442,7 @@ ah_project_verify_cached_devshell_agent_clis() {
   ah_project_run_devshell_command bash -c '
     set -euo pipefail
     missing=0
-    for cmd in codex cargo-nextest just rg; do
+    for cmd in codex cargo-nextest just rg prek; do
       if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "FAIL: cached review devshell cannot resolve $cmd" >&2
         missing=1
@@ -461,7 +461,7 @@ ah_project_verify_cached_devshell_agent_clis() {
     "$bash_bin" -c '
       set -euo pipefail
       missing=0
-      for cmd in codex cargo-nextest just rg; do
+      for cmd in codex cargo-nextest just rg prek; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
           echo "FAIL: cached review devshell sanitized PATH cannot resolve $cmd" >&2
           missing=1

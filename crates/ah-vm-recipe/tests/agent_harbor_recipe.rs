@@ -573,7 +573,7 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
             && common.contains("ah_project_install_cached_devshell_tool_shims")
             && common.contains("$HOME/.local/state/nix/profile/bin")
             && common.contains("cached review devshell sanitized PATH cannot resolve $cmd")
-            && common.contains("for cmd in codex cargo-nextest just rg"),
+            && common.contains("for cmd in codex cargo-nextest just rg prek"),
         "shared project helper must fail image materialization when the cached review devshell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, and fast search tools"
     );
     let devshell = std::fs::read_to_string(repo.join("nix").join("devshell.nix"))
@@ -590,6 +590,10 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     assert!(
         vm_review_packages.contains("pkgs.just"),
         "VM review devshell must include just so review agents can use documented project test wrappers"
+    );
+    assert!(
+        vm_review_packages.contains("pkgs.prek"),
+        "VM review devshell must include prek so review agents can run the documented pre-commit checks"
     );
     assert!(
         vm_review_packages.contains("pkgs.ripgrep"),
@@ -958,6 +962,7 @@ AH_NIX_DEVSHELL=lean ah_project_run_devshell_command bash -lc 'cargo check --wor
             ),
         )
         .env("AH_TEST_NIX_LOG", &log_path)
+        .env_remove("AH_AGENT_NIX_DEVSHELL")
         .output()
         .expect("run helper with fake devshell wrapper");
 
@@ -1134,6 +1139,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
 
     write_fake_executable(&devshell_bin_dir, "cargo-nextest");
     write_fake_executable(&devshell_bin_dir, "just");
+    write_fake_executable(&devshell_bin_dir, "prek");
     write_fake_executable(&devshell_bin_dir, "rg");
 
     let output = Command::new("bash")
@@ -1172,6 +1178,7 @@ printf 'unexpected success\n'
     );
     assert!(
         !stderr.contains("cached review devshell cannot resolve cargo-nextest")
+            && !stderr.contains("cached review devshell cannot resolve prek")
             && !stderr.contains("cached review devshell cannot resolve rg"),
         "fake test/search tools should prove this failure is specifically for codex; stderr={stderr:?}"
     );
@@ -1213,6 +1220,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
 
     write_fake_executable(&devshell_bin_dir, "codex");
     write_fake_executable(&devshell_bin_dir, "just");
+    write_fake_executable(&devshell_bin_dir, "prek");
     write_fake_executable(&devshell_bin_dir, "rg");
 
     let output = Command::new("bash")
@@ -1258,6 +1266,10 @@ printf 'unexpected success\n'
         "fake just should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
     );
     assert!(
+        !stderr.contains("cached review devshell cannot resolve prek"),
+        "fake prek should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
+    );
+    assert!(
         !stderr.contains("cached review devshell cannot resolve rg"),
         "fake rg should prove this failure is specifically for cargo-nextest; stderr={stderr:?}"
     );
@@ -1299,6 +1311,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
 
     write_fake_executable(&devshell_bin_dir, "codex");
     write_fake_executable(&devshell_bin_dir, "cargo-nextest");
+    write_fake_executable(&devshell_bin_dir, "prek");
     write_fake_executable(&devshell_bin_dir, "rg");
 
     let output = Command::new("bash")
@@ -1338,6 +1351,7 @@ printf 'unexpected success\n'
     assert!(
         !stderr.contains("cached review devshell cannot resolve codex")
             && !stderr.contains("cached review devshell cannot resolve cargo-nextest")
+            && !stderr.contains("cached review devshell cannot resolve prek")
             && !stderr.contains("cached review devshell cannot resolve rg"),
         "fake agent/test/search tools should prove this failure is specifically for just; stderr={stderr:?}"
     );
@@ -1380,6 +1394,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
     write_fake_executable(&devshell_bin_dir, "codex");
     write_fake_executable(&devshell_bin_dir, "cargo-nextest");
     write_fake_executable(&devshell_bin_dir, "just");
+    write_fake_executable(&devshell_bin_dir, "prek");
 
     let output = Command::new("bash")
         .arg("-c")
@@ -1418,8 +1433,91 @@ printf 'unexpected success\n'
     assert!(
         !stderr.contains("cached review devshell cannot resolve codex")
             && !stderr.contains("cached review devshell cannot resolve cargo-nextest")
-            && !stderr.contains("cached review devshell cannot resolve just"),
+            && !stderr.contains("cached review devshell cannot resolve just")
+            && !stderr.contains("cached review devshell cannot resolve prek"),
         "fake agent/test tools should prove this failure is specifically for rg; stderr={stderr:?}"
+    );
+    assert!(
+        !stdout.contains("unexpected success"),
+        "caller must stop after the verifier failure; stdout={stdout:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_cached_devshell_without_prek() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+
+    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &devshell_script,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
+  shift 2
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
+"#,
+    )
+    .expect("write fake devshell wrapper");
+    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake devshell wrapper");
+
+    write_fake_executable(&devshell_bin_dir, "codex");
+    write_fake_executable(&devshell_bin_dir, "cargo-nextest");
+    write_fake_executable(&devshell_bin_dir, "just");
+    write_fake_executable(&devshell_bin_dir, "rg");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_verify_cached_devshell_agent_clis
+printf 'unexpected success\n'
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .output()
+        .expect("run helper with fake devshell wrapper");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "cached devshell verification must fail when prek is missing; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("cached review devshell cannot resolve prek"),
+        "failure should name the missing pre-commit runner; stderr={stderr:?}"
+    );
+    assert!(
+        !stderr.contains("cached review devshell cannot resolve codex")
+            && !stderr.contains("cached review devshell cannot resolve cargo-nextest")
+            && !stderr.contains("cached review devshell cannot resolve just")
+            && !stderr.contains("cached review devshell cannot resolve rg"),
+        "fake agent/test/search tools should prove this failure is specifically for prek; stderr={stderr:?}"
     );
     assert!(
         !stdout.contains("unexpected success"),
@@ -1447,7 +1545,7 @@ fn agent_harbor_cached_devshell_tool_shims_work_from_codex_sanitized_path() {
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
     fs::write(project.join("flake.nix"), "{}").expect("write fake flake");
 
-    for cmd in ["codex", "cargo-nextest", "just", "rg"] {
+    for cmd in ["codex", "cargo-nextest", "just", "rg", "prek"] {
         write_fake_executable(&devshell_bin_dir, cmd);
     }
 
@@ -1494,8 +1592,10 @@ export AH_PROJECT_CODEX_SANITIZED_PATH="$3"
 ah_project_verify_cached_devshell_agent_clis
 PATH="$3" command -v just
 PATH="$3" command -v rg
+PATH="$3" command -v prek
 PATH="$3" just
 PATH="$3" rg
+PATH="$3" prek
 "#,
         )
         .arg("--")
@@ -1539,6 +1639,10 @@ PATH="$3" rg
         stdout.contains(&shim_bin_dir.join("rg").display().to_string()),
         "sanitized PATH should resolve rg through the installed shim; stdout={stdout:?}"
     );
+    assert!(
+        stdout.contains(&shim_bin_dir.join("prek").display().to_string()),
+        "sanitized PATH should resolve prek through the installed shim; stdout={stdout:?}"
+    );
 }
 
 #[test]
@@ -1573,7 +1677,7 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
     fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
         .expect("chmod fake devshell wrapper");
 
-    for cmd in ["codex", "cargo-nextest", "just", "rg"] {
+    for cmd in ["codex", "cargo-nextest", "just", "rg", "prek"] {
         write_fake_executable(&devshell_bin_dir, cmd);
     }
 
@@ -1612,12 +1716,14 @@ printf 'unexpected success\n'
     );
     assert!(
         stderr.contains("cached review devshell sanitized PATH cannot resolve just")
-            && stderr.contains("cached review devshell sanitized PATH cannot resolve rg"),
+            && stderr.contains("cached review devshell sanitized PATH cannot resolve rg")
+            && stderr.contains("cached review devshell sanitized PATH cannot resolve prek"),
         "failure should name tools that are present in the devshell but absent from Codex's sanitized PATH; stderr={stderr:?}"
     );
     assert!(
         !stderr.contains("cached review devshell cannot resolve just")
-            && !stderr.contains("cached review devshell cannot resolve rg"),
+            && !stderr.contains("cached review devshell cannot resolve rg")
+            && !stderr.contains("cached review devshell cannot resolve prek"),
         "the first-stage devshell check should pass before the sanitized PATH check fails; stderr={stderr:?}"
     );
     assert!(
