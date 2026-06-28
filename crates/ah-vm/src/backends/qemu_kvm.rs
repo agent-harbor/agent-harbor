@@ -73,14 +73,16 @@
 //! - KVM: <https://www.linux-kvm.org/page/Main_Page>
 //! - cloud-init NoCloud: <https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html>
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
@@ -179,6 +181,8 @@ const QEMU_DIAGNOSTIC_FILES: &[&str] = &[
 /// flushes. Keeping an explicit margin avoids starting a large conversion on a
 /// nearly-full filesystem and then corrupting the surrounding AH run artifacts.
 const FINALIZE_IMAGE_SPACE_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+static QEMU_IMAGE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Persistent VM configuration
@@ -1020,18 +1024,14 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         let source_image = resolve_import_source(source)?;
         fs::create_dir_all(self.images_dir()).map_err(VmError::Io)?;
         let dest = self.image_alias_path(alias)?;
+        let update = QemuImageAliasUpdate::acquire(&dest, "import")?;
         if dest.exists() {
             return Err(VmError::AlreadyExists(alias.to_owned()));
         }
 
-        let tmp = dest.with_extension("qcow2.tmp");
-        if tmp.exists() {
-            fs::remove_file(&tmp).map_err(VmError::Io)?;
-        }
-
         match source_image.extension().and_then(|ext| ext.to_str()) {
             Some("qcow2" | "qcow") => {
-                fs::copy(&source_image, &tmp).map(|_| ()).map_err(VmError::Io)?
+                fs::copy(&source_image, update.tmp_path()).map(|_| ()).map_err(VmError::Io)?
             }
             Some("raw" | "img") => {
                 let output = host_tool_command("qemu-img")
@@ -1040,13 +1040,12 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                         "-O",
                         "qcow2",
                         &source_image.to_string_lossy(),
-                        &tmp.to_string_lossy(),
+                        &update.tmp_path().to_string_lossy(),
                     ])
                     .output()
                     .map_err(VmError::Io)?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    let _ = fs::remove_file(&tmp);
                     return Err(VmError::OperationFailed(format!(
                         "qemu-img convert failed: {}",
                         stderr.trim()
@@ -1062,7 +1061,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             }
         }
 
-        fs::rename(&tmp, &dest).map_err(VmError::Io)?;
+        update.commit()?;
         Ok(alias.to_owned())
     }
 
@@ -1661,10 +1660,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         fs::create_dir_all(self.images_dir()).map_err(VmError::Io)?;
         let source_disk = self.disk_path(vm);
         let dest = self.image_alias_path(image_name)?;
-        let tmp = dest.with_extension("qcow2.tmp");
-        if tmp.exists() {
-            fs::remove_file(&tmp).map_err(VmError::Io)?;
-        }
+        let update = QemuImageAliasUpdate::acquire(&dest, "finalize")?;
 
         let required_bytes = qemu_img_measure_required_bytes(&source_disk)?;
         let available_bytes = fs2::available_space(self.images_dir()).map_err(VmError::Io)?;
@@ -1682,20 +1678,19 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 "-O",
                 "qcow2",
                 &source_disk.to_string_lossy(),
-                &tmp.to_string_lossy(),
+                &update.tmp_path().to_string_lossy(),
             ])
             .output()
             .map_err(VmError::Io)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let _ = fs::remove_file(&tmp);
             return Err(VmError::OperationFailed(format!(
                 "qemu-img convert failed while finalizing '{vm}': {}",
                 stderr.trim()
             )));
         }
 
-        fs::rename(&tmp, &dest).map_err(VmError::Io)?;
+        update.commit()?;
         Ok(image_name.to_owned())
     }
 
@@ -1703,12 +1698,9 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         let source = self.resolve_image_path(image)?;
         fs::create_dir_all(self.images_dir()).map_err(VmError::Io)?;
         let dest = self.image_alias_path(tag)?;
-        let tmp = dest.with_extension("qcow2.tmp");
-        if tmp.exists() {
-            fs::remove_file(&tmp).map_err(VmError::Io)?;
-        }
-        fs::copy(source, &tmp).map_err(VmError::Io)?;
-        fs::rename(tmp, dest).map_err(VmError::Io)
+        let update = QemuImageAliasUpdate::acquire(&dest, "tag")?;
+        fs::copy(source, update.tmp_path()).map_err(VmError::Io)?;
+        update.commit()
     }
 
     fn image_digest(&self, image: &str) -> Result<String, VmError> {
@@ -2359,6 +2351,68 @@ fn is_disk_image(path: &Path) -> bool {
     matches!(ext, "qcow2" | "img" | "raw" | "qcow" | "vmdk" | "vdi")
 }
 
+struct QemuImageAliasUpdate {
+    _lock: File,
+    tmp: PathBuf,
+    dest: PathBuf,
+}
+
+impl QemuImageAliasUpdate {
+    fn acquire(dest: &Path, purpose: &str) -> Result<Self, VmError> {
+        let lock_path = qemu_image_alias_lock_path(dest);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(VmError::Io)?;
+        lock.lock_exclusive().map_err(VmError::Io)?;
+
+        let tmp = qemu_image_alias_temp_path(dest, purpose);
+        if tmp.exists() {
+            fs::remove_file(&tmp).map_err(VmError::Io)?;
+        }
+
+        Ok(Self {
+            _lock: lock,
+            tmp,
+            dest: dest.to_path_buf(),
+        })
+    }
+
+    fn tmp_path(&self) -> &Path {
+        &self.tmp
+    }
+
+    fn commit(self) -> Result<(), VmError> {
+        fs::rename(&self.tmp, &self.dest).map_err(VmError::Io)
+    }
+}
+
+impl Drop for QemuImageAliasUpdate {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+fn qemu_image_alias_lock_path(dest: &Path) -> PathBuf {
+    dest.with_extension("qcow2.lock")
+}
+
+fn qemu_image_alias_temp_path(dest: &Path, purpose: &str) -> PathBuf {
+    let file_name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "image.qcow2".into());
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let counter = QEMU_IMAGE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dest.with_file_name(format!(
+        ".{file_name}.tmp-{purpose}-{}-{timestamp}-{counter}",
+        std::process::id()
+    ))
+}
+
 fn qemu_img_measure_required_bytes(source_disk: &Path) -> Result<u64, VmError> {
     let output = host_tool_command("qemu-img")
         .args([
@@ -2640,6 +2694,37 @@ fn parse_snapshot_list(output: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::env;
+    use std::ffi::OsString;
+    use std::sync::{Arc, Barrier};
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use serial_test::serial;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let original = env::var_os(key);
+            env::set_var(key, value);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => env::set_var(self.key, value),
+                None => env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn graceful_shutdown_timeout_allows_recipe_image_capture_cleanup() {
@@ -2984,6 +3069,165 @@ mod tests {
         assert!(
             message.contains("ah vm gc --orchestrator qemu --keep <N>"),
             "error must give the operator a targeted recovery command: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(qemu_img_path)]
+    fn qemu_finalize_uses_unique_temps_under_alias_lock() {
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let store = temp.path().join("store");
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create fake qemu-img bin dir");
+        let fake_qemu_img = bin_dir.join("qemu-img");
+        let log_path = temp.path().join("qemu-img-finalize.log");
+        let fixed_tmp = store.join("images").join("ah-concurrent.qcow2.tmp");
+        fs::write(
+            &fake_qemu_img,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  measure)
+    printf '{"required":1}\n'
+    ;;
+  convert)
+    dest=""
+    for arg in "$@"; do
+      dest="$arg"
+    done
+    printf 'convert %s\n' "$dest" >> "$AH_FAKE_QEMU_IMG_LOG"
+    if [ "$dest" = "$AH_FAKE_QEMU_IMG_FIXED_TMP" ]; then
+      lock="$dest.lockdir"
+      if ! mkdir "$lock" 2>/dev/null; then
+        echo 'Failed to get "write" lock' >&2
+        exit 1
+      fi
+      sleep 1
+      printf 'converted fixed temp\n' > "$dest"
+      rmdir "$lock"
+    else
+      sleep 0.1
+      printf 'converted unique temp\n' > "$dest"
+    fi
+    ;;
+  *)
+    echo "unexpected qemu-img command: $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+        )
+        .expect("write fake qemu-img");
+        let mut perms = fs::metadata(&fake_qemu_img).expect("fake qemu-img metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_qemu_img, perms).expect("chmod fake qemu-img");
+
+        let mut path_entries = vec![bin_dir];
+        if let Some(original_path) = env::var_os("PATH") {
+            path_entries.extend(env::split_paths(&original_path));
+        }
+        let joined_path = env::join_paths(path_entries).expect("join PATH entries");
+        let _path_guard = EnvVarGuard::set("PATH", joined_path);
+        let _log_guard = EnvVarGuard::set("AH_FAKE_QEMU_IMG_LOG", &log_path);
+        let _fixed_guard = EnvVarGuard::set("AH_FAKE_QEMU_IMG_FIXED_TMP", &fixed_tmp);
+
+        let orch = Arc::new(QemuKvmOrchestrator {
+            base_dir: store,
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        });
+        for vm_id in ["vm-a", "vm-b"] {
+            fs::create_dir_all(orch.vm_dir(vm_id)).expect("create stopped VM dir");
+            fs::write(orch.disk_path(vm_id), format!("disk for {vm_id}"))
+                .expect("write stopped VM disk");
+            orch.save_vm_config(&QemuVmConfig {
+                id: vm_id.to_owned(),
+                name: vm_id.to_owned(),
+                base_image: "/images/base.qcow2".to_owned(),
+                cpus: 2,
+                memory_mb: 2048,
+                disk_gb: 20,
+                ssh_port: None,
+                ssh_user: "ah".to_owned(),
+                has_cloud_init: true,
+                arch: "x86_64".to_owned(),
+                mounts: vec![],
+            })
+            .expect("write stopped VM config");
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+        let handles = ["vm-a", "vm-b"].map(|vm_id| {
+            let orch = Arc::clone(&orch);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                orch.finalize_as_image(&vm_id.to_owned(), "ah-concurrent")
+            })
+        });
+
+        for handle in handles {
+            handle
+                .join()
+                .expect("finalize worker should not panic")
+                .expect("concurrent finalize should serialize alias update");
+        }
+
+        let log = fs::read_to_string(&log_path).unwrap_or_else(|error| {
+            panic!(
+                "read fake qemu-img log {} failed: {error}",
+                log_path.display()
+            )
+        });
+        let converted_paths: Vec<String> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("convert ").map(str::to_owned))
+            .collect();
+        assert_eq!(
+            converted_paths.len(),
+            2,
+            "expected two conversions; log at {} ({} bytes):\n{}",
+            log_path.display(),
+            log.len(),
+            log
+        );
+        let fixed_tmp_display = fixed_tmp.to_string_lossy().into_owned();
+        assert!(
+            converted_paths.iter().all(|path| path != &fixed_tmp_display),
+            "finalization must not use the shared historical temp path {}; log at {}:\n{}",
+            fixed_tmp.display(),
+            log_path.display(),
+            log
+        );
+        let unique_paths: HashSet<_> = converted_paths.iter().collect();
+        assert_eq!(
+            unique_paths.len(),
+            2,
+            "each concurrent finalization must receive a distinct temp path; log at {}:\n{}",
+            log_path.display(),
+            log
+        );
+        assert!(
+            converted_paths.iter().all(|path| {
+                Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".ah-concurrent.qcow2.tmp-finalize-"))
+            }),
+            "temp paths should be hidden siblings of the final alias; log at {}:\n{}",
+            log_path.display(),
+            log
+        );
+        assert!(
+            !fixed_tmp.exists(),
+            "shared temp path from the old implementation must not be created"
+        );
+        assert!(
+            orch.image_alias_path("ah-concurrent")
+                .expect("resolve final image alias")
+                .exists(),
+            "final image alias should exist after both serialized updates"
         );
     }
 
