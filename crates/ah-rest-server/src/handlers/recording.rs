@@ -511,12 +511,25 @@ pub(crate) fn validate_length_prefixed_frames(
         }
     }
 
-    if let (Some(expected), Some(actual)) = (expected_last_event_seq, last_event_seq) {
-        if expected != actual {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("last-event sequence mismatch: header {expected}, decoded {actual}"),
-            ));
+    if let Some(expected_last_seq) = expected_last_event_seq {
+        let frame_count = expected_frame_count.unwrap_or(records.len());
+        let first_seq = inferred_first_frame_seq(Some(expected_last_seq), frame_count)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+        if let Some(first_seq) = first_seq {
+            for (index, record) in records.iter().enumerate() {
+                if let Record::AgentEvent(agent_event) = record {
+                    let expected_event_idx = first_seq + index as u64;
+                    if agent_event.event_idx as u64 != expected_event_idx {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "agent-event sequence mismatch at frame {index}: expected {expected_event_idx}, decoded {}",
+                                agent_event.event_idx
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -530,7 +543,7 @@ pub(crate) fn validate_length_prefixed_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
+    use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, RecData, Record};
 
     fn encode_frame(record: &Record) -> Vec<u8> {
         let mut body = Vec::new();
@@ -573,6 +586,74 @@ mod tests {
         }
         let decoded = validate_length_prefixed_frames(&buf, Some(5), Some(4)).unwrap();
         assert_eq!(decoded.records.len(), 5);
+    }
+
+    #[test]
+    fn decode_accepts_agent_event_before_pty_frames_in_same_transport_batch() {
+        let mut buf = Vec::new();
+        let agent_event = Record::AgentEvent(RecAgentEvent::new(
+            100,
+            10,
+            EVENT_TAG_AGENT_MESSAGE,
+            b"native transcript event".to_vec(),
+        ));
+        let pty_data = Record::Data(RecData::new(101, 0, b"terminal output".to_vec()));
+        buf.extend_from_slice(&encode_frame(&agent_event));
+        buf.extend_from_slice(&encode_frame(&pty_data));
+
+        let decoded = validate_length_prefixed_frames(&buf, Some(2), Some(11)).unwrap();
+
+        assert_eq!(decoded.records.len(), 2);
+        assert_eq!(
+            decoded.last_event_seq,
+            Some(10),
+            "embedded agent-event high-water mark can be lower than the mixed batch transport seq"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_agent_event_not_aligned_to_inferred_transport_frame() {
+        let mut buf = Vec::new();
+        let pty_data = Record::Data(RecData::new(100, 0, b"terminal output".to_vec()));
+        let agent_event = Record::AgentEvent(RecAgentEvent::new(
+            101,
+            10,
+            EVENT_TAG_AGENT_MESSAGE,
+            b"native transcript event".to_vec(),
+        ));
+        buf.extend_from_slice(&encode_frame(&pty_data));
+        buf.extend_from_slice(&encode_frame(&agent_event));
+
+        let err = match validate_length_prefixed_frames(&buf, Some(2), Some(11)) {
+            Ok(_) => panic!("misaligned agent-event frame should be rejected"),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string().contains("agent-event sequence mismatch at frame 1"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_agent_event_misalignment_without_frame_count_header() {
+        let rec = Record::AgentEvent(RecAgentEvent::new(
+            100,
+            10,
+            EVENT_TAG_AGENT_MESSAGE,
+            b"native transcript event".to_vec(),
+        ));
+        let buf = encode_frame(&rec);
+
+        let err = match validate_length_prefixed_frames(&buf, None, Some(11)) {
+            Ok(_) => panic!("misaligned legacy agent-event frame should be rejected"),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string().contains("agent-event sequence mismatch at frame 0"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

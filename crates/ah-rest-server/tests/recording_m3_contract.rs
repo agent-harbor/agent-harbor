@@ -597,6 +597,50 @@ async fn recording_data_only_batch_advances_hwm_and_finalizes() {
     harness.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_mixed_agent_and_pty_batch_uses_transport_sequence_hwm() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    register_session(&harness, "s-mixed-agent-pty").await;
+    let client = harness.client();
+
+    let initial = agent_seqs(1..=9);
+    let resp = post_append(&client, &harness, "s-mixed-agent-pty", &initial).await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "initial append failed: {text}");
+
+    let mixed = vec![
+        agent_record(10, b"native event after initial range"),
+        data_record(11, b"pty frame sharing the same upload batch"),
+    ];
+    let resp = post_append_no_session_check(
+        &client,
+        &harness,
+        "s-mixed-agent-pty",
+        encode_frames(&mixed),
+        mixed.len(),
+        11,
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "mixed append failed: {text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["acknowledged_seq"], 11);
+
+    let events_path = events_ahr_path(&harness.recordings_dir, "s-mixed-agent-pty");
+    let agent_indices = read_agent_event_indices(&events_path);
+    assert_eq!(agent_indices, (1..=10).collect::<Vec<_>>());
+    let data_payloads = read_data_payloads(&events_path);
+    assert_eq!(
+        data_payloads,
+        vec![b"pty frame sharing the same upload batch".to_vec()]
+    );
+
+    harness.shutdown().await;
+}
+
 /// In SingleUser mode an unknown session id must yield 404, and no
 /// `events.ahr` file should be created on disk.
 #[tokio::test(flavor = "multi_thread")]
