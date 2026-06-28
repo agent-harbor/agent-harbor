@@ -152,10 +152,11 @@ pub struct VmGcArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Also remove stopped Agent Harbor devcontainer executor containers.
+    /// Also remove stopped Agent Harbor devcontainer executor/helper containers.
     ///
-    /// These ephemeral `ah-dc-*` containers can pin old starting-point image
-    /// layers after a crashed or interrupted session. Running executors and
+    /// These ephemeral `ah-dc-*` executor containers and `ah-flatten-*`
+    /// image-flattening helpers can pin old starting-point image layers after
+    /// a crashed or interrupted session. Running containers and
     /// non-Agent-Harbor containers are never removed.
     #[arg(long)]
     pub prune_stopped_executors: bool,
@@ -611,6 +612,7 @@ pub fn run_vm_gc_with_format(
     struct StoppedExecutorTarget<'a> {
         vm_id: String,
         name: String,
+        kind: &'static str,
         image: Option<String>,
         orch: &'a dyn VmOrchestrator,
     }
@@ -729,9 +731,12 @@ pub fn run_vm_gc_with_format(
             };
 
             for vm in vms {
-                if vm.state != ah_vm::VmState::Stopped || !vm.name.starts_with("ah-dc-") {
+                if vm.state != ah_vm::VmState::Stopped {
                     continue;
                 }
+                let Some(kind) = prunable_stopped_devcontainer_resource_kind(&vm.name) else {
+                    continue;
+                };
                 let image = match orch.vm_image(&vm.id) {
                     Ok(image) => image,
                     Err(e) => {
@@ -747,6 +752,7 @@ pub fn run_vm_gc_with_format(
                 stopped_executor_targets.push(StoppedExecutorTarget {
                     vm_id: vm.id,
                     name: vm.name,
+                    kind,
                     image,
                     orch: *orch,
                 });
@@ -771,6 +777,7 @@ pub fn run_vm_gc_with_format(
                 serde_json::json!({
                     "vm_id": target.vm_id.as_str(),
                     "name": target.name.as_str(),
+                    "kind": target.kind,
                     "image": target.image.as_deref(),
                     "orchestrator": target.orch.id(),
                 })
@@ -796,12 +803,14 @@ pub fn run_vm_gc_with_format(
                     Ok(()) => pruned_stopped_executors.push(serde_json::json!({
                         "vm_id": target.vm_id.as_str(),
                         "name": target.name.as_str(),
+                        "kind": target.kind,
                         "image": target.image.as_deref(),
                         "orchestrator": target.orch.id(),
                     })),
                     Err(e) => stopped_executor_failures_json.push(serde_json::json!({
                         "vm_id": target.vm_id.as_str(),
                         "name": target.name.as_str(),
+                        "kind": target.kind,
                         "image": target.image.as_deref(),
                         "orchestrator": target.orch.id(),
                         "error": e.to_string(),
@@ -860,7 +869,8 @@ pub fn run_vm_gc_with_format(
             for target in &stopped_executor_targets {
                 let image = target.image.as_deref().unwrap_or("<unknown image>");
                 out.push_str(&format!(
-                    "  stopped executor {} ({}, {}, {})\n",
+                    "  stopped {} {} ({}, {}, {})\n",
+                    target.kind,
                     target.name,
                     target.vm_id,
                     image,
@@ -878,13 +888,15 @@ pub fn run_vm_gc_with_format(
         for target in &stopped_executor_targets {
             match target.orch.delete_vm(&target.vm_id, true) {
                 Ok(()) => out.push_str(&format!(
-                    "Deleted stopped executor {} ({}, {}).\n",
+                    "Deleted stopped {} {} ({}, {}).\n",
+                    target.kind,
                     target.name,
                     target.vm_id,
                     target.orch.id()
                 )),
                 Err(e) => out.push_str(&format!(
-                    "Failed to delete stopped executor {} ({}, {}): {e}\n",
+                    "Failed to delete stopped {} {} ({}, {}): {e}\n",
+                    target.kind,
                     target.name,
                     target.vm_id,
                     target.orch.id()
@@ -935,6 +947,16 @@ fn image_gc_is_retention_candidate(label: &str) -> bool {
     }
     let stem = Path::new(label).file_stem().and_then(|name| name.to_str()).unwrap_or(label);
     !stem.ends_with("-base")
+}
+
+fn prunable_stopped_devcontainer_resource_kind(name: &str) -> Option<&'static str> {
+    if name.starts_with("ah-dc-") {
+        Some("executor")
+    } else if name.starts_with("ah-flatten-") {
+        Some("image-flatten helper")
+    } else {
+        None
+    }
 }
 
 /// SC22 C1d: parse durations like `30m`, `12h`, `7d`, `2w`. The
@@ -3502,6 +3524,18 @@ tags = ["latest"]
                 cloud_init: None,
             })
             .expect("create stale devcontainer executor");
+        let stale_flatten_helper = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("ah-flatten-stale-helper"),
+                image: "ah-old",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create stale image flatten helper");
         let running_executor = mock
             .create_vm(&VmCreateOptions {
                 name: Some("ah-dc-running-executor"),
@@ -3515,6 +3549,20 @@ tags = ["latest"]
             })
             .expect("create running devcontainer executor");
         mock.start_vm(&running_executor).expect("start running executor");
+        let running_flatten_helper = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("ah-flatten-running-helper"),
+                image: "ah-old",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create running image flatten helper");
+        mock.start_vm(&running_flatten_helper)
+            .expect("start running image flatten helper");
         let user_vm = mock
             .create_vm(&VmCreateOptions {
                 name: Some("user-container"),
@@ -3542,8 +3590,14 @@ tags = ["latest"]
             "stopped AH devcontainer executor should be pruned first: {out}"
         );
         assert!(
-            !out.contains("ah-dc-running-executor") && !out.contains("user-container"),
-            "running executors and non-AH containers must not be pruned: {out}"
+            out.contains("Deleted stopped image-flatten helper ah-flatten-stale-helper"),
+            "stale AH image flatten helper should be pruned: {out}"
+        );
+        assert!(
+            !out.contains("ah-dc-running-executor")
+                && !out.contains("ah-flatten-running-helper")
+                && !out.contains("user-container"),
+            "running AH helpers, running executors, and non-AH containers must not be pruned: {out}"
         );
         assert!(
             matches!(
@@ -3553,16 +3607,33 @@ tags = ["latest"]
             "stopped AH devcontainer executor should be deleted"
         );
         assert!(
+            matches!(
+                mock.get_vm(&stale_flatten_helper),
+                Err(ah_vm::VmError::NotFound(_))
+            ),
+            "stopped AH image flatten helper should be deleted"
+        );
+        assert!(
             mock.get_vm(&running_executor).is_ok(),
             "running AH devcontainer executor must be preserved"
+        );
+        assert!(
+            mock.get_vm(&running_flatten_helper).is_ok(),
+            "running AH image flatten helper must be preserved"
         );
         assert!(
             mock.get_vm(&user_vm).is_ok(),
             "non-AH container must be preserved"
         );
         let delete_calls = mock.calls_for("delete_vm");
-        assert_eq!(delete_calls.len(), 1, "only the stale executor is removed");
+        assert_eq!(
+            delete_calls.len(),
+            2,
+            "only stopped AH devcontainer resources are removed"
+        );
         assert_eq!(delete_calls[0].args[0], stale_executor);
         assert_eq!(delete_calls[0].args[1], "force=true");
+        assert_eq!(delete_calls[1].args[0], stale_flatten_helper);
+        assert_eq!(delete_calls[1].args[1], "force=true");
     }
 }
