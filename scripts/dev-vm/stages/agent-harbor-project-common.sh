@@ -333,7 +333,7 @@ ah_project_verify_cached_devshell_agent_clis() {
   ah_project_run_devshell_command bash -c '
     set -euo pipefail
     missing=0
-    for cmd in codex cargo-nextest; do
+    for cmd in codex cargo-nextest rg; do
       if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "FAIL: cached review devshell cannot resolve $cmd" >&2
         missing=1

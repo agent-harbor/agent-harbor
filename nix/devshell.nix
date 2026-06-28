@@ -338,6 +338,7 @@
         pkgs.cargo-nextest
         pkgs.git
         pkgs.just
+        pkgs.ripgrep
         pkgs.pkg-config
         pkgs.openssl
         pkgs.sqlite
