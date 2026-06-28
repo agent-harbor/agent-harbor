@@ -1229,15 +1229,18 @@ export default function TaskDetailsPage() {
       <div class="flex h-full min-h-0 flex-col bg-surface-page" data-testid="task-details">
         {/* Task detail header — SessionBreadcrumbs (with live agents row +
             Manager chevron + popup), feedback badge, semantic search. The
-            breadcrumb is the elastic element: it gets `flex-1 min-w-0` so
-            the task title narrows first when the bar is crowded. */}
-        <div class="flex items-center gap-3 px-4 py-2 border-b border-bdr bg-surface-card">
+            breadcrumb and controls are separate flexible groups so long VM
+            session ids can shrink or wrap without painting over neighbors. */}
+        <div
+          class="flex flex-wrap items-center gap-2 border-b border-bdr bg-surface-card px-4 py-2"
+          data-testid="task-details-header"
+        >
           <TaskDetailsSidebarToggleButton
             side="left"
             active={taskDetailsLayout().isTaskListVisible}
             onClick={() => setTaskListVisible(visible => !visible)}
           />
-          <div class="min-w-0 flex-1 overflow-hidden">
+          <div class="min-w-[12rem] flex-[1_1_18rem] overflow-hidden">
             <SessionBreadcrumbs
               workspaceName={workspaceName()}
               sessionPath={[
@@ -1303,127 +1306,135 @@ export default function TaskDetailsPage() {
             />
           </div>
 
-          <Show when={pendingFeedbackCount() > 0}>
-            <FeedbackBadge
-              pendingCount={pendingFeedbackCount()}
-              onClick={() => setShowFeedbackPanel(!showFeedbackPanel())}
-            />
-            <span class="text-muted text-xs flex-shrink-0">
-              {pendingFeedbackCount()} pending feedback request
-              {pendingFeedbackCount() > 1 ? 's' : ''}
-            </span>
-          </Show>
-
-          <Show when={sessionOptions().length > 1}>
-            <select
-              class="min-w-0 w-72 max-w-xs truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
-              value={focusedSessionId() ?? ''}
-              title={focusedSessionId() ?? ''}
-              onInput={event => handleSessionSelection(event.currentTarget.value)}
-              onChange={event => handleSessionSelection(event.currentTarget.value)}
-              data-testid="task-details-session-selector"
-            >
-              <For each={sessionOptions()}>
-                {session => (
-                  <option value={session.id}>
-                    {buildTaskDetailsSessionOptionLabel({
-                      role: session.role,
-                      id: session.id,
-                    })}
-                  </option>
-                )}
-              </For>
-            </select>
-          </Show>
-
-          <Show when={branchOptions().length > 0}>
-            <select
-              class="max-w-48 truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
-              value={selectedBranchId() ?? ''}
-              onInput={event => handleBranchSelection(event.currentTarget.value)}
-              onChange={event => handleBranchSelection(event.currentTarget.value)}
-              data-testid="task-details-branch-selector"
-            >
-              <option value="">Session diff</option>
-              <For each={branchOptions()}>
-                {branch => <option value={branch.id}>{branch.name ?? branch.id}</option>}
-              </For>
-            </select>
-          </Show>
-
-          {/* Semantic index status badge */}
-          <Show when={semanticIndexStatus()?.exists}>
-            <span class="text-muted text-xs flex-shrink-0" data-testid="semantic-index-badge">
-              {semanticIndexStatus()!.documentCount ?? 0} docs
-            </span>
-          </Show>
-
-          <OpenInIdeButton
-            taskId={taskId() ?? ''}
-            session={task() ?? null}
-            platformMode={capabilities().mode}
-          />
-
-          <div class="flex items-center gap-1" data-testid="conversation-export-actions">
-            <ExportButton
-              label="Markdown"
-              testId="export-markdown-button"
-              busy={exportingFormat() === 'markdown'}
-              disabled={!focusedSessionId() || exportingFormat() != null}
-              onClick={() => void handleConversationExport('markdown')}
-            />
-            <ExportButton
-              label="HTML"
-              testId="export-html-button"
-              busy={exportingFormat() === 'html'}
-              disabled={!focusedSessionId() || exportingFormat() != null}
-              onClick={() => void handleConversationExport('html')}
-            />
-            <Show when={capabilities().pdfExport}>
-              <ExportButton
-                label="PDF"
-                testId="export-pdf-button"
-                busy={exportingFormat() === 'pdf'}
-                disabled={!focusedSessionId() || exportingFormat() != null}
-                onClick={() => void handleConversationExport('pdf')}
-              />
-            </Show>
-          </div>
-
-          <Show when={exportError()}>
-            <span class="text-status-error text-xs" data-testid="conversation-export-error">
-              {exportError()}
-            </span>
-          </Show>
-
-          {/* Semantic search toggle button */}
-          <button
-            onClick={() => setShowSemanticSearch(prev => !prev)}
-            disabled={!workspacePath()}
-            class={`flex-shrink-0 p-1.5 rounded transition-colors duration-200 ${
-              workspacePath()
-                ? 'text-secondary hover:text-brand hover:bg-surface-hover cursor-pointer'
-                : 'text-muted cursor-not-allowed'
-            }`}
-            title={workspacePath() ? 'Semantic search' : 'No workspace path available'}
-            aria-label="Toggle semantic search"
-            data-testid="semantic-search-toggle"
+          <div
+            class="flex min-w-0 flex-[1_1_30rem] flex-wrap items-center justify-end gap-2"
+            data-testid="task-details-header-controls"
           >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+            <Show when={pendingFeedbackCount() > 0}>
+              <FeedbackBadge
+                pendingCount={pendingFeedbackCount()}
+                onClick={() => setShowFeedbackPanel(!showFeedbackPanel())}
               />
-            </svg>
-          </button>
+              <span class="flex-shrink-0 text-xs text-muted">
+                {pendingFeedbackCount()} pending feedback request
+                {pendingFeedbackCount() > 1 ? 's' : ''}
+              </span>
+            </Show>
 
-          <TaskDetailsSidebarToggleButton
-            side="right"
-            active={taskDetailsLayout().isFilesVisible}
-            onClick={() => setFilesVisible(visible => !visible)}
-          />
+            <Show when={sessionOptions().length > 1}>
+              <select
+                class="min-w-[10rem] max-w-72 flex-[1_1_14rem] truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                value={focusedSessionId() ?? ''}
+                title={focusedSessionId() ?? ''}
+                onInput={event => handleSessionSelection(event.currentTarget.value)}
+                onChange={event => handleSessionSelection(event.currentTarget.value)}
+                data-testid="task-details-session-selector"
+              >
+                <For each={sessionOptions()}>
+                  {session => (
+                    <option value={session.id}>
+                      {buildTaskDetailsSessionOptionLabel({
+                        role: session.role,
+                        id: session.id,
+                      })}
+                    </option>
+                  )}
+                </For>
+              </select>
+            </Show>
+
+            <Show when={branchOptions().length > 0}>
+              <select
+                class="min-w-[8rem] max-w-48 flex-[1_1_10rem] truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                value={selectedBranchId() ?? ''}
+                onInput={event => handleBranchSelection(event.currentTarget.value)}
+                onChange={event => handleBranchSelection(event.currentTarget.value)}
+                data-testid="task-details-branch-selector"
+              >
+                <option value="">Session diff</option>
+                <For each={branchOptions()}>
+                  {branch => <option value={branch.id}>{branch.name ?? branch.id}</option>}
+                </For>
+              </select>
+            </Show>
+
+            {/* Semantic index status badge */}
+            <Show when={semanticIndexStatus()?.exists}>
+              <span class="flex-shrink-0 text-xs text-muted" data-testid="semantic-index-badge">
+                {semanticIndexStatus()!.documentCount ?? 0} docs
+              </span>
+            </Show>
+
+            <OpenInIdeButton
+              taskId={taskId() ?? ''}
+              session={task() ?? null}
+              platformMode={capabilities().mode}
+            />
+
+            <div
+              class="flex flex-shrink-0 items-center gap-1"
+              data-testid="conversation-export-actions"
+            >
+              <ExportButton
+                label="Markdown"
+                testId="export-markdown-button"
+                busy={exportingFormat() === 'markdown'}
+                disabled={!focusedSessionId() || exportingFormat() != null}
+                onClick={() => void handleConversationExport('markdown')}
+              />
+              <ExportButton
+                label="HTML"
+                testId="export-html-button"
+                busy={exportingFormat() === 'html'}
+                disabled={!focusedSessionId() || exportingFormat() != null}
+                onClick={() => void handleConversationExport('html')}
+              />
+              <Show when={capabilities().pdfExport}>
+                <ExportButton
+                  label="PDF"
+                  testId="export-pdf-button"
+                  busy={exportingFormat() === 'pdf'}
+                  disabled={!focusedSessionId() || exportingFormat() != null}
+                  onClick={() => void handleConversationExport('pdf')}
+                />
+              </Show>
+            </div>
+
+            <Show when={exportError()}>
+              <span class="text-xs text-status-error" data-testid="conversation-export-error">
+                {exportError()}
+              </span>
+            </Show>
+
+            {/* Semantic search toggle button */}
+            <button
+              onClick={() => setShowSemanticSearch(prev => !prev)}
+              disabled={!workspacePath()}
+              class={`flex-shrink-0 p-1.5 rounded transition-colors duration-200 ${
+                workspacePath()
+                  ? 'text-secondary hover:text-brand hover:bg-surface-hover cursor-pointer'
+                  : 'text-muted cursor-not-allowed'
+              }`}
+              title={workspacePath() ? 'Semantic search' : 'No workspace path available'}
+              aria-label="Toggle semantic search"
+              data-testid="semantic-search-toggle"
+            >
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+                />
+              </svg>
+            </button>
+
+            <TaskDetailsSidebarToggleButton
+              side="right"
+              active={taskDetailsLayout().isFilesVisible}
+              onClick={() => setFilesVisible(visible => !visible)}
+            />
+          </div>
         </div>
 
         {/* Semantic search panel overlay */}

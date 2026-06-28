@@ -110,15 +110,13 @@ test.describe('Complete REST M1 Task Details', () => {
 
     try {
       const params = new URLSearchParams(context.getQueryParams());
-      const sessionRequest = page.waitForRequest(
-        request => request.url().includes(`/api/v1/sessions/${sessionId}`),
-        { timeout: 8000 },
-      );
       await page.goto(`/tasks/${sessionId}?${params.toString()}`, {
         waitUntil: 'domcontentloaded',
       });
 
-      await sessionRequest;
+      await expect(page.getByTestId('task-details-loading')).toBeVisible({
+        timeout: 10_000,
+      });
       await expect(page.getByText('Task not found').first()).toBeHidden();
 
       releaseSessionResponse?.();

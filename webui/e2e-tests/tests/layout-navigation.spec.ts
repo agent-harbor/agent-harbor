@@ -3,8 +3,43 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { test, expect } from '@playwright/test';
-import { MockServerClient } from '../test-helpers/mock-server';
+import { test, expect, type Locator } from '@playwright/test';
+import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
+
+async function expectLocatorInside(container: Locator, child: Locator) {
+  const containerBox = await container.boundingBox();
+  const childBox = await child.boundingBox();
+  expect(containerBox).not.toBeNull();
+  expect(childBox).not.toBeNull();
+  if (!containerBox || !childBox) return;
+
+  const epsilon = 1;
+  expect(childBox.x).toBeGreaterThanOrEqual(containerBox.x - epsilon);
+  expect(childBox.y).toBeGreaterThanOrEqual(containerBox.y - epsilon);
+  expect(childBox.x + childBox.width).toBeLessThanOrEqual(
+    containerBox.x + containerBox.width + epsilon,
+  );
+  expect(childBox.y + childBox.height).toBeLessThanOrEqual(
+    containerBox.y + containerBox.height + epsilon,
+  );
+}
+
+async function expectLocatorsDoNotOverlap(first: Locator, second: Locator) {
+  const firstBox = await first.boundingBox();
+  const secondBox = await second.boundingBox();
+  expect(firstBox).not.toBeNull();
+  expect(secondBox).not.toBeNull();
+  if (!firstBox || !secondBox) return;
+
+  const epsilon = 1;
+  const separated =
+    firstBox.x + firstBox.width <= secondBox.x + epsilon ||
+    secondBox.x + secondBox.width <= firstBox.x + epsilon ||
+    firstBox.y + firstBox.height <= secondBox.y + epsilon ||
+    secondBox.y + secondBox.height <= firstBox.y + epsilon;
+
+  expect(separated).toBe(true);
+}
 
 test.describe('Layout and Navigation Tests', () => {
   // Run tests serially to avoid mock server contention when using tenant-isolated data
@@ -176,17 +211,100 @@ test.describe('Layout and Navigation Tests', () => {
       '[data-testid="task-details"]',
     );
 
-    // Verify key sections are present: Modified Files panel and two-column layout
-    // The task details page has a two-column layout with file list and activity timeline
-    const modifiedFilesPanel = page.locator('text=Modified Files');
-    await expect(modifiedFilesPanel).toBeVisible({ timeout: 10000 });
-
-    // The activity timeline section should be present (rendered by ActivityTimeline component)
-    // Check that the two-column layout exists with the proper widths
-    const leftPanel = page.locator('.w-3\\/10');
-    await expect(leftPanel).toBeVisible({ timeout: 10000 });
+    // Verify key sections are present via the shared TaskDetailsShell contract.
+    await expect(page.getByTestId('task-details-task-list-panel')).toBeVisible({
+      timeout: 10000,
+    });
+    await expect(page.getByTestId('task-details-activity-panel')).toBeVisible({
+      timeout: 10000,
+    });
+    await expect(page.getByTestId('task-details-files-panel')).toBeVisible({
+      timeout: 10000,
+    });
+    await expect(page.getByRole('heading', { name: 'Modified Files' })).toBeVisible({
+      timeout: 10000,
+    });
 
     await context.cleanup();
+  });
+
+  test('Task details header keeps long VM session controls from overlapping', async ({ page }) => {
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('task-details-header-overlap');
+    const defaultContext = new TestContext(
+      getMockApiBaseUrl(),
+      '00000000-0000-0000-0000-000000000000',
+    );
+    const managerId = 'header-overlap-manager';
+    const childA =
+      'vm-session-ah-agent-7a02a8861fa144c9b4ae5b8f22c7c65e-df689ca3-accd-48ad-888a-2c03134edb73';
+    const childB =
+      'vm-session-ah-agent-e8f52cf70294416bbbfd51a25e8da355-a5ab8818-3b86-4974-abd2-37b92fadc91c';
+    const sessions = [
+      {
+        id: managerId,
+        status: 'running',
+        prompt: 'ah review manager for constrained task details header',
+        workspace: { snapshotProvider: 'remote-vm', mountPath: '/workspace/agent-harbor' },
+      },
+      {
+        id: childA,
+        status: 'running',
+        prompt: 'ah review security-execution-boundaries reviewer',
+        parentSessionIds: [managerId],
+        workspace: { snapshotProvider: 'vm', mountPath: '/home/agent/agent-harbor' },
+      },
+      {
+        id: childB,
+        status: 'running',
+        prompt: 'ah review security-lifecycle reviewer',
+        parentSessionIds: [managerId],
+        workspace: { snapshotProvider: 'vm', mountPath: '/home/agent/agent-harbor' },
+      },
+    ];
+
+    await page.setViewportSize({ width: 960, height: 800 });
+    await context.setSessionsState(sessions);
+    await defaultContext.setSessionsState(sessions);
+
+    try {
+      await context.gotoWithMockData(page, `/tasks/${managerId}`, '[data-testid="task-details"]');
+
+      const header = page.getByTestId('task-details-header');
+      const breadcrumbs = page.getByTestId('session-breadcrumbs');
+      const sessionSelector = page.getByTestId('task-details-session-selector');
+      const headerControls = page.getByTestId('task-details-header-controls');
+      const openIdeControl = page.getByTestId('open-ide-control');
+      const exportActions = page.getByTestId('conversation-export-actions');
+      const semanticSearchToggle = page.getByTestId('semantic-search-toggle');
+      const rightToggle = page.getByTestId('task-details-right-sidebar-toggle');
+
+      await expect(header).toBeVisible();
+      await expect(breadcrumbs).toBeVisible();
+      await expect(sessionSelector).toBeVisible();
+      await expect(headerControls).toBeVisible();
+      await expect(openIdeControl).toBeVisible();
+      await expect(exportActions).toBeVisible();
+      await expect(semanticSearchToggle).toBeVisible();
+      await expect(rightToggle).toBeVisible();
+
+      await expectLocatorInside(header, breadcrumbs);
+      await expectLocatorInside(header, sessionSelector);
+      await expectLocatorInside(header, headerControls);
+      await expectLocatorInside(header, openIdeControl);
+      await expectLocatorInside(header, exportActions);
+      await expectLocatorInside(header, semanticSearchToggle);
+      await expectLocatorInside(header, rightToggle);
+
+      await expectLocatorsDoNotOverlap(breadcrumbs, sessionSelector);
+      await expectLocatorsDoNotOverlap(sessionSelector, openIdeControl);
+      await expectLocatorsDoNotOverlap(openIdeControl, exportActions);
+      await expectLocatorsDoNotOverlap(exportActions, semanticSearchToggle);
+      await expectLocatorsDoNotOverlap(semanticSearchToggle, rightToggle);
+    } finally {
+      await context.cleanup();
+      await defaultContext.cleanup();
+    }
   });
 
   test('Navigation maintains browser history correctly', async ({ page }) => {
