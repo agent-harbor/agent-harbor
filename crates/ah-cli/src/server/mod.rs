@@ -114,6 +114,14 @@ pub enum ServerCommands {
     /// AgentFS/FUSE workspace reads happen as the same user that ran the agent.
     #[command(name = "collect-output-files", hide = true)]
     CollectOutputFiles(in_vm_local_services::CollectOutputFilesArgs),
+    /// Internal helper: read one workspace file as JSON.
+    ///
+    /// The in-VM enrollment daemon uses this through `drop-privs-exec` for
+    /// live session file preview. Agent homes are intentionally private, so the
+    /// control process must not read workspace files directly when it is not
+    /// already the agent user.
+    #[command(name = "read-workspace-file", hide = true)]
+    ReadWorkspaceFile(in_vm_local_services::ReadWorkspaceFileArgs),
     /// SC22 C2 — Install the unified Agent Harbor server as a macOS
     /// LaunchAgent (per-user) or LaunchDaemon (system-wide). Copies
     /// `com.agent-harbor.server.plist` into the matching launchd
@@ -133,6 +141,7 @@ impl ServerArgs {
             Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
             Some(ServerCommands::NativeSessionEvents(args)) => args.run().await,
             Some(ServerCommands::CollectOutputFiles(args)) => args.run().await,
+            Some(ServerCommands::ReadWorkspaceFile(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:

@@ -156,6 +156,37 @@ impl CollectOutputFilesArgs {
     }
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct ReadWorkspaceFileArgs {
+    /// Agent workspace directory used as the base for the relative file path.
+    #[arg(long = "cwd")]
+    pub cwd: PathBuf,
+
+    /// Workspace-relative file path to read.
+    #[arg(value_name = "REL_PATH")]
+    pub path: String,
+}
+
+impl ReadWorkspaceFileArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let payload = read_workspace_file_helper_payload(&self.cwd, &self.path);
+        crate::rest_cli::write_stdout_line(serde_json::to_string(&payload)?)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct WorkspaceFileReadPayload {
+    path: String,
+    content_base64: String,
+    error: Option<WorkspaceFileReadError>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct WorkspaceFileReadError {
+    kind: String,
+    message: String,
+}
+
 /// Production `LocalServices` for the in-VM daemon.
 ///
 /// SC8 wires the host REST URL through here so the in-VM recorder can
@@ -1507,6 +1538,52 @@ fn propagate_agentfs_interpose_launch_env(env_vars: &mut Vec<(String, String)>, 
     }
 }
 
+fn read_workspace_file_helper_payload(
+    cwd: &Path,
+    requested_path: &str,
+) -> WorkspaceFileReadPayload {
+    let rel = match safe_in_vm_workspace_relative_path(requested_path) {
+        Ok(path) => path,
+        Err(err) => {
+            return WorkspaceFileReadPayload {
+                path: requested_path.to_string(),
+                content_base64: String::new(),
+                error: Some(WorkspaceFileReadError {
+                    kind: "bad_request".to_string(),
+                    message: err.message,
+                }),
+            };
+        }
+    };
+    let path = relative_path_for_git(&rel);
+    match read_regular_file_no_follow(cwd, &rel) {
+        Ok(bytes) => WorkspaceFileReadPayload {
+            path,
+            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            error: None,
+        },
+        Err(err) => WorkspaceFileReadPayload {
+            path,
+            content_base64: String::new(),
+            error: Some(workspace_file_read_error(err)),
+        },
+    }
+}
+
+fn workspace_file_read_error(err: std::io::Error) -> WorkspaceFileReadError {
+    let kind = if err.kind() == std::io::ErrorKind::NotFound {
+        "not_found"
+    } else if is_symlink_follow_error(&err) {
+        "symlink"
+    } else {
+        "internal"
+    };
+    WorkspaceFileReadError {
+        kind: kind.to_string(),
+        message: err.to_string(),
+    }
+}
+
 async fn collect_agent_output_files(
     cwd: Option<&Path>,
     requested: &[String],
@@ -1606,6 +1683,124 @@ fn output_file_errors(requested: &[String], message: impl Into<String>) -> Vec<A
             error: Some(message.clone()),
         })
         .collect()
+}
+
+fn read_workspace_file_child_command(cwd: &Path, relative_path: &str) -> Vec<String> {
+    vec![
+        locate_ah_binary().display().to_string(),
+        "--log-file".to_string(),
+        INTERNAL_HELPER_LOG_FILE.to_string(),
+        "server".to_string(),
+        "read-workspace-file".to_string(),
+        "--cwd".to_string(),
+        cwd.display().to_string(),
+        relative_path.to_string(),
+    ]
+}
+
+fn read_workspace_file_command_parts(
+    cwd: &Path,
+    relative_path: &str,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> (String, Vec<String>) {
+    let mut child_command = read_workspace_file_child_command(cwd, relative_path);
+    if let Some(target) = drop_target {
+        return drop_privs_command_for(target, child_command);
+    }
+    let program = child_command.remove(0);
+    (program, child_command)
+}
+
+async fn read_regular_file_no_follow_for_session(
+    cwd: &Path,
+    rel: &Path,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Result<Vec<u8>, PullRpcError> {
+    let relative_path = relative_path_for_git(rel);
+    let Some(drop_target) = drop_target else {
+        return read_regular_file_no_follow(cwd, rel)
+            .map_err(|err| pull_error_for_session_file_read(&relative_path, cwd, err));
+    };
+
+    let (program, args) = read_workspace_file_command_parts(cwd, &relative_path, Some(drop_target));
+    let mut command = tokio::process::Command::new(&program);
+    command.args(&args);
+    let output = command_output_with_timeout(
+        command,
+        "read workspace file",
+        GIT_WORKSPACE_INSPECTION_TIMEOUT,
+    )
+    .await
+    .map_err(|err| {
+        PullRpcError::internal(format!(
+            "read workspace file helper failed for '{}': {err}",
+            relative_path
+        ))
+    })?;
+    if !output.status.success() {
+        return Err(PullRpcError::internal(format!(
+            "read workspace file helper exited with status {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let payload: WorkspaceFileReadPayload =
+        serde_json::from_slice(&output.stdout).map_err(|err| {
+            PullRpcError::internal(format!(
+                "decode read workspace file helper JSON for '{}': {err}",
+                relative_path
+            ))
+        })?;
+    if let Some(error) = payload.error {
+        return Err(pull_error_from_workspace_file_read_error(
+            &relative_path,
+            Some(cwd),
+            error,
+        ));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(payload.content_base64)
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "read workspace file helper returned invalid base64 for '{}': {err}",
+                relative_path
+            ))
+        })
+}
+
+fn pull_error_for_session_file_read(
+    path_for_git: &str,
+    cwd: &Path,
+    err: std::io::Error,
+) -> PullRpcError {
+    let error = workspace_file_read_error(err);
+    pull_error_from_workspace_file_read_error(path_for_git, Some(cwd), error)
+}
+
+fn pull_error_from_workspace_file_read_error(
+    path_for_git: &str,
+    cwd: Option<&Path>,
+    error: WorkspaceFileReadError,
+) -> PullRpcError {
+    match error.kind.as_str() {
+        "not_found" => PullRpcError::not_found(format!(
+            "in-VM read_session_file: '{}' was not found{}",
+            path_for_git,
+            cwd.map(|cwd| format!(" in {}", cwd.display())).unwrap_or_default()
+        )),
+        "symlink" => PullRpcError::bad_request(format!(
+            "in-VM read_session_file: '{}' is a symlink; refusing to follow it",
+            path_for_git
+        )),
+        "bad_request" => PullRpcError::bad_request(error.message),
+        _ => PullRpcError::internal(format!(
+            "in-VM read_session_file: failed to read '{}'{}: {}",
+            path_for_git,
+            cwd.map(|cwd| format!(" in {}", cwd.display())).unwrap_or_default(),
+            error.message
+        )),
+    }
 }
 
 fn collect_output_files_child_command(cwd: &Path, requested: &[String]) -> Vec<String> {
@@ -3327,26 +3522,9 @@ impl LocalServices for InVmLocalServices {
         })?;
         let rel = safe_in_vm_workspace_relative_path(path)?;
         let path_for_git = relative_path_for_git(&rel);
-        let bytes = read_regular_file_no_follow(&cwd, &rel).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                PullRpcError::not_found(format!(
-                    "in-VM read_session_file: '{}' was not found in {}",
-                    path_for_git,
-                    cwd.display()
-                ))
-            } else if is_symlink_follow_error(&err) {
-                PullRpcError::bad_request(format!(
-                    "in-VM read_session_file: '{}' is a symlink; refusing to follow it",
-                    path_for_git
-                ))
-            } else {
-                PullRpcError::internal(format!(
-                    "in-VM read_session_file: failed to read '{}' in {}: {err}",
-                    path_for_git,
-                    cwd.display()
-                ))
-            }
-        })?;
+        let bytes =
+            read_regular_file_no_follow_for_session(&cwd, &rel, should_drop_to_agent().as_ref())
+                .await?;
         let head = run_git_rev_parse(&cwd, "HEAD").await.unwrap_or_else(|_| "git-worktree".into());
         let size_bytes = bytes.len() as u64;
         let content_type = if std::str::from_utf8(&bytes).is_ok() {
@@ -6625,6 +6803,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn read_workspace_file_helper_payload_reads_regular_file() {
+        let log_path = create_test_log("read_workspace_file_helper_payload_reads_regular_file");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(workspace.path().join("src")).expect("create src dir");
+        std::fs::write(workspace.path().join("src/lib.rs"), "hello\n").expect("write file");
+
+        let payload = read_workspace_file_helper_payload(workspace.path(), "src/lib.rs");
+
+        assert!(
+            payload.error.is_none(),
+            "regular file should read without helper error; log={}: {:?}",
+            log_path.display(),
+            payload.error
+        );
+        assert_eq!(payload.path, "src/lib.rs");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload.content_base64)
+                .expect("decode helper payload"),
+            b"hello\n",
+            "regular file bytes should round-trip; log={}",
+            log_path.display()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn read_regular_file_no_follow_rejects_leaf_symlink() {
@@ -6644,6 +6848,30 @@ mod tests {
         assert!(
             is_symlink_follow_error(&err),
             "expected ELOOP for leaf symlink, got {err}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_workspace_file_helper_payload_rejects_leaf_symlink() {
+        let log_path = create_test_log("read_workspace_file_helper_payload_rejects_symlink");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").expect("write target");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            workspace.path().join("link.txt"),
+        )
+        .expect("create symlink");
+
+        let payload = read_workspace_file_helper_payload(workspace.path(), "link.txt");
+        let error = payload.error.expect("leaf symlink should be reported as a helper error");
+
+        assert_eq!(error.kind, "symlink", "log={}", log_path.display());
+        assert!(
+            payload.content_base64.is_empty(),
+            "symlink payload must not include bytes; log={}",
             log_path.display()
         );
     }
@@ -8027,6 +8255,59 @@ diff --git a/y b/y
                 "--".to_string(),
                 "target/ah-review/report.json".to_string(),
                 "target/ah-review/report.patch".to_string(),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_file_read_drop_privs_command_keeps_cwd_in_child() {
+        let _log = create_test_log("session-file-read-drop-privs-command");
+        let cwd = PathBuf::from("/home/agent/agent-harbor");
+        let home = PathBuf::from("/home/agent");
+        let (program, args) = read_workspace_file_command_parts(
+            &cwd,
+            "crates/ah-cli/src/review.rs",
+            Some(&AgentPrivilegeWrapper::SudoDrop {
+                user: "agent".to_string(),
+                home: home.clone(),
+            }),
+        );
+
+        assert_eq!(program, locate_sudo_binary().display().to_string());
+        assert!(
+            args.starts_with(&["-n".to_string(), "-E".to_string(), "--".to_string()]),
+            "sudo bridge should be non-interactive and preserve the environment: {args:?}"
+        );
+        let wrapper_start = args
+            .iter()
+            .position(|arg| arg == "drop-privs-exec")
+            .expect("drop-privs command present");
+        let child_separator = args[wrapper_start..]
+            .iter()
+            .position(|arg| arg == "--")
+            .map(|offset| wrapper_start + offset)
+            .expect("drop-privs command separator");
+        assert!(
+            !args[wrapper_start..child_separator].iter().any(|arg| arg == "--cwd"),
+            "workspace file reader must not chdir before dropping privileges: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--log-file", INTERNAL_HELPER_LOG_FILE, "server",]),
+            "drop-privs wrapper must not create root-owned log directories in the agent home: {args:?}"
+        );
+        assert_eq!(
+            &args[child_separator + 1..],
+            &[
+                locate_ah_binary().display().to_string(),
+                "--log-file".to_string(),
+                INTERNAL_HELPER_LOG_FILE.to_string(),
+                "server".to_string(),
+                "read-workspace-file".to_string(),
+                "--cwd".to_string(),
+                "/home/agent/agent-harbor".to_string(),
+                "crates/ah-cli/src/review.rs".to_string(),
             ]
         );
     }
