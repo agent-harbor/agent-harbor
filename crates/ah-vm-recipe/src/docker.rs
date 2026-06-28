@@ -879,6 +879,10 @@ fn materialize_fallback_recipe_root_context(
     recipe_root: &Path,
     context_dir: &Path,
 ) -> Result<(), DockerBuildError> {
+    std::fs::create_dir_all(context_dir).map_err(|e| DockerBuildError::Io {
+        message: format!("create fallback context {context_dir:?}: {e}"),
+    })?;
+
     const SKIP_TOP_LEVEL: &[&str] = &[
         "vm-recipe.toml",
         "devcontainer-recipe.toml",
@@ -917,7 +921,7 @@ fn materialize_fallback_recipe_root_context(
             })?;
             continue;
         }
-        if name_str.starts_with('.') && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        if should_skip_fallback_top_level_entry(&name_str, &entry) {
             continue;
         }
         if name_str == "result" || name_str.starts_with("result-") {
@@ -945,6 +949,24 @@ fn materialize_fallback_recipe_root_context(
         }
     }
     Ok(())
+}
+
+fn should_skip_fallback_top_level_entry(name: &str, entry: &std::fs::DirEntry) -> bool {
+    if !name.starts_with('.') {
+        return false;
+    }
+
+    // Preserve declarative Git submodule metadata when fallback materialisation
+    // runs outside a Git worktree, but keep local dotfiles such as `.env`,
+    // `.npmrc`, `.pypirc`, and editor/runtime state out of VM image contexts.
+    if name == ".gitmodules" {
+        return false;
+    }
+
+    entry
+        .file_type()
+        .map(|ty| ty.is_dir() || ty.is_file() || ty.is_symlink())
+        .unwrap_or(true)
 }
 
 #[derive(Clone, Debug)]
@@ -2827,6 +2849,61 @@ tags = ["latest"]
         .unwrap();
         assert!(outcome.build_skipped);
         assert!(!ctx.path().join("result-2").exists());
+    }
+
+    #[test]
+    fn fallback_share_context_excludes_local_secret_dotfiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(
+            &root.join("stages").join("bootstrap.sh"),
+            "#!/bin/sh\necho bootstrap\n",
+        );
+        write_file(&root.join(".env"), "AH_TOKEN=host-secret\n");
+        write_file(
+            &root.join(".npmrc"),
+            "//registry.example/:_authToken=secret\n",
+        );
+        write_file(
+            &root.join(".gitmodules"),
+            r#"[submodule "platform"]
+	path = platform
+	url = git@example.invalid:platform.git
+"#,
+        );
+
+        let recipe = Recipe::from_str(DC_RECIPE_WITH_SHARE).unwrap();
+        let ctx = tempfile::tempdir().unwrap();
+        let outcome = build_devcontainer_image(
+            &recipe,
+            root,
+            "demo-dc:latest",
+            &DockerBuildOptions {
+                build_context_dir: Some(ctx.path().to_path_buf()),
+                render_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(outcome.build_skipped);
+        let share = ctx.path().join("_ah_shares").join("workspaces");
+        assert!(
+            !share.join(".env").exists(),
+            "fallback VM share context must not copy local env secret files"
+        );
+        assert!(
+            !share.join(".npmrc").exists(),
+            "fallback VM share context must not copy package registry credentials"
+        );
+        assert!(
+            !ctx.path().join(".env").exists(),
+            "root Docker context must not copy local env secret files"
+        );
+        assert!(
+            share.join(".gitmodules").is_file(),
+            "fallback contexts still need declarative submodule metadata"
+        );
     }
 
     #[test]
