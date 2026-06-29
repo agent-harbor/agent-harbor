@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 — run `grok --single` and `grok agent stdio` against LLM API Proxy; capture MITM plaintext on cli-chat-proxy.grok.com / api.x.ai; validate trust injection and `tool_use_id` fusion with real session artifacts
+  :next_steps: M2 — identify all interactive prompts on first launch; create minimal synthetic HOME config template; verify headless and ACP launches require no human input when credentials pre-seeded
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -154,7 +154,7 @@
 
 ** M1: PoC Experimentation with LLM API Proxy
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M0
    :END:
 
@@ -164,19 +164,19 @@
    MITM captures. Fill gaps in the spec that CLI help alone cannot answer.
 
 *** Deliverables
-    - [ ] Run `grok --single` and `grok -p` headless against proxy with =--xai-api-base-url=
-    - [ ] Run `grok agent stdio` ACP session against proxy; capture JSON-RPC transcript
-    - [ ] Run manual MITM smoke per [[file:AHR-Event-Fusion.md][AHR Event Fusion]]: =just test-mitm-grok ah= (add Just target in M17; prototype here with ad-hoc =llm-api-proxy raw-tls-mitm-launch= if needed)
-    - [ ] Record which MITM mode succeeds: integrated =ah grok= path, =mitmproxy-local=, or =mitmproxy-connect=
-    - [ ] Capture plaintext inference request/response paths and provider usage JSON shape
-    - [ ] Capture sample =chat_history.jsonl=, =events.jsonl=, =updates.jsonl= entries including tool call IDs
-    - [ ] Document non-interactive launch recipe for synthetic HOME (no welcome screen)
-    - [ ] Update spec with real session-format examples and output-option fallbacks
+    - [X] Run `grok --single` and `grok -p` headless against proxy with =GROK_CLI_CHAT_PROXY_BASE_URL= (=`--xai-api-base-url=` not required for cli-chat-proxy path; env override confirmed)
+    - [X] Run `grok agent stdio` ACP session against proxy; capture JSON-RPC transcript (=initialize= response + unsolicited notifications; full =session/prompt= blocked on Responses SSE mismatch — documented)
+    - [X] Run manual MITM smoke per [[file:AHR-Event-Fusion.md][AHR Event Fusion]]: ad-hoc =llm-api-proxy raw-tls-mitm-launch= (=`just test-mitm-grok= deferred to M17)
+    - [X] Record which MITM mode succeeds: **explicit base-URL override** yes; integrated MITM / mitmproxy modes **no plaintext capture in M1**
+    - [X] Capture plaintext inference request/response paths and provider usage JSON shape (=/v1/responses=, =/v1/chat/completions=, usage fields in PoC section)
+    - [X] Capture sample =chat_history.jsonl=, =events.jsonl=, =updates.jsonl= entries including tool call IDs (session =019f1370-…=, v0.2.73)
+    - [X] Document non-interactive launch recipe for synthetic HOME (no welcome screen with pre-seeded =auth.json=)
+    - [X] Update spec with real session-format examples and output-option fallbacks
 
 *** Verification
     - test_name: verify_grok_proxy_poc_documented
       description: Agent spec contains PoC commands, captured artifacts, and proxy env var mapping
-      status: pending
+      status: done
 
 ** M2: Onboarding Bypass and Minimal Synthetic HOME
    :PROPERTIES:

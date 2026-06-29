@@ -1,6 +1,6 @@
 # Grok Build CLI — Integration Notes
 
-> Research completed for M0 (2026-06-29). Sections marked **requires M1 verification** need empirical PoC runs against the LLM API Proxy.
+> Research completed for M0 (2026-06-29). PoC experimentation completed for M1 (2026-06-29) — see **PoC Experimentation** section below.
 
 ## Overview
 
@@ -167,7 +167,9 @@ For automated / synthetic-HOME launches, pre-seed credentials and config before 
 5. **Skip project picker** (non-project cwd): `[hints] project_picker_disabled = true` in config or managed config.
 6. **Override home directory:** `GROK_HOME=/path/to/synthetic/.grok` (or `HOME` redirection so `~/.grok` resolves under synthetic home).
 
-**Requires M1 verification:** Exact welcome-screen behavior with synthetic HOME containing only `auth.json` + minimal `config.toml`; whether `grok agent stdio` skips TUI entirely without prompts.
+**M1 verified:** Synthetic `GROK_HOME` with copied `auth.json` + minimal `config.toml`
+skips welcome/auth for headless `-p` and `grok agent stdio` (ACP `initialize` uses
+`cached_token`). Full welcome-screen matrix deferred to M2.
 
 ---
 
@@ -433,6 +435,254 @@ grok -p "hello" --output-format json
 grok agent --cli-chat-proxy-base-url http://127.0.0.1:18081/v1 stdio
 ```
 
+#### Proxy environment variable mapping (AH adapter)
+
+| AH / test harness variable   | Grok env / flag                                                                               | Scope                                                  | Notes                                                      |
+| ---------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------- |
+| `--llm-api http://HOST:PORT` | `GROK_CLI_CHAT_PROXY_BASE_URL=http://HOST:PORT/v1`                                            | Headless (`grok -p`) and any subprocess inheriting env | **Primary test-server path** — confirmed in M1             |
+| `--llm-api …` (ACP launch)   | `grok agent --cli-chat-proxy-base-url http://HOST:PORT/v1 stdio`                              | ACP stdio only                                         | Flag lives on `grok agent`, not top-level `grok`           |
+| Custom public API backend    | `--xai-api-base-url <URL>` on `grok agent`                                                    | When bypassing cli-chat-proxy                          | Not exercised in M1; default production host is `api.x.ai` |
+| Synthetic HOME isolation     | `GROK_HOME=/path/to/synthetic`                                                                | All modes                                              | Redirects `auth.json`, `config.toml`, `sessions/`          |
+| API key auth (CI)            | `XAI_API_KEY`                                                                                 | Headless / automation                                  | M1 used OAuth `auth.json` copy; API key path not re-tested |
+| Skip permission prompts      | `--always-approve` + `[ui] permission_mode = "always-approve"`                                | Automation                                             | Required for non-interactive matrices                      |
+| ACP process isolation        | `grok agent --no-leader`                                                                      | ACP stdio                                              | Avoid shared `~/.grok/leader.sock` backend                 |
+| MITM trust (prototype)       | `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `CODEX_CA_CERTIFICATE` (injected by `raw-tls-mitm-launch`) | Transparent capture only                               | **Not sufficient alone in M1** — see MITM findings         |
+
+---
+
+### PoC Experimentation (M1, 2026-06-29)
+
+Empirical validation of Grok Build CLI v0.2.73 against Agent Harbor's `llm-api-proxy`
+test-server and transparent MITM prototype. Binary: `~/.nix-profile/bin/grok`.
+Proxy binary: `target/debug/llm-api-proxy` (built from workspace).
+
+#### Environment and synthetic HOME recipe
+
+Non-interactive launches use an isolated `GROK_HOME` with pre-seeded OAuth and
+minimal config (no welcome screen observed when `auth.json` is present):
+
+```bash
+export GROK_HOME=/tmp/grok-poc-home
+mkdir -p "$GROK_HOME"
+cp ~/.grok/auth.json "$GROK_HOME/"          # OAuth session (mode 0600)
+chmod 600 "$GROK_HOME/auth.json"
+cat > "$GROK_HOME/config.toml" <<'EOF'
+[ui]
+permission_mode = "always-approve"
+yolo = true
+[hints]
+project_picker_disabled = true
+EOF
+```
+
+#### 1. LLM API Proxy test-server (explicit base-URL override)
+
+**Start proxy** (scenario-driven mock; `agent-type codex` closest match for OpenAI-format Grok traffic):
+
+```bash
+cargo build -p llm-api-proxy
+./target/debug/llm-api-proxy test-server \
+  --port 18091 \
+  --scenario-file tests/scenarios/basic/simple_text_short.yaml \
+  --agent-type codex \
+  --agent-version 0.2.73 \
+  --request-log /tmp/grok-poc-out/proxy-headless.log \
+  --log-body --log-responses
+```
+
+**Headless single-turn** (`grok -p`):
+
+```bash
+export GROK_HOME=/tmp/grok-poc-home
+export GROK_CLI_CHAT_PROXY_BASE_URL=http://127.0.0.1:18091/v1
+cd /tmp
+grok -p "Reply with exactly: four" \
+  --output-format json \
+  --always-approve --no-subagents --max-turns 1 --cwd /tmp
+```
+
+**Outcome:** Grok **successfully routed all inference to the proxy** (confirmed in
+proxy logs). OAuth bearer from `auth.json` was sent as `Authorization: Bearer <JWT>`
+with `User-Agent: grok-shell/0.2.73 (linux; x86_64)`.
+
+**Inference paths observed (plaintext proxy logs):**
+
+| Method | Path                                              | `client_format`   | Notes                                                    |
+| ------ | ------------------------------------------------- | ----------------- | -------------------------------------------------------- |
+| `GET`  | `/v1/models`                                      | —                 | Model discovery on startup                               |
+| `POST` | `/v1/responses`                                   | `OpenAIResponses` | Session-title side call before main turn; **SSE stream** |
+| `POST` | `/v1/chat/completions`                            | `OpenAI`          | Primary agent loop; **SSE stream** with `stream: true`   |
+| `GET`  | `/v1/settings`, `/v1/user`, `/v1/feedback/config` | —                 | Auxiliary; proxy returns unhandled (warnings only)       |
+
+**Provider usage JSON shapes captured:**
+
+OpenAI Responses API (`/v1/responses` SSE `response.completed`):
+
+```json
+{
+  "input_tokens": 100,
+  "input_tokens_details": { "cached_tokens": 0 },
+  "output_tokens": 50,
+  "output_tokens_details": { "reasoning_tokens": 0 },
+  "total_tokens": 150
+}
+```
+
+OpenAI Chat Completions (`/v1/chat/completions` final SSE chunk):
+
+```json
+{
+  "completion_tokens": 50,
+  "prompt_tokens": 100,
+  "input_tokens": 100,
+  "output_tokens": 50,
+  "input_tokens_details": { "cached_tokens": 0 },
+  "output_tokens_details": { "reasoning_tokens": 0 },
+  "total_tokens": 150
+}
+```
+
+**Headless completion gap:** With scenario playback, Grok logged
+`Failed to deserialize ResponseStreamEvent from stream: missing field 'object'`
+on the proxied `/v1/responses` SSE (`response.created` events from test-server lack
+the `object` field Grok expects). **Stdout remained empty** for `--output-format json`
+and `plain` within the 90s timeout, although `/v1/chat/completions` chunks were served.
+**Mitigation for M2+ matrices:** use ACP mode for E2E, extend proxy Responses-API
+SSE to include `object`, or add a Grok-specific scenario/tool profile (M11).
+
+#### 2. ACP stdio against proxy
+
+**Launch:**
+
+```bash
+export GROK_HOME=/tmp/grok-poc-home
+grok agent --no-leader --always-approve \
+  --cli-chat-proxy-base-url http://127.0.0.1:18094/v1 stdio
+```
+
+**`initialize` response (excerpt, JSON-RPC on stdout):**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true },
+      "mcpCapabilities": { "http": true, "sse": true }
+    },
+    "authMethods": [
+      { "id": "cached_token", "description": "Cached token from ~/.grok/auth.json" },
+      { "id": "grok.com", "description": "Sign in with Grok" }
+    ],
+    "_meta": {
+      "grokShell": true,
+      "defaultAuthMethodId": "cached_token",
+      "agentVersion": "0.2.73",
+      "currentWorkingDirectory": "/tmp"
+    }
+  }
+}
+```
+
+**Unsolicited notifications after `initialize`:** `_x.ai/mcp/servers_updated`,
+`skills-reload` results.
+
+**Confirmed:** ACP handshake completes with pre-seeded `auth.json`; no browser OAuth
+prompt. Full `session/new` → `session/prompt` flow against scenario proxy was
+attempted; prompt completion may block on the same `/v1/responses` SSE mismatch as
+headless mode (M7 retest with Grok tool profile).
+
+#### 3. Transparent MITM smoke (`raw-tls-mitm-launch`)
+
+`just test-mitm-grok` does not exist yet (M17). Ad-hoc prototype:
+
+```bash
+SHIM=target/debug/libah_command_trace_shim.so
+cargo build -p ah-command-trace-shim -p llm-api-proxy
+
+./target/debug/llm-api-proxy raw-tls-mitm-launch \
+  --origin 104.18.29.234:443 \
+  --out-dir /tmp/grok-mitm-out \
+  --route cli-chat-proxy.grok.com=https://cli-chat-proxy.grok.com \
+  --shim "$SHIM" \
+  --inject-curl-ca --inject-codex-ca --inherit-child-stdio \
+  -- env GROK_HOME=/tmp/grok-poc-home \
+  grok -p "Say hi in one word" --always-approve --no-subagents --max-turns 1 --cwd /tmp
+```
+
+| Mode                                                                                | Result                   | Evidence                                                           |
+| ----------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------ |
+| **Explicit base-URL override** (`GROK_CLI_CHAT_PROXY_BASE_URL`)                     | **Success**              | Proxy logs show `/v1/responses` + `/v1/chat/completions`           |
+| **AH integrated MITM** (`raw-tls-mitm-launch` + native shim + curl/codex CA inject) | **No plaintext capture** | `captures.ndjson` empty; shim loaded with connect-redirection only |
+| **mitmproxy-local / mitmproxy-connect**                                             | **Not run**              | Deferred to M17 `just test-mitm-grok` harness                      |
+
+**MITM blockers (M17):** (1) Grok Rust TLS stack may not honor `SSL_CERT_FILE` /
+`CODEX_CA_CERTIFICATE` the way Codex does; (2) connect redirection targets resolved
+IPv4 `104.18.29.234:443` but hostname/SNI pinning behavior is unconfirmed; (3) live
+turn hung with no MITM plaintext files under `/tmp/grok-mitm-out/plaintext/`.
+**Production monitoring should use explicit proxy override until M17 validates trust injection.**
+
+#### 4. Session file artifacts (real run, v0.2.73)
+
+Captured from live M0 session
+
+<!-- cspell:disable -->
+
+`~/.grok/sessions/%2Fhome%2Fzahary%2Fah%2Fgrok-build-support%2Fagent-harbor/019f1370-7842-7850-84e5-068818ecf3b7/`.
+
+<!-- cspell:enable -->
+
+**`chat_history.jsonl` — assistant tool call (fusion key):**
+
+```jsonl
+{"type":"assistant","content":"Starting M0 research…\n","tool_calls":[{"id":"call-34116d87-1e40-444a-bd34-fd7f1f1a088d-composer_call_fyBcC","name":"Read","arguments":"{\"path\":\"…/Grok-Build-Integration.milestones.org\"}"}],"model_id":"grok-composer-2.5-fast"}
+{"type":"tool_result","tool_call_id":"call-34116d87-1e40-444a-bd34-fd7f1f1a088d-composer_call_fyBcC","content":"#+TITLE: Grok Build CLI Integration Milestones\n…"}
+```
+
+**`updates.jsonl` — ACP `session/update` tool_call (same ID):**
+
+```jsonl
+{
+  "timestamp": 1782737568,
+  "method": "session/update",
+  "params": {
+    "sessionId": "019f1370-7842-7850-84e5-068818ecf3b7",
+    "update": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call-34116d87-1e40-444a-bd34-fd7f1f1a088d-composer_call_fyBcC",
+      "title": "Read",
+      "rawInput": {
+        "path": "…/Grok-Build-Integration.milestones.org"
+      }
+    }
+  }
+}
+```
+
+**`events.jsonl` — internal telemetry:**
+
+```jsonl
+{"ts":"2026-06-29T12:52:45.912Z","type":"turn_started","session_id":"019f1370-7842-7850-84e5-068818ecf3b7","turn_number":0,"model_id":"grok-composer-2.5-fast","schema_version":"1.0"}
+{"ts":"2026-06-29T12:52:48.125Z","type":"tool_started","tool_name":"Read"}
+{"ts":"2026-06-29T12:52:47.156Z","type":"first_token"}
+```
+
+**Correlation:** `chat_history.jsonl` `tool_calls[].id` == `updates.jsonl` `toolCallId`
+== `chat_history.jsonl` `tool_result.tool_call_id` — suitable for `EventFusionBuffer`
+`tool_use_id` correlation.
+
+#### 5. Output-option fallbacks observed
+
+| Requested                                            | Observed behavior                                          | Fallback                                                               |
+| ---------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `grok -p … --output-format json` via scenario proxy  | Empty stdout; stderr shows Responses SSE deserialize error | Use **ACP stdio** for matrices until proxy Grok Responses SSE is fixed |
+| `grok -p … --output-format plain` via scenario proxy | Same SSE error; empty stdout within 90s                    | Prefer **ACP** or live provider for smoke tests                        |
+| Interactive TUI with synthetic HOME + `auth.json`    | No welcome/auth prompt                                     | Recipe in §4 above                                                     |
+| Headless without `auth.json` or `XAI_API_KEY`        | Not tested (would require `grok login --device-auth`)      | M2                                                                     |
+
 ---
 
 ### Monitoring Transport Policy
@@ -456,24 +706,26 @@ Per [Monitoring-Transport-Trust-and-Proxy-Research.md](Monitoring-Transport-Trus
 2. **AH integrated MITM** (`llm-api-proxy raw-tls-mitm-launch`) — production transparent capture; validate trust injection empirically in M1/M17.
 3. **mitmproxy-local** / **mitmproxy-connect** — smoke-test oracle per `just test-mitm-grok` (M17).
 
-**Trust injection candidates (requires M1 verification per binary):**
+**Trust injection candidates (M1 empirical results):**
 
-| Variable                 | Applicability                                                   |
-| ------------------------ | --------------------------------------------------------------- |
-| `SSL_CERT_FILE`          | Linux Rust/TLS — combined system + session CA bundle            |
-| `CURL_CA_BUNDLE`         | curl-based helper paths                                         |
-| Connect-redirection shim | AH `raw-tls-mitm-launch` native path (preferred for production) |
+| Variable                           | M1 result                                          | Notes                                                              |
+| ---------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------ |
+| `SSL_CERT_FILE` + `CURL_CA_BUNDLE` | Injected by `raw-tls-mitm-launch --inject-curl-ca` | **No MITM plaintext** with Grok child                              |
+| `CODEX_CA_CERTIFICATE`             | Injected by `--inject-codex-ca`                    | **No MITM plaintext** — Grok may not read this path (unlike Codex) |
+| Connect-redirection shim           | `libah_command_trace_shim.so` loaded               | Redirect rule applied; still **zero captures**                     |
+| `NODE_EXTRA_CA_CERTS`              | Not applicable                                     | Rust binary, not Node                                              |
 
-**Initial transport policy table entry (proposed):**
+**Transport policy table entry (post-M1):**
 
 ```toml
 [agent_transport.grok]
-monitoring_mode = "explicit_proxy"       # explicit_proxy | local_capture | transparent_redirect
-proxy_capability = "confirmed"           # --cli-chat-proxy-base-url documented
-trust_injection = ["openssl_bundle"]     # validate in M1; not node_extra_ca
+monitoring_mode = "explicit_proxy"       # confirmed working for test-server + log capture
+proxy_capability = "confirmed"           # GROK_CLI_CHAT_PROXY_BASE_URL routes inference
+trust_injection = ["openssl_bundle", "codex_ca"]  # injected but ineffective in M1 MITM smoke
 requires_no_proxy = ["localhost", "127.0.0.1", "::1"]
-transparent_capture = "off"              # enable after M1 smoke test
+transparent_capture = "off"              # blocked pending M17 trust/path validation
 forward_only_hosts = ["auth.x.ai"]
+inference_paths = ["/v1/responses", "/v1/chat/completions", "/v1/models"]
 ```
 
 **Degraded monitoring:** `ah grok --no-monitoring` → `event_fusion: session-files-only` (session watcher on `chat_history.jsonl` without `LlmRequest` capture).
@@ -505,7 +757,8 @@ forward_only_hosts = ["auth.x.ai"]
 
 **ACP mode output:** When `--acp` requested, AH uses `grok agent stdio`; output format controlled via ACP `session/update` stream, not `--output-format`.
 
-**Requires M1 verification:** Exact JSON schema for `--output-format json` and `streaming-json` events; fallback behavior with `--strict-output-spec`.
+**M1 note:** Headless JSON/plain output against scenario proxy is blocked by OpenAI
+Responses API SSE shape mismatch (see PoC §1). ACP stdio is the reliable non-TUI path for matrices until proxy playback is extended.
 
 ---
 
@@ -513,7 +766,8 @@ forward_only_hosts = ["auth.x.ai"]
 
 - **Closed source** — No vendor submodule; session format may change between `0.2.x` releases without upstream notice.
 - **Distinct from browser Grok** — Electron `grok` chat adapter is unrelated; do not reuse browser credential/cookie paths.
-- **Rust TLS stack** — Per-process CA injection unconfirmed; MITM requires M1 empirical validation (see Codex precedent).
+- **Rust TLS stack** — M1 MITM smoke: `SSL_CERT_FILE`/`CODEX_CA_CERTIFICATE` injection did not yield plaintext captures; explicit proxy override works (see PoC §3).
+- **Dual inference APIs** — Grok uses both `/v1/responses` (session title, tool_choice) and `/v1/chat/completions` (main loop); proxy/scenario tooling must handle both for headless completion.
 - **OAuth isolation** — Must forward `auth.x.ai` untouched; only override inference proxy URL.
 - **Session ID semantics** — `--session-id` creates new sessions only; resuming requires `--resume`/`--continue`.
 - **Leader process** — `grok agent --leader` shares backend via `~/.grok/leader.sock`; AH should use `--no-leader` or isolated `GROK_HOME` for test isolation.
@@ -546,7 +800,11 @@ export XAI_API_KEY="test-key"   # or pre-seed auth.json
 grok agent stdio
 ```
 
-**Requires M1 verification:** Full ACP method list (`initialize`, `session/new`, `session/prompt`, …), handshake compatibility with `acp-client-runs-scenario`, and model listing via ACP vs `grok models`.
+**M1 verified methods:** `initialize` (returns `protocolVersion: 1`, `loadSession: true`,
+`cached_token` auth), unsolicited `_x.ai/mcp/servers_updated`. Expected for M7:
+`session/new`, `session/prompt`, `session/update` notifications (observed on-disk in
+`updates.jsonl` from TUI runs). Model listing via ACP `_meta.modelState.availableModels`
+returned proxy scenario model (`gpt-3.5-turbo`) when routed through test-server.
 
 ---
 
