@@ -444,9 +444,9 @@ pub struct ReviewCommonArgs {
     /// What to do after a successful automatic review merge.
     ///
     /// `on-pass` pushes the invoking branch after `--merge-policy on-pass`
-    /// lands a coordinator branch. Clean reviews with no reviewer branches do
-    /// not push. Pushes require the invoking branch to have an upstream
-    /// configured.
+    /// lands a coordinator branch, or after a no-branch remote patch handoff
+    /// advances the invoking branch. Clean reviews with no new commits do not
+    /// push. Pushes require the invoking branch to have an upstream configured.
     #[arg(long = "push-policy", value_enum, default_value_t = ReviewPushPolicy::Never)]
     pub push_policy: ReviewPushPolicy,
 
@@ -843,6 +843,7 @@ impl ReviewInvocation {
         // cleanup steps that follow and leave every reviewer's report stranded
         // in its disposable workspace while polluting `~/.cache/ah/git-worktrees`
         // with branches and worktrees nobody can find again.
+        let review_start_head = read_workspace_head(repo_root);
         let run_result: anyhow::Result<()> = async {
             if let Err(error) = setup_result {
                 return Err(error);
@@ -904,6 +905,7 @@ impl ReviewInvocation {
                 repo_root,
                 &merge_result,
                 review_original_head.as_ref(),
+                review_start_head.as_deref(),
                 self.common.merge_policy,
                 self.common.push_policy,
             )
@@ -1410,9 +1412,10 @@ fn dynamic_prompt_context(
     }
     if common.push_policy == ReviewPushPolicy::OnPass {
         context.push_str(
-            "After the automatic merge lands a coordinator branch, the coordinator will push \
-             the invoking branch. Clean reviews with no reviewer branches do not push. Reviewer \
-             commits therefore must not contain secrets, machine-local paths, or unrelated work.\n",
+            "After the automatic merge lands a coordinator branch, or after a no-branch remote \
+             patch handoff advances the invoking branch, the coordinator will push the invoking \
+             branch. Clean reviews with no new commits do not push. Reviewer commits therefore \
+             must not contain secrets, machine-local paths, or unrelated work.\n",
         );
     }
 
@@ -4805,6 +4808,7 @@ async fn apply_review_completion_policy(
     repo_root: &Path,
     merge_result: &anyhow::Result<ReviewMergeOutcome>,
     original_head: Option<&OriginalHead>,
+    review_start_head: Option<&str>,
     merge_policy: ReviewMergePolicy,
     push_policy: ReviewPushPolicy,
 ) -> anyhow::Result<()> {
@@ -4821,6 +4825,11 @@ async fn apply_review_completion_policy(
                 "Auto-merge policy: no reviewer branches were produced; \
                  remote patch handoffs, if any, were applied during reviewer validation."
             );
+            if push_policy == ReviewPushPolicy::OnPass
+                && current_head_changed_since(repo_root, review_start_head)?
+            {
+                push_current_branch(repo_root).await?;
+            }
         }
         return Ok(());
     };
@@ -4830,6 +4839,18 @@ async fn apply_review_completion_policy(
         push_current_branch(repo_root).await?;
     }
     Ok(())
+}
+
+fn current_head_changed_since(
+    repo_root: &Path,
+    previous_head: Option<&str>,
+) -> anyhow::Result<bool> {
+    let Some(previous) = previous_head else {
+        return Ok(false);
+    };
+    let current = read_workspace_head(repo_root)
+        .with_context(|| format!("failed to inspect current HEAD in {}", repo_root.display()))?;
+    Ok(current != previous)
 }
 
 fn land_coordinator_branch(
@@ -7472,6 +7493,8 @@ mod tests {
         assert!(prompt.contains("- Push policy: on-pass"));
         assert!(prompt.contains("automatically merge the"));
         assert!(prompt.contains("coordinator will push the invoking branch"));
+        assert!(prompt.contains("no-branch remote"));
+        assert!(prompt.contains("Clean reviews with no new commits do not push"));
         assert!(prompt.contains("Do not push changes yourself"));
     }
 
@@ -9948,6 +9971,35 @@ mod tests {
         String::from_utf8_lossy(&head.stdout).trim().to_string()
     }
 
+    fn init_bare_remote(remote: &Path) {
+        let output = std::process::Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(remote)
+            .output()
+            .expect("init bare remote");
+        assert!(
+            output.status.success(),
+            "git init --bare failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn rev_parse_sync(repo: &Path, rev: &str) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", rev])
+            .output()
+            .expect("rev-parse");
+        assert!(
+            output.status.success(),
+            "git rev-parse {rev} in {} failed: {}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
     #[test]
     fn fix_without_commit_guard_rejects_uncommitted_fixes() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -11242,6 +11294,7 @@ mod tests {
             &repo,
             &merge_result,
             original_head.as_ref(),
+            None,
             ReviewMergePolicy::OnPass,
             ReviewPushPolicy::Never,
         )
@@ -11278,12 +11331,14 @@ mod tests {
         let _base = init_one_commit_repo(&repo);
         run_git_sync(&repo, &["switch", "-C", "feature/clean-review"]);
         let original_head = capture_original_head(&repo);
+        let review_start_head = read_workspace_head(&repo);
         let merge_result = Ok(ReviewMergeOutcome::NothingToMerge);
 
         apply_review_completion_policy(
             &repo,
             &merge_result,
             original_head.as_ref(),
+            review_start_head.as_deref(),
             ReviewMergePolicy::OnPass,
             ReviewPushPolicy::OnPass,
         )
@@ -11292,6 +11347,110 @@ mod tests {
 
         let current = current_branch_name(&repo).expect("current branch");
         assert_eq!(current, "feature/clean-review");
+    }
+
+    #[tokio::test]
+    async fn push_policy_pushes_no_branch_remote_patch_handoff_commit() {
+        let log_path = write_test_log(
+            "push-policy-no-branch-remote-patch-handoff",
+            "verifies --push-policy on-pass pushes host commits created by VM/devcontainer patch handoff\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let remote = temp.path().join("remote.git");
+        let base = init_one_commit_repo(&repo);
+        init_bare_remote(&remote);
+
+        run_git_sync(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run_git_sync(&repo, &["switch", "-C", "feature/patch-handoff", &base]);
+        run_git_sync(&repo, &["push", "-u", "origin", "feature/patch-handoff"]);
+        let review_start_head = read_workspace_head(&repo);
+
+        fs::write(repo.join("tracked.txt"), "remote handoff fix\n").expect("write handoff fix");
+        run_git_sync(&repo, &["add", "tracked.txt"]);
+        run_git_sync(
+            &repo,
+            &[
+                "commit",
+                "-qm",
+                "review(security-lifecycle): apply handoff fix",
+            ],
+        );
+        let original_head = capture_original_head(&repo);
+        let merge_result = Ok(ReviewMergeOutcome::NothingToMerge);
+
+        apply_review_completion_policy(
+            &repo,
+            &merge_result,
+            original_head.as_ref(),
+            review_start_head.as_deref(),
+            ReviewMergePolicy::OnPass,
+            ReviewPushPolicy::OnPass,
+        )
+        .await
+        .expect("push policy must push no-branch patch handoff commits");
+
+        let local_head = rev_parse_sync(&repo, "feature/patch-handoff");
+        let remote_head = rev_parse_sync(&remote, "refs/heads/feature/patch-handoff");
+        assert_eq!(
+            local_head,
+            remote_head,
+            "remote branch should include the no-branch patch handoff commit; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn push_policy_does_not_push_clean_no_branch_review_with_preexisting_ahead_commit() {
+        let log_path = write_test_log(
+            "push-policy-clean-no-branch-preexisting-ahead",
+            "verifies a clean no-branch review does not push commits that existed before reviewers ran\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let remote = temp.path().join("remote.git");
+        let base = init_one_commit_repo(&repo);
+        init_bare_remote(&remote);
+
+        run_git_sync(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run_git_sync(&repo, &["switch", "-C", "feature/preexisting", &base]);
+        run_git_sync(&repo, &["push", "-u", "origin", "feature/preexisting"]);
+        fs::write(repo.join("preexisting.txt"), "local work before review\n")
+            .expect("write preexisting local work");
+        run_git_sync(&repo, &["add", "preexisting.txt"]);
+        run_git_sync(
+            &repo,
+            &["commit", "-qm", "fix(cli): preexisting local work"],
+        );
+
+        let review_start_head = read_workspace_head(&repo);
+        let original_head = capture_original_head(&repo);
+        let merge_result = Ok(ReviewMergeOutcome::NothingToMerge);
+
+        apply_review_completion_policy(
+            &repo,
+            &merge_result,
+            original_head.as_ref(),
+            review_start_head.as_deref(),
+            ReviewMergePolicy::OnPass,
+            ReviewPushPolicy::OnPass,
+        )
+        .await
+        .expect("clean no-branch review should not push preexisting local commits");
+
+        let remote_head = rev_parse_sync(&remote, "refs/heads/feature/preexisting");
+        assert_eq!(
+            remote_head,
+            base,
+            "remote branch should stay at the pre-review upstream commit; {}",
+            log_failure_hint(&log_path)
+        );
     }
 
     #[tokio::test]
@@ -11347,6 +11506,7 @@ mod tests {
             &repo,
             &merge_result,
             original_head.as_ref(),
+            None,
             ReviewMergePolicy::OnPass,
             ReviewPushPolicy::OnPass,
         )
