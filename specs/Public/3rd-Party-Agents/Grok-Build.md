@@ -448,24 +448,114 @@ headers = { "Authorization" = "Bearer token" }
 | `~/.grok/config.toml` | User settings, MCP servers, model overrides |
 | `GROK_HOME`           | Override base directory (default `~/.grok`) |
 
-**`auth.json` schema (observed v0.2.73):**
+Agent Harbor adapter paths (relative to synthetic `HOME`):
 
-- Top-level keys are provider-scoped strings, e.g. `https://auth.x.ai::<client-id>` (OAuth via `auth.x.ai`).
-- Values contain token fields (access/refresh/expiry) — **requires M3** for full field-level documentation.
-- File mode: `0600` (user read/write only).
+| Relative path       | Purpose                          |
+| ------------------- | -------------------------------- |
+| `.grok/auth.json`   | OAuth/OIDC/API session tokens    |
+| `.grok/config.toml` | Automation config, MCP, UI hints |
 
-**Authentication methods:**
+Test fixture: `crates/ah-agents/tests/fixtures/grok/auth.json`.
 
-| Method            | Command / env                                       | Notes                                                                             |
-| ----------------- | --------------------------------------------------- | --------------------------------------------------------------------------------- |
-| OAuth (default)   | `grok login` / `grok login --oauth`                 | Browser flow via `auth.x.ai`                                                      |
-| Device code       | `grok login --device-auth`                          | Headless/CI                                                                       |
-| API key           | `XAI_API_KEY` env                                   | From [console.x.ai](https://console.x.ai); takes precedence when no session token |
-| OIDC (enterprise) | `GROK_OIDC_ISSUER`, `GROK_OIDC_CLIENT_ID` in config | Custom IdP                                                                        |
-| External provider | `GROK_AUTH_PROVIDER_COMMAND`                        | stdout → auth.json                                                                |
-| Logout            | `grok logout`                                       | Clears cached credentials                                                         |
+#### `auth.json` schema (observed v0.2.73)
 
-**Credential resolution order** (per docs): `api_key` → `env_key` → signed-in session token → `XAI_API_KEY`.
+Grok stores credentials as a JSON object. File mode is `0600` (user read/write only).
+
+**Top-level shape — provider-scoped OAuth/OIDC entry** (default `grok login --oauth`):
+
+```json
+{
+  "https://auth.x.ai::<client-id>": {
+    "key": "<JWT access token>",
+    "auth_mode": "oidc",
+    "refresh_token": "<refresh token>",
+    "expires_at": "2026-06-30T12:00:00.000Z",
+    "create_time": "2026-06-29T12:00:00.000Z",
+    "user_id": "<uuid>",
+    "email": "user@example.com",
+    "first_name": "…",
+    "profile_image_asset_id": "…",
+    "principal_type": "User",
+    "principal_id": "<uuid>",
+    "team_id": "<uuid>",
+    "coding_data_retention_opt_out": false,
+    "oidc_issuer": "https://auth.x.ai",
+    "oidc_client_id": "<client-id>"
+  }
+}
+```
+
+| Field                                          | Role                                                         |
+| ---------------------------------------------- | ------------------------------------------------------------ |
+| Top-level key `https://auth.x.ai::<client-id>` | Provider + OAuth client identity                             |
+| `key`                                          | Active bearer access token (sent as `Authorization: Bearer`) |
+| `auth_mode`                                    | `oidc` for xAI OAuth; may differ for enterprise IdP entries  |
+| `refresh_token`                                | Used for silent OIDC refresh without browser                 |
+| `expires_at` / `create_time`                   | RFC 3339 timestamps for token lifetime                       |
+| `oidc_issuer` / `oidc_client_id`               | Enterprise/custom OIDC metadata when applicable              |
+
+**Alternate shapes:**
+
+| Shape                    | When used                         | Token field      |
+| ------------------------ | --------------------------------- | ---------------- |
+| Top-level `api_key`      | API-key mode written to auth file | `api_key`        |
+| Top-level `access_token` | External auth provider bare JSON  | `access_token`   |
+| Provider entry `api_key` | Per-provider API key storage      | nested `api_key` |
+
+**Refresh and expiry behavior** (bundled `02-authentication.md`):
+
+- Grok refreshes access tokens automatically in the background using `refresh_token` when available.
+- Credentials without server-provided expiry fall back to a **30-day** lifetime.
+- External auth provider JSON may include `expires_in` (seconds); Grok re-runs the provider command ~5 minutes before expiry (`GROK_AUTH_EARLY_INVALIDATION_SECS`, default 300).
+- On **401 Unauthorized**, Grok refreshes credentials and retries the request.
+- **Hot reload:** Grok re-reads `auth.json` on the next API call when the file changes externally — no process restart required.
+
+#### Authentication methods
+
+| Method            | Command / env                                       | Notes                                                                            |
+| ----------------- | --------------------------------------------------- | -------------------------------------------------------------------------------- |
+| OAuth (default)   | `grok login` / `grok login --oauth`                 | Browser flow via `auth.x.ai`; writes provider-scoped `auth.json` entry           |
+| Device code       | `grok login --device-auth` (alias `--device-code`)  | Headless/CI; prints URL + code, polls until confirmed                            |
+| API key           | `XAI_API_KEY` env                                   | From [console.x.ai](https://console.x.ai); fallback when no active session token |
+| OIDC (enterprise) | `GROK_OIDC_ISSUER`, `GROK_OIDC_CLIENT_ID` in config | Custom IdP; tokens stored in `auth.json` with `refresh_token`                    |
+| External provider | `GROK_AUTH_PROVIDER_COMMAND`                        | stdout → `auth.json` (`access_token` or bare token string)                       |
+| Logout            | `grok logout`                                       | Clears cached credentials                                                        |
+
+**Grok runtime credential resolution order** (per bundled docs, highest first):
+
+1. Per-model `api_key` or `env_key` under `[model.<name>]` in `config.toml`
+2. Active session token in `~/.grok/auth.json`
+3. `XAI_API_KEY` environment variable
+
+**Agent Harbor `get_user_api_key()` precedence** (adapter discovery, M3):
+
+1. `XAI_API_KEY` environment variable
+2. Token fields in `auth.json` (`api_key`, `key`, `access_token` — top-level or provider-scoped)
+
+This differs from Grok runtime precedence intentionally: AH discovery favors explicit API keys for import/health probes while still extracting OAuth bearer tokens from `auth.json`.
+
+#### Credential reload behavior (Fault-Injection matrix, preliminary)
+
+Empirical `just probe-agent-credential-reload grok` is deferred to M14/M18. Source-backed preliminary classification:
+
+| Property              | Value                                                                                                                 |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Reload behavior       | **Dynamic** — bundled docs document hot reload of `auth.json` on next API call; OIDC refresh rewrites tokens in place |
+| Mid-request rewrite   | **Unknown** — no transparent MITM probe yet; treat in-flight credential switching as unverified                       |
+| Preferred AH strategy | **Proxy-side auth switching** (Rust agent, Codex-class) once M18 wires stored accounts                                |
+| Auth shape for proxy  | `Authorization: Bearer` with JWT from `auth.json` `key` or `XAI_API_KEY`                                              |
+| Billing model         | Subscription OAuth/OIDC preferred; `XAI_API_KEY` is metered API-key mode                                              |
+| Subscription protocol | xAI OAuth at `auth.x.ai` — observed in M1 PoC; transparent reload probe **pending**                                   |
+
+#### AH-managed agent homes
+
+Per [Credentials Management §AH-managed agent homes](../Credentials-Management.md#ah-managed-agent-homes-and-subscription-token-refresh), Grok follows the persistent managed-home pattern:
+
+- AH stores native state under `$AH_HOME/agents/grok/` (projected as `$SESSION_HOME/.grok/` with `GROK_HOME` set by the adapter).
+- On first launch for an account, AH projects the selected registry credential into `.grok/auth.json` and records a projection marker.
+- Token refreshes performed by Grok during a session persist in the managed home; AH re-imports fresher native credentials before subsequent launches and before proxy credential rotation.
+- Host `~/.grok/auth.json` is a **source-only** import path (`ah credentials import grok`); AH does not mutate the user's real `~/.grok/` directly.
+- Full `ah credentials add/import/reauth grok` parity is **M18**; M3 provides adapter `credential_paths()`, `get_user_api_key()`, and `export_session()` / `import_session()` tar.gz round-trip only.
 
 **Other credential-related env vars:**
 
@@ -475,7 +565,7 @@ headers = { "Authorization" = "Bearer token" }
 | `GROK_OIDC_ISSUER` / `GROK_OIDC_CLIENT_ID` | Enterprise SSO                             |
 | `GROK_AUTH_PROVIDER_COMMAND`               | External auth binary                       |
 | `GROK_AUTH_EXPIRED`                        | Set when Grok re-runs provider for refresh |
-| `GROK_AUTH_EARLY_INVALIDATION_SECS`        | Proactive refresh window                   |
+| `GROK_AUTH_EARLY_INVALIDATION_SECS`        | Proactive refresh window (default 300)     |
 
 ---
 

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 — document auth.json schema; implement credential_paths/get_user_api_key in grok adapter; export/import session tar.gz
+  :next_steps: M4 — document session file format (chat_history.jsonl, events.jsonl, updates.jsonl); capture annotated examples; document tool_use_id extraction and resume semantics
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M3
+  :current_milestone: M4
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -202,7 +202,7 @@
 
 ** M3: Credential Discovery and Adapter Plumbing
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2
    :END:
 
@@ -211,25 +211,28 @@
    plumbing only; full =ah credentials=* subsystem parity is **M18**.
 
 *** Deliverables
-    - [ ] Document =auth.json= schema (OAuth OIDC scopes, API key, enterprise OIDC) and refresh/expiry in agent spec
-    - [ ] Document auth modes: =grok login --oauth=, =--device-auth=, =XAI_API_KEY=, =GROK_OIDC_*=
-    - [ ] Implement =credential_paths()= and =get_user_api_key()= in grok adapter
-    - [ ] Implement =export_session()= / =import_session()= tar.gz round-trip for =~/.grok/=
-    - [ ] Research credential reload behavior (static vs dynamic) for Fault-Injection table (feeds M18)
-    - [ ] Cross-reference [[file:Credentials-Management.md][Credentials Management]] §AH-managed agent homes
+    - [X] Document =auth.json= schema (OAuth OIDC scopes, API key, enterprise OIDC) and refresh/expiry in agent spec
+    - [X] Document auth modes: =grok login --oauth=, =--device-auth=, =XAI_API_KEY=, =GROK_OIDC_*=
+    - [X] Implement =credential_paths()= and =get_user_api_key()= in grok adapter
+    - [X] Implement =export_session()= / =import_session()= tar.gz round-trip for =~/.grok/=
+    - [X] Research credential reload behavior (static vs dynamic) for Fault-Injection table (feeds M18)
+    - [X] Cross-reference [[file:Credentials-Management.md][Credentials Management]] §AH-managed agent homes
 
 *** Verification
     - test_name: test_grok_credential_paths
       description: credential_paths lists auth.json and config.toml under synthetic HOME
-      status: pending
+      status: done
+      file: crates/ah-agents/src/grok.rs
 
     - test_name: test_grok_config_dir
       description: config_dir returns ~/.grok relative to provided HOME
-      status: pending
+      status: done
+      file: crates/ah-agents/src/grok.rs
 
     - test_name: test_grok_get_user_api_key
       description: get_user_api_key resolves XAI_API_KEY and auth.json token fields
-      status: pending
+      status: done
+      file: crates/ah-agents/src/grok.rs
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
