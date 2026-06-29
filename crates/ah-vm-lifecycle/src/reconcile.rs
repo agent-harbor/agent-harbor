@@ -180,7 +180,10 @@ async fn reconcile_one<'a>(
                     .record_event(
                         &attempt.attempt_id,
                         "reconcile",
-                        &format!("{{\"vm_id\":\"{}\",\"action\":\"destroy\"}}", vm.vm_id),
+                        &serde_json::to_string(&serde_json::json!({
+                            "vm_id": vm.vm_id,
+                            "action": "destroy",
+                        }))?,
                         None,
                         Some("internal_error"),
                         Some(&err.message),

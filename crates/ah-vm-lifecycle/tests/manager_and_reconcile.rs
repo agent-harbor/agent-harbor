@@ -302,6 +302,51 @@ async fn reconciliation_marks_no_op_when_cloud_clean() {
     assert_eq!(row.state, VmAttemptState::ReconciledNoOp);
 }
 
+#[tokio::test]
+async fn reconciliation_destroy_failure_audit_event_escapes_vm_id() {
+    let _log = create_test_log("reconciliation-destroy-failure-audit-event-escapes-vm-id");
+    let pool = open_in_memory_cv14_only().await.unwrap();
+    let store = VmLifecycleStore::new(&pool);
+    let attempt_id = store
+        .record_provisioning_attempt_started("noop", Some("sess-audit"), "{}")
+        .await
+        .unwrap();
+    let hostile_vm_id = "vm-42\",\"action\":\"forged\",\"extra\":\"";
+
+    let adapter = InProcessNoopAdapter::new("noop");
+    let mut listings = std::collections::BTreeMap::new();
+    listings.insert(attempt_id.clone(), vec![hostile_vm_id.to_string()]);
+    adapter.set_behaviour(ah_vm_lifecycle::noop::NoopBehaviour {
+        seeded_listings: listings,
+        fail_destroy: true,
+        ..Default::default()
+    });
+
+    let mut adapters: HashMap<String, &dyn VmAdapter> = HashMap::new();
+    adapters.insert("noop".to_string(), &adapter);
+    let report = reconcile_orphans(&store, &adapters).await.unwrap();
+    assert!(matches!(
+        report.entries[0].outcome,
+        ReconciliationOutcome::AdapterError { op: "destroy", .. }
+    ));
+
+    let events = store.list_events_for_attempt(&attempt_id).await.unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.op == "reconcile")
+        .expect("failed destroy must append a reconcile audit event");
+    let request: serde_json::Value =
+        serde_json::from_str(&event.request_json).expect("audit request_json must parse");
+    assert_eq!(
+        request,
+        json!({
+            "vm_id": hostile_vm_id,
+            "action": "destroy",
+        }),
+        "adapter-controlled VM ids must be escaped instead of corrupting the lifecycle audit JSON"
+    );
+}
+
 /// (6) Local backend wrapped by the manager persists like a cloud
 /// adapter. Uses a mock `VmOrchestrator` so the test stays hermetic
 /// on every platform (no Tart/Lima dependency).
