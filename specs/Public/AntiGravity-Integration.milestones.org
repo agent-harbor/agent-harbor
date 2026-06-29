@@ -1,0 +1,163 @@
+#+TITLE: AntiGravity CLI (agy) Third-Party Agent Integration
+
+* Document
+  :PROPERTIES:
+  :next_steps: Approve implementation plan and begin M0 implementation
+  :last_updated: 2026-06-29
+  :current_milestone: M0
+  :status: in_progress
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Fully integrate the AntiGravity CLI (agy) as a first-class third-party agent in Agent Harbor across domain types, CLI launchers, session watchers/writers, ACP pool management, LLM API proxy routing, credential switching, and test matrices.
+  :related_specs: [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:CLI.md][CLI.md]], [[file:ACP.md][ACP.md]]
+  :END:
+
+  The AntiGravity CLI (~agy~) is being integrated into Agent Harbor as a fully supported
+  third-party agent. To achieve first-class parity with existing agents like Claude Code,
+  Codex, OpenCode, and Goose, ~agy~ must support all agent capabilities provided by Harbor:
+
+  1. *Domain & Type Support* — ~AgentSoftware::AntiGravity~ enum registration with CLI arg ~agy~, flexible string parsing, ACP binary definition, and credential switching rules.
+  2. *CLI Launcher Subcommand* — Direct launcher ~ah agy~ supporting non-interactive prompts, model selection, output formatting, sandbox toggles, and session recording persistence (.ahr).
+  3. *ACP & Process Management* — Stdio ACP process pool integration, output stream matching, and managed executor dispatch.
+  4. *Session Persistence & Time-Travel* — Native ~agy~ session watcher for reading transcripts and session writer for AHR-to-native conversion.
+  5. *LLM API Proxy & Scenarios* — Tool profiles, header translation, and scenario playback support in the proxy.
+  6. *Full Test Matrix Parity* — Extending all agent test matrices (secret shielding, transparent recording capture, ACP scenarios, REST lifecycle) to include ~agy~.
+
+* Milestones
+
+** M0: Domain Types and Spec Documentation
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+   Establish the domain models, parser mappings, and specification documentation for ~agy~.
+
+*** Deliverables
+    - [ ] Create agent specification document ~specs/Public/3rd-Party-Agents/AntiGravity.md~ following the standard template.
+    - [ ] Add ~AgentSoftware::AntiGravity~ variant to ~crates/ah-domain-types/src/agent.rs~.
+    - [ ] Implement CLI string mapping (~cli_arg() -> "agy"~), display name (~"AntiGravity CLI"~), and flexible string parsing for ~"agy"~, ~"antigravity"~, ~"agycli"~.
+    - [ ] Configure capabilities in ~AgentSoftware~: ~has_direct_launcher() -> true~, ~supports_acp() -> true~, ~supports_credentials() -> true~, ~supports_resume() -> true~, ~supports_sub_agents() -> true~.
+    - [ ] Define ACP binary (~"agy"~) and arguments (~&["acp"]~).
+    - [ ] Define credential switching capability and LLM proxy agent type string (~"agy"~).
+
+*** Verification
+    - test_name: agy_domain_type_parsing
+      description: Verify AgentSoftware parses "agy", "antigravity", and displays correctly as "AntiGravity CLI"
+      status: pending
+    - test_name: agy_domain_capabilities
+      description: Verify supports_acp, has_direct_launcher, supports_resume return true for AntiGravity
+      status: pending
+
+** M1: Direct CLI Launcher (`ah agy`) & Command Dispatch
+   :PROPERTIES:
+   :status: pending
+   :END:
+
+   Implement the top-level CLI subcommand ~ah agy~ for direct agent execution with recording and sandboxing.
+
+*** Deliverables
+    - [ ] Add ~ah agy~ subcommand to ~crates/ah-cli/src/agent_launchers.rs~ and CLI command structure.
+    - [ ] Bind common agent flags (prompt, non-interactive, model, output-format, output-flavor, acp).
+    - [ ] Wire sandbox execution defaults and recording wrapper (~.ahr~ file generation).
+    - [ ] Support MCP convenience flags (~--github~, ~--context7~) for ~ah agy~.
+    - [ ] Implement launcher execution dispatch in ~crates/ah-core/src/agent_executor.rs~.
+
+*** Verification
+    - test_name: launcher_agy_help
+      description: Verify ah agy --help outputs expected options and flags
+      status: pending
+    - test_name: launcher_agy_execution
+      description: Verify ah agy executes non-interactively with mock LLM API and produces recording
+      status: pending
+    - test_name: launcher_agy_sandbox_default
+      description: Verify ah agy runs inside sandbox by default unless --no-sandbox is specified
+      status: pending
+
+** M2: ACP Process Management & Output Matcher Integration
+   :PROPERTIES:
+   :status: pending
+   :END:
+
+   Enable ACP stdio protocol communication and stream output parsing for ~agy~.
+
+*** Deliverables
+    - [ ] Implement ~agy~ output stream matcher in ~crates/ah-agents/src/output_matchers/agy.rs~.
+    - [ ] Configure ACP process pool spawning for ~agy~ in ~crates/ah-agents/src/acp_pool.rs~ and ~process_pool.rs~.
+    - [ ] Wire stdio transport bridge in ~crates/ah-rest-server/src/acp/transport.rs~.
+    - [ ] Register ~agy~ in REST task executor routing (~crates/ah-rest-server/src/executor.rs~).
+
+*** Verification
+    - test_name: acp_agy_process_spawn
+      description: Verify ACP process pool can spawn and communicate with agy via stdio ACP protocol
+      status: pending
+    - test_name: agy_output_matcher_events
+      description: Verify agy output matcher accurately extracts tool calls and agent thoughts from terminal output
+      status: pending
+
+** M3: Native Session Watcher & Session Writer (Time-Travel Support)
+   :PROPERTIES:
+   :status: pending
+   :END:
+
+   Implement transcript watching and session file conversion to enable session resume and time-travel.
+
+*** Deliverables
+    - [ ] Implement native session watcher ~crates/ah-agents/src/session_watchers/agy.rs~ to parse ~agy~ session files.
+    - [ ] Implement session writer module ~crates/ah-agents/src/agy_session/mod.rs~ to convert AHR traces to ~agy~ format.
+    - [ ] Register ~agy~ in session file CLI commands (~ah session-file~) and REST session endpoints.
+    - [ ] Handle sub-agent interruption resume behavior for ~agy~ in transcript conversions.
+
+*** Verification
+    - test_name: agy_session_watcher_parse
+      description: Verify session watcher parses native agy transcript into unified session state
+      status: pending
+    - test_name: agy_session_writer_convert
+      description: Verify session writer converts AHR recording into valid agy session file
+      status: pending
+
+** M4: LLM API Proxy Tool Profile & Scenario Integration
+   :PROPERTIES:
+   :status: pending
+   :END:
+
+   Integrate ~agy~ into the LLM proxy for request capture, header forwarding, and scenario playback.
+
+*** Deliverables
+    - [ ] Define ~agy~ tool profile in ~crates/llm-api-proxy/src/scenario/tool_profiles.rs~.
+    - [ ] Configure request/response transformations and header rules in ~crates/llm-api-proxy/src/proxy.rs~.
+    - [ ] Add ~agy~ scenario test fixtures in ~crates/llm-api-proxy/tests/scenario_tests.rs~.
+
+*** Verification
+    - test_name: proxy_agy_scenario_playback
+      description: Verify LLM API proxy intercepts and serves scripted scenarios for agy sessions
+      status: pending
+    - test_name: proxy_agy_tool_profile_matching
+      description: Verify tool profile correctly matches agy tool invocation payloads
+      status: pending
+
+** M5: Test Matrix Expansion & Verification Gate
+   :PROPERTIES:
+   :status: pending
+   :END:
+
+   Extend all multi-agent test matrices to include ~agy~ and run full verification.
+
+*** Deliverables
+    - [ ] Extend ~crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs~ to include ~agy~.
+    - [ ] Extend ~crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs~ to include ~agy~.
+    - [ ] Extend ACP matrix tests (~tests/e2e-tests/acp-client-runs-scenario/~) with ~agy~ cases.
+    - [ ] Extend credential switching fixtures in ~crates/ah-credentials-tests/~ for ~agy~.
+    - [ ] Verify workspace build and test suite passing via ~just test-in-vm~ and ~just lint-rust~.
+
+*** Verification
+    - test_name: secret_shield_matrix_agy
+      description: Verify secret shielding works when agy executes commands with sensitive env vars
+      status: pending
+    - test_name: transparent_capture_ahr_agy
+      description: Verify transparent recording capture records agy execution with full fidelity
+      status: pending
+    - test_name: acp_matrix_agy_scenario
+      description: Verify ACP client runs scenario e2e test suite succeeds with agy
+      status: pending

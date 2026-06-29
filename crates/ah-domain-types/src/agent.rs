@@ -35,6 +35,8 @@ pub enum AgentSoftware {
     Grok,
     /// Sourcegraph Amp Code agent
     Amp,
+    /// AntiGravity CLI agent
+    AntiGravity,
     /// ACP client (bridges to external ACP agents)
     Acp,
     /// Cloud-based Codex (via browser automation)
@@ -101,6 +103,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
@@ -120,6 +123,7 @@ impl AgentSoftware {
                 | AgentSoftware::Claude
                 | AgentSoftware::CursorCli
                 | AgentSoftware::Gemini
+                | AgentSoftware::AntiGravity
         )
     }
 
@@ -130,6 +134,7 @@ impl AgentSoftware {
             AgentSoftware::Claude,
             AgentSoftware::CursorCli,
             AgentSoftware::Gemini,
+            AgentSoftware::AntiGravity,
         ]
     }
 
@@ -148,6 +153,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",        // Amp CLI binary
+            AgentSoftware::AntiGravity => "agy", // AntiGravity CLI binary
             AgentSoftware::Acp => "acp-client", // Generic ACP client
             AgentSoftware::CloudCodex => "cloud-codex-adapter",
             AgentSoftware::CloudCopilot => "cloud-copilot-adapter",
@@ -171,6 +177,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => &[],  // Placeholder
             AgentSoftware::CursorCli => &[], // Placeholder
             AgentSoftware::Amp => &[],   // Amp uses --execute for non-interactive mode
+            AgentSoftware::AntiGravity => &["acp"], // AntiGravity ACP mode
             AgentSoftware::Acp => &["stdio"], // Generic ACP mode
             AgentSoftware::CloudCodex => &[], // Cloud adapters launch directly in ACP mode
             AgentSoftware::CloudCopilot => &[], // Cloud adapters launch directly in ACP mode
@@ -197,6 +204,7 @@ impl AgentSoftware {
                 | AgentSoftware::CursorCli
                 | AgentSoftware::Opencode
                 | AgentSoftware::Qwen
+                | AgentSoftware::AntiGravity
         )
     }
 
@@ -209,6 +217,7 @@ impl AgentSoftware {
                 | AgentSoftware::Opencode
                 | AgentSoftware::Goose
                 | AgentSoftware::Grok
+                | AgentSoftware::AntiGravity
                 | AgentSoftware::CloudCodex
                 | AgentSoftware::CloudCopilot
                 | AgentSoftware::CloudCursor
@@ -232,6 +241,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
@@ -265,6 +275,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => "Goose",
             AgentSoftware::Grok => "Grok Build",
             AgentSoftware::Amp => "Amp Code",
+            AgentSoftware::AntiGravity => "AntiGravity CLI",
             AgentSoftware::Acp => "ACP Client",
             AgentSoftware::CloudCodex => "Cloud Codex",
             AgentSoftware::CloudCopilot => "Cloud Copilot",
@@ -288,6 +299,7 @@ impl AgentSoftware {
             "goose" => Some(AgentSoftware::Goose),
             "grok" | "grokbuild" => Some(AgentSoftware::Grok),
             "amp" | "ampcode" => Some(AgentSoftware::Amp),
+            "agy" | "antigravity" | "agycli" | "antigravitycli" => Some(AgentSoftware::AntiGravity),
             "acp" | "acpclient" => Some(AgentSoftware::Acp),
             "cloudcodex" => Some(AgentSoftware::CloudCodex),
             "cloudcopilot" => Some(AgentSoftware::CloudCopilot),
@@ -310,6 +322,7 @@ impl AgentSoftware {
             AgentSoftware::Goose,
             AgentSoftware::Grok,
             AgentSoftware::Amp,
+            AgentSoftware::AntiGravity,
             AgentSoftware::Acp,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
@@ -322,7 +335,7 @@ impl AgentSoftware {
     pub fn supports_resume(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::Grok
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::Grok | Self::AntiGravity
         )
     }
 
@@ -330,7 +343,7 @@ impl AgentSoftware {
     pub fn supports_sub_agents(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::AntiGravity
         )
     }
 
@@ -359,7 +372,7 @@ impl AgentSoftware {
     /// tool calls to ensure compatibility with all agents.
     pub fn interrupted_subagent_resume_behavior(&self) -> InterruptedSubAgentResumeBehavior {
         match self {
-            Self::Claude | Self::Goose => InterruptedSubAgentResumeBehavior::DropDanglingCall,
+            Self::Claude | Self::Goose | Self::AntiGravity => InterruptedSubAgentResumeBehavior::DropDanglingCall,
             Self::Codex => InterruptedSubAgentResumeBehavior::SynthesizeAbortedResult,
             Self::Opencode => InterruptedSubAgentResumeBehavior::SessionCorrupts,
             _ => InterruptedSubAgentResumeBehavior::NotApplicable,
@@ -370,7 +383,7 @@ impl AgentSoftware {
     pub fn has_session_writer(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::AntiGravity
         )
     }
 
@@ -388,7 +401,7 @@ impl AgentSoftware {
     pub fn has_session_watcher(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::AntiGravity
         )
     }
 
@@ -511,6 +524,19 @@ impl AgentSoftware {
                 verified_version: "unclassified",
                 last_verified: "2026-05-20",
             },
+            Self::AntiGravity => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::FailClosed,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::ProviderNativeApiKey,
+                billing_model: CredentialBillingModel::MeteredApiKey,
+                subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
+                reload_behavior: CredentialReloadBehavior::CachedForProcess,
+                source_available: true,
+                requires_fixed_version_impersonation: false,
+                verified_version: "AntiGravity CLI 1.0.0",
+                last_verified: "2026-06-29",
+            },
             Self::Acp
             | Self::CloudCodex
             | Self::CloudCopilot
@@ -539,6 +565,7 @@ impl AgentSoftware {
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
             AgentSoftware::Grok,
+            AgentSoftware::AntiGravity,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
