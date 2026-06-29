@@ -263,7 +263,22 @@ ah_project_run_devshell_command() {
 }
 
 ah_project_cached_devshell_required_commands() {
-  printf '%s\n' codex cargo-nextest just rg prek prettier addlicense
+  printf '%s\n' \
+    codex \
+    cargo \
+    cargo-sort \
+    cargo-nextest \
+    just \
+    rg \
+    prek \
+    prettier \
+    addlicense \
+    yarn \
+    cspell \
+    markdownlint-cli2 \
+    nixfmt \
+    shfmt \
+    taplo
 }
 
 ah_project_bash_shebang() {

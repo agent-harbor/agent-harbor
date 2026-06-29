@@ -25,12 +25,20 @@ use ah_vm_recipe::{BaseKind, CacheInputs, ExprContext, Recipe, compute_cache_key
 
 const REQUIRED_REVIEW_DEVSHELL_TOOLS: &[&str] = &[
     "codex",
+    "cargo",
+    "cargo-sort",
     "cargo-nextest",
     "just",
     "rg",
     "prek",
     "prettier",
     "addlicense",
+    "yarn",
+    "cspell",
+    "markdownlint-cli2",
+    "nixfmt",
+    "shfmt",
+    "taplo",
 ];
 
 fn repo_root() -> PathBuf {
@@ -124,20 +132,23 @@ printf 'unexpected success\n'
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_lines: Vec<&str> = stderr.lines().collect();
     assert!(
         !output.status.success(),
         "cached devshell verification must fail when {missing} is missing; stdout={stdout:?} stderr={stderr:?}"
     );
+    let missing_line = format!("FAIL: cached agent devshell cannot resolve {missing}");
     assert!(
-        stderr.contains(&format!("cached agent devshell cannot resolve {missing}")),
+        stderr_lines.contains(&missing_line.as_str()),
         "failure should name the missing required agent devshell tool {missing}; stderr={stderr:?}"
     );
     for cmd in REQUIRED_REVIEW_DEVSHELL_TOOLS {
         if *cmd == missing {
             continue;
         }
+        let unexpected_line = format!("FAIL: cached agent devshell cannot resolve {cmd}");
         assert!(
-            !stderr.contains(&format!("cached agent devshell cannot resolve {cmd}")),
+            !stderr_lines.contains(&unexpected_line.as_str()),
             "fake tool {cmd} should prove this failure is specifically for {missing}; stderr={stderr:?}"
         );
     }
@@ -769,7 +780,9 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
             && common.contains("$HOME/.local/state/nix/profile/bin")
             && common.contains("cached agent devshell sanitized PATH cannot resolve $cmd")
             && common.contains("ah_project_cached_devshell_required_commands")
-            && common.contains("prettier addlicense"),
+            && common.contains("cargo-sort")
+            && common.contains("markdownlint-cli2")
+            && common.contains("taplo"),
         "shared project helper must fail image materialization when the cached agent devshell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, fast search tools, and review-time hook tools"
     );
     let devshell = std::fs::read_to_string(repo.join("nix").join("devshell.nix"))
@@ -1440,6 +1453,16 @@ printf 'unexpected success\n'
 }
 
 #[test]
+fn agent_harbor_project_common_rejects_cached_devshell_without_cargo() {
+    assert_cached_devshell_missing_tool_is_reported("cargo");
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_cached_devshell_without_cargo_sort() {
+    assert_cached_devshell_missing_tool_is_reported("cargo-sort");
+}
+
+#[test]
 fn agent_harbor_project_common_rejects_cached_devshell_without_cargo_nextest() {
     let repo = repo_root();
     let common_script = repo
@@ -1851,16 +1874,10 @@ ah_project_install_cached_devshell "$2"
 export PATH="$HOME/.local/bin:$PATH"
 export AH_PROJECT_CODEX_SANITIZED_PATH="$3"
 ah_project_verify_cached_devshell_agent_clis
-PATH="$3" command -v just
-PATH="$3" command -v rg
-PATH="$3" command -v prek
-PATH="$3" command -v prettier
-PATH="$3" command -v addlicense
-PATH="$3" just
-PATH="$3" rg
-PATH="$3" prek
-PATH="$3" prettier
-PATH="$3" addlicense
+for cmd in $AH_TEST_REQUIRED_REVIEW_DEVSHELL_TOOLS; do
+  PATH="$3" command -v "$cmd"
+  PATH="$3" "$cmd"
+done
 "#,
         )
         .arg("--")
@@ -1880,6 +1897,10 @@ PATH="$3" addlicense
         .env("AH_AGENT_NIX_DEVSHELL", "lean")
         .env("AH_PROJECT_NIX_USE_SUDO", "0")
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .env(
+            "AH_TEST_REQUIRED_REVIEW_DEVSHELL_TOOLS",
+            REQUIRED_REVIEW_DEVSHELL_TOOLS.join(" "),
+        )
         .output()
         .expect("install and execute cached devshell tool shims");
 
@@ -1896,26 +1917,12 @@ PATH="$3" addlicense
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let shim_bin_dir = home.join(".local/state/nix/profile/bin");
-    assert!(
-        stdout.contains(&shim_bin_dir.join("just").display().to_string()),
-        "sanitized PATH should resolve just through the installed shim; stdout={stdout:?}"
-    );
-    assert!(
-        stdout.contains(&shim_bin_dir.join("rg").display().to_string()),
-        "sanitized PATH should resolve rg through the installed shim; stdout={stdout:?}"
-    );
-    assert!(
-        stdout.contains(&shim_bin_dir.join("prek").display().to_string()),
-        "sanitized PATH should resolve prek through the installed shim; stdout={stdout:?}"
-    );
-    assert!(
-        stdout.contains(&shim_bin_dir.join("prettier").display().to_string()),
-        "sanitized PATH should resolve prettier through the installed shim; stdout={stdout:?}"
-    );
-    assert!(
-        stdout.contains(&shim_bin_dir.join("addlicense").display().to_string()),
-        "sanitized PATH should resolve addlicense through the installed shim; stdout={stdout:?}"
-    );
+    for cmd in REQUIRED_REVIEW_DEVSHELL_TOOLS {
+        assert!(
+            stdout.contains(&shim_bin_dir.join(cmd).display().to_string()),
+            "sanitized PATH should resolve {cmd} through the installed shim; stdout={stdout:?}"
+        );
+    }
 }
 
 #[test]
@@ -1981,26 +1988,24 @@ printf 'unexpected success\n'
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_lines: Vec<&str> = stderr.lines().collect();
     assert!(
         !output.status.success(),
         "cached devshell verification must fail when Codex sanitized PATH shims are missing; stdout={stdout:?} stderr={stderr:?}"
     );
-    assert!(
-        stderr.contains("cached agent devshell sanitized PATH cannot resolve just")
-            && stderr.contains("cached agent devshell sanitized PATH cannot resolve rg")
-            && stderr.contains("cached agent devshell sanitized PATH cannot resolve prek")
-            && stderr.contains("cached agent devshell sanitized PATH cannot resolve prettier")
-            && stderr.contains("cached agent devshell sanitized PATH cannot resolve addlicense"),
-        "failure should name tools that are present in the devshell but absent from Codex's sanitized PATH; stderr={stderr:?}"
-    );
-    assert!(
-        !stderr.contains("cached agent devshell cannot resolve just")
-            && !stderr.contains("cached agent devshell cannot resolve rg")
-            && !stderr.contains("cached agent devshell cannot resolve prek")
-            && !stderr.contains("cached agent devshell cannot resolve prettier")
-            && !stderr.contains("cached agent devshell cannot resolve addlicense"),
-        "the first-stage devshell check should pass before the sanitized PATH check fails; stderr={stderr:?}"
-    );
+    for cmd in REQUIRED_REVIEW_DEVSHELL_TOOLS {
+        let missing_sanitized_line =
+            format!("FAIL: cached agent devshell sanitized PATH cannot resolve {cmd}");
+        let unexpected_devshell_line = format!("FAIL: cached agent devshell cannot resolve {cmd}");
+        assert!(
+            stderr_lines.contains(&missing_sanitized_line.as_str()),
+            "failure should name {cmd} when it is present in the devshell but absent from Codex's sanitized PATH; stderr={stderr:?}"
+        );
+        assert!(
+            !stderr_lines.contains(&unexpected_devshell_line.as_str()),
+            "the first-stage devshell check should pass for {cmd} before the sanitized PATH check fails; stderr={stderr:?}"
+        );
+    }
     assert!(
         !stdout.contains("unexpected success"),
         "caller must stop after the sanitized PATH verifier failure; stdout={stdout:?}"
