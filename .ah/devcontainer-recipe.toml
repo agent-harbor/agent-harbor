@@ -79,9 +79,14 @@ AH_NIX_DEVSHELL = "ci"
 # interactively. The cached CI devshell carries the full test dependency
 # surface for review agents, while this bounded build command primes the
 # CLI/REST/VM surfaces used by security-review sessions without forcing a
-# full workspace check during image materialization.
-AH_STARTING_POINT_BUILD_COMMAND = "cargo test --no-run -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
-AH_STARTING_POINT_VERIFY_COMMAND = "cargo test --no-run -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked --quiet"
+# full workspace check during image materialization. Route through the
+# resource-isolation wrapper because the CI devshell intentionally blocks
+# raw `cargo test`, including `cargo test --no-run`. Keep cargo
+# parallelism bounded because first clean materialization runs in an
+# 8 GiB VM/devcontainer and ah-cli's test build graph is memory-heavy.
+CARGO_BUILD_JOBS = "2"
+AH_STARTING_POINT_BUILD_COMMAND = "scripts/run-test-suite.sh cargo nextest run --no-run --lib --bins -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "scripts/run-test-suite.sh cargo nextest run --no-run --lib --bins --hide-progress-bar --cargo-quiet -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
 
 # Copy the VCS-filtered project context as an embedded source input.
 # The bootstrap script moves it into AH_PROJECT_BUILD_ROOT before doing

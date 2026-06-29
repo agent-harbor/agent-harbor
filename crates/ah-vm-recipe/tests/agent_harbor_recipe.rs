@@ -338,14 +338,27 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         Some("1"),
         "Linux VM recipe must move the VCS-filtered embedded context so dirty tracked files are preserved"
     );
+    assert_eq!(
+        stage.env.0.get("CARGO_BUILD_JOBS").map(String::as_str),
+        Some("2"),
+        "Linux VM recipe must cap cargo parallelism so starting-point warmups fit the default 8 GiB guest"
+    );
     let build_command = stage
         .env
         .0
         .get("AH_STARTING_POINT_BUILD_COMMAND")
         .expect("Linux VM recipe must declare a starting-point build command");
     assert!(
-        build_command.contains("cargo test --no-run"),
-        "Linux VM recipe must prime package test binaries for review agents; got {build_command}"
+        build_command.contains("scripts/run-test-suite.sh cargo nextest run --no-run"),
+        "Linux VM recipe must prime package test binaries through the resource-isolated nextest wrapper; got {build_command}"
+    );
+    assert!(
+        build_command.contains("--lib") && build_command.contains("--bins"),
+        "Linux VM recipe must prime library and binary targets without pulling every integration test into starting-point materialization; got {build_command}"
+    );
+    assert!(
+        !build_command.contains("cargo test"),
+        "Linux VM recipe must not use raw cargo test because the CI devshell resource guard blocks it; got {build_command}"
     );
     for package in ["ah-cli", "ah-rest-server", "ah-vm", "ah-vm-recipe"] {
         assert!(
@@ -363,8 +376,16 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         .get("AH_STARTING_POINT_VERIFY_COMMAND")
         .expect("Linux VM recipe must declare a starting-point verify command");
     assert!(
-        verify_command.contains("cargo test --no-run") && verify_command.contains("--quiet"),
-        "Linux VM recipe must verify the primed package test binaries quietly; got {verify_command}"
+        verify_command.contains("scripts/run-test-suite.sh cargo nextest run --no-run")
+            && verify_command.contains("--lib")
+            && verify_command.contains("--bins")
+            && verify_command.contains("--hide-progress-bar")
+            && verify_command.contains("--cargo-quiet"),
+        "Linux VM recipe must verify the primed package test binaries quietly through nextest; got {verify_command}"
+    );
+    assert!(
+        !verify_command.contains("cargo test"),
+        "Linux VM recipe verify command must not use raw cargo test because the CI devshell resource guard blocks it; got {verify_command}"
     );
 
     let script_path = repo.join(&stage.script);
@@ -522,6 +543,11 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             stage.env.0.get("AH_STARTING_POINT_VERIFY_COMMAND").unwrap_or_else(|| {
                 panic!("{recipe_name} must declare AH_STARTING_POINT_VERIFY_COMMAND")
             });
+        let cargo_build_jobs = stage
+            .env
+            .0
+            .get("CARGO_BUILD_JOBS")
+            .unwrap_or_else(|| panic!("{recipe_name} must declare CARGO_BUILD_JOBS"));
         assert_ne!(
             source_root, build_root,
             "{recipe_name} must not build in the mounted source checkout"
@@ -555,8 +581,16 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             );
         }
         assert!(
-            build_command.contains("cargo test --no-run"),
-            "{recipe_name} must prime package test binaries for review agents; got {build_command}"
+            build_command.contains("scripts/run-test-suite.sh cargo nextest run --no-run"),
+            "{recipe_name} must prime package test binaries through the resource-isolated nextest wrapper; got {build_command}"
+        );
+        assert!(
+            build_command.contains("--lib") && build_command.contains("--bins"),
+            "{recipe_name} must prime library and binary targets without pulling every integration test into starting-point materialization; got {build_command}"
+        );
+        assert!(
+            !build_command.contains("cargo test"),
+            "{recipe_name} must not use raw cargo test because guarded devshells block it; got {build_command}"
         );
         assert!(
             !build_command.contains("--workspace")
@@ -564,10 +598,21 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             "{recipe_name} must use a bounded review starting-point build command, got {build_command}"
         );
         assert!(
-            verify_command.contains("cargo test --no-run")
-                && verify_command.contains("--quiet")
+            verify_command.contains("scripts/run-test-suite.sh cargo nextest run --no-run")
+                && verify_command.contains("--lib")
+                && verify_command.contains("--bins")
+                && verify_command.contains("--hide-progress-bar")
+                && verify_command.contains("--cargo-quiet")
                 && !verify_command.contains("--workspace"),
             "{recipe_name} must use a bounded quiet verification command, got {verify_command}"
+        );
+        assert_eq!(
+            cargo_build_jobs, "2",
+            "{recipe_name} must cap cargo parallelism so starting-point warmups fit default VM/devcontainer memory"
+        );
+        assert!(
+            !verify_command.contains("cargo test"),
+            "{recipe_name} verify command must not use raw cargo test because guarded devshells block it; got {verify_command}"
         );
         if recipe_name == ".ah/devcontainer-recipe.toml" {
             assert_eq!(
