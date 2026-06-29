@@ -49,12 +49,15 @@ export const FileDiff = (props: FileDiffProps) => {
         last:border-b-0
       `}
     >
-      <div class="sticky top-0 z-10 border-b border-white/[0.04] bg-surface-card backdrop-blur-sm px-4 py-2">
-        <div class="flex items-center justify-between">
-          <div class="flex items-center space-x-2">
+      <div class="sticky top-0 z-10 border-b border-white/[0.04] bg-surface-card px-4 py-2 backdrop-blur-sm">
+        <div
+          class="flex flex-wrap items-start justify-between gap-2"
+          data-testid="file-diff-header"
+        >
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
             <span
               class={`
-                inline-flex items-center rounded-full border px-2 py-1 text-xs
+                inline-flex flex-none items-center rounded-full border px-2 py-1 text-xs
                 font-medium
               `}
               classList={{
@@ -65,8 +68,14 @@ export const FileDiff = (props: FileDiffProps) => {
             >
               {badge().icon} {badge().label}
             </span>
-            <h3 class="font-mono text-sm font-semibold text-heading">{file().path}</h3>
-            <span class="text-sm text-secondary">
+            <h3
+              class="min-w-[12rem] flex-1 basis-[18rem] break-all font-mono text-sm font-semibold text-heading"
+              data-testid="file-diff-path"
+              title={file().path}
+            >
+              {file().path}
+            </h3>
+            <span class="flex-none whitespace-nowrap text-sm text-secondary">
               {file().binary ? (
                 <span class="text-yellow-300">binary</span>
               ) : (
@@ -77,11 +86,11 @@ export const FileDiff = (props: FileDiffProps) => {
               )}
             </span>
           </div>
-          <div class="flex space-x-2">
+          <div class="flex flex-none flex-wrap justify-end gap-2">
             <Show when={props.onLoadFullFile}>
               <button
                 class={`
-                  rounded px-2 py-1 text-xs text-muted
+                  whitespace-nowrap rounded px-2 py-1 text-xs text-muted
                   transition-colors duration-150
                   hover:text-brand
                   disabled:cursor-not-allowed disabled:opacity-30
@@ -95,7 +104,7 @@ export const FileDiff = (props: FileDiffProps) => {
             </Show>
             <button
               class={`
-                rounded px-2 py-1 text-xs text-muted
+                whitespace-nowrap rounded px-2 py-1 text-xs text-muted
                 transition-colors duration-150
                 hover:text-primary
                 disabled:cursor-not-allowed disabled:opacity-30 disabled:text-muted
@@ -107,7 +116,7 @@ export const FileDiff = (props: FileDiffProps) => {
             </button>
             <button
               class={`
-                rounded px-2 py-1 text-xs text-muted
+                whitespace-nowrap rounded px-2 py-1 text-xs text-muted
                 transition-colors duration-150
                 hover:text-primary
                 disabled:cursor-not-allowed disabled:opacity-30 disabled:text-muted

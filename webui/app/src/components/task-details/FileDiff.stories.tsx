@@ -224,3 +224,32 @@ export const LoadFullFile: Story = {
     diffContent: modifiedDiffContent,
   },
 };
+
+/**
+ * Mirrors the live Task Details side panel where generated review-session
+ * paths can be long while navigation and file-loading controls still need
+ * to remain readable.
+ */
+export const LongPathNarrowPanel: Story = {
+  name: 'Long Path in Narrow Panel',
+  decorators: [
+    (Story: () => any) => (
+      <div class="w-[28rem] overflow-hidden rounded-lg border border-bdr bg-surface-card">
+        <Story />
+      </div>
+    ),
+  ],
+  args: {
+    file: {
+      ...modifiedFile,
+      path: 'crates/ah-vm-lifecycle/tests/manager_and_reconcile.rs',
+      linesAdded: 45,
+      linesRemoved: 0,
+    },
+    index: 0,
+    totalFiles: 1,
+    onNavigate: noop,
+    onLoadFullFile: logLoadFull,
+    diffContent: modifiedDiffContent,
+  },
+};
