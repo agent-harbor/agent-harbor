@@ -104,6 +104,13 @@ impl AntiGravityAgent {
             ))
         })?;
 
+        let config_toml_path = agy_home.join("config.toml");
+        if !config_toml_path.exists() {
+            if let Err(e) = tokio::fs::write(&config_toml_path, MINIMAL_CONFIG_TOML).await {
+                debug!("Failed to write minimal config.toml for AntiGravity: {e}");
+            }
+        }
+
         if config.copy_credentials {
             if let Some(system_home) = ah_core::resolve_real_user_home() {
                 if system_home != config.home_dir {
@@ -335,5 +342,22 @@ mod tests {
     fn test_antigravity_parse_version() {
         let version = AntiGravityAgent::parse_version("agy 1.2.3").unwrap();
         assert_eq!(version.version, "1.2.3");
+    }
+
+    #[test]
+    fn test_antigravity_credential_paths() {
+        let paths = credential_paths();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], PathBuf::from(".antigravity/auth.json"));
+        assert_eq!(paths[1], PathBuf::from(".antigravity/config.toml"));
+    }
+
+    #[tokio::test]
+    async fn test_antigravity_prepare_launch_noninteractive() {
+        let agent = AntiGravityAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = AgentLaunchConfig::new(temp_dir.path()).prompt("hello world");
+        let cmd = agent.prepare_launch(config).await;
+        assert!(cmd.is_ok());
     }
 }
