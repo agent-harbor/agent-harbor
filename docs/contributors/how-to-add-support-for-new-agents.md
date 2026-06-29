@@ -10,15 +10,36 @@ This guide explains the steps to integrate a third‑party agent into Agent Harb
 
 ## Definition of Done (DoD)
 
-An agent is “done” when:
+An agent integration is “done” when it reaches **full parity** with tier-1 reference
+agents (Claude Code, Codex, Gemini, Cursor) across every surface Agent Harbor
+enumerates — not merely when the adapter compiles. At minimum:
 
-- Can be started via: `cargo run --bin ah agent start --agent <your-agent> --prompt "write simple hello world python program" < --additional-flags>`.
-- Adapter runs with a synthetic HOME directory for isolation and security (see [Appendix 2: Synthetic HOME Environment](#appendix-2-synthetic-home-environment)).
-- Credentials resolve without leaking secrets; session export/import works.
-- `agent_by_name("your-agent")` and `available_agents()` return it.
-- Appears in CLI help `cargo run --bin ah agent start --help`.
-- Unit tests pass; no clippy warnings; code is rustfmt-clean.
-- Spec document exists under `specs/Public/3rd-Party-Agents/`.
+- **Launch paths**: `ah agent start --agent <your-agent>` and direct launcher
+  `ah <your-agent>` both work with sandbox, recording, MCP, and `--llm-api` flags.
+- **Synthetic HOME**: Adapter runs with an isolated HOME (see
+  [Appendix 2](#appendix-2-synthetic-home-environment)); session export/import round-trips.
+- **Registry**: `agent_by_name("your-agent")`, `available_agents()`, and every
+  `AgentSoftware` helper (`has_direct_launcher`, `supports_acp`, `proxy_agent_type`,
+  `from_str_flexible`, `display_name`, etc.) include the new variant.
+- **Credentials**: Adapter-layer `credential_paths()` / `get_user_api_key()` work;
+  tier-1 agents also support `ah credentials add/import/reauth` and AH-managed home
+  projection (see [section 13](#13-full-credentials-management-tier-1-agents)).
+- **Session pipeline**: Session file watcher, output matcher (if Native TUI),
+  session writer + `SessionForker::register_writer`, and `message_detector` wiring.
+- **ACP** (if supported): `AgentType` in acp-client-runs-scenario, handshake E2E,
+  and matrix test vectors (`matrix_simple`, `matrix_tools`, …).
+- **Monitoring**: Transparent MITM / `request_capture_default_routes`, AHR event
+  fusion with `tool_use_id` correlation, and `just test-mitm-<agent>` smoke harness.
+- **Catalog surfaces**: Health probe, `ah agent models`, TUI picker, REST/OpenAPI
+  `AgentSoftware` schema, and architecture doc tables updated.
+- **Tests**: Unit tests pass; relevant matrix cells pass when binary is available;
+  `just lint-rust` clean; `prek run` clean on touched files.
+- **Spec**: Document exists under `specs/Public/3rd-Party-Agents/` and a
+  `.milestones.org` campaign file tracks progress (see [Appendix 3](#appendix-3-milestone-tracking-for-new-agent-integration)).
+
+> For a concrete full-parity checklist, see
+> [Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org)
+> (Integration Surface Map table). Copy that pattern for new agents.
 
 ## 1) Research the new agent and write its spec
 
@@ -206,15 +227,27 @@ Add at least minimal tests for the new agent:
   - Add to `agent_by_name()` and `available_agents()`
   - Tests
 
+**ah-domain-types** (canonical agent enum — not `ah-core`)
+
+- `crates/ah-domain-types/src/agent.rs`: add `AgentSoftware::YourAgent` and update
+  **every** helper match arm:
+  - `cli_arg()`, `display_name()`, `from_str_flexible()`
+  - `has_direct_launcher()`, `supports_acp()`, `supports_resume()`
+  - `acp_binary_name()`, `acp_args()`, `to_acp_command_string()`
+  - `proxy_agent_type()`, `supports_credentials()` (tier-1 only)
+  - `all()` and any test fixtures that enumerate agents
+
 **ah-core**
 
-- `crates/ah-core/src/agent_types.rs`: add enum variant (if missing).
+- `crates/ah-core/src/observed_events.rs`: add `AgentType::YourAgent` (needed for
+  session forking and event timelines).
+- `crates/ah-core/src/agent_catalog.rs`: add catalog entry with display name.
 - Optional binary detection: `crates/ah-core/src/agent_binary.rs` (binary name + tools profile).
 
-**ah-cli**
+**ah-cli — `ah agent start`**
 
-- `crates/ah-cli/src/agent/start.rs` (8 points):
-  - Add to `AgentSoftware`
+- `crates/ah-cli/src/agent/start.rs` (8 integration points):
+  - Add to `AgentSoftware` usage sites (enum lives in `ah-domain-types`)
   - Add to `From<AgentSoftware> for AgentType`
   - `--your-agent-model` flag
   - Agent executor creation
@@ -223,22 +256,86 @@ Add at least minimal tests for the new agent:
   - `build_home_dir()` naming
   - Ensure not in `run_legacy_agent()` fallback
 
-> Advice
->
-> This step too can be performed by local agent.
+**ah-cli — adjacent surfaces**
+
+- `crates/ah-cli/src/common_agent_flags.rs`: `--your-agent-model`, ACP command mapping,
+  unit tests mirroring goose/opencode patterns.
+- `crates/ah-cli/src/session_file_cmd.rs`: add `SessionFileAgent::YourAgent` with
+  watcher factory, writer factory, extension rules, and AHR export path.
+- `crates/llm-api-proxy/src/scenario/tool_profiles.rs`: `map_<agent>_tool_call` and
+  `valid_tools` entry so scenario proxy understands tool shapes.
+
+> Advice: This step can be performed by a local agent once the spec and reference
+> implementations (OpenCode, Goose, Codex) are provided.
 
 ---
 
-## 7) Implement Output Matcher for Native TUI Mode (M6)
+## 7) Add the direct launcher (`ah <your-agent>`)
 
-If the agent runs in Native TUI mode (not ACP), you need to implement an output matcher to detect agent messages from terminal output. This enables Agent Harbor to capture the agent's explanations and reasoning for the ObservedEventTimeline.
+Tier-1 and tier-2 agents expose a top-level subcommand (`ah codex`, `ah goose`, …)
+in addition to `ah agent start`. Direct launchers are the primary path for monitoring
+and recording.
 
 ### 7.1 Files to create/modify
 
+- `crates/ah-cli/src/agent_launchers.rs`:
+  - Define `YourAgentArgs` struct with model/output/sandbox flags
+  - `define_agent_launcher!(YourAgentArgs, AgentSoftware::YourAgent, "…")`
+  - `recording_env_vars_for_agent(AgentSoftware::YourAgent)` for synthetic HOME env
+  - `request_capture_default_routes()` branch for provider inference hosts
+  - `wrap_command_with_transparent_request_capture()` path (monitoring on by default;
+    `--no-monitoring` records degraded `event_fusion: session-files-only`)
+- `crates/ah-cli/src/lib.rs`: add `YourAgent(YourAgentArgs)` to the Clap command tree
+
+### 7.1 Verification
+
+- `tests/e2e-tests/launcher-commands/tests/launcher_recording.rs`:
+  `test_all_agent_launchers_exist` includes `ah <your-agent> --help`
+- Launcher scenario test (e.g. `launcher_<agent>_basic_scenario`) against LlmMockServer
+
+See [CLI-Direct-Launchers.milestones.org](../../specs/Public/CLI-Direct-Launchers.milestones.org).
+
+---
+
+## 8) ACP test infrastructure
+
+If the agent supports ACP (`<agent> acp` or `<agent> agent stdio`), add it to the
+shared ACP test harness **before** expanding matrix tests.
+
+### 8.1 Files to create/modify
+
+- `tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs`:
+  - `AgentType::YourAgent` with `binary_names()`, `acp_args()`, capabilities/behavior
+  - `From<AgentSoftware>` and `TryFrom<AgentType>` mappings
+- `tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs`:
+  - Spawn logic (proxy URL, synthetic HOME, credential copy)
+  - `detect_available_agents()` and `host_incompatibility_env_var()` if needed
+- `tests/e2e-tests/acp-client-runs-scenario/tests/your_agent_integration.rs`:
+  handshake + simple prompt tests
+- Optional: `agent-requests/<agent>/` fixture directory for proxy request-shape tests
+
+### 8.2 Verification
+
+```bash
+just test-rust-package acp-client-runs-scenario
+```
+
+See [ACP-Scenario-Test-Design.md](../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md).
+
+---
+
+## 9) Implement Output Matcher for Native TUI Mode
+
+If the agent runs in Native TUI mode (not ACP), you need to implement an output matcher to detect agent messages from terminal output. This enables Agent Harbor to capture the agent's explanations and reasoning for the ObservedEventTimeline.
+
+### 9.1 Files to create/modify
+
 - `crates/ah-agents/src/output_matchers/your_agent.rs` — new matcher implementation
 - `crates/ah-agents/src/output_matchers/mod.rs` — add module and factory function
+- `crates/ah-agents/src/message_detector.rs`: wire `get_matcher_for_agent()` to return
+  `YourAgentOutputMatcher` (not `NullOutputMatcher`)
 
-### 7.2 Implementation requirements
+### 9.2 Implementation requirements
 
 #### Implement `AgentOutputMatcher` trait
 
@@ -297,7 +394,7 @@ Before implementing, study the agent's terminal output:
 - **Streaming output**: Handle partial lines gracefully
 - **Unicode**: Support emoji and special characters in output
 
-### 7.3 Tests
+### 9.3 Tests
 
 Add unit tests in your matcher file:
 
@@ -324,7 +421,7 @@ mod tests {
 
 ---
 
-## 8) Implement Session File Watcher (M8)
+## 10) Implement Session File Watcher
 
 If the agent writes session files (JSONL or JSON conversation logs), implement a session file watcher. This is **required** for full Agent Harbor integration, even if the agent supports ACP.
 
@@ -338,7 +435,7 @@ The session file watcher enables:
 > **Note**: Do NOT skip this milestone just because ACP is supported. ACP provides
 > real-time events, but the session watcher enables offline session access.
 
-### 8.1 Research session file location and format
+### 10.1 Research session file location and format
 
 1. Find where the agent stores session files:
    - Check agent documentation
@@ -350,12 +447,12 @@ The session file watcher enables:
    - File format (JSONL, JSON, etc.)
    - Entry structure (fields, types, message format)
 
-### 8.2 Files to create/modify
+### 10.2 Files to create/modify
 
 - `crates/ah-agents/src/session_watchers/your_agent.rs` — new watcher implementation
 - `crates/ah-agents/src/session_watchers/mod.rs` — add module and update `infer_agent_type_from_path()`
 
-### 8.3 Implementation requirements
+### 10.3 Implementation requirements
 
 #### Implement `SessionFileWatcher` trait
 
@@ -460,7 +557,7 @@ pub fn infer_agent_type_from_path(path: &Path) -> Option<AgentType> {
 }
 ```
 
-### 8.4 Tests
+### 10.4 Tests
 
 ```rust
 #[cfg(test)]
@@ -493,11 +590,132 @@ mod tests {
 
 ---
 
-## 9) Add E2E Tests with Scenario Files
+## 11) Session Writer and Agent Time Travel
+
+Session writers enable surgical session forking (Agent Time Travel): inject user
+messages, trim to offsets, and produce structurally valid session files.
+
+### 11.1 Files to create/modify
+
+- `crates/ah-agents/src/your_agent_session/` (or `your_agent_session_writer.rs`):
+  implement `AgentSessionWriter` for the agent's on-disk format
+- `crates/ah-core/src/session_forker.rs` consumers: register writer on production paths
+  (`SessionForker::register_writer(AgentType::YourAgent, …)` in `ah-cli` / REST launch)
+- `specs/Research/<Agent>-Session-File-Format.md`: research doc mirroring Claude/Codex patterns
+- `tests/e2e-tests/acp-client-runs-scenario/tests/your_agent_session_writer.rs`:
+  round-trip and structural-match tests
+
+See [Session-Forking-Implementation-Details.md](../../specs/Public/3rd-Party-Agents/Session-Forking-Implementation-Details.md).
+
+---
+
+## 12) Monitoring, MITM, and AHR Event Fusion
+
+Recorded sessions fuse five observation sources (PTY, MITM `LlmRequest`, command-trace
+snapshots, session-file watcher, snapshot provider). Direct launchers enable monitoring
+by default.
+
+### 12.1 Integration checklist
+
+- `request_capture_default_routes(AgentSoftware::YourAgent)`: production inference hosts;
+  forward-only routes for OAuth/auth traffic that must not be MITM'd
+- `request_capture_ca_injection()` / `request_capture_node_connect_shim()`: per-agent TLS
+  trust policy (native binary vs Node shim)
+- `llm-api-proxy/src/mitm.rs`: inference path parsers and `TokenUsage` extraction
+- Session watcher: populate `tool_id` on `ToolUse`/`ToolResult` for `EventFusionBuffer`
+  correlation (see [AHR-Event-Fusion.md](../../specs/Public/AHR-Event-Fusion.md))
+- Matrix tests:
+  - `crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs`
+  - `crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs`
+  - `crates/ah-tui/tests/snapshot_indicator_integration.rs` (requires `event_fusion: full`)
+- Manual smoke: add `just test-mitm-<agent> [ah|mitmproxy-local|mitmproxy-connect]` and
+  `scripts/test_mitm_agent.py` `AGENT_SPECS` entry
+- Verify `--no-monitoring` records explicit degraded capability profile
+
+See [LLM-Request-Capture.md](../../specs/Public/LLM-Request-Capture.md) and
+[Monitoring-Transport-Trust-and-Proxy-Research.md](../../specs/Public/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md).
+
+---
+
+## 13) Full Credentials Management (tier-1 agents)
+
+Adapter-layer credential discovery (section 3) is not sufficient for production agents.
+Tier-1 agents also integrate with the `ah credentials` subsystem.
+
+### 13.1 Requirements
+
+- Add agent to `AgentSoftware::supports_credentials()` and `credential_capable_variants()`
+- Implement `CredentialAcquirer` in the adapter (`crates/ah-agents/src/your_agent.rs`)
+- CLI flows:
+  - `ah credentials add <agent> [name]` (web OAuth, API key, device auth)
+  - `ah credentials import <agent> [name]` from native credential files
+  - `ah credentials reauth <agent>-work --method web`
+- AH-managed home projection: stored account → synthetic `~/.<agent>/` before launch
+- Document reload behavior in [Fault-Injection-and-Credential-Switching.md](../../specs/Public/Third-Party-Agents/Fault-Injection-and-Credential-Switching.md)
+- Probe harness: `just probe-agent-credential-reload <agent>`
+
+See [Credentials-Management.md](../../specs/Public/Credentials-Management.md) and
+[Credentials-Integration-Guide.md](../../specs/Public/Credentials-Integration-Guide.md).
+
+---
+
+## 14) Health Probes, Models CLI, Nix, and Catalog Surfaces
+
+### 14.1 Checklist
+
+- `crates/ah-cli/src/health/agents/<agent>.rs`: version + auth probe; wire in `mod.rs`
+- `crates/ah-cli/src/agent/models.rs`: `ah agent models --agent <agent>`
+- `nix/package-sets/tools.nix`: agent binary on PATH in dev shell (package, overlay, or documented hook)
+- `crates/ah-core/src/agent_catalog.rs` + `agent_catalog_tests.rs`
+- `crates/ah-tui/src/view_model/agents_selector_model.rs`: PRIORITY list
+- `crates/ah-rest-server/src/models.rs`: OpenAPI `AgentSoftware` schema includes variant
+- [Configuration.md](../../specs/Public/Configuration.md): `agent-preference` examples
+- [CLI.md](../../specs/Public/CLI.md) and [AGENTS.md](../../AGENTS.md): command index entries
+
+---
+
+## 15) REST, Task Executor, and Production Wiring
+
+Verify the agent is accepted on every production enumeration path:
+
+- `ah-rest-server` handlers: task/session/vm_session launch with `agent: <your-agent>`
+- `tests/e2e-tests/task-executor-integration/`: ACP wrappers if agent-enumerated
+- `crates/ah-rest-server/src/acp_bridge.rs` and `acp/transport.rs`
+- `ah task`, `ah implement`, `ah review` agent selection (if enumerated)
+- `llm-api-proxy/tests/anti_halting_assertions.rs` if stall detection differs
+
+---
+
+## 16) Extended E2E Matrix Expansion
+
+After ACP infrastructure (section 8) is in place, add the agent to **all** matrix
+vectors — this is the highest-leverage test expansion.
+
+### 16.1 Matrix files to update
+
+Audit with `rg 'AgentType::' tests/e2e-tests/` and extend each agent vector:
+
+- ACP: `matrix_simple.rs`, `matrix_tools.rs`, `matrix_multi_turn.rs`, `matrix_advanced.rs`,
+  `matrix_thinking.rs`, `matrix_native_permissions.rs`, `agent_session_capture_matrix.rs`,
+  `matrix_harness_parity.rs`, `api_styles.rs`, `expected_events.rs`
+- Native TUI: `matrix_native_tui.rs`, `native_tui_parity.rs`, `session_format_roundtrip.rs`,
+  `session_format_scenarios.rs`, `harness_matrix.rs`
+- Launcher/sandbox: `launcher_recording.rs`, `rest_api_sandbox_matrix.rs`,
+  `sandboxed_matrix_*.rs`, `acp_bridge_parity.rs`, `rest_harness_real_agent.rs`
+- Resume/fault: `resume_from_ahr_matrix.rs`, `session_file_ahr_agreement.rs`,
+  `cross_client_resume.rs`, `tests/agent-matrix/stuck-commands/`,
+  `tests/agent-matrix/sandbox-modes/`
+- Optional: `live_<agent>.rs` (`#[ignore]`, manual CI) mirroring `live_codex.rs`
+
+Document agent-specific skip conditions in matrix_runner compatibility notes.
+
+---
+
+## 17) E2E Tests with Scenario Files
 
 E2E tests verify that output matchers and session watchers correctly detect messages when running real agents against the LLM API Proxy.
 
-### 9.1 Create scenario files
+### 17.1 Create scenario files
 
 Create scenarios in `tests/scenarios/e2e/` or `tests/e2e-tests/native-tui-mode/scenarios/`:
 
@@ -516,7 +734,7 @@ timeline:
           - [100, "I've read the file. Here's what I found..."]
 ```
 
-### 9.2 Create E2E tests
+### 17.2 Create E2E tests
 
 Add tests in `tests/e2e-tests/native-tui-mode/tests/`:
 
@@ -531,7 +749,7 @@ async fn test_your_agent_message_detection_via_scenario() {
 }
 ```
 
-### 9.3 Test checklist
+### 17.3 Test checklist
 
 - [ ] Message detection matches scenario's `llmResponse.assistant` count
 - [ ] Message content matches (allowing for formatting differences)
@@ -543,88 +761,100 @@ async fn test_your_agent_message_detection_via_scenario() {
 
 # Appendix 1: Quick Implementation Checklist
 
-This appendix provides a condensed checklist for agent integration. Refer to the relevant sections for detailed implementation guidance.
+Condensed checklist for full-parity agent integration. See sections 1–17 for detail.
+For a worked example campaign file, copy
+[Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org).
 
-## Phase 1: Research & Specification
+## Phase 1: Research & Specification (sections 1–3, M0–M2)
 
 ### Files to Create
 
-- [ ] `specs/Public/3rd-Party-Agents/YourAgent.md` (see section 1)
+- [ ] `specs/Public/3rd-Party-Agents/YourAgent.md` (from template)
+- [ ] `specs/Public/<Agent>-Integration.milestones.org` (campaign tracker; Appendix 3)
 
 ### Research Tasks
 
-- [ ] Document session file location and format
-- [ ] Document credential storage paths
-- [ ] Document how to skip onboarding screens
-- [ ] Document output format patterns (for Native TUI mode)
+- [ ] Clone/vendor agent source if open source (`vendor/`, nix flake overrides)
+- [ ] Determine ACP support — drives integration path (ACP-first vs Native TUI)
+- [ ] Document session file location, format, and `tool_use_id` correlation fields
+- [ ] Document credential storage, auth modes, and reload behavior
+- [ ] Document onboarding bypass and monitoring transport policy (MITM hosts, TLS stack)
+- [ ] Research hooks, checkpointing, MCP configuration (template questions)
+- [ ] PoC against LLM API Proxy; capture terminal output and session artifacts (M1)
 
-## Phase 2: Core Implementation (Sections 4-6)
+## Phase 2: Core Adapter (sections 4–6, M3–M6)
 
 ### Files to Create
 
-- [ ] `crates/ah-agents/src/your_agent.rs` (see section 5.2)
+- [ ] `crates/ah-agents/src/your_agent.rs`
 
 ### Files to Modify
 
-- [ ] `crates/ah-agents/Cargo.toml` - Add feature flag
-- [ ] `crates/ah-agents/src/lib.rs` - Add registry integration (5 points)
-- [ ] `crates/ah-cli/src/agent/start.rs` - Add CLI integration (8 points)
-- [ ] `crates/ah-core/src/agent_types.rs` - Add enum variant (if needed)
+- [ ] `crates/ah-agents/Cargo.toml` — feature flag
+- [ ] `crates/ah-agents/src/lib.rs` — registry (5 points)
+- [ ] `crates/ah-domain-types/src/agent.rs` — `AgentSoftware` + all helper arms
+- [ ] `crates/ah-cli/src/agent/start.rs` — 8 integration points
+- [ ] `crates/ah-cli/src/common_agent_flags.rs` — model flag + ACP mapping tests
+- [ ] `crates/ah-cli/src/session_file_cmd.rs` — `SessionFileAgent` variant
+- [ ] `crates/llm-api-proxy/src/scenario/tool_profiles.rs` — tool mapping
+- [ ] `crates/ah-core/src/observed_events.rs` — `AgentType` variant
 
-### AgentExecutor Trait (9 required methods)
+### AgentExecutor Trait
 
-- [ ] Basic methods: `name()`, `detect_version()`, `config_dir()`
-- [ ] Launch: `prepare_launch()` with env vars, stdio, flags
-- [ ] Credentials: `credential_paths()`, `get_user_api_key()`
-- [ ] Sessions: `export_session()`, `import_session()`
-- [ ] Output: `parse_output()`
+- [ ] `name()`, `detect_version()`, `config_dir()`, `prepare_launch()`
+- [ ] `credential_paths()`, `get_user_api_key()`, `export_session()`, `import_session()`
+- [ ] `parse_output()`; `CredentialAcquirer` stub or full impl (tier-1: full in M18)
 
-## Phase 3: Native TUI Mode Support (Sections 7-9)
+## Phase 3: Launchers & ACP (sections 7–8, M6–M7)
 
-### Output Matcher (M6)
+- [ ] `ah <your-agent>` direct launcher in `agent_launchers.rs` + `lib.rs`
+- [ ] `recording_env_vars_for_agent`, monitoring defaults, `--no-monitoring` degraded profile
+- [ ] `AgentType::YourAgent` in acp-client-runs-scenario (`agent_types.rs`, `agent_launcher.rs`)
+- [ ] Handshake E2E tests (`your_agent_integration.rs`)
 
-- [ ] `crates/ah-agents/src/output_matchers/your_agent.rs` - AgentOutputMatcher impl
-- [ ] `crates/ah-agents/src/output_matchers/mod.rs` - Register matcher
-- [ ] Unit tests for message detection patterns
+## Phase 4: Session Pipeline (sections 9–11, M8–M10)
 
-### Session File Watcher (M8)
+- [ ] Output matcher + `message_detector.rs` wiring (Native TUI; skip if ACP-only with no PTY path)
+- [ ] Session file watcher with `tool_id` population for event fusion
+- [ ] Session writer + `SessionForker::register_writer` on production paths
+- [ ] `specs/Research/<Agent>-Session-File-Format.md`
 
-- [ ] `crates/ah-agents/src/session_watchers/your_agent.rs` - SessionFileWatcher impl
-- [ ] `crates/ah-agents/src/session_watchers/mod.rs` - Register watcher, update path inference
-- [ ] Unit tests for JSONL parsing
+## Phase 5: Monitoring & Credentials (sections 12–13, M17–M18)
 
-### E2E Tests (Section 9)
+- [ ] `request_capture_default_routes`, MITM parsers, transparent AHR matrix cases
+- [ ] `just test-mitm-<agent>` + `test_mitm_agent.py` entry
+- [ ] Tier-1: `ah credentials add/import/reauth`, managed-home projection, fault-injection row
 
-- [ ] Scenario files in `tests/scenarios/e2e/` or `tests/e2e-tests/native-tui-mode/scenarios/`
-- [ ] E2E tests that run agent against LLM API Proxy
-- [ ] Verify message detection matches scenario expectations
+## Phase 6: Catalog & Production (sections 14–15, M15, M19)
 
-## Phase 4: Verification
+- [ ] Nix devshell binary, health probe, `ah agent models`, agent catalog, TUI picker
+- [ ] REST/OpenAPI schema, WebUI catalog, Configuration.md examples
+- [ ] Task executor, ACP bridge, `ah task` / `ah implement` acceptance
+
+## Phase 7: Matrix Closure & Sign-off (sections 16–17, M11–M14, M20, M16)
+
+- [ ] Extend all ACP, Native TUI, launcher, sandbox, resume, and fault matrices
+- [ ] Scenario E2E tests; optional `live_<agent>.rs` smoke
+- [ ] Architecture tables, AHR-Event-Fusion agent row, `just lint-rust`, `prek run`
 
 ### Quick Commands
 
 ```bash
-just test-rust              # Run all tests
-just lint-rust              # Verify no clippy warnings
+just lint-rust
+just test-rust-package ah-agents
+just test-rust-package acp-client-runs-scenario   # after ACP wiring
 cargo run --bin ah agent start --agent your-agent --prompt "hello"
+cargo run --bin ah your-agent --help              # direct launcher
 ```
-
-### Definition of Done
-
-- [ ] Agent starts: `cargo run --bin ah agent start --agent your-agent --prompt "hello"`
-- [ ] Appears in help: `cargo run --bin ah agent start --help`
-- [ ] All tests pass, no clippy warnings, rustfmt clean
-- [ ] Output matcher detects messages correctly (Native TUI mode)
-- [ ] Session watcher parses JSONL correctly (if agent has session files)
 
 ## References
 
-- **Architecture overview**: [Agent Integration Architecture](../architecture/agent-integration-architecture.md)
-- **Implementation details**: Sections 5-9 of this document
-- **Code examples**: `crates/ah-agents/src/{gemini,claude,codex}.rs`
-- **AgentExecutor trait**: `crates/ah-agents/src/traits.rs`
-- **Output matchers**: `crates/ah-agents/src/output_matchers/`
-- **Session watchers**: `crates/ah-agents/src/session_watchers/`
+- **Architecture**: [Agent Integration Architecture](../architecture/agent-integration-architecture.md)
+- **Campaign template**: [Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org)
+- **Milestones spec**: [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md)
+- **Code examples**: `crates/ah-agents/src/{opencode,goose,claude,codex}.rs`
+- **Direct launchers**: [CLI-Direct-Launchers.milestones.org](../../specs/Public/CLI-Direct-Launchers.milestones.org)
+- **Event fusion**: [AHR-Event-Fusion.md](../../specs/Public/AHR-Event-Fusion.md)
 
 ---
 
@@ -659,17 +889,25 @@ While not all cases require this level of isolation, supporting synthetic HOME e
 
 ---
 
-# Appendix 3: Status.org Milestone Template for New Agent Integration
+# Appendix 3: Milestone Tracking for New Agent Integration
 
-When integrating a new agent, create a status.org file to track progress systematically:
+When integrating a new agent, create a **`.milestones.org` campaign file** to track
+progress systematically (preferred over legacy `.status.org` files):
 
 ```
-specs/Public/<Agent-Name>-Integration.status.org
+specs/Public/<Agent-Name>-Integration.milestones.org
 ```
 
-Use this template as a starting point. The primary deliverable of the research phase (M0-M1)
-is to fill out the [3rd-Party-Agent-Description-Template.md](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md)
-for your agent.
+Follow [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) for structure and
+lint rules. The canonical full-parity reference campaign is
+[Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org)
+— copy its Integration Surface Map table and milestone breakdown for new agents.
+
+Legacy `specs/Public/<Agent-Name>-Integration.status.org` files may still exist; new work
+should use `.milestones.org`. The template below mirrors the milestone IDs used in this
+guide and the Grok campaign (M0–M20 + M16 sign-off). The primary deliverable of the
+research phase (M0–M1) is to fill out
+[3rd-Party-Agent-Description-Template.md](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md).
 
 ```org
 #+TITLE: <Agent-Name> Integration Status
@@ -955,7 +1193,8 @@ for your agent.
 *** Files to Modify
     - =crates/ah-agents/Cargo.toml=: Add feature flag
     - =crates/ah-agents/src/lib.rs=: Module declaration, =agent_by_name()=, =available_agents()=
-    - =crates/ah-core/src/agent_types.rs=: Add AgentType variant (if needed)
+    - =crates/ah-domain-types/src/agent.rs=: =AgentSoftware::<Agent>= + all helper match arms
+    - =crates/ah-core/src/observed_events.rs=: =AgentType::<Agent>= for session forking
 
 *** Verification
     - test_name: test_<agent>_parse_version
@@ -973,32 +1212,65 @@ for your agent.
       status: pending
       location: crates/ah-agents/src/<agent>.rs
 
-** M6: CLI Integration
+** M6: CLI Integration and Direct Launcher
    :PROPERTIES:
    :status: pending
    :prerequisites: M5
    :END:
 
-   Complete CLI integration with model selection and output options.
-   See [[file:../../crates/ah-cli/src/agent/start.rs][start.rs]] for integration points.
+   Wire =ah agent start=, direct launcher =ah <agent>=, =common_agent_flags=,
+   =session_file_cmd=, and monitoring defaults.
+   See guide sections 6–7 and [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]].
 
 *** Deliverables
-    - [ ] Add to =AgentSoftware= enum
-    - [ ] Add =From<AgentSoftware> for AgentType= conversion
-    - [ ] Add =--<agent>-model= flag (if agent supports model selection)
-    - [ ] Add output format mapping (text, json, stream-json)
-    - [ ] Add to =build_home_dir()= naming
-    - [ ] Ensure not in =run_legacy_agent()= fallback
-
-*** Files to Modify
-    - =crates/ah-cli/src/agent/start.rs=: 8 integration points (see guide section 6)
+    - [ ] =ah agent start= integration (8 points in =start.rs=)
+    - [ ] =ah <agent>= direct launcher (=define_agent_launcher!= in =agent_launchers.rs=)
+    - [ ] =common_agent_flags.rs= model flag + ACP mapping tests
+    - [ ] =SessionFileAgent::<Agent>= in =session_file_cmd.rs=
+    - [ ] =recording_env_vars_for_agent= and monitoring wrap (degraded =--no-monitoring= profile)
+    - [ ] =tool_profiles.rs= scenario tool mapping
 
 *** Verification
     - =cargo run --bin ah agent start --agent <agent> --prompt "hello"= works
-    - Agent appears in =cargo run --bin ah agent start --help=
-    - Output format options produce expected results
+    - =cargo run --bin ah <agent> --help= works
+    - =test_all_agent_launchers_exist= passes
 
-** M7: Output Matcher Implementation (Native TUI Mode Only)
+** M7: ACP Test Infrastructure
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M5, M6
+   :conditional: Skip if agent has no ACP support
+   :END:
+
+   Add =AgentType::<Agent>= to acp-client-runs-scenario; handshake E2E tests.
+   See guide section 8.
+
+*** Deliverables
+    - [ ] =agent_types.rs=, =agent_launcher.rs= spawn logic
+    - [ ] =<agent>_integration.rs= handshake + simple prompt tests
+    - [ ] Optional =agent-requests/<agent>/= fixtures
+
+*** Verification
+    - =e2e_<agent>_acp_handshake= passes when binary available
+
+** M8: Session File Watcher
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M4, M5
+   :END:
+
+   Implement =SessionFileWatcher=; wire =message_detector.rs=.
+   Required even when ACP is supported. See guide section 10.
+
+*** Deliverables
+    - [ ] =session_watchers/<agent>.rs= with =tool_id= for event fusion
+    - [ ] =infer_agent_type_from_path()= update
+    - [ ] =get_matcher_for_agent()= wired (not =NullOutputMatcher=)
+
+*** Verification
+    - Session watcher unit tests pass
+
+** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
    :status: pending
    :prerequisites: M1, M5
@@ -1047,114 +1319,84 @@ for your agent.
       status: pending
       location: crates/ah-agents/src/output_matchers/<agent>.rs
 
-** M8: Session File Watcher Implementation
+** M10: Session Writer and Forking
    :PROPERTIES:
    :status: pending
-   :prerequisites: M4
+   :prerequisites: M4, M8
    :END:
 
-   Implement SessionFileWatcher for parsing agent session files.
-   This is required for multiple Agent Harbor features beyond Native TUI mode.
-
-   *Important*: Do NOT skip this milestone even if ACP is supported.
-   The session file watcher is needed for:
-   - Session forking (reading existing sessions to fork from)
-   - Time travel and session navigation
-   - LocalTaskManager/RemoteTaskManager event delivery for E2E testing
-   - Session import/export operations
-
-   The watcher complements ACP by enabling offline session access.
-
-   See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the session watcher role
-   and [[file:../../crates/ah-agents/src/session_watchers/mod.rs][session_watchers/mod.rs]] for trait definition.
+   Session writer for Agent Time Travel; production =register_writer= wiring.
+   See guide section 11.
 
 *** Deliverables
-    - [ ] Create =crates/ah-agents/src/session_watchers/<agent>.rs=
-    - [ ] Implement =SessionFileWatcher= trait (=start()=, =stop()=, =is_running()=, etc.)
-    - [ ] Implement internal parsing logic for agent's JSONL format
-    - [ ] Handle =SessionEntryType::AgentMessage= entries
-    - [ ] Handle =SessionEntryType::ToolUse= entries (note: =tool_id= is =Option<String>=, field is =args= not =input=)
-    - [ ] Handle =SessionEntryType::ToolResult= entries (if output in same entry, emit both)
-    - [ ] Update =infer_agent_type_from_path()= in =mod.rs=
-    - [ ] Add unit tests with sample session entries from M4
+    - [ ] =<agent>_session/= writer module
+    - [ ] =SessionForker::register_writer(AgentType::<Agent>, …)= on REST/time-travel path
+    - [ ] =specs/Research/<Agent>-Session-File-Format.md=
 
-*** Files to Reference
-    - =crates/ah-agents/src/session_watchers/claude_code.rs=: Claude JSONL parsing
-    - =crates/ah-agents/src/session_watchers/codex.rs=: Codex format with ToolResult handling
-    - =crates/ah-agents/src/session_watchers/goose.rs=: Goose format
-
-*** Verification
-    - test_name: test_<agent>_parse_assistant_message
-      description: Parses assistant message entries correctly
-      status: pending
-      location: crates/ah-agents/src/session_watchers/<agent>.rs
-
-    - test_name: test_<agent>_parse_tool_use
-      description: Parses tool use entries with name, id, args
-      status: pending
-      location: crates/ah-agents/src/session_watchers/<agent>.rs
-
-    - test_name: test_<agent>_infer_agent_type
-      description: infer_agent_type_from_path() recognizes agent's session paths
-      status: pending
-      location: crates/ah-agents/src/session_watchers/mod.rs
-
-** M9: E2E Tests with Scenario Files
+** M11–M14: Matrix Expansion
    :PROPERTIES:
    :status: pending
-   :prerequisites: M7, M8
+   :prerequisites: M7, M8, M9, M10
    :END:
 
-   Create E2E tests using LLM API Proxy with scenario files.
-   Validates that message detection works correctly with real agent execution.
+   Extend ACP, Native TUI, launcher/sandbox, resume/fault matrices.
+   See guide section 16 and [[file:Grok-Build-Integration.milestones.org][Grok campaign M11–M14]].
 
-   See [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]] for testing architecture
-   and [[file:Scenario-Format.md][Scenario-Format.md]] for scenario file format.
-
-*** Deliverables
-    - [ ] Create scenario files in =tests/e2e-tests/native-tui-mode/scenarios/<agent>/=
-    - [ ] Create =<agent>-simple-message.yaml= (single message, single tool)
-    - [ ] Create =<agent>-multi-message.yaml= (interleaved messages and tools)
-    - [ ] Create E2E tests in =tests/e2e-tests/native-tui-mode/tests/=
-    - [ ] Test output matcher message detection against scenario expectations
-    - [ ] Test session watcher parsing against scenario expectations
-
-*** Files to Reference
-    - =tests/e2e-tests/acp-client-runs-scenario/tests/real_agent_integration.rs=
-    - =tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs=
-    - =tests/scenarios/e2e/simple_text.yaml=: Example scenario
-
-*** Verification
-    - test_name: test_<agent>_message_detection_via_scenario
-      description: E2E test with real agent, message count matches scenario
-      status: pending
-      location: tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs
-
-    - test_name: test_<agent>_session_file_parsing_e2e
-      description: Session watcher detects same messages as scenario defines
-      status: pending
-      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
-
-** M10: Documentation and Final Review
+** M15: Nix, Health, Catalog, UI
    :PROPERTIES:
    :status: pending
-   :prerequisites: M9
+   :prerequisites: M5, M6
    :END:
 
-   Complete documentation and final integration review.
+   Devshell binary, health probe, models CLI, TUI/REST/WebUI catalog.
+   See guide section 14.
+
+** M17: MITM and AHR Event Fusion
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M5, M6, M8
+   :END:
+
+   Transparent request capture, fusion correlation, =just test-mitm-<agent>=.
+   See guide section 12 and [[file:AHR-Event-Fusion.md][AHR Event Fusion]].
+
+** M18: Full Credentials Management
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M3, M5, M6, M17
+   :END:
+
+   Tier-1 =ah credentials=* parity. See guide section 13.
+
+** M19: REST and Production Wiring
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M6, M7, M10
+   :END:
+
+   Task executor, ACP bridge, =ah task= / =ah implement=. See guide section 15.
+
+** M20: Extended E2E Closure
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M11, M12, M13, M14
+   :END:
+
+   Audit remaining agent vectors; optional live smoke tests. See guide sections 16–17.
+
+** M16: Documentation and Campaign Sign-off
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M11, M12, M13, M14, M15, M17, M18, M19, M20
+   :END:
+
+   Final documentation, parity checklist closure, lint/test gates.
+   Depends on all implementation milestones (M16 is sign-off, not M10).
 
 *** Deliverables
-    - [ ] Update agent spec with all findings from implementation
-    - [ ] Add agent to =docs/architecture/agent-integration-architecture.md= tables
-    - [ ] Ensure all tests pass (=just test-rust=)
-    - [ ] Ensure lints pass (=just lint-rust=)
-    - [ ] Run =pre-commit run= with no issues
-    - [ ] Code review complete
-
-*** Verification
-    - Full test suite passes
-    - Documentation complete and accurate
-    - Agent appears in all relevant registry functions
+    - [ ] Architecture tables updated; agent spec finalized
+    - [ ] Parity checklist: every Integration Surface Map row complete
+    - [ ] =just lint-rust=, =prek run= clean; =ah lint <milestones.org>= clean
 
 * Cross-Spec Dependencies
 
@@ -1177,25 +1419,30 @@ for your agent.
 
 ### For a New Agent
 
-1. **Copy the template** to `specs/Public/<Agent-Name>-Integration.status.org`
-2. **Update placeholders** (`<Agent-Name>`, URLs, agent-specific env vars)
-3. **Begin with research** (M0) using web search and official documentation
-4. **Validate through PoC** (M1) by running agent against LLM API Proxy
-5. **Mark milestones** as `done`, `in_progress`, or `pending`
+1. **Copy** [Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org)
+   to `specs/Public/<Agent-Name>-Integration.milestones.org` (or use the org template above)
+2. **Update placeholders** (`<Agent-Name>`, URLs, agent-specific env vars, parity table rows)
+3. **Begin with research** (M0): vendor source, ACP decision, template questions
+4. **Validate through PoC** (M1) against LLM API Proxy and MITM smoke
+5. **Mark milestones** `planned` → `in_progress` → `done` per [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md)
 6. **Update `:last_updated:` and `:current_milestone:`** as you progress
-7. **Add verification results** with test names and completion dates
-8. **Adjust milestones** based on agent-specific needs (some agents may not have session files)
+7. **Add verification blocks** with `test_name`, `status`, and `file` paths
+8. **Adjust milestones** for agent-specific gaps (e.g. skip `matrix_thinking` if no thinking blocks)
 
 ### For Improving an Existing Agent
 
 When improving support for an agent that already has partial implementation:
 
-1. **Create status file if none exists** - Copy template to `specs/Public/<Agent-Name>-Integration.status.org`
+1. **Create campaign file if none exists** — copy Grok campaign or template to
+   `specs/Public/<Agent-Name>-Integration.milestones.org`
 2. **Audit current state** against the milestones:
-   - Check `crates/ah-agents/src/<agent>.rs` - is AgentExecutor implemented? (M5)
-   - Check `crates/ah-agents/src/output_matchers/<agent>.rs` - exists? (M7)
-   - Check `crates/ah-agents/src/session_watchers/<agent>.rs` - exists? (M8)
-   - Check `specs/Public/3rd-Party-Agents/<Agent-Name>.md` - exists and complete? (M0-M4)
+   - Check `crates/ah-agents/src/<agent>.rs` — AgentExecutor? (M5)
+   - Check `crates/ah-cli/src/agent_launchers.rs` — direct launcher? (M6)
+   - Check acp-client-runs-scenario — `AgentType` and matrix vectors? (M7, M11)
+   - Check output matcher + session watcher + session writer (M8–M10)
+   - Check MITM routes and `just test-mitm-<agent>` (M17)
+   - Check `ah credentials` support (M18)
+   - Check spec + parity table rows (M0–M4, M16)
    - Run existing tests to verify what works
 3. **Mark completed milestones** as `done` with `:completed: YYYY-MM-DD`
 4. **Identify gaps** - which milestones are partially done or missing?
