@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 — create specs/Public/3rd-Party-Agents/Grok-Build.md; confirm ACP via `grok agent stdio`; document session files and per-agent MITM transport policy (xAI provider hosts, trust injection, `tool_use_id` correlation keys)
+  :next_steps: M1 — run `grok --single` and `grok agent stdio` against LLM API Proxy; capture MITM plaintext on cli-chat-proxy.grok.com / api.x.ai; validate trust injection and `tool_use_id` fusion with real session artifacts
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M0
+  :current_milestone: M1
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -121,7 +121,7 @@
 
 ** M0: Research and Agent Specification
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on:
    :END:
 
@@ -133,24 +133,24 @@
    for transparent MITM (provider hosts, TLS stack, per-process CA injection).
 
 *** Deliverables
-    - [ ] Clone or vendor Grok Build source if available; otherwise document closed-source CLI-only research path
-    - [ ] Add to =vendor/= submodule or document nixpkgs install if no source repo (see guide Appendix 3 M0)
-    - [ ] Create =specs/Public/3rd-Party-Agents/Grok-Build.md= from template with all sections addressed
-    - [ ] *Integration path decision*: ACP-first via `grok agent stdio` (document rationale in spec)
-    - [ ] Research template questions for custom hooks, checkpointing, and MCP server configuration
-    - [ ] Document session directory pattern: =~/.grok/sessions/<encoded-cwd>/<session-uuid>/=
-    - [ ] Document credential paths (=~/.grok/auth.json=, =~/.grok/config.toml=)
-    - [ ] Complete Agent Harbor output-options mapping table (--output-format, --non-interactive)
-    - [ ] Document API endpoint override flags for LLM API Proxy (=--xai-api-base-url=, =--cli-chat-proxy-base-url=, =GROK_CLI_CHAT_PROXY_BASE_URL=)
-    - [ ] Document monitoring transport policy per [[file:3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]]: production inference hosts (e.g. cli-chat-proxy / api.x.ai), auth hosts to forward untouched (=auth.x.ai=), Rust/native TLS trust path, recommended mode (=ah= integrated MITM vs mitmproxy-local vs mitmproxy-connect)
-    - [ ] Document =tool_use_id= / tool-call ID field in =chat_history.jsonl= for [[file:AHR-Event-Fusion.md][AHR Event Fusion]] correlation
-    - [ ] Note vendor/submodule location if source is vendored (or mark closed-source with CLI-only research)
-    - [ ] Add Grok Build to template agent list in =3rd-Party-Agent-Description-Template.md=
+    - [X] Clone or vendor Grok Build source if available; otherwise document closed-source CLI-only research path
+    - [X] Add to =vendor/= submodule or document nixpkgs install if no source repo (see guide Appendix 3 M0)
+    - [X] Create =specs/Public/3rd-Party-Agents/Grok-Build.md= from template with all sections addressed
+    - [X] *Integration path decision*: ACP-first via `grok agent stdio` (document rationale in spec)
+    - [X] Research template questions for custom hooks, checkpointing, and MCP server configuration
+    - [X] Document session directory pattern: =~/.grok/sessions/<encoded-cwd>/<session-uuid>/=
+    - [X] Document credential paths (=~/.grok/auth.json=, =~/.grok/config.toml=)
+    - [X] Complete Agent Harbor output-options mapping table (--output-format, --non-interactive)
+    - [X] Document API endpoint override flags for LLM API Proxy (=--xai-api-base-url=, =--cli-chat-proxy-base-url=, =GROK_CLI_CHAT_PROXY_BASE_URL=)
+    - [X] Document monitoring transport policy per [[file:3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]]: production inference hosts (e.g. cli-chat-proxy / api.x.ai), auth hosts to forward untouched (=auth.x.ai=), Rust/native TLS trust path, recommended mode (=ah= integrated MITM vs mitmproxy-local vs mitmproxy-connect)
+    - [X] Document =tool_use_id= / tool-call ID field in =chat_history.jsonl= for [[file:AHR-Event-Fusion.md][AHR Event Fusion]] correlation
+    - [X] Note vendor/submodule location if source is vendored (or mark closed-source with CLI-only research)
+    - [X] Add Grok Build to template agent list in =3rd-Party-Agent-Description-Template.md=
 
 *** Verification
     - test_name: verify_grok_build_spec_exists
       description: Agent spec file exists with all mandatory template sections populated
-      status: pending
+      status: done
 
 ** M1: PoC Experimentation with LLM API Proxy
    :PROPERTIES:
