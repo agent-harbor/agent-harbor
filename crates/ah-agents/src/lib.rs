@@ -21,6 +21,7 @@
 //! - `crush` - Crush agent
 //! - `groq` - Groq Code CLI agent
 //! - `amp` - Amp agent
+//! - `grok-build` - Grok Build CLI agent
 //! - `windsurf` - Windsurf agent
 //!
 //! # Sandbox Enforcement
@@ -186,6 +187,9 @@ pub mod opencode;
 #[cfg(feature = "qwen")]
 pub mod qwen;
 
+#[cfg(feature = "grok-build")]
+pub mod grok;
+
 // Common types module
 pub mod common;
 
@@ -316,6 +320,11 @@ pub fn amp() -> amp::AmpAgent {
     amp::AmpAgent::new()
 }
 
+#[cfg(feature = "grok-build")]
+pub fn grok() -> grok::GrokAgent {
+    grok::GrokAgent::new()
+}
+
 /// Get an agent executor by name
 ///
 /// This function returns a boxed trait object for the requested agent.
@@ -360,6 +369,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         #[cfg(feature = "amp")]
         "amp" => Some(Box::new(amp::AmpAgent::new())),
+
+        #[cfg(feature = "grok-build")]
+        "grok" => Some(Box::new(grok::GrokAgent::new())),
 
         _ => None,
     }
@@ -406,6 +418,9 @@ pub fn available_agents() -> Vec<&'static str> {
 
         #[cfg(feature = "amp")]
         agents.push("amp");
+
+        #[cfg(feature = "grok-build")]
+        agents.push("grok");
 
         #[cfg(feature = "windsurf")]
         agents.push("windsurf");
