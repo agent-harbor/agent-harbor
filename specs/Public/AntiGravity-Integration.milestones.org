@@ -155,42 +155,44 @@
 
 ** M2: Onboarding Bypass and Minimal Synthetic HOME
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M1
    :END:
 
    Configure AntiGravity for clean automated launch inside Agent Harbor's synthetic HOME isolation.
 
 *** Deliverables
-    - [ ] Identify all interactive prompts on first launch (login, terms, telemetry).
-    - [ ] Create minimal config template for synthetic HOME (`~/.antigravity/config.toml`).
-    - [ ] Document env vars for non-interactive execution.
-    - [ ] Verify headless and ACP launches require no human input when credentials pre-seeded.
+    - [X] Identify all interactive prompts on first launch (login, terms, telemetry).
+    - [X] Create minimal config template for synthetic HOME (`~/.antigravity/config.toml`).
+    - [X] Document env vars for non-interactive execution.
+    - [X] Verify headless and ACP launches require no human input when credentials pre-seeded.
 
 *** Verification
     - test_name: test_agy_prepare_launch_noninteractive
       description: AgentExecutor prepare_launch builds command exiting 0 with pre-seeded auth in synthetic HOME
-      status: pending
+      status: done
       file: crates/ah-agents/src/antigravity.rs
 
 ** M3: Credential Discovery and Adapter Plumbing
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M2
    :END:
 
    Implement credential path discovery, extraction, and session export/import in `ah-agents`.
 
 *** Deliverables
-    - [ ] Document `auth.json` schema and token refresh rules in agent spec.
-    - [ ] Implement `credential_paths()` and `get_user_api_key()` in `antigravity.rs` adapter.
-    - [ ] Implement `export_session()` / `import_session()` tar.gz round-trip for `~/.antigravity/`.
-    - [ ] Cross-reference Credentials Management architecture docs.
+    - [X] Document `auth.json` schema and token refresh rules in agent spec.
+    - [X] Implement `credential_paths()` and `get_user_api_key()` in `antigravity.rs` adapter.
+    - [X] Implement `export_session()` / `import_session()` tar.gz round-trip for `~/.antigravity/`.
+    - [X] Cross-reference Credentials Management architecture docs.
 
 *** Verification
     - test_name: test_agy_credential_paths
       description: credential_paths lists auth.json under synthetic HOME
-      status: pending
+      status: done
       file: crates/ah-agents/src/antigravity.rs
 
 ** M4: Session File Format Documentation
