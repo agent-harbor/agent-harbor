@@ -45,7 +45,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
 use anyhow::{Context, Result};
@@ -359,41 +359,110 @@ trait ZfsGcCommandRunner {
     fn zfs_run(&self, args: &[&str]) -> std::result::Result<(), String>;
 }
 
-struct SystemZfsGcCommandRunner;
+#[derive(Default)]
+struct SystemZfsGcCommandRunner {
+    #[cfg(test)]
+    force_non_root_for_tests: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ZfsCommandStdout {
+    Piped,
+    Null,
+}
+
+impl SystemZfsGcCommandRunner {
+    #[cfg(test)]
+    fn non_root_for_tests() -> Self {
+        Self {
+            force_non_root_for_tests: true,
+        }
+    }
+
+    fn should_try_sudo_fallback(&self) -> bool {
+        #[cfg(test)]
+        if self.force_non_root_for_tests {
+            return true;
+        }
+
+        #[cfg(unix)]
+        {
+            // SAFETY: `geteuid` is a thread-safe libc query.
+            unsafe { libc::geteuid() != 0 }
+        }
+
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn run_zfs_command(
+        &self,
+        args: &[&str],
+        stdout: ZfsCommandStdout,
+    ) -> std::result::Result<Output, String> {
+        if !self.should_try_sudo_fallback() {
+            return run_zfs_gc_process("zfs", args, stdout);
+        }
+
+        let direct_error = match run_zfs_gc_process("zfs", args, stdout) {
+            Ok(output) => return Ok(output),
+            Err(error) => error,
+        };
+
+        let mut sudo_args: Vec<String> = Vec::with_capacity(args.len() + 2);
+        sudo_args.push("-n".to_string());
+        sudo_args.push("zfs".to_string());
+        sudo_args.extend(args.iter().map(|arg| (*arg).to_string()));
+        let sudo_arg_refs: Vec<&str> = sudo_args.iter().map(String::as_str).collect();
+
+        run_zfs_gc_process("sudo", &sudo_arg_refs, stdout)
+            .map_err(|sudo_error| format!("{direct_error}; sudo fallback failed: {sudo_error}"))
+    }
+}
+
+fn run_zfs_gc_process(
+    program: &str,
+    args: &[&str],
+    stdout: ZfsCommandStdout,
+) -> std::result::Result<Output, String> {
+    let stdout = match stdout {
+        ZfsCommandStdout::Piped => Stdio::piped(),
+        ZfsCommandStdout::Null => Stdio::null(),
+    };
+    let output = std::process::Command::new(program)
+        .args(args)
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("failed to invoke {program} {}: {err}", args.join(" ")))?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(format!(
+            "{program} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
 
 impl ZfsGcCommandRunner for SystemZfsGcCommandRunner {
     fn zfs_list(&self, resource_type: &str) -> Result<String> {
-        let output = std::process::Command::new("zfs")
-            .args(["list", "-H", "-t", resource_type, "-o", "name,used"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .with_context(|| format!("failed to invoke zfs list for {resource_type}"))?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "zfs list -t {resource_type} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
+        let output = self
+            .run_zfs_command(
+                &["list", "-H", "-t", resource_type, "-o", "name,used"],
+                ZfsCommandStdout::Piped,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!("zfs list failed for {resource_type} resources: {err}")
+            })?;
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
     fn zfs_run(&self, args: &[&str]) -> std::result::Result<(), String> {
-        let output = std::process::Command::new("zfs")
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|err| format!("failed to invoke zfs {}: {err}", args.join(" ")))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "zfs {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        }
+        self.run_zfs_command(args, ZfsCommandStdout::Null).map(|_| ())
     }
 }
 
@@ -431,7 +500,7 @@ pub struct ZfsGcReport {
 
 impl GcZfsSnapshotsArgs {
     pub async fn run(&self) -> Result<()> {
-        let runner = SystemZfsGcCommandRunner;
+        let runner = SystemZfsGcCommandRunner::default();
         let report = run_zfs_snapshot_gc(self, &runner)?;
         if self.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1438,6 +1507,11 @@ mod zfs_gc_tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[derive(Default)]
     struct FakeZfsRunner {
@@ -1475,6 +1549,164 @@ mod zfs_gc_tests {
             std::process::id()
         ))
         .expect("create test log")
+    }
+
+    fn write_test_log(name: &str, body: &str) -> PathBuf {
+        let dir = PathBuf::from("target/test-logs/ah-cli-gc-zfs");
+        std::fs::create_dir_all(&dir).expect("create test log dir");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+        std::fs::write(&path, body).expect("write test log");
+        path
+    }
+
+    #[cfg(unix)]
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl EnvVarGuard {
+        fn set_os(key: &'static str, value: std::ffi::OsString) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.previous {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_executable(path: &std::path::Path) {
+        let mut permissions = std::fs::metadata(path).expect("script metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).expect("chmod script");
+    }
+
+    #[cfg(unix)]
+    fn fake_zfs_sudo_path_guard(fake_bin: &std::path::Path) -> EnvVarGuard {
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        EnvVarGuard::set_os("PATH", path)
+    }
+
+    #[cfg(unix)]
+    fn write_fake_zfs_and_sudo(fake_bin: &std::path::Path, argv_log: &std::path::Path) {
+        std::fs::create_dir_all(fake_bin).expect("create fake bin");
+        let zfs_script = r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do
+  printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"
+done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+printf 'direct zfs denied\n' >&2
+exit 1
+"#;
+        let sudo_script = r#"#!/bin/sh
+printf 'sudo' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do
+  printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"
+done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "-n" ] && [ "$2" = "zfs" ] && [ "$3" = "list" ]; then
+  printf 'pool/work@ah_snapshot_sudo\t4K\n'
+  exit 0
+fi
+if [ "$1" = "-n" ] && [ "$2" = "zfs" ] && [ "$3" = "destroy" ]; then
+  exit 0
+fi
+printf 'unexpected sudo args:' >&2
+for arg in "$@"; do
+  printf ' %s' "$arg" >&2
+done
+printf '\n' >&2
+exit 1
+"#;
+        let zfs_path = fake_bin.join("zfs");
+        let sudo_path = fake_bin.join("sudo");
+        std::fs::write(&zfs_path, zfs_script).expect("write fake zfs");
+        std::fs::write(&sudo_path, sudo_script).expect("write fake sudo");
+        make_executable(&zfs_path);
+        make_executable(&sudo_path);
+        std::fs::write(argv_log, "").expect("initialize argv log");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_zfs_gc_runner_falls_back_to_sudo_for_list() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        let argv_log = temp.path().join("argv.log");
+        write_fake_zfs_and_sudo(&fake_bin, &argv_log);
+        let _path_guard = fake_zfs_sudo_path_guard(&fake_bin);
+        let _log_guard = EnvVarGuard::set_os("AH_FAKE_ZFS_ARGV_LOG", argv_log.as_os_str().into());
+
+        let output = SystemZfsGcCommandRunner::non_root_for_tests()
+            .zfs_list("snapshot")
+            .expect("sudo fallback should list snapshots");
+        let argv = std::fs::read_to_string(&argv_log).expect("read argv log");
+        let test_log_path = write_test_log(
+            "sudo-list-fallback",
+            &format!("output={output:?}\nargv=\n{argv}"),
+        );
+
+        assert_eq!(output, "pool/work@ah_snapshot_sudo\t4K\n");
+        assert!(
+            argv.lines().any(|line| line == "zfs\tlist\t-H\t-t\tsnapshot\t-o\tname,used"),
+            "direct zfs list should be attempted first; log={}",
+            test_log_path.display()
+        );
+        assert!(
+            argv.lines()
+                .any(|line| line == "sudo\t-n\tzfs\tlist\t-H\t-t\tsnapshot\t-o\tname,used"),
+            "sudo -n fallback should retry zfs list; log={}",
+            test_log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_zfs_gc_runner_falls_back_to_sudo_for_destroy() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        let argv_log = temp.path().join("argv.log");
+        write_fake_zfs_and_sudo(&fake_bin, &argv_log);
+        let _path_guard = fake_zfs_sudo_path_guard(&fake_bin);
+        let _log_guard = EnvVarGuard::set_os("AH_FAKE_ZFS_ARGV_LOG", argv_log.as_os_str().into());
+
+        SystemZfsGcCommandRunner::non_root_for_tests()
+            .zfs_run(&["destroy", "pool/work@ah_snapshot_sudo"])
+            .expect("sudo fallback should destroy snapshot");
+        let argv = std::fs::read_to_string(&argv_log).expect("read argv log");
+        let test_log_path = write_test_log("sudo-destroy-fallback", &format!("argv=\n{argv}"));
+
+        assert!(
+            argv.lines().any(|line| line == "zfs\tdestroy\tpool/work@ah_snapshot_sudo"),
+            "direct zfs destroy should be attempted first; log={}",
+            test_log_path.display()
+        );
+        assert!(
+            argv.lines()
+                .any(|line| line == "sudo\t-n\tzfs\tdestroy\tpool/work@ah_snapshot_sudo"),
+            "sudo -n fallback should retry zfs destroy; log={}",
+            test_log_path.display()
+        );
     }
 
     #[test]
