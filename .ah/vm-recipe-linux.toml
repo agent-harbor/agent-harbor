@@ -55,8 +55,8 @@ AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
 AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
 AH_NIX_DEVSHELL = "ci"
 AH_AGENT_NIX_DEVELOP = "always"
-AH_STARTING_POINT_BUILD_COMMAND = "cargo check -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
-AH_STARTING_POINT_VERIFY_COMMAND = "cargo check -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked --quiet"
+AH_STARTING_POINT_BUILD_COMMAND = "cargo test --no-run -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "cargo test --no-run -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked --quiet"
 
 [[stage.share]]
 host = "."

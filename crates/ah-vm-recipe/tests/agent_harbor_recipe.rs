@@ -343,6 +343,10 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         .0
         .get("AH_STARTING_POINT_BUILD_COMMAND")
         .expect("Linux VM recipe must declare a starting-point build command");
+    assert!(
+        build_command.contains("cargo test --no-run"),
+        "Linux VM recipe must prime package test binaries for review agents; got {build_command}"
+    );
     for package in ["ah-cli", "ah-rest-server", "ah-vm", "ah-vm-recipe"] {
         assert!(
             build_command.contains(&format!("-p {package}")),
@@ -352,6 +356,15 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert!(
         !build_command.contains("--workspace"),
         "Linux VM recipe must not warm the full workspace in starting points; got {build_command}"
+    );
+    let verify_command = stage
+        .env
+        .0
+        .get("AH_STARTING_POINT_VERIFY_COMMAND")
+        .expect("Linux VM recipe must declare a starting-point verify command");
+    assert!(
+        verify_command.contains("cargo test --no-run") && verify_command.contains("--quiet"),
+        "Linux VM recipe must verify the primed package test binaries quietly; got {verify_command}"
     );
 
     let script_path = repo.join(&stage.script);
@@ -542,12 +555,18 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             );
         }
         assert!(
+            build_command.contains("cargo test --no-run"),
+            "{recipe_name} must prime package test binaries for review agents; got {build_command}"
+        );
+        assert!(
             !build_command.contains("--workspace")
                 && !build_command.contains("cargo build --workspace --tests"),
             "{recipe_name} must use a bounded review starting-point build command, got {build_command}"
         );
         assert!(
-            verify_command.contains("--quiet") && !verify_command.contains("--workspace"),
+            verify_command.contains("cargo test --no-run")
+                && verify_command.contains("--quiet")
+                && !verify_command.contains("--workspace"),
             "{recipe_name} must use a bounded quiet verification command, got {verify_command}"
         );
         if recipe_name == ".ah/devcontainer-recipe.toml" {

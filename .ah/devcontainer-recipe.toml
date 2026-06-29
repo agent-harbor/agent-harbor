@@ -80,8 +80,8 @@ AH_NIX_DEVSHELL = "ci"
 # surface for review agents, while this bounded build command primes the
 # CLI/REST/VM surfaces used by security-review sessions without forcing a
 # full workspace check during image materialization.
-AH_STARTING_POINT_BUILD_COMMAND = "cargo check -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
-AH_STARTING_POINT_VERIFY_COMMAND = "cargo check -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked --quiet"
+AH_STARTING_POINT_BUILD_COMMAND = "cargo test --no-run -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "cargo test --no-run -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked --quiet"
 
 # Copy the VCS-filtered project context as an embedded source input.
 # The bootstrap script moves it into AH_PROJECT_BUILD_ROOT before doing
