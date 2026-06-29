@@ -603,8 +603,10 @@ impl QemuKvmOrchestrator {
         fs::write(&user_data_file, &user_data_content).map_err(VmError::Io)?;
 
         // Write the meta-data file (required by NoCloud datasource).
-        // Minimal content: just the instance-id and local-hostname.
-        let meta_data_content = format!("instance-id: {vm_id}\nlocal-hostname: {vm_id}\n");
+        // Keep the full AH VM id as instance-id for traceability, but use a
+        // DNS-label-safe hostname; Linux hostnames are capped at 63 bytes.
+        let hostname = cloud_init_local_hostname(vm_id);
+        let meta_data_content = format!("instance-id: {vm_id}\nlocal-hostname: {hostname}\n");
         let meta_data_file = vm_dir.join("meta-data");
         fs::write(&meta_data_file, meta_data_content).map_err(VmError::Io)?;
 
@@ -2228,6 +2230,34 @@ fn sanitize_diagnostics_component(value: &str) -> String {
     }
 }
 
+fn cloud_init_local_hostname(vm_id: &str) -> String {
+    const MAX_HOSTNAME_LEN: usize = 63;
+    const HASH_LEN: usize = 12;
+    const PREFIX: &str = "ah-";
+
+    let digest = Sha256::digest(vm_id.as_bytes());
+    let digest = format!("{digest:x}");
+    let suffix = &digest[..HASH_LEN];
+    let budget = MAX_HOSTNAME_LEN - PREFIX.len() - 1 - HASH_LEN;
+
+    let mut label = String::with_capacity(MAX_HOSTNAME_LEN);
+    for ch in vm_id.chars() {
+        let ch = ch.to_ascii_lowercase();
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            label.push(ch);
+        } else {
+            label.push('-');
+        }
+        if label.len() >= budget {
+            break;
+        }
+    }
+
+    let label = label.trim_matches('-');
+    let label = if label.is_empty() { "vm" } else { label };
+    format!("{PREFIX}{label}-{suffix}")
+}
+
 fn validate_qemu_vm_id(vm_id: &str) -> Result<(), VmError> {
     let valid = !vm_id.is_empty()
         && vm_id != "."
@@ -3760,6 +3790,45 @@ write_files:
         assert!(
             id.starts_with("qemu-vm-"),
             "auto-generated ID should start with qemu-vm-; got: {id}"
+        );
+    }
+
+    #[test]
+    fn cloud_init_local_hostname_shortens_long_vm_ids_for_nocloud() {
+        let vm_id = "ah-linux-nixos-24-11-agent-harbor-startingpoint-2d6d58432-1214526ec36a-build-1782736741206003674-831322-1782736741206";
+        let hostname = cloud_init_local_hostname(vm_id);
+
+        assert!(
+            hostname.len() <= 63,
+            "NoCloud local-hostname must fit Linux's 63-byte hostname limit; got {} bytes: {hostname}",
+            hostname.len()
+        );
+        assert!(
+            hostname
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'),
+            "hostname must be a lowercase DNS label safe for cloud-init: {hostname}"
+        );
+        assert!(
+            !hostname.starts_with('-') && !hostname.ends_with('-'),
+            "hostname must not start or end with a hyphen: {hostname}"
+        );
+        assert!(
+            hostname.starts_with("ah-ah-linux-nixos-24-11-agent-harbor-"),
+            "hostname should preserve a useful prefix before the digest suffix: {hostname}"
+        );
+    }
+
+    #[test]
+    fn cloud_init_local_hostname_distinguishes_truncated_vm_ids() {
+        let first =
+            cloud_init_local_hostname("ah-linux-nixos-agent-harbor-startingpoint-same-prefix-one");
+        let second =
+            cloud_init_local_hostname("ah-linux-nixos-agent-harbor-startingpoint-same-prefix-two");
+
+        assert_ne!(
+            first, second,
+            "truncated cloud-init hostnames must retain a digest suffix to avoid collisions"
         );
     }
 

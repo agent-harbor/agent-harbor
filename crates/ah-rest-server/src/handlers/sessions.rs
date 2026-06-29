@@ -4496,7 +4496,7 @@ pub async fn get_session_logs(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<LogQuery>,
-) -> ServerResult<Json<SessionLogsResponse>> {
+) -> ServerResult<Response> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
     let mut logs = state.session_store.get_session_logs(&session_id, &query).await?;
@@ -4517,12 +4517,22 @@ pub async fn get_session_logs(
             .filter_map(session_event_log_entry)
             .collect();
     }
+    if logs.is_empty() {
+        if let Some(router) = state.executor_session_router.as_ref() {
+            if let Some(route) = router.route_session(&session_id).await {
+                if let Some(response) = try_dispatch_session_logs(&state, &route, &query).await? {
+                    return Ok(response);
+                }
+            }
+        }
+    }
     apply_log_query(&mut logs, &query);
 
     Ok(Json(SessionLogsResponse {
         items: logs,
         next_page: None,
-    }))
+    })
+    .into_response())
 }
 
 fn session_event_log_entry(event: SessionEvent) -> Option<LogEntry> {
@@ -4543,6 +4553,93 @@ fn session_log_level_to_domain(level: SessionLogLevel) -> LogLevel {
         SessionLogLevel::Warn => LogLevel::Warn,
         SessionLogLevel::Error => LogLevel::Error,
     }
+}
+
+async fn try_dispatch_session_logs(
+    state: &AppState,
+    route: &crate::executor_routing::ExecutorRoute,
+    query: &LogQuery,
+) -> ServerResult<Option<Response>> {
+    use crate::executor_routing::{
+        DispatchDecision, current_presence, ensure_executor_available, resolve_executor_dispatch,
+    };
+
+    let executor_id_for_presence = match route {
+        crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
+            Some(executor_id.clone())
+        }
+        crate::executor_routing::ExecutorRoute::Local => None,
+    };
+
+    if let Some(id) = executor_id_for_presence.as_deref() {
+        let current = current_presence(state.executor_presence.as_ref(), id).await;
+        let needs_activation = !matches!(
+            current,
+            Some(
+                crate::executor_presence::ExecutorPresence::Available
+                    | crate::executor_presence::ExecutorPresence::Degraded
+            )
+        );
+        if needs_activation {
+            if let Err(tag) = ensure_executor_available(
+                state.executor_presence.as_ref(),
+                state.executor_activator.as_ref(),
+                id,
+                state.executor_activation_wait,
+            )
+            .await
+            {
+                return Ok(Some(executor_unreachable_response(id, tag)));
+            }
+        }
+    }
+
+    let presence = match executor_id_for_presence.as_deref() {
+        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        None => None,
+    };
+    let decision = resolve_executor_dispatch(route, presence.as_ref());
+
+    match decision {
+        DispatchDecision::LocalFallback => Ok(None),
+        DispatchDecision::Unreachable {
+            executor_id,
+            presence,
+        } => Ok(Some(executor_unreachable_response(&executor_id, presence))),
+        DispatchDecision::Dispatch {
+            executor_id,
+            executor_session_id,
+            client,
+        } => {
+            let payload = client
+                .session_logs(executor_session_id, None, None, None)
+                .await
+                .map_err(|err| map_pull_error("get_session_logs", &executor_id, err))?;
+            let mut logs = executor_session_logs_to_entries(payload.entries);
+            apply_log_query(&mut logs, query);
+            Ok(Some(
+                Json(SessionLogsResponse {
+                    items: logs,
+                    next_page: None,
+                })
+                .into_response(),
+            ))
+        }
+    }
+}
+
+fn executor_session_logs_to_entries(
+    entries: Vec<ah_executor_control_proto::SessionLogEntry>,
+) -> Vec<LogEntry> {
+    entries.into_iter().filter_map(executor_session_log_to_entry).collect()
+}
+
+fn executor_session_log_to_entry(
+    entry: ah_executor_control_proto::SessionLogEntry,
+) -> Option<LogEntry> {
+    let payload = B64.decode(entry.payload_b64.as_bytes()).ok()?;
+    let event = serde_json::from_slice::<SessionEvent>(&payload).ok()?;
+    session_event_log_entry(event)
 }
 
 fn apply_log_query(logs: &mut Vec<LogEntry>, query: &LogQuery) {

@@ -32,12 +32,12 @@ use std::{collections::HashMap, net::SocketAddr};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_executor_control_proto::{
     PullRpcError, PullRpcRequest, PullRpcResponse, SessionDiffPathPayload, SessionDiffPayload,
-    SessionFilePayload,
+    SessionFilePayload, SessionLogEntry, SessionLogsPayload,
 };
 use ah_local_db::test_insert_minimal_session_row;
 use ah_rest_api_contract::{
-    LogEntry, RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionStatus,
-    TaskInfo, VcsInfo, WorkspaceInfo,
+    LogEntry, RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionLogLevel,
+    SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
 };
 use ah_rest_server::{
     Server, ServerConfig,
@@ -49,6 +49,7 @@ use ah_rest_server::{
     models::InternalSession,
 };
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -63,6 +64,7 @@ use tokio::sync::Mutex;
 /// returns a fixed `SessionDiffPayload` from the M15 fixture.
 struct StubPullClient {
     diff: SessionDiffPayload,
+    logs: SessionLogsPayload,
     transport_error: Option<String>,
     calls: Mutex<Vec<String>>,
     session_ids: Mutex<Vec<String>>,
@@ -70,8 +72,10 @@ struct StubPullClient {
 
 impl StubPullClient {
     fn new(diff: SessionDiffPayload) -> Self {
+        let logs = fixture_logs(&diff.session_id);
         Self {
             diff,
+            logs,
             transport_error: None,
             calls: Mutex::new(Vec::new()),
             session_ids: Mutex::new(Vec::new()),
@@ -79,8 +83,10 @@ impl StubPullClient {
     }
 
     fn transport_error(diff: SessionDiffPayload, message: impl Into<String>) -> Self {
+        let logs = fixture_logs(&diff.session_id);
         Self {
             diff,
+            logs,
             transport_error: Some(message.into()),
             calls: Mutex::new(Vec::new()),
             session_ids: Mutex::new(Vec::new()),
@@ -126,6 +132,10 @@ impl ExecutorPullClient for StubPullClient {
                     size_bytes: 6,
                     bytes_b64: "aGVsbG8K".to_string(),
                 }))
+            }
+            PullRpcRequest::GetSessionLogs { session_id, .. } => {
+                self.session_ids.lock().await.push(session_id);
+                Ok(PullRpcResponse::SessionLogs(self.logs.clone()))
             }
             _ => Ok(PullRpcResponse::Error(PullRpcError::not_implemented(
                 "stub: only session inspection methods are wired",
@@ -387,6 +397,48 @@ fn fixture_diff(session_id: &str) -> SessionDiffPayload {
     }
 }
 
+fn fixture_logs(session_id: &str) -> SessionLogsPayload {
+    SessionLogsPayload {
+        session_id: session_id.to_string(),
+        entries: vec![
+            fixture_log_record(
+                1,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "first remote executor log".to_string(),
+                    None,
+                    1_700_000_000_000,
+                ),
+            ),
+            fixture_log_record(
+                2,
+                SessionEvent::status(SessionStatus::Running, 1_700_000_000_250),
+            ),
+            fixture_log_record(
+                3,
+                SessionEvent::log(
+                    SessionLogLevel::Warn,
+                    "newest remote executor log".to_string(),
+                    None,
+                    1_700_000_000_500,
+                ),
+            ),
+        ],
+        next_since: Some(3),
+    }
+}
+
+fn fixture_log_record(event_idx: u64, event: SessionEvent) -> SessionLogEntry {
+    let timestamp_us = event.timestamp() * 1_000;
+    let payload = serde_json::to_vec(&event).expect("encode fixture SessionEvent");
+    SessionLogEntry {
+        event_idx,
+        timestamp_us,
+        kind: "agent_event_tag_fixture".to_string(),
+        payload_b64: B64.encode(payload),
+    }
+}
+
 // =============================================================================
 // 1. session_diff_routes_to_executor_when_executor_resident
 // =============================================================================
@@ -450,6 +502,37 @@ async fn session_files_routes_to_executor_when_executor_resident() {
         calls,
         vec!["get_session_diff".to_string()],
         "GET /files should dispatch exactly one GetSessionDiff RPC"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_logs_routes_to_executor_when_executor_resident() {
+    let session_id = "sess-logs-routed";
+    let executor_id = "exec-logs-routed";
+    let diff = fixture_diff(session_id);
+    let harness = spawn_server(session_id, executor_id, diff).await;
+
+    let client = Client::new();
+    let url = format!(
+        "{}/api/v1/sessions/{}/logs?tail=1",
+        harness.base_url, session_id
+    );
+    let response = client.get(&url).send().await.expect("send GET /logs");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body: Value = response.json().await.expect("decode json body");
+    assert_eq!(body["items"].as_array().expect("items array").len(), 1);
+    assert_eq!(body["items"][0]["level"], "warn");
+    assert_eq!(
+        body["items"][0]["message"], "newest remote executor log",
+        "GET /logs must decode executor AHR session events before applying tail"
+    );
+
+    let calls = harness.pull_client.calls().await;
+    assert_eq!(
+        calls,
+        vec!["get_session_logs".to_string()],
+        "GET /logs should dispatch exactly one GetSessionLogs RPC"
     );
 }
 
