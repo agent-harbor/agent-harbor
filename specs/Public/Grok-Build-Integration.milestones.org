@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 — ACP test infrastructure (AgentType::Grok, handshake E2E)
+  :next_steps: M8 — Session file watcher (GrokSessionWatcher, tool_use_id correlation)
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M7
+  :current_milestone: M8
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -333,7 +333,7 @@
 
 ** M7: ACP Mode Test Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M5 M6
    :END:
 
@@ -341,19 +341,19 @@
    logic, proxy configuration, and dedicated ACP handshake E2E tests.
 
 *** Deliverables
-    - [ ] Add =AgentType::Grok= to =tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs=
-    - [ ] Implement =binary_names()= → =["grok"]=, =acp_args()= → =["agent", "stdio"]=
-    - [ ] Define =GrokCapabilities= (API style, auth requirements, thinking support)
-    - [ ] Add =GrokBehavior= with ACP spec compliance notes
-    - [ ] Implement spawn logic in =agent_launcher.rs= (proxy URL, synthetic HOME, auth copy)
-    - [ ] Add =From<AgentSoftware> for AgentType= mapping for =AgentSoftware::Grok=
-    - [ ] Create =tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs= with handshake + simple prompt tests
+    - [X] Add =AgentType::Grok= to =tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs=
+    - [X] Implement =binary_names()= → =["grok"]=, =acp_args()= → =["agent", "stdio"]=
+    - [X] Define =GrokCapabilities= (API style, auth requirements, thinking support)
+    - [X] Add =GrokBehavior= with ACP spec compliance notes
+    - [X] Implement spawn logic in =agent_launcher.rs= (proxy URL, synthetic HOME, auth copy)
+    - [X] Add =From<AgentSoftware> for AgentType= mapping for =AgentSoftware::Grok=
+    - [X] Create =tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs= with handshake + simple prompt tests
     - [ ] Add Grok agent-requests directory under =agent-requests/grok/= if needed for proxy
 
 *** Verification
     - test_name: e2e_grok_acp_handshake
       description: ACP initialize/handshake completes with grok agent stdio
-      status: pending
+      status: done
 
     - test_name: e2e_grok_simple_prompt_response
       description: Basic prompt/response flow against LLM API Proxy scenario
@@ -361,7 +361,7 @@
 
     - test_name: test_agent_capabilities_grok
       description: AgentCapabilities correctly reports Grok feature flags
-      status: pending
+      status: done
 
 ** M8: Session File Watcher
    :PROPERTIES:

@@ -128,6 +128,9 @@ pub struct TestFilesystemCapabilities {
     /// Whether Goose agent binary is available.
     pub goose_available: bool,
 
+    /// Whether Grok Build CLI binary is available.
+    pub grok_available: bool,
+
     /// Whether the LLM API Proxy binary is available.
     ///
     /// Required for running real agents with mocked LLM responses.
@@ -324,6 +327,7 @@ impl TestFilesystemCapabilities {
         let claude_code_available =
             Self::check_binary_available(AgentType::ClaudeCode.binary_name());
         let goose_available = Self::check_binary_available(AgentType::Goose.binary_name());
+        let grok_available = Self::check_binary_available(AgentType::Grok.binary_name());
         let llm_proxy_available = Self::check_binary_available("llm-api-proxy");
 
         // Add agent status messages
@@ -332,6 +336,7 @@ impl TestFilesystemCapabilities {
             ("Codex", codex_available),
             ("ClaudeCode", claude_code_available),
             ("Goose", goose_available),
+            ("Grok", grok_available),
         ]
         .iter()
         .filter(|(_, available)| *available)
@@ -364,6 +369,7 @@ impl TestFilesystemCapabilities {
             codex_available,
             claude_code_available,
             goose_available,
+            grok_available,
             llm_proxy_available,
             status_messages,
         };
@@ -954,6 +960,9 @@ impl TestFilesystemCapabilities {
             if self.goose_available {
                 agents.push(AgentType::Goose);
             }
+            if self.grok_available {
+                agents.push(AgentType::Grok);
+            }
         }
 
         agents
@@ -973,7 +982,8 @@ impl TestFilesystemCapabilities {
             && (self.opencode_available
                 || self.codex_available
                 || self.claude_code_available
-                || self.goose_available)
+                || self.goose_available
+                || self.grok_available)
     }
 
     /// Check if a specific agent type is available.
@@ -984,6 +994,7 @@ impl TestFilesystemCapabilities {
             AgentType::Codex => self.llm_proxy_available && self.codex_available,
             AgentType::ClaudeCode => self.llm_proxy_available && self.claude_code_available,
             AgentType::Goose => self.llm_proxy_available && self.goose_available,
+            AgentType::Grok => self.llm_proxy_available && self.grok_available,
         }
     }
 

@@ -246,6 +246,11 @@ path = "tests/opencode_integration.rs"
 harness = true
 
 [[test]]
+name = "grok_integration"
+path = "tests/grok_integration.rs"
+harness = true
+
+[[test]]
 name = "session_format_roundtrip"
 path = "tests/session_format_roundtrip.rs"
 harness = true

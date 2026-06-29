@@ -918,6 +918,18 @@ impl NativeTuiHarness {
                 cmd.env("OPENAI_HOST", &host);
                 cmd.env("OPENAI_API_KEY", "test-session");
             }
+            AgentType::Grok => {
+                // Grok native/headless mode — full TUI wiring is M9; set proxy + HOME here.
+                let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let grok_home = self.working_dir.join(".grok");
+                fs::create_dir_all(&grok_home).context("Failed to create GROK_HOME directory")?;
+                cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url);
+                cmd.env("GROK_HOME", &grok_home);
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.arg("--always-approve");
+                cmd.arg("--no-subagents");
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -1019,6 +1031,19 @@ impl NativeTuiHarness {
                 Ok(format!(
                     "GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
                     shell_escape::escape(host.into()),
+                    self.agent_type.binary_name()
+                ))
+            }
+            AgentType::Grok => {
+                let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let grok_home = self.working_dir.join(".grok");
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                Ok(format!(
+                    "GROK_CLI_CHAT_PROXY_BASE_URL={} GROK_HOME={} HOME={} USERPROFILE={} {} --always-approve --no-subagents",
+                    shell_escape::escape(proxy_base_url.into()),
+                    shell_escape::escape(grok_home.to_string_lossy().into_owned().into()),
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
                     self.agent_type.binary_name()
                 ))
             }
@@ -1288,6 +1313,10 @@ impl NativeTuiHarness {
                 // Goose: *.jsonl (typically with YYYYMMDD_HHMMSS prefix)
                 file_name.ends_with(".jsonl")
             }
+            AgentType::Grok => {
+                // Grok: chat_history.jsonl under ~/.grok/sessions/<encoded-cwd>/<uuid>/
+                file_name == "chat_history.jsonl"
+            }
             AgentType::MockAgent => false,
         }
     }
@@ -1343,6 +1372,11 @@ impl NativeTuiHarness {
             AgentType::Goose => {
                 // Goose: ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
                 PathBuf::from(&home).join(".local/share/goose/sessions")
+            }
+            AgentType::Grok => {
+                // Grok: ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/
+                let encoded_cwd = self.working_dir.to_string_lossy().replace('/', "%2F");
+                PathBuf::from(&home).join(".grok/sessions").join(encoded_cwd)
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");

@@ -13,6 +13,15 @@ use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::workspace_binaries;
 use anyhow::{Context, Result};
+
+/// Minimal `config.toml` for non-interactive Grok synthetic HOME launches (M7).
+const GROK_MINIMAL_CONFIG_TOML: &str = r#"[ui]
+permission_mode = "always-approve"
+yolo = true
+
+[hints]
+project_picker_disabled = true
+"#;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -98,6 +107,7 @@ impl AgentLauncher {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ] {
             if self.is_agent_available(agent_type) {
@@ -154,6 +164,7 @@ impl AgentLauncher {
             AgentType::Codex => self.spawn_codex_agent(proxy_port, session_id).await,
             AgentType::ClaudeCode => self.spawn_claude_code_agent(proxy_port, session_id).await,
             AgentType::Goose => self.spawn_goose_agent(proxy_port, session_id).await,
+            AgentType::Grok => self.spawn_grok_agent(proxy_port, session_id).await,
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -462,6 +473,83 @@ impl AgentLauncher {
         // Spawn the agent
         AgentHandle::spawn(cmd, config_path).await
     }
+
+    /// Spawn Grok Build CLI agent with synthetic GROK_HOME and proxy configuration.
+    ///
+    /// Grok uses environment variables and CLI flags for LLM API Proxy routing:
+    /// - `GROK_CLI_CHAT_PROXY_BASE_URL`: Proxy base URL (e.g. `http://localhost:PORT/v1`)
+    /// - `--cli-chat-proxy-base-url`: Same override on the `grok agent` parent command
+    /// - `GROK_HOME`: Isolated config/auth/session directory under the per-test working dir
+    ///
+    /// OAuth session tokens are copied from `~/.grok/auth.json` when present so ACP
+    /// `initialize` can default to `cached_token` without interactive login.
+    async fn spawn_grok_agent(&self, proxy_port: u16, session_id: &str) -> Result<AgentHandle> {
+        let proxy_base_url = format!("http://localhost:{}/v1", proxy_port);
+
+        debug!(
+            "Spawning Grok with GROK_CLI_CHAT_PROXY_BASE_URL={}, GROK_HOME under {}",
+            proxy_base_url,
+            self.working_dir.display()
+        );
+
+        let grok_home = self.working_dir.join(".grok");
+        std::fs::create_dir_all(&grok_home)
+            .with_context(|| format!("creating GROK_HOME at {}", grok_home.display()))?;
+
+        let config_path = grok_home.join("config.toml");
+        if !config_path.exists() {
+            std::fs::write(&config_path, GROK_MINIMAL_CONFIG_TOML).with_context(|| {
+                format!(
+                    "writing Grok automation config at {}",
+                    config_path.display()
+                )
+            })?;
+        }
+
+        if let Some(system_home) = ah_core::resolve_real_user_home() {
+            let auth_src = system_home.join(".grok/auth.json");
+            let auth_dst = grok_home.join("auth.json");
+            if auth_src.exists() && !auth_dst.exists() {
+                std::fs::copy(&auth_src, &auth_dst).with_context(|| {
+                    format!(
+                        "copying Grok auth.json from {} to {}",
+                        auth_src.display(),
+                        auth_dst.display()
+                    )
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&auth_dst, std::fs::Permissions::from_mode(0o600))
+                        .with_context(|| {
+                            format!("setting permissions on {}", auth_dst.display())
+                        })?;
+                }
+            }
+        }
+
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::Grok)?);
+
+        // `grok agent` flags must precede the `stdio` subcommand.
+        cmd.arg("agent")
+            .arg("--no-leader")
+            .arg("--always-approve")
+            .arg("--cli-chat-proxy-base-url")
+            .arg(&proxy_base_url)
+            .arg("stdio")
+            .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
+            .env("GROK_HOME", &grok_home)
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
+            .current_dir(&self.working_dir);
+
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let placeholder_config = self.working_dir.join(format!("grok-{}.env", session_id));
+
+        AgentHandle::spawn(cmd, placeholder_config).await
+    }
+
     /// Spawn an agent in resume mode with a session file.
     ///
     /// This method spawns an agent configured to resume from a pre-existing session
@@ -519,6 +607,9 @@ impl AgentLauncher {
             }
             AgentType::Goose => {
                 self.spawn_goose_agent_resume(proxy_port, session_id, session_file_path).await
+            }
+            AgentType::Grok => {
+                anyhow::bail!("Grok resume mode is not yet implemented in test launcher (M10)")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")
@@ -861,6 +952,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ] {
             let _available = launcher.is_agent_available(agent_type);
