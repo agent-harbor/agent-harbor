@@ -619,7 +619,7 @@ ah_project_checkout_from_source() {
   if [[ "${AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT:-0}" == "1" && "$source_root" != "$build_root" ]]; then
     local source_real build_real source_is_mount
     source_real="$(cd "$source_root" && pwd -P)"
-    build_real="$(cd "$build_root" && pwd -P 2>/dev/null || true)"
+    build_real="$(cd "$build_root" 2>/dev/null && pwd -P || true)"
     if [[ -n "$build_real" && "$source_real" == "$build_real" ]]; then
       ah_project_log "using embedded project source already materialized at $build_root"
       if [[ "$require_platform" == "1" && ! -e "$build_root/platform/.git" ]]; then

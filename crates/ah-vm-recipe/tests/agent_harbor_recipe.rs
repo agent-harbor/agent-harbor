@@ -2440,6 +2440,11 @@ AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3
         );
     }
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("cd: ") && !stderr.contains("No such file or directory"),
+        "missing build root probing must not leak a shell cd diagnostic; stderr={stderr:?}"
+    );
     assert!(
         build_root.join("tracked.txt").is_file(),
         "embedded source must be moved into the writable build root"
@@ -3078,6 +3083,17 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS VM base must include git because project recipes clone from the mounted source share before devshell warmup"
     );
     assert!(
+        nix_base.contains("trusted-users = [")
+            && nix_base.contains("\"root\"")
+            && nix_base.contains("\"agent\"")
+            && nix_base.contains("https://agent-harbor.cachix.org")
+            && nix_base
+                .contains("agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=")
+            && nix_base.contains("accept-flake-config = true"),
+        "NixOS VM base must trust the agent user and Agent Harbor Cachix so recipe \
+         devshell warmup substitutes cached dependencies instead of building them from source"
+    );
+    assert!(
         nix_base.contains("package = pkgs.agentfs-daemon;")
             && !nix_base.contains("package = pkgs.agentfs-daemon or ahPackage;"),
         "NixOS VM base must use the split agentfs-daemon package and must not fall back \
@@ -3252,6 +3268,17 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
              AgentFS branches"
         );
     }
+    let linux_vm_bootstrap =
+        fs::read_to_string(repo.join("scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh"))
+            .expect("read Linux VM bootstrap");
+    assert!(
+        linux_vm_bootstrap.contains("ah_linux_vm_ensure_nix_cache_trust")
+            && linux_vm_bootstrap.contains("extra-substituters = $AH_NIX_CACHE_URL")
+            && linux_vm_bootstrap.contains("extra-trusted-public-keys = $AH_NIX_CACHE_KEY")
+            && linux_vm_bootstrap.contains("extra-trusted-users = agent")
+            && linux_vm_bootstrap.contains("systemctl restart nix-daemon.service"),
+        "Linux VM bootstrap must repair stale imported NixOS base images before nix develop warmup"
+    );
 
     let postinstall =
         fs::read_to_string(repo.join("packaging/linux/postinstall.sh")).expect("read postinstall");

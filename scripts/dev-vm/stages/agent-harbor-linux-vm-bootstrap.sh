@@ -18,6 +18,8 @@ fi
 export PATH="/usr/local/bin:$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin:$PATH"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
 
+AH_NIX_CACHE_URL="${AH_NIX_CACHE_URL:-${AH_CACHIX_URL:-https://agent-harbor.cachix.org}}"
+AH_NIX_CACHE_KEY="${AH_NIX_CACHE_KEY:-${AH_CACHIX_KEY:-agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=}}"
 SOURCE_ROOT="${AH_PROJECT_SOURCE_ROOT:-${AH_HOST_SHARE_ROOT:-/mnt/workspaces}}"
 PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
 BASE_FLAVOR="${AH_BASE_FLAVOR:-${AH_FLAVOR:-nixos}}"
@@ -72,6 +74,61 @@ ah_linux_vm_agentfs_systemctl() {
 
   echo "FAIL: agentfs-daemon $label failed after service repair" >&2
   return "$status"
+}
+
+ah_linux_vm_nix_conf_has_cache_trust() {
+  local nix_conf="${1:-/etc/nix/nix.conf}"
+  local text
+
+  text="$(sudo -n cat "$nix_conf" 2>/dev/null)" || return 1
+  [[ "$text" == *"$AH_NIX_CACHE_URL"* ]] || return 1
+  [[ "$text" == *"$AH_NIX_CACHE_KEY"* ]] || return 1
+  grep -Eq "^(extra-)?trusted-users = ([^#]*[[:space:]])?agent([[:space:]]|$)" <<<"$text" || return 1
+}
+
+ah_linux_vm_ensure_nix_cache_trust() {
+  if [[ "$BASE_FLAVOR" != "nixos" ]]; then
+    return 0
+  fi
+  if ! command -v nix >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! ah_project_can_sudo; then
+    echo "WARN: sudo unavailable; cannot repair Nix binary-cache trust for agent" >&2
+    return 0
+  fi
+
+  local nix_conf=/etc/nix/nix.conf
+  if ah_linux_vm_nix_conf_has_cache_trust "$nix_conf"; then
+    return 0
+  fi
+
+  echo ">>> ensuring Nix daemon trusts the Agent Harbor binary cache for agent" >&2
+  local tmp
+  tmp="$(mktemp)"
+  if sudo -n test -r "$nix_conf" 2>/dev/null; then
+    sudo -n cat "$nix_conf" >"$tmp"
+  fi
+  cat >>"$tmp" <<EOF
+
+# Agent Harbor Linux VM bootstrap compatibility repair.
+# Fresh flake-built base images set this through nix.settings; this block
+# keeps already-imported cached base images from ignoring flake cache config.
+extra-substituters = $AH_NIX_CACHE_URL
+extra-trusted-substituters = $AH_NIX_CACHE_URL
+extra-trusted-public-keys = $AH_NIX_CACHE_KEY
+extra-trusted-users = agent
+accept-flake-config = true
+EOF
+
+  sudo -n install -d -m 0755 /etc/nix
+  sudo -n rm -f "$nix_conf"
+  sudo -n install -m 0644 "$tmp" "$nix_conf"
+  rm -f "$tmp"
+
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    sudo -n systemctl restart nix-daemon.service || true
+  fi
 }
 
 ah_linux_vm_install_local_ah_systemd_overrides() {
@@ -300,6 +357,8 @@ if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
   fi
   ah_project_source_nix_profiles "$USER_HOME" || true
   echo "    nix:    $(command -v nix) ($(nix --version 2>&1 | head -1))" >&2
+
+  ah_linux_vm_ensure_nix_cache_trust
 
   if [[ -x "$USER_HOME/.local/bin/setup-nix-substituters" ]]; then
     "$USER_HOME/.local/bin/setup-nix-substituters"

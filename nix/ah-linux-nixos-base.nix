@@ -301,5 +301,18 @@ in
       "nix-command"
       "flakes"
     ];
+    trusted-users = [
+      "root"
+      "agent"
+    ];
+    substituters = [
+      "https://cache.nixos.org"
+      "https://agent-harbor.cachix.org"
+    ];
+    trusted-public-keys = [
+      "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+      "agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
+    ];
+    accept-flake-config = true;
   };
 }
