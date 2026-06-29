@@ -197,26 +197,28 @@
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M1
    :END:
 
    Fully document AntiGravity's on-disk session format to unblock watcher, writer, and time-travel features.
 
 *** Deliverables
-    - [ ] Document per-session file roles under `~/.antigravity/sessions/`.
-    - [ ] Capture example entries covering messages, tool calls, and reasoning chunks.
-    - [ ] Document session ID format and cwd-encoding scheme.
-    - [ ] Document resume/continue flags and tool call correlation IDs for EventFusionBuffer.
+    - [X] Document per-session file roles under `~/.antigravity/sessions/`.
+    - [X] Capture example entries covering messages, tool calls, and reasoning chunks.
+    - [X] Document session ID format and cwd-encoding scheme.
+    - [X] Document resume/continue flags and tool call correlation IDs for EventFusionBuffer.
 
 *** Verification
     - test_name: verify_agy_session_format_documented
       description: Agent spec documents all session files with annotated examples
-      status: pending
+      status: done
 
 ** M5: Core AgentExecutor Implementation
    :PROPERTIES:
-   :status: in_progress
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M2 M3
    :END:
 
@@ -227,7 +229,7 @@
     - [X] Implement `name() -> "antigravity"`, `config_dir() -> .antigravity`, `detect_version()`.
     - [X] Register in `crates/ah-agents/src/lib.rs` and add feature flag.
     - [X] Add match arms across `review.rs`, `start.rs`, `agent_binary.rs`, `loop-driver-poc`.
-    - [ ] Wire full ACP mode launch args and synthetic HOME proxy env variables in `prepare_launch()`.
+    - [X] Wire full ACP mode launch args and synthetic HOME proxy env variables in `prepare_launch()`.
 
 *** Verification
     - test_name: test_antigravity_agent_name
