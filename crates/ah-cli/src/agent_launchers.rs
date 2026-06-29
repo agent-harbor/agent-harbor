@@ -368,6 +368,7 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
             "GROK_MODELS_BASE_URL",
             "AH_GROK_MAX_TURNS",
         ],
+        AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_HOME", "AGY_API_BASE_URL"],
         _ => &[],
     };
 
@@ -1585,6 +1586,12 @@ define_agent_launcher!(
 define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
 
 define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent");
+
+define_agent_launcher!(
+    AntiGravityArgs,
+    AgentSoftware::AntiGravity,
+    "Launch AntiGravity CLI agent"
+);
 
 #[cfg(test)]
 mod tests {

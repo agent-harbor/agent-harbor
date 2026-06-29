@@ -319,9 +319,7 @@ impl CredentialAcquirer for AntiGravityAgent {
 
     async fn read_system_credentials(&self) -> AgentResult<serde_json::Value> {
         let auth_path = Self::antigravity_auth_path().ok_or_else(|| {
-            AgentError::CredentialCopyFailed(
-                "Could not resolve AntiGravity auth.json".to_string(),
-            )
+            AgentError::CredentialCopyFailed("Could not resolve AntiGravity auth.json".to_string())
         })?;
         let content = tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
             AgentError::CredentialCopyFailed(format!(

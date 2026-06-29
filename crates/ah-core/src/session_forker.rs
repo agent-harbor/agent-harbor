@@ -429,7 +429,7 @@ impl AgentLaunchConfig {
                         args.push("--session".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
-                    AgentType::OpenCode => {
+                    AgentType::OpenCode | AgentType::AntiGravity => {
                         args.push("--resume".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
@@ -991,6 +991,11 @@ impl SessionForker {
                     .join("chats")
                     .join(format!("{session_id}.jsonl"))
             }
+            AgentType::AntiGravity => base
+                .join(".antigravity")
+                .join("sessions")
+                .join("forked")
+                .join("transcript.jsonl"),
             AgentType::MockAgent => {
                 // Mock agent for testing
                 base.join(".mock-agent").join("sessions").join("forked.jsonl")

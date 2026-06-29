@@ -130,6 +130,7 @@ pub enum SessionFileAgent {
     Grok,
     Gemini,
     Qwen,
+    AntiGravity,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -897,6 +898,9 @@ async fn create_watcher(
             SessionFileAgent::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::AntiGravity => {
+                bail!("AntiGravity session watcher is implemented in M8");
+            }
         };
         return Ok((watcher, agent));
     }
@@ -1063,9 +1067,57 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         // Qwen names its session file `<sessionId>.jsonl` (a UUID); accept any
         // `.jsonl` under a qwen chats dir. See QwenSessionWriter STEP-0 notes.
         SessionFileAgent::Qwen => extension == "jsonl",
+        SessionFileAgent::AntiGravity => file_name == "transcript.jsonl",
     }
 }
 
+struct UnimplementedAntiGravitySessionWriter;
+
+impl AgentSessionWriter for UnimplementedAntiGravitySessionWriter {
+    fn agent_type(&self) -> AgentType {
+        AgentType::AntiGravity
+    }
+
+    fn generate_session_file(
+        &self,
+        _timeline: &ObservedEventTimeline,
+        _up_to_event_index: usize,
+        _session_metadata: &SessionMetadata,
+    ) -> AhCoreResult<SessionFileContent> {
+        Err(AhCoreError::generic(
+            "AntiGravity session writer is not yet implemented",
+        ))
+    }
+
+    fn trim_session_file(
+        &self,
+        _original_path: &Path,
+        _up_to_event_index: usize,
+        _timeline: &ObservedEventTimeline,
+    ) -> AhCoreResult<SessionFileContent> {
+        Err(AhCoreError::generic(
+            "AntiGravity session writer is not yet implemented",
+        ))
+    }
+
+    fn inject_message(
+        &self,
+        _session_content: &mut SessionFileContent,
+        _message: &str,
+    ) -> AhCoreResult<()> {
+        Err(AhCoreError::generic(
+            "AntiGravity session writer is not yet implemented",
+        ))
+    }
+
+    fn file_extension(&self) -> &'static str {
+        "jsonl"
+    }
+
+    fn storage_pattern(&self, project_path: &Path) -> PathBuf {
+        project_path.join(".antigravity").join("sessions")
+    }
+}
 fn writer_for_agent(
     agent: SessionFileAgent,
     target_version: Option<&str>,
@@ -1082,6 +1134,7 @@ fn writer_for_agent(
         SessionFileAgent::Grok => Box::new(GrokSessionWriter::new()),
         SessionFileAgent::Gemini => Box::new(GeminiSessionWriter::new()),
         SessionFileAgent::Qwen => Box::new(QwenSessionWriter::new()),
+        SessionFileAgent::AntiGravity => Box::new(UnimplementedAntiGravitySessionWriter),
     }
 }
 
@@ -1422,8 +1475,9 @@ impl SessionFileAgent {
             "grok" => Ok(Self::Grok),
             "gemini" => Ok(Self::Gemini),
             "qwen" => Ok(Self::Qwen),
+            "antigravity" | "agy" => Ok(Self::AntiGravity),
             _ => bail!(
-                "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, gemini, or qwen"
+                "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, gemini, qwen, or antigravity"
             ),
         }
     }
@@ -1437,6 +1491,7 @@ impl SessionFileAgent {
             SessionFileAgent::Grok => "grok",
             SessionFileAgent::Gemini => "gemini",
             SessionFileAgent::Qwen => "qwen",
+            SessionFileAgent::AntiGravity => "antigravity",
         }
     }
 
@@ -1449,6 +1504,7 @@ impl SessionFileAgent {
             SessionFileAgent::Grok => "jsonl",
             SessionFileAgent::Gemini => "jsonl",
             SessionFileAgent::Qwen => "jsonl",
+            SessionFileAgent::AntiGravity => "jsonl",
         }
     }
 
@@ -1461,6 +1517,7 @@ impl SessionFileAgent {
             SessionFileAgent::Grok => AgentType::Grok,
             SessionFileAgent::Gemini => AgentType::Gemini,
             SessionFileAgent::Qwen => AgentType::Qwen,
+            SessionFileAgent::AntiGravity => AgentType::AntiGravity,
         }
     }
 
@@ -1473,6 +1530,7 @@ impl SessionFileAgent {
             AgentType::Grok => Some(SessionFileAgent::Grok),
             AgentType::Gemini => Some(SessionFileAgent::Gemini),
             AgentType::Qwen => Some(SessionFileAgent::Qwen),
+            AgentType::AntiGravity => Some(SessionFileAgent::AntiGravity),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }

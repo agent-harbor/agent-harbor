@@ -248,6 +248,7 @@ async fn run() -> Result<()> {
         | Some(Commands::Cursor(_))
         | Some(Commands::OpencodeAgent(_))
         | Some(Commands::QwenAgent(_))
+        | Some(Commands::AgyAgent(_))
         | Some(Commands::Code(_))
         | Some(Commands::Implement(_)) => true,
         _ => false,
@@ -746,6 +747,7 @@ async fn run() -> Result<()> {
         Some(Commands::Cursor(args)) => args.run().await,
         Some(Commands::OpencodeAgent(args)) => args.run().await,
         Some(Commands::QwenAgent(args)) => args.run().await,
+        Some(Commands::AgyAgent(args)) => args.run().await,
 
         // Workflow commands
         Some(Commands::Code(args)) => args.run().await,

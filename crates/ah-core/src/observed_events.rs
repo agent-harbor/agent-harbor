@@ -565,6 +565,8 @@ pub enum AgentType {
     Gemini,
     /// Alibaba's Qwen Code agent (a Gemini CLI fork)
     Qwen,
+    /// Google AntiGravity CLI agent
+    AntiGravity,
     /// Mock agent for testing purposes
     MockAgent,
     /// Unknown or custom agent type
@@ -582,6 +584,7 @@ impl AgentType {
             AgentType::Grok => "Grok Build",
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
+            AgentType::AntiGravity => "AntiGravity",
             AgentType::MockAgent => "Mock Agent",
             AgentType::Unknown(name) => name,
         }
