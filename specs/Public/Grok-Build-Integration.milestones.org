@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 — implement full AgentExecutor in crates/ah-agents/src/grok.rs
+  :next_steps: M6 — wire ah agent start and ah grok direct launcher
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M5
+  :current_milestone: M6
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -262,36 +262,40 @@
 
 ** M5: Core AgentExecutor Implementation
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M2 M3
    :END:
 
    Implement the =AgentExecutor= trait for Grok Build CLI in =ah-agents=.
 
 *** Deliverables
-    - [ ] Create =crates/ah-agents/src/grok.rs= with full =AgentExecutor= implementation
-    - [ ] Implement =name()= → ="grok"=, =detect_version()=, =config_dir()= → =.grok=
-    - [ ] Implement =prepare_launch()= mapping AH output options to =--single=, =--output-format=, model flags
-    - [ ] Wire ACP mode launch args (=grok agent stdio=) when =acp_mode= requested
-    - [ ] Set =HOME=, =current_dir=, API proxy env vars in launch config
-    - [ ] Add =grok-build= feature flag to =crates/ah-agents/Cargo.toml=
-    - [ ] Register in =crates/ah-agents/src/lib.rs= (=agent_by_name=, =available_agents=, constructor)
-    - [ ] Add =AgentSoftware::Grok= to =crates/ah-domain-types/src/agent.rs= with *all* helper match arms: =has_direct_launcher()=, =supports_acp()=, =supports_resume()=, =proxy_agent_type()= → ="grok"=, =display_name()=, =from_str_flexible("grok"\|"grok-build")=, =acp_binary_name()= / =acp_args()= → =["agent","stdio"]=, =all()=
-    - [ ] Wire =grok-build= default feature in workspace =Cargo.toml= / =ah-cli= as appropriate
-    - [ ] Implement =CredentialAcquirer= trait stub or full impl (completed in M18 if OAuth acquisition deferred)
+    - [X] Create =crates/ah-agents/src/grok.rs= with full =AgentExecutor= implementation
+    - [X] Implement =name()= → ="grok"=, =detect_version()=, =config_dir()= → =.grok=
+    - [X] Implement =prepare_launch()= mapping AH output options to headless =-p=, =--output-format=, model flags
+    - [X] Wire ACP mode launch args (=grok agent stdio=) when =acp_mode= requested
+    - [X] Set =HOME=, =current_dir=, API proxy env vars in launch config
+    - [X] Add =grok-build= feature flag to =crates/ah-agents/Cargo.toml=
+    - [X] Register in =crates/ah-agents/src/lib.rs= (=agent_by_name=, =available_agents=, constructor)
+    - [X] Add =AgentSoftware::Grok= to =crates/ah-domain-types/src/agent.rs= with *all* helper match arms: =has_direct_launcher()=, =supports_acp()=, =supports_resume()=, =proxy_agent_type()= → ="grok"=, =display_name()=, =from_str_flexible("grok"\|"grok-build")=, =acp_binary_name()= / =acp_args()= → =["agent","stdio"]=, =all()=
+    - [X] Wire =grok-build= default feature in =crates/ah-agents/Cargo.toml= default features
+    - [X] Implement =CredentialAcquirer= trait stub (import/extract only; interactive OAuth deferred to M18)
 
 *** Verification
     - test_name: test_grok_parse_version
       description: Version parsing handles `grok --version` output format
-      status: pending
+      status: done
+      file: crates/ah-agents/src/grok.rs
 
     - test_name: test_grok_agent_name
       description: name() returns "grok"
-      status: pending
+      status: done
+      file: crates/ah-agents/src/grok.rs
 
     - test_name: test_grok_prepare_launch_headless
-      description: prepare_launch maps --non-interactive to --single with correct output-format
-      status: pending
+      description: prepare_launch maps non-interactive mode to headless =-p= with correct output-format
+      status: done
+      file: crates/ah-agents/src/grok.rs
 
 ** M6: CLI Integration and Direct Launcher
    :PROPERTIES:

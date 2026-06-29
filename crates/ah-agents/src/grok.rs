@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Grok Build CLI agent implementation (minimal M2 adapter).
+//! Grok Build CLI agent implementation.
 //!
 //! Grok Build is xAI's terminal coding agent with TUI, headless single-turn mode,
 //! and ACP over stdio via `grok agent stdio`.
@@ -15,6 +15,7 @@
 //! Agent Harbor maps `AgentLaunchConfig::home_dir` to the parent directory and
 //! places Grok state in `home_dir/.grok/`, setting `GROK_HOME` accordingly.
 
+use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
@@ -470,6 +471,58 @@ impl AgentExecutor for GrokAgent {
     }
 }
 
+/// Credential acquisition for Grok Build CLI.
+///
+/// Interactive OAuth/device login flows are deferred to M18. This stub supports
+/// credential extraction/import from existing `~/.grok/auth.json` payloads.
+#[async_trait::async_trait]
+impl CredentialAcquirer for GrokAgent {
+    fn agent_kind(&self) -> &'static str {
+        "grok"
+    }
+
+    async fn launch_for_login(&self, _home_dir: &Path) -> AgentResult<Child> {
+        Err(AgentError::ConfigurationError(
+            "Grok interactive credential acquisition is deferred to M18; use \
+             `ah credentials import grok` with an existing ~/.grok/auth.json"
+                .to_string(),
+        ))
+    }
+
+    async fn extract_credentials(&self, home_dir: &Path) -> AgentResult<serde_json::Value> {
+        let auth_path = home_dir.join(".grok/auth.json");
+        let content = tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to read Grok auth.json at {:?}: {e}",
+                auth_path
+            ))
+        })?;
+
+        serde_json::from_str(&content).map_err(|e| {
+            AgentError::CredentialCopyFailed(format!("Failed to parse Grok auth.json: {e}"))
+        })
+    }
+
+    async fn read_system_credentials(&self) -> AgentResult<serde_json::Value> {
+        let auth_path = Self::grok_auth_path().ok_or_else(|| {
+            AgentError::CredentialCopyFailed(
+                "Could not resolve Grok auth.json from GROK_HOME or user home".to_string(),
+            )
+        })?;
+
+        let content = tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to read Grok auth.json at {:?}: {e}",
+                auth_path
+            ))
+        })?;
+
+        serde_json::from_str(&content).map_err(|e| {
+            AgentError::CredentialCopyFailed(format!("Failed to parse Grok auth.json: {e}"))
+        })
+    }
+}
+
 #[cfg(all(test, feature = "grok-build"))]
 mod tests {
     use super::*;
@@ -715,7 +768,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_grok_prepare_launch_noninteractive() {
+    async fn test_grok_prepare_launch_headless() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
         let agent = GrokAgent::new();
@@ -743,10 +796,19 @@ mod tests {
         let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
         assert!(config_content.contains("permission_mode = \"always-approve\""));
         assert!(config_content.contains("project_picker_disabled = true"));
+    }
 
+    /// Optional live integration: requires `grok` on PATH and seeded auth in the user home.
+    #[tokio::test]
+    #[ignore = "live grok binary integration; run manually when grok is installed"]
+    async fn test_grok_prepare_launch_headless_live() {
         if which::which("grok").is_err() {
             return;
         }
+
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
 
         seed_grok_home(home.path(), true).await.unwrap();
         let auth_path = home.path().join(".grok/auth.json");
@@ -761,9 +823,9 @@ mod tests {
             .spawn()
             .expect("spawn grok");
 
-        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(120), child.wait())
             .await
-            .expect("grok should finish within 30s")
+            .expect("grok should finish within 120s")
             .expect("wait for grok");
         assert!(
             status.success(),

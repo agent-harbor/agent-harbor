@@ -2212,6 +2212,7 @@ impl AgentStartArgs {
             AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
             AgentSoftware::Qwen => Box::new(ah_agents::qwen()),
             AgentSoftware::Goose => Box::new(ah_agents::goose()),
+            AgentSoftware::Grok => Box::new(ah_agents::grok()),
         };
 
         // Check if we need to run an ACP agent with task manager socket forwarding.

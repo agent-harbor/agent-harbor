@@ -453,6 +453,9 @@ mod tests {
 
         #[cfg(feature = "goose")]
         assert!(agents.contains(&"goose"));
+
+        #[cfg(feature = "grok-build")]
+        assert!(agents.contains(&"grok"));
     }
 
     /// Verifies claude() returns agent with correct name.
@@ -604,5 +607,22 @@ mod tests {
         let agent = agent_by_name("amp");
         assert!(agent.is_some());
         assert_eq!(agent.unwrap().name(), "amp");
+    }
+
+    /// Verifies grok() returns agent with correct name.
+    #[cfg(feature = "grok-build")]
+    #[test]
+    fn test_grok_constructor() {
+        let agent = grok();
+        assert_eq!(agent.name(), "grok");
+    }
+
+    /// Verifies agent_by_name("grok") returns Grok agent.
+    #[cfg(feature = "grok-build")]
+    #[test]
+    fn test_agent_by_name_grok() {
+        let agent = agent_by_name("grok");
+        assert!(agent.is_some());
+        assert_eq!(agent.unwrap().name(), "grok");
     }
 }
