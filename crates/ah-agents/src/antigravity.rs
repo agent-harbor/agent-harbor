@@ -176,7 +176,20 @@ impl AgentExecutor for AntiGravityAgent {
         let agy_home = Self::antigravity_home(&config);
         let non_interactive = config.output_config.non_interactive || !config.interactive;
 
-        let mut cmd = Command::new(&self.binary_path);
+        let mut cmd = if let Some(acp_cmd) = &config.acp_stdio_command {
+            let mut c = Command::new(&acp_cmd.binary);
+            for arg in &acp_cmd.args {
+                c.arg(arg);
+            }
+            c
+        } else if let Some(acp_bin) = &config.acp_binary {
+            let mut c = Command::new(acp_bin);
+            c.arg("acp");
+            c
+        } else {
+            Command::new(&self.binary_path)
+        };
+
         cmd.env("HOME", &config.home_dir);
         cmd.env("USERPROFILE", &config.home_dir);
         cmd.env("ANTIGRAVITY_HOME", &agy_home);
@@ -196,7 +209,11 @@ impl AgentExecutor for AntiGravityAgent {
             cmd.env(key, value);
         }
 
-        if non_interactive {
+        if config.acp_stdio_command.is_some() || config.acp_binary.is_some() {
+            cmd.stdin(Stdio::piped());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
+        } else if non_interactive {
             let prompt = config.prompt.clone().unwrap_or_default();
             if !prompt.trim().is_empty() {
                 cmd.arg("-p").arg(prompt);

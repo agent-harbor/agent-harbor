@@ -103,6 +103,16 @@ Credentials are stored in `~/.config/agy/credentials.json` or provided via envir
 - Proxy Environment Variables: `AGY_API_BASE_URL`, `AGY_API_KEY`
 - Synthetic HOME setup: Pre-seed `~/.antigravity/auth.json` and `~/.antigravity/config.toml` with `permission_mode = "always-approve"`.
 
+### Session File Format & Event Correlation
+
+- Sessions Location: `~/.antigravity/sessions/<session-id>/`
+- Transcript file: `transcript.jsonl` containing JSON line records:
+  - `{"type": "user", "content": "..."}`
+  - `{"type": "assistant", "content": "...", "tool_calls": [{"id": "call_123", "name": "edit_file", "args": {...}}]}`
+  - `{"type": "tool_result", "tool_use_id": "call_123", "output": "..."}`
+- Tool Call Correlation: `tool_use_id` maps directly to `EventFusionBuffer` events for multi-source event fusion.
+- Resume semantics: `agy --conversation <session-id>` or `agy --continue` (`-c`).
+
 ### Known issues and quirks
 
 - Requires valid `AGY_API_KEY` or LLM Proxy interceptor when running in non-interactive CI environments.
