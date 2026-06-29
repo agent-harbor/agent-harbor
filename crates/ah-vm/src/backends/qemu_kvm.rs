@@ -700,10 +700,10 @@ impl QemuKvmOrchestrator {
             // Root disk (virtio for best performance).
             "-drive".to_owned(),
             format!("file={},format=qcow2,if=virtio", disk_path.display()),
-            // User-mode networking with SSH port forwarding.
-            // Maps host port `ssh_port` to guest port 22.
+            // User-mode networking with loopback-only SSH port forwarding.
+            // Maps host 127.0.0.1:`ssh_port` to guest port 22.
             "-netdev".to_owned(),
-            format!("user,id=net0,hostfwd=tcp::{ssh_port}-:22"),
+            format!("user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"),
             "-device".to_owned(),
             "virtio-net-pci,netdev=net0".to_owned(),
             // QEMU monitor socket for sending commands (e.g., graceful shutdown).
@@ -3285,6 +3285,44 @@ esac
         assert!(
             virtfs.contains("readonly=on"),
             "read-only recipe shares must be enforced by QEMU: {virtfs}"
+        );
+    }
+
+    #[test]
+    fn test_qemu_build_args_bind_ssh_forward_to_loopback() {
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().to_path_buf(),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let config = QemuVmConfig {
+            id: "vm-loopback-ssh".to_owned(),
+            name: "vm-loopback-ssh".to_owned(),
+            base_image: "/images/base.qcow2".to_owned(),
+            cpus: 2,
+            memory_mb: 2048,
+            disk_gb: 20,
+            ssh_port: Some(2222),
+            ssh_user: "ah".to_owned(),
+            has_cloud_init: true,
+            arch: "x86_64".to_owned(),
+            mounts: Vec::new(),
+        };
+
+        let args = orch.build_qemu_args(&config, 2222);
+        let netdev = args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "-netdev").then(|| pair[1].as_str()))
+            .expect("QEMU args should include -netdev for SSH forwarding");
+
+        assert!(
+            netdev.contains("hostfwd=tcp:127.0.0.1:2222-:22"),
+            "QEMU SSH forwarding must bind to host loopback only: {netdev}"
+        );
+        assert!(
+            !netdev.contains("hostfwd=tcp::2222-:22"),
+            "QEMU SSH forwarding must not bind on all host interfaces: {netdev}"
         );
     }
 

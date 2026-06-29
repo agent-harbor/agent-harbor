@@ -622,7 +622,7 @@ fn test_image_boots_and_ah_works() {
             "-drive",
             &format!("file={},format=qcow2,if=virtio", overlay_path.display()),
             "-netdev",
-            &format!("user,id=net0,hostfwd=tcp::{ssh_port}-:22"),
+            &format!("user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"),
             "-device",
             "virtio-net,netdev=net0",
             "-nographic",
