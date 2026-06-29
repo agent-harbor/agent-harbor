@@ -104,6 +104,57 @@ impl GrokAgent {
         Self::config_env(config, key).or_else(|| Self::process_env(key))
     }
 
+    /// Resolve the Grok state directory used for credential discovery.
+    ///
+    /// Honors `GROK_HOME` when set; otherwise falls back to `~/.grok` under the
+    /// real user home (via [`ah_core::resolve_real_user_home`]).
+    fn grok_auth_home() -> Option<PathBuf> {
+        if let Some(grok_home) = Self::process_env("GROK_HOME") {
+            return Some(PathBuf::from(grok_home));
+        }
+
+        ah_core::resolve_real_user_home().map(|home| home.join(".grok"))
+    }
+
+    fn grok_auth_path() -> Option<PathBuf> {
+        Self::grok_auth_home().map(|home| home.join("auth.json"))
+    }
+
+    /// Extract a bearer/API credential from Grok `auth.json` content.
+    ///
+    /// Grok stores provider-scoped OAuth/OIDC entries under keys such as
+    /// `https://auth.x.ai::<client-id>`. Each entry may expose the active access
+    /// token as `key`, `access_token`, or `api_key`.
+    fn extract_token_from_auth(auth_json: &str) -> AgentResult<Option<String>> {
+        let json: serde_json::Value = serde_json::from_str(auth_json).map_err(|e| {
+            AgentError::CredentialCopyFailed(format!("Failed to parse Grok auth.json: {e}"))
+        })?;
+
+        for field in ["api_key", "access_token", "key"] {
+            if let Some(token) = json.get(field).and_then(|v| v.as_str()) {
+                if !token.trim().is_empty() {
+                    return Ok(Some(token.to_string()));
+                }
+            }
+        }
+
+        let Some(entries) = json.as_object() else {
+            return Ok(None);
+        };
+
+        for entry in entries.values() {
+            for field in ["api_key", "key", "access_token"] {
+                if let Some(token) = entry.get(field).and_then(|v| v.as_str()) {
+                    if !token.trim().is_empty() {
+                        return Ok(Some(token.to_string()));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
     fn proxy_base_url(config: &AgentLaunchConfig) -> Option<String> {
         config
             .api_server
@@ -343,8 +394,30 @@ impl AgentExecutor for GrokAgent {
 
     async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
         if let Some(api_key) = Self::process_env("XAI_API_KEY") {
+            debug!("Found Grok API key in XAI_API_KEY environment variable");
             return Ok(Some(api_key));
         }
+
+        if let Some(auth_path) = Self::grok_auth_path() {
+            match tokio::fs::read_to_string(&auth_path).await {
+                Ok(content) => match Self::extract_token_from_auth(&content) {
+                    Ok(Some(token)) => {
+                        debug!("Found Grok credential in {:?}", auth_path);
+                        return Ok(Some(token));
+                    }
+                    Ok(None) => {
+                        debug!("No credential token fields found in {:?}", auth_path);
+                    }
+                    Err(e) => {
+                        debug!("Failed to parse Grok auth.json at {:?}: {e}", auth_path);
+                    }
+                },
+                Err(e) => {
+                    debug!("Grok auth.json not readable at {:?}: {e}", auth_path);
+                }
+            }
+        }
+
         Ok(None)
     }
 
@@ -500,6 +573,145 @@ mod tests {
             agent.config_dir(&home),
             PathBuf::from("/tmp/session-home/.grok")
         );
+    }
+
+    #[test]
+    fn test_grok_credential_paths() {
+        let agent = GrokAgent::new();
+        let paths = agent.credential_paths();
+
+        assert!(paths.contains(&PathBuf::from(".grok/auth.json")));
+        assert!(paths.contains(&PathBuf::from(".grok/config.toml")));
+        assert_eq!(paths.len(), 2);
+    }
+
+    #[test]
+    fn test_grok_extract_token_from_oauth_entry() {
+        let auth_json = include_str!("../tests/fixtures/grok/auth.json");
+        let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
+        assert_eq!(token.as_deref(), Some("grok-oauth-access-token-fixture"));
+    }
+
+    #[test]
+    fn test_grok_extract_token_from_api_key_entry() {
+        let auth_json = r#"{"api_key": "xai-fixture-api-key"}"#;
+        let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
+        assert_eq!(token.as_deref(), Some("xai-fixture-api-key"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_get_user_api_key_from_env() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let temp_home = TempDir::new().unwrap();
+        let _home_guard = crate::test_support::HomeGuard::new(temp_home.path());
+        let _grok_home_guard = EnvVarGuard::remove("GROK_HOME");
+        let _api_key_guard = EnvVarGuard::set("XAI_API_KEY", "xai-env-fixture-key");
+
+        let result = agent.get_user_api_key().await.unwrap();
+        assert_eq!(result.as_deref(), Some("xai-env-fixture-key"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_get_user_api_key_from_auth_json() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let temp_home = TempDir::new().unwrap();
+        let grok_home = temp_home.path().join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.unwrap();
+        tokio::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grok/auth.json"),
+            grok_home.join("auth.json"),
+        )
+        .await
+        .unwrap();
+
+        let _home_guard = crate::test_support::HomeGuard::new(temp_home.path());
+        let _grok_home_guard = EnvVarGuard::remove("GROK_HOME");
+        let _api_key_guard = EnvVarGuard::remove("XAI_API_KEY");
+
+        let result = agent.get_user_api_key().await.unwrap();
+        assert_eq!(result.as_deref(), Some("grok-oauth-access-token-fixture"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_get_user_api_key_env_takes_precedence() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let temp_home = TempDir::new().unwrap();
+        let grok_home = temp_home.path().join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.unwrap();
+        tokio::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grok/auth.json"),
+            grok_home.join("auth.json"),
+        )
+        .await
+        .unwrap();
+
+        let _home_guard = crate::test_support::HomeGuard::new(temp_home.path());
+        let _grok_home_guard = EnvVarGuard::remove("GROK_HOME");
+        let _api_key_guard = EnvVarGuard::set("XAI_API_KEY", "xai-env-priority-key");
+
+        let result = agent.get_user_api_key().await.unwrap();
+        assert_eq!(result.as_deref(), Some("xai-env-priority-key"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_get_user_api_key_respects_grok_home() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let temp_home = TempDir::new().unwrap();
+        let grok_home = temp_home.path().join("custom-grok-home");
+        tokio::fs::create_dir_all(&grok_home).await.unwrap();
+        tokio::fs::write(
+            grok_home.join("auth.json"),
+            r#"{"access_token": "grok-home-override-token"}"#,
+        )
+        .await
+        .unwrap();
+
+        let _home_guard = crate::test_support::HomeGuard::new(temp_home.path().join("unused-home"));
+        let _grok_home_guard = EnvVarGuard::set("GROK_HOME", grok_home.to_str().unwrap());
+        let _api_key_guard = EnvVarGuard::remove("XAI_API_KEY");
+
+        let result = agent.get_user_api_key().await.unwrap();
+        assert_eq!(result.as_deref(), Some("grok-home-override-token"));
+    }
+
+    #[tokio::test]
+    async fn test_grok_export_import_session_round_trip() {
+        let agent = GrokAgent::new();
+        let home = TempDir::new().unwrap();
+        let grok_home = home.path().join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.unwrap();
+        tokio::fs::write(grok_home.join("config.toml"), MINIMAL_CONFIG_TOML)
+            .await
+            .unwrap();
+        let session_dir = grok_home.join("sessions").join("fixture-session");
+        tokio::fs::create_dir_all(&session_dir).await.unwrap();
+        tokio::fs::write(session_dir.join("summary.json"), r#"{"title":"fixture"}"#)
+            .await
+            .unwrap();
+
+        let archive = agent.export_session(home.path()).await.unwrap();
+        assert!(archive.exists());
+
+        let import_home = TempDir::new().unwrap();
+        agent.import_session(&archive, import_home.path()).await.unwrap();
+
+        let imported_config = import_home.path().join(".grok/config.toml");
+        let imported_session =
+            import_home.path().join(".grok/sessions/fixture-session/summary.json");
+        assert!(imported_config.exists());
+        assert!(imported_session.exists());
     }
 
     #[tokio::test]
