@@ -16,8 +16,9 @@ use ah_agents::{
     ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, OpenCodeSessionWriter,
 };
 use ah_core::{
-    AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
-    ObservedEventTimeline, SessionFileContent, SessionMetadata, ToolResult,
+    AgentSessionWriter, AgentType, Error as AhCoreError, FileModificationType, ObservedEvent,
+    ObservedEventKind, ObservedEventTimeline, Result as AhCoreResult, SessionFileContent,
+    SessionMetadata, ToolResult,
 };
 use ah_recorder::{AhrEvent, AhrReader, Record};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
@@ -120,6 +121,7 @@ pub enum SessionFileAgent {
     Codex,
     Goose,
     Opencode,
+    Grok,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -751,6 +753,12 @@ async fn create_watcher(
             SessionFileAgent::Codex => Box::new(CodexSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Opencode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Grok => {
+                bail!(
+                    "Grok Build session file watcher is not yet implemented (M8); \
+                     use --agent grok only for format conversion scaffolding"
+                );
+            }
         };
         return Ok((watcher, agent));
     }
@@ -912,6 +920,56 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         SessionFileAgent::Opencode => {
             file_name == "opencode-stable.db" || extension == "json" || extension == "db"
         }
+        SessionFileAgent::Grok => file_name == "chat_history.jsonl",
+    }
+}
+
+/// Placeholder until M10 implements the Grok session writer.
+struct UnimplementedGrokSessionWriter;
+
+impl AgentSessionWriter for UnimplementedGrokSessionWriter {
+    fn agent_type(&self) -> AgentType {
+        AgentType::Grok
+    }
+
+    fn generate_session_file(
+        &self,
+        _timeline: &ObservedEventTimeline,
+        _up_to_event_index: usize,
+        _session_metadata: &SessionMetadata,
+    ) -> AhCoreResult<SessionFileContent> {
+        Err(AhCoreError::generic(
+            "Grok Build session writer is not yet implemented (M10)",
+        ))
+    }
+
+    fn trim_session_file(
+        &self,
+        _original_path: &Path,
+        _up_to_event_index: usize,
+        _timeline: &ObservedEventTimeline,
+    ) -> AhCoreResult<SessionFileContent> {
+        Err(AhCoreError::generic(
+            "Grok Build session writer is not yet implemented (M10)",
+        ))
+    }
+
+    fn inject_message(
+        &self,
+        _session_content: &mut SessionFileContent,
+        _message: &str,
+    ) -> AhCoreResult<()> {
+        Err(AhCoreError::generic(
+            "Grok Build session writer is not yet implemented (M10)",
+        ))
+    }
+
+    fn file_extension(&self) -> &'static str {
+        "jsonl"
+    }
+
+    fn storage_pattern(&self, project_path: &Path) -> PathBuf {
+        project_path.join(".grok").join("sessions")
     }
 }
 
@@ -928,6 +986,7 @@ fn writer_for_agent(
         )),
         SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
         SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
+        SessionFileAgent::Grok => Box::new(UnimplementedGrokSessionWriter),
     }
 }
 
@@ -1265,8 +1324,9 @@ impl SessionFileAgent {
             "codex" => Ok(Self::Codex),
             "goose" => Ok(Self::Goose),
             "opencode" => Ok(Self::Opencode),
+            "grok" => Ok(Self::Grok),
             _ => bail!(
-                "unsupported session export format `{format}`; expected claude-code, codex, opencode, or goose"
+                "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, or grok"
             ),
         }
     }
@@ -1277,6 +1337,7 @@ impl SessionFileAgent {
             SessionFileAgent::Codex => "codex",
             SessionFileAgent::Goose => "goose",
             SessionFileAgent::Opencode => "opencode",
+            SessionFileAgent::Grok => "grok",
         }
     }
 
@@ -1286,6 +1347,7 @@ impl SessionFileAgent {
             SessionFileAgent::Codex => "rollout.jsonl",
             SessionFileAgent::Goose => "jsonl",
             SessionFileAgent::Opencode => "json",
+            SessionFileAgent::Grok => "jsonl",
         }
     }
 
@@ -1295,6 +1357,7 @@ impl SessionFileAgent {
             SessionFileAgent::Codex => AgentType::Codex,
             SessionFileAgent::Goose => AgentType::Goose,
             SessionFileAgent::Opencode => AgentType::OpenCode,
+            SessionFileAgent::Grok => AgentType::Grok,
         }
     }
 
@@ -1304,6 +1367,7 @@ impl SessionFileAgent {
             AgentType::Codex => Some(SessionFileAgent::Codex),
             AgentType::Goose => Some(SessionFileAgent::Goose),
             AgentType::OpenCode => Some(SessionFileAgent::Opencode),
+            AgentType::Grok => Some(SessionFileAgent::Grok),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }

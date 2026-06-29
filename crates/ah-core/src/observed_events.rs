@@ -559,6 +559,8 @@ pub enum AgentType {
     Goose,
     /// OpenCode agent
     OpenCode,
+    /// xAI Grok Build CLI agent
+    Grok,
     /// Mock agent for testing purposes
     MockAgent,
     /// Unknown or custom agent type
@@ -573,6 +575,7 @@ impl AgentType {
             AgentType::Codex => "Codex",
             AgentType::Goose => "Goose",
             AgentType::OpenCode => "OpenCode",
+            AgentType::Grok => "Grok Build",
             AgentType::MockAgent => "Mock Agent",
             AgentType::Unknown(name) => name,
         }
@@ -1182,6 +1185,7 @@ mod tests {
         assert_eq!(AgentType::Codex.display_name(), "Codex");
         assert_eq!(AgentType::Goose.display_name(), "Goose");
         assert_eq!(AgentType::OpenCode.display_name(), "OpenCode");
+        assert_eq!(AgentType::Grok.display_name(), "Grok Build");
         assert_eq!(AgentType::MockAgent.display_name(), "Mock Agent");
         assert_eq!(
             AgentType::Unknown("custom-agent".to_string()).display_name(),
@@ -1205,6 +1209,7 @@ mod tests {
             AgentType::Codex,
             AgentType::Goose,
             AgentType::OpenCode,
+            AgentType::Grok,
             AgentType::MockAgent,
             AgentType::Unknown("custom".to_string()),
         ];

@@ -175,7 +175,7 @@ impl AgentLaunchConfig {
                         args.push("--session".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
-                    AgentType::OpenCode => {
+                    AgentType::OpenCode | AgentType::Grok => {
                         args.push("--resume".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
@@ -588,6 +588,9 @@ impl SessionForker {
                     .join("opencode")
                     .join("sessions")
                     .join("forked.json")
+            }
+            AgentType::Grok => {
+                base.join(".grok").join("sessions").join("forked").join("chat_history.jsonl")
             }
             AgentType::MockAgent => {
                 // Mock agent for testing

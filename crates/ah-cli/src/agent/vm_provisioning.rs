@@ -290,6 +290,7 @@ impl AgentStartArgs {
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: None,

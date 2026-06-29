@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M6 — wire ah agent start and ah grok direct launcher
+  :next_steps: M7 — ACP test infrastructure (AgentType::Grok, handshake E2E)
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M6
+  :current_milestone: M7
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -299,7 +299,8 @@
 
 ** M6: CLI Integration and Direct Launcher
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M5
    :END:
 
@@ -307,27 +308,28 @@
    sandbox, recording, MCP, and secret-shielding flag parity.
 
 *** Deliverables
-    - [ ] Add =AgentSoftware::Grok= to =ah-cli/src/agent/start.rs= (8 integration points)
-    - [ ] Add =--grok-model= flag and output-format mapping
-    - [ ] Add =GrokArgs= and =define_agent_launcher!(GrokArgs, …)= in =agent_launchers.rs=
-    - [ ] Add =ah grok= subcommand to =ah-cli/src/lib.rs= Clap command tree
-    - [ ] Map =--acp= to spawn =grok agent stdio= with correct =acp_agent_cmd=
-    - [ ] Ensure =build_home_dir()= uses grok-specific naming
-    - [ ] Wire monitoring defaults: =ah grok= enables transparent request capture like other direct launchers; =--no-monitoring= disables MITM wrap
-    - [ ] Extend =common_agent_flags.rs=: =--grok-model=, ACP =grok agent stdio= mapping, unit tests mirroring goose/opencode
-    - [ ] Add =SessionFileAgent::Grok= to =session_file_cmd.rs= with watcher factory and AHR export path
-    - [ ] Implement =recording_env_vars_for_agent(AgentSoftware::Grok)= in =agent_launchers.rs=
-    - [ ] Update =AGENTS.md= and [[file:CLI.md][CLI.md]] command index with =ah grok=
+    - [X] Add =AgentSoftware::Grok= to =ah-cli/src/agent/start.rs= (8 integration points)
+    - [X] Add =--grok-model= flag and output-format mapping
+    - [X] Add =GrokArgs= and =define_agent_launcher!(GrokArgs, …)= in =agent_launchers.rs=
+    - [X] Add =ah grok= subcommand to =ah-cli/src/lib.rs= Clap command tree
+    - [X] Map =--acp= to spawn =grok agent stdio= with correct =acp_agent_cmd=
+    - [X] Ensure =build_home_dir()= uses grok-specific naming
+    - [X] Wire monitoring defaults: =ah grok= enables transparent request capture like other direct launchers; =--no-monitoring= disables MITM wrap
+    - [X] Extend =common_agent_flags.rs=: =--grok-model=, ACP =grok agent stdio= mapping, unit tests mirroring goose/opencode
+    - [X] Add =SessionFileAgent::Grok= to =session_file_cmd.rs= with watcher factory and AHR export path (watcher/writer stubbed pending M8/M10)
+    - [X] Implement =recording_env_vars_for_agent(AgentSoftware::Grok)= in =agent_launchers.rs=
+    - [X] Add =request_capture_default_routes(AgentSoftware::Grok)= for cli-chat-proxy.grok.com and api.x.ai
+    - [X] Update =AGENTS.md= and [[file:CLI.md][CLI.md]] command index with =ah grok=
 
 *** Verification
     - test_name: test_all_agent_launchers_exist
       description: ah grok --help succeeds alongside existing nine launchers
-      status: pending
+      status: done
       file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
 
     - test_name: test_grok_wrappable_by_record
       description: ah grok --help exposes --non-interactive, --no-sandbox, --cwd, --llm-api
-      status: pending
+      status: done
 
 ** M7: ACP Mode Test Infrastructure
    :PROPERTIES:

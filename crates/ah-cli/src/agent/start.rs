@@ -424,7 +424,8 @@ impl ProxyProviderKind {
             AgentSoftware::Codex
             | AgentSoftware::Opencode
             | AgentSoftware::Qwen
-            | AgentSoftware::Goose => Self::OpenAi,
+            | AgentSoftware::Goose
+            | AgentSoftware::Grok => Self::OpenAi,
             AgentSoftware::Claude => Self::Anthropic,
             AgentSoftware::Gemini => Self::Google,
             AgentSoftware::Copilot => Self::GitHub,
@@ -786,6 +787,10 @@ pub struct AgentStartArgs {
     /// Model to use specifically for Gemini agent (overrides --model)
     #[arg(long)]
     pub gemini_model: Option<String>,
+
+    /// Model to use specifically for Grok agent (overrides --model)
+    #[arg(long)]
+    pub grok_model: Option<String>,
 
     /// Additional writable paths to bind mount
     #[arg(long)]
@@ -1515,6 +1520,7 @@ impl AgentStartArgs {
                 "OPENCODE_API_KEY",
                 "OPENAI_BASE_URL",
             ],
+            AgentSoftware::Grok => &["XAI_API_KEY", "GROK_HOME", "GROK_CLI_CHAT_PROXY_BASE_URL"],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
             _ => &[],
@@ -1529,6 +1535,7 @@ impl AgentStartArgs {
             }
             AgentSoftware::Gemini => Some("GEMINI_API_KEY"),
             AgentSoftware::Goose => Some("OPENAI_API_KEY"),
+            AgentSoftware::Grok => Some("XAI_API_KEY"),
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
             AgentSoftware::CursorCli => Some("CURSOR_API_KEY"),
             _ => None,
@@ -1756,6 +1763,7 @@ impl AgentStartArgs {
                 "GEMINI_API_KEY",
                 "OPENCODE_API_KEY",
             ],
+            AgentSoftware::Grok => &["XAI_API_KEY", "GROK_HOME", "GROK_CLI_CHAT_PROXY_BASE_URL"],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
             _ => &[],
@@ -1783,6 +1791,7 @@ impl AgentStartArgs {
                 | AgentSoftware::Qwen
                 | AgentSoftware::Goose
                 | AgentSoftware::Opencode
+                | AgentSoftware::Grok
                 | AgentSoftware::Copilot
                 | AgentSoftware::CursorCli
         );
@@ -3253,6 +3262,8 @@ impl AgentStartArgs {
             AgentSoftware::Qwen => Self::qwen_proxy_credential_info(credentials)
                 .map(|credential| (ProxyProviderKind::OpenAi, credential)),
             AgentSoftware::Goose => Self::goose_proxy_credential_info(credentials),
+            AgentSoftware::Grok => Self::grok_proxy_credential_info(credentials)
+                .map(|credential| (ProxyProviderKind::OpenAi, credential)),
             AgentSoftware::CursorCli => Self::cursor_proxy_credential_info(credentials)
                 .map(|credential| (ProxyProviderKind::Cursor, credential)),
             AgentSoftware::Copilot => Self::copilot_proxy_credential_info(credentials)
@@ -3440,6 +3451,38 @@ impl AgentStartArgs {
             .or_else(|| Self::json_string_at(credentials, &["api_key"]))
             .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
             .map(|key| (provider_kind, AgentCredentialInfo::api_key(key)))
+    }
+
+    fn grok_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
+        if let Some(key) = Self::json_string_at(credentials, &["XAI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+        {
+            return Some(AgentCredentialInfo::api_key(key));
+        }
+
+        if let Some(token) = Self::json_string_at(credentials, &["access_token"])
+            .or_else(|| Self::json_string_at(credentials, &["accessToken"]))
+            .or_else(|| Self::json_string_at(credentials, &["key"]))
+        {
+            return Some(AgentCredentialInfo::oauth_subscription(token));
+        }
+
+        if let Some(entries) = credentials.as_object() {
+            for entry in entries.values() {
+                for field in ["api_key", "key", "access_token"] {
+                    if let Some(token) = entry.get(field).and_then(|value| value.as_str()) {
+                        if !token.trim().is_empty() {
+                            return Some(AgentCredentialInfo::oauth_subscription(
+                                token.to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     fn cursor_proxy_credential_info(
@@ -4016,6 +4059,10 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => {
                 // gemini-model takes precedence over model
                 self.gemini_model.clone().or_else(|| self.model.clone())
+            }
+            AgentSoftware::Grok => {
+                // grok-model takes precedence over model
+                self.grok_model.clone().or_else(|| self.model.clone())
             }
             AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
@@ -5121,6 +5168,7 @@ impl AgentStartArgs {
                 PathBuf::from(".local/share/opencode/storage/message"),
                 PathBuf::from(".local/share/opencode/storage/part"),
             ],
+            AgentSoftware::Grok => vec![PathBuf::from(".grok/sessions")],
             _ => Vec::new(),
         }
     }
@@ -5288,6 +5336,7 @@ impl AgentStartArgs {
             AgentSoftware::Copilot => "copilot",
             AgentSoftware::Gemini => "gemini",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Grok => "grok",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
             _ => "unknown",
@@ -8766,6 +8815,18 @@ mod tests {
                 ProxyProviderKind::Google,
                 ("x-goog-api-key", "AIza-gemini"),
             ),
+            (
+                AgentSoftware::Grok,
+                serde_json::json!({"XAI_API_KEY": "xai-grok-test-key"}),
+                ProxyProviderKind::OpenAi,
+                ("authorization", "Bearer xai-grok-test-key"),
+            ),
+            (
+                AgentSoftware::Grok,
+                serde_json::json!({"api_key": "xai-grok-oauth-token"}),
+                ProxyProviderKind::OpenAi,
+                ("authorization", "Bearer xai-grok-oauth-token"),
+            ),
         ] {
             let (provider_kind, credential) =
                 AgentStartArgs::proxy_credential_from_stored_credentials(agent, &credentials)
@@ -10263,6 +10324,7 @@ trust_level = "trusted"
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: Some("test".to_string()),
@@ -10373,6 +10435,7 @@ trust_level = "trusted"
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: Some("test".to_string()),
@@ -11500,6 +11563,7 @@ trust_level = "trusted"
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: Some("test".to_string()),

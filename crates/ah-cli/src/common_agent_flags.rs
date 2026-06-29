@@ -155,6 +155,10 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub model: Option<String>,
 
+    /// Model to use specifically for Grok agent (overrides --model)
+    #[arg(long = "grok-model")]
+    pub grok_model: Option<String>,
+
     /// Launch the cloud-hosted variant of the agent (via browser automation).
     ///
     /// Supported by: Codex (cloud-codex), Copilot (cloud-copilot),
@@ -166,7 +170,7 @@ pub struct CommonAgentFlags {
     /// Launch the ACP (Agent Control Protocol) flavour of the agent.
     ///
     /// Only supported by agents with native ACP support: Codex, Claude,
-    /// Opencode, Goose. Errors for agents without ACP support.
+    /// Opencode, Goose, Grok. Errors for agents without ACP support.
     #[arg(long)]
     pub acp: bool,
 
@@ -478,7 +482,7 @@ impl CommonAgentFlags {
         let (effective_agent, acp_agent_cmd) = if self.acp {
             if !agent_after_cloud.supports_acp() {
                 anyhow::bail!(
-                    "--acp is not supported for {}. Agents with ACP support: Codex, Claude, Opencode, Goose",
+                    "--acp is not supported for {}. Agents with ACP support: Codex, Claude, Opencode, Goose, Grok",
                     agent_after_cloud.display_name()
                 );
             }
@@ -532,6 +536,7 @@ impl CommonAgentFlags {
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: self.grok_model,
             mount_rw: Vec::new(),
             overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
@@ -573,6 +578,7 @@ mod tests {
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
+            grok_model: None,
             cloud: false,
             acp: false,
             no_sandbox: false,
@@ -750,6 +756,25 @@ mod tests {
             cmd.contains("goose"),
             "Expected goose in ACP command, got: {cmd}"
         );
+    }
+
+    #[test]
+    fn acp_mode_grok_produces_acp_agent() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Grok).expect("Grok supports ACP");
+        assert_eq!(args.agent, AgentSoftware::Acp);
+        assert!(args.acp_agent_cmd.is_some());
+        assert_eq!(args.acp_agent_cmd.as_deref(), Some("grok agent stdio"));
+    }
+
+    #[test]
+    fn grok_model_flag_overrides_generic_model() {
+        let mut flags = default_flags();
+        flags.model = Some("generic-model".to_string());
+        flags.grok_model = Some("grok-composer-2.5-fast".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
+        assert_eq!(args.grok_model.as_deref(), Some("grok-composer-2.5-fast"));
     }
 
     #[test]
