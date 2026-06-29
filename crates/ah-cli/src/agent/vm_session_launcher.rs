@@ -61,6 +61,8 @@ use async_trait::async_trait;
 const DEFAULT_VM_SESSION_CPUS: u32 = 4;
 const DEFAULT_VM_SESSION_MEMORY_MB: u32 = 8192;
 const DEFAULT_VM_SESSION_DISK_GB: u32 = 160;
+const ENROLLMENT_RUNTIME_ENV_DROPIN_PATH: &str =
+    "/run/systemd/system/ah-enrollment-daemon.service.d/10-agent-harbor-runtime-env.conf";
 
 /// Production launcher backed by a long-lived [`TartOrchestrator`].
 ///
@@ -414,7 +416,7 @@ fn render_cloud_init_yaml_for_vm_session(
         &bootstrap_json,
     )];
     write_files.push(cloud_init_write_file(
-        "/etc/systemd/system/ah-enrollment-daemon.service.d/10-agent-harbor-runtime-env.conf",
+        ENROLLMENT_RUNTIME_ENV_DROPIN_PATH,
         "0644",
         "root:root",
         &dropin,
@@ -971,10 +973,14 @@ mod tests {
             .expect("runtime env cloud-init renders");
 
         assert!(
-            user_data.contains(
+            user_data.contains(ENROLLMENT_RUNTIME_ENV_DROPIN_PATH),
+            "cloud-init must install an enrollment-daemon runtime systemd drop-in: {user_data}"
+        );
+        assert!(
+            !user_data.contains(
                 "/etc/systemd/system/ah-enrollment-daemon.service.d/10-agent-harbor-runtime-env.conf"
             ),
-            "cloud-init must install an enrollment-daemon systemd drop-in: {user_data}"
+            "session runtime env must not depend on mutable /etc systemd drop-ins because NixOS images may mount /etc read-only: {user_data}"
         );
         assert!(
             user_data.contains("AH_NIX_DEVSHELL=ci"),

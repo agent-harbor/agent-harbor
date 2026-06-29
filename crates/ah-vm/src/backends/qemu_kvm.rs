@@ -139,6 +139,10 @@ const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// package-manager state before the disk image is safe to finalize.
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Timeout for sending an in-guest poweroff request over SSH before falling
+/// back to QEMU monitor/host signals.
+const SSH_SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Timeout for waiting after SIGKILL before treating a force stop as failed.
 ///
 /// QEMU may take a short moment to release the qcow2 write lock even after the
@@ -598,9 +602,11 @@ impl QemuKvmOrchestrator {
             default_linux_cloud_init_user_data("QEMU/KVM", ssh_user, ssh_pub_key)
         };
 
-        // Write the user-data file.
+        // Write the user-data file. It may contain enrollment tokens, API
+        // endpoints, and other bootstrap credentials until the guest redeems
+        // them, so keep the host-side staging artifact private.
         let user_data_file = vm_dir.join("user-data");
-        fs::write(&user_data_file, &user_data_content).map_err(VmError::Io)?;
+        write_cloud_init_secret_file(&user_data_file, user_data_content.as_bytes())?;
 
         // Write the meta-data file (required by NoCloud datasource).
         // Keep the full AH VM id as instance-id for traceability, but use a
@@ -608,7 +614,7 @@ impl QemuKvmOrchestrator {
         let hostname = cloud_init_local_hostname(vm_id);
         let meta_data_content = format!("instance-id: {vm_id}\nlocal-hostname: {hostname}\n");
         let meta_data_file = vm_dir.join("meta-data");
-        fs::write(&meta_data_file, meta_data_content).map_err(VmError::Io)?;
+        write_cloud_init_secret_file(&meta_data_file, meta_data_content.as_bytes())?;
 
         // Try to create the ISO using available tools.
         if command_exists("cloud-localds") {
@@ -639,6 +645,7 @@ impl QemuKvmOrchestrator {
                 "no cloud-init ISO tool found (need cloud-localds, genisoimage, or mkisofs)",
             ));
         }
+        restrict_cloud_init_secret_file(&iso_path)?;
 
         debug!(
             vm_id = vm_id,
@@ -1365,7 +1372,12 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         } else {
             let graceful_timeout = graceful_timeout.unwrap_or(GRACEFUL_SHUTDOWN_TIMEOUT);
 
-            // Graceful shutdown: try QEMU monitor command first, then SIGTERM.
+            // Graceful shutdown: first ask the guest to power off through the
+            // SSH channel used for provisioning. Some cloud images boot and
+            // serve SSH correctly while ignoring ACPI system_powerdown events.
+            let ssh_requested = request_guest_shutdown_via_ssh(self, vm, &config);
+
+            // Then try QEMU monitor ACPI powerdown as a backend-level signal.
             info!(
                 vm_id = %vm,
                 pid = pid,
@@ -1377,7 +1389,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             // This asks the guest OS to shut down cleanly.
             let monitor_worked = self.send_monitor_command(vm, "system_powerdown").is_ok();
 
-            if !monitor_worked {
+            if !ssh_requested && !monitor_worked && process_may_still_hold_disk(pid) {
                 // Fallback: send SIGTERM to the QEMU process.
                 // QEMU handles SIGTERM by performing a clean shutdown.
                 debug!(vm_id = %vm, "monitor command failed, sending SIGTERM");
@@ -1903,6 +1915,94 @@ fn host_tool_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 fn scrub_host_tool_env(command: &mut Command) {
     command.env_remove("LD_LIBRARY_PATH");
     command.env_remove("DYLD_LIBRARY_PATH");
+}
+
+fn write_cloud_init_secret_file(path: &Path, contents: &[u8]) -> Result<(), VmError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(VmError::Io)?;
+        file.write_all(contents).map_err(VmError::Io)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(VmError::Io)?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents).map_err(VmError::Io)
+    }
+}
+
+fn restrict_cloud_init_secret_file(path: &Path) -> Result<(), VmError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(VmError::Io)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn guest_shutdown_remote_command() -> &'static str {
+    "if [ \"$(id -u)\" = 0 ]; then prefix=\"\"; \
+     elif command -v sudo >/dev/null 2>&1; then prefix=\"sudo -n\"; \
+     else prefix=\"\"; fi; \
+     if command -v systemctl >/dev/null 2>&1; then exec $prefix systemctl poweroff; fi; \
+     if command -v shutdown >/dev/null 2>&1; then exec $prefix shutdown -h now; fi; \
+     if [ -x /run/current-system/sw/bin/shutdown ]; then exec $prefix /run/current-system/sw/bin/shutdown -h now; fi; \
+     exit 127"
+}
+
+fn request_guest_shutdown_via_ssh(
+    orchestrator: &QemuKvmOrchestrator,
+    vm: &str,
+    config: &QemuVmConfig,
+) -> bool {
+    let base_args = match orchestrator.ssh_base_args(vm, config) {
+        Ok(args) => args,
+        Err(error) => {
+            debug!(vm_id = %vm, error = %error, "skipping SSH guest shutdown request");
+            return false;
+        }
+    };
+
+    let mut ssh_cmd = host_tool_command("ssh");
+    for arg in &base_args {
+        ssh_cmd.arg(arg);
+    }
+    ssh_cmd.arg(guest_shutdown_remote_command());
+
+    match run_command_with_optional_timeout(&mut ssh_cmd, Some(SSH_SHUTDOWN_REQUEST_TIMEOUT)) {
+        Ok(output) if output.status.success() => {
+            debug!(vm_id = %vm, "requested guest shutdown over SSH");
+            true
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            debug!(
+                vm_id = %vm,
+                status = ?output.status.code(),
+                stderr = %stderr.trim(),
+                "SSH guest shutdown request failed"
+            );
+            false
+        }
+        Err(error) => {
+            debug!(vm_id = %vm, error = %error, "SSH guest shutdown request failed");
+            false
+        }
+    }
 }
 
 fn run_command_with_optional_timeout(
@@ -2818,6 +2918,81 @@ mod tests {
         assert!(
             GRACEFUL_SHUTDOWN_TIMEOUT >= Duration::from_secs(300),
             "QEMU graceful shutdown must allow NixOS recipe images to flush before capture"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn graceful_shutdown_requests_guest_poweroff_over_ssh() {
+        let temp = tempfile::tempdir().expect("temp qemu backend test");
+        let fake_bin_dir = temp.path().join("bin");
+        fs::create_dir(&fake_bin_dir).expect("create fake bin dir");
+        let fake_ssh = fake_bin_dir.join("ssh");
+        fs::write(
+            &fake_ssh,
+            r#"#!/bin/sh
+: "${AH_FAKE_SSH_LOG:?}"
+for arg in "$@"; do
+  printf '%s\n' "$arg"
+done > "$AH_FAKE_SSH_LOG"
+exit 0
+"#,
+        )
+        .expect("write fake ssh");
+        let mut perms = fs::metadata(&fake_ssh).expect("fake ssh metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_ssh, perms).expect("chmod fake ssh");
+
+        let mut path_entries = vec![fake_bin_dir];
+        if let Some(original_path) = env::var_os("PATH") {
+            path_entries.extend(env::split_paths(&original_path));
+        }
+        let joined_path = env::join_paths(path_entries).expect("join PATH entries");
+        let log_path = temp.path().join("ssh-args.log");
+        let _path_guard = EnvVarGuard::set("PATH", joined_path);
+        let _log_guard = EnvVarGuard::set("AH_FAKE_SSH_LOG", &log_path);
+
+        let orchestrator = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let config = QemuVmConfig {
+            id: "vm-ssh-shutdown".to_owned(),
+            name: "vm-ssh-shutdown".to_owned(),
+            base_image: "base.qcow2".to_owned(),
+            cpus: 2,
+            memory_mb: 2048,
+            disk_gb: 20,
+            ssh_port: Some(2222),
+            ssh_user: "agent".to_owned(),
+            has_cloud_init: true,
+            arch: "x86_64".to_owned(),
+            mounts: Vec::new(),
+        };
+
+        assert!(
+            request_guest_shutdown_via_ssh(&orchestrator, &config.id, &config),
+            "successful SSH command should count as a guest shutdown request"
+        );
+
+        let args = fs::read_to_string(&log_path).expect("fake ssh should record args");
+        assert!(
+            args.contains("BatchMode=yes"),
+            "shutdown SSH request must remain non-interactive: {args}"
+        );
+        assert!(
+            args.contains("\n-p\n2222\n"),
+            "shutdown SSH request must target the VM's forwarded SSH port: {args}"
+        );
+        assert!(
+            args.contains("agent@127.0.0.1"),
+            "shutdown SSH request must target the configured guest user: {args}"
+        );
+        assert!(
+            args.contains("sudo -n") && args.contains("systemctl poweroff"),
+            "shutdown SSH request must issue a non-interactive in-guest poweroff: {args}"
         );
     }
 
@@ -3740,6 +3915,83 @@ write_files:
         assert!(
             parsed.get("write_files").is_some(),
             "merge must preserve caller cloud-init content: {merged}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn cloud_init_secret_artifacts_are_private() {
+        let temp = tempfile::tempdir().expect("temp qemu backend test");
+        let fake_bin_dir = temp.path().join("bin");
+        fs::create_dir(&fake_bin_dir).expect("create fake bin dir");
+        let fake_cloud_localds = fake_bin_dir.join("cloud-localds");
+        fs::write(
+            &fake_cloud_localds,
+            r#"#!/bin/sh
+printf 'fake nocloud iso' > "$1"
+exit 0
+"#,
+        )
+        .expect("write fake cloud-localds");
+        let mut perms = fs::metadata(&fake_cloud_localds)
+            .expect("fake cloud-localds metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_cloud_localds, perms).expect("chmod fake cloud-localds");
+
+        let mut path_entries = vec![fake_bin_dir];
+        if let Some(original_path) = env::var_os("PATH") {
+            path_entries.extend(env::split_paths(&original_path));
+        }
+        let joined_path = env::join_paths(path_entries).expect("join PATH entries");
+        let _path_guard = EnvVarGuard::set("PATH", joined_path);
+
+        let orchestrator = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_id = "vm-secret-cloud-init";
+        let vm_dir = orchestrator.vm_dir(vm_id);
+        fs::create_dir_all(&vm_dir).expect("create vm dir");
+        fs::write(
+            orchestrator.ssh_pub_key_path(vm_id),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture ah-vm\n",
+        )
+        .expect("write ssh public key");
+        let source_user_data = temp.path().join("source-user-data.yaml");
+        fs::write(
+            &source_user_data,
+            r#"#cloud-config
+write_files:
+  - path: /var/lib/ah/bootstrap.json
+    permissions: '0600'
+    owner: ah-enroll:ah-enroll
+    content: '{"enrollment":{"token":"secret-bootstrap-token"}}'
+"#,
+        )
+        .expect("write source user-data");
+
+        orchestrator
+            .generate_cloud_init_iso(vm_id, "agent", Some(&source_user_data))
+            .expect("generate cloud-init iso");
+
+        for artifact in ["user-data", "meta-data", CLOUD_INIT_ISO_FILENAME] {
+            let path = vm_dir.join(artifact);
+            let mode =
+                fs::metadata(&path).expect("secret artifact metadata").permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "cloud-init artifact {artifact} must not expose bootstrap credentials to other local users"
+            );
+        }
+
+        let rendered_user_data =
+            fs::read_to_string(vm_dir.join("user-data")).expect("read rendered user-data");
+        assert!(
+            rendered_user_data.contains("secret-bootstrap-token"),
+            "test fixture must exercise a secret-bearing user-data file"
         );
     }
 
