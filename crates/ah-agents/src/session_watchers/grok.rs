@@ -1,0 +1,574 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Grok Build CLI Session File Watcher
+//!
+//! This module provides [`GrokSessionWatcher`] for monitoring Grok Build CLI
+//! session files and parsing new entries as they're written.
+//!
+//! # Session File Location
+//!
+//! Grok session files are stored at:
+//! ```text
+//! ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/chat_history.jsonl
+//! ```
+//!
+//! # Entry Format
+//!
+//! Each line in `chat_history.jsonl` is a JSON object with a `type` field:
+//! `system`, `user`, `reasoning`, `assistant`, or `tool_result`.
+//!
+//! Tool call IDs in `assistant.tool_calls[].id` and `tool_result.tool_call_id`
+//! are the correlation keys for AHR event fusion.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use ah_core::observed_events::AgentType;
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::sync::mpsc;
+use tracing::{debug, trace, warn};
+use uuid::Uuid;
+
+use super::{
+    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+};
+
+/// Grok Build CLI session file watcher.
+///
+/// Monitors `chat_history.jsonl` and emits [`SessionFileEvent`]s for user
+/// messages, assistant text, reasoning blocks, tool calls, and tool results.
+#[derive(Debug)]
+pub struct GrokSessionWatcher {
+    session_path: PathBuf,
+    running: Arc<AtomicBool>,
+    offset: Arc<AtomicU64>,
+    shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+impl GrokSessionWatcher {
+    /// Create a new Grok session watcher for `chat_history.jsonl`.
+    pub fn new(session_path: PathBuf) -> Self {
+        Self {
+            session_path,
+            running: Arc::new(AtomicBool::new(false)),
+            offset: Arc::new(AtomicU64::new(0)),
+            shutdown_tx: None,
+        }
+    }
+
+    /// Parse a Grok `chat_history.jsonl` line into one or more events.
+    ///
+    /// `assistant` entries with both text and `tool_calls` may produce multiple
+    /// events (AgentMessage + ToolUse per call).
+    fn parse_entry(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        let value: Value =
+            serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
+                offset: line_offset,
+                message: format!("Failed to parse Grok chat_history entry: {e}"),
+            })?;
+
+        let entry_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
+
+        let events = match entry_type {
+            "system" => Vec::new(),
+            "user" => {
+                if let Some(entry) = self.convert_user_entry(&value) {
+                    vec![entry]
+                } else {
+                    Vec::new()
+                }
+            }
+            "reasoning" => {
+                if let Some(entry) = self.convert_reasoning_entry(&value) {
+                    vec![entry]
+                } else {
+                    Vec::new()
+                }
+            }
+            "assistant" => self.convert_assistant_entry(&value),
+            "tool_result" => {
+                if let Some(entry) = self.convert_tool_result_entry(&value) {
+                    vec![entry]
+                } else {
+                    Vec::new()
+                }
+            }
+            other => vec![SessionEntryType::Unknown {
+                description: format!("Unknown Grok chat_history type: {other}"),
+            }],
+        };
+
+        let mut file_events = Vec::with_capacity(events.len());
+        for entry in events {
+            let event_id = format!("grok-{}", Uuid::new_v4());
+            let mut event = SessionFileEvent::new(event_id, entry, line_offset, AgentType::Grok);
+            event.raw_json = Some(json_line.to_string());
+            file_events.push(event);
+        }
+
+        Ok(file_events)
+    }
+
+    fn convert_user_entry(&self, value: &Value) -> Option<SessionEntryType> {
+        let content = extract_text_blocks(value.get("content")?);
+        if content.is_empty() {
+            return None;
+        }
+        Some(SessionEntryType::UserMessage { content })
+    }
+
+    fn convert_reasoning_entry(&self, value: &Value) -> Option<SessionEntryType> {
+        let summary = value.get("summary")?;
+        let content = extract_text_blocks(summary);
+        if content.is_empty() {
+            return None;
+        }
+        Some(SessionEntryType::AgentMessage {
+            content,
+            is_thinking: true,
+        })
+    }
+
+    fn convert_assistant_entry(&self, value: &Value) -> Vec<SessionEntryType> {
+        let mut entries = Vec::new();
+
+        if let Some(content) = value.get("content").and_then(|v| v.as_str()) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                entries.push(SessionEntryType::AgentMessage {
+                    content: content.to_string(),
+                    is_thinking: false,
+                });
+            }
+        }
+
+        if let Some(tool_calls) = value.get("tool_calls").and_then(|v| v.as_array()) {
+            for tool_call in tool_calls {
+                let tool_name =
+                    tool_call.get("name").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+                let tool_id = tool_call.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                let args = parse_tool_arguments(tool_call.get("arguments"));
+
+                entries.push(SessionEntryType::ToolUse {
+                    tool_name,
+                    tool_id,
+                    args,
+                });
+            }
+        }
+
+        if entries.is_empty() {
+            entries.push(SessionEntryType::Unknown {
+                description: "Assistant entry with no text or tool_calls".to_string(),
+            });
+        }
+
+        entries
+    }
+
+    fn convert_tool_result_entry(&self, value: &Value) -> Option<SessionEntryType> {
+        let tool_id = value.get("tool_call_id")?.as_str()?.to_string();
+        let content = value.get("content").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let is_error = value.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        Some(SessionEntryType::ToolResult {
+            tool_id,
+            content,
+            is_error,
+        })
+    }
+
+    async fn watch_loop(
+        session_path: PathBuf,
+        running: Arc<AtomicBool>,
+        offset: Arc<AtomicU64>,
+        event_tx: mpsc::Sender<SessionFileEvent>,
+        mut shutdown_rx: mpsc::Receiver<()>,
+        start_from_end: bool,
+    ) {
+        let watcher = GrokSessionWatcher {
+            session_path: session_path.clone(),
+            running: running.clone(),
+            offset: offset.clone(),
+            shutdown_tx: None,
+        };
+
+        let mut parser = IncrementalJsonlParser::new(0);
+        let mut buffer = vec![0u8; 8192];
+
+        let mut file = loop {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+
+            if shutdown_rx.try_recv().is_ok() {
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+
+            match File::open(&session_path).await {
+                Ok(f) => break f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    trace!(
+                        "GrokSessionWatcher: File not found, waiting: {}",
+                        session_path.display()
+                    );
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+                Err(e) => {
+                    warn!(
+                        "GrokSessionWatcher: Error opening file: {} - {}",
+                        session_path.display(),
+                        e
+                    );
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+            }
+        };
+
+        if start_from_end {
+            if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
+                offset.store(pos, Ordering::Relaxed);
+                parser.reset(pos);
+                debug!("GrokSessionWatcher: Starting from end at offset {pos}");
+            }
+        }
+
+        loop {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+
+            if shutdown_rx.try_recv().is_ok() {
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+
+            let current_offset = offset.load(Ordering::Relaxed);
+            if let Err(e) = file.seek(SeekFrom::Start(current_offset)).await {
+                warn!("GrokSessionWatcher: Error seeking: {e}");
+                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                continue;
+            }
+
+            match file.read(&mut buffer).await {
+                Ok(0) => {
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+                Ok(bytes_read) => {
+                    let data = &buffer[..bytes_read];
+                    trace!(
+                        "GrokSessionWatcher: Read {bytes_read} bytes at offset {current_offset}"
+                    );
+
+                    let lines = parser.parse_new_content(data);
+
+                    for (line_offset, json_line) in lines {
+                        match watcher.parse_entry(line_offset, &json_line) {
+                            Ok(events) => {
+                                for event in events {
+                                    if event_tx.send(event).await.is_err() {
+                                        running.store(false, Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "GrokSessionWatcher: Error parsing entry at offset {line_offset}: {e}"
+                                );
+                            }
+                        }
+                    }
+
+                    offset.store(parser.offset(), Ordering::Relaxed);
+                }
+                Err(e) => {
+                    warn!("GrokSessionWatcher: Error reading file: {e}");
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+
+                    if let Ok(metadata) = tokio::fs::metadata(&session_path).await {
+                        if metadata.len() < current_offset {
+                            debug!("GrokSessionWatcher: File truncated, resetting");
+                            offset.store(0, Ordering::Relaxed);
+                            parser.reset(0);
+
+                            if let Ok(f) = File::open(&session_path).await {
+                                file = f;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract joined text from Grok content blocks (`[{type, text}, ...]`).
+fn extract_text_blocks(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| {
+                if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                    block.get("text").and_then(|v| v.as_str())
+                } else if block.get("type").and_then(|v| v.as_str()) == Some("summary_text") {
+                    block.get("text").and_then(|v| v.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Parse Grok tool `arguments` which may be a JSON string or object.
+fn parse_tool_arguments(arguments: Option<&Value>) -> Value {
+    match arguments {
+        Some(Value::String(raw)) => {
+            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone()))
+        }
+        Some(other) => other.clone(),
+        None => Value::Object(serde_json::Map::new()),
+    }
+}
+
+#[async_trait]
+impl SessionFileWatcher for GrokSessionWatcher {
+    fn agent_type(&self) -> AgentType {
+        AgentType::Grok
+    }
+
+    fn session_path(&self) -> &Path {
+        &self.session_path
+    }
+
+    async fn start(
+        &mut self,
+        start_from_end: bool,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        if self.running.load(Ordering::Relaxed) {
+            return Err(SessionWatcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Watcher is already running",
+            )));
+        }
+
+        let (event_tx, event_rx) = mpsc::channel(100);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+
+        self.running.store(true, Ordering::Relaxed);
+        self.shutdown_tx = Some(shutdown_tx);
+
+        let session_path = self.session_path.clone();
+        let running = self.running.clone();
+        let offset = self.offset.clone();
+
+        tokio::spawn(async move {
+            Self::watch_loop(
+                session_path,
+                running,
+                offset,
+                event_tx,
+                shutdown_rx,
+                start_from_end,
+            )
+            .await;
+        });
+
+        debug!(
+            "GrokSessionWatcher: Started watching {}",
+            self.session_path.display()
+        );
+        Ok(event_rx)
+    }
+
+    async fn stop(&mut self) -> SessionWatcherResult<()> {
+        if !self.running.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        self.running.store(false, Ordering::Relaxed);
+
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(()).await;
+        }
+
+        debug!(
+            "GrokSessionWatcher: Stopped watching {}",
+            self.session_path.display()
+        );
+        Ok(())
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    fn current_offset(&self) -> u64 {
+        self.offset.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const FIXTURE: &str = include_str!("../../tests/fixtures/grok/chat_history.jsonl");
+
+    fn fixture_line(index: usize) -> String {
+        FIXTURE.lines().nth(index).expect("fixture line").to_string()
+    }
+
+    #[test]
+    fn test_grok_parse_assistant_message() {
+        let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
+        let json = fixture_line(3);
+
+        let events = watcher.parse_entry(0, &json).expect("Should parse");
+        assert!(!events.is_empty());
+
+        let message = events
+            .iter()
+            .find(|event| {
+                matches!(
+                    event.entry_type,
+                    SessionEntryType::AgentMessage {
+                        is_thinking: false,
+                        ..
+                    }
+                )
+            })
+            .expect("Expected AgentMessage event");
+
+        match &message.entry_type {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => {
+                assert!(content.contains("exploring the workspace"));
+                assert!(!is_thinking);
+            }
+            other => panic!("Expected AgentMessage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_grok_parse_tool_use() {
+        let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
+        let json = fixture_line(3);
+
+        let events = watcher.parse_entry(100, &json).expect("Should parse");
+
+        let tool_use = events
+            .iter()
+            .find(|event| matches!(event.entry_type, SessionEntryType::ToolUse { .. }))
+            .expect("Expected ToolUse event");
+
+        match &tool_use.entry_type {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
+                assert_eq!(tool_name, "Glob");
+                assert_eq!(
+                    tool_id.as_deref(),
+                    Some("call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9")
+                );
+                assert_eq!(args["glob_pattern"], "**/*Grok*");
+            }
+            other => panic!("Expected ToolUse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_grok_parse_tool_result() {
+        let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
+        let json = fixture_line(4);
+
+        let events = watcher.parse_entry(200, &json).expect("Should parse");
+        assert_eq!(events.len(), 1);
+
+        match &events[0].entry_type {
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(
+                    tool_id,
+                    "call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9"
+                );
+                assert!(content.contains("Grok-Build.md"));
+                assert!(!is_error);
+            }
+            other => panic!("Expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_grok_parse_reasoning() {
+        let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
+        let json = fixture_line(2);
+
+        let events = watcher.parse_entry(50, &json).expect("Should parse");
+        assert_eq!(events.len(), 1);
+
+        match &events[0].entry_type {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => {
+                assert!(content.contains("session file format"));
+                assert!(*is_thinking);
+            }
+            other => panic!("Expected thinking AgentMessage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_grok_parse_user_message() {
+        let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
+        let json = fixture_line(1);
+
+        let events = watcher.parse_entry(10, &json).expect("Should parse");
+        assert_eq!(events.len(), 1);
+
+        match &events[0].entry_type {
+            SessionEntryType::UserMessage { content } => {
+                assert!(content.contains("Document the Grok session file format"));
+            }
+            other => panic!("Expected UserMessage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_grok_infer_agent_type_from_path() {
+        use crate::session_watchers::infer_agent_type_from_path;
+
+        let paths = [
+            "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/019f139d-fb6a-7000-9a7e-c72159670611/chat_history.jsonl",
+            "/Users/dev/.grok/sessions/%2Ftmp%2Fworkspace/019f1370-7842-7850-84e5-068818ecf3b7/chat_history.jsonl",
+        ];
+
+        for path in paths {
+            let result = infer_agent_type_from_path(Path::new(path));
+            assert_eq!(result, AgentType::Grok, "Failed for path: {path}");
+        }
+    }
+}
