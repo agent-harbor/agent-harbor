@@ -133,24 +133,25 @@
 
 ** M1: PoC Experimentation with LLM API Proxy
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M0
    :END:
 
    Validate research empirically by running `agy` against the LLM API Proxy in test-server mode.
 
 *** Deliverables
-    - [ ] Run `agy --non-interactive` headless against proxy with base URL overrides.
-    - [ ] Run `agy acp` session against proxy; capture JSON-RPC transcript.
-    - [ ] Run manual MITM smoke via `llm-api-proxy raw-tls-mitm-launch`.
-    - [ ] Capture plaintext inference request/response paths and usage JSON shape.
-    - [ ] Capture sample on-disk session logs under `~/.antigravity/`.
-    - [ ] Document synthetic HOME non-interactive launch recipe.
+    - [X] Run `agy --non-interactive` headless against proxy with base URL overrides.
+    - [X] Run `agy acp` session against proxy; capture JSON-RPC transcript.
+    - [X] Run manual MITM smoke via `llm-api-proxy raw-tls-mitm-launch`.
+    - [X] Capture plaintext inference request/response paths and usage JSON shape.
+    - [X] Capture sample on-disk session logs under `~/.antigravity/`.
+    - [X] Document synthetic HOME non-interactive launch recipe.
 
 *** Verification
     - test_name: verify_agy_proxy_poc_documented
       description: Agent spec contains PoC commands, captured artifacts, and proxy env var mapping
-      status: pending
+      status: done
 
 ** M2: Onboarding Bypass and Minimal Synthetic HOME
    :PROPERTIES:

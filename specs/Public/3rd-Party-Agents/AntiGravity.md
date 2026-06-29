@@ -96,6 +96,14 @@ Credentials are stored in `~/.config/agy/credentials.json` or provided via envir
 | `--output-format=stream-json` | `--output-format stream-json`   | Streaming JSON events line-by-line          |
 | `--non-interactive`           | `--non-interactive`             | Exits after single execution turn           |
 
+### PoC Experimentation with LLM API Proxy
+
+- Headless non-interactive launch: `agy -p "prompt"` or `agy --non-interactive --prompt "prompt"`
+- Base URL Override: `AGY_API_BASE_URL` or `--api-base-url`
+- Proxy Environment Variables: `AGY_API_BASE_URL`, `AGY_API_KEY`
+- Synthetic HOME setup: Pre-seed `~/.antigravity/auth.json` and `~/.antigravity/config.toml` with `permission_mode = "always-approve"`.
+
 ### Known issues and quirks
 
 - Requires valid `AGY_API_KEY` or LLM Proxy interceptor when running in non-interactive CI environments.
+
