@@ -488,12 +488,13 @@ their own tool_use_id.
 
 ### Agent-Specific Considerations
 
-| Agent       | Session File Format                     | Tool Use ID Available                 | Sub-Agent Mechanism             | Timing Characteristics                                 |
-| ----------- | --------------------------------------- | ------------------------------------- | ------------------------------- | ------------------------------------------------------ |
-| Claude Code | JSONL with `parentUuid` threading       | Yes (`tool_use_id` on entries)        | `Task` tool, `isSidechain` flag | Session file updated synchronously within same process |
-| Codex       | Rollout JSONL                           | Yes (`id` on function_call entries)   | Nested function_call            | Session file updated after tool completion             |
-| OpenCode    | Multi-file JSON (1.1.x)                 | Yes (`tool_call_id` on tool messages) | None currently                  | Session files updated periodically                     |
-| Goose       | JSONL with `toolRequest`/`toolResponse` | Yes (`id` on toolRequest)             | None currently                  | Session file updated per-turn                          |
+| Agent       | Session File Format                            | Tool Use ID Available                                      | Sub-Agent Mechanism                   | Timing Characteristics                                                                                                       |
+| ----------- | ---------------------------------------------- | ---------------------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | JSONL with `parentUuid` threading              | Yes (`tool_use_id` on entries)                             | `Task` tool, `isSidechain` flag       | Session file updated synchronously within same process                                                                       |
+| Codex       | Rollout JSONL                                  | Yes (`id` on function_call entries)                        | Nested function_call                  | Session file updated after tool completion                                                                                   |
+| OpenCode    | Multi-file JSON (1.1.x)                        | Yes (`tool_call_id` on tool messages)                      | None currently                        | Session files updated periodically                                                                                           |
+| Goose       | JSONL with `toolRequest`/`toolResponse`        | Yes (`id` on toolRequest)                                  | None currently                        | Session file updated per-turn                                                                                                |
+| Grok Build  | JSONL (`chat_history.jsonl` + `updates.jsonl`) | Yes (`tool_calls[].id` / `tool_call_id`; ACP `toolCallId`) | `session_kind: "subagent"` child dirs | `updates.jsonl` streams during turn; `chat_history.jsonl` appends post-tool batch (fusion: expect shim-before-file ordering) |
 
 All agents write tool_use_id in their session files, so the correlation
 key is universally available. The timing of session file updates varies,

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 — document session file format (chat_history.jsonl, events.jsonl, updates.jsonl); capture annotated examples; document tool_use_id extraction and resume semantics
+  :next_steps: M5 — implement full AgentExecutor in crates/ah-agents/src/grok.rs
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M4
+  :current_milestone: M5
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -236,7 +236,7 @@
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1
    :END:
 
@@ -244,20 +244,21 @@
    session writer, and Native TUI harness work in M8–M10.
 
 *** Deliverables
-    - [ ] Document per-session file roles: =chat_history.jsonl=, =events.jsonl=, =updates.jsonl=, =summary.json=
-    - [ ] Capture 5+ example entries covering user/assistant messages, tool calls, tool results, reasoning
-    - [ ] Document session ID format (UUID v7) and cwd-encoding scheme for session paths
-    - [ ] Document resume/continue semantics (=--resume=, =--continue=, =--fork-session=)
-    - [ ] Document =tool_use_id= extraction path from =chat_history.jsonl= tool_calls (fusion correlation key per [[file:AHR-Event-Fusion.md][AHR Event Fusion]])
-    - [ ] Document session-file update timing (sync vs post-tool) for fusion ordering expectations
-    - [ ] Assess surgical trim feasibility for session forking (Agent Time Travel)
-    - [ ] Add "Session File Format" section to agent spec with field-level schema
-    - [ ] Add Grok row to agent-specific table in [[file:AHR-Event-Fusion.md][AHR Event Fusion]]
+    - [X] Document per-session file roles: =chat_history.jsonl=, =events.jsonl=, =updates.jsonl=, =summary.json=
+    - [X] Capture 5+ example entries covering user/assistant messages, tool calls, tool results, reasoning
+    - [X] Document session ID format (UUID v7) and cwd-encoding scheme for session paths
+    - [X] Document resume/continue semantics (=--resume=, =--continue=, =--fork-session=)
+    - [X] Document =tool_use_id= extraction path from =chat_history.jsonl= tool_calls (fusion correlation key per [[file:AHR-Event-Fusion.md][AHR Event Fusion]])
+    - [X] Document session-file update timing (sync vs post-tool) for fusion ordering expectations
+    - [X] Assess surgical trim feasibility for session forking (Agent Time Travel)
+    - [X] Add "Session File Format" section to agent spec with field-level schema
+    - [X] Add Grok row to agent-specific table in [[file:AHR-Event-Fusion.md][AHR Event Fusion]]
 
 *** Verification
     - test_name: verify_grok_session_format_documented
       description: Agent spec documents all session files with annotated examples
-      status: pending
+      status: done
+      file: crates/ah-cli/tests/milestone_lint_grok_session_format_docs.rs
 
 ** M5: Core AgentExecutor Implementation
    :PROPERTIES:
