@@ -1,6 +1,6 @@
 # Grok Build CLI — Integration Notes
 
-> Research completed for M0 (2026-06-29). PoC experimentation completed for M1 (2026-06-29) — see **PoC Experimentation** section below.
+> Research completed for M0 (2026-06-29). PoC experimentation completed for M1 (2026-06-29). Session file format documented for M4 (2026-06-29) — see **Session File Format** and **PoC Experimentation** sections below.
 
 ## Overview
 
@@ -288,20 +288,68 @@ Grok provides **`/rewind`** — an official point-in-time restore covering **bot
 
 ---
 
-### Where are chat sessions stored?
+## Session File Format (M4, v0.2.73)
+
+> Empirical capture date: 2026-06-29. Full reverse-engineering notes:
+> [`specs/Research/Grok-Session-File-Format.md`](../../Research/Grok-Session-File-Format.md).
+
+### Storage layout
 
 Base directory: **`$GROK_HOME`** if set, else **`~/.grok`**.
 
-Layout:
-
 ```
 ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/
+  chat_history.jsonl      # model-facing conversation (fusion primary)
+  updates.jsonl           # ACP session/update stream (authoritative for resume)
+  events.jsonl            # internal telemetry
+  summary.json            # session metadata index
+  rewind_points.jsonl     # filesystem snapshots for /rewind
+  signals.json            # token usage and counters
+  plan.json               # TODO/task list (when present)
+  system_prompt.txt       # frozen system prompt copy
+  prompt_context.json     # prompt assembly metadata
+  resources_state.json    # MCP/resource attachment state
+  terminal/<toolCallId>.log   # per-shell-call stdout/stderr capture
+  subagents/<id>/meta.json    # subagent metadata (parent sessions)
 ```
 
-- **cwd encoding:** URL-encoded absolute path (each `/` becomes a percent-encoded slash; e.g. `/home/user/project`). If encoded name exceeds 255 bytes, Grok uses a slug + hash with `.cwd` file recording the original path.
-- **Session ID:** UUID v7 when Grok-generated; client may supply via `-s` / `--session-id`.
-- **Cross-platform:** Same layout on Linux, macOS, Windows (home directory varies by OS).
-- **Index:** `~/.grok/sessions/session_search.sqlite` for search.
+**Per-cwd index:** `~/.grok/sessions/session_search.sqlite` (full-text search).
+
+#### Session ID format (UUID v7)
+
+Grok-generated session IDs are **UUID version 7** (time-ordered). Example:
+
+<!-- cspell:disable -->
+
+`019f139d-fb6a-7000-9a7e-c72159670611`
+
+<!-- cspell:enable -->
+
+| Property          | Value                                                                             |
+| ----------------- | --------------------------------------------------------------------------------- |
+| Version nibble    | `7` (RFC 9562 UUIDv7)                                                             |
+| Time ordering     | Lexicographic sort ≈ creation order within a cwd group                            |
+| Client override   | `-s` / `--session-id <UUID>` on **new** sessions only (see Resume)                |
+| ACP / JSON output | Same ID in `summary.json` `info.id`, `events.jsonl` `session_id`, ACP `sessionId` |
+
+#### CWD encoding scheme
+
+The middle path component is the **URL-encoded absolute working directory**:
+
+<!-- cspell:disable -->
+
+| Original cwd                                      | Encoded directory name                                      |
+| ------------------------------------------------- | ----------------------------------------------------------- |
+| `/home/zahary/ah/grok-build-support/agent-harbor` | `%2Fhome%2Fzahary%2Fah%2Fgrok-build-support%2Fagent-harbor` |
+| `/tmp/grok-m2-test-2417548`                       | `%2Ftmp%2Fgrok-m2-test-2417548`                             |
+
+<!-- cspell:enable -->
+
+Rules (bundled `17-sessions.md`, confirmed on disk):
+
+- Each `/` in the absolute path becomes `%2F` (leading slash included).
+- If the encoded name exceeds **255 bytes**, Grok uses a **slug + hash** directory and writes a `.cwd` file inside the group recording the original path.
+- Sessions are scoped per encoded cwd; `--continue` resumes the latest session **for the current cwd only**.
 
 **Observed path (Linux, 2026-06-29):**
 
@@ -313,72 +361,320 @@ Layout:
 
 <!-- cspell:enable -->
 
----
+### Per-file roles
 
-### What is the format of the persistent chat sessions?
+| File                  | Written by        | AH consumer role                                            | Resume critical? |
+| --------------------- | ----------------- | ----------------------------------------------------------- | ---------------- |
+| `chat_history.jsonl`  | Grok agent loop   | **Session watcher / EventFusion** — tool_use_id correlation | Yes              |
+| `updates.jsonl`       | ACP emitter       | Resume authority; ACP replay; secondary fusion source       | **Primary**      |
+| `events.jsonl`        | Telemetry         | Diagnostics only — **no tool_use_id** on tool events        | No               |
+| `summary.json`        | Session index     | Title, counts, model, git metadata; fork parent refs        | Yes              |
+| `rewind_points.jsonl` | Rewind subsystem  | Filesystem rewind + trim alignment via `prompt_index`       | For `/rewind`    |
+| `signals.json`        | Metrics collector | Token/turn counters for usage reporting                     | No               |
+| `terminal/*.log`      | Shell tool        | Raw terminal capture keyed by `toolCallId`                  | No               |
 
-**Primary files:**
+Bundled docs state `updates.jsonl` is **authoritative for resume**; `chat_history.jsonl` is the raw model transcript. Agent Harbor's session watcher should prefer `chat_history.jsonl` for `EventFusionBuffer` correlation because it carries stable `tool_calls[].id` / `tool_call_id` pairs.
 
-| File                  | Role                                                              |
-| --------------------- | ----------------------------------------------------------------- |
-| `chat_history.jsonl`  | Raw messages sent to the model (user, assistant, tool, reasoning) |
-| `updates.jsonl`       | ACP `session/update` stream (authoritative for resume)            |
-| `events.jsonl`        | Internal telemetry (turn_started, phase_changed, first_token, …)  |
-| `summary.json`        | Session metadata (title, model, timestamps, message counts)       |
-| `rewind_points.jsonl` | Filesystem snapshots for `/rewind`                                |
-| `signals.json`        | Token usage and counters                                          |
-| `plan.json`           | TODO/task list state                                              |
-| `hunk_records.jsonl`  | File edit hunks (parent sessions)                                 |
-| `terminal/*.log`      | Per-tool-call terminal output captures                            |
+### `chat_history.jsonl` — field-level schema
 
-**`chat_history.jsonl` entry types:** `system`, `user`, `assistant`, `tool_result`, `reasoning`.
+Append-only JSONL. One JSON object per line. `chat_format_version: 1` in `summary.json`.
 
-**Tool-call ID fields (AHR Event Fusion correlation):**
+| `type`        | Required fields                            | Optional / notable fields                                     |
+| ------------- | ------------------------------------------ | ------------------------------------------------------------- |
+| `system`      | `content` (string)                         | First line of every session                                   |
+| `user`        | `content` (array of `{type, text}` blocks) | Multiple user lines per turn (metadata + task prompt)         |
+| `reasoning`   | `id`, `summary`, `status`                  | `encrypted_content` (provider-encrypted reasoning payload)    |
+| `assistant`   | `content`, `model_id`                      | `tool_calls[]`, `model_fingerprint`                           |
+| `tool_result` | `tool_call_id`, `content` (string)         | One line per completed tool; follows parent `assistant` batch |
 
-| Location                                         | Field                   | Example                                                         |
-| ------------------------------------------------ | ----------------------- | --------------------------------------------------------------- |
-| `chat_history.jsonl` assistant `tool_calls[].id` | Primary correlation key | `call-34116d87-1e40-444a-bd34-fd7f1f1a088d-composer_call_fyBcC` |
-| `chat_history.jsonl` `tool_result.tool_call_id`  | Result linkage          | Same ID as initiating call                                      |
-| `updates.jsonl` `toolCallId`                     | ACP stream ID           | Same format in `session/update` events                          |
+**`assistant.tool_calls[]` element:**
 
-**Minimal examples:**
+| Field       | Type   | Description                                 |
+| ----------- | ------ | ------------------------------------------- |
+| `id`        | string | **Fusion key** — full string required       |
+| `name`      | string | Tool name (`Read`, `Shell`, `Glob`, …)      |
+| `arguments` | string | JSON-encoded arguments (string, not object) |
 
-```jsonl
-{"type":"user","content":[{"type":"text","text":"Fix the bug in main.rs"}]}
-{"type":"assistant","content":"Reading the file.","tool_calls":[{"id":"call-abc123-composer_call_xyz","name":"Read","arguments":"{\"path\":\"main.rs\"}"}],"model_id":"grok-composer-2.5-fast"}
-{"type":"tool_result","tool_call_id":"call-abc123-composer_call_xyz","content":"fn main() { ... }"}
+**Tool ID shape (v0.2.73):**
+
 ```
+call-<shared-uuid>-composer_call_<suffix>
+```
+
+Parallel tools from one assistant message share the `<shared-uuid>` prefix but have distinct `-composer_call_*` suffixes. Example family from session `019f139d-…`:
+
+- `call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9`
+- `call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_n1NXQ`
+
+#### Annotated `chat_history.jsonl` examples (real v0.2.73)
+
+**1. `user` — task prompt**
 
 ```jsonl
 {
-  "timestamp": 1782737568,
-  "method": "session/update",
-  "params": {
-    "sessionId": "019f1370-...",
-    "update": {
-      "sessionUpdate": "tool_call",
-      "toolCallId": "call-abc123-composer_call_xyz",
-      "title": "Read",
-      "rawInput": {
-        "path": "main.rs"
-      }
+  "type": "user",
+  "content": [
+    {
+      "type": "text",
+      "text": "Document the Grok session file format for M4."
     }
-  }
+  ]
 }
 ```
 
-**Trim feasibility:** JSONL append-only format can be surgically trimmed at line boundaries. **Requires M1/M4 verification** that Grok tolerates truncated `chat_history.jsonl` + `updates.jsonl` on `--resume`.
+**2. `reasoning` — thinking block (summary visible; body encrypted)**
+
+```jsonl
+{
+  "type": "reasoning",
+  "id": "rs_dbecf732-c54d-9a8d-87e1-78df2c766c89",
+  "summary": [
+    {
+      "type": "summary_text",
+      "text": "The user wants M4 session file format documentation."
+    }
+  ],
+  "encrypted_content": "K41WEz4Y…",
+  "status": "completed"
+}
+```
+
+**3. `assistant` — text + parallel tool calls (fusion IDs assigned here)**
+
+```jsonl
+{
+  "type": "assistant",
+  "content": "I'll start by exploring the workspace.\n",
+  "tool_calls": [
+    {
+      "id": "call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9",
+      "name": "Glob",
+      "arguments": "{\"glob_pattern\":\"**/*Grok*\"}"
+    },
+    {
+      "id": "call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_n1NXQ",
+      "name": "Shell",
+      "arguments": "{\"command\":\"ls ~/.grok/sessions/\",\"description\":\"List sessions\"}"
+    }
+  ],
+  "model_id": "grok-composer-2.5-fast",
+  "model_fingerprint": "fp_c72a2afe18"
+}
+```
+
+**4. `tool_result` — correlated by `tool_call_id`**
+
+```jsonl
+{
+  "type": "tool_result",
+  "tool_call_id": "call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9",
+  "content": "Result of search in '' (total 5 files):\n- ./specs/Public/3rd-Party-Agents/Grok-Build.md\n…"
+}
+```
+
+**5. `tool_result` — shell output (matches `terminal/<toolCallId>.log`)**
+
+````jsonl
+{
+  "type": "tool_result",
+  "tool_call_id": "call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_n1NXQ",
+  "content": "Exit code: 141\n\nCommand output:\n\n```\ntotal 61\n…\n```"
+}
+````
+
+### `updates.jsonl` — ACP `session/update` schema
+
+Append-only JSONL of ACP notifications. Each line:
+
+| Field       | Type   | Description                                |
+| ----------- | ------ | ------------------------------------------ |
+| `timestamp` | number | Unix seconds (agent clock)                 |
+| `method`    | string | Always `"session/update"` for these events |
+| `params`    | object | `sessionId`, `update`, optional `_meta`    |
+
+**`params.update.sessionUpdate` values (observed):**
+
+| `sessionUpdate`       | When emitted          | Fusion relevance                    |
+| --------------------- | --------------------- | ----------------------------------- |
+| `user_message_chunk`  | User prompt appended  | No tool_use_id                      |
+| `agent_thought_chunk` | Reasoning stream      | No tool_use_id                      |
+| `agent_message_chunk` | Assistant text stream | No tool_use_id                      |
+| `tool_call`           | Tool dispatched       | `toolCallId` = fusion key           |
+| `tool_call_update`    | Progress / completion | `toolCallId`; `status`: `completed` |
+
+**Annotated `tool_call` + `tool_call_update` pair (same ID):**
+
+```jsonl
+{"timestamp":1782740552,"method":"session/update","params":{"sessionId":"019f139d-fb6a-7000-9a7e-c72159670611","update":{"sessionUpdate":"tool_call","toolCallId":"call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9","title":"Glob","rawInput":{"glob_pattern":"**/*Grok*"}}}}
+{"timestamp":1782740552,"method":"session/update","params":{"sessionId":"019f139d-fb6a-7000-9a7e-c72159670611","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9","status":"completed","content":[{"type":"content","content":{"type":"text","text":"found 5 matches"}}]}}}
+```
+
+### `events.jsonl` — internal telemetry schema
+
+Append-only JSONL. Useful for latency/permission diagnostics; **not** suitable for `tool_use_id` fusion (`tool_started` / `tool_completed` carry `tool_name` only).
+
+| `type`                 | Key fields                                                |
+| ---------------------- | --------------------------------------------------------- |
+| `turn_started`         | `session_id`, `turn_number`, `model_id`, `schema_version` |
+| `loop_started`         | `loop_index`                                              |
+| `phase_changed`        | `phase` (`waiting_for_model`, `streaming_reasoning`, …)   |
+| `first_token`          | (timestamp only)                                          |
+| `tool_started`         | `tool_name`                                               |
+| `permission_requested` | `tool_name`                                               |
+| `permission_resolved`  | `tool_name`, `decision`, `wait_ms`                        |
+| `tool_completed`       | `tool_name`, `duration_ms`, `outcome`                     |
+
+```jsonl
+{"ts":"2026-06-29T13:42:28.505Z","type":"turn_started","session_id":"019f139d-fb6a-7000-9a7e-c72159670611","turn_number":0,"model_id":"grok-composer-2.5-fast","schema_version":"1.0"}
+{"ts":"2026-06-29T13:42:32.616Z","type":"tool_completed","tool_name":"Glob","duration_ms":0,"outcome":"success"}
+```
+
+### `summary.json` — metadata schema
+
+Single JSON object (atomically replaced; `summary.json.lock` during writes).
+
+| Field                 | Type   | Description                        |
+| --------------------- | ------ | ---------------------------------- |
+| `info.id`             | string | Session UUID                       |
+| `info.cwd`            | string | Absolute workspace path            |
+| `session_summary`     | string | Generated / first-prompt title     |
+| `created_at`          | string | RFC 3339 creation time             |
+| `updated_at`          | string | RFC 3339 last mutation             |
+| `num_messages`        | number | Total persisted messages           |
+| `num_chat_messages`   | number | Chat-visible message count         |
+| `current_model_id`    | string | Active model                       |
+| `chat_format_version` | number | Chat schema version (`1` observed) |
+| `session_kind`        | string | `"primary"` or `"subagent"`        |
+| `git_root_dir`        | string | Detected git root (optional)       |
+| `head_commit`         | string | Git HEAD at last update (optional) |
+| `sandbox_profile`     | string | e.g. `"off"`                       |
+
+### `rewind_points.jsonl` — checkpoint schema
+
+One rewind point per **user prompt** (`prompt_index`). Used by `/rewind` and Agent Time Travel trim alignment.
+
+| Field             | Type   | Description                                        |
+| ----------------- | ------ | -------------------------------------------------- |
+| `prompt_index`    | number | 0-based user-prompt index                          |
+| `created_at`      | string | RFC 3339 timestamp                                 |
+| `file_snapshots`  | object | Map path → `{path, content}` before prompt applied |
+| `after_snapshots` | object | Map path → snapshot after prompt side effects      |
+
+Empty snapshots (prompt with no file mutations):
+
+```jsonl
+{
+  "prompt_index": 0,
+  "created_at": "2026-06-29T12:20:11.718920838Z",
+  "file_snapshots": {},
+  "after_snapshots": {}
+}
+```
+
+File-heavy sessions store full file contents inline (can be large — session `019f1370-…` rewind file ≈ 139 KB).
+
+### Resume, continue, and fork semantics
+
+| Flag / command               | Behavior (v0.2.73)                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------- |
+| `-c` / `--continue`          | Resume **most recent** session for **current cwd**; append new turns            |
+| `-r <ID>` / `--resume <ID>`  | Resume specific session by UUID; **errors** if ID missing under encoded cwd     |
+| `--fork-session`             | With `-r`/`-c`, **copy** history into a **new** session ID instead of appending |
+| `-s <UUID>` / `--session-id` | **New session only** — valid UUID, must not already exist; does **not** resume  |
+| `-s` + `-r`/`--fork-session` | Optional: supply child UUID when forking                                        |
+| `--restore-code`             | Restore git state recorded in `summary.json` on resume                          |
+| `/resume`, `/fork` (TUI)     | Interactive picker / fork with optional git worktree                            |
+
+**Anti-overwrite model:** `--session-id` will error if the UUID already exists under the target cwd. Resuming always uses `-r` or `-c`. This matches Claude Code-style preflight semantics (bundled `14-headless-mode.md`).
+
+**Agent Harbor session forking (M10):** fork writer copies `chat_history.jsonl`, `updates.jsonl`, `summary.json`, and aligned `rewind_points.jsonl` into a synthetic `GROK_HOME`, then launches with `--resume <fork-id>` or pre-seeded files.
+
+### `tool_use_id` extraction for `EventFusionBuffer`
+
+Primary correlation path for [AHR Event Fusion](../AHR-Event-Fusion.md):
+
+```
+chat_history.jsonl  →  parse line
+  type == "assistant" && tool_calls present
+    FOR EACH tool_calls[i]:
+      tool_use_id = tool_calls[i].id        # ToolUse event
+  type == "tool_result"
+    tool_use_id = tool_call_id              # ToolResult event
+```
+
+**Secondary confirmation** (ACP path / earlier signal):
+
+```
+updates.jsonl  →  params.update.toolCallId
+  where sessionUpdate in {"tool_call", "tool_call_update"}
+    && status == "completed" (for results)
+```
+
+**ID equality invariant (verified M1/M4):**
+
+```
+chat_history.tool_calls[].id
+  == chat_history.tool_result.tool_call_id
+  == updates.jsonl.toolCallId
+  == terminal/<toolCallId>.log basename
+```
+
+**Watcher pseudocode (Rust):**
+
+```rust
+fn tool_use_id_from_chat_line(value: &serde_json::Value) -> Option<Vec<(String, String)>> {
+    match value["type"].as_str()? {
+        "assistant" => value["tool_calls"]
+            .as_array()?
+            .iter()
+            .filter_map(|tc| {
+                Some((tc["id"].as_str()?.to_string(), tc["name"].as_str()?.to_string()))
+            })
+            .collect(),
+        "tool_result" => {
+            let id = value["tool_call_id"].as_str()?.to_string();
+            vec![(id, "tool_result".into())]
+        }
+        _ => vec![],
+    }
+}
+```
+
+Do **not** use `events.jsonl` for fusion keys — it lacks per-call IDs.
+
+### Session-file update timing (fusion ordering)
+
+Empirical ordering from session `019f139d-fb6a-7000-9a7e-c72159670611` (v0.2.73):
+
+| Source                | Flush timing                                     | Relative to tool execution                                                       |
+| --------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------- |
+| `updates.jsonl`       | **Streaming** — per chunk / tool lifecycle event | `tool_call` before run; `tool_call_update` `completed` ≈ tool exit               |
+| `events.jsonl`        | **Synchronous** — inline with agent loop         | `tool_started` → `tool_completed` bracket execution                              |
+| `chat_history.jsonl`  | **Post-batch** — after assistant turn segment    | `tool_result` lines appended after tools finish; may trail shim snapshot trigger |
+| `summary.json`        | **Turn boundary** — counts/timestamps updated    | After chat_history segment flushed                                               |
+| `rewind_points.jsonl` | **Per user prompt** — after prompt side effects  | End of prompt handling                                                           |
+
+**Fusion expectation:** treat Grok as **post-tool batch** for `chat_history.jsonl` (similar to Codex). The `EventFusionBuffer` must handle **Case B** (shim snapshot before session file line) more often than Case A. `updates.jsonl` may arrive earlier than `chat_history.jsonl` for the same `toolCallId` — do not double-emit if watching both; prefer `chat_history.jsonl` for `RecAgentEvent` payload text.
+
+### Surgical trim feasibility (session forking)
+
+| Aspect            | Assessment                                                                                                     |
+| ----------------- | -------------------------------------------------------------------------------------------------------------- |
+| Format            | JSONL append-only — line-boundary truncation is structurally straightforward                                   |
+| Alignment key     | `tool_calls[].id` / `tool_call_id` pairs in `chat_history.jsonl`                                               |
+| Coupled files     | Must trim `chat_history.jsonl` + `updates.jsonl` + `rewind_points.jsonl` together at `prompt_index` boundaries |
+| `summary.json`    | Must rewrite `num_messages`, `num_chat_messages`, `updated_at` after trim                                      |
+| `signals.json`    | Counters become stale after trim — safe to delete or rewrite in forked copy                                    |
+| Resume tolerance  | **Unverified empirically** — surgical trim + `--resume` relaunch is M10 acceptance test                        |
+| Safer alternative | `--fork-session` native fork copies consistent state without manual trim                                       |
+
+**Recommended trim invariant:** never leave an `assistant` line with `tool_calls` unless all matching `tool_result` lines (same IDs) are kept, and vice versa. Trim at `prompt_index` boundaries using `rewind_points.jsonl` for filesystem alignment.
 
 ---
 
 ### Reverse-engineering policy for session formats
 
-Per template policy, M1+ will:
-
-1. Record minimal sessions via `grok -p` and `grok agent stdio` against LLM API Proxy.
-2. Capture all files under `<session-uuid>/` with version pin `0.2.73`.
-3. Attempt surgical trim at tool-call boundaries using `tool_calls[].id` / `tool_call_id` alignment.
-4. Relaunch with `--resume` and document tolerance per version in `specs/Research/Grok-Session-File-Format.md` (M4).
+Per template policy, M1+ captured sessions at version pin `0.2.73`. M4 documents the schema here and in [`specs/Research/Grok-Session-File-Format.md`](../../Research/Grok-Session-File-Format.md). M10 validates surgical trim + `--resume` empirically.
 
 ---
 
