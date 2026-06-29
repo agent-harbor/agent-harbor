@@ -24,14 +24,14 @@
 //!    [`crate::server::bootstrap_from_carrier`] reads this env var
 //!    BEFORE the canonical §4 paths and proceeds identically to the
 //!    in-VM path.
-//! 3. Removes any container with the stable name, including a still-
-//!    running one, then starts the project image (interpreted as an OCI
-//!    image reference; the field is reused verbatim to keep the
-//!    `VmLaunchSpec` shape stable across substrates) with `--network
-//!    host` so the in-container enrollment-daemon can dial the host's
-//!    fleet QUIC port without per-port forwarding. The container is
-//!    started in the background; the handler's presence-poll loop
-//!    waits for the enrollment-daemon to dial back over QUIC.
+//! 3. Removes any stale container for the same per-launch bootstrap JTI,
+//!    then starts the project image (interpreted as an OCI image reference;
+//!    the field is reused verbatim to keep the `VmLaunchSpec` shape stable
+//!    across substrates) with `--network host` so the in-container
+//!    enrollment-daemon can dial the host's fleet QUIC port without per-port
+//!    forwarding. The container is started in the background; the handler's
+//!    presence-poll loop waits for the enrollment-daemon to dial back over
+//!    QUIC.
 //!
 //! # Image selection
 //!
@@ -149,7 +149,7 @@ impl DevcontainerSessionLauncher {
     pub fn build_run_argv(&self, spec: &VmLaunchSpec, env_b64: &str) -> Vec<String> {
         let image = std::env::var("AH_DEVCONTAINER_IMAGE_OVERRIDE")
             .unwrap_or_else(|_| spec.vm_name.clone());
-        let container_name = container_name_for_vm_name(&spec.vm_name);
+        let container_name = container_name_for_spec(spec);
 
         // `--network host` lets the in-container enrollment-daemon
         // dial the host's fleet QUIC port without per-port forwarding
@@ -344,7 +344,7 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
         let payload = Self::build_bootstrap_payload(spec);
         let env_b64 = Self::encode_payload_env_value(&payload);
         let argv = self.build_run_argv(spec, &env_b64);
-        let container_name = container_name_for_vm_name(&spec.vm_name);
+        let container_name = container_name_for_spec(spec);
 
         if self.container_is_running(&container_name).await? {
             warn!(
@@ -402,7 +402,7 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
             ));
         }
 
-        let container_name = container_name_for_vm_name(&spec.vm_name);
+        let container_name = container_name_for_spec(spec);
         self.remove_container_for_teardown(&container_name).await
     }
 }
@@ -513,7 +513,7 @@ impl VmSessionLauncher for RoutingVmSessionLauncher {
 /// SC10: container names must match `[a-zA-Z0-9][a-zA-Z0-9_.-]*` for
 /// both Docker and Podman. We sanitize the (potentially OCI-shaped)
 /// `vm_name` value by replacing every disallowed character with `-`
-/// and clamping the length so the final `ah-dc-<sanitized>` fits
+/// and clamping the length so the final per-launch container name fits
 /// within the 253-char limit.
 fn sanitize_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -528,8 +528,8 @@ fn sanitize_name(s: &str) -> String {
     while out.starts_with('-') || out.starts_with('.') {
         out.remove(0);
     }
-    // Hard-cap so `ah-dc-<sanitized>-<jti>` fits within the 253-char
-    // limit. 64 is plenty of headroom.
+    // Hard-cap individual components so `ah-dc-<image>-<jti>` stays
+    // comfortably within Docker/Podman's 253-char limit.
     if out.len() > 64 {
         out.truncate(64);
     }
@@ -539,8 +539,16 @@ fn sanitize_name(s: &str) -> String {
     out
 }
 
-fn container_name_for_vm_name(vm_name: &str) -> String {
-    format!("ah-dc-{}", sanitize_name(vm_name))
+fn container_name_for_spec(spec: &VmLaunchSpec) -> String {
+    container_name_for_launch(&spec.vm_name, &spec.bootstrap_jti)
+}
+
+fn container_name_for_launch(vm_name: &str, bootstrap_jti: &str) -> String {
+    let mut jti = sanitize_name(bootstrap_jti);
+    if jti.len() > 48 {
+        jti.truncate(48);
+    }
+    format!("ah-dc-{}-{jti}", sanitize_name(vm_name))
 }
 
 fn is_missing_container_error(stderr: &str) -> bool {
@@ -655,8 +663,8 @@ mod tests {
             .expect("name flag should be present");
         assert_eq!(
             argv.get(name_pos + 1).map(String::as_str),
-            Some("ah-dc-ah-linux-debian-12-test-latest"),
-            "devcontainer executor name must be stable across launches for the same image"
+            Some("ah-dc-ah-linux-debian-12-test-latest-test-jti-12345678"),
+            "devcontainer executor name must include the per-launch bootstrap JTI"
         );
         assert!(
             argv.iter().any(|a| a == "AH_BOOTSTRAP_PAYLOAD_BASE64=BASE64_BLOB"),
@@ -749,9 +757,55 @@ mod tests {
         assert_eq!(sanitize_name(""), "sandbox");
     }
 
+    #[test]
+    fn container_name_includes_bootstrap_jti_to_isolate_concurrent_sessions() {
+        let first = container_name_for_launch("debian:12-slim", "jti-session-a");
+        let second = container_name_for_launch("debian:12-slim", "jti-session-b");
+
+        assert_ne!(
+            first, second,
+            "two devcontainer sessions for the same image must not share a cleanup handle"
+        );
+        assert_eq!(first, "ah-dc-debian-12-slim-jti-session-a");
+        assert_eq!(second, "ah-dc-debian-12-slim-jti-session-b");
+    }
+
+    #[test]
+    fn build_run_argv_uses_distinct_container_names_for_same_image_sessions() {
+        let launcher = DevcontainerSessionLauncher::with_runtime("docker");
+        let mut first = sample_spec();
+        let mut second = sample_spec();
+        first.bootstrap_jti = "jti-session-a".to_string();
+        second.bootstrap_jti = "jti-session-b".to_string();
+
+        let first_argv = launcher.build_run_argv(&first, "FIRST");
+        let second_argv = launcher.build_run_argv(&second, "SECOND");
+        let first_name = first_argv
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--name").then_some(pair[1].as_str()))
+            .expect("first run argv should include a container name");
+        let second_name = second_argv
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--name").then_some(pair[1].as_str()))
+            .expect("second run argv should include a container name");
+
+        assert_ne!(
+            first_name, second_name,
+            "same-image devcontainer sessions must not share a runtime container name"
+        );
+        assert_eq!(
+            first_name,
+            "ah-dc-ah-linux-debian-12-test-latest-jti-session-a"
+        );
+        assert_eq!(
+            second_name,
+            "ah-dc-ah-linux-debian-12-test-latest-jti-session-b"
+        );
+    }
+
     #[tokio::test]
     #[cfg(unix)]
-    async fn teardown_removes_stable_container_name() {
+    async fn teardown_removes_only_per_launch_container_name() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
         let log = temp.path().join("argv.log");
@@ -772,8 +826,12 @@ mod tests {
         let argv = fs::read_to_string(&log).expect("read fake runtime argv");
         assert_eq!(
             argv.lines().collect::<Vec<_>>(),
-            vec!["rm", "-f", "ah-dc-ah-linux-debian-12-test-latest"],
-            "teardown must force-remove the same stable name used by launch"
+            vec![
+                "rm",
+                "-f",
+                "ah-dc-ah-linux-debian-12-test-latest-test-jti-12345678"
+            ],
+            "teardown must force-remove only the per-launch container used by this session"
         );
     }
 
@@ -852,8 +910,15 @@ mod tests {
         let commands = recorded.lines().collect::<Vec<_>>();
         let rm_pos = commands
             .windows(3)
-            .position(|window| window == ["rm", "-f", "ah-dc-ah-linux-debian-12-test-latest"])
-            .expect("running stale container must be removed before launch");
+            .position(|window| {
+                window
+                    == [
+                        "rm",
+                        "-f",
+                        "ah-dc-ah-linux-debian-12-test-latest-test-jti-12345678",
+                    ]
+            })
+            .expect("running stale container for the same launch must be removed before launch");
         let run_pos = commands
             .iter()
             .position(|line| *line == "run")
