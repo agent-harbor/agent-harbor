@@ -84,9 +84,12 @@ AH_NIX_DEVSHELL = "ci"
 # warms incremental artifacts without linking heavy test binaries. Keep
 # cargo parallelism bounded because first clean materialization runs in an
 # 8 GiB VM/devcontainer and ah-cli's dependency graph is memory-heavy.
+# Disable dev-profile debug info for this cache warmup: review sessions need
+# fast type-check artifacts, not debuginfo-heavy local debugging artifacts.
 CARGO_BUILD_JOBS = "2"
-AH_STARTING_POINT_BUILD_COMMAND = "CARGO_BUILD_JOBS=2 scripts/run-test-suite.sh cargo check --lib --bins -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
-AH_STARTING_POINT_VERIFY_COMMAND = "CARGO_BUILD_JOBS=2 scripts/run-test-suite.sh cargo check --lib --bins --quiet -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+CARGO_PROFILE_DEV_DEBUG = "0"
+AH_STARTING_POINT_BUILD_COMMAND = "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 scripts/run-test-suite.sh cargo check --lib --bins -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 scripts/run-test-suite.sh cargo check --lib --bins --quiet -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
 
 # Copy the VCS-filtered project context as an embedded source input.
 # The bootstrap script moves it into AH_PROJECT_BUILD_ROOT before doing

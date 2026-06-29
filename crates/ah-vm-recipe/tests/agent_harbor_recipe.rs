@@ -343,6 +343,11 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         Some("2"),
         "Linux VM recipe must cap cargo parallelism so starting-point warmups fit the default 8 GiB guest"
     );
+    assert_eq!(
+        stage.env.0.get("CARGO_PROFILE_DEV_DEBUG").map(String::as_str),
+        Some("0"),
+        "Linux VM recipe must disable dev debuginfo for starting-point warmups to reduce guest I/O and memory pressure"
+    );
     let build_command = stage
         .env
         .0
@@ -355,6 +360,10 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert!(
         build_command.contains("CARGO_BUILD_JOBS=2"),
         "Linux VM recipe must pass the cargo job cap through the generated starting-point command; got {build_command}"
+    );
+    assert!(
+        build_command.contains("CARGO_PROFILE_DEV_DEBUG=0"),
+        "Linux VM recipe must pass dev debuginfo suppression through the generated starting-point command; got {build_command}"
     );
     assert!(
         build_command.contains("--lib") && build_command.contains("--bins"),
@@ -384,7 +393,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && verify_command.contains("--lib")
             && verify_command.contains("--bins")
             && verify_command.contains("--quiet")
-            && verify_command.contains("CARGO_BUILD_JOBS=2"),
+            && verify_command.contains("CARGO_BUILD_JOBS=2")
+            && verify_command.contains("CARGO_PROFILE_DEV_DEBUG=0"),
         "Linux VM recipe must verify the primed package targets quietly through cargo check; got {verify_command}"
     );
     assert!(
@@ -552,6 +562,11 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             .0
             .get("CARGO_BUILD_JOBS")
             .unwrap_or_else(|| panic!("{recipe_name} must declare CARGO_BUILD_JOBS"));
+        let cargo_profile_dev_debug = stage
+            .env
+            .0
+            .get("CARGO_PROFILE_DEV_DEBUG")
+            .unwrap_or_else(|| panic!("{recipe_name} must declare CARGO_PROFILE_DEV_DEBUG"));
         assert_ne!(
             source_root, build_root,
             "{recipe_name} must not build in the mounted source checkout"
@@ -593,6 +608,10 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             "{recipe_name} must pass the cargo job cap through the generated starting-point command; got {build_command}"
         );
         assert!(
+            build_command.contains("CARGO_PROFILE_DEV_DEBUG=0"),
+            "{recipe_name} must suppress dev debuginfo in the generated starting-point command; got {build_command}"
+        );
+        assert!(
             build_command.contains("--lib") && build_command.contains("--bins"),
             "{recipe_name} must prime library and binary targets without linking every test binary during starting-point materialization; got {build_command}"
         );
@@ -611,12 +630,17 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
                 && verify_command.contains("--bins")
                 && verify_command.contains("--quiet")
                 && verify_command.contains("CARGO_BUILD_JOBS=2")
+                && verify_command.contains("CARGO_PROFILE_DEV_DEBUG=0")
                 && !verify_command.contains("--workspace"),
             "{recipe_name} must use a bounded quiet verification command, got {verify_command}"
         );
         assert_eq!(
             cargo_build_jobs, "2",
             "{recipe_name} must cap cargo parallelism so starting-point warmups fit default VM/devcontainer memory"
+        );
+        assert_eq!(
+            cargo_profile_dev_debug, "0",
+            "{recipe_name} must disable dev debuginfo so starting-point warmups do not waste guest I/O and memory"
         );
         assert!(
             !verify_command.contains("cargo test"),

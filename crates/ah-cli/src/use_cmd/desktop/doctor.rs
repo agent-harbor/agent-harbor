@@ -8,6 +8,8 @@
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
 #[cfg(target_os = "linux")]
+use super::session;
+#[cfg(target_os = "linux")]
 use ah_automation_sessions::{EntityKind, Registry};
 use anyhow::Result;
 use clap::Args;
@@ -197,8 +199,9 @@ fn build_linux_report() -> CapabilityReport {
     let has_node = has_binary("node");
     let has_appium = has_binary("appium");
     let has_linux_desktop_webdriver = has_linux_desktop_webdriver_runtime();
-    let appium_server_running =
-        appium_default_endpoint_reachable() || managed_appium_endpoint_reachable();
+    let default_appium_server_running = appium_default_endpoint_reachable();
+    let managed_appium_server_running = managed_appium_endpoint_reachable();
+    let appium_server_running = default_appium_server_running || managed_appium_server_running;
     let has_ffmpeg = has_binary("ffmpeg");
     let has_grim = has_binary("grim");
     let has_screenshot_capture =
@@ -211,29 +214,39 @@ fn build_linux_report() -> CapabilityReport {
         || std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var_os("DISPLAY").is_some();
 
+    let tree_read = build_entry(
+        "tree.read",
+        &[
+            ("atspi-2", has_atspi),
+            ("appium", has_appium),
+            ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
+            ("appium-server", appium_server_running),
+            ("node", has_node),
+        ],
+    );
+    let mut tree_write = build_entry(
+        "tree.write",
+        &[
+            ("atspi-2", has_atspi),
+            ("appium", has_appium),
+            ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
+            ("appium-server", appium_server_running),
+            ("node", has_node),
+        ],
+    );
+    apply_managed_tree_write_limitations(
+        &mut tree_write,
+        default_appium_server_running,
+        managed_appium_server_running,
+    );
+
     let caps = vec![
         // tree.read — requires AT-SPI + Appium
-        build_entry(
-            "tree.read",
-            &[
-                ("atspi-2", has_atspi),
-                ("appium", has_appium),
-                ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
-                ("appium-server", appium_server_running),
-                ("node", has_node),
-            ],
-        ),
-        // tree.write — same requirements as tree.read
-        build_entry(
-            "tree.write",
-            &[
-                ("atspi-2", has_atspi),
-                ("appium", has_appium),
-                ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
-                ("appium-server", appium_server_running),
-                ("node", has_node),
-            ],
-        ),
+        tree_read,
+        // tree.write — same service requirements as tree.read, plus a managed
+        // sway session must expose input-capable seats for keyboard/pointer
+        // commands.
+        tree_write,
         // script — requires compositor + node
         build_entry(
             "script",
@@ -280,6 +293,54 @@ fn build_linux_report() -> CapabilityReport {
         execution_mode,
         capabilities: caps,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_managed_tree_write_limitations(
+    entry: &mut CapabilityEntry,
+    default_appium_server_running: bool,
+    managed_appium_server_running: bool,
+) {
+    if entry.state != CapabilityState::Available
+        || default_appium_server_running
+        || !managed_appium_server_running
+    {
+        return;
+    }
+
+    if let Some(details) = managed_tree_write_limitation() {
+        entry.state = CapabilityState::Degraded;
+        entry.reason_code = Some("input_not_available".to_string());
+        entry.details = Some(format!(
+            "{details}; keyboard and pointer commands will fail until the desktop session has an input-capable seat"
+        ));
+        if !entry.requires.iter().any(|requirement| requirement == "input-capable-seat") {
+            entry.requires.push("input-capable-seat".to_string());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn managed_tree_write_limitation() -> Option<String> {
+    let registry = Registry::open(EntityKind::Desktop).ok()?;
+    let entities = registry.list().ok()?;
+    let mut first_error = None;
+
+    for entity in entities.iter().filter(|entity| {
+        entity
+            .rpc_endpoint
+            .as_deref()
+            .and_then(|endpoint| endpoint.strip_prefix("appium:"))
+            .is_some_and(appium_endpoint_reachable)
+    }) {
+        match session::ensure_managed_sway_accepts_input(entity) {
+            Ok(()) => return None,
+            Err(error) if first_error.is_none() => first_error = Some(error.to_string()),
+            Err(_) => {}
+        }
+    }
+
+    first_error
 }
 
 #[cfg(target_os = "linux")]
@@ -584,6 +645,93 @@ mod tests {
             entry.state,
             CapabilityState::Available,
             "tree.read should be available when a managed WebDriver session is alive; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(desktop_doctor_env)]
+    fn managed_desktop_session_without_input_seat_degrades_tree_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = write_test_log(
+            "managed-desktop-session-no-input-seat",
+            "verifies ah desktop doctor does not report tree.write as fully available for managed sway sessions without input seats\n",
+        );
+        let temp = tempfile::tempdir().expect("temp registry dir");
+        let runtime_dir = temp.path().join("runtime");
+        fs::create_dir_all(&runtime_dir).expect("runtime dir");
+        let fake_bin = temp.path().join("fake-bin");
+        fs::create_dir_all(&fake_bin).expect("fake bin dir");
+        let swaymsg = fake_bin.join("swaymsg");
+        fs::write(
+            &swaymsg,
+            "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":0,\"devices\":[]}]\\n' ;;\nesac\n",
+        )
+        .expect("write fake swaymsg");
+        let mut permissions = fs::metadata(&swaymsg).expect("fake swaymsg metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&swaymsg, permissions).expect("chmod fake swaymsg");
+
+        let _sessions_env = EnvGuard::set("AH_AUTOMATION_SESSIONS_DIR", temp.path());
+        let _runtime_env = EnvGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
+        let _path_env = EnvGuard::set("PATH", &fake_bin);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake WebDriver listener");
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let process = read_process_info(std::process::id())
+            .expect("read current process")
+            .expect("current process should be visible");
+        fs::write(
+            runtime_dir.join(format!("ah-cu-{}-doctor-ipc", process.pid)),
+            "",
+        )
+        .expect("fake sway IPC socket marker");
+
+        let registry = Registry::open(EntityKind::Desktop).expect("open desktop registry");
+        registry
+            .register(NewEntity {
+                id: "d-managed-doctor-no-input".to_string(),
+                name: None,
+                profile: "local".to_string(),
+                pid: process.pid,
+                pid_start_time: process.start_time,
+                owner_pid: process.pid,
+                owner_pid_start_time: process.start_time,
+                rpc_endpoint: Some(format!("appium:{endpoint}")),
+                idle_timeout: Duration::from_secs(1800),
+            })
+            .expect("register fake managed desktop session");
+
+        let mut entry = build_entry(
+            "tree.write",
+            &[
+                ("atspi-2", true),
+                ("appium", true),
+                ("selenium-webdriver-at-spi", true),
+                ("appium-server", managed_appium_endpoint_reachable()),
+                ("node", true),
+            ],
+        );
+        apply_managed_tree_write_limitations(&mut entry, false, true);
+
+        assert_eq!(
+            entry.state,
+            CapabilityState::Degraded,
+            "tree.write should be degraded when only managed sessions are reachable and sway reports no input seat; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(entry.reason_code.as_deref(), Some("input_not_available"));
+        assert!(
+            entry.requires.iter().any(|requirement| requirement == "input-capable-seat"),
+            "degraded tree.write entry should expose the missing input seat requirement: {entry:?}; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            entry.details.as_deref().unwrap_or_default().contains("no input-capable seat"),
+            "degraded tree.write details should explain the unavailable input seat: {entry:?}; {}",
             log_failure_hint(&log)
         );
     }
