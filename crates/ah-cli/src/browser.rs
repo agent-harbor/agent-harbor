@@ -1768,16 +1768,7 @@ fn packaged_wait_for(selector: Option<&str>, timeout: Duration) -> Result<String
         Some(selector) => match selector.strip_prefix("text=") {
             Some(text) => format!(
                 r#"
-await browser.evaluate(async (needle, timeoutMs) => {{
-  const deadline = Date.now() + Number(timeoutMs);
-  while (Date.now() <= deadline) {{
-    const body = document.body;
-    const pageText = body ? (body.innerText || body.textContent || "") : "";
-    if (pageText.includes(needle)) return true;
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }}
-  throw new Error(`text not found before timeout: ${{needle}}`);
-}}, {needle}, {timeout_ms});
+await browser.waitForText({needle}, {{ timeout: {timeout_ms} }});
 "#,
                 needle = js_string(text)?,
                 timeout_ms = timeout.as_millis(),
@@ -3021,8 +3012,8 @@ mod tests {
         log.record(&script);
 
         assert!(
-            script.contains("browser.evaluate"),
-            "text selectors should evaluate page text; {} script={script}",
+            script.contains("browser.waitForText"),
+            "text selectors should use first-class text polling; {} script={script}",
             log.failure_context()
         );
         assert!(
@@ -3033,6 +3024,11 @@ mod tests {
         assert!(
             script.contains("7000"),
             "text selector should use the command timeout budget; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            !script.contains("browser.evaluate"),
+            "text selectors should not inject a long page-side polling promise; {} script={script}",
             log.failure_context()
         );
         assert!(

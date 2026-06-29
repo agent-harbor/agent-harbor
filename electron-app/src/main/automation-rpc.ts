@@ -1239,6 +1239,22 @@ export class AutomationRpcServer {
         }
         throw browserError('SELECTOR_NOT_FOUND', `selector not found before timeout: ${selector}`);
       },
+      waitForText: async (text: string, opts?: { timeout?: number }) => {
+        const needle = String(text ?? '');
+        const deadline = Date.now() + (opts?.timeout ?? 60000);
+        while (Date.now() < deadline) {
+          const ok = await runInPage<boolean>(
+            `(() => {
+              const body = document.body;
+              const pageText = body ? (body.innerText || body.textContent || "") : "";
+              return pageText.includes(${JSON.stringify(needle)});
+            })()`,
+          );
+          if (ok) return;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw browserError('SELECTOR_NOT_FOUND', `text not found before timeout: ${needle}`);
+      },
       cookies: async (domain?: string) => {
         return instance.electronSession.cookies.get(domain ? { domain } : {});
       },

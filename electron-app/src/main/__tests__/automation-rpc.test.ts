@@ -176,6 +176,8 @@ interface AutomationRpcTestState {
   capturePageCalls: number;
   paintInvalidations: number;
   paintFrameQueue: MockPaintFrame[];
+  executeJavaScriptCalls: string[];
+  textProbeResults: boolean[];
   launchPersistentContextCalls: unknown[][];
 }
 
@@ -198,6 +200,8 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     capturePageCalls: 0,
     paintInvalidations: 0,
     paintFrameQueue: [],
+    executeJavaScriptCalls: [],
+    textProbeResults: [],
     launchPersistentContextCalls: [],
   };
 }
@@ -306,7 +310,14 @@ export class BrowserWindow {
         }
       },
       setWindowOpenHandler: () => undefined,
-      executeJavaScript: async () => undefined,
+      executeJavaScript: async script => {
+        const source = String(script);
+        state().executeJavaScriptCalls.push(source);
+        if (source.includes('pageText.includes')) {
+          return state().textProbeResults.shift() ?? false;
+        }
+        return undefined;
+      },
       getURL: () => this.loadedUrls.at(-1) || 'about:blank',
       stop: () => {
         this.stopCount += 1;
@@ -887,6 +898,58 @@ test.describe('modern browser automation path', () => {
 
       expect(state.paintInvalidations).toBe(2);
       expect(state.capturePageCalls).toBe(0);
+    });
+  });
+
+  test('sessionEvalScript text waits poll renderer between checks', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('text-wait-profile');
+      state.textProbeResults.push(false, true);
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          113,
+        );
+        const openResponse = rpcResponse(openMessages, 113);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'text-wait-profile', root: profilePath },
+            script:
+              'await browser.waitForText("Session Timeline", { timeout: 500 }); return "visible";',
+            options: { timeoutMs: 1000 },
+          },
+          114,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 114);
+        expect(evalResponse.result).toMatchObject({
+          result: 'visible',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      const textProbes = state.executeJavaScriptCalls.filter(source =>
+        source.includes('pageText.includes'),
+      );
+      expect(textProbes).toHaveLength(2);
+      expect(textProbes[0]).toContain('Session Timeline');
     });
   });
 

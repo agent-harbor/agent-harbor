@@ -524,6 +524,18 @@ async function main() {
         throw rpcError('SELECTOR_NOT_FOUND', `selector not found: ${selector}`);
       }
     },
+    async waitForText(text, opts = {}) {
+      const needle = String(text ?? '');
+      const timeout = Number(opts.timeout ?? 60000);
+      const deadline = Date.now() + (Number.isFinite(timeout) && timeout >= 0 ? timeout : 60000);
+      while (Date.now() <= deadline) {
+        if (stripTags(currentHtml).includes(needle)) {
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw rpcError('SELECTOR_NOT_FOUND', `text not found before timeout: ${needle}`);
+    },
     async cookies() {
       return [];
     },
