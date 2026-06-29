@@ -42,13 +42,38 @@ else
   SOCKET_PATH="$RUNTIME_BASE/agentfsd/ah-fs-snapshots-daemon"
 fi
 
-# Check if daemon is running
+# Check if daemon is running.
+PING_OUTPUT=""
 daemon_is_running() {
+  PING_OUTPUT=""
   if [ -x "$CLI_BIN" ]; then
-    "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null
+    if PING_OUTPUT="$("$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>&1)"; then
+      return 0
+    fi
+    [ -e "$SOCKET_PATH" ] && printf '%s\n' "$PING_OUTPUT" | grep -qi "permission denied"
   else
     [ -e "$SOCKET_PATH" ]
   fi
+}
+
+daemon_socket_permission_denied() {
+  [ -e "$SOCKET_PATH" ] && printf '%s\n' "$PING_OUTPUT" | grep -qi "permission denied"
+}
+
+ensure_sudo() {
+  if [ "$(id -u)" = "0" ]; then
+    return 0
+  fi
+
+  if sudo -n true >/dev/null 2>&1; then
+    return 0
+  fi
+
+  echo "sudo authentication required to stop the AgentFS snapshots daemon..."
+  sudo -v || {
+    echo "sudo auth failed; cannot stop daemon"
+    exit 1
+  }
 }
 
 # Find the PID of the daemon listening on the socket.
@@ -76,7 +101,12 @@ cleanup_transient_unit() {
   # to the socket; older versions used a fixed name (kept as fallback).
   local sudo_prefix=()
   if [ "$(id -u)" != "0" ]; then
-    sudo_prefix=(sudo)
+    if sudo -n true >/dev/null 2>&1; then
+      sudo_prefix=(sudo -n)
+    else
+      echo "Skipping transient systemd unit cleanup; sudo authentication is not currently available." >&2
+      return 1
+    fi
   fi
   local units=()
   if [ -r "$SOCKET_PATH.unit" ]; then
@@ -105,17 +135,17 @@ cleanup_transient_unit() {
 
 if ! daemon_is_running; then
   echo "AH filesystem snapshots daemon is not running (socket: $SOCKET_PATH)"
-  cleanup_transient_unit
+  cleanup_transient_unit || true
   exit 0
 fi
 
-if ! sudo -n true >/dev/null 2>&1; then
-  echo "sudo authentication required to stop the AgentFS snapshots daemon..."
-  sudo -v || {
-    echo "sudo auth failed; cannot stop daemon"
-    exit 1
-  }
+if daemon_socket_permission_denied; then
+  echo "AH filesystem snapshots daemon socket exists but is not accessible to $USER:" >&2
+  echo "  $SOCKET_PATH" >&2
+  echo "daemonctl error: $PING_OUTPUT" >&2
 fi
+
+ensure_sudo
 
 echo "Stopping AH filesystem snapshots daemon (socket: $SOCKET_PATH)..."
 
@@ -126,7 +156,7 @@ if [ -z "$DAEMON_PID" ]; then
   echo "Warning: Could not determine daemon PID from socket, daemon may not be running"
   if [ -e "$SOCKET_PATH" ]; then
     echo "Cleaning up stale socket..."
-    sudo rm -f "$SOCKET_PATH"
+    sudo -n rm -f "$SOCKET_PATH"
   fi
   cleanup_transient_unit
   exit 0
@@ -146,7 +176,7 @@ if [ "$DAEMON_PID" -lt 100 ] 2>/dev/null; then
 fi
 
 # Graceful stop (SIGINT)
-sudo kill -INT "$DAEMON_PID" 2>/dev/null || true
+sudo -n kill -INT "$DAEMON_PID" 2>/dev/null || true
 
 cleanup_transient_unit
 
@@ -159,12 +189,12 @@ for _ in {1..10}; do
 done
 
 echo "Warning: Daemon didn't shut down gracefully, force killing..."
-sudo kill -KILL "$DAEMON_PID" 2>/dev/null || true
+sudo -n kill -KILL "$DAEMON_PID" 2>/dev/null || true
 sleep 1
 
 if [ -e "$SOCKET_PATH" ]; then
   echo "Warning: Socket still exists, cleaning up..."
-  sudo rm -f "$SOCKET_PATH"
+  sudo -n rm -f "$SOCKET_PATH"
 fi
 
 echo "AH filesystem snapshots daemon forcefully stopped"
