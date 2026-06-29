@@ -123,6 +123,7 @@ pub enum SessionFileAgent {
     Goose,
     Opencode,
     Grok,
+    AntiGravity,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -746,6 +747,9 @@ async fn create_watcher(
             SessionFileAgent::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Opencode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::AntiGravity => {
+                bail!("AntiGravity session watcher is implemented in M8");
+            }
         };
         return Ok((watcher, agent));
     }
@@ -908,6 +912,7 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
             file_name == "opencode-stable.db" || extension == "json" || extension == "db"
         }
         SessionFileAgent::Grok => file_name == "chat_history.jsonl",
+        SessionFileAgent::AntiGravity => file_name == "transcript.jsonl",
     }
 }
 
@@ -960,6 +965,54 @@ impl AgentSessionWriter for UnimplementedGrokSessionWriter {
     }
 }
 
+struct UnimplementedAntiGravitySessionWriter;
+
+impl AgentSessionWriter for UnimplementedAntiGravitySessionWriter {
+    fn agent_type(&self) -> AgentType {
+        AgentType::AntiGravity
+    }
+
+    fn generate_session_file(
+        &self,
+        _timeline: &ObservedEventTimeline,
+        _up_to_event_index: usize,
+        _session_metadata: &SessionMetadata,
+    ) -> AhCoreResult<SessionFileContent> {
+        Err(AhCoreError::generic(
+            "AntiGravity session writer is not yet implemented",
+        ))
+    }
+
+    fn trim_session_file(
+        &self,
+        _original_path: &Path,
+        _up_to_event_index: usize,
+        _timeline: &ObservedEventTimeline,
+    ) -> AhCoreResult<SessionFileContent> {
+        Err(AhCoreError::generic(
+            "AntiGravity session writer is not yet implemented",
+        ))
+    }
+
+    fn inject_message(
+        &self,
+        _session_content: &mut SessionFileContent,
+        _message: &str,
+    ) -> AhCoreResult<()> {
+        Err(AhCoreError::generic(
+            "AntiGravity session writer is not yet implemented",
+        ))
+    }
+
+    fn file_extension(&self) -> &'static str {
+        "jsonl"
+    }
+
+    fn storage_pattern(&self, project_path: &Path) -> PathBuf {
+        project_path.join(".antigravity").join("sessions")
+    }
+}
+
 fn writer_for_agent(
     agent: SessionFileAgent,
     target_version: Option<&str>,
@@ -974,6 +1027,7 @@ fn writer_for_agent(
         SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
         SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
         SessionFileAgent::Grok => Box::new(UnimplementedGrokSessionWriter),
+        SessionFileAgent::AntiGravity => Box::new(UnimplementedAntiGravitySessionWriter),
     }
 }
 
@@ -1312,8 +1366,9 @@ impl SessionFileAgent {
             "goose" => Ok(Self::Goose),
             "opencode" => Ok(Self::Opencode),
             "grok" => Ok(Self::Grok),
+            "antigravity" | "agy" => Ok(Self::AntiGravity),
             _ => bail!(
-                "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, or grok"
+                "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, or antigravity"
             ),
         }
     }
@@ -1325,6 +1380,7 @@ impl SessionFileAgent {
             SessionFileAgent::Goose => "goose",
             SessionFileAgent::Opencode => "opencode",
             SessionFileAgent::Grok => "grok",
+            SessionFileAgent::AntiGravity => "antigravity",
         }
     }
 
@@ -1335,6 +1391,7 @@ impl SessionFileAgent {
             SessionFileAgent::Goose => "jsonl",
             SessionFileAgent::Opencode => "json",
             SessionFileAgent::Grok => "jsonl",
+            SessionFileAgent::AntiGravity => "jsonl",
         }
     }
 
@@ -1345,6 +1402,7 @@ impl SessionFileAgent {
             SessionFileAgent::Goose => AgentType::Goose,
             SessionFileAgent::Opencode => AgentType::OpenCode,
             SessionFileAgent::Grok => AgentType::Grok,
+            SessionFileAgent::AntiGravity => AgentType::AntiGravity,
         }
     }
 
@@ -1355,6 +1413,7 @@ impl SessionFileAgent {
             AgentType::Goose => Some(SessionFileAgent::Goose),
             AgentType::OpenCode => Some(SessionFileAgent::Opencode),
             AgentType::Grok => Some(SessionFileAgent::Grok),
+            AgentType::AntiGravity => Some(SessionFileAgent::AntiGravity),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }

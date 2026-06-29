@@ -166,6 +166,7 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
             "NODE_OPTIONS",
         ],
         AgentSoftware::Grok => &["XAI_API_KEY", "GROK_HOME", "GROK_CLI_CHAT_PROXY_BASE_URL"],
+        AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_HOME", "AGY_API_BASE_URL"],
         _ => &[],
     };
 
@@ -277,6 +278,9 @@ pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String
             with_backend("cli-chat-proxy.grok.com=https://cli-chat-proxy.grok.com"),
             with_backend("api.x.ai=https://api.x.ai"),
         ],
+        AgentSoftware::AntiGravity => vec![with_backend(
+            "antigravity.googleapis.com=https://antigravity.googleapis.com",
+        )],
         _ => Vec::new(),
     }
 }
@@ -1095,6 +1099,12 @@ define_agent_launcher!(
 define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
 
 define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent");
+
+define_agent_launcher!(
+    AntiGravityArgs,
+    AgentSoftware::AntiGravity,
+    "Launch AntiGravity CLI agent"
+);
 
 #[cfg(test)]
 mod tests {

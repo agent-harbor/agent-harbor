@@ -555,6 +555,8 @@ pub enum AgentType {
     OpenCode,
     /// xAI Grok Build CLI agent
     Grok,
+    /// Google AntiGravity CLI agent
+    AntiGravity,
     /// Mock agent for testing purposes
     MockAgent,
     /// Unknown or custom agent type
@@ -570,6 +572,7 @@ impl AgentType {
             AgentType::Goose => "Goose",
             AgentType::OpenCode => "OpenCode",
             AgentType::Grok => "Grok Build",
+            AgentType::AntiGravity => "AntiGravity",
             AgentType::MockAgent => "Mock Agent",
             AgentType::Unknown(name) => name,
         }

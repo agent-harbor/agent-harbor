@@ -338,6 +338,9 @@ pub enum Commands {
     /// Launch Qwen Code agent
     #[command(name = "qwen")]
     QwenAgent(agent_launchers::QwenArgs),
+    /// Launch AntiGravity CLI agent
+    #[command(name = "agy")]
+    AgyAgent(agent_launchers::AntiGravityArgs),
 
     // ----- Workflow commands -----
     /// Launch a coding/implementation agent
@@ -521,6 +524,7 @@ impl Cli {
             Some(Commands::Cursor(_)) => {}
             Some(Commands::OpencodeAgent(_)) => {}
             Some(Commands::QwenAgent(_)) => {}
+            Some(Commands::AgyAgent(_)) => {}
             Some(Commands::Code(_)) => {}
             Some(Commands::Review(_)) => {}
             Some(Commands::Implement(_)) => {}

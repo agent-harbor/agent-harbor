@@ -152,9 +152,9 @@ impl AgentSoftware {
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
-            AgentSoftware::Amp => "amp",        // Amp CLI binary
+            AgentSoftware::Amp => "amp",         // Amp CLI binary
             AgentSoftware::AntiGravity => "agy", // AntiGravity CLI binary
-            AgentSoftware::Acp => "acp-client", // Generic ACP client
+            AgentSoftware::Acp => "acp-client",  // Generic ACP client
             AgentSoftware::CloudCodex => "cloud-codex-adapter",
             AgentSoftware::CloudCopilot => "cloud-copilot-adapter",
             AgentSoftware::CloudCursor => "cloud-cursor-adapter",
@@ -335,7 +335,12 @@ impl AgentSoftware {
     pub fn supports_resume(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::Grok | Self::AntiGravity
+            Self::Claude
+                | Self::Codex
+                | Self::Opencode
+                | Self::Goose
+                | Self::Grok
+                | Self::AntiGravity
         )
     }
 
@@ -372,7 +377,9 @@ impl AgentSoftware {
     /// tool calls to ensure compatibility with all agents.
     pub fn interrupted_subagent_resume_behavior(&self) -> InterruptedSubAgentResumeBehavior {
         match self {
-            Self::Claude | Self::Goose | Self::AntiGravity => InterruptedSubAgentResumeBehavior::DropDanglingCall,
+            Self::Claude | Self::Goose | Self::AntiGravity => {
+                InterruptedSubAgentResumeBehavior::DropDanglingCall
+            }
             Self::Codex => InterruptedSubAgentResumeBehavior::SynthesizeAbortedResult,
             Self::Opencode => InterruptedSubAgentResumeBehavior::SessionCorrupts,
             _ => InterruptedSubAgentResumeBehavior::NotApplicable,
