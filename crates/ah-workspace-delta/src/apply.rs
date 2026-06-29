@@ -456,13 +456,13 @@ fn prepare_delta_file_target(repo: &VcsRepo, path: &str) -> Result<PathBuf, Delt
     validate_relative_delta_path(path)?;
 
     let repo_root = repo.root().canonicalize()?;
-    let target_path = repo.root().join(path);
+    let target_path = repo_root.join(path);
     let parent = target_path.parent().ok_or_else(|| DeltaApplyError::InvalidPath {
         path: path.to_string(),
         reason: "path has no parent directory".to_string(),
     })?;
 
-    std::fs::create_dir_all(parent)?;
+    create_delta_parent_dirs(&repo_root, Path::new(path), path)?;
     let parent_root = parent.canonicalize()?;
     if !parent_root.starts_with(&repo_root) {
         return Err(DeltaApplyError::InvalidPath {
@@ -483,6 +483,56 @@ fn prepare_delta_file_target(repo: &VcsRepo, path: &str) -> Result<PathBuf, Delt
     }
 
     Ok(target_path)
+}
+
+fn create_delta_parent_dirs(
+    repo_root: &Path,
+    relative_path: &Path,
+    original_path: &str,
+) -> Result<(), DeltaApplyError> {
+    let Some(parent) = relative_path.parent() else {
+        return Err(DeltaApplyError::InvalidPath {
+            path: original_path.to_string(),
+            reason: "path has no parent directory".to_string(),
+        });
+    };
+
+    let mut current = repo_root.to_path_buf();
+    for component in parent.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                current.push(name);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(DeltaApplyError::InvalidPath {
+                            path: original_path.to_string(),
+                            reason: "parent path contains a symlink".to_string(),
+                        });
+                    }
+                    Ok(metadata) if metadata.is_dir() => {}
+                    Ok(_) => {
+                        return Err(DeltaApplyError::InvalidPath {
+                            path: original_path.to_string(),
+                            reason: "parent path contains a non-directory entry".to_string(),
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&current)?;
+                    }
+                    Err(error) => return Err(DeltaApplyError::Io(error)),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(DeltaApplyError::InvalidPath {
+                    path: original_path.to_string(),
+                    reason: "parent path contains invalid components".to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_relative_delta_path(path: &str) -> Result<(), DeltaApplyError> {
@@ -1156,7 +1206,7 @@ mod tests {
             DeltaApplyError::InvalidPath { path, reason } => {
                 assert_eq!(path, "escape-link/owned.txt");
                 assert!(
-                    reason.contains("escapes repository root"),
+                    reason.contains("symlink"),
                     "unexpected invalid path reason: {reason}"
                 );
             }
@@ -1166,6 +1216,71 @@ mod tests {
         assert!(
             !outside_file.exists(),
             "malicious delta must not write through symlinked directories"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delta_application_rejects_symlinked_parent_without_creating_outside_dirs() {
+        if !git_available() {
+            tracing::warn!("skipping test: git command not available");
+            return;
+        }
+        let log_path = write_test_log(
+            "delta-application-symlinked-parent-no-outside-dir",
+            "verifies malicious deltas cannot create directories through symlinked parents\n",
+        );
+
+        let test_repo = create_git_repo(None).await.unwrap();
+        let repo_path = &test_repo.path;
+        let ancestor_commit = git_cmd(repo_path, &["rev-parse", "HEAD"]);
+        let outside_dir = tempfile::TempDir::new().expect("outside temp dir");
+        let outside_created_dir = outside_dir.path().join("created-outside");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside_dir.path(), repo_path.join("escape-link"))
+            .expect("create symlink escape");
+
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside_dir.path(), repo_path.join("escape-link"))
+            .expect("create symlink escape");
+
+        let delta = WorkspaceDelta {
+            ancestor_commit: ancestor_commit.clone(),
+            head_commit: ancestor_commit,
+            committed_patch: None,
+            staged_patch: None,
+            unstaged_patch: None,
+            untracked_files: vec![UntrackedFile {
+                path: "escape-link/created-outside/owned.txt".to_string(),
+                content: b"outside repo".to_vec(),
+                is_executable: false,
+            }],
+            binary_files: Vec::new(),
+        };
+
+        let target_vcs = VcsRepo::new(repo_path).expect("failed to open target VcsRepo");
+        let err = apply_delta(&target_vcs, &delta)
+            .expect_err("delta application should reject symlinked parent escape");
+
+        match err {
+            DeltaApplyError::InvalidPath { path, reason } => {
+                assert_eq!(path, "escape-link/created-outside/owned.txt");
+                assert!(
+                    reason.contains("symlink") || reason.contains("escapes repository root"),
+                    "unexpected invalid path reason: {reason}; log={}",
+                    log_path.display()
+                );
+            }
+            other => panic!(
+                "expected invalid path error, got {other:?}; log={}",
+                log_path.display()
+            ),
+        }
+
+        assert!(
+            !outside_created_dir.exists(),
+            "malicious delta must not create directories through symlinked parents; log={}",
+            log_path.display()
         );
     }
 
