@@ -1214,7 +1214,7 @@ research phase (M0–M1) is to fill out
 
 ** M6: CLI Integration and Direct Launcher
    :PROPERTIES:
-   :status: pending
+   :status: done
    :prerequisites: M5
    :END:
 
@@ -1459,7 +1459,7 @@ M2: in_progress (onboarding bypass partially documented)
 M3: done (credentials documented)
 M4: pending (session file format not yet documented)
 M5: done (AgentExecutor implemented)
-M6: done (CLI integration complete)
+M6: done (Grok CLI integration complete — ah grok launcher, start.rs wiring, common_agent_flags)
 M7: pending (no output matcher yet)
 M8: pending (no session watcher yet)
 M9: pending (no E2E tests yet)

@@ -434,6 +434,11 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::OpenCode;
     }
 
+    // Grok Build: ~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl
+    if path_str.contains(".grok/sessions/") && path_str.ends_with("chat_history.jsonl") {
+        return AgentType::Grok;
+    }
+
     AgentType::Unknown("unknown".to_string())
 }
 
@@ -460,6 +465,11 @@ pub async fn create_watcher_for_path(
         AgentType::Codex => Box::new(CodexSessionWatcher::new(path.to_path_buf())),
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
         AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
+        AgentType::Grok => {
+            return Err(SessionWatcherError::UnsupportedAgent(
+                "Grok Build session watcher is not yet implemented (M8)".to_string(),
+            ));
+        }
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }

@@ -165,6 +165,7 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
             "AH_CURSOR_FORCE_HTTP1_AGENT",
             "NODE_OPTIONS",
         ],
+        AgentSoftware::Grok => &["XAI_API_KEY", "GROK_HOME", "GROK_CLI_CHAT_PROXY_BASE_URL"],
         _ => &[],
     };
 
@@ -272,6 +273,10 @@ pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String
         AgentSoftware::Qwen | AgentSoftware::Goose => {
             vec![with_backend("api.openai.com=https://api.openai.com")]
         }
+        AgentSoftware::Grok => vec![
+            with_backend("cli-chat-proxy.grok.com=https://cli-chat-proxy.grok.com"),
+            with_backend("api.x.ai=https://api.x.ai"),
+        ],
         _ => Vec::new(),
     }
 }
@@ -1089,6 +1094,8 @@ define_agent_launcher!(
 
 define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
 
+define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1541,6 +1548,7 @@ mod tests {
         let cursor = request_capture_default_routes(AgentSoftware::CursorCli);
         let gemini = request_capture_default_routes(AgentSoftware::Gemini);
         let opencode = request_capture_default_routes(AgentSoftware::Opencode);
+        let grok = request_capture_default_routes(AgentSoftware::Grok);
 
         assert!(claude.iter().any(|route| route.starts_with("api.anthropic.com=")));
         assert!(codex.iter().any(|route| route.starts_with("api.openai.com=")));
@@ -1548,6 +1556,8 @@ mod tests {
         assert!(cursor.iter().any(|route| route.starts_with("api2.cursor.sh=")));
         assert!(gemini.iter().any(|route| route.starts_with("cloudcode-pa.googleapis.com=")));
         assert!(opencode.iter().any(|route| route.starts_with("opencode.ai=")));
+        assert!(grok.iter().any(|route| route.starts_with("cli-chat-proxy.grok.com=")));
+        assert!(grok.iter().any(|route| route.starts_with("api.x.ai=")));
     }
 
     // Transparent request capture wraps agents with the raw-TLS MITM proxy,

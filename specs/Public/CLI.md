@@ -5840,6 +5840,7 @@ SUPPORTED AGENTS
   ah copilot     GitHub Copilot
   ah gemini      Google Gemini
   ah goose       Goose
+  ah grok        Grok Build
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI
   ah opencode    OpenCode
@@ -5852,7 +5853,7 @@ COMMON OPTIONS
   --model <MODEL>         Model to use
   --prompt <TEXT>          Prompt text (alternative to positional PROMPT)
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
-                           Supported by: Codex, Claude, Opencode, Goose.
+                           Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
   --account <NAME>        Credential account for authentication
   --llm-api <URI>         Custom LLM API URI

@@ -116,6 +116,7 @@ async fn main() -> Result<()> {
         | Some(Commands::Copilot(_))
         | Some(Commands::GeminiAgent(_))
         | Some(Commands::GooseAgent(_))
+        | Some(Commands::GrokAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
         | Some(Commands::OpencodeAgent(_))
@@ -545,6 +546,7 @@ async fn main() -> Result<()> {
         Some(Commands::Copilot(args)) => args.run().await,
         Some(Commands::GeminiAgent(args)) => args.run().await,
         Some(Commands::GooseAgent(args)) => args.run().await,
+        Some(Commands::GrokAgent(args)) => args.run().await,
         Some(Commands::AmpAgent(args)) => args.run().await,
         Some(Commands::Cursor(args)) => args.run().await,
         Some(Commands::OpencodeAgent(args)) => args.run().await,
