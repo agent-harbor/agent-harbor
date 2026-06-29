@@ -361,7 +361,7 @@ mod tests {
         assert!(matcher.is_some());
         assert_eq!(matcher.unwrap().agent_type(), AgentType::OpenCode);
 
-        // Test Grok matcher (M8 stub; full patterns in M9)
+        // Test Grok matcher (M9 inline TUI patterns)
         let matcher = get_matcher_for_agent(&AgentType::Grok);
         assert!(matcher.is_some());
         assert_eq!(matcher.unwrap().agent_type(), AgentType::Grok);

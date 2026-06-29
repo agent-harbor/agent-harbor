@@ -1,0 +1,32 @@
+# Representative Grok Build CLI inline TUI lines (grok --no-alt-screen v0.2.73).
+# Captured 2026-06-29 via PTY against live API; ANSI stripped for matcher fixtures.
+# User prompt (numbered turn prefix):
+#1 Run ls -la and tell me what you see.
+# Status / spinner lines (not agent messages):
+⠋ Starting session… 0.0s
+⠧ Waiting… 0.0s [stop]
+# Thinking blocks (◆ prefix, not agent messages):
+❙ ◆ Thought for 0.0s
+◆ Thinking…
+# Tool invocation cards (◆ prefix):
+◆ Run ls -la
+◆ Read specs/Public/Grok-Build.md
+◆ Glob **/*Grok*
+◆ Shell cat file.txt
+◆ Grep pattern workspace
+◆ Write output.txt
+◆ Edit src/main.rs
+# Tool output (┃ prefix and command results):
+┃ List all files with details in cwd
+┃ total 0
+┃ drwx------ 2 zahary users 40 Jun 29 18:50 .
+┃ -rw-r--r-- 1 zahary users 42 file.txt
+# Agent explanatory text (plain sentences, no turn/tool prefix):
+I'll start by exploring the workspace and listing files.
+The directory contains only the expected temporary workspace entries.
+Here is a summary of what I found in the listing.
+# TUI chrome (box drawing / footer — not messages):
+╭────────────────────────────────────────────────╮
+│ Grok Build Beta  0.2.73                        │
+╰────────────────────────────────────────────────╯
+Shift+Tab:mode  │  Ctrl+;:queue  │  Ctrl+x:shortcuts

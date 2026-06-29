@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M9 — Output matcher (GrokOutputMatcher TUI patterns from M1 captures)
+  :next_steps: M10 — Session writer and forking support (grok_session writer, trim + --resume)
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M9
+  :current_milestone: M10
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -401,7 +401,7 @@
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1 M5
    :END:
 
@@ -409,22 +409,24 @@
    Required for Native TUI recording and message detection when not using ACP.
 
 *** Deliverables
-    - [ ] Create =crates/ah-agents/src/output_matchers/grok.rs=
-    - [ ] Define message indicator patterns from captured ANSI output (M1)
-    - [ ] Implement =is_tool_start()=, =is_tool_end()=, =is_agent_message()=
-    - [ ] Implement =extract_message_content()= with ANSI stripping
-    - [ ] Implement =is_tool_output()= to distinguish tool results from agent text
-    - [ ] Register matcher in =output_matchers/mod.rs=
-    - [ ] Unit tests using real terminal capture samples from M1
+    - [X] Create =crates/ah-agents/src/output_matchers/grok.rs=
+    - [X] Define message indicator patterns from captured ANSI output (M1)
+    - [X] Implement =is_tool_start()=, =is_tool_end()=, =is_agent_message()=
+    - [X] Implement =extract_message_content()= with ANSI stripping
+    - [X] Implement =is_tool_output()= to distinguish tool results from agent text
+    - [X] Register matcher in =output_matchers/mod.rs=
+    - [X] Unit tests using real terminal capture samples from M1
 
 *** Verification
     - test_name: test_grok_is_agent_message
       description: Correctly identifies agent message lines vs shell/tool output
-      status: pending
+      status: done
+      file: crates/ah-agents/src/output_matchers/grok.rs
 
     - test_name: test_grok_extract_message_content
       description: Strips prefixes and ANSI codes from message lines
-      status: pending
+      status: done
+      file: crates/ah-agents/src/output_matchers/grok.rs
 
 ** M10: Session Writer and Forking Support
    :PROPERTIES:
