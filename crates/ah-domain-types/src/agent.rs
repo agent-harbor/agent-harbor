@@ -31,6 +31,8 @@ pub enum AgentSoftware {
     CursorCli,
     /// Goose agent
     Goose,
+    /// xAI Grok Build CLI agent
+    Grok,
     /// Sourcegraph Amp Code agent
     Amp,
     /// ACP client (bridges to external ACP agents)
@@ -97,6 +99,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => "qwen",
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
@@ -143,6 +146,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => "qwen", // Placeholder - no ACP support yet
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",        // Amp CLI binary
             AgentSoftware::Acp => "acp-client", // Generic ACP client
             AgentSoftware::CloudCodex => "cloud-codex-adapter",
@@ -159,6 +163,7 @@ impl AgentSoftware {
         match self {
             AgentSoftware::Opencode => &["acp"],
             AgentSoftware::Goose => &["acp"],
+            AgentSoftware::Grok => &["agent", "stdio"],
             AgentSoftware::Codex => &[], // codex-acp launches directly in ACP mode
             AgentSoftware::Claude => &[], // claude-code-acp launches directly in ACP mode
             AgentSoftware::Copilot => &[], // Placeholder
@@ -187,6 +192,7 @@ impl AgentSoftware {
                 | AgentSoftware::Copilot
                 | AgentSoftware::Gemini
                 | AgentSoftware::Goose
+                | AgentSoftware::Grok
                 | AgentSoftware::Amp
                 | AgentSoftware::CursorCli
                 | AgentSoftware::Opencode
@@ -202,6 +208,7 @@ impl AgentSoftware {
                 | AgentSoftware::Claude
                 | AgentSoftware::Opencode
                 | AgentSoftware::Goose
+                | AgentSoftware::Grok
                 | AgentSoftware::CloudCodex
                 | AgentSoftware::CloudCopilot
                 | AgentSoftware::CloudCursor
@@ -223,6 +230,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => "qwen",
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
@@ -255,6 +263,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => "Qwen",
             AgentSoftware::CursorCli => "Cursor CLI",
             AgentSoftware::Goose => "Goose",
+            AgentSoftware::Grok => "Grok Build",
             AgentSoftware::Amp => "Amp Code",
             AgentSoftware::Acp => "ACP Client",
             AgentSoftware::CloudCodex => "Cloud Codex",
@@ -277,6 +286,7 @@ impl AgentSoftware {
             "qwen" | "qwencode" => Some(AgentSoftware::Qwen),
             "cursor" | "cursorcli" => Some(AgentSoftware::CursorCli),
             "goose" => Some(AgentSoftware::Goose),
+            "grok" | "grokbuild" => Some(AgentSoftware::Grok),
             "amp" | "ampcode" => Some(AgentSoftware::Amp),
             "acp" | "acpclient" => Some(AgentSoftware::Acp),
             "cloudcodex" => Some(AgentSoftware::CloudCodex),
@@ -298,6 +308,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen,
             AgentSoftware::CursorCli,
             AgentSoftware::Goose,
+            AgentSoftware::Grok,
             AgentSoftware::Amp,
             AgentSoftware::Acp,
             AgentSoftware::CloudCodex,
@@ -311,7 +322,7 @@ impl AgentSoftware {
     pub fn supports_resume(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::Grok
         )
     }
 
@@ -428,7 +439,7 @@ impl AgentSoftware {
                 verified_version: "Qwen Code 0.15.6",
                 last_verified: "2026-05-20",
             },
-            Self::Opencode | Self::Goose => CredentialSwitchingCapability {
+            Self::Opencode | Self::Goose | Self::Grok => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 subscription_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
@@ -441,6 +452,7 @@ impl AgentSoftware {
                 verified_version: match self {
                     Self::Opencode => "OpenCode 1.14.35",
                     Self::Goose => "Goose 1.28.0",
+                    Self::Grok => "Grok Build 0.2.73",
                     _ => unreachable!(),
                 },
                 last_verified: "2026-05-20",
@@ -526,6 +538,7 @@ impl AgentSoftware {
             AgentSoftware::Claude,
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
+            AgentSoftware::Grok,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
@@ -1414,6 +1427,30 @@ mod tests {
         assert!(json.get("agent").is_some());
         assert!(json.get("type").is_none());
         assert_eq!(json["model"], "sonnet");
+    }
+
+    #[test]
+    fn grok_agent_software_helpers() {
+        let grok = AgentSoftware::Grok;
+        assert_eq!(grok.cli_arg(), "grok");
+        assert_eq!(grok.display_name(), "Grok Build");
+        assert_eq!(grok.acp_binary_name(), "grok");
+        assert_eq!(grok.acp_args(), &["agent", "stdio"]);
+        assert_eq!(grok.to_acp_command_string(), "grok agent stdio");
+        assert_eq!(grok.proxy_agent_type(), "grok");
+        assert!(grok.has_direct_launcher());
+        assert!(grok.supports_acp());
+        assert!(grok.supports_resume());
+        assert_eq!(
+            AgentSoftware::from_str_flexible("grok"),
+            Some(AgentSoftware::Grok)
+        );
+        assert_eq!(
+            AgentSoftware::from_str_flexible("grok-build"),
+            Some(AgentSoftware::Grok)
+        );
+        assert!(AgentSoftware::all().contains(&AgentSoftware::Grok));
+        assert!(AgentSoftware::acp_capable_variants().contains(&AgentSoftware::Grok));
     }
 
     #[test]

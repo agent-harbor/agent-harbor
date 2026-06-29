@@ -31,6 +31,7 @@ impl AgentBinary {
             AgentSoftware::Qwen => ("qwen", None),
             AgentSoftware::CursorCli => ("cursor", None),
             AgentSoftware::Goose => ("goose", None),
+            AgentSoftware::Grok => ("grok", None),
             AgentSoftware::Amp => ("amp", None),
             AgentSoftware::Acp => ("acp-agent", None),
             // Cloud agents don't have local binaries - they run via browser automation
@@ -105,6 +106,7 @@ impl AgentBinary {
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Copilot => "copilot",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",

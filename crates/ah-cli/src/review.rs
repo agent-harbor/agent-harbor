@@ -2649,6 +2649,11 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
             extra_args: &[],
             max_default_concurrent: None,
         },
+        AgentSoftware::Grok => LauncherCommand {
+            subcommand: "grok",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
         AgentSoftware::Amp => LauncherCommand {
             subcommand: "amp",
             extra_args: &[],

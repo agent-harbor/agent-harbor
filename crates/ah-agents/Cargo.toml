@@ -21,6 +21,7 @@ default = [
   "opencode",
   "qwen",
   "goose",
+  "grok-build",
   "amp",
 ]
 # Feature gates for each agent backend
