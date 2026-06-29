@@ -33,7 +33,7 @@
 //! return a structured `not_implemented` error instead of an opaque
 //! framing failure; the actual long-lived bidi-stream wiring lands later.
 
-use std::{fmt, io};
+use std::{fmt, io, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -43,6 +43,34 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// enough for a generous unified-diff payload (8 MiB) but small enough to
 /// guard against a malicious peer trying to allocate an unbounded buffer.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Idle timeout for the executor-control QUIC channel.
+///
+/// `ExecuteAgent` is currently a long-running unary RPC: the host sends one
+/// request and may not receive the response until the agent exits. Cold VM
+/// devshell builds can legitimately run for many minutes without sending QUIC
+/// application frames, so the protocol needs a transport policy that does not
+/// treat silent-but-active agent work as a dead peer.
+pub const EXECUTOR_CONTROL_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// QUIC keepalive interval for executor-control connections.
+///
+/// Only one side technically needs keepalives, but both fleet and executor
+/// endpoints install the same transport config so a future caller cannot
+/// accidentally lower the negotiated timeout on one side of the channel.
+pub const EXECUTOR_CONTROL_QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Build the shared transport policy for executor-control QUIC connections.
+pub fn executor_control_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(
+        EXECUTOR_CONTROL_QUIC_IDLE_TIMEOUT
+            .try_into()
+            .expect("executor-control QUIC idle timeout must fit quinn varint milliseconds"),
+    ));
+    transport.keep_alive_interval(Some(EXECUTOR_CONTROL_QUIC_KEEP_ALIVE_INTERVAL));
+    Arc::new(transport)
+}
 
 /// A credential file that should be installed into the executor-side agent
 /// HOME before an `ExecuteAgent` invocation starts.
@@ -699,5 +727,18 @@ mod tests {
         };
         let err = write_message(&mut sink, &req).await.expect_err("should fail");
         assert!(matches!(err, CodecError::TooLarge(_)));
+    }
+
+    #[test]
+    fn executor_control_transport_policy_supports_long_unary_agent_runs() {
+        assert!(
+            EXECUTOR_CONTROL_QUIC_KEEP_ALIVE_INTERVAL < EXECUTOR_CONTROL_QUIC_IDLE_TIMEOUT,
+            "keepalive interval must be lower than the negotiated idle timeout"
+        );
+        assert!(
+            EXECUTOR_CONTROL_QUIC_IDLE_TIMEOUT >= Duration::from_secs(6 * 60 * 60),
+            "executor-control idle timeout must support long-running review sessions"
+        );
+        let _transport = executor_control_transport_config();
     }
 }

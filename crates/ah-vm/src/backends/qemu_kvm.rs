@@ -63,8 +63,8 @@
 //! | Resize disk | `qemu-img resize <disk> <size>G` |
 //! | Start VM | `qemu-system-{arch} -enable-kvm -m <mem> -smp <cpus> ...` |
 //! | Stop VM (graceful) | `kill -TERM <pid>` (sends ACPI shutdown via QEMU monitor) |
-//! | Stop VM (force) | `kill -KILL <pid>` |
-//! | Check alive | `kill -0 <pid>` |
+//! | Stop VM (force) | `kill -KILL <pid>` after VM PID validation |
+//! | Check alive | `/proc/<pid>/cmdline` ownership check plus `kill -0 <pid>` |
 //!
 //! # References
 //!
@@ -449,16 +449,30 @@ impl QemuKvmOrchestrator {
         fs::write(&config_path, data).map_err(VmError::Io)
     }
 
-    /// Check whether a QEMU process for the given VM is still running.
+    /// Check whether the QEMU process for the given VM is still running.
     ///
-    /// Reads the PID from the PID file and sends signal 0 to check if the
-    /// process exists. Returns `false` if the PID file does not exist, is
-    /// unreadable, or the process is not running.
+    /// The persisted PID file is only a hint. A stale or tampered VM directory
+    /// must not allow lifecycle cleanup to signal an unrelated host process
+    /// after PID reuse, so the process is considered live only when `/proc`
+    /// still proves it is the QEMU command that was launched with this VM's
+    /// exact pidfile.
     fn is_vm_process_alive(&self, vm_id: &str) -> bool {
         match self.read_pid(vm_id) {
-            Some(pid) => is_process_alive(pid),
+            Some(pid) => self.pid_belongs_to_vm(vm_id, pid),
             None => false,
         }
+    }
+
+    fn pid_belongs_to_vm(&self, vm_id: &str, pid: u32) -> bool {
+        if !is_process_alive(pid) {
+            return false;
+        }
+
+        let Some(cmdline) = linux_proc_cmdline(pid) else {
+            return false;
+        };
+
+        qemu_cmdline_matches_vm(&cmdline, &self.qemu_binary, &self.pid_file_path(vm_id))
     }
 
     /// Read the QEMU process PID from the PID file.
@@ -1328,6 +1342,8 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             // Clear the SSH port since the VM is no longer running.
             config.ssh_port = None;
             self.save_vm_config(&config)?;
+            let _ = fs::remove_file(self.pid_file_path(vm));
+            let _ = fs::remove_file(self.monitor_socket_path(vm));
             return Ok(());
         }
 
@@ -2263,6 +2279,47 @@ fn process_state_may_hold_disk(alive: bool, state: Option<char>) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_proc_cmdline(pid: u32) -> Option<Vec<String>> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    parse_linux_proc_cmdline(&bytes)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_proc_cmdline(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+fn parse_linux_proc_cmdline(bytes: &[u8]) -> Option<Vec<String>> {
+    let args: Vec<String> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+fn qemu_cmdline_matches_vm(cmdline: &[String], qemu_binary: &str, pid_file: &Path) -> bool {
+    let Some(program) = cmdline.first() else {
+        return false;
+    };
+    if !qemu_program_name_matches(program, qemu_binary) {
+        return false;
+    }
+
+    let pid_file = pid_file.to_string_lossy();
+    cmdline.windows(2).any(|pair| pair[0] == "-pidfile" && pair[1] == pid_file)
+}
+
+fn qemu_program_name_matches(program: &str, qemu_binary: &str) -> bool {
+    let program_name = Path::new(program).file_name().and_then(|name| name.to_str());
+    let expected_name = Path::new(qemu_binary).file_name().and_then(|name| name.to_str());
+    matches!(
+        (program_name, expected_name),
+        (Some(program), Some(expected)) if program == expected && program.starts_with("qemu-system-")
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn linux_proc_stat_state(pid: u32) -> Option<char> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_linux_proc_stat_state(&stat)
@@ -2842,6 +2899,83 @@ mod tests {
     }
 
     #[test]
+    fn parse_linux_proc_cmdline_splits_nul_separated_args() {
+        assert_eq!(
+            parse_linux_proc_cmdline(b"/bin/qemu-system-x86_64\0-pidfile\0/tmp/qemu.pid\0"),
+            Some(vec![
+                "/bin/qemu-system-x86_64".to_owned(),
+                "-pidfile".to_owned(),
+                "/tmp/qemu.pid".to_owned(),
+            ])
+        );
+        assert_eq!(parse_linux_proc_cmdline(b""), None);
+        assert_eq!(parse_linux_proc_cmdline(b"\0\0"), None);
+    }
+
+    #[test]
+    fn qemu_pid_match_requires_expected_program_and_pidfile() {
+        let pid_file = Path::new("/tmp/agent-harbor-vm/qemu.pid");
+        let valid = vec![
+            "/nix/store/example/bin/qemu-system-x86_64".to_owned(),
+            "-daemonize".to_owned(),
+            "-pidfile".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            "-display".to_owned(),
+            "none".to_owned(),
+        ];
+        assert!(qemu_cmdline_matches_vm(
+            &valid,
+            "qemu-system-x86_64",
+            pid_file
+        ));
+        assert!(qemu_cmdline_matches_vm(
+            &valid,
+            "/nix/store/other/bin/qemu-system-x86_64",
+            pid_file
+        ));
+
+        let wrong_pidfile = vec![
+            "qemu-system-x86_64".to_owned(),
+            "-pidfile".to_owned(),
+            "/tmp/other-vm/qemu.pid".to_owned(),
+        ];
+        assert!(!qemu_cmdline_matches_vm(
+            &wrong_pidfile,
+            "qemu-system-x86_64",
+            pid_file
+        ));
+
+        let missing_pidfile = vec!["qemu-system-x86_64".to_owned(), "-display".to_owned()];
+        assert!(!qemu_cmdline_matches_vm(
+            &missing_pidfile,
+            "qemu-system-x86_64",
+            pid_file
+        ));
+
+        let wrong_program = vec![
+            "sleep".to_owned(),
+            "-pidfile".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ];
+        assert!(!qemu_cmdline_matches_vm(
+            &wrong_program,
+            "qemu-system-x86_64",
+            pid_file
+        ));
+
+        let qemu_img = vec![
+            "qemu-img".to_owned(),
+            "-pidfile".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ];
+        assert!(!qemu_cmdline_matches_vm(
+            &qemu_img,
+            "qemu-system-x86_64",
+            pid_file
+        ));
+    }
+
+    #[test]
     fn parse_linux_proc_stat_state_handles_qemu_names() {
         assert_eq!(
             parse_linux_proc_stat_state("2171860 (qemu-system-x86_64) Z 4280 2171860 2171860"),
@@ -2861,6 +2995,63 @@ mod tests {
         assert!(!process_state_may_hold_disk(true, Some('X')));
         assert!(process_state_may_hold_disk(true, Some('S')));
         assert!(process_state_may_hold_disk(true, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qemu_stop_ignores_stale_pid_file_for_unrelated_process() {
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().to_path_buf(),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_id = format!("stale-pid-vm-{}", std::process::id());
+        fs::create_dir_all(orch.vm_dir(&vm_id)).expect("create fake VM dir");
+
+        let child = Command::new("sleep").arg("60").spawn().expect("spawn unrelated process");
+        let pid = child.id();
+        let _child_guard = scopeguard::guard(child, |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+
+        let config = QemuVmConfig {
+            id: vm_id.clone(),
+            name: vm_id.clone(),
+            base_image: "/images/base.qcow2".to_owned(),
+            cpus: 2,
+            memory_mb: 2048,
+            disk_gb: 20,
+            ssh_port: Some(2222),
+            ssh_user: "ah".to_owned(),
+            has_cloud_init: true,
+            arch: "x86_64".to_owned(),
+            mounts: Vec::new(),
+        };
+        orch.save_vm_config(&config).expect("write fake VM config");
+        fs::write(orch.pid_file_path(&vm_id), pid.to_string()).expect("forge qemu pidfile");
+        let monitor_socket = orch.monitor_socket_path(&vm_id);
+        fs::create_dir_all(monitor_socket.parent().expect("monitor socket parent"))
+            .expect("create monitor socket parent");
+        fs::write(&monitor_socket, b"stale monitor socket").expect("write fake monitor socket");
+
+        orch.stop_vm(&vm_id, true).expect("stale pid is treated as already stopped");
+
+        assert!(
+            is_process_alive(pid),
+            "stop_vm must not signal an unrelated process from a stale or forged qemu.pid"
+        );
+        assert!(
+            !orch.pid_file_path(&vm_id).exists(),
+            "stale qemu.pid should be removed"
+        );
+        assert!(
+            !monitor_socket.exists(),
+            "stale monitor socket path should be removed"
+        );
+        let config = orch.load_vm_config(&vm_id).expect("reload fake VM config");
+        assert_eq!(config.ssh_port, None, "stopped VM must clear SSH port");
     }
 
     #[test]

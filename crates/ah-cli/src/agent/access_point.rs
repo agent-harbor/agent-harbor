@@ -1008,7 +1008,9 @@ fn build_quic_server_config(
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
         .context("convert rustls server config into QUIC config")?;
 
-    Ok(ServerConfig::with_crypto(Arc::new(quic)))
+    let mut server_config = ServerConfig::with_crypto(Arc::new(quic));
+    server_config.transport_config(ah_executor_control_proto::executor_control_transport_config());
+    Ok(server_config)
 }
 
 #[derive(Debug)]
@@ -1252,10 +1254,11 @@ fn gen_fleet_server_config() -> (ServerConfig, CertificateDer<'static>) {
     // Use HTTP/3 draft-29 ALPN identifier (same as ah-connectivity tests)
     crypto.alpn_protocols = vec![b"hq-29".to_vec()];
 
-    let server_config = ServerConfig::with_crypto(Arc::new(
+    let mut server_config = ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
             .expect("QUIC server config should not fail"),
     ));
+    server_config.transport_config(ah_executor_control_proto::executor_control_transport_config());
 
     (server_config, cert_der)
 }

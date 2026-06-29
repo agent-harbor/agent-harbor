@@ -1616,7 +1616,9 @@ pub mod production_connector {
             tls.alpn_protocols = vec![b"hq-29".to_vec()];
             let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
                 .context("convert rustls config to quic client config")?;
-            let client_config = quinn::ClientConfig::new(Arc::new(quic));
+            let mut client_config = quinn::ClientConfig::new(Arc::new(quic));
+            client_config
+                .transport_config(ah_executor_control_proto::executor_control_transport_config());
 
             // SC3: prefer `entry.fleet_url` when present so the QUIC
             // dial targets the fleet endpoint (the consolidated
