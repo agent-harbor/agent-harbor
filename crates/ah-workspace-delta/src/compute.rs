@@ -356,10 +356,24 @@ fn collect_untracked_files(
 
     for path in paths {
         let full_path = repo.root().join(&path);
+        let metadata = std::fs::symlink_metadata(&full_path)?;
+        let file_type = metadata.file_type();
+
+        if file_type.is_symlink() {
+            warn!(
+                path = path.as_str(),
+                "skipping untracked symlink: dirty delta capture does not follow links"
+            );
+            continue;
+        }
+
+        if !file_type.is_file() {
+            warn!(path = path.as_str(), "skipping untracked non-file entry");
+            continue;
+        }
 
         // Check file size against the configured limit.
         if let Some(max_size) = config.max_file_size {
-            let metadata = std::fs::metadata(&full_path)?;
             if metadata.len() > max_size {
                 warn!(
                     path = path.as_str(),
@@ -1011,6 +1025,63 @@ index 1111111..2222222 100644\n\
             String::from_utf8_lossy(&untracked.content),
             "untracked content",
             "untracked file content should match"
+        );
+    }
+
+    /// Dirty delta capture must not dereference untracked symlinks.
+    ///
+    /// The host workspace may contain untracked symlinks to files outside the
+    /// repository. Following those links would copy outside-workspace bytes
+    /// into the VM/container starting-point payload.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delta_computation_untracked_symlink_does_not_escape_workspace() {
+        if !git_available() {
+            tracing::warn!("skipping test: git command not available");
+            return;
+        }
+
+        let log_path = write_test_log(
+            "delta-computation-untracked-symlink-no-escape",
+            "verifies dirty delta capture does not follow untracked symlinks outside the repo\n",
+        );
+
+        let test_repo = create_git_repo(None).await.unwrap();
+        let repo_path = &test_repo.path;
+        let ancestor_commit = git_cmd(repo_path, &["rev-parse", "HEAD"]);
+
+        let outside = tempfile::TempDir::new().expect("create outside tempdir");
+        let outside_secret = outside.path().join("outside-secret.txt");
+        std::fs::write(&outside_secret, b"outside workspace secret").expect("write outside secret");
+        std::os::unix::fs::symlink(&outside_secret, repo_path.join("leak-link"))
+            .expect("create untracked symlink");
+        create_untracked_file(repo_path, "ordinary.txt", "ordinary content");
+
+        let vcs_repo = VcsRepo::new(repo_path).expect("failed to open VcsRepo");
+        let config = DeltaConfig {
+            include_untracked: true,
+            max_file_size: None,
+        };
+
+        let delta = compute_workspace_delta(&vcs_repo, &ancestor_commit, &config)
+            .expect("delta computation failed");
+
+        let untracked_paths: Vec<&str> =
+            delta.untracked_files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            untracked_paths.contains(&"ordinary.txt"),
+            "regular untracked files should still be captured; log={}",
+            log_path.display()
+        );
+        assert!(
+            !untracked_paths.contains(&"leak-link"),
+            "untracked symlink must not be included in dirty delta payload; log={}",
+            log_path.display()
+        );
+        assert!(
+            delta.untracked_files.iter().all(|f| f.content != b"outside workspace secret"),
+            "dirty delta payload must not contain bytes read through an outside-workspace symlink; log={}",
+            log_path.display()
         );
     }
 
