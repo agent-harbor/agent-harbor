@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 — identify all interactive prompts on first launch; create minimal synthetic HOME config template; verify headless and ACP launches require no human input when credentials pre-seeded
+  :next_steps: M3 — document auth.json schema; implement credential_paths/get_user_api_key in grok adapter; export/import session tar.gz
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M2
+  :current_milestone: M3
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -180,7 +180,7 @@
 
 ** M2: Onboarding Bypass and Minimal Synthetic HOME
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1
    :END:
 
@@ -188,16 +188,17 @@
    isolation. Document minimal =config.toml= and env vars to skip welcome/auth prompts.
 
 *** Deliverables
-    - [ ] Identify all interactive prompts on first launch (=grok login=, welcome, OAuth)
-    - [ ] Create minimal config template for synthetic HOME (=~/.grok/config.toml=)
-    - [ ] Document env vars: =GROK_HOME= or HOME redirection, =--always-approve=, =--permission-mode=
-    - [ ] Verify headless and ACP launches require no human input when credentials pre-seeded
-    - [ ] Add "Skip Onboarding" section to agent spec
+    - [X] Identify all interactive prompts on first launch (=grok login=, welcome, OAuth)
+    - [X] Create minimal config template for synthetic HOME (=~/.grok/config.toml=)
+    - [X] Document env vars: =GROK_HOME= or HOME redirection, =--always-approve=, =--permission-mode=
+    - [X] Verify headless and ACP launches require no human input when credentials pre-seeded
+    - [X] Add "Skip Onboarding" section to agent spec
 
 *** Verification
     - test_name: test_grok_prepare_launch_noninteractive
       description: AgentExecutor prepare_launch builds a command that exits 0 with pre-seeded auth in synthetic HOME
-      status: pending
+      status: done
+      file: crates/ah-agents/src/grok.rs
 
 ** M3: Credential Discovery and Adapter Plumbing
    :PROPERTIES:

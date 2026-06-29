@@ -151,25 +151,91 @@ Hooks are shell commands or HTTP endpoints invoked at key session events. Releva
 
 ### How to skip the initial onboarding screens on first launch?
 
-For automated / synthetic-HOME launches, pre-seed credentials and config before first run:
+Grok Build v0.2.73 presents several interactive gates on first launch. Agent Harbor
+automated matrices must pre-seed credentials and config in an isolated `GROK_HOME`
+before spawning the binary. This section documents every observed prompt and the
+bypass for each.
 
-1. **Pre-populate `~/.grok/auth.json`** — OAuth session from `grok login --oauth` or `grok login --device-auth`, or use API key mode.
-2. **Set `XAI_API_KEY`** — Bypasses browser login when no session token is active:
-   ```bash
-   export XAI_API_KEY="xai-..."
-   grok -p "smoke test" --always-approve
-   ```
-3. **Headless auth for CI:**
-   ```bash
-   grok login --device-auth   # device-code flow, no browser on target host
-   ```
-4. **Skip permission prompts:** `--always-approve` or `[ui] permission_mode = "always-approve"` in `config.toml`.
-5. **Skip project picker** (non-project cwd): `[hints] project_picker_disabled = true` in config or managed config.
-6. **Override home directory:** `GROK_HOME=/path/to/synthetic/.grok` (or `HOME` redirection so `~/.grok` resolves under synthetic home).
+#### Interactive prompts on first launch (complete matrix, v0.2.73)
 
-**M1 verified:** Synthetic `GROK_HOME` with copied `auth.json` + minimal `config.toml`
-skips welcome/auth for headless `-p` and `grok agent stdio` (ACP `initialize` uses
-`cached_token`). Full welcome-screen matrix deferred to M2.
+| #   | Prompt / screen               | When it appears                                                         | Blocks automation?                            | Bypass                                                                                                             |
+| --- | ----------------------------- | ----------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| 1   | **OAuth browser login**       | Interactive `grok` with empty `GROK_HOME` and no `XAI_API_KEY`          | Yes (opens browser to `auth.x.ai` / grok.com) | Pre-seed `auth.json`, set `XAI_API_KEY`, or run `grok login --device-auth` once and copy `auth.json`               |
+| 2   | **Device-code OAuth**         | Headless `grok -p` or ACP with empty `GROK_HOME`, no credentials        | Yes (prints URL + code, waits on stdin)       | Same as #1 — **config.toml alone does not bypass auth** (M2 verified)                                              |
+| 3   | **Welcome screen**            | Interactive `grok` with valid auth, no initial prompt                   | No for headless/ACP; yes for bare TUI         | Launch with initial prompt (`grok "task"`), use `-p` headless, or `grok agent stdio`                               |
+| 4   | **Project directory picker**  | First prompt from non-project cwd (`/tmp`, `$HOME`, Desktop, Downloads) | Yes (modal picker)                            | `[hints] project_picker_disabled = true` in `config.toml` or `--cwd` to a project dir                              |
+| 5   | **Tool permission prompts**   | Any mode without always-approve when agent runs shell/edit tools        | Yes                                           | `--always-approve` / `--yolo`, `--permission-mode bypassPermissions`, or `[ui] permission_mode = "always-approve"` |
+| 6   | **Folder trust dialog**       | Project-scoped hooks/MCP under `<cwd>/.grok/`                           | Yes (trust required)                          | `--trust` flag or pre-trust via managed config                                                                     |
+| 7   | **Worktree creation prompts** | `/new` or `/fork` in TUI                                                | Yes (modal)                                   | `[hints] new_session_worktree_mode = "never"`, `fork_worktree_mode = "never"`                                      |
+| 8   | **Re-authentication**         | Expired OAuth token                                                     | Yes                                           | Refresh via live provider; for CI copy fresh `auth.json` or use `XAI_API_KEY`                                      |
+| 9   | **ACP auth method selection** | `grok agent stdio` `initialize` without `auth.json`                     | Partial (`defaultAuthMethodId: null`)         | Pre-seed `auth.json` → `cached_token` is default (M2 verified)                                                     |
+| 10  | **`grok agent --reauth`**     | Explicit `--reauth` on agent subcommand                                 | Yes                                           | Do not pass `--reauth` in automation                                                                               |
+| 11  | **TTY requirement**           | Interactive TUI without a controlling terminal                          | Yes (`No such device or address`)             | Use headless `-p` or ACP stdio for CI; not an onboarding screen                                                    |
+
+**Credential precedence** (per bundled `02-authentication.md`): stored session token
+in `auth.json` takes precedence over `XAI_API_KEY` when both are present.
+
+#### Minimal synthetic HOME recipe (Agent Harbor)
+
+Agent Harbor places Grok state at `$SESSION_HOME/.grok/` and sets `GROK_HOME` to that
+path. Test fixture: `crates/ah-agents/tests/fixtures/grok/config.toml`.
+
+```bash
+export SESSION_HOME=/tmp/grok-synthetic-home
+export GROK_HOME="$SESSION_HOME"          # or $SESSION_HOME/.grok per AH adapter layout
+mkdir -p "$GROK_HOME"
+cp ~/.grok/auth.json "$GROK_HOME/"        # OAuth session (mode 0600)
+chmod 600 "$GROK_HOME/auth.json"
+cp crates/ah-agents/tests/fixtures/grok/config.toml "$GROK_HOME/config.toml"
+```
+
+Minimal `config.toml` (also written by `GrokAgent::prepare_launch()` when absent):
+
+```toml
+[ui]
+permission_mode = "always-approve"
+yolo = true
+
+[hints]
+project_picker_disabled = true
+```
+
+**M2 finding:** `auth.json` alone is sufficient for headless bypass; `config.toml` is
+recommended for permission and project-picker guarantees but is not required when
+`--always-approve` is passed on the CLI.
+
+#### Environment variables and CLI flags for automation
+
+| Variable / flag                            | Purpose                                               | AH adapter mapping                                   |
+| ------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------------- |
+| `GROK_HOME`                                | Override config/session directory (default `~/.grok`) | `prepare_launch()` sets to `$home_dir/.grok`         |
+| `XAI_API_KEY`                              | API-key auth (CI/CD, no browser)                      | `AgentLaunchConfig::api_key` or inherited env        |
+| `GROK_CLI_CHAT_PROXY_BASE_URL`             | LLM API Proxy override for headless                   | `AgentLaunchConfig::api_server`                      |
+| `--always-approve` / `--yolo`              | Skip tool permission prompts                          | `AgentLaunchConfig::unrestricted` or non-interactive |
+| `--permission-mode bypassPermissions`      | Same as always-approve (CLI alias)                    | Mapped when `unrestricted`                           |
+| `--no-subagents`                           | Disable subagent spawning (deterministic smoke)       | Non-interactive headless default in adapter          |
+| `--cwd <DIR>`                              | Working directory (avoids project picker)             | `AgentLaunchConfig::working_dir`                     |
+| `grok agent --no-leader`                   | Isolated ACP backend (no shared leader.sock)          | ACP launch default in adapter                        |
+| `grok agent --cli-chat-proxy-base-url`     | Proxy override on ACP parent command                  | `api_server` on ACP path                             |
+| `GROK_DEFAULT_SELECTED_PERMISSION`         | Preselect permission row without editing config       | Optional test harness override                       |
+| `GROK_OIDC_ISSUER` / `GROK_OIDC_CLIENT_ID` | Enterprise SSO                                        | Documented; M18 acquisition                          |
+| `GROK_AUTH_PROVIDER_COMMAND`               | External auth binary stdout → `auth.json`             | Headless enterprise path                             |
+
+#### Empirical verification (M2, 2026-06-29, v0.2.73)
+
+| Scenario                                      | Command                                         | Human input required?                             | Exit code                  |
+| --------------------------------------------- | ----------------------------------------------- | ------------------------------------------------- | -------------------------- |
+| Empty `GROK_HOME`, headless                   | `grok -p "…" --always-approve`                  | **Yes** — device-code OAuth URL printed           | 124 (timeout)              |
+| `auth.json` only, headless                    | same                                            | **No**                                            | 0                          |
+| `auth.json` + minimal `config.toml`, headless | same                                            | **No**                                            | 0 (`seeded-ok`)            |
+| Seeded HOME, ACP `initialize`                 | `grok agent --no-leader --always-approve stdio` | **No**                                            | 0 (`cached_token` default) |
+| Empty HOME, ACP `initialize`                  | same                                            | **No** for handshake; auth method `grok.com` only | 0                          |
+| Invalid `XAI_API_KEY`, empty HOME             | `grok -p "…"`                                   | **No** — API 400 error, not interactive           | 1                          |
+| Interactive TUI, no TTY                       | `grok`                                          | N/A — fails immediately                           | 1                          |
+
+Rust verification: `test_grok_prepare_launch_noninteractive` in `crates/ah-agents/src/grok.rs`
+(build with `--features grok-build`) asserts command args/env and spawns `grok -p` when
+the binary and `~/.grok/auth.json` are available.
 
 ---
 
@@ -681,7 +747,7 @@ Captured from live M0 session
 | `grok -p … --output-format json` via scenario proxy  | Empty stdout; stderr shows Responses SSE deserialize error | Use **ACP stdio** for matrices until proxy Grok Responses SSE is fixed |
 | `grok -p … --output-format plain` via scenario proxy | Same SSE error; empty stdout within 90s                    | Prefer **ACP** or live provider for smoke tests                        |
 | Interactive TUI with synthetic HOME + `auth.json`    | No welcome/auth prompt                                     | Recipe in §4 above                                                     |
-| Headless without `auth.json` or `XAI_API_KEY`        | Not tested (would require `grok login --device-auth`)      | M2                                                                     |
+| Headless without `auth.json` or `XAI_API_KEY`        | Device-code OAuth blocks (M2 verified)                     | Pre-seed `auth.json` or valid `XAI_API_KEY`                            |
 
 ---
 

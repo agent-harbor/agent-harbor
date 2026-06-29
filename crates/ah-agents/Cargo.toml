@@ -36,6 +36,7 @@ copilot-cli = []
 crush = []
 groq = []
 amp = []
+grok-build = []
 windsurf = []
 # Feature for Rust proxy tests
 rust-proxy-tests = []

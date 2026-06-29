@@ -1,0 +1,594 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Grok Build CLI agent implementation (minimal M2 adapter).
+//!
+//! Grok Build is xAI's terminal coding agent with TUI, headless single-turn mode,
+//! and ACP over stdio via `grok agent stdio`.
+//!
+//! - **Website**: <https://x.ai/>
+//! - **Documentation**: Bundled user guide at `~/.grok/docs/user-guide/`
+//!
+//! ## Synthetic HOME
+//!
+//! Grok stores credentials and sessions under `GROK_HOME` (default `~/.grok`).
+//! Agent Harbor maps `AgentLaunchConfig::home_dir` to the parent directory and
+//! places Grok state in `home_dir/.grok/`, setting `GROK_HOME` accordingly.
+
+use crate::session::{export_directory, import_directory};
+use crate::traits::{
+    AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+};
+use ah_domain_types::OutputFormat;
+use async_trait::async_trait;
+use regex::Regex;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+use tracing::{debug, info};
+
+/// Minimal `config.toml` for non-interactive synthetic HOME launches (M2 fixture).
+pub const MINIMAL_CONFIG_TOML: &str = r#"[ui]
+permission_mode = "always-approve"
+yolo = true
+
+[hints]
+project_picker_disabled = true
+"#;
+
+/// Credential paths relative to `AgentLaunchConfig::home_dir`.
+pub fn credential_paths() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(".grok/auth.json"),
+        PathBuf::from(".grok/config.toml"),
+    ]
+}
+
+/// Unified executor for xAI Grok Build CLI.
+pub struct GrokAgent {
+    binary_path: String,
+}
+
+impl GrokAgent {
+    pub fn new() -> Self {
+        let binary_path = which::which("grok")
+            .ok()
+            .and_then(|p| p.to_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "grok".to_string());
+
+        Self { binary_path }
+    }
+
+    fn parse_version(output: &str) -> AgentResult<AgentVersion> {
+        let version_regex = Regex::new(r"(\d+\.\d+\.\d+)").map_err(|e| {
+            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {e}"))
+        })?;
+
+        let commit_regex = Regex::new(r"\(([0-9a-f]+)\)").map_err(|e| {
+            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {e}"))
+        })?;
+
+        if let Some(caps) = version_regex.captures(output) {
+            let commit = commit_regex.captures(output).map(|c| c[1].to_string());
+            Ok(AgentVersion {
+                version: caps[1].to_string(),
+                commit,
+                release_date: None,
+            })
+        } else {
+            Err(AgentError::VersionDetectionFailed(format!(
+                "Could not parse version from output: {output}"
+            )))
+        }
+    }
+
+    fn grok_home(config: &AgentLaunchConfig) -> PathBuf {
+        config.home_dir.join(".grok")
+    }
+
+    fn config_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
+        config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    fn process_env(key: &str) -> Option<String> {
+        std::env::var(key).ok().filter(|value| !value.trim().is_empty())
+    }
+
+    fn config_or_process_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
+        Self::config_env(config, key).or_else(|| Self::process_env(key))
+    }
+
+    fn proxy_base_url(config: &AgentLaunchConfig) -> Option<String> {
+        config
+            .api_server
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Self::config_or_process_env(config, "GROK_CLI_CHAT_PROXY_BASE_URL"))
+    }
+
+    async fn write_minimal_config(grok_home: &Path) -> AgentResult<()> {
+        let config_path = grok_home.join("config.toml");
+        if config_path.exists() {
+            return Ok(());
+        }
+
+        tokio::fs::write(&config_path, MINIMAL_CONFIG_TOML).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+        Ok(())
+    }
+
+    async fn prepare_session_grok_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
+        let grok_home = Self::grok_home(config);
+        tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Grok home {:?}: {e}",
+                grok_home
+            ))
+        })?;
+
+        Self::write_minimal_config(&grok_home).await?;
+
+        if config.copy_credentials {
+            if let Some(system_home) = ah_core::resolve_real_user_home() {
+                if system_home != config.home_dir {
+                    if let Err(e) = crate::credentials::copy_files(
+                        &self.credential_paths(),
+                        &system_home,
+                        &config.home_dir,
+                    )
+                    .await
+                    {
+                        debug!("Failed to copy Grok credentials/config: {e}");
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn uses_acp_stdio(config: &AgentLaunchConfig) -> bool {
+        config.acp_stdio_command.is_some()
+            || config
+                .acp_binary
+                .as_ref()
+                .is_some_and(|binary| binary.file_name().is_some_and(|name| name == "grok"))
+    }
+
+    fn apply_common_env(cmd: &mut Command, config: &AgentLaunchConfig, grok_home: &Path) {
+        cmd.env("HOME", &config.home_dir);
+        cmd.env("USERPROFILE", &config.home_dir);
+        cmd.env("GROK_HOME", grok_home);
+        cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
+        cmd.current_dir(&config.working_dir);
+
+        if let Some(proxy) = Self::proxy_base_url(config) {
+            cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy);
+        }
+
+        if let Some(api_key) = config
+            .api_key
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Self::config_or_process_env(config, "XAI_API_KEY"))
+        {
+            cmd.env("XAI_API_KEY", api_key);
+        }
+
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+    }
+
+    fn apply_noninteractive_stdio(cmd: &mut Command) {
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+    }
+
+    fn apply_automation_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
+        if config.unrestricted || config.output_config.non_interactive || !config.interactive {
+            cmd.arg("--always-approve");
+        }
+    }
+
+    fn output_format_arg(format: OutputFormat) -> &'static str {
+        match format {
+            OutputFormat::Json => "json",
+            OutputFormat::StreamJson => "streaming-json",
+            OutputFormat::Text | OutputFormat::BasicText => "plain",
+        }
+    }
+}
+
+impl Default for GrokAgent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AgentExecutor for GrokAgent {
+    fn name(&self) -> &'static str {
+        "grok"
+    }
+
+    async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        let output =
+            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    AgentError::AgentNotFound(self.binary_path.clone())
+                } else {
+                    AgentError::VersionDetectionFailed(format!(
+                        "Failed to execute version command: {e}"
+                    ))
+                }
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let version_output = if !stdout.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        Self::parse_version(&version_output)
+    }
+
+    async fn prepare_launch(&self, config: AgentLaunchConfig) -> AgentResult<Command> {
+        info!(
+            "Preparing Grok launch with prompt: {:?}",
+            config.prompt.as_ref().map(|p| p.chars().take(50).collect::<String>())
+        );
+
+        self.prepare_session_grok_home(&config).await?;
+
+        let grok_home = Self::grok_home(&config);
+        let non_interactive = config.output_config.non_interactive || !config.interactive;
+        let acp_stdio = Self::uses_acp_stdio(&config);
+
+        let mut cmd = Command::new(&self.binary_path);
+        Self::apply_common_env(&mut cmd, &config, &grok_home);
+
+        if acp_stdio {
+            cmd.arg("agent");
+            cmd.arg("--no-leader");
+            Self::apply_automation_flags(&mut cmd, &config);
+
+            if let Some(model) = config.model.clone().filter(|value| !value.trim().is_empty()) {
+                cmd.arg("-m").arg(model);
+            }
+
+            if let Some(proxy) = Self::proxy_base_url(&config) {
+                cmd.arg("--cli-chat-proxy-base-url").arg(proxy);
+            }
+
+            if let Some(acp_cmd) = &config.acp_stdio_command {
+                for arg in &acp_cmd.args {
+                    cmd.arg(arg);
+                }
+            } else {
+                cmd.arg("stdio");
+            }
+
+            Self::apply_noninteractive_stdio(&mut cmd);
+        } else if non_interactive {
+            let prompt = config.prompt.clone().unwrap_or_default();
+            if prompt.trim().is_empty() {
+                return Err(AgentError::ConfigurationError(
+                    "Grok non-interactive launch requires a prompt".to_string(),
+                ));
+            }
+
+            cmd.arg("-p").arg(prompt);
+            cmd.arg("--cwd").arg(&config.working_dir);
+            cmd.arg("--no-subagents");
+            cmd.arg("--max-turns").arg("1");
+            cmd.arg("--output-format")
+                .arg(Self::output_format_arg(config.output_config.output_format));
+            Self::apply_automation_flags(&mut cmd, &config);
+
+            if let Some(model) = config.model.clone().filter(|value| !value.trim().is_empty()) {
+                cmd.arg("-m").arg(model);
+            }
+
+            Self::apply_noninteractive_stdio(&mut cmd);
+        } else {
+            if let Some(prompt) = &config.prompt {
+                if !prompt.trim().is_empty() {
+                    cmd.arg(prompt);
+                }
+            }
+
+            cmd.arg("--cwd").arg(&config.working_dir);
+
+            if matches!(config.output_config.output_format, OutputFormat::BasicText) {
+                cmd.arg("--no-alt-screen");
+            }
+
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit());
+            cmd.stderr(Stdio::inherit());
+        }
+
+        debug!("Grok command prepared successfully");
+        Ok(cmd)
+    }
+
+    async fn launch(&self, config: AgentLaunchConfig) -> AgentResult<Child> {
+        let mut cmd = self.prepare_launch(config).await?;
+        let child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AgentError::AgentNotFound(self.binary_path.clone())
+            } else {
+                AgentError::ProcessSpawnFailed(e)
+            }
+        })?;
+        Ok(child)
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        credential_paths()
+    }
+
+    async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
+        if let Some(api_key) = Self::process_env("XAI_API_KEY") {
+            return Ok(Some(api_key));
+        }
+        Ok(None)
+    }
+
+    async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
+        let data_dir = self.state_dir(home_dir);
+        let archive_path = home_dir.join("grok-session.tar.gz");
+        export_directory(&data_dir, &archive_path).await?;
+        Ok(archive_path)
+    }
+
+    async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
+        import_directory(session_archive, &self.state_dir(home_dir)).await
+    }
+
+    fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
+        let output = String::from_utf8_lossy(raw_output);
+        let mut events = Vec::new();
+
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if trimmed.contains("tool_call") || trimmed.contains("toolCallId") {
+                events.push(AgentEvent::ToolUse {
+                    tool_name: "unknown".to_string(),
+                    arguments: serde_json::json!({}),
+                });
+            } else if trimmed.contains("error") || trimmed.contains("Error") {
+                events.push(AgentEvent::Error {
+                    message: trimmed.to_string(),
+                });
+            } else {
+                events.push(AgentEvent::Output {
+                    content: trimmed.to_string(),
+                });
+            }
+        }
+
+        Ok(events)
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        home.join(".grok")
+    }
+
+    fn state_dir(&self, home: &Path) -> PathBuf {
+        home.join(".grok")
+    }
+}
+
+#[cfg(all(test, feature = "grok-build"))]
+mod tests {
+    use super::*;
+    use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    fn test_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            prompt: Some("Reply with exactly: adapter-ok".to_string()),
+            home_dir: home.to_path_buf(),
+            interactive: false,
+            api_server: None,
+            api_key: None,
+            mcp_servers: Vec::new(),
+            env_vars: Vec::new(),
+            working_dir: work.to_path_buf(),
+            copy_credentials: false,
+            unrestricted: true,
+            web_search: false,
+            snapshot_cmd: None,
+            model: None,
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: AgentOutputConfig {
+                output_format: OutputFormat::Text,
+                agent_ui_style: AgentUiStyle::Native,
+                non_interactive: true,
+            },
+            task_manager_socket: None,
+            skill_files: Vec::new(),
+        }
+    }
+
+    fn command_args(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn command_envs(cmd: &Command) -> HashMap<String, String> {
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    async fn seed_grok_home(home: &Path, include_auth: bool) -> AgentResult<()> {
+        let grok_home = home.join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!("Failed to create grok home: {e}"))
+        })?;
+        tokio::fs::write(grok_home.join("config.toml"), MINIMAL_CONFIG_TOML)
+            .await
+            .map_err(|e| AgentError::ConfigCreationFailed(e.to_string()))?;
+
+        if include_auth {
+            if let Some(system_home) = ah_core::resolve_real_user_home() {
+                let auth_src = system_home.join(".grok/auth.json");
+                if auth_src.exists() {
+                    tokio::fs::copy(&auth_src, grok_home.join("auth.json"))
+                        .await
+                        .map_err(|e| AgentError::CredentialCopyFailed(e.to_string()))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let perms = std::fs::Permissions::from_mode(0o600);
+                        tokio::fs::set_permissions(grok_home.join("auth.json"), perms)
+                            .await
+                            .map_err(|e| AgentError::CredentialCopyFailed(e.to_string()))?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_grok_parse_version() {
+        let version = GrokAgent::parse_version("grok 0.2.73 (9ff14c43bb)").unwrap();
+        assert_eq!(version.version, "0.2.73");
+        assert_eq!(version.commit.as_deref(), Some("9ff14c43bb"));
+    }
+
+    #[test]
+    fn test_grok_agent_name() {
+        let agent = GrokAgent::new();
+        assert_eq!(agent.name(), "grok");
+    }
+
+    #[test]
+    fn test_grok_config_dir() {
+        let agent = GrokAgent::new();
+        let home = PathBuf::from("/tmp/session-home");
+        assert_eq!(
+            agent.config_dir(&home),
+            PathBuf::from("/tmp/session-home/.grok")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_noninteractive() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let args = command_args(&cmd);
+        let envs = command_envs(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["-p", "Reply with exactly: adapter-ok"]));
+        assert!(args.contains(&"--always-approve".to_string()));
+        assert!(args.contains(&"--no-subagents".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--output-format", "plain"]));
+        assert!(args.windows(2).any(|w| w == ["--cwd", work.path().to_str().unwrap()]));
+        assert_eq!(
+            envs.get("GROK_HOME").map(String::as_str),
+            Some(home.path().join(".grok").to_str().unwrap())
+        );
+        assert_eq!(
+            envs.get("HOME").map(String::as_str),
+            Some(home.path().to_str().unwrap())
+        );
+
+        let grok_config = home.path().join(".grok/config.toml");
+        assert!(grok_config.exists());
+        let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
+        assert!(config_content.contains("permission_mode = \"always-approve\""));
+        assert!(config_content.contains("project_picker_disabled = true"));
+
+        if which::which("grok").is_err() {
+            return;
+        }
+
+        seed_grok_home(home.path(), true).await.unwrap();
+        let auth_path = home.path().join(".grok/auth.json");
+        if !auth_path.exists() {
+            return;
+        }
+
+        let mut child = agent
+            .prepare_launch(test_config(home.path(), work.path()))
+            .await
+            .unwrap()
+            .spawn()
+            .expect("spawn grok");
+
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .expect("grok should finish within 30s")
+            .expect("wait for grok");
+        assert!(
+            status.success(),
+            "grok headless launch should exit 0 with pre-seeded auth; status={status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_acp_stdio() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.prompt = None;
+        config.acp_stdio_command = Some(ah_domain_types::AcpLaunchCommand {
+            binary: PathBuf::from("grok"),
+            args: vec!["stdio".to_string()],
+        });
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert_eq!(args.first().map(String::as_str), Some("agent"));
+        assert!(args.contains(&"--no-leader".to_string()));
+        assert!(args.contains(&"--always-approve".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("stdio"));
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_rejects_noninteractive_without_prompt() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.prompt = None;
+
+        let err = agent.prepare_launch(config).await.unwrap_err();
+        assert!(matches!(err, AgentError::ConfigurationError(_)));
+    }
+}
