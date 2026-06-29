@@ -169,6 +169,7 @@ fn launch_spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
     VmLaunchSpec {
         vm_orchestrator: orchestrator.to_string(),
         vm_name: format!("vm-{jti}"),
+        allow_kvm: None,
         base_image: None,
         cpus: Some(2),
         memory_mb: Some(4096),

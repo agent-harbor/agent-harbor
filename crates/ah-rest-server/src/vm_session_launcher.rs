@@ -48,6 +48,12 @@ pub struct VmLaunchSpec {
     /// in-VM daemon registers under). This is the resource NAME, never
     /// the image reference.
     pub vm_name: String,
+    /// Explicit host KVM policy from the launch caller.
+    ///
+    /// `None` preserves existing backend defaults. `Some(false)` is an
+    /// authoritative denial and launchers that require `/dev/kvm` must fail
+    /// instead of silently starting an accelerated VM.
+    pub allow_kvm: Option<bool>,
     /// Optional base-image reference the cloud adapter boots from
     /// (e.g. an AMI id, a GCE image family, an Azure ACG version).
     /// `None` lets the adapter resolve its own default base image
@@ -178,6 +184,7 @@ pub struct StubVmSessionLaunchCall {
     pub bootstrap_jti: String,
     pub tenant_id: String,
     pub project_id: Option<String>,
+    pub allow_kvm: Option<bool>,
     pub cpus: Option<u32>,
     pub memory_mb: Option<u32>,
     pub disk_gb: Option<u32>,
@@ -277,6 +284,7 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             bootstrap_jti: spec.bootstrap_jti.clone(),
             tenant_id: spec.tenant_id.clone(),
             project_id: spec.project_id.clone(),
+            allow_kvm: spec.allow_kvm,
             cpus: spec.cpus,
             memory_mb: spec.memory_mb,
             disk_gb: spec.disk_gb,

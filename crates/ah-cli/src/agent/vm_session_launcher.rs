@@ -263,6 +263,13 @@ impl VmSessionLauncher for CloudInitVmSessionLauncher {
                 spec.vm_orchestrator
             ));
         }
+        if spec.allow_kvm == Some(false) {
+            return Err(
+                "cloud-init QEMU sessions require KVM acceleration, but launch policy set \
+                 allow_kvm=false; rerun with --allow-kvm true or choose a non-KVM backend"
+                    .to_string(),
+            );
+        }
 
         let payload =
             build_bootstrap_payload(spec, "agent", "break-glass (LR3 cloud-init VM launcher)");
@@ -794,6 +801,7 @@ mod tests {
         VmLaunchSpec {
             vm_orchestrator: "qemu".to_string(),
             vm_name: "ah-agent-test".to_string(),
+            allow_kvm: None,
             base_image: Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test".to_string()),
             cpus: None,
             memory_mb: None,
@@ -915,6 +923,38 @@ mod tests {
         assert!(
             expected_cancel_file.exists(),
             "normal teardown should signal the watchdog only after deleting the VM"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_init_launcher_rejects_explicit_kvm_denial() {
+        let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
+        let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
+        let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
+        let launcher = CloudInitVmSessionLauncher::new_with_test_runtime(
+            orchestrator,
+            None,
+            VmSessionCleanupWatchdog::noop_for_tests(),
+        );
+        let mut spec = sample_spec();
+        spec.allow_kvm = Some(false);
+
+        let err = launcher
+            .launch(&spec)
+            .await
+            .expect_err("explicit KVM denial must prevent QEMU launch");
+
+        assert!(
+            err.contains("allow_kvm=false"),
+            "error should mention explicit policy denial, got {err}"
+        );
+        assert!(
+            mock.calls_for("create_vm").is_empty(),
+            "launcher must reject before creating a VM"
+        );
+        assert!(
+            mock.calls_for("start_vm").is_empty(),
+            "launcher must reject before starting a VM"
         );
     }
 

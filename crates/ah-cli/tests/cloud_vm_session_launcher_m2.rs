@@ -278,6 +278,7 @@ fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
     VmLaunchSpec {
         vm_orchestrator: orchestrator.to_string(),
         vm_name: "session-vm".to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,

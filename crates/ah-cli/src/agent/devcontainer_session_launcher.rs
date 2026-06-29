@@ -567,6 +567,7 @@ mod tests {
         VmLaunchSpec {
             vm_orchestrator: "devcontainer".to_string(),
             vm_name: "ah-linux-debian-12-test:latest".to_string(),
+            allow_kvm: None,
             base_image: None,
             cpus: None,
             memory_mb: None,

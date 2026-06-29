@@ -89,6 +89,13 @@ pub struct VmSessionLaunchRequest {
     /// presence-registry key, and the response. This is the resource
     /// NAME, never the image reference.
     pub vm_name: String,
+    /// Explicit host KVM policy from the launch caller.
+    ///
+    /// The REST handler is substrate-agnostic, but it must preserve this
+    /// policy for launchers such as QEMU/KVM where `allow_kvm=false` means
+    /// the backend must reject rather than silently access `/dev/kvm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_kvm: Option<bool>,
     /// Optional base-image reference the cloud adapter boots from
     /// (e.g. an AMI id, a GCE image family, an Azure ACG version).
     /// `None` lets the adapter resolve its own default base image; the
@@ -376,6 +383,7 @@ pub async fn launch(
     let spec = VmLaunchSpec {
         vm_orchestrator: req.vm_orchestrator.clone(),
         vm_name: req.vm_name.clone(),
+        allow_kvm: req.allow_kvm,
         base_image: req.base_image.clone(),
         cpus: req.cpus,
         memory_mb: req.memory_mb,
@@ -1558,6 +1566,7 @@ mod tests {
         VmSessionLaunchRequest {
             vm_orchestrator: "devcontainer".to_string(),
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test".to_string(),
+            allow_kvm: None,
             base_image: None,
             cpus: None,
             memory_mb: None,
@@ -1588,6 +1597,7 @@ mod tests {
         VmLaunchSpec {
             vm_orchestrator: "devcontainer".to_string(),
             vm_name: vm_name.to_string(),
+            allow_kvm: None,
             base_image: Some("agent-harbor-starting-point".to_string()),
             cpus: Some(2),
             memory_mb: Some(4096),

@@ -290,6 +290,7 @@ async fn rest_endpoint_launches_vm_session() {
         "cpus": 6,
         "memory_mb": 12288,
         "disk_gb": 96,
+        "allow_kvm": false,
         "agent": "claude",
         "prompt": "echo hi from inside the VM",
         "cwd": "/Users/admin/workspace",
@@ -352,6 +353,11 @@ async fn rest_endpoint_launches_vm_session() {
     assert_eq!(launch_calls[0].cpus, Some(6));
     assert_eq!(launch_calls[0].memory_mb, Some(12_288));
     assert_eq!(launch_calls[0].disk_gb, Some(96));
+    assert_eq!(
+        launch_calls[0].allow_kvm,
+        Some(false),
+        "handler must preserve explicit KVM denial for the VM launcher"
+    );
     assert_eq!(
         launch_calls[0].runtime_env.get("AH_NIX_DEVSHELL").map(String::as_str),
         Some("ci"),
@@ -845,6 +851,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "tart".to_string(),
         vm_name: "m8-admission-shed".to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -1037,6 +1044,7 @@ fn vm_launch_spec_for_stop(vm_name: &str) -> VmLaunchSpec {
     VmLaunchSpec {
         vm_orchestrator: "qemu".to_string(),
         vm_name: vm_name.to_string(),
+        allow_kvm: None,
         base_image: Some("agent-harbor-starting-point".to_string()),
         cpus: Some(2),
         memory_mb: Some(4096),
@@ -1113,6 +1121,7 @@ async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_d
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "tart".to_string(),
         vm_name: vm_name.to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -1343,6 +1352,7 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "tart".to_string(),
         vm_name: vm_name.to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -1534,6 +1544,7 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "tart".to_string(),
         vm_name: vm_name.to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -1812,6 +1823,7 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "tart".to_string(),
         vm_name: vm_name.to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -2019,6 +2031,7 @@ async fn launch_rejects_parent_session_owned_by_another_tenant() {
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "qemu".to_string(),
         vm_name: "parent-ownership-hijack-vm".to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -2158,6 +2171,7 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "qemu".to_string(),
         vm_name: "parent-ownership-allowed-vm".to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -2299,6 +2313,7 @@ async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
     let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
         vm_orchestrator: "qemu".to_string(),
         vm_name: "parent-legacy-recording-vm".to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,

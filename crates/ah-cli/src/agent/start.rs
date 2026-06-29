@@ -6049,6 +6049,7 @@ impl AgentStartArgs {
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
+                allow_kvm: args.allow_kvm,
                 base_image,
                 cpus: None,
                 memory_mb: None,

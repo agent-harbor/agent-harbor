@@ -202,6 +202,7 @@ fn spec(orchestrator: &str, jti: &str, vm_name: &str) -> VmLaunchSpec {
     VmLaunchSpec {
         vm_orchestrator: orchestrator.to_string(),
         vm_name: vm_name.to_string(),
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,

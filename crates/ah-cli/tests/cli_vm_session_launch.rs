@@ -136,6 +136,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-thin-client-vm",
+        allow_kvm: None,
         base_image: Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test"),
         cpus: Some(6),
         memory_mb: Some(12_288),
@@ -209,6 +210,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-minimal-vm",
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -314,6 +316,7 @@ async fn cli_thin_client_propagates_timeout_status() {
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-timeout-case-vm",
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,
@@ -351,6 +354,7 @@ async fn cli_thin_client_propagates_error_status() {
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-error-case-vm",
+        allow_kvm: None,
         base_image: None,
         cpus: None,
         memory_mb: None,

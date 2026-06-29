@@ -821,6 +821,11 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
 pub struct VmSessionLaunchRestRequest<'a> {
     pub vm_orchestrator: &'a str,
     pub vm_name: &'a str,
+    /// Explicit host KVM policy from the launching CLI. `None` preserves
+    /// existing default behavior; `Some(false)` must not be silently upgraded
+    /// by a QEMU/KVM launcher.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_kvm: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_image: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -974,6 +979,7 @@ mod tests {
         let request = VmSessionLaunchRestRequest {
             vm_orchestrator: "devcontainer",
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test",
+            allow_kvm: Some(false),
             base_image: None,
             cpus: Some(6),
             memory_mb: Some(12_288),
@@ -1001,6 +1007,7 @@ mod tests {
 
         let encoded = serde_json::to_value(&request).expect("serialize launch request");
 
+        assert_eq!(encoded["allow_kvm"], false);
         assert_eq!(encoded["fs_snapshots"], "agentfs");
         assert_eq!(encoded["prompt"], "review");
         assert_eq!(encoded["task_label"], "ah review security reviewer");
