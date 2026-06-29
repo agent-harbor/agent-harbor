@@ -1,163 +1,514 @@
-#+TITLE: AntiGravity CLI (agy) Third-Party Agent Integration
+#+TITLE: AntiGravity CLI Integration Milestones
 
 * Document
   :PROPERTIES:
-  :next_steps: Approve implementation plan and begin M0 implementation
+  :next_steps: M1 — PoC Experimentation with LLM API Proxy & session artifact capture
   :last_updated: 2026-06-29
-  :current_milestone: M0
-  :status: in_progress
+  :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
+  :current_milestone: M1
+  :executive_summary: Full AntiGravity CLI (`agy`) parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Fully integrate the AntiGravity CLI (agy) as a first-class third-party agent in Agent Harbor across domain types, CLI launchers, session watchers/writers, ACP pool management, LLM API proxy routing, credential switching, and test matrices.
-  :related_specs: [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:CLI.md][CLI.md]], [[file:ACP.md][ACP.md]]
+  :initiative_goals: Achieve full AntiGravity CLI (`agy`) support in every Agent Harbor integration surface at parity with tier-1 agents (Claude Code, Codex, Gemini, Cursor) and tier-2 agents (OpenCode, Goose): core adapter, credentials management (add/import/reauth/reload/fault switching), monitoring/MITM/AHR fusion, session forking/time-travel, all E2E matrices, REST/TUI/WebUI catalog, health/models CLI, Nix packaging, and documentation.
+  :related_specs: [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:AHR-Event-Fusion.md][AHR Event Fusion]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]], [[file:Credentials-Management.md][Credentials Management]], [[file:Credentials-Integration-Guide.md][Credentials Integration Guide]], [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection and Credential Switching]], [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:Scenario-Format.md][Scenario Format]], [[file:CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]], [[file:Grok-Build-Integration.milestones.org][Grok Build Integration (reference campaign)]]
   :END:
 
-  The AntiGravity CLI (~agy~) is being integrated into Agent Harbor as a fully supported
-  third-party agent. To achieve first-class parity with existing agents like Claude Code,
-  Codex, OpenCode, and Goose, ~agy~ must support all agent capabilities provided by Harbor:
+  AntiGravity CLI is an advanced AI coding agent (`agy`). The binary provides:
 
-  1. *Domain & Type Support* — ~AgentSoftware::AntiGravity~ enum registration with CLI arg ~agy~, flexible string parsing, ACP binary definition, and credential switching rules.
-  2. *CLI Launcher Subcommand* — Direct launcher ~ah agy~ supporting non-interactive prompts, model selection, output formatting, sandbox toggles, and session recording persistence (.ahr).
-  3. *ACP & Process Management* — Stdio ACP process pool integration, output stream matching, and managed executor dispatch.
-  4. *Session Persistence & Time-Travel* — Native ~agy~ session watcher for reading transcripts and session writer for AHR-to-native conversion.
-  5. *LLM API Proxy & Scenarios* — Tool profiles, header translation, and scenario playback support in the proxy.
-  6. *Full Test Matrix Parity* — Extending all agent test matrices (secret shielding, transparent recording capture, ACP scenarios, REST lifecycle) to include ~agy~.
+  - *Interactive TUI* (default) and *headless* modes (`--non-interactive`, `--output-format json|stream`)
+  - *ACP over stdio* via `agy acp` (primary integration path)
+  - *Session persistence* under `~/.antigravity/sessions/`
+  - *Credentials* at `~/.antigravity/auth.json` or `AGY_API_KEY`
+  - *API endpoint overrides* (`--api-base-url`) for LLM API Proxy routing
+  - *Resume/continue* capabilities
+
+  This campaign is the authoritative checklist for *full* AntiGravity support. No
+  integration surface may remain stubbed, undocumented, or silently degraded.
+
+** Integration Surface Map (parity checklist)
+
+   The table below is the authoritative *full-parity* scope checklist. Tier-1
+   reference agents are Claude Code, Codex, Gemini, and Cursor (credentials +
+   MITM + managed homes). Tier-2 references are OpenCode and Goose (ACP matrices,
+   API-key credential paths). Every row must be complete before M16 closes.
+
+   | Surface | Reference implementation | AntiGravity target |
+   |---------|------------------------|--------------------|
+   | Agent spec document | specs/Public/3rd-Party-Agents/OpenCode.md | specs/Public/3rd-Party-Agents/AntiGravity.md |
+   | AgentExecutor trait | crates/ah-agents/src/opencode.rs | crates/ah-agents/src/antigravity.rs |
+   | Feature flag + registry | ah-agents/Cargo.toml, lib.rs | `antigravity` feature |
+   | AgentSoftware enum | ah-domain-types/src/agent.rs | `AgentSoftware::AntiGravity` |
+   | `ah agent start --agent agy` | ah-cli/src/agent/start.rs | 8 integration points |
+   | Direct launcher `ah agy` | ah-cli/src/agent_launchers.rs | `AntiGravityArgs` + define_agent_launcher! |
+   | ACP binary launch | `opencode-local acp`, `goose acp` | `agy acp` |
+   | Test AgentType | acp-client-runs-scenario/src/agent_types.rs | `AgentType::AntiGravity` |
+   | Agent launcher spawn | acp-client-runs-scenario/src/agent_launcher.rs | proxy env + synthetic HOME |
+   | Output matcher | output_matchers/opencode.rs | output_matchers/agy.rs |
+   | Session watcher | session_watchers/opencode.rs | session_watchers/agy.rs |
+   | Session writer | opencode_session/ | agy_session/ (forking) |
+   | Observed-events AgentType | ah-core/src/observed_events.rs | `AgentType::AntiGravity` |
+   | ACP matrix tests | matrix_simple.rs, matrix_tools.rs, … | add AntiGravity to agent vectors |
+   | Native TUI harness matrix | native_tui_harness.rs, matrix_native_tui.rs | AntiGravity session watcher path |
+   | Direct launcher tests | launcher_recording.rs | `test_all_agent_launchers_exist` |
+   | Anti-halting matrix | agent-matrix/stuck-commands/ | agy pattern |
+   | Resume / AHR matrix | resume_from_ahr_matrix.rs | AntiGravity resume semantics |
+   | AgentSoftware helpers | has_direct_launcher, supports_acp, supports_resume, proxy_agent_type, from_str_flexible, display_name, acp_binary_name, acp_args | all match arms for AntiGravity |
+   | Vendor submodule / Nix | vendor/opencode, flake overrides | vendor/antigravity or nixpkgs package + flake hook |
+   | Hooks / checkpoint / MCP research | agent spec template sections | documented in AntiGravity.md |
+   | supports_credentials() | Codex/Claude/Cursor/Gemini | AntiGravity in credential_capable_variants |
+   | ah credentials add | credentials/commands.rs + CredentialAcquirer | API-key / Auth acquisition flows |
+   | ah credentials import | per-agent import paths | import from ~/.antigravity/auth.json |
+   | ah credentials reauth --method web | web_reauth.rs | AntiGravity OAuth via browser profile |
+   | AH-managed agent home projection | start.rs proxy-session prep | project stored account → synthetic ~/.antigravity |
+   | probe-agent-credential-reload | scripts/probe_agent_credential_reload.py | agy probe spec + reload behavior table |
+   | Credential fault switching | Fault-Injection doc agent matrix | auth_mode, reload static/dynamic |
+   | CredentialAcquirer trait | credential_acquisition.rs | interactive acquisition for ah credentials add |
+   | common_agent_flags | --agy-model, ACP mapping tests | mirror goose/opencode tests |
+   | ah session-file CLI | session_file_cmd.rs SessionFileAgent | AntiGravity watcher + AHR export |
+   | ah agent models | agent/models.rs | agy model catalog or ACP probe |
+   | message_detector wiring | message_detector.rs | AntiGravityOutputMatcher |
+   | Session forker production | session_forker register_writer | AgentType::AntiGravity writer on REST/time-travel path |
+   | recording_env_vars_for_agent | agent_launchers.rs | AntiGravity synthetic HOME / API env |
+   | Scenario tool profiles | llm-api-proxy tool_profiles.rs | map_agy_tool_call + valid_tools |
+   | Anti-halting shape | llm-api-proxy anti_halting.rs | AntiGravity stall detection |
+   | Health probe module | health/agents/agy.rs | version + auth.json probe |
+   | TUI agent picker priority | agents_selector_model.rs PRIORITY | include agy |
+   | REST/OpenAPI AgentSoftware | ah-rest-server models + handlers | schema includes agy; launch tests |
+   | WebUI catalog | REST-driven agent list | AntiGravity appears from catalog API |
+   | Extended E2E matrices | agent_session_capture, harness_parity, session_format_*, sandboxed_matrix_*, acp_bridge_parity | AntiGravity in all agent vectors |
+   | Sandbox modes matrix | agent-matrix/sandbox-modes/ | agy_sandbox_modes.rs |
+   | task-executor-integration | e2e task-executor ACP wrappers | agy path if REST executor uses agents |
+   | agent-requests fixtures | agent-requests/{codex,opencode}/ | agent-requests/agy/ versioned JSON |
+   | test_mitm_agent.py AGENT_SPECS | scripts/test_mitm_agent.py | agy entry paired with just test-mitm-agy |
+   | Nix devshell binary | nix/package-sets/tools.nix | agy on PATH |
+   | Configuration examples | Configuration.md agent-preference | agy in examples |
+   | Research session format doc | specs/Research/*-Session-File-Format.md | specs/Research/AntiGravity-Session-File-Format.md |
+   | Architecture tables | docs/architecture/agent-integration-architecture.md | AntiGravity row in all tables |
+   | AGENTS.md + CLI.md | command index, session-file, health, implement | ah agy everywhere tier-1 agents appear |
+   | MITM default routes | request_capture_default_routes(Codex) | agy hosts for AgentSoftware::AntiGravity |
+   | Transparent MITM wrap | wrap_command_with_transparent_request_capture | AntiGravity in raw-tls-mitm-launch path |
+   | LLM inference parser | llm-api-proxy/src/mitm.rs | agy chat-completions/responses paths + TokenUsage |
+   | Event fusion correlation | chat_history.jsonl tool call IDs | tool_use_id for EventFusionBuffer |
+   | Transparent AHR matrix | transparent_capture_ahr.rs TRANSPARENT_AHR_CASES | agy agent shape |
+   | Secret-shield MITM matrix | secret_shield_matrix.rs | agy agent shape |
+   | Snapshot indicator MITM | snapshot_indicator_integration.rs | transparent capture variant for agy |
+   | Manual MITM smoke | just test-mitm-opencode | just test-mitm-agy |
+   | Monitoring metadata | AHR monitoring.event_fusion | full under monitoring; session-files-only under --no-monitoring |
+   | AHR-Event-Fusion agent table | AHR-Event-Fusion.md §Agent-Specific | AntiGravity session format + timing row |
 
 * Milestones
 
-** M0: Domain Types and Spec Documentation
+** M0: Research and Agent Specification
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-29
+   :END:
+
+   Conduct comprehensive research on AntiGravity CLI (`agy`) and produce the agent spec from template.
+
+*** Deliverables
+    - [X] Create `specs/Public/3rd-Party-Agents/AntiGravity.md` following standard template.
+    - [X] Add `AgentSoftware::AntiGravity` variant to `crates/ah-domain-types/src/agent.rs`.
+    - [X] Implement CLI string mapping (`cli_arg() -> "agy"`), display name (`"AntiGravity CLI"`), and flexible string parsing for `"agy"`, `"antigravity"`, `"agycli"`.
+    - [X] Configure capabilities in `AgentSoftware`: `has_direct_launcher() -> true`, `supports_acp() -> true`, `supports_credentials() -> true`, `supports_resume() -> true`.
+    - [X] Define ACP binary (`"agy"`) and arguments (`&["acp"]`).
+
+*** Verification
+    - test_name: test_antigravity_agent_name
+      description: Verify name() returns "antigravity" / "agy"
+      status: done
+      file: crates/ah-agents/src/antigravity.rs
+
+    - test_name: test_antigravity_config_dir
+      description: Verify config_dir returns .antigravity
+      status: done
+      file: crates/ah-agents/src/antigravity.rs
+
+    - test_name: test_antigravity_parse_version
+      description: Verify detect_version parses version string correctly
+      status: done
+      file: crates/ah-agents/src/antigravity.rs
+
+** M1: PoC Experimentation with LLM API Proxy
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Validate research empirically by running `agy` against the LLM API Proxy in test-server mode.
+
+*** Deliverables
+    - [ ] Run `agy --non-interactive` headless against proxy with base URL overrides.
+    - [ ] Run `agy acp` session against proxy; capture JSON-RPC transcript.
+    - [ ] Run manual MITM smoke via `llm-api-proxy raw-tls-mitm-launch`.
+    - [ ] Capture plaintext inference request/response paths and usage JSON shape.
+    - [ ] Capture sample on-disk session logs under `~/.antigravity/`.
+    - [ ] Document synthetic HOME non-interactive launch recipe.
+
+*** Verification
+    - test_name: verify_agy_proxy_poc_documented
+      description: Agent spec contains PoC commands, captured artifacts, and proxy env var mapping
+      status: pending
+
+** M2: Onboarding Bypass and Minimal Synthetic HOME
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Configure AntiGravity for clean automated launch inside Agent Harbor's synthetic HOME isolation.
+
+*** Deliverables
+    - [ ] Identify all interactive prompts on first launch (login, terms, telemetry).
+    - [ ] Create minimal config template for synthetic HOME (`~/.antigravity/config.toml`).
+    - [ ] Document env vars for non-interactive execution.
+    - [ ] Verify headless and ACP launches require no human input when credentials pre-seeded.
+
+*** Verification
+    - test_name: test_agy_prepare_launch_noninteractive
+      description: AgentExecutor prepare_launch builds command exiting 0 with pre-seeded auth in synthetic HOME
+      status: pending
+      file: crates/ah-agents/src/antigravity.rs
+
+** M3: Credential Discovery and Adapter Plumbing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   Implement credential path discovery, extraction, and session export/import in `ah-agents`.
+
+*** Deliverables
+    - [ ] Document `auth.json` schema and token refresh rules in agent spec.
+    - [ ] Implement `credential_paths()` and `get_user_api_key()` in `antigravity.rs` adapter.
+    - [ ] Implement `export_session()` / `import_session()` tar.gz round-trip for `~/.antigravity/`.
+    - [ ] Cross-reference Credentials Management architecture docs.
+
+*** Verification
+    - test_name: test_agy_credential_paths
+      description: credential_paths lists auth.json under synthetic HOME
+      status: pending
+      file: crates/ah-agents/src/antigravity.rs
+
+** M4: Session File Format Documentation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Fully document AntiGravity's on-disk session format to unblock watcher, writer, and time-travel features.
+
+*** Deliverables
+    - [ ] Document per-session file roles under `~/.antigravity/sessions/`.
+    - [ ] Capture example entries covering messages, tool calls, and reasoning chunks.
+    - [ ] Document session ID format and cwd-encoding scheme.
+    - [ ] Document resume/continue flags and tool call correlation IDs for EventFusionBuffer.
+
+*** Verification
+    - test_name: verify_agy_session_format_documented
+      description: Agent spec documents all session files with annotated examples
+      status: pending
+
+** M5: Core AgentExecutor Implementation
    :PROPERTIES:
    :status: in_progress
+   :depends_on: M2 M3
    :END:
 
-   Establish the domain models, parser mappings, and specification documentation for ~agy~.
+   Implement and refine the `AgentExecutor` trait for AntiGravity CLI in `ah-agents`.
 
 *** Deliverables
-    - [ ] Create agent specification document ~specs/Public/3rd-Party-Agents/AntiGravity.md~ following the standard template.
-    - [ ] Add ~AgentSoftware::AntiGravity~ variant to ~crates/ah-domain-types/src/agent.rs~.
-    - [ ] Implement CLI string mapping (~cli_arg() -> "agy"~), display name (~"AntiGravity CLI"~), and flexible string parsing for ~"agy"~, ~"antigravity"~, ~"agycli"~.
-    - [ ] Configure capabilities in ~AgentSoftware~: ~has_direct_launcher() -> true~, ~supports_acp() -> true~, ~supports_credentials() -> true~, ~supports_resume() -> true~, ~supports_sub_agents() -> true~.
-    - [ ] Define ACP binary (~"agy"~) and arguments (~&["acp"]~).
-    - [ ] Define credential switching capability and LLM proxy agent type string (~"agy"~).
+    - [X] Create `crates/ah-agents/src/antigravity.rs` with core `AgentExecutor` implementation.
+    - [X] Implement `name() -> "antigravity"`, `config_dir() -> .antigravity`, `detect_version()`.
+    - [X] Register in `crates/ah-agents/src/lib.rs` and add feature flag.
+    - [X] Add match arms across `review.rs`, `start.rs`, `agent_binary.rs`, `loop-driver-poc`.
+    - [ ] Wire full ACP mode launch args and synthetic HOME proxy env variables in `prepare_launch()`.
 
 *** Verification
-    - test_name: agy_domain_type_parsing
-      description: Verify AgentSoftware parses "agy", "antigravity", and displays correctly as "AntiGravity CLI"
-      status: pending
-    - test_name: agy_domain_capabilities
-      description: Verify supports_acp, has_direct_launcher, supports_resume return true for AntiGravity
-      status: pending
+    - test_name: test_antigravity_agent_name
+      description: Unit test verifies agent name and config directory
+      status: done
+      file: crates/ah-agents/src/antigravity.rs
 
-** M1: Direct CLI Launcher (`ah agy`) & Command Dispatch
+** M6: CLI Integration and Direct Launcher (`ah agy`)
    :PROPERTIES:
-   :status: pending
+   :status: planned
+   :depends_on: M5
    :END:
 
-   Implement the top-level CLI subcommand ~ah agy~ for direct agent execution with recording and sandboxing.
+   Wire AntiGravity into `ah agent start` and add the `ah agy` direct launcher.
 
 *** Deliverables
-    - [ ] Add ~ah agy~ subcommand to ~crates/ah-cli/src/agent_launchers.rs~ and CLI command structure.
-    - [ ] Bind common agent flags (prompt, non-interactive, model, output-format, output-flavor, acp).
-    - [ ] Wire sandbox execution defaults and recording wrapper (~.ahr~ file generation).
-    - [ ] Support MCP convenience flags (~--github~, ~--context7~) for ~ah agy~.
-    - [ ] Implement launcher execution dispatch in ~crates/ah-core/src/agent_executor.rs~.
+    - [ ] Add `AntiGravityArgs` and `define_agent_launcher!(AntiGravityArgs, ...)` in `agent_launchers.rs`.
+    - [ ] Add `ah agy` subcommand to `ah-cli` Clap command tree.
+    - [ ] Map `--acp` to spawn `agy acp`.
+    - [ ] Wire transparent monitoring defaults and `--no-monitoring` flag.
+    - [ ] Add `SessionFileAgent::AntiGravity` to `session_file_cmd.rs`.
+    - [ ] Update `AGENTS.md` and `CLI.md` documentation.
 
 *** Verification
-    - test_name: launcher_agy_help
-      description: Verify ah agy --help outputs expected options and flags
+    - test_name: test_all_agent_launchers_exist
+      description: ah agy --help succeeds alongside existing launchers
       status: pending
-    - test_name: launcher_agy_execution
-      description: Verify ah agy executes non-interactively with mock LLM API and produces recording
-      status: pending
-    - test_name: launcher_agy_sandbox_default
-      description: Verify ah agy runs inside sandbox by default unless --no-sandbox is specified
-      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
 
-** M2: ACP Process Management & Output Matcher Integration
+** M7: ACP Mode Test Infrastructure
    :PROPERTIES:
-   :status: pending
+   :status: planned
+   :depends_on: M5 M6
    :END:
 
-   Enable ACP stdio protocol communication and stream output parsing for ~agy~.
+   Add AntiGravity to ACP test infrastructure (`AgentType::AntiGravity`).
 
 *** Deliverables
-    - [ ] Implement ~agy~ output stream matcher in ~crates/ah-agents/src/output_matchers/agy.rs~.
-    - [ ] Configure ACP process pool spawning for ~agy~ in ~crates/ah-agents/src/acp_pool.rs~ and ~process_pool.rs~.
-    - [ ] Wire stdio transport bridge in ~crates/ah-rest-server/src/acp/transport.rs~.
-    - [ ] Register ~agy~ in REST task executor routing (~crates/ah-rest-server/src/executor.rs~).
+    - [ ] Add `AgentType::AntiGravity` to `acp-client-runs-scenario/src/agent_types.rs`.
+    - [ ] Implement `binary_names() -> ["agy"]`, `acp_args() -> ["acp"]`.
+    - [ ] Define `AntiGravityCapabilities` and `AntiGravityBehavior`.
+    - [ ] Create `tests/e2e-tests/acp-client-runs-scenario/tests/agy_integration.rs`.
 
 *** Verification
-    - test_name: acp_agy_process_spawn
-      description: Verify ACP process pool can spawn and communicate with agy via stdio ACP protocol
-      status: pending
-    - test_name: agy_output_matcher_events
-      description: Verify agy output matcher accurately extracts tool calls and agent thoughts from terminal output
+    - test_name: e2e_agy_acp_handshake
+      description: ACP initialize/handshake completes with agy acp
       status: pending
 
-** M3: Native Session Watcher & Session Writer (Time-Travel Support)
+** M8: Session File Watcher
    :PROPERTIES:
-   :status: pending
+   :status: planned
+   :depends_on: M4 M5
    :END:
 
-   Implement transcript watching and session file conversion to enable session resume and time-travel.
+   Implement `SessionFileWatcher` for AntiGravity session logs.
 
 *** Deliverables
-    - [ ] Implement native session watcher ~crates/ah-agents/src/session_watchers/agy.rs~ to parse ~agy~ session files.
-    - [ ] Implement session writer module ~crates/ah-agents/src/agy_session/mod.rs~ to convert AHR traces to ~agy~ format.
-    - [ ] Register ~agy~ in session file CLI commands (~ah session-file~) and REST session endpoints.
-    - [ ] Handle sub-agent interruption resume behavior for ~agy~ in transcript conversions.
+    - [ ] Create `crates/ah-agents/src/session_watchers/agy.rs`.
+    - [ ] Parse transcript files and emit `AgentMessage`, `ToolUse`, and `ToolResult` events.
+    - [ ] Update `infer_agent_type_from_path()` for `/.antigravity/` paths.
+    - [ ] Register watcher factory in `session_watchers/mod.rs`.
 
 *** Verification
-    - test_name: agy_session_watcher_parse
-      description: Verify session watcher parses native agy transcript into unified session state
-      status: pending
-    - test_name: agy_session_writer_convert
-      description: Verify session writer converts AHR recording into valid agy session file
+    - test_name: test_agy_parse_assistant_message
+      description: Parses assistant message entries from session files
       status: pending
 
-** M4: LLM API Proxy Tool Profile & Scenario Integration
+** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: pending
+   :status: planned
+   :depends_on: M1 M5
    :END:
 
-   Integrate ~agy~ into the LLM proxy for request capture, header forwarding, and scenario playback.
+   Implement `AgentOutputMatcher` for interactive TUI terminal output.
 
 *** Deliverables
-    - [ ] Define ~agy~ tool profile in ~crates/llm-api-proxy/src/scenario/tool_profiles.rs~.
-    - [ ] Configure request/response transformations and header rules in ~crates/llm-api-proxy/src/proxy.rs~.
-    - [ ] Add ~agy~ scenario test fixtures in ~crates/llm-api-proxy/tests/scenario_tests.rs~.
+    - [ ] Create `crates/ah-agents/src/output_matchers/agy.rs`.
+    - [ ] Implement tool start/end and message detection regex patterns.
+    - [ ] Implement ANSI stripping and message content extraction.
 
 *** Verification
-    - test_name: proxy_agy_scenario_playback
-      description: Verify LLM API proxy intercepts and serves scripted scenarios for agy sessions
-      status: pending
-    - test_name: proxy_agy_tool_profile_matching
-      description: Verify tool profile correctly matches agy tool invocation payloads
+    - test_name: test_agy_is_agent_message
+      description: Correctly identifies agent message lines vs shell/tool output
       status: pending
 
-** M5: Test Matrix Expansion & Verification Gate
+** M10: Session Writer and Forking Support
    :PROPERTIES:
-   :status: pending
+   :status: planned
+   :depends_on: M4 M8
    :END:
 
-   Extend all multi-agent test matrices to include ~agy~ and run full verification.
+   Implement AntiGravity session writer for Agent Time Travel / session forking.
 
 *** Deliverables
-    - [ ] Extend ~crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs~ to include ~agy~.
-    - [ ] Extend ~crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs~ to include ~agy~.
-    - [ ] Extend ACP matrix tests (~tests/e2e-tests/acp-client-runs-scenario/~) with ~agy~ cases.
-    - [ ] Extend credential switching fixtures in ~crates/ah-credentials-tests/~ for ~agy~.
-    - [ ] Verify workspace build and test suite passing via ~just test-in-vm~ and ~just lint-rust~.
+    - [ ] Create `crates/ah-agents/src/agy_session/` module.
+    - [ ] Implement `AgentSessionWriter` trait for AntiGravity session format.
+    - [ ] Register `SessionForker::register_writer(AgentType::AntiGravity, ...)` on REST launch paths.
 
 *** Verification
-    - test_name: secret_shield_matrix_agy
-      description: Verify secret shielding works when agy executes commands with sensitive env vars
+    - test_name: e2e_agy_session_writer_round_trip
+      description: Session writer output parses back through AntiGravity session watcher
       status: pending
-    - test_name: transparent_capture_ahr_agy
-      description: Verify transparent recording capture records agy execution with full fidelity
+
+** M11: ACP Matrix Test Extension
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :END:
+
+   Extend ACP scenario matrix tests to include `AgentType::AntiGravity`.
+
+*** Deliverables
+    - [ ] Add `AgentType::AntiGravity` to agent vectors in `matrix_simple.rs`, `matrix_tools.rs`, `matrix_multi_turn.rs`.
+    - [ ] Add tool call mappings in `llm-api-proxy/src/scenario/tool_profiles.rs`.
+    - [ ] Add fixture data under `agent-requests/agy/`.
+
+*** Verification
+    - test_name: matrix_simple_text_agy
+      description: simple_text scenario passes for AntiGravity
       status: pending
-    - test_name: acp_matrix_agy_scenario
-      description: Verify ACP client runs scenario e2e test suite succeeds with agy
+
+** M12: Native TUI Harness Matrix Extension
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8 M9 M10
+   :END:
+
+   Enable AntiGravity in Native TUI harness matrix testing.
+
+*** Deliverables
+    - [ ] Add AntiGravity to `matrix_native_tui.rs` agent vectors.
+    - [ ] Verify session watcher + output matcher event parity in native mode.
+
+*** Verification
+    - test_name: matrix_native_tui_simple_text_agy
+      description: Native TUI harness captures AntiGravity session events for simple_text
       status: pending
+
+** M13: Launcher, Recording, and Sandbox Matrix Extension
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6 M7
+   :END:
+
+   Extend direct-launcher integration tests and sandbox matrix to cover AntiGravity.
+
+*** Deliverables
+    - [ ] Add AntiGravity to direct launcher E2E scenarios.
+    - [ ] Add AntiGravity to `sandboxed_matrix_*.rs` tests.
+
+*** Verification
+    - test_name: launcher_agy_basic_scenario
+      description: ah agy executes scenario via LlmMockServer and writes expected files
+      status: pending
+
+** M14: Resume, Anti-Halting, and Fault-Injection Matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M10
+   :END:
+
+   Extend resume, anti-halting, and credential fault injection matrices.
+
+*** Deliverables
+    - [ ] Add AntiGravity to `resume_from_ahr_matrix.rs`.
+    - [ ] Add `agy_stuck_commands.rs` anti-halting test suite.
+    - [ ] Add AntiGravity to credential fault switching documentation and python probe scripts.
+
+*** Verification
+    - test_name: agy_stuck_command_interactive_stdin
+      description: Anti-halting detects and recovers from interactive stdin hang
+      status: pending
+
+** M15: Nix Packaging, Health, Catalog, and UI Surfaces
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6
+   :END:
+
+   Ensure `agy` is available in Nix devshell, discoverable by health probes, and listed in catalogs.
+
+*** Deliverables
+    - [ ] Add `agy` binary to `nix/package-sets/tools.nix` devshell.
+    - [ ] Implement `crates/ah-cli/src/health/agents/agy.rs` probe.
+    - [ ] Register AntiGravity in agent catalog (`crates/ah-core/src/agent_catalog.rs`).
+    - [ ] Update TUI agent selector priority.
+
+*** Verification
+    - test_name: test_available_agents_includes_agy
+      description: available_agents() returns agy when feature enabled
+      status: pending
+
+** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6 M8
+   :END:
+
+   Wire AntiGravity into production transparent monitoring for `event_fusion: full` timeline recording.
+
+*** Deliverables
+    - [ ] Add default request capture routes for AntiGravity inference endpoints.
+    - [ ] Select CA injection and TLS interpose policy for `agy`.
+    - [ ] Add AntiGravity to `transparent_capture_ahr.rs` and `secret_shield_matrix.rs`.
+    - [ ] Add `just test-mitm-agy` target.
+
+*** Verification
+    - test_name: transparent_request_capture_ahr_matrix_agy
+      description: Transparent capture AHR matrix includes agy shape and captures LlmRequest
+      status: pending
+
+** M18: Full Credentials Management Parity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M5 M6 M17
+   :END:
+
+   Achieve tier-1 credential management parity: interactive acquisition, import, reauth, managed home projection.
+
+*** Deliverables
+    - [ ] Implement `ah credentials add agy`, `ah credentials import agy`, `ah credentials reauth agy`.
+    - [ ] Wire AH-managed home projection before launch.
+    - [ ] Document credential reload behavior under fault injection.
+
+*** Verification
+    - test_name: test_credentials_add_agy_imports_auth_json
+      description: ah credentials import agy extracts tokens from synthetic auth.json fixture
+      status: pending
+
+** M19: REST, Task Executor, and Production Wiring
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6 M7 M10
+   :END:
+
+   Wire AntiGravity through REST launch endpoints and task executor services.
+
+*** Deliverables
+    - [ ] Verify REST session handlers accept `agent: agy`.
+    - [ ] Wire `agy` in task executor ACP wrappers.
+
+*** Verification
+    - test_name: test_rest_launch_agent_agy
+      description: REST API accepts agy as agent software for task launch
+      status: pending
+
+** M20: Extended E2E Matrix and Live-Test Policy
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M11 M12 M13 M14
+   :END:
+
+   Close remaining E2E matrix gaps and define live provider test policies.
+
+*** Deliverables
+    - [ ] Audit and extend all remaining multi-agent test matrices for `AgentType::AntiGravity`.
+    - [ ] Add manual live smoke test target (`live_agy.rs`).
+
+*** Verification
+    - test_name: matrix_harness_parity_agy
+      description: Harness parity matrix includes AntiGravity across ACP and Native TUI harness types
+      status: pending
+
+** M16: Documentation, Architecture Tables, and Campaign Completion
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M11 M12 M13 M14 M15 M17 M18 M19 M20
+   :END:
+
+   Final documentation pass, architecture table updates, and campaign sign-off.
+
+*** Deliverables
+    - [ ] Update Agent Integration Architecture tables.
+    - [ ] Finalize `specs/Public/3rd-Party-Agents/AntiGravity.md`.
+    - [ ] Verify `just lint-rust` and `just test-in-vm` pass cleanly.
+
+*** Verification
+    - test_name: just lint-rust
+      description: Rust clippy and formatting pass cleanly for all crates
+      status: pending
+
+* References
+
+  - [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]] — contributor onboarding guide
+  - [[file:Grok-Build-Integration.milestones.org][Grok Build Integration]] — reference campaign for tier-1 full-parity integration
+  - [[file:AHR-Event-Fusion.md][AHR Event Fusion]] — five-source timeline fusion specification
+  - [[file:LLM-Request-Capture.md][LLM Request Capture]] — transparent MITM transport design
