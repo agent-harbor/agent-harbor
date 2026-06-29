@@ -700,7 +700,8 @@ impl ProxyProviderKind {
             | AgentSoftware::Opencode
             | AgentSoftware::Qwen
             | AgentSoftware::Goose
-            | AgentSoftware::Grok => Self::OpenAi,
+            | AgentSoftware::Grok
+            | AgentSoftware::AntiGravity => Self::OpenAi,
             AgentSoftware::Claude => Self::Anthropic,
             AgentSoftware::Gemini => Self::Google,
             AgentSoftware::Copilot => Self::GitHub,
@@ -2143,6 +2144,7 @@ impl AgentStartArgs {
                 "GROK_API_BASE_URL",
                 "GROK_MODELS_BASE_URL",
             ],
+            AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_API_KEY"],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
             _ => &[],
@@ -2158,6 +2160,7 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => Some("GEMINI_API_KEY"),
             AgentSoftware::Goose => Some("OPENAI_API_KEY"),
             AgentSoftware::Grok => Some("XAI_API_KEY"),
+            AgentSoftware::AntiGravity => Some("AGY_API_KEY"),
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
             AgentSoftware::CursorCli => Some("CURSOR_API_KEY"),
             _ => None,
@@ -2632,6 +2635,7 @@ impl AgentStartArgs {
                 "GROK_API_BASE_URL",
                 "GROK_MODELS_BASE_URL",
             ],
+            AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_API_KEY"],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
             _ => &[],
@@ -2671,6 +2675,7 @@ impl AgentStartArgs {
                 | AgentSoftware::Goose
                 | AgentSoftware::Opencode
                 | AgentSoftware::Grok
+                | AgentSoftware::AntiGravity
                 | AgentSoftware::Copilot
                 | AgentSoftware::CursorCli
         );
@@ -3114,6 +3119,7 @@ impl AgentStartArgs {
             AgentSoftware::Qwen => Box::new(ah_agents::qwen()),
             AgentSoftware::Goose => Box::new(ah_agents::goose()),
             AgentSoftware::Grok => Box::new(ah_agents::grok()),
+            AgentSoftware::AntiGravity => Box::new(ah_agents::antigravity()),
         };
 
         // Check if this ACP launch explicitly requested direct local socket
@@ -4424,6 +4430,7 @@ impl AgentStartArgs {
             AgentSoftware::Goose => Self::goose_proxy_credential_info(credentials),
             AgentSoftware::Grok => Self::grok_proxy_credential_info(credentials)
                 .map(|credential| (ProxyProviderKind::OpenAi, credential)),
+            AgentSoftware::AntiGravity => None,
             AgentSoftware::CursorCli => Self::cursor_proxy_credential_info(credentials)
                 .map(|credential| (ProxyProviderKind::Cursor, credential)),
             AgentSoftware::Copilot => Self::copilot_proxy_credential_info(credentials)
@@ -5914,6 +5921,7 @@ impl AgentStartArgs {
                 // grok-model takes precedence over model
                 self.grok_model.clone().or_else(|| self.model.clone())
             }
+            AgentSoftware::AntiGravity => self.model.clone(),
             AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
             _ => self.model.clone(),
@@ -7136,6 +7144,7 @@ impl AgentStartArgs {
                 PathBuf::from(".qwen/projects"),
                 PathBuf::from(".qwen/tmp"),
             ],
+            AgentSoftware::AntiGravity => vec![PathBuf::from(".antigravity/sessions")],
             _ => Vec::new(),
         }
     }
@@ -7304,6 +7313,7 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => "gemini",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
+            AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
             _ => "unknown",

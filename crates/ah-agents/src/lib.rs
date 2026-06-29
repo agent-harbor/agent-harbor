@@ -206,6 +206,8 @@ pub mod qwen;
 #[cfg(feature = "grok-build")]
 pub mod grok;
 
+pub mod antigravity;
+
 // Common types module
 pub mod common;
 
@@ -376,6 +378,10 @@ pub fn grok() -> grok::GrokAgent {
     grok::GrokAgent::new()
 }
 
+pub fn antigravity() -> antigravity::AntiGravityAgent {
+    antigravity::AntiGravityAgent::new()
+}
+
 /// Get an agent executor by name
 ///
 /// This function returns a boxed trait object for the requested agent.
@@ -423,6 +429,8 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         #[cfg(feature = "grok-build")]
         "grok" => Some(Box::new(grok::GrokAgent::new())),
+
+        "agy" | "antigravity" => Some(Box::new(antigravity::AntiGravityAgent::new())),
 
         _ => None,
     }
@@ -472,6 +480,8 @@ pub fn available_agents() -> Vec<&'static str> {
 
         #[cfg(feature = "grok-build")]
         agents.push("grok");
+
+        agents.push("agy");
 
         #[cfg(feature = "windsurf")]
         agents.push("windsurf");

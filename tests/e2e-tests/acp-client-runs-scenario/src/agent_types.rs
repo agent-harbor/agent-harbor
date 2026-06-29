@@ -232,7 +232,8 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CloudJules => AgentType::OpenCode,
             AgentSoftware::CursorCli => AgentType::Cursor,
             // Agents without specific test implementations fallback to OpenCode
-            AgentSoftware::Acp => AgentType::OpenCode,
+            AgentSoftware::Acp
+            | AgentSoftware::AntiGravity => AgentType::OpenCode,
         }
     }
 }

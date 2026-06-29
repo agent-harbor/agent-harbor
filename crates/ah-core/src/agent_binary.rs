@@ -33,6 +33,7 @@ impl AgentBinary {
             AgentSoftware::Goose => ("goose", None),
             AgentSoftware::Grok => ("grok", None),
             AgentSoftware::Amp => ("amp", None),
+            AgentSoftware::AntiGravity => ("agy", Some("AH_AGY_BINARY")),
             AgentSoftware::Acp => ("acp-agent", None),
             // Cloud agents don't have local binaries - they run via browser automation
             AgentSoftware::CloudCodex
@@ -108,6 +109,7 @@ impl AgentBinary {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
