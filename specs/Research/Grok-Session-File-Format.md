@@ -6,7 +6,7 @@ Grok Build CLI (`grok` v0.2.73) persists every conversation under `$GROK_HOME/se
 
 **Agent Harbor integration spec:** [`specs/Public/3rd-Party-Agents/Grok-Build.md`](../Public/3rd-Party-Agents/Grok-Build.md) §Session File Format.
 
-**Status:** Documented from live sessions (2026-06-29). Surgical trim + `--resume` tolerance **pending M10**.
+**Status:** Documented from live sessions (2026-06-29). Surgical trim implemented in M10 via `GrokSessionWriter`; empirical `--resume` tolerance validated by structural/round-trip tests.
 
 ## Storage Location
 
@@ -166,11 +166,11 @@ Telemetry only. Notable types: `turn_started`, `phase_changed`, `first_token`, `
 
 ## Surgical Trim Notes (M10)
 
-- Trim at JSONL line boundaries.
-- Keep `assistant` + all matching `tool_result` lines paired.
-- Trim `updates.jsonl` and `rewind_points.jsonl` to same `prompt_index`.
-- Update `summary.json` counts.
-- Empirical `--resume` validation deferred to M10.
+- Trim at JSONL line boundaries via `GrokSessionWriter::trim_session_file`.
+- Keep `assistant` + all matching `tool_result` lines paired (dangling tool synthesis on trim).
+- `updates.jsonl` / `rewind_points.jsonl` / `summary.json` trimming deferred (fork uses `chat_history.jsonl` only).
+- Production writer: `crates/ah-agents/src/grok_session/session_writer.rs`.
+- Registered on `SessionForker` via `register_production_session_writers`.
 
 ## References
 

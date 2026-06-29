@@ -85,6 +85,7 @@ path = "../ah-command-trace-server"
 path = "../ah-config-types"
 
 [dev-dependencies]
+ah-fs-snapshots-traits = { workspace = true }
 ah-repo = { workspace = true }
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }

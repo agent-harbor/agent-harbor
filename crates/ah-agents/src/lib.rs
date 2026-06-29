@@ -117,6 +117,13 @@ pub mod goose;
 // OpenCode session writer
 pub mod opencode_session;
 
+// Grok Build session writer
+#[cfg(feature = "grok-build")]
+pub mod grok_session;
+
+// Production SessionForker writer registration
+pub mod session_writer_registry;
+
 // Public re-exports
 pub mod acp_pool;
 pub mod acp_running_agent;
@@ -219,6 +226,15 @@ pub use opencode_session::{
     OpenCodeFunction, OpenCodeMessage, OpenCodeMetadata, OpenCodeSession, OpenCodeSessionWriter,
     OpenCodeToolCall,
 };
+
+// Re-export Grok session writer
+#[cfg(feature = "grok-build")]
+pub use grok_session::{
+    GrokChatEntry, GrokContentBlock, GrokReasoningSummary, GrokSessionWriter, GrokToolCall,
+    validate_grok_session_structure,
+};
+
+pub use session_writer_registry::register_production_session_writers;
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 

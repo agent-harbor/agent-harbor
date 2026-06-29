@@ -14,12 +14,12 @@ use ah_agents::session_watchers::{
     infer_agent_type_from_path,
 };
 use ah_agents::{
-    ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, OpenCodeSessionWriter,
+    ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, GrokSessionWriter,
+    OpenCodeSessionWriter,
 };
 use ah_core::{
-    AgentSessionWriter, AgentType, Error as AhCoreError, FileModificationType, ObservedEvent,
-    ObservedEventKind, ObservedEventTimeline, Result as AhCoreResult, SessionFileContent,
-    SessionMetadata, ToolResult,
+    AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
+    ObservedEventTimeline, SessionFileContent, SessionMetadata, ToolResult,
 };
 use ah_recorder::{AhrEvent, AhrReader, Record};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
@@ -920,55 +920,6 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
     }
 }
 
-/// Placeholder until M10 implements the Grok session writer.
-struct UnimplementedGrokSessionWriter;
-
-impl AgentSessionWriter for UnimplementedGrokSessionWriter {
-    fn agent_type(&self) -> AgentType {
-        AgentType::Grok
-    }
-
-    fn generate_session_file(
-        &self,
-        _timeline: &ObservedEventTimeline,
-        _up_to_event_index: usize,
-        _session_metadata: &SessionMetadata,
-    ) -> AhCoreResult<SessionFileContent> {
-        Err(AhCoreError::generic(
-            "Grok Build session writer is not yet implemented (M10)",
-        ))
-    }
-
-    fn trim_session_file(
-        &self,
-        _original_path: &Path,
-        _up_to_event_index: usize,
-        _timeline: &ObservedEventTimeline,
-    ) -> AhCoreResult<SessionFileContent> {
-        Err(AhCoreError::generic(
-            "Grok Build session writer is not yet implemented (M10)",
-        ))
-    }
-
-    fn inject_message(
-        &self,
-        _session_content: &mut SessionFileContent,
-        _message: &str,
-    ) -> AhCoreResult<()> {
-        Err(AhCoreError::generic(
-            "Grok Build session writer is not yet implemented (M10)",
-        ))
-    }
-
-    fn file_extension(&self) -> &'static str {
-        "jsonl"
-    }
-
-    fn storage_pattern(&self, project_path: &Path) -> PathBuf {
-        project_path.join(".grok").join("sessions")
-    }
-}
-
 fn writer_for_agent(
     agent: SessionFileAgent,
     target_version: Option<&str>,
@@ -982,7 +933,7 @@ fn writer_for_agent(
         )),
         SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
         SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
-        SessionFileAgent::Grok => Box::new(UnimplementedGrokSessionWriter),
+        SessionFileAgent::Grok => Box::new(GrokSessionWriter::new()),
     }
 }
 

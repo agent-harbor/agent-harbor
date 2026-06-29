@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M10 — Session writer and forking support (grok_session writer, trim + --resume)
+  :next_steps: M11 — ACP matrix test extension (add AgentType::Grok to agent vectors)
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M10
+  :current_milestone: M11
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -430,7 +430,8 @@
 
 ** M10: Session Writer and Forking Support
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M4 M8
    :END:
 
@@ -438,23 +439,25 @@
    following the OpenCode and Claude Code writer patterns.
 
 *** Deliverables
-    - [ ] Create =crates/ah-agents/src/grok_session/= module (or =grok_session_writer.rs=)
-    - [ ] Implement =AgentSessionWriter= trait for Grok JSONL format
-    - [ ] Support inject-user-message, trim-to-offset, and structural validation
-    - [ ] Add =AgentType::Grok= to =crates/ah-core/src/observed_events.rs=
-    - [ ] Wire writer into session forking workflow per [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]]
-    - [ ] Register =SessionForker::register_writer(AgentType::Grok, …)= on production REST/time-travel launch path (ah-cli / ah-rest-server)
-    - [ ] Create =specs/Research/Grok-Session-File-Format.md= (mirror Claude/Codex/OpenCode research docs)
-    - [ ] Create =tests/e2e-tests/acp-client-runs-scenario/tests/grok_session_writer.rs=
+    - [X] Create =crates/ah-agents/src/grok_session/= module (or =grok_session_writer.rs=)
+    - [X] Implement =AgentSessionWriter= trait for Grok JSONL format
+    - [X] Support inject-user-message, trim-to-offset, and structural validation
+    - [X] Add =AgentType::Grok= to =crates/ah-core/src/observed_events.rs=
+    - [X] Wire writer into session forking workflow per [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]]
+    - [X] Register =SessionForker::register_writer(AgentType::Grok, …)= on production REST/time-travel launch path (ah-cli / ah-rest-server)
+    - [X] Create =specs/Research/Grok-Session-File-Format.md= (mirror Claude/Codex/OpenCode research docs)
+    - [X] Create =tests/e2e-tests/acp-client-runs-scenario/tests/grok_session_writer.rs=
 
 *** Verification
     - test_name: e2e_grok_session_writer_round_trip
       description: Session writer output parses back through Grok session watcher
-      status: pending
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_session_writer.rs
 
     - test_name: e2e_grok_real_agent_structural_match
       description: Writer output structurally matches real grok session files
-      status: pending
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_session_writer.rs
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:

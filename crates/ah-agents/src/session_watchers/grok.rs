@@ -66,7 +66,8 @@ impl GrokSessionWatcher {
     ///
     /// `assistant` entries with both text and `tool_calls` may produce multiple
     /// events (AgentMessage + ToolUse per call).
-    fn parse_entry(
+    /// Parse a single `chat_history.jsonl` line into session file events.
+    pub fn parse_entry(
         &self,
         line_offset: u64,
         json_line: &str,
