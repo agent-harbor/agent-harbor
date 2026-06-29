@@ -85,8 +85,8 @@ AH_NIX_DEVSHELL = "ci"
 # parallelism bounded because first clean materialization runs in an
 # 8 GiB VM/devcontainer and ah-cli's test build graph is memory-heavy.
 CARGO_BUILD_JOBS = "2"
-AH_STARTING_POINT_BUILD_COMMAND = "scripts/run-test-suite.sh cargo nextest run --no-run --lib --bins -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
-AH_STARTING_POINT_VERIFY_COMMAND = "scripts/run-test-suite.sh cargo nextest run --no-run --lib --bins --hide-progress-bar --cargo-quiet -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+AH_STARTING_POINT_BUILD_COMMAND = "CARGO_BUILD_JOBS=2 scripts/run-test-suite.sh cargo nextest run --no-run --lib --bins -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "CARGO_BUILD_JOBS=2 scripts/run-test-suite.sh cargo nextest run --no-run --lib --bins --hide-progress-bar --cargo-quiet -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
 
 # Copy the VCS-filtered project context as an embedded source input.
 # The bootstrap script moves it into AH_PROJECT_BUILD_ROOT before doing

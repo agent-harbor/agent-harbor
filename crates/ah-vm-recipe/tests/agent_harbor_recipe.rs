@@ -353,6 +353,10 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         "Linux VM recipe must prime package test binaries through the resource-isolated nextest wrapper; got {build_command}"
     );
     assert!(
+        build_command.contains("CARGO_BUILD_JOBS=2"),
+        "Linux VM recipe must pass the cargo job cap through the generated starting-point command; got {build_command}"
+    );
+    assert!(
         build_command.contains("--lib") && build_command.contains("--bins"),
         "Linux VM recipe must prime library and binary targets without pulling every integration test into starting-point materialization; got {build_command}"
     );
@@ -380,7 +384,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && verify_command.contains("--lib")
             && verify_command.contains("--bins")
             && verify_command.contains("--hide-progress-bar")
-            && verify_command.contains("--cargo-quiet"),
+            && verify_command.contains("--cargo-quiet")
+            && verify_command.contains("CARGO_BUILD_JOBS=2"),
         "Linux VM recipe must verify the primed package test binaries quietly through nextest; got {verify_command}"
     );
     assert!(
@@ -585,6 +590,10 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             "{recipe_name} must prime package test binaries through the resource-isolated nextest wrapper; got {build_command}"
         );
         assert!(
+            build_command.contains("CARGO_BUILD_JOBS=2"),
+            "{recipe_name} must pass the cargo job cap through the generated starting-point command; got {build_command}"
+        );
+        assert!(
             build_command.contains("--lib") && build_command.contains("--bins"),
             "{recipe_name} must prime library and binary targets without pulling every integration test into starting-point materialization; got {build_command}"
         );
@@ -603,6 +612,7 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
                 && verify_command.contains("--bins")
                 && verify_command.contains("--hide-progress-bar")
                 && verify_command.contains("--cargo-quiet")
+                && verify_command.contains("CARGO_BUILD_JOBS=2")
                 && !verify_command.contains("--workspace"),
             "{recipe_name} must use a bounded quiet verification command, got {verify_command}"
         );
