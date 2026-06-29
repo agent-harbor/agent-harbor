@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_agents::session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, OpenCodeSessionWatcher,
-    SessionFileEvent, SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
+    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
+    OpenCodeSessionWatcher, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
+    infer_agent_type_from_path,
 };
 use ah_agents::{
     ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, OpenCodeSessionWriter,
@@ -753,12 +754,7 @@ async fn create_watcher(
             SessionFileAgent::Codex => Box::new(CodexSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Opencode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
-            SessionFileAgent::Grok => {
-                bail!(
-                    "Grok Build session file watcher is not yet implemented (M8); \
-                     use --agent grok only for format conversion scaffolding"
-                );
-            }
+            SessionFileAgent::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
         };
         return Ok((watcher, agent));
     }

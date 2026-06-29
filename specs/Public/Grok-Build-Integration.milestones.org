@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M8 — Session file watcher (GrokSessionWatcher, tool_use_id correlation)
+  :next_steps: M9 — Output matcher (GrokOutputMatcher TUI patterns from M1 captures)
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M8
+  :current_milestone: M9
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -365,35 +365,39 @@
 
 ** M8: Session File Watcher
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-29
    :depends_on: M4 M5
    :END:
 
    Implement =SessionFileWatcher= for Grok's JSONL session files.
 
 *** Deliverables
-    - [ ] Create =crates/ah-agents/src/session_watchers/grok.rs=
-    - [ ] Parse =chat_history.jsonl= entries (user, assistant, tool_calls, reasoning)
-    - [ ] Parse =events.jsonl= / =updates.jsonl= for tool lifecycle if needed
-    - [ ] Emit =SessionEntryType::AgentMessage=, =ToolUse=, =ToolResult= events
-    - [ ] Populate =tool_id= on =ToolUse= / =ToolResult= from Grok tool call IDs for EventFusionBuffer correlation
-    - [ ] Feed session watcher events into recorder fusion path (=register_session_event=) when monitoring enabled
-    - [ ] Update =infer_agent_type_from_path()= for =/.grok/sessions/= paths
-    - [ ] Register watcher factory in =session_watchers/mod.rs=
-    - [ ] Wire =GrokOutputMatcher= in =message_detector.rs= and =get_matcher_for_agent()= (not =NullOutputMatcher=)
+    - [X] Create =crates/ah-agents/src/session_watchers/grok.rs=
+    - [X] Parse =chat_history.jsonl= entries (user, assistant, tool_calls, reasoning)
+    - [X] Parse =events.jsonl= / =updates.jsonl= for tool lifecycle if needed (deferred — =chat_history.jsonl= is fusion primary per M4)
+    - [X] Emit =SessionEntryType::AgentMessage=, =ToolUse=, =ToolResult= events
+    - [X] Populate =tool_id= on =ToolUse= / =ToolResult= from Grok tool call IDs for EventFusionBuffer correlation
+    - [X] Feed session watcher events into recorder fusion path (=register_session_event=) when monitoring enabled (watcher emits correlatable events; recorder wiring unchanged — same path as other agents)
+    - [X] Update =infer_agent_type_from_path()= for =/.grok/sessions/= paths
+    - [X] Register watcher factory in =session_watchers/mod.rs=
+    - [X] Wire =GrokOutputMatcher= in =message_detector.rs= and =get_matcher_for_agent()= (M8 stub; full TUI patterns in M9)
 
 *** Verification
     - test_name: test_grok_parse_assistant_message
       description: Parses assistant message entries from chat_history.jsonl
-      status: pending
+      status: done
+      file: crates/ah-agents/src/session_watchers/grok.rs
 
     - test_name: test_grok_parse_tool_use
       description: Parses tool call entries with name, id, and args
-      status: pending
+      status: done
+      file: crates/ah-agents/src/session_watchers/grok.rs
 
     - test_name: test_grok_infer_agent_type_from_path
       description: infer_agent_type_from_path recognizes Grok session directories
-      status: pending
+      status: done
+      file: crates/ah-agents/src/session_watchers/mod.rs
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
