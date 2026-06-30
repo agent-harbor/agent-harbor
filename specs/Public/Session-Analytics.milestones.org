@@ -1,0 +1,238 @@
+#+TITLE: Session Analytics Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 — the analytics foundation: the metric store + generic event-stream metric processor + session schema (role, project_id) + lifecycle-event consumption. The prevented-halts metric is then built on it in M1, like any other derived metric.
+  :last_updated: 2026-06-24
+  :current_milestone: M0
+  :executive_summary: Planned: prevented-halts metric + open-source session/project/global analytics, replacing the raw snapshot count with a prevented-halts indicator and adding snapshot/disk reclamation and an Analytics screen.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Replace the session viewer's raw snapshot count with a prevented-halts indicator; add a snapshots + disk-footprint indicator with a reclamation modal; and collect per-session/per-project/global analytics behind a new Analytics screen in the TUI and WebUI.
+  :related_specs: [[file:Prevented-Halts-Metric.md][Prevented Halts Metric]], [[file:Session-Analytics.md][Session Analytics]], [[file:ah-agent-record.md][ah-agent-record]], [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]], [[file:TUI-PRD.md][TUI PRD]], [[file:WebUI-PRD.md][WebUI PRD]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:Command-Execution-Tracing.md][Command Execution Tracing]], [[file:AHR-Event-Fusion.md][AHR Event Fusion]], [[file:Session-Events.md][Session Events]], [[file:Session-Lifecycle.md][Session Lifecycle]], [[file:Session-Lifecycle.milestones.org][Session Lifecycle Milestones]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:Agent-Anti-Halting.md][Agent Anti-Halting]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]]
+  :END:
+
+  This initiative makes session health and resource cost legible. The session viewer
+  currently shows a raw snapshot count; it will instead show how many times Agent Harbor
+  prevented the session from halting, plus the snapshot count and disk footprint with a way
+  to reclaim space. Underneath, a metric collection pipeline aggregates a defined set of
+  metrics at the session, project, and global tiers, surfaced through a new Analytics screen.
+  Commercial-only metrics are tracked separately in
+  [[file:../../platform/specs/Platform-Analytics.milestones.org][Platform Analytics Milestones]].
+
+* Milestones
+
+** M0: Analytics Foundation & Metric Collection
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: Session-Lifecycle.milestones.org#M3
+   :END:
+
+*** Deliverables
+    - [ ] FOUNDATION (greenfield): a typed analytics store — sample/counter tables fed from the existing recorder/=TurnComplete=/event pipeline — with project/global tiers as =GROUP BY=/replay rollups (no analytics store exists today; mirror the =delegated_agent_*counters= precedent)
+    - [ ] FOUNDATION (processor): a generic event-stream metric processor that derives counters/series from recorded events (the prevented-halts metric in M1 is one such derivation, not a special case)
+    - [ ] FOUNDATION (schema): persist agent =role= on session records (today a TS-only loop-driver tag) and promote =project_id= from the =runtime_config= JSON blob to an indexed column
+    - [ ] FOUNDATION (events): consume the canonical session lifecycle events (=SessionStarted=/=SessionAwaitingInput=/=SessionResumed=/=SessionEnded=) built by the [[file:Session-Lifecycle.milestones.org][Session Lifecycle]] initiative (M3); derive the human-input idle/turn boundaries from them (=TurnComplete= is an LLM turn, not the human-input turn)
+    - [ ] Per-session counters and series for the generic metrics in [[file:Session-Analytics.md][Session Analytics]] (agent wait time, context occupancy, models used, tokens) — prevented halts is built on this foundation in M1
+    - [ ] Agent wait time capture: record LLM request START/latency in the proxy/MITM (today only a response-receipt timestamp exists) and surface the proxy's already-measured credential/rate-limit wait durations as structured data, so model-wait vs proxy-wait is derivable
+    - [ ] CPU/IO metric: ship CPU-time vs I/O-BYTES first (both already sampled); I/O-WAIT-seconds requires adding =delayacct_blkio_ticks= sampling (Linux) — not collected today
+    - [ ] Historize context occupancy from =TurnComplete= (live-only today), tagged by the persisted role and project
+    - [ ] Session Activity Model on the new lifecycle events: a Manager-resolved question keeps the session non-idle and does not close a turn — only an unanswered request for human input counts as idle
+    - [ ] Average session non-idle time, average turn time, and average idle time, with per-project and global rollups
+    - [ ] Average human response time to feedback requests from the =feedback_requests= table (=created_at=/=updated_at=/=status= — feasible now; excludes Manager-resolved; reported with response rate), per-project and global
+
+*** Verification
+    - test_name: test_metric_rollup_session_to_project_to_global
+      description: Counters sum and series re-bucket correctly across session, project, and global tiers
+      status: pending
+
+    - test_name: test_cpu_io_ratio_from_resource_sampler
+      description: CPU-time vs I/O-bytes ratio is derived per process from existing samples; if delayacct is added, CPU-time vs I/O-wait-seconds is verified instead
+      status: pending
+
+    - test_name: test_context_heatmap_bucketed_by_role
+      description: Historized context occupancy series are bucketed by project and by the persisted agent role
+      status: pending
+
+    - test_name: test_activity_model_idle_nonidle_turn_intervals
+      description: Idle/non-idle/turn intervals are reconstructed from lifecycle events; a Manager-resolved question keeps the session non-idle and does not close a turn, while an unanswered request for human input counts as idle
+      status: pending
+
+    - test_name: test_average_nonidle_turn_idle_rollups
+      description: Average session non-idle time, average turn time, and average idle time roll up correctly per project and globally
+      status: pending
+
+    - test_name: test_average_human_response_time_to_feedback
+      description: Average human response time is measured per feedback request, excludes Manager-resolved questions and non-responses (cancel/expiry/termination), reports response rate, and rolls up per project and globally
+      status: pending
+
+    - test_name: test_agent_wait_time_from_request_timing
+      description: Model-wait and proxy-wait are derived from captured request start/latency and structured proxy wait durations, not from a response-receipt timestamp alone
+      status: pending
+
+** M1: Prevented-Halts Metric & Source Events
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :external_prereqs: Manager-Decision-Making.milestones.org#M1
+   :END:
+
+*** Deliverables
+    - [ ] Define the prevented-halts counting rule — which objective events qualify + the per-source dedup keys — as a derivation on the M0 metric processor (like any other metric), NOT a new event type, per [[file:Prevented-Halts-Metric.md][Prevented Halts Metric]]
+    - [ ] Promote the proxy's existing =CredentialSwitchEvent= and absorbed-throttle handling from =warn!= logs to typed objective events (rotation-succeeded, rate-limit-absorbed) the processor reads (data already computed; emit through the notification socket / AHR writer)
+    - [ ] Record a =dispatcher_restart= objective event at the loop-driver outer-restart site (observable today as =phase_change=); mint a =campaign_id= and use the restart counter as =restart_seq=
+    - [ ] Introduce an incident/intervention identity in the anti-halting subsystem (no =session_id=/=intervention_id= today) and record a *resume-confirmed* event (current events are detections, not recoveries) for the processor to count
+    - [ ] Count the Manager-resolved resume via the existing =SessionResumed= event with deliverer = Manager (produced by the [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making]] initiative, M1) — no separate event
+    - [ ] Per-source dedup keys so one episode counts once across internal retries
+
+*** Verification
+    - test_name: test_prevented_halts_counting_rule
+      description: The processor selects qualifying objective events and excludes non-qualifying ones (e.g. # Stop halts, routine Manager instructions the agent was not blocked on)
+      status: pending
+
+    - test_name: test_prevented_halts_idempotent_episode
+      description: Repeated retries of one logical recovery fold into a single count via the per-source dedup key
+      status: pending
+
+    - test_name: e2e_prevented_halts_counted_per_source
+      description: Each implemented source (anti-halting resume-confirmed, proxy rotation, proxy rate-limit absorb, dispatcher restart) contributes exactly one count for one episode; the SessionResumed(deliverer=Manager) source is covered once that behavior exists
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] =manager_reply= is built by the [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making]] initiative (which itself depends on [[file:Session-Lifecycle.milestones.org][Session Lifecycle]]); this milestone consumes its event
+    - [ ] =anti_halting= requires adding incident/intervention identity and a resume-confirmed event to the anti-halting subsystem (today it emits detections only, with no session/incident id) — scoped as a deliverable in this milestone
+
+** M2: Snapshots & Disk Footprint Accounting + Reclamation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Thread the existing =SnapshotUsage{used_bytes,referenced_bytes}= (reclaimable vs nominal) through REST — today =GET /api/v1/sessions/:id/snapshots= hardcodes =provider:"agentfs"= and ships nominal size only; ZFS/btrfs already report both at the trait layer
+    - [ ] Report reclaimable bytes only where the provider supports it (ZFS, btrfs-with-quotas); label git and AgentFS-interpose as nominal-only / not-reportable rather than showing a wrong figure
+    - [ ] Generalize reclaim beyond AgentFS: add a trait-level delete verb (or route ZFS/btrfs deletes through the daemon's existing =delete_zfs=/=delete_btrfs=)
+    - [ ] Enforce pinning of the active snapshot and branch points with live descendants (=used_in_branches= data already exists for the guard)
+    - [ ] Reclaim operation recomputes the footprint and updates the indicator live
+
+*** Verification
+    - test_name: test_snapshot_reclaimable_bytes_per_provider
+      description: Reclaimable bytes reflect CoW sharing and are <= nominal on ZFS/btrfs; git and AgentFS-interpose are reported nominal-only / not-reportable
+      status: pending
+
+    - test_name: test_pinned_snapshots_not_deletable
+      description: Active snapshot and live branch points are rejected by the reclaim operation
+      status: pending
+
+    - test_name: e2e_snapshot_delete_reclaims_disk
+      description: Deleting selected snapshots frees disk and updates the session footprint
+      status: pending
+
+** M3: Session-Viewer Indicators & Changes Modal (TUI)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M2
+   :END:
+
+*** Deliverables
+    - [ ] Replace the SessionViewer status-bar snapshot count with the "N halts prevented" indicator per [[file:ah-agent-record.md][ah-agent-record]]
+    - [ ] Add the "N changes recorded · S MB" indicator to the SessionViewer status bar and the Agent Activity footer per [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]]
+    - [ ] Show the scroll-position indicator only when content is actually scrollable/scrolled, docked to the opposite screen edge so it never shifts the other indicators
+    - [ ] Implement the recorded-changes management modal (lists recorded changes/snapshots, multi-select, pinned rows, delete & live footprint update) and =SNAPSHOT_MANAGEMENT_MODE=
+    - [ ] =Ctrl+Shift+S= opens the modal; indicators deep-link into the Analytics session view
+
+*** Verification
+    - test_name: test_status_bar_viewmodel_indicators
+      description: Lowest layer (=crates/ah-tui/src/view_model/=) — the status-bar viewmodel derives the halts-prevented count, the changes-recorded count + disk, and a scroll indicator that is present only when scrollable and docked to the opposite edge, from model state
+      status: pending
+
+    - test_name: test_changes_modal_viewmodel_selection_and_pins
+      description: Lowest layer — the recorded-changes modal viewmodel supports multi-select, marks pinned rows non-selectable, and computes reclaimable/total bytes
+      status: pending
+
+    - test_name: snapshot_session_viewer_status_bar
+      description: Golden snapshot (=crates/ah-tui/tests/snapshot_*.rs=, TestBackend) — the status bar renders the halts/changes indicators and a docked scroll indicator that does not shift them
+      status: pending
+
+    - test_name: e2e_session_viewer_shows_halts_prevented
+      description: Higher layer — the status bar shows "N halts prevented" instead of the raw snapshot count, and "N changes recorded"
+      status: pending
+
+    - test_name: e2e_session_viewer_scroll_indicator_docked
+      description: The scroll indicator appears only when scrolling is possible and is docked to the opposite edge without shifting the halts/changes indicators
+      status: pending
+
+    - test_name: e2e_changes_modal_reclaims_disk
+      description: The TUI modal deletes selected recorded changes, skips pinned rows, and live-updates the footprint indicator
+      status: pending
+
+** M4: WebUI Task Details Indicators & Changes Reclamation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M2
+   :END:
+
+*** Deliverables
+    - [ ] Add "N halts prevented" and "N changes recorded · S MB" chips to the Task Details header per [[file:WebUI-PRD.md][WebUI PRD]]
+    - [ ] Extend the AgentFS Snapshot Browser with multi-select, reclaimable display, pinned rows, and delete/reclaim
+    - [ ] Chips deep-link: halts-prevented to the Analytics session view, changes-recorded to the Snapshot Browser
+
+*** Verification
+    - test_name: test_webui_task_details_health_chips_store
+      description: Lowest layer (=webui/app/src/**/__tests__/= Vitest) — the store/viewmodel derives the halts-prevented and changes-recorded+disk chips and their deep-link targets from session data
+      status: pending
+
+    - test_name: test_webui_snapshot_browser_store_delete_reclaim
+      description: Lowest layer — the snapshot-browser store handles multi-select + delete/reclaim and rejects pinned rows, updating the storage bar
+      status: pending
+
+    - test_name: scenario_webui_task_details_chips_and_reclaim
+      description: Scenario layer (=webui/app/src/test/__tests__/=, fake time) — multi-step flow: chips render, opening the browser, selecting and reclaiming updates the chip
+      status: pending
+
+    - test_name: e2e_webui_task_details_health_chips
+      description: Higher layer (Playwright, =webui/e2e-tests/=) — Task Details shows the chips with correct values and links
+      status: pending
+
+    - test_name: e2e_webui_snapshot_browser_delete_reclaims
+      description: The Snapshot Browser deletes selected recorded changes, rejects pinned ones, and updates the storage bar and chip
+      status: pending
+
+** M5: Analytics Screen (TUI + WebUI)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] TUI Analytics screen reachable from the dashboard header per [[file:TUI-PRD.md][TUI PRD]]
+    - [ ] WebUI Analytics entry in the top-bar navigation menu per [[file:WebUI-PRD.md][WebUI PRD]]
+    - [ ] Session, project, and global views rendering all open-source metrics (halts prevented, agent wait time, CPU/IO ratio, context heatmaps per project and per role, models per project, tokens per workspace, changes-recorded / snapshot storage)
+
+*** Verification
+    - test_name: test_analytics_views_viewmodel
+      description: Lowest layer (=crates/ah-tui/src/view_model/= + =webui/app/src/**/__tests__/=) — the session/project/global Analytics viewmodels derive the correct metric series/heatmap buckets from rolled-up data
+      status: pending
+
+    - test_name: snapshot_tui_analytics_screen
+      description: Golden snapshot (=crates/ah-tui/tests/snapshot_*.rs=) — the TUI Analytics screen renders the session/project/global views
+      status: pending
+
+    - test_name: scenario_webui_analytics_screen
+      description: Scenario layer (=webui/app/src/test/__tests__/=) — the WebUI Analytics screen renders metrics for a scoped context
+      status: pending
+
+    - test_name: e2e_tui_analytics_screen_from_dashboard
+      description: Higher layer — the Analytics screen opens from the dashboard and renders session/project/global views
+      status: pending
+
+    - test_name: e2e_webui_analytics_navigation
+      description: The top-bar Analytics entry opens the Analytics screen with the correct scope
+      status: pending
+
+    - test_name: e2e_analytics_context_heatmap_per_role
+      description: The project view renders a context-size heatmap bucketed by agent role
+      status: pending

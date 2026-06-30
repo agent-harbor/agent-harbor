@@ -1,0 +1,101 @@
+#+TITLE: Agent Question Automation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 — the agentQuestion scenario event (parse + validate) in ah-scenario-format.
+  :last_updated: 2026-06-30
+  :current_milestone: M0
+  :executive_summary: Planned: an agentQuestion scenario event + a per-agent question-detection/driving model so tests can make real agents ask questions and automate the answers — the foundation for end-to-end Manager-reply tests.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Add an agentQuestion scenario event, translate it to each supported agent's concrete question mechanism, and build a third-party-agent TUI model that detects an on-screen question and drives it via simulated input — validated per agent. This is the test infrastructure that lets us exercise the Manager-reply flow (and the human Input-Required flow) end-to-end with real agent software.
+  :related_specs: [[file:Agent-Question-Automation.md][Agent Question Automation]], [[file:Scenario-Format.md][Scenario Format]], [[file:../Scenario-Format.status.md][Scenario Format Status]], [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]], [[file:Agent-Request-Fixtures.milestones.org][Agent Request Fixtures Milestones]], [[file:Manager-Agent.md][Manager Agent]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:Session-Lifecycle.md][Session Lifecycle]], [[file:ah-agent-record.md][ah-agent-record]], [[file:Prevented-Halts-Metric.md][Prevented Halts Metric]]
+  :END:
+
+  Today the scenario format scripts tool calls, permission requests, and edits, but cannot
+  make an agent ask a free-form / multiple-choice question (Claude Code's =AskUserQuestion=,
+  Codex approval prompts, etc.) nor automate the answer per agent. This initiative adds that,
+  following the layered test design in [[file:Agent-Question-Automation.md][Agent Question Automation]]
+  and the principles in the contributor testing guide.
+
+* Milestones
+
+** M0: agentQuestion Scenario Event
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: Agent-Request-Fixtures.milestones.org#M2
+   :END:
+
+*** Deliverables
+    - [ ] Add the =agentQuestion= timeline event to =ah-scenario-format= (questions[] with id/prompt/header/kind/placeholder/options; options with id/label/description/preview/recommended; expectedAnswer; answeredBy; timeoutMs) per [[file:Agent-Question-Automation.md][Agent Question Automation]]
+    - [ ] Validate the event design against the captured question-tool schemas tracked by [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]] (M2) — confirm every field maps to a real agent tool before building E2E tests
+    - [ ] Validate: options required for choice kinds; expectedAnswer shape matches kind; answeredBy ∈ {human, manager}
+    - [ ] Document the event in [[file:Scenario-Format.md][Scenario Format]] and example scenarios
+
+*** Verification
+    - test_name: test_agent_question_event_parse_validate
+      description: agentQuestion parses for each kind and is rejected when options/expectedAnswer are malformed or missing
+      status: pending
+
+** M1: Per-Agent Translation & TUI Question Model
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :external_prereqs: Agent-Request-Fixtures.milestones.org#M2
+   :END:
+
+*** Deliverables
+    - [ ] Translate =agentQuestion= to each supported agent's question mechanism using the captured question-tool schemas (Claude =AskUserQuestion=, Codex =request_user_input=, Gemini =ask_user=, Cline =ask_followup_question=, Goose elicitation/tool-confirmation) tracked by [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]], via scripted LLM-proxy responses / mock-agent
+    - [ ] Capability degradation per agent (multi-select only Claude/Gemini; =preview= only Claude; bare-string options for Cline; confirmation → approval mechanism; no structured channel for Continue/OpenCode/Aider → chat-text or TUI), recorded so tests assert the right thing per agent
+    - [ ] Structured answer transport (ACP tool result / permission response) where the agent supports it
+    - [ ] TUI question model: per-agent recognizer that detects an on-screen question from the vt100 screen model, plus a driver that injects the keystrokes for the expectedAnswer via the recorder =inject_message= channel and re-reads the screen to confirm each input landed
+    - [ ] Golden screen fixtures from recorded real agent output for each recognizer
+
+*** Verification
+    - test_name: test_agent_question_translation_per_agent
+      description: agentQuestion maps to the correct per-agent question mechanism (argv/tool/prompt) without launching a real agent
+      status: pending
+
+    - test_name: test_tui_question_recognizer_detects_and_drives
+      description: For each agent's golden screen fixtures, the model detects the question and computes the correct keystrokes for free-form/choice/confirmation answers
+      status: pending
+
+** M2: Real-Agent Question-Automation Matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] A parametrized matrix (agent ∈ {claude, codex, opencode, gemini, goose, …}) running a canonical scenario where the agent asks an =agentQuestion= and the harness automates the expectedAnswer (structured or TUI-driven), mocking ONLY the LLM
+    - [ ] Document per-agent quirks (e.g. TUI-only agents) in the matrix
+    - [ ] Live where the agent E2E matrix lives (=tests/e2e-tests/acp-client-runs-scenario/=, new =agent_question_matrix_*.rs= group)
+
+*** Verification
+    - test_name: e2e_agent_question_answered_per_agent
+      description: For each supported agent, the agent asks the scripted question, the harness detects and answers it, and the agent receives the answer and continues
+      status: pending
+
+** M3: Multi-Session Manager-Reply Integration Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :external_prereqs: Manager-Decision-Making.milestones.org#M1
+   :END:
+
+*** Deliverables
+    - [ ] Multi-session scenario files driving the whole interaction with real agent software: a real implementation agent asks an =agentQuestion= (answeredBy: manager) and parks; the real Manager composes and delivers the answer via [[file:Session-Lifecycle.md][Session::deliver]] (resuming if dormant); the agent continues
+    - [ ] Assertions: agent received the Manager's answer; originating question reaches Answered; =SessionResumed= records deliverer = Manager; the prevented-halts processor counts exactly one prevented halt
+    - [ ] Reuse the multi-session scenario support + LocalTask/AcpClient delivery harnesses; mock ONLY the LLM
+
+*** Verification
+    - test_name: e2e_manager_reply_multi_session_real_agent
+      description: A real agent asks a question, the real Manager answers it on the user's behalf via Session::deliver, the session resumes and continues, and exactly one prevented halt is counted
+      status: pending
+
+    - test_name: e2e_manager_reply_resume_dormant_real_agent
+      description: When the asking session has gone dormant while parked, the Manager's answer resumes it and the resumed real agent consumes the answer
+      status: pending

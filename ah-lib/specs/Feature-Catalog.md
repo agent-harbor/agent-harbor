@@ -30,6 +30,12 @@ Each feature is a small Emacs Org-mode file with the following structure:
 - `#+TITLE:` -- Feature name (**max 50 characters** — must fit in a compact table row)
 - `* Feature` section with a PROPERTIES drawer containing:
   - `:status:` -- `proposed` | `approved` | `in_progress` | `completed` | `deferred`
+  - `:origin:` -- `developer` | `agent` — **provenance** of the feature. `developer`
+    marks a feature the developer stated or mandated (part of the **authoritative requirements**,
+    authoritative — agents must not drop or contradict it); `agent` marks a feature the agents
+    discovered/inferred (e.g. table-stakes or infrastructure features), which is revisable.
+    A `developer` feature is authoritative regardless of `:status:` (which tracks
+    review/build state, a separate axis). See [Spec-Writing.md](Spec-Writing.md) §Provenance.
   - `:priority:` -- `P1` through `P10` (P1 = highest, P10 = lowest/de-prioritized)
   - `:complexity:` -- `trivial` | `low` | `medium` | `high` | `very_high`
   - `:depends_on:` -- space-separated feature file basenames (without `.org`)

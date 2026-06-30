@@ -324,6 +324,22 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Short form**: "TUI player" (after first reference).
 - **Notes**: Distinct from `AcpScenarioPlaybackAgent`. Does not modify the filesystem.
 
+**Developer**
+
+- **Definition**: The Agent Harbor user who **drives the development process** — provides the project's intent, runs `ah`, reviews and approves specs, and steers the Manager Agent. This is the human Agent Harbor works _for_. Distinct from the **End User** (below).
+- **Short form**: "the developer" — use it instead of a bare "the user" wherever the development-driver vs software-user distinction matters.
+- **Notes**: The developer's authoritative, certain intentions are captured as the project's **authoritative requirements** — designated, provenance-marked spec files (see [Spec-Writing.md](Spec-Writing.md) and [Feature-Catalog.md](Feature-Catalog.md)). Not the infrastructure "operator" (admin/support audience) nor an auth "principal" (IAM sense).
+
+**End User**
+
+- **Definition**: A user of the **software the developer is building** with Agent Harbor — _not_ an Agent Harbor user.
+- **Notes**: `specs/Public/Multi-OS-Testing.md` formerly redefined "End-User" to mean the Agent Harbor client user (the opposite); that local redefinition is deprecated — use **Developer** for the Agent Harbor user.
+
+**Authoritative Requirements**
+
+- **Definition**: The subset of a project's spec content that is **authoritatively the developer's** — things we are _certain_ the developer wants (stated intent, mandated features, non-negotiable constraints) — as opposed to content the agents decided or inferred. Captured in designated spec files / provenance markers (see [Spec-Writing.md](Spec-Writing.md), [Feature-Catalog.md](Feature-Catalog.md)).
+- **Notes**: The Manager Agent must stay aligned with the authoritative requirements; it reads them from the project's spec files rather than having them injected ad hoc. See [Manager-Agent.md](Manager-Agent.md).
+
 ## Usage Guidance
 
 1. Prefer **Tool Invocation**, **Shell Execution**, **Process Execution** in specs and docs.
@@ -338,3 +354,4 @@ refer to the canonical term and include the legacy name in parentheses.
 9. Use **Workspace** when referring to the multi-repo directory scope managed by a Manager Agent.
 10. Use `LlmMockServer` when referring to the mock/test mode of `llm-api-proxy`; use `LlmApiProxy` when referring to the real-provider proxy mode.
 11. Use `AcpScenarioPlaybackAgent` (not "mock-agent") when referring to the ACP playback tool. Use `TuiScenarioPlayer` for the visual replay tool.
+12. Use **Developer** for the Agent Harbor user who drives development, and **end user** for users of the software being built. Avoid a bare "the user" — and "operator"/"principal" — where the distinction matters.

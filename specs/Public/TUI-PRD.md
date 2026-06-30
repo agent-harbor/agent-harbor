@@ -45,6 +45,13 @@ The dashboard screen has the following elements:
   - Falls back to ASCII art logo for terminals without image support
   - **Settings Button**: Located in upper-right corner, accessible via Up arrow from the top draft card
   - Settings dialog provides configuration options
+  - **Analytics Button**: A header action (next to Settings) opens the **Analytics screen**,
+    which presents per-session, per-project, and global metric views — prevented halts,
+    agent wait time, CPU/IO ratio per process, context-size heatmaps per project and per
+    agent role, models used per project, tokens per workspace, and snapshot storage. See
+    [Session-Analytics.md](Session-Analytics.md) for the data each view presents. The screen
+    is also reachable from the [Agent Activity TUI](Agent-Activity-TUI-PRD.md) status-bar
+    indicators, which deep-link into the relevant session view.
 
 - **Tasks**: Chronological list of recent tasks (completed/merged, active, draft) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
   - Uses 1 character of padding between screen edges and cards for clean visual spacing.

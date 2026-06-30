@@ -61,16 +61,41 @@ A comprehensive specification process suitable for:
 
 These documents are always generated:
 
-| Document                      | Description                        | Purpose                              |
-| ----------------------------- | ---------------------------------- | ------------------------------------ |
-| `Initiative-Brief.md`         | One-page executive summary         | Align stakeholders on vision         |
-| `PRD.md`                      | Product Requirements Document      | Define what to build and why         |
-| `MVP-Definition.md`           | Minimum Viable Product scope       | Establish initial release boundaries |
-| `UX-Flows.md`                 | User experience flows and journeys | Define user interactions             |
-| `Architecture.md`             | Software component architecture    | Guide technical implementation       |
-| `API-Contracts.md`            | High-level API definitions         | Establish component interfaces       |
-| `Information-Architecture.md` | URL schemes, data models           | Structure information hierarchy      |
-| `Deployment-Overview.md`      | High-level deployment strategy     | Plan release and operations          |
+| Document                        | Description                                   | Purpose                                                   |
+| ------------------------------- | --------------------------------------------- | --------------------------------------------------------- |
+| `Authoritative-Requirements.md` | The developer's authoritative, certain intent | Record what we are _sure_ the developer wants (see below) |
+| `Initiative-Brief.md`           | One-page executive summary                    | Align stakeholders on vision                              |
+| `PRD.md`                        | Product Requirements Document                 | Define what to build and why                              |
+| `MVP-Definition.md`             | Minimum Viable Product scope                  | Establish initial release boundaries                      |
+| `UX-Flows.md`                   | User experience flows and journeys            | Define user interactions                                  |
+| `Architecture.md`               | Software component architecture               | Guide technical implementation                            |
+| `API-Contracts.md`              | High-level API definitions                    | Establish component interfaces                            |
+| `Information-Architecture.md`   | URL schemes, data models                      | Structure information hierarchy                           |
+| `Deployment-Overview.md`        | High-level deployment strategy                | Plan release and operations                               |
+
+#### Provenance: developer intent vs agent-decided content
+
+A core principle of Agent Harbor's spec-driven design is distinguishing **what we are certain
+the [developer](Glossary.md) wants** from **what the agents decided or inferred**. The
+former is authoritative and must not be overridden by agents; the latter is revisable. Two
+mechanisms encode this:
+
+1. **`Authoritative-Requirements.md`** (Tier 1, always generated) — the developer's authoritative
+   intent, captured **verbatim or explicitly confirmed** from their description: the project's
+   purpose, mandated features, hard constraints, and non-negotiables. It is the canonical
+   source of the **authoritative requirements** that the [Manager Agent](Manager-Agent.md) stays
+   aligned with. Content here is _developer-authoritative_; agents may propose additions
+   but must mark them as proposals until the developer confirms. Everything else in the
+   spec set (the agent-generated `PRD.md`, `Architecture.md`, the discovered table-stakes
+   features, etc.) is _agent-decided_ and revisable.
+2. **Per-item provenance** — where individual requirements/features can be either
+   developer-stated or agent-inferred, they carry a provenance marker so the distinction
+   survives at item granularity (see [Feature-Catalog.md](Feature-Catalog.md) `:origin:`).
+
+The spec-producing process MUST populate `Authoritative-Requirements.md` from the developer's
+input (not from agent inference) and MUST set provenance on generated items. Downstream
+consumers — most importantly the Manager Agent — **read these files**; the authoritative
+requirements are never re-derived ad hoc or injected as free text.
 
 ### Tier 2: Technical Documents (Both, expanded in deepspec)
 
@@ -456,11 +481,11 @@ last_updated: <date>
 
 ## Key Stakeholders
 
-| Role          | Person/Team | Responsibility |
-| ------------- | ----------- | -------------- |
-| Product Owner |             |                |
-| Tech Lead     |             |                |
-| Design Lead   |             |                |
+| Role        | Person/Team | Responsibility |
+| ----------- | ----------- | -------------- |
+| developer   |             |                |
+| Tech Lead   |             |                |
+| Design Lead |             |                |
 
 ## Timeline
 

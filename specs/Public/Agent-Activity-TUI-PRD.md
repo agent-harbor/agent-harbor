@@ -196,12 +196,21 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
 - **Position**: Fixed at the very bottom of the screen, spanning the full width.
 - **Content**:
   - **Left**: Displays context-sensitive shortcuts (e.g., `Alt+↑↓ Select Card`, `Ctrl+↑↓ Fork`).
-  - **Right**: Displays session status information:
-    - **Target Branch**: The branch where results will be delivered (e.g., `Target: feature/login`).
-    - **Context Usage**: Percentage of the agent's context window consumed (e.g., `Context: 45%`).
+  - **Right**: Displays session status information: - **Halts Prevented**: The running count of prevented halts for the session
+    (e.g. `⛨ 3 halts prevented`) — every time Agent Harbor kept the session progressing via
+    anti-halting, the LLM proxy's silent recovery, a loop-driver restart, or a Manager
+    reply. Definition and counting in [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md);
+    this indicator replaces the former raw snapshot count. Activating it opens the
+    [Session Analytics](Session-Analytics.md) session view. - **Changes Recorded**: The session's recorded-change count (filesystem snapshots, one per
+    top-level tool execution) and the disk space they consume (e.g. `◳ 5 changes recorded ·
+412 MB`), per [`Session-Analytics.md`](Session-Analytics.md) §Snapshots & disk footprint.
+    Activating it opens the [recorded-changes management modal](#snapshot-management-modal). - **Target Branch**: The branch where results will be delivered (e.g., `Target: feature/login`). - **Context Usage**: Percentage of the agent's context window consumed (e.g., `Context: 45%`).
 - **Style**:
   - **Shortcuts**: Keys are highlighted in `color:keyboard-shortcut-key`, descriptions use `color:keyboard-shortcut-action`.
   - **Status Info**: Uses `color:muted` for labels and `color:text` for values. High context usage (>80%) should be highlighted in `color:warning` or `color:error`.
+  - **Halts Prevented**: Count in `color:success` (it represents recoveries that kept the session alive); zero is rendered in `color:muted`.
+  - **Changes Recorded**: Uses `color:muted` for the label/icon and `color:text` for values.
+  - **Scroll indicator**: When the timeline shows a scroll-position indicator, it is docked to the opposite edge from these status indicators and is shown only while scrolling is possible, so it never shifts them.
   - **Background**: Matches the app surface. Uses a configurable margin (default 4 chars) from the screen edge.
 
 ### Real-Time Behavior
@@ -287,6 +296,45 @@ This modal reuses the standard **`tui-textarea`** component **in read-only mode*
     - **Stderr**: Lines containing at least one character of stderr output are indicated by a `color:gutter:stderr:background` colored gutter.
   - **Binary**: Displayed as a two-column hex viewer (Hex bytes | ASCII representation).
     - **Stderr**: Individual bytes/characters from stderr are color-coded in `color:error`.
+
+### Snapshot Management Modal
+
+A modal for inspecting and reclaiming the disk space consumed by a session's filesystem
+snapshots, triggered by activating the **Snapshots & Disk** footer indicator (or via the
+session viewer's `Ctrl+Shift+S`, see [`ah-agent-record.md`](ah-agent-record.md)).
+
+```
+   ╭─ Snapshots — 5 snaps · 412 MB ──────────────────────── reclaimable: 268 MB ─╮
+   │  [ ] 14:02  M1 baseline                 88 MB   (40 MB reclaimable)          │
+   │  [x] 14:09  after cargo build          156 MB  (156 MB reclaimable)          │
+   │  [x] 14:18  pre-test                     72 MB   (72 MB reclaimable)         │
+   │  [ ] 14:24  ▶ current (active)           96 MB   — pinned                    │
+   │  [ ] 14:21  branch point (2 children)    —       — pinned                    │
+   ├──────────────────────────────────────────────────────────────────────────────┤
+   │  Selected: 2 · frees 228 MB                          [ Delete Selected ] [Esc]│
+   ╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+- **Snapshot list**: one row per snapshot showing timestamp, label, on-disk size, and the
+  **reclaimable** bytes (what is actually freed if deleted — less than nominal size when the
+  provider shares CoW blocks). The methodology is defined in
+  [`Session-Analytics.md`](Session-Analytics.md) §Snapshot Disk Accounting & Reclamation.
+- **Selection**: multi-select with checkboxes; a header line shows total count, total size,
+  and total reclaimable across the session.
+- **Pinned snapshots**: the current/active snapshot and branch points with live descendants
+  are **pinned** (non-deletable) to protect time-travel and branch flows; their rows are
+  rendered with `color:muted` and cannot be checked.
+- **Delete & reclaim**: `Delete Selected` removes the checked snapshots, then recomputes and
+  live-updates the footprint in the footer indicator and the modal header. A confirmation
+  step precedes irreversible deletion.
+- **Footer**: shows the selected count and bytes that will be freed.
+- **Color**: reclaimable bytes in `color:text`; pinned rows in `color:muted`; the destructive
+  action in `color:error`.
+
+> The same data and reclamation operation back the WebUI snapshot management surface; see
+> [`WebUI-PRD.md`](WebUI-PRD.md) (AgentFS Snapshot Browser). The full Analytics screen is
+> reachable from the dashboard — see [`TUI-PRD.md`](TUI-PRD.md) and
+> [`Session-Analytics.md`](Session-Analytics.md).
 
 ## Keyboard Shortcuts
 
@@ -401,6 +449,16 @@ Shared with Task Entry. Active when a selection modal (Agent, Repository, Branch
 Shared with Task Entry. Active specifically for the Model Selection dialog.
 
 > **Reference**: See [`Task-Entry-TUI-PRD.md`](./Task-Entry-TUI-PRD.md#45-model_selection_mode).
+
+### 4.9 `SNAPSHOT_MANAGEMENT_MODE`
+
+Active when the [Snapshot Management Modal](#snapshot-management-modal) is open. Follows the
+same conventions as `MODAL_NAVIGATION_MODE`.
+
+- `keys:navigate-up` / `keys:navigate-down`: Move selection between snapshot rows (pinned rows are skipped for toggling but remain visible).
+- `keys:activate-current-item`: Toggle the checkbox on the focused row.
+- `keys:dismiss-overlay`: Close the modal without deleting.
+- A confirmation prompt guards the destructive delete action; `keys:activate-current-item` confirms, `keys:dismiss-overlay` cancels.
 
 ## Footer Shortcuts (Lazygit-style)
 

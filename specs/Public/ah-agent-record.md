@@ -310,7 +310,7 @@ snapshot, the viewer:
 │ │ test test_c ... ok                                                           │
 │ │ ...                                                                          │
 ├──────────────────────────────────────────────────────────────────────────────────┤
-│ Scroll: 42/61 • Snapshots: 5 • Last snapshot at line 42 • NORMAL              │
+│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • NORMAL          42/61 ↕ │
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ > Enter branching instructions here...                                         │
 │                                                                                │
@@ -329,6 +329,28 @@ contents at the snapshot point, which the viewer renders in the main viewport.
 - Clicking a gutter `▶` marker: Jump to that snapshot
 - Lines after the current snapshot are dimmed to indicate they won't be part of the branch
 - The instructions box at the bottom always stays visible
+
+**Status Bar Indicators:**
+
+The status bar shows two session-health indicators (replacing the former raw snapshot
+count), plus a conditional scroll indicator:
+
+- **⛨ N halts prevented** — the running count of prevented halts for the session: every
+  time Agent Harbor's anti-halting machinery, the LLM proxy's silent recovery, the
+  loop-driver restart, or a Manager reply kept the session progressing. The count and what
+  qualifies are defined in [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md). Activating the
+  indicator opens the [Session Analytics](Session-Analytics.md) session view.
+- **◳ N changes recorded · S MB** — the number of recorded changes (filesystem snapshots,
+  one per top-level tool execution) the session holds and the disk space they consume (see
+  [`Session-Analytics.md`](Session-Analytics.md) §Snapshots & disk footprint). Activating this
+  indicator opens the **recorded-changes management modal** (see
+  [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md)), where recorded changes can be
+  deleted to reclaim disk space; the footprint updates live after a reclaim.
+  - `Ctrl+Shift+S`: Open the recorded-changes management modal.
+- **Scroll position** (e.g. `42/61 ↕`) — shown **only when the content is actually
+  scrollable / has been scrolled**. It is **docked to the opposite edge** of the status bar
+  from the health indicators, so appearing or disappearing **never shifts** the
+  halts-prevented / changes-recorded indicators.
 
 - **Task Entry UI:** The instruction entry UI (task_entry) is a fixed-position box at
   the bottom of the screen, following the **Task Entry TUI** specification (see

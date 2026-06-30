@@ -96,6 +96,21 @@ a simple, task-focused design with two main areas:
     - **Semantic search toggle**: Enables AI-powered conceptual search for specs
       and task titles (uses vector embeddings). Session content search always uses
       keyword/full-text search regardless of this toggle.
+  - **Analytics** (top-bar navigation menu): An **Analytics** entry in the top-bar navigation
+    menu opens the [Session Analytics](Session-Analytics.md) screen, which presents the
+    per-session, per-project, and global metric views (prevented halts, agent wait time,
+    CPU/IO ratio, context-size heatmaps per project and per agent role, models used per
+    project, tokens per workspace, and snapshot storage). On the commercial platform the
+    global view also hosts per-user token totals and the equivalent API-rate cost per
+    subscription/credentials account (see
+    [Platform-Analytics.md](../../platform/specs/Platform-Analytics.md)). The view scope
+    follows the current context (a selected session/project, or global). On the commercial
+    platform, scoping the screen to a user also opens that user's **Prompt Feed** — a review
+    surface that prominently displays only that employee's messages (with agent responses and
+    activity as secondary, explorable context) so a reviewer can judge their prompting; it
+    applies no automated quality scoring and is gated to authorized roles (see
+    [Platform-Analytics.md](../../platform/specs/Platform-Analytics.md) §Per-User Prompt
+    Feed).
   - **Account Menu** (upper-right corner):
     - **Platform version**: User avatar/name dropdown with team and executor info
     - **Local version**: Hamburger/settings icon (single user, no teams)
@@ -752,10 +767,23 @@ Enhanced task header showing session information:
 │ Task: Implement user authentication with JWT              [▸] [⏸] [×]   │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Status: Running • Session 3 of 3 • 2h 15m elapsed • 🔔 1 pending        │
-│                                                                         │
+│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB                     │
 │ Sessions: [Session 1 ✓] [Session 2 ✓] [Session 3 ▸ active]              │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+The status line carries two session-health chips:
+
+- **⛨ N halts prevented** — the running count of prevented halts for the session: every
+  time Agent Harbor kept the session progressing via anti-halting, the LLM proxy's silent
+  recovery, a loop-driver restart, or a Manager reply. Definition and counting in
+  [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md); this chip replaces the former raw snapshot
+  count. Clicking it opens the [Session Analytics](Session-Analytics.md) session view.
+- **◳ N changes recorded · S MB** — the session's recorded-change count (filesystem
+  snapshots, one per top-level tool execution) and the disk space they consume (see
+  [Session-Analytics.md](Session-Analytics.md) §Snapshots & disk footprint). Clicking it
+  opens the recorded-changes management surface (the [AgentFS Snapshot Browser](#agentfs-snapshot-browser),
+  which supports deleting recorded changes to reclaim disk space).
 
 ##### Session Tabs/Pills
 
@@ -1539,22 +1567,27 @@ Provides a management interface for browser automation profiles used by AI agent
 
 ### AgentFS Snapshot Browser
 
-Provides a visual timeline and branch viewer for AgentFS filesystem snapshots within a session. Enables users to inspect the snapshot history, understand branching points, and create new branches from any snapshot.
+Provides a visual timeline and branch viewer for AgentFS filesystem snapshots within a session. Enables users to inspect the snapshot history, understand branching points, create new branches from any snapshot, and **delete snapshots to reclaim disk space**. This is the surface opened by the **◳ N changes recorded · S MB** chip on the [Task Details Header](#task-details-header).
 
 **Layout:**
 
-- **Provider Status Bar** (top): Provider icon + name, availability indicator dot, storage usage progress bar (used/total with percentage), total snapshot count
+- **Provider Status Bar** (top): Provider icon + name, availability indicator dot, storage usage progress bar (used/total with percentage), total snapshot count, and the **total reclaimable** disk space for the session.
 - **Snapshot Timeline** (vertical, main area): Chronological list of snapshots connected by vertical lines
-  - Each snapshot node: label, relative timestamp ("2m ago"), size, branch point indicator icon
+  - Each snapshot node: selection checkbox, label, relative timestamp ("2m ago"), size, **reclaimable bytes** (what is actually freed if deleted — less than nominal size when the provider shares CoW blocks), branch point indicator icon
   - Current/active snapshot highlighted with brand accent border
   - "Create Branch" action button visible on branch-point snapshots
+- **Reclaim Disk Space**: Multi-select via row checkboxes; a footer shows the selected count and the bytes that will be freed, with a **Delete Selected** action.
+  - **Pinned snapshots**: the current/active snapshot and branch points with live descendants are non-deletable (rendered dimmed, checkbox disabled) to protect time-travel and branch flows.
+  - Deletion requires confirmation and is irreversible; after a delete the storage bar, total count, and the Task Details **◳** chip update live.
+  - The per-snapshot disk-usage and reclaimable computation follows [Session-Analytics.md](Session-Analytics.md) §Snapshot Disk Accounting & Reclamation. The same data and operation back the TUI [Snapshot Management Modal](Agent-Activity-TUI-PRD.md#snapshot-management-modal).
 - **Branches Panel** (collapsible side panel): Lists all branches with head snapshot reference, snapshot count, and creation date
 - **Empty State**: "No snapshots available for this session."
 
 **API Endpoints:**
 
-- `GET /api/v1/sessions/:id/snapshots` — get snapshot browser data (snapshots, branches, provider status)
+- `GET /api/v1/sessions/:id/snapshots` — get snapshot browser data (snapshots, branches, provider status, per-snapshot size + reclaimable bytes)
 - `POST /api/v1/snapshots/:id/branch` — create a new branch from a snapshot
+- `DELETE /api/v1/snapshots/:id` — delete a snapshot and reclaim its disk space (rejected for pinned snapshots)
 - `GET /api/v1/sessions/:id/branches` — list branches for a session
 
 ### Arena & Leaderboard System

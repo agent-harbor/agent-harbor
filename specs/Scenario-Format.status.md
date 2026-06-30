@@ -138,6 +138,18 @@ Progress update (2025-11-28):
   - Preserve `_meta` on extension messages end-to-end
   - Provide examples/tests for custom extension notifications
 
+### Agent Question Event (`agentQuestion`)
+
+Support an agent asking the user a question, translated to each agent's concrete mechanism and
+answered deterministically in tests. Full design + test plan in
+[Agent-Question-Automation.md](Public/Agent-Question-Automation.md).
+
+- [ ] Add the `agentQuestion` timeline event with a `questions[]` array (1–4) — each question `{ id?, prompt, header?, kind ∈ free_form|single_choice|multi_choice|confirmation, placeholder?, options[] }`, each option `{ id?, label, description?, preview?, recommended? }` — plus top-level `expectedAnswer` (`{text}` | `{optionIds|optionLabels}` | `{confirm}`), `answeredBy ∈ {human, manager}`, `timeoutMs`. Schema grounded in the real tools (Claude `AskUserQuestion`, Codex `request_user_input`, Gemini `ask_user`, Cline `ask_followup_question`); see [Agent-Question-Automation.md](Public/Agent-Question-Automation.md)
+- [ ] Validate options/expectedAnswer against `kind`; reject malformed events
+- [ ] Map `agentQuestion` to each agent's mechanism with capability **degradation** (multi-select only Claude/Gemini; `preview` only Claude; bare-string options for Cline; `confirmation` → the agent's approval mechanism incl. ACP `request_permission`; Continue/OpenCode/Aider have no structured question channel → chat-text or TUI)
+- [ ] Answer transports: structured (ACP tool result / permission response) and TUI-driven (recognize the on-screen question from the vt100 model and drive it via the recorder `inject_message` channel)
+- [ ] Per-agent real-agent matrix proving the answer is automated end-to-end, plus multi-session Manager-reply integration tests (see [Agent-Question-Automation.md](Public/Agent-Question-Automation.md))
+
 ### Backward Compatibility
 
 - [x] Reject legacy timeline shapes explicitly in loader; migration of any remaining fixtures still pending

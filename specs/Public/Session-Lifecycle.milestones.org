@@ -1,0 +1,108 @@
+#+TITLE: Session Lifecycle Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 — the authoritative Live/Dormant/Resuming session state, persisted on session records and exposed via REST.
+  :last_updated: 2026-06-25
+  :current_milestone: M0
+  :executive_summary: Planned: a Session abstraction above RunningAgent that knows live-vs-dormant, unifies message delivery (push vs resume), and emits canonical lifecycle events — the foundation for Manager-reply and session migration.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Introduce the Session abstraction that owns a session's durable identity/history, knows whether a live agent backs it (Live/Dormant/Resuming), exposes a single deliver(message) that routes push-vs-resume, and emits canonical session lifecycle events. This is the foundation for Manager-reply and session-leadership migration, and supplies the lifecycle events the analytics activity model consumes.
+  :related_specs: [[file:Session-Lifecycle.md][Session Lifecycle]], [[file:RunningAgent.md][RunningAgent]], [[file:Session-Events.md][Session Events]], [[file:Manager-Agent.md][Manager Agent]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:Session-Analytics.md][Session Analytics]]
+  :END:
+
+  Today =RunningAgent= is purely a live-process handle, dormant state lives in separate types
+  (=AgentExecutor=, =AgentSessionWriter=, =SessionForker=), and message delivery is split
+  between a live recorder-socket push and an append-only instructions inbox. No state
+  distinguishes "live process exists" from "must be resumed". This initiative builds the
+  unifying Session abstraction.
+
+* Milestones
+
+** M0: Session State Model & Store
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Define the =Session= type wrapping durable identity/history + =Option<RunningAgent>= + a =Live | Dormant | Resuming= state, per [[file:Session-Lifecycle.md][Session Lifecycle]]
+    - [ ] Persist the authoritative liveness/restore state on session records and expose it via REST (replacing today's behavior where =prompt_session= simply errors on a paused session)
+    - [ ] A session registry/lookup that resolves a =Session= (live or dormant) by id
+
+*** Verification
+    - test_name: test_session_state_live_dormant_resuming
+      description: A Session reports Live while a process backs it, Dormant after the process exits, and Resuming while a process is being materialized
+      status: pending
+
+    - test_name: test_session_state_persisted_and_exposed
+      description: Liveness/restore state is persisted and returned over REST; a dormant session is addressable
+      status: pending
+
+** M1: Unified Delivery Routing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Implement =Session::deliver(message)=: push to the live agent when Live; queue to the durable inbox and trigger resume when Dormant; queue when Resuming
+    - [ ] Make =POST /api/v1/sessions/{id}/input= dispatch through =Session::deliver= (today it is a stub that only logs)
+    - [ ] Persist every delivered message to the durable inbox even on the live path, so it is not lost if the process dies before consuming it
+    - [ ] Route =respond_to_feedback= delivery through =Session::deliver= (today it only writes the DB and relies on external polling)
+
+*** Verification
+    - test_name: test_deliver_live_pushes_to_agent
+      description: deliver() on a Live session pushes the message to the running agent and persists it to the inbox
+      status: pending
+
+    - test_name: test_deliver_dormant_resumes_and_consumes
+      description: deliver() on a Dormant session resumes it and the resumed process consumes the queued message on startup
+      status: pending
+
+    - test_name: e2e_input_route_dispatches_through_session
+      description: POST /sessions/{id}/input reaches the agent (live) or resumes and delivers (dormant), not just logs
+      status: pending
+
+** M2: Resume-from-Dormant Continuation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Wire =SessionForker= + =AgentExecutor::import_session= + per-agent resume flags (=--resume=/=--session=) into =Session= resume, adopting the new =RunningAgent= under the same session id
+    - [ ] Complete the =ah session resume= path (today a handler stub) so a dormant session can be continued from its canonical history
+    - [ ] Continuity guarantee: a turn served by a freshly resumed process is indistinguishable above the Session boundary from one served by the original process
+
+*** Verification
+    - test_name: e2e_resume_dormant_session_continues
+      description: A dormant session is resumed into a new live agent process with continuous history and serves the next turn
+      status: pending
+
+    - test_name: test_resume_adopts_handle_same_session_id
+      description: Resume produces a new RunningAgent adopted by the same Session id with no history discontinuity
+      status: pending
+
+** M3: Session Lifecycle Events
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Add =SessionStarted=, =SessionAwaitingInput=, =SessionResumed=, =SessionEnded= variants to the recorded =SessionEvent= stream (none exist today)
+    - [ ] =SessionAwaitingInput= carries the opening request (e.g. feedback-request id); =SessionResumed= carries the deliverer (human | manager | system)
+    - [ ] Emit the events at the corresponding Session state transitions
+
+*** Verification
+    - test_name: test_lifecycle_events_emitted_on_transitions
+      description: Started/AwaitingInput/Resumed/Ended events are emitted at the matching Session state transitions with their payloads
+      status: pending
+
+    - test_name: test_resumed_event_carries_deliverer
+      description: SessionResumed records whether a human, the Manager, or the system delivered the resuming message
+      status: pending

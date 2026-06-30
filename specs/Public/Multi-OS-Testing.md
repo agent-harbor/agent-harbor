@@ -19,9 +19,9 @@ Enable agents to validate builds and tests across multiple operating systems in 
 
 ### Terminology
 
-- **End-User**: The user invoking the `ah task` command and the software components being part of this executable.
-- **Server**: A server started with `ah serve` that offers the end-user a set of APIs for launching agentic coding tasks on one or more executors. The end-user specifies the address of the server through the `remote-server` configuration option.
-- **Logical Coordinator** is the union of the end user’s `ah` client and the servers, listed in the fleet config. The fleet config fully determines which fleet members are managed directly by the end user and which are managed by the configured `remote-server` on the user’s behalf.
+- **Developer**: The user invoking the `ah task` command and the software components being part of this executable.
+- **Server**: A server started with `ah serve` that offers the developer a set of APIs for launching agentic coding tasks on one or more executors. The developer specifies the address of the server through the `remote-server` configuration option.
+- **Logical Coordinator** is the union of the developer’s `ah` client and the servers, listed in the fleet config. The fleet config fully determines which fleet members are managed directly by the developer and which are managed by the configured `remote-server` on the user’s behalf.
 - **Executors**: Executors typically run `ah executor enroll`, registering themselves with the server and maintaining a persistent QUIC control connection. See [Executor Enrollment](Executor-Enrollment.md) for mode details. The server running `ah serve` can also act as an executor. Executors are long‑lived and expected to be "always‑on" and ready to start tasks quickly, leveraging the FS Snapshot mechanisms defined in [FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md).
 - **Leader**: The primary executor in a fleet (Linux preferred) that owns FsSnapshots and initiates `sync-fence` and `run‑everywhere`.
 - **Followers**: Secondary executors un a fleet (Windows/macOS/Linux) that execute commands and validate builds/tests.
@@ -224,9 +224,9 @@ The following assumptions are normative and apply to all connectivity modes (loc
 
 1. Coordinator reachability: The coordinator can execute control‑plane remote procedure calls against the server (HTTPS/QUIC on :443). All executors are reachable for control and SSH tunneling through the server.
 
-2. Hybrid coordination: A hybrid mode is supported where the end user reaches some executors directly, while the remote server acts as coordinator on behalf of the user for others.
+2. Hybrid coordination: A hybrid mode is supported where the developer reaches some executors directly, while the remote server acts as coordinator on behalf of the user for others.
 
-3. Logical coordinator: In all cases, the logical coordinator (the combination of the end user plus the remote server) can execute control‑plane RPCs via the server; through it, the logical coordinator can reach all executors.
+3. Logical coordinator: In all cases, the logical coordinator (the combination of the developer plus the remote server) can execute control‑plane RPCs via the server; through it, the logical coordinator can reach all executors.
 
 4. Data plane: The leader connects to followers over SSH. Direct TCP dials are preferred when reachable and allowed by policy; otherwise, use HTTP CONNECT via the server. No dynamic VPNs are provisioned by the system. In hybrid fleets, relaying through the client (and possibly a second server hop) is allowed.
 

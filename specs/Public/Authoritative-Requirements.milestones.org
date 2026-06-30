@@ -1,0 +1,48 @@
+#+TITLE: Authoritative Requirements & Provenance Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 — make the spec-producing process emit Authoritative-Requirements.md and set :origin: provenance, so the developer's certain intent is captured distinctly from agent-decided content.
+  :last_updated: 2026-06-30
+  :current_milestone: M0
+  :executive_summary: Planned: the spec-generation process captures the developer's authoritative requirements as a designated, provenance-marked spec file (distinct from agent-decided content), which the Manager Agent reads and treats as binding.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the spec-driven capture of the developer's authoritative requirements: the SPEC_WRITING / quickspec / deepspec process emits Authoritative-Requirements.md (the developer's certain intent, verbatim or explicitly confirmed) and sets :origin: developer|agent provenance on features, per Spec-Writing.md §Provenance and Feature-Catalog.md. This is what the Manager Agent reads (not injected content) and treats with the authority of a direct developer instruction.
+  :related_specs: [[file:Spec-Writing.md][Spec Writing]], [[file:Feature-Catalog.md][Feature Catalog]], [[file:Glossary.md][Glossary]], [[file:Manager-Agent.md][Manager Agent]], [[file:Manager-Agent-Invocations.md][Manager Agent Invocations]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]]
+  :END:
+
+  The specs for this already exist ([[file:Spec-Writing.md][Spec Writing]] §Provenance and the
+  =:origin:= property in [[file:Feature-Catalog.md][Feature Catalog]]); this initiative is the
+  implementation in the spec-generation workflows. The Manager Decision-Making initiative
+  depends on it (the Manager reads these files).
+
+* Milestones
+
+** M0: Capture Authoritative Requirements & Provenance in the Spec Process
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The spec-generation workflows (=ah-lib/workflows/spec-*.md=, =feature-discovery.md=, the SPEC_WRITING strategy) emit =Authoritative-Requirements.md= as a Tier-1 document, populated from the developer's description/confirmation — NOT from agent inference
+    - [ ] Generated features carry =:origin: developer | agent= provenance; developer-stated differentiators are marked =developer= (authoritative), agent-discovered table-stakes/infrastructure features are marked =agent= (revisable)
+    - [ ] Agents may propose additions to the authoritative set, but mark them as proposals until the developer confirms (do not silently elevate agent-decided content to authoritative)
+    - [ ] The project spec root exposes these so the Manager (and other consumers) can read them by path
+    - [ ] TEST DETERMINISM: the spec-generation tests drive the process with scripted LLM responses (LLM API Proxy / mock-agent), never live providers, so the emitted =Authoritative-Requirements.md= and provenance are deterministic
+
+*** Verification
+    - test_name: e2e_spec_process_emits_authoritative_requirements
+      description: quickspec/deepspec on a developer description produce Authoritative-Requirements.md populated from the developer's intent, distinct from the agent-generated PRD
+      status: pending
+
+    - test_name: test_feature_origin_provenance_set
+      description: Generated features carry :origin: developer|agent; developer-stated features are developer-origin, agent-discovered features are agent-origin
+      status: pending
+
+    - test_name: test_agent_additions_marked_proposed_until_confirmed
+      description: Agent-proposed additions to the authoritative set are not marked developer-origin until the developer confirms
+      status: pending

@@ -3636,6 +3636,47 @@ OPTIONS
 
 Status: documented for agent-only setup-env extraction, but not implemented as an `ah agent` subcommand in the current CLI.
 
+#### ah agent command — agent-invoked in-session commands
+
+`ah agent command <subcommand>` groups commands that an **agent invokes during its own
+session** (distinct from operator/launcher commands such as `ah agent start`). Each command
+assumes an active session context and resolves the current session id and executor from the
+environment the agent runs in. It is the home for agent-driven session-control verbs.
+
+##### ah agent command switch-os
+
+```text
+ah agent command switch-os <OS> [OPTIONS]
+
+DESCRIPTION
+  Migrate the current session's leader execution to a freshly provisioned executor of the
+  target OS, carrying the recorded history and version-controlled working-tree state, and
+  continue the session there. The local agent instance exits once the server confirms the
+  handoff. See Session-Leadership-Migration.md.
+
+ARGS
+  <OS>                     Target operating system: linux | macos | windows
+
+OPTIONS
+  --executor <EXECUTOR_ID> Pin the migration to a specific target executor machine instead of
+                           letting the server provision/select one.
+```
+
+Behavior (see [Session-Leadership-Migration.md](Session-Leadership-Migration.md) for the full
+flow): flush AHR to the server and block until acknowledged (capturing the fenced
+content-addressed snapshot) → request the switch → on server confirmation, exit the local
+agent → the server provisions/selects the target executor and **launches a fresh agent to
+continue the session** through the [Session](Session-Lifecycle.md) continuation path. There is
+one path; `--executor` pins a machine, otherwise the server selects/provisions one (preferring
+a host that already holds the fenced snapshot, e.g. a synced fleet follower's host). The
+working-tree materialization is content-addressed: content the target already holds is a cache
+hit and is not transferred, and anything fetched is verified against its hash — so a target
+that was a synced follower needs little or no transfer. Non-version-controlled files are not
+migrated.
+
+Status: provisional; the orchestration is new, but it composes existing primitives (durable
+leases, the AHR append/ack pipeline, the VCS workspace-delta transfer, and session resume).
+
 #### ah agent sandbox
 
 ```text
