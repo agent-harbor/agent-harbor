@@ -4843,9 +4843,27 @@ build-docker-admin-api:
 build-webui-csr-embed:
     ./scripts/build-webui-csr-embed.sh
 
+# Verify the embedded WebUI bundle exists and is usable. Use as a release/deploy
+# preflight before building or pinning an `agent-harbor` revision that a hosted
+# deployment will serve. Fails loudly instead of shipping a WebUI-less binary.
+verify-webui-embed:
+    ./scripts/verify-webui-embed.sh
+
 # Build the release Docker image for a specific arch (x86_64 / aarch64).
+# Prefer `release-docker-image` for release prep: this target alone does NOT
+# build the embedded WebUI, so calling it directly on a tree without a prior
+# `build-webui-csr-embed` ships an image whose `ah` serves a "WebUI not
+# available" page.
 build-docker-image arch="x86_64":
     {{nix}} build .#packages.{{arch}}-linux.docker-image -o result-docker
+
+# Release-prep one-shot: build+embed the WebUI CSR bundle, then build the Docker
+# image. Use this (not the two steps separately) when preparing a release so the
+# embed can never be skipped or run out of order. `build-webui-csr-embed`
+# self-verifies its output, so a missing/partial bundle fails before the image
+# build instead of silently producing a WebUI-less image.
+release-docker-image arch="x86_64": build-webui-csr-embed
+    just build-docker-image {{arch}}
 
 # Load result-docker and tag ghcr.io/<owner>/agent-harbor:<version>-<arch>.
 docker-load-and-tag version owner arch="amd64":

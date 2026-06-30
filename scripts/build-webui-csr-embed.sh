@@ -11,5 +11,13 @@ set -euo pipefail
 
 (cd webui/app && yarn install && bash scripts/build-csr.sh)
 
+# Fail loudly if the CSR build did not produce a usable bundle. Without this the
+# build script could exit 0 on a partial/empty `dist/client/`, and the Nix flake
+# would then embed nothing, shipping a release image whose `ah` binary silently
+# serves the "WebUI not available" 404 page. A missing bundle here is a build
+# failure, not a deployment-time surprise.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+"${SCRIPT_DIR}/verify-webui-embed.sh"
+
 # Make the built assets visible to the Nix flake (flakes only see git-tracked files).
 git add --force webui/app/dist/client/

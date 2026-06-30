@@ -573,15 +573,14 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
-      # Build the webui CSR static assets so they get embedded in the ah binary
-      # via rust-embed. The Nix flake conditionally includes webui/app/dist/client/
-      # in the Rust source when it exists. Since flakes only see git-tracked files,
-      # we must `git add --force` the build output (it's in .gitignore).
-      - name: Build WebUI CSR assets for embedding
-        run: just build-webui-csr-embed
-
-      - name: Build Docker image
-        run: just build-docker-image x86_64
+      # Build the webui CSR static assets AND the Docker image as one ordered
+      # step. The Nix flake conditionally includes webui/app/dist/client/ in the
+      # Rust source when it exists; since flakes only see git-tracked files, the
+      # embed step `git add --force`s the build output (it's in .gitignore) and
+      # self-verifies the bundle. Using the combined `release-docker-image` target
+      # makes it impossible to build the image without first embedding the WebUI.
+      - name: Build WebUI CSR assets + Docker image
+        run: just release-docker-image x86_64
 
       - name: Load and tag Docker image
         run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
@@ -642,13 +641,10 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
-      # Build the webui CSR static assets so they get embedded in the ah binary
-      # via rust-embed. See the x64 Docker job for detailed comments.
-      - name: Build WebUI CSR assets for embedding
-        run: just build-webui-csr-embed
-
-      - name: Build Docker image
-        run: just build-docker-image aarch64
+      # Build the webui CSR static assets + Docker image as one ordered step so
+      # the embed can never be skipped. See the x64 Docker job for detail.
+      - name: Build WebUI CSR assets + Docker image
+        run: just release-docker-image aarch64
 
       - name: Load and tag Docker image
         run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}" arm64
