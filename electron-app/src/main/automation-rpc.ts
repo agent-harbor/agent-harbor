@@ -1959,6 +1959,12 @@ export class AutomationRpcServer {
             break;
           case 'completed':
             durationMs = event.durationMs;
+            // Prefer the authoritative final snapshot when the adapter provides
+            // it: a re-rendering response can make accumulated deltas duplicate
+            // text, so the last full snapshot is the correct response.
+            if (event.content && event.content.length > 0) {
+              content = event.content;
+            }
             break;
           case 'failed':
             throw new RpcError(
@@ -2141,6 +2147,12 @@ export class AutomationRpcServer {
             break;
           case 'completed':
             durationMs = event.durationMs;
+            // Prefer the authoritative final snapshot when the adapter provides
+            // it: a re-rendering response can make accumulated deltas duplicate
+            // text, so the last full snapshot is the correct response.
+            if (event.content && event.content.length > 0) {
+              content = event.content;
+            }
             break;
           case 'failed':
             throw new RpcError(

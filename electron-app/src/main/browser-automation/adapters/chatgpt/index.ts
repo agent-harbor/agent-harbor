@@ -508,7 +508,11 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }
 
     const durationMs = Date.now() - startTime;
-    yield { event: 'completed', durationMs } as ChatStreamEvent;
+    // Emit the last full snapshot as the authoritative response. Polling yields
+    // `text_delta` events for live display, but a slow response can re-render so
+    // that a later snapshot is not a prefix of the earlier one; accumulating the
+    // deltas would then duplicate text. The consumer prefers this `content`.
+    yield { event: 'completed', durationMs, content: lastContent } as ChatStreamEvent;
   }
 
   /**
@@ -552,6 +556,32 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }
 
     return frame.evaluate(() => {
+      // Read the visible text of an assistant message subtree, minus the UI
+      // chrome ChatGPT renders inside it: the collapsed reasoning disclosure
+      // ("Thinking" / "Thought for 5s" / "Reasoned…") and source-citation chips
+      // (e.g. "Pasted markdown" for a pasted attachment). Both are leaf elements
+      // whose text would otherwise glue into the answer. Operates on a clone so
+      // the live DOM is untouched.
+      const cleanText = (el: Element): string => {
+        const labelRe =
+          /^(Thinking|Thought\b|Thought for\b|Thought about\b|Reasoned\b|Reasoning\b)/;
+        const clone = el.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll('.result-thinking').forEach(e => e.remove());
+        clone.querySelectorAll('button, summary, h1, h2, h3, span, div, a').forEach(e => {
+          if (e.querySelector('*') !== null) return; // leaf elements only
+          const t = (e.textContent || '').trim();
+          // Reasoning disclosure header, or a citation chip ("Pasted markdown").
+          if (t && t.length <= 60 && (labelRe.test(t) || t === 'Pasted markdown')) {
+            e.remove();
+          }
+        });
+        let text = (clone.textContent || '').trim();
+        // Backstops for labels still glued on after leaf removal.
+        text = text.replace(/^Thinking(?=\S)/, '').trim();
+        text = text.replace(/\s*\bPasted markdown\b\s*/g, ' ').trim();
+        return text;
+      };
+
       // Strategy 1: ChatGPT's data-message-author-role attribute
       const assistantMessages = document.querySelectorAll('[data-message-author-role="assistant"]');
       if (assistantMessages.length > 0) {
@@ -568,33 +598,15 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         );
         const answer = answerBlocks[answerBlocks.length - 1] as HTMLElement | undefined;
         if (answer) {
-          const text = answer.textContent?.trim();
+          const text = cleanText(answer);
           if (text) return text;
         }
         // No answer block yet, but if the only content is a reasoning block,
-        // don't fall through to `last.textContent` (that would capture the
+        // don't fall through to whole-message text (that would capture the
         // reasoning preamble). Only use the whole-message text when there is no
         // reasoning block in flight.
         if (!last.querySelector('.result-thinking')) {
-          // A reasoning model that has finished collapses its chain-of-thought
-          // to a short disclosure header ("Thinking", "Thought for 5s",
-          // "Reasoned…") that otherwise glues onto the front of the answer when
-          // we read `textContent`. Strip that header structurally (remove the
-          // leaf element that holds only the label) before reading the text.
-          const labelRe =
-            /^(Thinking|Thought\b|Thought for\b|Thought about\b|Reasoned\b|Reasoning\b)/;
-          const clone = last.cloneNode(true) as HTMLElement;
-          clone.querySelectorAll('.result-thinking').forEach(e => e.remove());
-          clone.querySelectorAll('button, summary, h1, h2, h3, span, div').forEach(e => {
-            const t = (e.textContent || '').trim();
-            if (t && t.length <= 60 && labelRe.test(t) && e.querySelector('*') === null) {
-              e.remove();
-            }
-          });
-          let text = (clone.textContent || '').trim();
-          // Backstop: if a bare leading "Thinking" label is still glued on,
-          // drop just that word (safe — answers don't begin with it).
-          text = text.replace(/^Thinking(?=\S)/, '').trim();
+          const text = cleanText(last);
           if (text) return text;
         }
       }

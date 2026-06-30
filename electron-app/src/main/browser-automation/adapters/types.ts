@@ -452,6 +452,17 @@ export interface StreamCompletedEvent {
   usage?: TokenUsage;
   /** Total duration in milliseconds */
   durationMs?: number;
+  /**
+   * The final, authoritative full response text (last complete DOM snapshot).
+   *
+   * Adapters that poll the DOM emit `text_delta` events for live display, but a
+   * slow response can re-render (e.g. a reasoning summary collapses and the
+   * answer re-flows) such that a later snapshot is not a prefix of the earlier
+   * one — accumulating the deltas then double-counts the text. When this field
+   * is present the consumer should treat it as the authoritative response and
+   * ignore the accumulated deltas.
+   */
+  content?: string;
 }
 
 /**
