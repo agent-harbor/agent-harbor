@@ -78,6 +78,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "wait-timeout",
  "which 7.0.3",
 ]
 

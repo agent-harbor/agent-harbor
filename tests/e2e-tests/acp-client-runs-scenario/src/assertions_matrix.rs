@@ -529,5 +529,6 @@ mod tests {
             AgentType::ClaudeCode
         ));
         assert!(is_scenario_compatible(&basic_scenario, AgentType::Goose));
+        assert!(is_scenario_compatible(&basic_scenario, AgentType::Grok));
     }
 }

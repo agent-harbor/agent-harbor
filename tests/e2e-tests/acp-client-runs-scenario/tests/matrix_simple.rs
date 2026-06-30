@@ -46,7 +46,7 @@
 
 use acp_client_runs_scenario::{
     agent_types::AgentType,
-    matrix_runner::{ensure_matrix_results_all_passed, run_matrix_test},
+    matrix_runner::{ensure_matrix_results_all_passed_requiring_agents, run_matrix_test},
     test_template::run_agent_scenario_test,
 };
 use anyhow::Result;
@@ -146,6 +146,7 @@ async fn matrix_simple_text() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Goose,
+        AgentType::Grok,
         AgentType::MockAgent,
     ];
 
@@ -210,7 +211,7 @@ async fn matrix_simple_text() -> Result<()> {
         }
     }
 
-    ensure_matrix_results_all_passed(&results, &agents)?;
+    ensure_matrix_results_all_passed_requiring_agents(&results, &agents, &[AgentType::Grok])?;
 
     info!("Matrix test completed successfully!");
     Ok(())
@@ -255,6 +256,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ];
 
@@ -263,11 +265,12 @@ mod tests {
         assert!(all_agents.contains(&AgentType::Codex));
         assert!(all_agents.contains(&AgentType::ClaudeCode));
         assert!(all_agents.contains(&AgentType::Goose));
+        assert!(all_agents.contains(&AgentType::Grok));
         assert!(all_agents.contains(&AgentType::MockAgent));
-        assert_eq!(all_agents.len(), 5, "Should define 5 agent types");
+        assert_eq!(all_agents.len(), 6, "Should define 6 agent types");
 
         let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
-        assert_eq!(testable_agents.len(), 5, "All 5 agents should be testable");
+        assert_eq!(testable_agents.len(), 6, "All 6 agents should be testable");
 
         // Verify Goose is testable (uses goose-local wrapper with vendor v1.19.0)
         assert!(

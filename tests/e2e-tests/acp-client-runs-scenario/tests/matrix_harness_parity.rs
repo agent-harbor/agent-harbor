@@ -1108,6 +1108,43 @@ async fn test_opencode_harness_parity() -> Result<()> {
     Ok(())
 }
 
+/// M11: Grok Build CLI ACP harness parity test.
+///
+/// Runs `simple_text_short.yaml` through the AcpClient harness with Grok as
+/// the agent, verifying the matrix harness path works with the Grok tool profile.
+/// Native TUI harness parity is deferred to M12.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_grok_acp_harness_parity() -> Result<()> {
+    init_logging();
+    info!("Test: test_grok_acp_harness_parity (M11)");
+
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("grok", "Grok E2E tests require grok binary");
+
+    let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
+    skip_if_path_missing!(&scenario_file, "Test scenario file not found");
+
+    let harness_types = vec![HarnessType::AcpClient];
+    let results = run_harness_matrix_test(AgentType::Grok, &harness_types, &scenario_file).await?;
+
+    info!("Grok ACP harness parity results: {}", results.summary());
+
+    if results.has_failures() {
+        for (harness, error) in &results.failed {
+            info!("Harness {:?} failed: {}", harness, error);
+        }
+    }
+
+    assert!(
+        results.has_passes(),
+        "Grok ACP harness should pass simple_text_short: {:?}",
+        results.failed
+    );
+
+    info!("Grok ACP harness parity test completed");
+    Ok(())
+}
+
 /// Run a scenario through the NativeTuiHarness and capture results.
 ///
 /// This function is used for direct harness comparison testing.

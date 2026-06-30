@@ -1477,3 +1477,23 @@ async fn agent_session_capture_real_opencode() -> Result<()> {
     })
     .await
 }
+
+/// Session capture E2E test with the real Grok Build CLI binary (M11).
+///
+/// Spawns `grok` headless against the LlmMockServer serving Grok-shaped
+/// scenario responses. Requires `grok` on PATH and seeded credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_session_capture_real_grok() -> Result<()> {
+    assert!(
+        which::which("grok").is_ok(),
+        "grok binary must be on PATH (provided by the Nix devshell or nixpkgs)"
+    );
+    run_real_agent_session_capture(RealAgentTestConfig {
+        name: "grok",
+        scenario: "grok_all_events.yaml",
+        software: AgentSoftware::Grok,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Grok,
+    })
+    .await
+}

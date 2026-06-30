@@ -156,6 +156,109 @@ async fn test_tool_profiles_codex_mapping() {
     );
 }
 
+/// Tests Grok tool profiles map canonical scenario events to PascalCase tools.
+#[tokio::test]
+async fn test_tool_profiles_grok_mapping() {
+    let profiles = ToolProfiles::new();
+
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Read"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Shell"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Grep"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "session_title"));
+
+    let read_args = vec![("file_path", "config.json")]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                serde_yaml::Value::String(value.to_string()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
+    let read_call = profiles
+        .map_tool_call(AgentSoftware::Grok, "readFile", &read_args)
+        .expect("readFile should map to Read");
+    assert_eq!(read_call.name, "Read");
+    assert_eq!(
+        read_call.args["target_file"],
+        serde_yaml::Value::String("config.json".to_string())
+    );
+    assert!(
+        !read_call.args.contains_key("path"),
+        "Grok read_file parser rejects `path`; use native `target_file`"
+    );
+
+    let write_args = vec![("path", "test.txt"), ("content", "Hello World")]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                serde_yaml::Value::String(value.to_string()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
+    let write_call = profiles
+        .map_tool_call(AgentSoftware::Grok, "writeFile", &write_args)
+        .expect("writeFile should map to Write");
+    assert_eq!(write_call.name, "Write");
+    assert_eq!(
+        write_call.args["filePath"],
+        serde_yaml::Value::String("test.txt".to_string())
+    );
+    assert_eq!(
+        write_call.args["content"],
+        serde_yaml::Value::String("Hello World".to_string())
+    );
+    assert!(
+        !write_call.args.contains_key("path"),
+        "Grok write parser rejects `path`; use native `filePath`"
+    );
+
+    let shell_args = vec![("cmd", "cargo test"), ("description", "Run tests")]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                serde_yaml::Value::String(value.to_string()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
+    let shell_call = profiles
+        .map_tool_call(AgentSoftware::Grok, "runCmd", &shell_args)
+        .expect("runCmd should map to Shell");
+    assert_eq!(shell_call.name, "Shell");
+    assert_eq!(
+        shell_call.args["command"],
+        serde_yaml::Value::String("cargo test".to_string())
+    );
+
+    let grep_args = vec![
+        ("pattern", "fn.*str.*->.*String"),
+        ("path", "src/"),
+        ("include", "*.rs"),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        (
+            key.to_string(),
+            serde_yaml::Value::String(value.to_string()),
+        )
+    })
+    .collect::<HashMap<_, _>>();
+
+    let grep_call = profiles
+        .map_tool_call(AgentSoftware::Grok, "grep", &grep_args)
+        .expect("grep should map to Grep");
+    assert_eq!(grep_call.name, "Grep");
+    assert_eq!(
+        grep_call.args["pattern"],
+        serde_yaml::Value::String("fn.*str.*->.*String".to_string())
+    );
+}
+
 /// Tests OpenCode tool profiles map canonical args to its zod schemas.
 #[tokio::test]
 async fn test_tool_profiles_opencode_mapping() {

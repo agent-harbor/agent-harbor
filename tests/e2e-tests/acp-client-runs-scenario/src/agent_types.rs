@@ -129,7 +129,7 @@ pub enum AgentType {
     ///
     /// xAI's Grok Build agent with native ACP support via `grok agent stdio`.
     /// Prefers OpenAI-compatible API style (chat completions + responses APIs).
-    /// Requires pre-seeded `auth.json` or `XAI_API_KEY` for non-interactive use.
+    /// Requires usable pre-seeded credentials or a Grok API-key env var for non-interactive use.
     Grok,
 
     /// Mock agent for spec-compliant reference testing
@@ -515,6 +515,30 @@ impl AgentType {
             },
         }
     }
+
+    /// ACP `authenticate` method to call before creating a session.
+    ///
+    /// Agents with `requires_auth=true` still differ in how they surface
+    /// credentials. Codex reads the API key through its ACP auth method, while
+    /// Grok v0.2.73 must discover a usable cached token or API key in its own
+    /// startup state before `session/new`.
+    pub fn acp_authenticate_method_id(&self) -> Option<&'static str> {
+        match self {
+            AgentType::Codex => Some("codex-api-key"),
+            _ => None,
+        }
+    }
+
+    /// Agent-specific `session/new` extension metadata.
+    ///
+    /// Grok v0.2.73 does not accept auth-method selection through this field;
+    /// passing `_meta.auth_method_id` or related variants still leaves
+    /// `session/new` failing with `no auth method id provided` when the cached
+    /// auth state is unusable. The matrix therefore gates Grok on a separate
+    /// non-interactive credential preflight and keeps required M11 cells strict.
+    pub fn acp_new_session_meta(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Trait defining behavioral characteristics of an ACP agent
@@ -676,7 +700,7 @@ impl AgentBehavior for GrokBehavior {
 
     fn known_quirks(&self) -> Vec<&'static str> {
         vec![
-            "Requires pre-seeded auth.json or XAI_API_KEY for non-interactive ACP",
+            "Requires usable pre-seeded credentials or a Grok API-key env var for non-interactive ACP",
             "Uses both /v1/responses and /v1/chat/completions inference paths",
             "ACP flags (--no-leader, --cli-chat-proxy-base-url) must precede stdio subcommand",
         ]
@@ -1014,7 +1038,7 @@ mod tests {
         );
     }
 
-    /// Verifies only Codex requires explicit authentication.
+    /// Verifies only Codex and Grok require explicit authentication.
     #[test]
     fn test_agent_capabilities_auth_requirements() {
         // Codex and Grok require explicit authentication for non-interactive use
@@ -1043,6 +1067,26 @@ mod tests {
             !AgentType::MockAgent.capabilities().requires_auth,
             "MockAgent doesn't require auth"
         );
+    }
+
+    /// Verifies agents that require ACP authentication select the concrete
+    /// request shape their native ACP server accepts.
+    #[test]
+    fn test_acp_auth_method_ids() {
+        assert_eq!(
+            AgentType::Codex.acp_authenticate_method_id(),
+            Some("codex-api-key")
+        );
+        assert_eq!(AgentType::Grok.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::Grok.acp_new_session_meta(), None);
+        assert_eq!(AgentType::OpenCode.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::OpenCode.acp_new_session_meta(), None);
+        assert_eq!(AgentType::ClaudeCode.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::ClaudeCode.acp_new_session_meta(), None);
+        assert_eq!(AgentType::Goose.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::Goose.acp_new_session_meta(), None);
+        assert_eq!(AgentType::MockAgent.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::MockAgent.acp_new_session_meta(), None);
     }
 
     /// Verifies only agents that need explicit ACP model selection declare it.

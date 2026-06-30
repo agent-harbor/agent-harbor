@@ -382,6 +382,7 @@ url = "2.5"
 uuid = { version = "1.0", features = ["v4"] }
 
 # Binary detection
+wait-timeout = { workspace = true }
 which = "7.0"
 
 # File-locking for serialized AgentFS-daemon spawn in test_filesystem_detection

@@ -70,11 +70,6 @@ fn grok_available() -> bool {
     launcher.is_agent_available(AgentType::Grok)
 }
 
-/// Returns true when OAuth credentials exist for non-interactive Grok launches.
-fn grok_auth_available() -> bool {
-    acp_client_runs_scenario::agent_launcher::grok_credentials_available()
-}
-
 /// Skip message printed when Grok binary is unavailable.
 fn grok_skip_message() -> &'static str {
     "grok binary not available; install via nix develop or ensure `grok` is on PATH"
@@ -296,7 +291,7 @@ async fn e2e_grok_acp_handshake() -> Result<()> {
 
 /// E2E test verifying basic prompt/response flow with Grok against LLM API Proxy (M7).
 ///
-/// Requires seeded OAuth credentials (`~/.grok/auth.json` copy or `XAI_API_KEY`).
+/// Uses the test launcher's dummy xAI API key while routing Grok to LLM API Proxy.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_grok_simple_prompt_response() -> Result<()> {
     init();
@@ -315,10 +310,6 @@ async fn e2e_grok_simple_prompt_response() -> Result<()> {
         which::which("llm-api-proxy").is_ok(),
         "llm-api-proxy required; install via nix develop or comparable"
     );
-
-    if !grok_auth_available() {
-        ci_skip_tracker::skip!("Grok credentials not available (~/.grok/auth.json or XAI_API_KEY)");
-    }
 
     let temp_dir = TempDir::new()?;
 
@@ -395,7 +386,7 @@ async fn e2e_grok_simple_prompt_response() -> Result<()> {
                 .new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
-                    meta: None,
+                    meta: AgentType::Grok.acp_new_session_meta(),
                 })
                 .await?;
             let session_id = session_response.session_id.clone();

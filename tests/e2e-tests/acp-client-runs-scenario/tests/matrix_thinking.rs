@@ -225,6 +225,7 @@ async fn matrix_thinking() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Goose,
+        AgentType::Grok,
         AgentType::MockAgent,
     ];
 
@@ -390,7 +391,12 @@ mod tests {
         // Document which agents support thinking blocks
         let thinking_agents = [AgentType::ClaudeCode];
 
-        let non_thinking_agents = [AgentType::OpenCode, AgentType::Codex, AgentType::Goose];
+        let non_thinking_agents = [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::Goose,
+            AgentType::Grok,
+        ];
 
         // Verify thinking-capable agents
         for agent in &thinking_agents {
@@ -441,6 +447,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ];
 
@@ -449,11 +456,12 @@ mod tests {
         assert!(all_agents.contains(&AgentType::Codex));
         assert!(all_agents.contains(&AgentType::ClaudeCode));
         assert!(all_agents.contains(&AgentType::Goose));
+        assert!(all_agents.contains(&AgentType::Grok));
         assert!(all_agents.contains(&AgentType::MockAgent));
-        assert_eq!(all_agents.len(), 5, "Should define 5 agent types");
+        assert_eq!(all_agents.len(), 6, "Should define 6 agent types");
 
         let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
-        assert_eq!(testable_agents.len(), 5, "All 5 agents should be testable");
+        assert_eq!(testable_agents.len(), 6, "All 6 agents should be testable");
 
         // Verify MockAgent supports thinking
         assert!(
@@ -471,6 +479,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ];
 

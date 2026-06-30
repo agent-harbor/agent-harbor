@@ -10,8 +10,8 @@
 //! # Matrix Coverage
 //!
 //! This module's tests replace these individual agent tests:
-//! - `e2e_codex_tool_call` → `matrix_tool_call_read[Codex]`
-//! - `e2e_claude_code_tool_call` → `matrix_tool_call_read[ClaudeCode]`
+//! - `e2e_codex_tool_call` → `matrix_tool_read_file[Codex]`
+//! - `e2e_claude_code_tool_call` → `matrix_tool_read_file[ClaudeCode]`
 //! - `e2e_goose_tool_call` → Skipped (proxy tool call handling for Goose is incomplete)
 //!
 //! Note: The old tests referenced a non-existent `tool_call.yaml` scenario.
@@ -47,7 +47,10 @@
 
 use acp_client_runs_scenario::{
     agent_types::AgentType,
-    matrix_runner::{ensure_matrix_results_all_passed, run_matrix_test},
+    matrix_runner::{
+        ensure_matrix_results_all_passed, ensure_matrix_results_all_passed_requiring_agents,
+        run_matrix_test,
+    },
     test_template::run_agent_scenario_test,
 };
 use anyhow::Result;
@@ -117,8 +120,8 @@ fn scenarios_dir() -> PathBuf {
 /// # Coverage Mapping
 ///
 /// This test replaces the old individual agent tests:
-/// - `e2e_codex_tool_call` → `matrix_tool_call_read[Codex]`
-/// - `e2e_claude_code_tool_call` → `matrix_tool_call_read[ClaudeCode]`
+/// - `e2e_codex_tool_call` → `matrix_tool_read_file[Codex]`
+/// - `e2e_claude_code_tool_call` → `matrix_tool_read_file[ClaudeCode]`
 /// - `e2e_goose_tool_call` → Skipped (proxy tool call handling incomplete)
 ///
 /// Note: The old tests referenced `tool_call.yaml` which didn't exist.
@@ -137,9 +140,9 @@ fn scenarios_dir() -> PathBuf {
 /// 2. Every configured agent passed
 /// 3. Individual agent failures are reported clearly
 #[tokio::test(flavor = "multi_thread")]
-async fn matrix_tool_call_read() -> Result<()> {
+async fn matrix_tool_read_file() -> Result<()> {
     init_logging();
-    info!("Test: matrix_tool_call_read");
+    info!("Test: matrix_tool_read_file");
     // Get scenario file for file read tool calls
     let scenario_file = scenarios_dir().join("e2e").join("tool_read_file.yaml");
     assert!(
@@ -154,7 +157,12 @@ async fn matrix_tool_call_read() -> Result<()> {
     // Goose tool calls is incomplete and causes hangs. This matches the behavior of
     // the old e2e_goose_tool_call test which was effectively skipped because
     // tool_call.yaml didn't exist.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -215,7 +223,7 @@ async fn matrix_tool_call_read() -> Result<()> {
         }
     }
 
-    ensure_matrix_results_all_passed(&results, &agents)?;
+    ensure_matrix_results_all_passed_requiring_agents(&results, &agents, &[AgentType::Grok])?;
 
     info!("Matrix test completed successfully!");
     Ok(())
@@ -259,7 +267,12 @@ async fn matrix_tool_call_write() -> Result<()> {
     // Goose tool calls is incomplete and causes hangs. This matches the behavior of
     // the old e2e_goose_tool_call test which was effectively skipped because
     // tool_call.yaml didn't exist.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -352,7 +365,12 @@ async fn matrix_tool_call_terminal() -> Result<()> {
     // Goose tool calls is incomplete and causes hangs. This matches the behavior of
     // the old e2e_goose_tool_call test which was effectively skipped because
     // tool_call.yaml didn't exist.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -468,7 +486,12 @@ mod tests {
         // Goose tool calls is incomplete and causes hangs. This matches the behavior of
         // the old e2e_goose_tool_call test which was effectively skipped because
         // tool_call.yaml didn't exist.
-        let agents = [AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+        let agents = [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::ClaudeCode,
+            AgentType::Grok,
+        ];
 
         // Verify we're testing the tool-call-compatible agent types
         // (MockAgent is excluded as it's for infrastructure testing only)
@@ -476,7 +499,8 @@ mod tests {
         assert!(agents.contains(&AgentType::OpenCode));
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
-        assert_eq!(agents.len(), 3, "Should test 3 agent types for tool calls");
+        assert!(agents.contains(&AgentType::Grok));
+        assert_eq!(agents.len(), 4, "Should test 4 agent types for tool calls");
     }
 
     /// Documents coverage mapping: old individual tests to new matrix tests.
@@ -485,10 +509,10 @@ mod tests {
         // This test documents the equivalence mapping:
         // Old individual tests → New matrix tests
         let coverage_map = [
-            ("e2e_codex_tool_call", "matrix_tool_call_read[Codex]"),
+            ("e2e_codex_tool_call", "matrix_tool_read_file[Codex]"),
             (
                 "e2e_claude_code_tool_call",
-                "matrix_tool_call_read[ClaudeCode]",
+                "matrix_tool_read_file[ClaudeCode]",
             ),
             (
                 "e2e_goose_tool_call",

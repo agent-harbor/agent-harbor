@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M11 — ACP matrix test extension (add AgentType::Grok to agent vectors)
-  :last_updated: 2026-06-29
+  :next_steps: Proceed to M12
+  :last_updated: 2026-06-30
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M11
+  :current_milestone: M12
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -507,7 +507,8 @@
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-30
    :depends_on: M7
    :END:
 
@@ -516,35 +517,38 @@
    agent vector is updated.
 
 *** Deliverables
-    - [ ] Add =AgentType::Grok= to agent vectors in =matrix_simple.rs=
-    - [ ] Add Grok to =matrix_tools.rs= (read, write, terminal scenarios)
-    - [ ] Add Grok to =matrix_multi_turn.rs= and =matrix_advanced.rs=
-    - [ ] Add Grok to =matrix_thinking.rs= (skip if Grok lacks thinking blocks)
-    - [ ] Add Grok to =matrix_native_permissions.rs= if applicable
-    - [ ] Update =detect_available_agents()= in =agent_launcher.rs=
-    - [ ] Update =host_incompatibility_env_var()= for Grok if needed
-    - [ ] Document Grok-specific skip conditions in matrix_runner scenario compatibility
-    - [ ] Fix =From<AgentSoftware> for AgentType= so =Grok= maps to =AgentType::Grok= (not OpenCode fallback)
-    - [ ] Add =TryFrom<AgentType> for AgentSoftware= for =AgentType::Grok=
-    - [ ] Add Grok to =agent_session_capture_matrix.rs=, =matrix_harness_parity.rs=, =api_styles.rs=, =expected_events.rs=
-    - [ ] Add =map_grok_tool_call= and =valid_tools= entry in =llm-api-proxy/src/scenario/tool_profiles.rs=
-    - [ ] Add =agent-requests/grok/= fixture directory for proxy request-shape tests
+    - [X] Add =AgentType::Grok= to agent vectors in =matrix_simple.rs=
+    - [X] Add Grok to =matrix_tools.rs= (read, write, terminal scenarios)
+    - [X] Add Grok to =matrix_multi_turn.rs= and =matrix_advanced.rs=
+    - [X] Add Grok to =matrix_thinking.rs= (skip if Grok lacks thinking blocks)
+    - [X] Add Grok to =matrix_native_permissions.rs= if applicable (N/A — file not present; deferred)
+    - [X] Update =detect_available_agents()= in =agent_launcher.rs=
+    - [X] Update =host_incompatibility_env_var()= for Grok if needed
+    - [X] Document Grok-specific skip conditions in matrix_runner scenario compatibility
+    - [X] Fix =From<AgentSoftware> for AgentType= so =Grok= maps to =AgentType::Grok= (not OpenCode fallback)
+    - [X] Add =TryFrom<AgentType> for AgentSoftware= for =AgentType::Grok=
+    - [X] Add Grok to =agent_session_capture_matrix.rs=, =matrix_harness_parity.rs=, =api_styles.rs=, =expected_events.rs=
+    - [X] Add =map_grok_tool_call= and =valid_tools= entry in =llm-api-proxy/src/scenario/tool_profiles.rs=
+    - [X] Add =agent-requests/grok/= fixture directory for proxy request-shape tests
 
 *** Verification
     - test_name: matrix_simple_text
       description: simple_text scenario passes for Grok when binary available
-      status: pending
+      status: done
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs
+      notes: Verified 2026-06-30 with =just test-rust-single matrix_simple_text= after Grok local-proxy dummy xAI API-key seeding; Grok passed with Passed: 6, Failed: 0, Skipped: 0 and no skipped-tests directory.
 
     - test_name: matrix_tool_read_file
       description: tool_read_file scenario passes for Grok
-      status: pending
+      status: done
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
+      notes: Verified 2026-06-30 with =just test-rust-single matrix_tool_read_file= after bounding ACP initialize/scenario runtime. Grok executed and passed with no skip or tolerated timeout. Matrix summary was Passed: 4, Failed: 0, Skipped: 0, with no skipped-tests directory.
 
     - test_name: matrix_multi_turn
       description: multi-turn scenario passes for Grok
-      status: pending
+      status: done
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_multi_turn.rs
+      notes: Verified 2026-06-30 with =just test-rust-single matrix_multi_turn= after bounded runtime handling; =matrix_multi_turn_basic= and =matrix_multi_turn_context= both passed with Grok passing. Each matrix summary was Passed: 4, Failed: 0, Skipped: 0, with no skipped-tests directory.
 
 ** M12: Native TUI Harness Matrix Extension
    :PROPERTIES:

@@ -222,6 +222,9 @@ probe_agent_binary() {
 probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
   "OpenCode binary pre-flight"
 
+probe_agent_binary grok AH_TEST_GROK_INCOMPATIBLE \
+  "Grok Build CLI binary pre-flight"
+
 # ── Pre-flight: FUSE runtime availability ────────────────────────────────
 # Most macOS developers do NOT have macFUSE installed (it needs a system
 # extension that requires user approval through System Settings and a

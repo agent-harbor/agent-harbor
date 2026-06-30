@@ -172,6 +172,13 @@ impl ToolProfiles {
                 return Some(call);
             }
         }
+        if agent == AgentSoftware::Grok {
+            if let Some(call) =
+                self.map_grok_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
 
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
@@ -845,6 +852,136 @@ impl ToolProfiles {
                 Some(super::ToolCall {
                     id,
                     name: "bash".to_string(),
+                    args,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Map scenario tool events to Grok Build CLI native tool names.
+    ///
+    /// Grok v0.2.x advertises PascalCase tools (`Read`, `Write`, `Edit`, `Shell`,
+    /// `Glob`, …) with native argument keys (`target_file`, `filePath`,
+    /// `command`, `glob_pattern`, …).
+    /// See specs/Public/3rd-Party-Agents/Grok-Build.md §Session File Format.
+    fn map_grok_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "Read".to_string(),
+                    args: HashMap::from([(
+                        "target_file".to_string(),
+                        serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                    )]),
+                })
+            }
+            "writeFile" | "write_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "Write".to_string(),
+                    args: HashMap::from([
+                        (
+                            "filePath".to_string(),
+                            serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                        ),
+                        (
+                            "content".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let mut args = HashMap::from([
+                    (
+                        "path".to_string(),
+                        serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                    ),
+                    (
+                        "old_string".to_string(),
+                        serde_yaml::Value::String(old_string.to_string()),
+                    ),
+                    (
+                        "new_string".to_string(),
+                        serde_yaml::Value::String(new_string.to_string()),
+                    ),
+                ]);
+                if let Some(replace_all) = scenario_args.get("replace_all") {
+                    args.insert("replace_all".to_string(), replace_all.clone());
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "Edit".to_string(),
+                    args,
+                })
+            }
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let description = Self::first_string_arg(scenario_args, &["description"])
+                    .unwrap_or("Run command");
+                Some(super::ToolCall {
+                    id,
+                    name: "Shell".to_string(),
+                    args: HashMap::from([
+                        (
+                            "command".to_string(),
+                            serde_yaml::Value::String(command.to_string()),
+                        ),
+                        (
+                            "description".to_string(),
+                            serde_yaml::Value::String(description.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "listDir" | "glob" => {
+                let pattern = Self::first_string_arg(scenario_args, &["pattern", "glob_pattern"])
+                    .unwrap_or("**/*");
+                Some(super::ToolCall {
+                    id,
+                    name: "Glob".to_string(),
+                    args: HashMap::from([(
+                        "glob_pattern".to_string(),
+                        serde_yaml::Value::String(pattern.to_string()),
+                    )]),
+                })
+            }
+            "grep" => {
+                let pattern = Self::first_string_arg(scenario_args, &["pattern"])?;
+                let mut args = HashMap::from([(
+                    "pattern".to_string(),
+                    serde_yaml::Value::String(pattern.to_string()),
+                )]);
+                if let Some(path) = Self::first_string_arg(scenario_args, &["path"]) {
+                    args.insert(
+                        "path".to_string(),
+                        serde_yaml::Value::String(path.to_string()),
+                    );
+                }
+                if let Some(include) = Self::first_string_arg(scenario_args, &["include"]) {
+                    args.insert(
+                        "include".to_string(),
+                        serde_yaml::Value::String(include.to_string()),
+                    );
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "Grep".to_string(),
                     args,
                 })
             }
@@ -1644,11 +1781,29 @@ if not path.exists():
     fn initialize_other_agents(&mut self) {
         self.initialize_gemini_tools();
         self.initialize_goose_tools();
+        self.initialize_grok_tools();
         self.initialize_copilot_tools();
         self.initialize_cursor_cli_tools();
         self.initialize_amp_tools();
         self.initialize_qwen_tools();
         self.initialize_opencode_tools();
+    }
+
+    /// Initialize Grok Build CLI tool mappings.
+    ///
+    /// Grok v0.2.x uses PascalCase tool names with OpenAI-compatible function
+    /// calling over `/v1/chat/completions` and `/v1/responses`.
+    fn initialize_grok_tools(&mut self) {
+        let mut grok_tools = std::collections::HashSet::new();
+        grok_tools.insert("Read".to_string());
+        grok_tools.insert("Write".to_string());
+        grok_tools.insert("Edit".to_string());
+        grok_tools.insert("Shell".to_string());
+        grok_tools.insert("Glob".to_string());
+        grok_tools.insert("Grep".to_string());
+        grok_tools.insert("session_title".to_string());
+
+        self.valid_tools.insert(AgentSoftware::Grok, grok_tools);
     }
 
     /// Initialize Gemini tool mappings.

@@ -1392,6 +1392,7 @@ struct AggregatedResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UtilityRequestKind {
     Title,
+    SessionTitleTool,
     Summary,
     ContinuationPrompt,
     Classification,
@@ -2665,6 +2666,13 @@ impl ScenarioSession {
         &self,
         request: &ProxyRequest,
     ) -> Option<UtilityRequestKind> {
+        if self.agent_type == tool_profiles::AgentSoftware::Grok
+            && request.client_format == crate::converters::ApiFormat::OpenAIResponses
+            && Self::is_grok_session_title_request(&request.payload)
+        {
+            return Some(UtilityRequestKind::SessionTitleTool);
+        }
+
         if Self::request_declares_tools(&request.payload) {
             return None;
         }
@@ -2683,6 +2691,26 @@ impl ScenarioSession {
         }
 
         Self::classify_background_history_utility(&messages)
+    }
+
+    fn is_grok_session_title_request(payload: &JsonValue) -> bool {
+        let Some(tool_choice) = payload.get("tool_choice").and_then(|value| value.as_object())
+        else {
+            return false;
+        };
+
+        if tool_choice.get("type").and_then(|value| value.as_str()) != Some("function")
+            || tool_choice.get("name").and_then(|value| value.as_str()) != Some("session_title")
+        {
+            return false;
+        }
+
+        payload.get("tools").and_then(|value| value.as_array()).is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.get("type").and_then(|value| value.as_str()) == Some("function")
+                    && tool.get("name").and_then(|value| value.as_str()) == Some("session_title")
+            })
+        })
     }
 
     fn request_declares_tools(payload: &JsonValue) -> bool {
@@ -2933,13 +2961,25 @@ impl ScenarioSession {
         client_format: crate::converters::ApiFormat,
         streaming: bool,
     ) -> Result<ProxyResponse> {
+        if kind == UtilityRequestKind::SessionTitleTool {
+            return self.generate_synthetic_tool_response(
+                "session_title",
+                HashMap::from([(
+                    "session_title".to_string(),
+                    serde_yaml::Value::String("Test session".to_string()),
+                )]),
+                client_format,
+                streaming,
+            );
+        }
+
         let text = match kind {
             UtilityRequestKind::Title
                 if client_format == crate::converters::ApiFormat::Anthropic =>
             {
                 r#"{"title":"Test session"}"#
             }
-            UtilityRequestKind::Title => "Test session",
+            UtilityRequestKind::Title | UtilityRequestKind::SessionTitleTool => "Test session",
             UtilityRequestKind::Summary => "Summary generated.",
             UtilityRequestKind::ContinuationPrompt => "Continue the conversation.",
             UtilityRequestKind::Classification => "none",
@@ -3167,6 +3207,29 @@ impl ScenarioSession {
         let aggregate = AggregatedResponse {
             assistant_text: text.to_string(),
             tool_calls: Vec::new(),
+            thinking_steps: Vec::new(),
+        };
+        if streaming {
+            self.generate_streaming_response(aggregate, client_format)
+        } else {
+            self.generate_api_response(aggregate, client_format)
+        }
+    }
+
+    fn generate_synthetic_tool_response(
+        &self,
+        tool_name: &str,
+        args: HashMap<String, serde_yaml::Value>,
+        client_format: crate::converters::ApiFormat,
+        streaming: bool,
+    ) -> Result<ProxyResponse> {
+        let aggregate = AggregatedResponse {
+            assistant_text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+                name: tool_name.to_string(),
+                args,
+            }],
             thinking_steps: Vec::new(),
         };
         if streaming {
@@ -3960,9 +4023,11 @@ impl ScenarioSession {
                     "type": "response.created",
                     "response": {
                         "id": &response_id,
+                        "object": "response",
                         "created_at": chrono::Utc::now().timestamp(),
                         "model": "gpt-4o",
-                        "status": "in_progress"
+                        "status": "in_progress",
+                        "output": []
                     }
                 });
                 sse_events.push(format!(
@@ -4213,6 +4278,7 @@ impl ScenarioSession {
                     "type": "response.completed",
                     "response": {
                         "id": &response_id,
+                        "object": "response",
                         "status": "completed",
                         "output": completed_output_items,
                         "usage": {
@@ -4514,6 +4580,52 @@ timeline:
             }),
             headers: std::collections::HashMap::new(),
             request_id: "test-openai-responses-user".to_string(),
+            streaming,
+        }
+    }
+
+    fn grok_session_title_responses_request(user_query: &str, streaming: bool) -> ProxyRequest {
+        ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "grok-build",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "system",
+                        "content": "You are tasked with generating the session title. Just generate the session_title and nothing else"
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": format!("<user_query>\n{user_query}\n</user_query>")
+                    }
+                ],
+                "tool_choice": {
+                    "type": "function",
+                    "name": "session_title"
+                },
+                "tools": [{
+                    "type": "function",
+                    "name": "session_title",
+                    "description": "Generate the session_title which we use for the user_message",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "session_title": {
+                                "type": "string",
+                                "description": "Final session title, just 5-10 word descriptive title for the session."
+                            }
+                        },
+                        "required": ["session_title"]
+                    }
+                }],
+                "stream": streaming
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-grok-session-title-responses".to_string(),
             streaming,
         }
     }
@@ -5810,6 +5922,18 @@ timeline:
             "Responses clients require created_at on response.created"
         );
         assert_eq!(
+            created_response.get("object").and_then(|value| value.as_str()),
+            Some("response"),
+            "Grok and other Responses clients require object on response.created"
+        );
+        assert!(
+            created_response
+                .get("output")
+                .and_then(|value| value.as_array())
+                .is_some_and(|output| output.is_empty()),
+            "Grok requires output: [] on response.created"
+        );
+        assert_eq!(
             created_response.get("model").and_then(|value| value.as_str()),
             Some("gpt-4o")
         );
@@ -6824,6 +6948,102 @@ timeline:
             second.payload["choices"][0]["message"]["content"],
             "I will add TypeScript types."
         );
+    }
+
+    #[tokio::test]
+    async fn grok_session_title_responses_request_returns_tool_call_without_advancing_playback() {
+        let mut log = TestLog::new(
+            "grok_session_title_responses_request_returns_tool_call_without_advancing_playback",
+        );
+        let scenario = parse_scenario(
+            r#"
+name: grok_session_title_utility
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Reply with exactly: matcher-ok. Do not use any tools."
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "matcher-ok"
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Grok,
+            None,
+        );
+
+        let title_response = session
+            .process_request(
+                &grok_session_title_responses_request(
+                    "Reply with exactly: matcher-ok. Do not use any tools.",
+                    true,
+                ),
+                &scenario,
+            )
+            .await
+            .expect("Grok session-title utility should receive synthetic tool call");
+
+        let sse = title_response.sse_data.expect("title response should stream SSE");
+        let _ = writeln!(log.file, "title_sse={sse}");
+        let events = collect_openai_responses_sse_events(&sse);
+        let created = events
+            .iter()
+            .find(|event| {
+                event.get("type").and_then(|value| value.as_str()) == Some("response.created")
+            })
+            .expect("title response should start with response.created");
+        assert!(
+            created["response"]["output"].as_array().is_some_and(|output| output.is_empty()),
+            "Grok requires response.created.response.output to be present as []"
+        );
+
+        let done = events
+            .iter()
+            .find(|event| {
+                event.get("type").and_then(|value| value.as_str())
+                    == Some("response.output_item.done")
+                    && event["item"]["name"].as_str() == Some("session_title")
+            })
+            .expect("title response should complete a session_title function call");
+        let args: serde_json::Value = serde_json::from_str(
+            done["item"]["arguments"]
+                .as_str()
+                .expect("session_title call should include JSON arguments"),
+        )
+        .expect("session_title arguments should parse as JSON");
+        assert_eq!(args["session_title"], "Test session");
+        assert_eq!(
+            session.current_event_index, 0,
+            "session-title request must not consume the first scenario event"
+        );
+        assert_eq!(
+            session.requests_served, 0,
+            "session-title request should not count toward loop detection"
+        );
+        assert!(
+            !session.scenario_started,
+            "session-title request should not start scenario playback"
+        );
+
+        let prompt_response = session
+            .process_request(
+                &openai_chat_user_request(
+                    "Reply with exactly: matcher-ok. Do not use any tools.",
+                    false,
+                ),
+                &scenario,
+            )
+            .await
+            .expect("real prompt should still receive scripted response");
+        assert_eq!(
+            prompt_response.payload["choices"][0]["message"]["content"],
+            "matcher-ok"
+        );
+        assert_eq!(session.current_event_index, 2);
+        assert_eq!(session.requests_served, 1);
     }
 
     #[test]

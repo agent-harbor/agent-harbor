@@ -22,10 +22,17 @@ yolo = true
 [hints]
 project_picker_disabled = true
 "#;
+
+pub const GROK_PROXY_DUMMY_API_KEY: &str = "agent-harbor-local-proxy-grok-dummy-key";
+
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, info};
+use wait_timeout::ChildExt;
 
 /// Agent launcher that handles agent detection and spawning
 pub struct AgentLauncher {
@@ -481,8 +488,10 @@ impl AgentLauncher {
     /// - `--cli-chat-proxy-base-url`: Same override on the `grok agent` parent command
     /// - `GROK_HOME`: Isolated config/auth/session directory under the per-test working dir
     ///
-    /// OAuth session tokens are copied from `~/.grok/auth.json` when present so ACP
-    /// `initialize` can default to `cached_token` without interactive login.
+    /// Local proxy launches intentionally do not copy the user's real
+    /// `~/.grok/auth.json`. They seed non-empty dummy xAI API-key env vars so
+    /// Grok selects API-key auth non-interactively while all LLM traffic is
+    /// routed to the local `llm-api-proxy`.
     async fn spawn_grok_agent(&self, proxy_port: u16, session_id: &str) -> Result<AgentHandle> {
         let proxy_base_url = format!("http://localhost:{}/v1", proxy_port);
 
@@ -506,28 +515,6 @@ impl AgentLauncher {
             })?;
         }
 
-        if let Some(system_home) = ah_core::resolve_real_user_home() {
-            let auth_src = system_home.join(".grok/auth.json");
-            let auth_dst = grok_home.join("auth.json");
-            if auth_src.exists() && !auth_dst.exists() {
-                std::fs::copy(&auth_src, &auth_dst).with_context(|| {
-                    format!(
-                        "copying Grok auth.json from {} to {}",
-                        auth_src.display(),
-                        auth_dst.display()
-                    )
-                })?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&auth_dst, std::fs::Permissions::from_mode(0o600))
-                        .with_context(|| {
-                            format!("setting permissions on {}", auth_dst.display())
-                        })?;
-                }
-            }
-        }
-
         let mut cmd = Command::new(self.resolve_agent_binary(AgentType::Grok)?);
 
         // `grok agent` flags must precede the `stdio` subcommand.
@@ -536,12 +523,15 @@ impl AgentLauncher {
             .arg("--always-approve")
             .arg("--cli-chat-proxy-base-url")
             .arg(&proxy_base_url)
+            .arg("--xai-api-base-url")
+            .arg(&proxy_base_url)
             .arg("stdio")
             .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
             .env("GROK_HOME", &grok_home)
             .env("HOME", &self.working_dir)
             .env("USERPROFILE", &self.working_dir)
             .current_dir(&self.working_dir);
+        set_grok_local_proxy_auth_env(&mut cmd);
 
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -857,12 +847,15 @@ impl AgentLauncher {
             .arg("--always-approve")
             .arg("--cli-chat-proxy-base-url")
             .arg(&proxy_base_url)
+            .arg("--xai-api-base-url")
+            .arg(&proxy_base_url)
             .arg("stdio")
             .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
             .env("GROK_HOME", &prepared.grok_home)
             .env("HOME", &self.working_dir)
             .env("USERPROFILE", &self.working_dir)
             .current_dir(&self.working_dir);
+        set_grok_local_proxy_auth_env(&mut cmd);
 
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -890,28 +883,6 @@ impl AgentLauncher {
                     config_path.display()
                 )
             })?;
-        }
-
-        if let Some(system_home) = ah_core::resolve_real_user_home() {
-            let auth_src = system_home.join(".grok/auth.json");
-            let auth_dst = grok_home.join("auth.json");
-            if auth_src.exists() && !auth_dst.exists() {
-                std::fs::copy(&auth_src, &auth_dst).with_context(|| {
-                    format!(
-                        "copying Grok auth.json from {} to {}",
-                        auth_src.display(),
-                        auth_dst.display()
-                    )
-                })?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&auth_dst, std::fs::Permissions::from_mode(0o600))
-                        .with_context(|| {
-                            format!("setting permissions on {}", auth_dst.display())
-                        })?;
-                }
-            }
         }
 
         let session_dir = grok_home
@@ -1042,23 +1013,97 @@ fn url_encode_absolute_path(path: &Path) -> String {
 /// claude-agent-acp 0.26.0+'s prompt loop to return.
 const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 119);
 
-/// Returns true when OAuth credentials exist for non-interactive Grok ACP launches.
+static GROK_CREDENTIALS_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+/// Returns true when usable credentials exist for non-interactive Grok ACP launches.
 ///
-/// Grok matrix cells require either `XAI_API_KEY` or a readable `auth.json`
-/// under `GROK_HOME` / `~/.grok/`. The launcher copies `auth.json` into the
-/// synthetic `GROK_HOME` before spawn; without a source credential the ACP
-/// session cannot proceed past `initialize`.
+/// A stale `~/.grok/auth.json` is not enough: Grok 0.2.73 can parse that file
+/// while still advertising no usable ACP auth method, leaving `session/new` to
+/// fail with `no auth method id provided`. Treat API-key env vars as explicit
+/// user-provided credentials, and otherwise ask the Grok CLI whether the cached
+/// login is authenticated before matrix cells attempt a live Grok run.
 pub fn grok_credentials_available() -> bool {
-    if std::env::var_os("XAI_API_KEY").is_some_and(|v| !v.is_empty()) {
+    *GROK_CREDENTIALS_AVAILABLE.get_or_init(grok_credentials_available_uncached)
+}
+
+fn grok_credentials_available_uncached() -> bool {
+    if has_nonempty_env_var(["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"]) {
         return true;
     }
 
+    let Some(grok_binary) = AgentType::Grok.resolve_binary() else {
+        return false;
+    };
+
+    if !grok_auth_json_present() {
+        return false;
+    }
+
+    grok_models_reports_authenticated(&grok_binary)
+}
+
+fn has_nonempty_env_var<const N: usize>(names: [&str; N]) -> bool {
+    names.iter().any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
+
+pub fn grok_local_proxy_auth_env() -> [(&'static str, &'static str); 2] {
+    [
+        ("XAI_API_KEY", GROK_PROXY_DUMMY_API_KEY),
+        ("GROK_CODE_XAI_API_KEY", GROK_PROXY_DUMMY_API_KEY),
+    ]
+}
+
+fn set_grok_local_proxy_auth_env(cmd: &mut Command) {
+    for (key, value) in grok_local_proxy_auth_env() {
+        cmd.env(key, value);
+    }
+}
+
+fn grok_auth_json_present() -> bool {
     let auth_path = std::env::var_os("GROK_HOME")
         .map(PathBuf::from)
         .or_else(|| ah_core::resolve_real_user_home().map(|home| home.join(".grok")))
         .map(|home| home.join("auth.json"));
 
     auth_path.is_some_and(|path| path.is_file())
+}
+
+fn grok_models_reports_authenticated(grok_binary: &Path) -> bool {
+    let Ok(mut child) = StdCommand::new(grok_binary)
+        .arg("models")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let status = match child.wait_timeout(Duration::from_secs(10)) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        Err(_) => return false,
+    };
+
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut output);
+    }
+
+    status.success() && grok_models_output_is_authenticated(&output)
+}
+
+fn grok_models_output_is_authenticated(output: &str) -> bool {
+    let normalized = output.to_ascii_lowercase();
+    !normalized.contains("not authenticated")
+        && !normalized.contains("authentication required")
+        && normalized.contains("available models:")
 }
 
 /// Map an agent type to the runner-script env var that signals that the
@@ -1072,7 +1117,18 @@ pub fn grok_credentials_available() -> bool {
 pub fn host_incompatibility_env_var(agent_type: AgentType) -> Option<&'static str> {
     match agent_type {
         AgentType::OpenCode => Some("AH_TEST_OPENCODE_INCOMPATIBLE"),
+        AgentType::Grok => Some("AH_TEST_GROK_INCOMPATIBLE"),
         _ => None,
+    }
+}
+
+/// Env vars that explain a tracked matrix skip for an agent (host probe or
+/// credential gate). Checked by [`crate::matrix_runner::ensure_matrix_results_all_passed`].
+pub fn matrix_tracked_skip_env_vars(agent_type: AgentType) -> &'static [&'static str] {
+    match agent_type {
+        AgentType::OpenCode => &["AH_TEST_OPENCODE_INCOMPATIBLE"],
+        AgentType::Grok => &["AH_TEST_GROK_INCOMPATIBLE"],
+        _ => &[],
     }
 }
 
@@ -1188,6 +1244,43 @@ mod tests {
             let _available = launcher.is_agent_available(agent_type);
             // Don't assert - just verify the check doesn't panic
         }
+    }
+
+    #[test]
+    fn test_grok_models_output_rejects_unauthenticated_cache() {
+        let output =
+            "You are not authenticated.\n\nDefault model: grok-build\n\nAvailable models:\n";
+
+        assert!(
+            !grok_models_output_is_authenticated(output),
+            "a stale Grok auth cache must not count as usable credentials"
+        );
+    }
+
+    #[test]
+    fn test_grok_models_output_accepts_authenticated_model_listing() {
+        let output = "Default model: grok-build\n\nAvailable models:\n- grok-build\n";
+
+        assert!(
+            grok_models_output_is_authenticated(output),
+            "an authenticated Grok model listing should allow live Grok matrix cells"
+        );
+    }
+
+    #[test]
+    fn test_grok_local_proxy_auth_env_uses_dummy_keys_only() {
+        assert_eq!(
+            grok_local_proxy_auth_env(),
+            [
+                ("XAI_API_KEY", GROK_PROXY_DUMMY_API_KEY),
+                ("GROK_CODE_XAI_API_KEY", GROK_PROXY_DUMMY_API_KEY),
+            ]
+        );
+        assert!(!GROK_PROXY_DUMMY_API_KEY.is_empty());
+        assert!(
+            !GROK_PROXY_DUMMY_API_KEY.starts_with("xai-"),
+            "local proxy tests must not look like they require a real xAI key"
+        );
     }
 
     /// Verifies the repo-owned MockAgent binary is treated as available even
