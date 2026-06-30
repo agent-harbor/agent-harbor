@@ -140,6 +140,7 @@ impl AgentLauncher {
             AgentType::Goose,
             AgentType::Grok,
             AgentType::MockAgent,
+            AgentType::AntiGravity,
         ] {
             if self.is_agent_available(agent_type) {
                 debug!("Detected available agent: {:?}", agent_type);
@@ -216,6 +217,7 @@ impl AgentLauncher {
                 "Cursor is only driven through its native TUI in this harness (RA-Cursor), \
                  not the ACP launcher"
             ),
+            AgentType::AntiGravity => self.spawn_antigravity_agent(proxy_port, session_id).await,
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -655,6 +657,11 @@ impl AgentLauncher {
             AgentType::Cursor => {
                 anyhow::bail!("Cursor is native-TUI only in this harness; no ACP resume")
             }
+            AgentType::AntiGravity => {
+                anyhow::bail!(
+                    "AntiGravity resume mode is not yet implemented in test launcher (M10)"
+                )
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")
             }
@@ -865,7 +872,6 @@ impl AgentLauncher {
         // Spawn the agent
         AgentHandle::spawn(cmd, config_path).await
     }
-
     /// Spawn Grok Build CLI in ACP resume mode.
     ///
     /// Grok resumes by UUID and discovers the session under
@@ -1057,6 +1063,53 @@ fn url_encode_absolute_path(path: &Path) -> String {
             other => format!("%{other:02X}"),
         })
         .collect()
+}
+
+impl AgentLauncher {
+    /// Spawn AntiGravity agent with configuration
+    async fn spawn_antigravity_agent(
+        &self,
+        proxy_port: u16,
+        session_id: &str,
+    ) -> Result<AgentHandle> {
+        let base_url = format!("http://localhost:{}/v1", proxy_port);
+        let api_key = format!("test-session-{}", session_id);
+
+        debug!(
+            "Spawning AntiGravity with AGY_API_BASE_URL={}, AGY_API_KEY={}",
+            base_url, api_key
+        );
+
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::AntiGravity)?);
+
+        for arg in AgentType::AntiGravity.acp_args() {
+            cmd.arg(arg);
+        }
+
+        let agy_home = self.working_dir.join(".antigravity");
+        std::fs::create_dir_all(&agy_home)
+            .with_context(|| format!("creating ANTIGRAVITY_HOME at {}", agy_home.display()))?;
+
+        // Write minimal config.toml to avoid prompts or non-automated behavior
+        let config_file_path = agy_home.join("config.toml");
+        std::fs::write(
+            &config_file_path,
+            "[ui]\npermission_mode = \"always-approve\"\n",
+        )?;
+
+        cmd.env("AGY_API_BASE_URL", &base_url)
+            .env("AGY_API_KEY", &api_key)
+            .env("ANTIGRAVITY_HOME", &agy_home)
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
+            .current_dir(&self.working_dir);
+
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let placeholder_config = self.working_dir.join(format!("antigravity-{}.env", session_id));
+
+        AgentHandle::spawn(cmd, placeholder_config).await
+    }
 }
 
 /// Minimum claude CLI version that emits the
@@ -1335,6 +1388,7 @@ mod tests {
             AgentType::Goose,
             AgentType::Grok,
             AgentType::MockAgent,
+            AgentType::AntiGravity,
         ] {
             let _available = launcher.is_agent_available(agent_type);
             // Don't assert - just verify the check doesn't panic

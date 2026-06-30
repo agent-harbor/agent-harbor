@@ -1841,6 +1841,23 @@ impl NativeTuiHarness {
                      (build_agent_command_string), not the bare structured builder"
                 );
             }
+            AgentType::AntiGravity => {
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let agy_home = self.working_dir.join(".antigravity");
+                fs::create_dir_all(&agy_home)
+                    .context("Failed to create ANTIGRAVITY_HOME directory")?;
+                let config_file_path = agy_home.join("config.toml");
+                fs::write(
+                    &config_file_path,
+                    "[ui]\npermission_mode = \"always-approve\"\n",
+                )
+                .context("Failed to write config.toml")?;
+                cmd.env("AGY_API_BASE_URL", &base_url);
+                cmd.env("AGY_API_KEY", "test-session");
+                cmd.env("ANTIGRAVITY_HOME", &agy_home);
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -2446,6 +2463,19 @@ impl NativeTuiHarness {
                     ah = esc(ah_bin.to_string_lossy().into_owned()),
                 ))
             }
+            AgentType::AntiGravity => {
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let agy_home = self.working_dir.join(".antigravity");
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                Ok(format!(
+                    "AGY_API_BASE_URL={} ANTIGRAVITY_HOME={} HOME={} USERPROFILE={} {}",
+                    shell_escape::escape(base_url.into()),
+                    shell_escape::escape(agy_home.to_string_lossy().into_owned().into()),
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    self.agent_type.binary_name()
+                ))
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
             }
@@ -2903,6 +2933,7 @@ impl NativeTuiHarness {
                 // non-fatal under native-TUI auto-answer).
                 file_name.ends_with(".jsonl") || file_name.ends_with(".json")
             }
+            AgentType::AntiGravity => file_name == "transcript.jsonl",
             AgentType::MockAgent => false,
         }
     }
@@ -3020,6 +3051,7 @@ impl NativeTuiHarness {
                 // native-TUI auto-answer.
                 self.working_dir.join(".cursor")
             }
+            AgentType::AntiGravity => PathBuf::from(&home).join(".antigravity/sessions"),
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
             }

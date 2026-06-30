@@ -206,6 +206,9 @@ pub enum AgentType {
     /// This is a hypothetical spec-compliant agent for testing the test infrastructure
     /// itself. It follows all ACP spec requirements exactly.
     MockAgent,
+
+    /// AntiGravity agent
+    AntiGravity,
 }
 
 impl From<AgentSoftware> for AgentType {
@@ -221,10 +224,15 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Claude => AgentType::ClaudeCode,
             AgentSoftware::Goose => AgentType::Goose,
             AgentSoftware::Grok => AgentType::Grok,
+<<<<<<< HEAD
             AgentSoftware::Gemini => AgentType::Gemini,
             AgentSoftware::Qwen => AgentType::Qwen,
             AgentSoftware::Copilot => AgentType::Copilot,
             AgentSoftware::Amp => AgentType::Amp,
+||||||| parent of 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
+=======
+            AgentSoftware::AntiGravity => AgentType::AntiGravity,
+>>>>>>> 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
             // Cloud agents map to their local equivalents for testing purposes
             AgentSoftware::CloudCodex => AgentType::Codex,
             AgentSoftware::CloudCopilot => AgentType::Copilot,
@@ -232,8 +240,25 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CloudJules => AgentType::OpenCode,
             AgentSoftware::CursorCli => AgentType::Cursor,
             // Agents without specific test implementations fallback to OpenCode
+<<<<<<< HEAD
             AgentSoftware::Acp
             | AgentSoftware::AntiGravity => AgentType::OpenCode,
+||||||| parent of 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
+            AgentSoftware::Copilot
+            | AgentSoftware::Gemini
+            | AgentSoftware::Qwen
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Acp
+            | AgentSoftware::Amp
+            | AgentSoftware::AntiGravity => AgentType::OpenCode,
+=======
+            AgentSoftware::Copilot
+            | AgentSoftware::Gemini
+            | AgentSoftware::Qwen
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Acp
+            | AgentSoftware::Amp => AgentType::OpenCode,
+>>>>>>> 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
         }
     }
 }
@@ -252,11 +277,16 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::ClaudeCode => Ok(AgentSoftware::Claude),
             AgentType::Goose => Ok(AgentSoftware::Goose),
             AgentType::Grok => Ok(AgentSoftware::Grok),
+<<<<<<< HEAD
             AgentType::Gemini => Ok(AgentSoftware::Gemini),
             AgentType::Qwen => Ok(AgentSoftware::Qwen),
             AgentType::Copilot => Ok(AgentSoftware::Copilot),
             AgentType::Amp => Ok(AgentSoftware::Amp),
             AgentType::Cursor => Ok(AgentSoftware::CursorCli),
+||||||| parent of 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
+=======
+            AgentType::AntiGravity => Ok(AgentSoftware::AntiGravity),
+>>>>>>> 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
             AgentType::MockAgent => {
                 Err("MockAgent is test-only and has no AgentSoftware equivalent")
             }
@@ -377,6 +407,7 @@ impl AgentType {
             AgentType::Amp => &["amp"],
             AgentType::Cursor => &["cursor-agent"],
             AgentType::MockAgent => &["mock-agent"],
+            AgentType::AntiGravity => &["agy"],
         }
     }
 
@@ -438,6 +469,7 @@ impl AgentType {
             // subcommand is used.
             AgentType::Cursor => vec![],
             AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
+            AgentType::AntiGravity => vec!["acp"],
         }
     }
 
@@ -569,6 +601,7 @@ impl AgentType {
             // requests.
             AgentType::Cursor => "cursor",
             AgentType::MockAgent => "mock-agent",
+            AgentType::AntiGravity => "antigravity",
         }
     }
 
@@ -596,6 +629,7 @@ impl AgentType {
             // internally anyway).
             AgentType::Cursor => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::AntiGravity => crate::config_gen::ApiStyle::OpenAi,
         }
     }
 
@@ -655,6 +689,7 @@ impl AgentType {
             AgentType::Copilot => true,
             AgentType::Amp => true,
             AgentType::Cursor => true,
+            AgentType::AntiGravity => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
     }
@@ -694,6 +729,7 @@ impl AgentType {
             // ah_core has no dedicated Cursor variant yet; carry the name through.
             AgentType::Cursor => ah_core::observed_events::AgentType::Unknown("Cursor".to_string()),
             AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
+            AgentType::AntiGravity => ah_core::observed_events::AgentType::AntiGravity,
         }
     }
 
@@ -788,6 +824,12 @@ impl AgentType {
                 requires_auth: false,
                 preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
                 supports_multimodal: true,
+            },
+            AgentType::AntiGravity => AgentCapabilities {
+                supports_thinking: false,
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: false,
             },
         }
     }
@@ -1055,6 +1097,27 @@ impl AgentBehavior for MockAgentBehavior {
     }
 }
 
+/// Behavior implementation for AntiGravity agent
+pub struct AntiGravityBehavior;
+
+impl AgentBehavior for AntiGravityBehavior {
+    fn expected_cancellation_stop_reason(&self) -> StopReason {
+        StopReason::Cancelled
+    }
+
+    fn emits_mode_updates(&self) -> bool {
+        true
+    }
+
+    fn emits_permission_requests_proactively(&self) -> bool {
+        true
+    }
+
+    fn known_quirks(&self) -> Vec<&'static str> {
+        vec![]
+    }
+}
+
 /// Factory function to get the behavior for a given agent type
 ///
 /// This function maps agent types to their corresponding behavior implementations.
@@ -1095,6 +1158,7 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
         // generic behavior is sufficient for that path.
         AgentType::Cursor => Box::new(OpenCodeBehavior),
         AgentType::MockAgent => Box::new(MockAgentBehavior),
+        AgentType::AntiGravity => Box::new(AntiGravityBehavior),
     }
 }
 
@@ -1238,7 +1302,7 @@ mod tests {
         assert!(quirks.iter().any(|q| q.contains("Permission")));
     }
 
-    /// Verifies capabilities are properly defined for all five agent types.
+    /// Verifies capabilities are properly defined for all agent types.
     #[test]
     fn test_agent_capabilities_all_agents() {
         // Verify capabilities are defined for all agent types
@@ -1249,6 +1313,7 @@ mod tests {
             AgentType::Goose,
             AgentType::Grok,
             AgentType::MockAgent,
+            AgentType::AntiGravity,
         ];
 
         for agent_type in agents {
@@ -1291,6 +1356,13 @@ mod tests {
                     assert!(caps.supports_thinking);
                     assert!(caps.supports_multimodal);
                 }
+                AgentType::AntiGravity => {
+                    assert!(
+                        !caps.supports_thinking,
+                        "AntiGravity doesn't support thinking"
+                    );
+                    assert!(!caps.requires_auth, "AntiGravity doesn't require auth");
+                }
                 _ => {
                     // Just verify we can get capabilities for all types
                 }
@@ -1327,6 +1399,10 @@ mod tests {
             !AgentType::Grok.capabilities().supports_thinking,
             "Grok should not support thinking"
         );
+        assert!(
+            !AgentType::AntiGravity.capabilities().supports_thinking,
+            "AntiGravity should not support thinking"
+        );
     }
 
     /// Verifies only Codex and Grok require explicit authentication.
@@ -1357,6 +1433,10 @@ mod tests {
         assert!(
             !AgentType::MockAgent.capabilities().requires_auth,
             "MockAgent doesn't require auth"
+        );
+        assert!(
+            !AgentType::AntiGravity.capabilities().requires_auth,
+            "AntiGravity doesn't require auth"
         );
     }
 
@@ -1391,6 +1471,7 @@ mod tests {
         assert_eq!(AgentType::ClaudeCode.default_session_model_id(), None);
         assert_eq!(AgentType::Goose.default_session_model_id(), None);
         assert_eq!(AgentType::MockAgent.default_session_model_id(), None);
+        assert_eq!(AgentType::AntiGravity.default_session_model_id(), None);
     }
 
     /// Ensures capabilities API style matches preferred_api_style method.
@@ -1404,6 +1485,7 @@ mod tests {
             AgentType::Goose,
             AgentType::Grok,
             AgentType::MockAgent,
+            AgentType::AntiGravity,
         ];
 
         for agent_type in agents {
@@ -1416,7 +1498,7 @@ mod tests {
         }
     }
 
-    /// Tests all five agents are testable with no untestable_reason.
+    /// Tests all agents are testable with no untestable_reason.
     #[test]
     fn test_agent_testability() {
         // Test is_testable() and untestable_reason() for all agent types
@@ -1427,6 +1509,7 @@ mod tests {
             AgentType::Goose,
             AgentType::Grok,
             AgentType::MockAgent,
+            AgentType::AntiGravity,
         ];
 
         // All agents should be testable
@@ -1441,7 +1524,7 @@ mod tests {
 
         // Count testable agents
         let testable_count = agents.iter().filter(|a| a.is_testable()).count();
-        assert_eq!(testable_count, 6, "All 6 agents should be testable");
+        assert_eq!(testable_count, 7, "All 7 agents should be testable");
     }
 
     /// Verifies Grok ACP launch metadata matches the Grok Build spec.
