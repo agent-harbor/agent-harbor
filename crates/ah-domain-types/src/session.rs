@@ -46,6 +46,66 @@
 
 use std::future::Future;
 
+use serde::{Deserialize, Serialize};
+
+/// Authoritative liveness / restore state of a [`Session`](crate) per
+/// `specs/Public/Session-Lifecycle.md`.
+///
+/// A Session is the durable identity of a unit of agent work that is *aware of
+/// whether a live agent process currently backs it*. This is **authoritative
+/// state**, not a probe: the daemon records it, the REST surface exposes it,
+/// and message delivery branches on it.
+///
+/// ```text
+///                  deliver() / start
+///    Dormant ───────────────────────────▶ Resuming ───────────▶ Live
+///       ▲                                                          │
+///       │  agent exits / process lost / explicit park              │
+///       └──────────────────────────────────────────────────────────┘
+///                           (history is always durable)
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum SessionLiveness {
+    /// An agent process currently backs the session (`RunningAgent` present
+    /// and running).
+    Live,
+    /// No live process. The session's history is persisted and complete; it
+    /// can be resumed at any time. A session is `Dormant` after the agent
+    /// exits, after it parks awaiting input, or after a controlled stop.
+    #[default]
+    Dormant,
+    /// A live process is being materialized from durable state (snapshot
+    /// restore + session-file regeneration + agent launch). Transient.
+    Resuming,
+}
+
+impl From<crate::task::TaskState> for SessionLiveness {
+    /// Project a persisted execution status onto the authoritative liveness
+    /// state. `Running` means a process backs the session (`Live`);
+    /// `Provisioning` / `Resuming` mean a process is being materialized
+    /// (`Resuming`); every other status means no live process backs the
+    /// session yet or any longer (`Dormant`).
+    fn from(state: crate::task::TaskState) -> Self {
+        use crate::task::TaskState;
+        match state {
+            TaskState::Running => SessionLiveness::Live,
+            TaskState::Provisioning | TaskState::Resuming => SessionLiveness::Resuming,
+            TaskState::Draft
+            | TaskState::Queued
+            | TaskState::Pausing
+            | TaskState::Paused
+            | TaskState::Stopping
+            | TaskState::Stopped
+            | TaskState::Completed
+            | TaskState::Failed
+            | TaskState::Cancelled
+            | TaskState::Merged => SessionLiveness::Dormant,
+        }
+    }
+}
+
 /// Session lifecycle states.
 ///
 /// Tracks the current state of an agent session from creation through completion.

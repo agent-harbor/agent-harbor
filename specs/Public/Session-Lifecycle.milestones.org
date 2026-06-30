@@ -24,23 +24,22 @@
 
 ** M0: Session State Model & Store
    :PROPERTIES:
-   :status: planned
-   :depends_on:
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Define the =Session= type wrapping durable identity/history + =Option<RunningAgent>= + a =Live | Dormant | Resuming= state, per [[file:Session-Lifecycle.md][Session Lifecycle]]
-    - [ ] Persist the authoritative liveness/restore state on session records and expose it via REST (replacing today's behavior where =prompt_session= simply errors on a paused session)
-    - [ ] A session registry/lookup that resolves a =Session= (live or dormant) by id
+    - [X] Define the =Session= type wrapping durable identity/history + =Option<RunningAgent>= + a =Live | Dormant | Resuming= state, per [[file:Session-Lifecycle.md][Session Lifecycle]]
+    - [X] Persist the authoritative liveness/restore state on session records and expose it via REST (replacing today's behavior where =prompt_session= simply errors on a paused session)
+    - [X] A session registry/lookup that resolves a =Session= (live or dormant) by id
 
 *** Verification
     - test_name: test_session_state_live_dormant_resuming
       description: A Session reports Live while a process backs it, Dormant after the process exits, and Resuming while a process is being materialized
-      status: pending
+      status: passing
 
     - test_name: test_session_state_persisted_and_exposed
       description: Liveness/restore state is persisted and returned over REST; a dormant session is addressable
-      status: pending
+      status: passing
 
 ** M1: Unified Delivery Routing
    :PROPERTIES:

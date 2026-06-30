@@ -1,0 +1,204 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Higher-layer verification for Session-Lifecycle M0: the authoritative
+//! Live/Dormant/Resuming liveness state is persisted on session records and
+//! exposed over REST, and a dormant session remains addressable.
+//!
+//! The lowest-layer contract is pinned in
+//! `crates/ah-running-agent/tests/session_state.rs`
+//! (`test_session_state_live_dormant_resuming`); this cell drives the real
+//! `/api/v1/sessions` REST surface to prove the state shows up at the
+//! user-facing boundary and that the previous "prompt errors on a paused
+//! session" behavior is replaced by an addressable, resumable session.
+//!
+//! Validates `specs/Public/Session-Lifecycle.md` and the M0 milestone in
+//! `specs/Public/Session-Lifecycle.milestones.org`.
+//!
+//! @tag session-lifecycle
+//! @tag rest-api
+//! @tag integration
+//! @spec specs/Public/Session-Lifecycle.md
+
+use std::net::TcpListener;
+use std::time::Duration;
+
+use ah_rest_server::{
+    DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
+};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use serial_test::serial;
+use tokio::task::JoinHandle;
+
+struct RunningServer {
+    base_url: String,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_server() -> RunningServer {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+
+    let config = ServerConfig {
+        bind_addr: addr,
+        deployment_mode: DeploymentMode::SingleUser,
+        enable_cors: true,
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+    let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let base_url = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        server.run().await.expect("server run");
+    });
+    wait_for_health(&base_url).await;
+    RunningServer { base_url, handle }
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn create_session(client: &Client, base_url: &str) -> String {
+    let response = client
+        .post(format!("{base_url}/api/v1/sessions"))
+        .json(&json!({ "prompt": "drive the session liveness state machine" }))
+        .send()
+        .await
+        .expect("create session request");
+    assert!(
+        response.status().is_success(),
+        "session must be created, got {}",
+        response.status()
+    );
+    let body: Value = response.json().await.expect("create session json");
+    body["session_id"].as_str().expect("session_id in response").to_string()
+}
+
+async fn get_session(client: &Client, base_url: &str, session_id: &str) -> (StatusCode, Value) {
+    let response = client
+        .get(format!("{base_url}/api/v1/sessions/{session_id}"))
+        .send()
+        .await
+        .expect("get session request");
+    let status = response.status();
+    let body: Value = response.json().await.expect("get session json");
+    (status, body)
+}
+
+async fn post_lifecycle(client: &Client, base_url: &str, session_id: &str, verb: &str) {
+    let response = client
+        .post(format!("{base_url}/api/v1/sessions/{session_id}/{verb}"))
+        .send()
+        .await
+        .unwrap_or_else(|_| panic!("{verb} request"));
+    assert!(
+        response.status().is_success(),
+        "{verb} should succeed, got {}",
+        response.status()
+    );
+}
+
+/// Liveness/restore state is persisted and returned over REST; a dormant
+/// session is addressable.
+#[tokio::test]
+#[serial]
+async fn test_session_state_persisted_and_exposed() {
+    let server = spawn_server().await;
+    let client = Client::new();
+    let base_url = server.base_url.clone();
+
+    // A freshly created session is queued: no live process backs it yet, so it
+    // is Dormant — and immediately addressable over REST with its authoritative
+    // liveness exposed.
+    let session_id = create_session(&client, &base_url).await;
+    let (status, body) = get_session(&client, &base_url, &session_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "dormant session must be addressable"
+    );
+    assert_eq!(body["id"].as_str(), Some(session_id.as_str()));
+    assert_eq!(body["status"].as_str(), Some("queued"));
+    assert_eq!(
+        body["liveness"].as_str(),
+        Some("dormant"),
+        "queued session must expose liveness=dormant; body={body}"
+    );
+
+    // Materializing a process is the transient Resuming state; persisting it on
+    // the record surfaces over REST.
+    post_lifecycle(&client, &base_url, &session_id, "resume").await;
+    let (_, body) = get_session(&client, &base_url, &session_id).await;
+    assert_eq!(body["status"].as_str(), Some("resuming"));
+    assert_eq!(
+        body["liveness"].as_str(),
+        Some("resuming"),
+        "resuming session must expose liveness=resuming; body={body}"
+    );
+
+    // Parking the session returns it to Dormant; it stays addressable.
+    post_lifecycle(&client, &base_url, &session_id, "pause").await;
+    let (status, body) = get_session(&client, &base_url, &session_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "paused session must stay addressable"
+    );
+    assert_eq!(body["status"].as_str(), Some("pausing"));
+    assert_eq!(
+        body["liveness"].as_str(),
+        Some("dormant"),
+        "paused session must expose liveness=dormant; body={body}"
+    );
+
+    // Replacing today's behavior: prompting a paused (Dormant) session no longer
+    // errors. The message is accepted and the authoritative restore-state is
+    // persisted as Resuming, so the session is addressable for delivery.
+    let prompt_response = client
+        .post(format!("{base_url}/api/v1/sessions/{session_id}/prompt"))
+        .json(&json!({ "prompt": "please continue" }))
+        .send()
+        .await
+        .expect("prompt request");
+    assert_eq!(
+        prompt_response.status(),
+        StatusCode::OK,
+        "prompting a dormant session must be addressable, not rejected"
+    );
+    let prompt_body: Value = prompt_response.json().await.expect("prompt json");
+    assert_eq!(
+        prompt_body["accepted"].as_bool(),
+        Some(true),
+        "dormant prompt must be accepted; body={prompt_body}"
+    );
+
+    let (_, body) = get_session(&client, &base_url, &session_id).await;
+    assert_eq!(
+        body["liveness"].as_str(),
+        Some("resuming"),
+        "prompting a dormant session persists the Resuming restore-state; body={body}"
+    );
+}

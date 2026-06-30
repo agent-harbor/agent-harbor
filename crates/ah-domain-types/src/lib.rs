@@ -48,7 +48,7 @@ pub use fs_snapshots::{SnapshotProviderKind, WorkingCopyMode, WorkspacePrepareOu
 pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransportType};
 pub use multi_os::*;
 pub use repository::*;
-pub use session::{AgentActivitySink, AgentActivitySource, SessionState};
+pub use session::{AgentActivitySink, AgentActivitySource, SessionLiveness, SessionState};
 pub use session_spec::SessionSpec;
 pub use starting_point::{
     BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StartingPointMode, StorageStats,

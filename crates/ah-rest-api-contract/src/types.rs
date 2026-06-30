@@ -207,6 +207,35 @@ impl std::fmt::Display for SessionStatus {
     }
 }
 
+/// Authoritative liveness / restore state of a session, re-exported from
+/// `ah-domain-types` so the REST contract and the `Session` abstraction in
+/// `ah-running-agent` share one source of truth. See
+/// `specs/Public/Session-Lifecycle.md`.
+pub use ah_domain_types::SessionLiveness;
+
+impl SessionStatus {
+    /// Project the persisted execution status onto the authoritative
+    /// [`SessionLiveness`] exposed over REST. `Running` is `Live`;
+    /// `Provisioning` / `Resuming` are `Resuming` (a process is being
+    /// materialized); every other status is `Dormant` (no live process backs
+    /// the session). This replaces the previous behavior where a paused
+    /// session was simply un-addressable.
+    pub fn liveness(&self) -> SessionLiveness {
+        match self {
+            SessionStatus::Running => SessionLiveness::Live,
+            SessionStatus::Provisioning | SessionStatus::Resuming => SessionLiveness::Resuming,
+            SessionStatus::Queued
+            | SessionStatus::Pausing
+            | SessionStatus::Paused
+            | SessionStatus::Stopping
+            | SessionStatus::Stopped
+            | SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled => SessionLiveness::Dormant,
+        }
+    }
+}
+
 impl From<ah_domain_types::TaskState> for SessionStatus {
     fn from(status: ah_domain_types::TaskState) -> Self {
         match status {
@@ -1242,6 +1271,40 @@ pub struct Session {
     )]
     pub head_snapshot: Option<SnapshotReference>,
     pub links: SessionLinks,
+}
+
+/// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
+/// REST surface.
+///
+/// Per `specs/Public/Session-Lifecycle.md`, the daemon records whether a live
+/// agent process backs a session (`Live`), whether none does and it is
+/// resumable (`Dormant`), or whether one is being materialized (`Resuming`).
+/// This wrapper exposes that authoritative state alongside every field of the
+/// underlying session via `#[serde(flatten)]`, so existing clients that
+/// deserialize a bare [`Session`] keep working (the extra `liveness` field is
+/// ignored) while liveness-aware clients can read it directly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionView {
+    /// All fields of the underlying session, inlined into this object.
+    #[serde(flatten)]
+    pub session: Session,
+    /// The authoritative liveness / restore state, derived from the durable
+    /// session status.
+    pub liveness: SessionLiveness,
+}
+
+impl SessionView {
+    /// Wrap a session, deriving its liveness from the persisted status.
+    pub fn new(session: Session) -> Self {
+        let liveness = session.status.liveness();
+        Self { session, liveness }
+    }
+}
+
+impl From<Session> for SessionView {
+    fn from(session: Session) -> Self {
+        Self::new(session)
+    }
 }
 
 /// Task information within a session

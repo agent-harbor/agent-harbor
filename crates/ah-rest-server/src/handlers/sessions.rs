@@ -1782,9 +1782,13 @@ pub async fn get_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> ServerResult<Json<Session>> {
+) -> ServerResult<Json<SessionView>> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    Ok(Json(internal_session.session))
+    // Expose the authoritative Live/Dormant/Resuming liveness alongside the
+    // session (Session-Lifecycle M0). A dormant session resolved here is fully
+    // addressable; clients deserializing a bare `Session` ignore the extra
+    // `liveness` field (it is `#[serde(flatten)]`ed).
+    Ok(Json(SessionView::new(internal_session.session)))
 }
 
 async fn create_session_branch_from_request(
@@ -4417,14 +4421,44 @@ pub async fn prompt_session(
 
     let mut session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    // Reject prompts when a session is paused to align with REST spec language.
+    // Session-Lifecycle M0: a paused session is *Dormant*, not un-addressable.
+    // Liveness is authoritative state (see `specs/Public/Session-Lifecycle.md`).
+    // Rather than erroring on a paused session (the previous behavior), record
+    // the message into the session's durable history and persist the
+    // authoritative restore-state as `Resuming` so the unified-delivery path
+    // (Session-Lifecycle M1) materializes a process and consumes it. The
+    // session remains addressable while dormant.
     if matches!(
+        session.session.status.liveness(),
+        ah_rest_api_contract::SessionLiveness::Dormant
+    ) && matches!(
         session.session.status,
         SessionStatus::Paused | SessionStatus::Pausing
     ) {
-        return Err(ServerError::BadRequest(
-            "session is paused; resume before prompting".into(),
-        ));
+        session.session.status = SessionStatus::Resuming;
+        state.session_store.update_session(&session_id, &session).await?;
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    format!("user: {}", message),
+                    None,
+                    chrono::Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await?;
+        return Ok(Json(SessionPromptResponse {
+            session_id,
+            accepted: true,
+            stop_reason: None,
+            limit_chars: None,
+            used_chars: None,
+            current_chars: None,
+            over_limit_by: None,
+            remaining_chars: None,
+        }));
     }
 
     let current_context = current_context_chars(&state, &session_id, &session.session).await?;
