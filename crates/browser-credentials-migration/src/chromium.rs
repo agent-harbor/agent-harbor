@@ -72,7 +72,7 @@ pub fn decrypt_v10_value(blob: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let ciphertext = &blob[3..];
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         return None;
     }
 

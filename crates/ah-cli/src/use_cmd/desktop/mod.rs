@@ -20,11 +20,11 @@ pub mod pointer;
 pub mod remote_view_cmd;
 pub mod rustdesk_provider;
 pub mod script_runner;
-pub mod wayvnc_provider;
 pub mod session;
 pub mod session_supervisor;
 pub mod speech;
 pub mod tree;
+pub mod wayvnc_provider;
 pub mod webdriver;
 
 use clap::{Args, Subcommand};

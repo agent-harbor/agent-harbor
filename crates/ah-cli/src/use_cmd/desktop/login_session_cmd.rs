@@ -212,9 +212,7 @@ impl LoginSessionArgs {
         println!("Press Ctrl-C when you have finished logging in to tear down the session.");
 
         // (g) Block until Ctrl-C, then stop the provider and clear state.
-        tokio::signal::ctrl_c()
-            .await
-            .context("Failed to listen for Ctrl-C")?;
+        tokio::signal::ctrl_c().await.context("Failed to listen for Ctrl-C")?;
         println!();
         println!("Shutting down remote-view session...");
         let _ = provider.stop();
@@ -269,7 +267,10 @@ mod tests {
     fn login_urls_map_to_expected_services() {
         assert_eq!(LoginService::Chatgpt.login_url(), "https://chatgpt.com");
         assert_eq!(LoginService::Claude.login_url(), "https://claude.ai");
-        assert_eq!(LoginService::Gemini.login_url(), "https://gemini.google.com");
+        assert_eq!(
+            LoginService::Gemini.login_url(),
+            "https://gemini.google.com"
+        );
         assert_eq!(LoginService::Grok.login_url(), "https://grok.com");
     }
 

@@ -82,7 +82,11 @@ pub(crate) fn parse_host_port(s: &str, default_port: u16) -> (String, u16) {
 /// `wayvnc [--render-cursor] <host> <port>` binds the VNC server to
 /// `host:port` and captures the compositor named by `WAYLAND_DISPLAY`.
 pub(crate) fn wayvnc_args(host: &str, port: u16) -> Vec<String> {
-    vec!["--render-cursor".to_string(), host.to_string(), port.to_string()]
+    vec![
+        "--render-cursor".to_string(),
+        host.to_string(),
+        port.to_string(),
+    ]
 }
 
 /// Build the `novnc_proxy` argument vector (pure; testable).
@@ -314,11 +318,20 @@ mod tests {
 
     #[test]
     fn parse_host_port_defaults_and_explicit() {
-        assert_eq!(parse_host_port("0.0.0.0:5900", 5900), ("0.0.0.0".into(), 5900));
-        assert_eq!(parse_host_port("127.0.0.1", 5900), ("127.0.0.1".into(), 5900));
+        assert_eq!(
+            parse_host_port("0.0.0.0:5900", 5900),
+            ("0.0.0.0".into(), 5900)
+        );
+        assert_eq!(
+            parse_host_port("127.0.0.1", 5900),
+            ("127.0.0.1".into(), 5900)
+        );
         assert_eq!(parse_host_port("", 5900), ("127.0.0.1".into(), 5900));
         assert_eq!(parse_host_port("host:bogus", 5900), ("host".into(), 5900));
-        assert_eq!(parse_host_port("0.0.0.0:6080", 6080), ("0.0.0.0".into(), 6080));
+        assert_eq!(
+            parse_host_port("0.0.0.0:6080", 6080),
+            ("0.0.0.0".into(), 6080)
+        );
     }
 
     #[test]
