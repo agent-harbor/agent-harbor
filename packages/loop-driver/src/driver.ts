@@ -29,6 +29,7 @@ import { ApiClient, type SessionEvent } from '@agent-harbor/rest-client';
 import { SSEClient } from '@agent-harbor/sse-client';
 import { DumpRecorder, createDumpPath } from './dump/recorder.js';
 import { generateSummary } from './dump/summary.js';
+import { recordStatusFileSnapshotFromPath } from './status-file-snapshot.js';
 import { getStrategy, isStrategyImplemented } from './strategies/index.js';
 import {
   LoopStateMachine,
@@ -312,8 +313,11 @@ export class LoopDriver {
         // Record initial status file snapshot if exists
         if (this.config.statusFilePath) {
           try {
-            const content = await fs.readFile(this.config.statusFilePath, 'utf-8');
-            await this.recorder.recordStatusFileSnapshot(content, 'initial');
+            await recordStatusFileSnapshotFromPath(
+              this.recorder,
+              this.config.statusFilePath,
+              'initial',
+            );
           } catch {
             // Status file may not exist yet
           }

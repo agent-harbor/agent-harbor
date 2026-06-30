@@ -1,29 +1,29 @@
-# @agent-harbor/status-file
+# @agent-harbor/milestones-file
 
-Org-mode status file parser and writer for Agent Harbor.
+Org-mode milestone file parser and writer for Agent Harbor.
 
-Status files (`.status.org`) are used to track progress on multi-milestone projects. They follow the org-mode format with specific sections for milestones, deliverables, and verification tests.
+Milestone files (`.milestones.org`) are used to track progress on multi-milestone projects. They follow the org-mode format with specific sections for milestones, deliverables, and verification tests. The package also accepts legacy `.status.org` inputs for compatibility.
 
 ## Installation
 
 ```bash
-yarn add @agent-harbor/status-file
+yarn add @agent-harbor/milestones-file
 ```
 
 ## Usage
 
-### Parsing a Status File
+### Parsing a Milestone File
 
 ```typescript
-import { parseStatusFile, parseStatusFileFromPath } from '@agent-harbor/status-file';
+import { parseStatusFile, parseStatusFileFromPath } from '@agent-harbor/milestones-file';
 import * as fs from 'node:fs/promises';
 
 // Parse from string
-const content = await fs.readFile('project.status.org', 'utf-8');
+const content = await fs.readFile('project.milestones.org', 'utf-8');
 const statusFile = parseStatusFile(content);
 
 // Or parse from path directly
-const statusFile = await parseStatusFileFromPath('project.status.org');
+const statusFile = await parseStatusFileFromPath('project.milestones.org');
 
 console.log('Title:', statusFile.title);
 console.log('Current milestone:', statusFile.document.currentMilestone);
@@ -39,7 +39,7 @@ import {
   isMilestoneReady,
   areAllDeliverablesCompleted,
   areAllTestsPassing,
-} from '@agent-harbor/status-file';
+} from '@agent-harbor/milestones-file';
 
 // Get current milestone
 const current = getCurrentMilestone(statusFile);
@@ -60,7 +60,7 @@ if (next) {
 }
 ```
 
-### Updating a Status File
+### Updating a Milestone File
 
 ```typescript
 import {
@@ -70,7 +70,7 @@ import {
   updateVerificationStatus,
   advanceToNextMilestone,
   addOutstandingTask,
-} from '@agent-harbor/status-file';
+} from '@agent-harbor/milestones-file';
 
 // Mark a deliverable as completed (immutable updates)
 let updated = markDeliverableCompleted(statusFile, 'M0', 0);
@@ -85,14 +85,14 @@ updated = addOutstandingTask(updated, 'M0', 'Review code coverage');
 const advanced = advanceToNextMilestone(updated);
 if (advanced) {
   // Write back to file
-  await writeStatusFileToPath('project.status.org', advanced);
+  await writeStatusFileToPath('project.milestones.org', advanced);
 }
 
 // Or get the content as a string
 const content = writeStatusFile(updated);
 ```
 
-### Status File Format
+### Milestone File Format
 
 ```org
 #+TITLE: Project Status
@@ -169,8 +169,8 @@ const content = writeStatusFile(updated);
 
 | Function                                 | Description                         |
 | ---------------------------------------- | ----------------------------------- |
-| `parseStatusFile(content)`               | Parse status file from string       |
-| `parseStatusFileFromPath(path)`          | Parse status file from file path    |
+| `parseStatusFile(content)`               | Parse milestone file from string    |
+| `parseStatusFileFromPath(path)`          | Parse milestone file from file path |
 | `getCurrentMilestone(file)`              | Get the current milestone           |
 | `getNextMilestone(file)`                 | Get the next milestone              |
 | `areAllDeliverablesCompleted(milestone)` | Check if all deliverables are done  |

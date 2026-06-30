@@ -34,7 +34,7 @@ import {
   advanceToNextMilestone,
   type StatusFile,
   type Milestone,
-} from '@agent-harbor/status-file';
+} from '@agent-harbor/milestones-file';
 import { buildPlanningPrompt } from '../prompts/planning-prompt.js';
 import { renderSynthesizerPrompt } from '../prompts/synthesizer-prompt.js';
 import {
@@ -44,6 +44,7 @@ import {
   LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
 } from '../learned-context.js';
 import { appendProcessObservation, computeMetrics, type TranscriptEvent } from '../meta-review.js';
+import { recordStatusFileSnapshotFromPath } from '../status-file-snapshot.js';
 import type {
   ExecutionStrategy,
   StrategyExecutionContext,
@@ -312,8 +313,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
           // Record initial snapshot
           if (recorder) {
-            const content = await fs.readFile(statusFilePath, 'utf-8');
-            await recorder.recordStatusFileSnapshot(content, 'initial');
+            await recordStatusFileSnapshotFromPath(recorder, statusFilePath, 'initial', statusFile);
           }
         } catch (error) {
           log(`Status file not found or parse error: ${error}`);
@@ -341,7 +341,7 @@ export class PlanningStrategy implements ExecutionStrategy {
         // directly rather than waiting for a redundant planning round-trip.
         //
         // Scenarios that genuinely need multi-milestone planning supply
-        // `--status-file <path>` to the loop driver (which pre-creates the
+        // `--milestones-file <path>` to the loop driver (which pre-creates the
         // status file) or commit a `.status.org` into the workspace before
         // invoking the loop.
         log('No status file found, synthesizing single-milestone fallback');
@@ -493,8 +493,12 @@ export class PlanningStrategy implements ExecutionStrategy {
 
       // Record snapshot
       if (recorder) {
-        const content = await fs.readFile(statusFilePath, 'utf-8');
-        await recorder.recordStatusFileSnapshot(content, 'after-planning');
+        await recordStatusFileSnapshotFromPath(
+          recorder,
+          statusFilePath,
+          'after-planning',
+          statusFile,
+        );
       }
 
       return statusFile;
@@ -572,8 +576,12 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     if (recorder) {
       try {
-        const content = await fs.readFile(statusFilePath, 'utf-8');
-        await recorder.recordStatusFileSnapshot(content, 'synthesized-fallback');
+        await recordStatusFileSnapshotFromPath(
+          recorder,
+          statusFilePath,
+          'synthesized-fallback',
+          statusFile,
+        );
       } catch {
         // Snapshot is best-effort
       }
@@ -674,13 +682,21 @@ export class PlanningStrategy implements ExecutionStrategy {
       // Record status file snapshot after implementation
       if (recorder) {
         try {
-          const content = await fs.readFile(statusFilePath, 'utf-8');
-          await recorder.recordStatusFileSnapshot(content, `iter-${context.state.iteration}-impl`);
-          // Reload status file in case agent updated it
-          currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+          await recordStatusFileSnapshotFromPath(
+            recorder,
+            statusFilePath,
+            `iter-${context.state.iteration}-impl`,
+          );
         } catch {
           // Status file might not have been updated
         }
+      }
+      // Reload status file in case the agent updated it. This is separate from
+      // snapshot recording so split-directory inputs are not skipped by EISDIR.
+      try {
+        currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+      } catch {
+        // Status file might not have been updated
       }
 
       // Check for cancellation
@@ -736,15 +752,19 @@ export class PlanningStrategy implements ExecutionStrategy {
         // Record status file snapshot after reviews
         if (recorder) {
           try {
-            const content = await fs.readFile(statusFilePath, 'utf-8');
-            await recorder.recordStatusFileSnapshot(
-              content,
+            await recordStatusFileSnapshotFromPath(
+              recorder,
+              statusFilePath,
               `iter-${context.state.iteration}-review`,
             );
-            currentStatusFile = await parseStatusFileFromPath(statusFilePath);
           } catch {
             // Status file might not have been updated
           }
+        }
+        try {
+          currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+        } catch {
+          // Status file might not have been updated
         }
       } else {
         log('No reviewers selected, skipping review phase');
@@ -802,12 +822,19 @@ export class PlanningStrategy implements ExecutionStrategy {
       // Record status file snapshot after supervision
       if (recorder) {
         try {
-          const content = await fs.readFile(statusFilePath, 'utf-8');
-          await recorder.recordStatusFileSnapshot(content, `iter-${context.state.iteration}-sup`);
-          currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+          await recordStatusFileSnapshotFromPath(
+            recorder,
+            statusFilePath,
+            `iter-${context.state.iteration}-sup`,
+          );
         } catch {
           // Status file might not have been updated
         }
+      }
+      try {
+        currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+      } catch {
+        // Status file might not have been updated
       }
 
       // Handle supervisor decision
@@ -850,10 +877,11 @@ export class PlanningStrategy implements ExecutionStrategy {
 
             // Record snapshot after milestone advance
             if (recorder) {
-              const content = await fs.readFile(statusFilePath, 'utf-8');
-              await recorder.recordStatusFileSnapshot(
-                content,
+              await recordStatusFileSnapshotFromPath(
+                recorder,
+                statusFilePath,
                 `milestone-${currentMilestone.id}-complete`,
+                currentStatusFile,
               );
             }
           } else {

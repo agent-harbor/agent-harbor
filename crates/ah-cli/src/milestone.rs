@@ -6,6 +6,10 @@
 //! `ah milestone` — Milestone file management and verification commands.
 
 use clap::{Args, Subcommand};
+use orgize::Org;
+use orgize::ast::{Headline, List, OrgTable, OrgTableRow, PropertyDrawer};
+use rowan::ast::AstNode;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Args)]
@@ -153,8 +157,6 @@ async fn check_milestone(
     let path = resolve_milestone_file(file, repo_root)?;
     println!("Checking: {}\n", path.display());
 
-    let content = std::fs::read_to_string(&path)?;
-
     // Gate 1: Lint (structural validation)
     print!("  [1/3] Structural lint... ");
     let lint_args = crate::lint::LintArgs {
@@ -174,7 +176,7 @@ async fn check_milestone(
 
     // Gate 2: Completed milestones have all deliverables checked
     print!("  [2/3] Deliverable completeness... ");
-    let milestones = parse_milestones(&content);
+    let milestones = parse_milestones_from_file(&path)?;
     let mut completeness_ok = true;
     for ms in &milestones {
         if ms.status == "completed" || ms.status == "done" {
@@ -241,8 +243,7 @@ async fn check_milestone(
 
 fn list_milestones(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<()> {
     let path = resolve_milestone_file(file, repo_root)?;
-    let content = std::fs::read_to_string(&path)?;
-    let milestones = parse_milestones(&content);
+    let milestones = parse_milestones_from_file(&path)?;
 
     if milestones.is_empty() {
         println!("No milestones found in {}", path.display());
@@ -275,16 +276,9 @@ fn list_milestones(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<()> 
 
 fn show_status(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<()> {
     let path = resolve_milestone_file(file, repo_root)?;
-    let content = std::fs::read_to_string(&path)?;
-    let milestones = parse_milestones(&content);
+    let milestones = parse_milestones_from_file(&path)?;
 
-    // Extract current_milestone from Document properties
-    let current = content
-        .lines()
-        .find(|l| l.contains(":current_milestone:"))
-        .and_then(|l| l.split(':').nth(2))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    let current = current_milestone_for_path(&path, &milestones)?;
 
     let total = milestones.len();
     let completed = milestones
@@ -316,6 +310,32 @@ fn show_status(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn current_milestone_for_path(path: &Path, milestones: &[Milestone]) -> anyhow::Result<String> {
+    if path.is_file() {
+        let content = std::fs::read_to_string(path)?;
+        if let Some(current) = content
+            .lines()
+            .find(|l| l.contains(":current_milestone:"))
+            .and_then(|l| l.split(':').nth(2))
+            .map(|s| s.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(current);
+        }
+    }
+
+    Ok(milestones
+        .iter()
+        .find(|milestone| {
+            matches!(
+                milestone.status.as_str(),
+                "in_progress" | "partially_completed" | "planned" | ""
+            )
+        })
+        .map(|milestone| milestone.id.clone())
+        .unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------
@@ -376,13 +396,14 @@ fn discover_milestone_files(dir: &Path, found: &mut Vec<PathBuf>, max_depth: usi
 }
 
 // ---------------------------------------------------------------------------
-// Lightweight .milestones.org parser
+// Org AST-backed .milestones.org parser
 // ---------------------------------------------------------------------------
 
 pub struct Milestone {
     pub id: String,
     pub title: String,
     pub status: String,
+    pub depends_on: String,
     pub deliverables: Vec<Deliverable>,
     pub verifications: Vec<Verification>,
 }
@@ -397,96 +418,825 @@ pub struct Verification {
     pub status: String,
 }
 
+/// Parse milestones from a file path.
+///
+/// Inline milestone files are read from their `* Milestones` section. Wiki root
+/// files are read from their authoritative execution index and resolved to the
+/// referenced detail pages. Detail pages are expected to contain exactly one
+/// executable milestone under `* Milestone Content`.
+pub fn parse_milestones_from_file(path: &Path) -> anyhow::Result<Vec<Milestone>> {
+    if path.is_dir() {
+        return parse_split_milestone_directory(path);
+    }
+
+    let content = std::fs::read_to_string(path)?;
+    let org = Org::parse(&content);
+
+    if let Some(milestones) = parse_milestone_stubs_from_file(path, &org)? {
+        return Ok(milestones);
+    }
+    if let Some(milestones) = parse_milestone_index_from_file(path, &org)? {
+        return Ok(milestones);
+    }
+
+    Ok(parse_milestones_from_org(&org))
+}
+
 pub fn parse_milestones(content: &str) -> Vec<Milestone> {
-    let mut milestones = Vec::new();
-    let mut current: Option<Milestone> = None;
-    let mut in_deliverables = false;
-    let mut in_verification = false;
+    let org = Org::parse(content);
+    parse_milestones_from_org(&org)
+}
 
-    for line in content.lines() {
-        let trimmed = line.trim();
+fn parse_split_milestone_directory(dir: &Path) -> anyhow::Result<Vec<Milestone>> {
+    let root = dir.canonicalize()?;
+    let mut pages = Vec::new();
+    discover_split_milestone_pages(&root, &mut pages)?;
+    pages.sort_by(|left, right| left.path.cmp(&right.path));
 
-        // Match milestone headings: ** M0: Title or ** M1: Title
-        if trimmed.starts_with("** ") && !trimmed.starts_with("*** ") {
-            // Save previous milestone
-            if let Some(ms) = current.take() {
-                milestones.push(ms);
-            }
-            in_deliverables = false;
-            in_verification = false;
+    let mut refs = Vec::new();
+    for page in pages {
+        let content = std::fs::read_to_string(&page)?;
+        let org = Org::parse(&content);
+        let Some(metadata) = split_milestone_page_metadata(&page, &org)? else {
+            continue;
+        };
+        refs.push(metadata);
+    }
 
-            let heading = trimmed.trim_start_matches("** ").trim();
-            let (id, title) = if let Some(colon_pos) = heading.find(':') {
-                let id = heading[..colon_pos].trim().to_string();
-                let title = heading[colon_pos + 1..].trim().to_string();
-                (id, title)
-            } else {
-                (heading.to_string(), heading.to_string())
-            };
+    if refs.is_empty() {
+        anyhow::bail!(
+            "No split milestone pages with :milestone_order: found under {}",
+            dir.display()
+        );
+    }
 
-            current = Some(Milestone {
+    refs.sort_by_key(|page| page.order);
+
+    let mut seen_orders = HashMap::new();
+    let mut seen_ids = HashMap::new();
+    let mut milestones = Vec::with_capacity(refs.len());
+    for page in refs {
+        if let Some(previous) = seen_orders.insert(page.order, page.path.clone()) {
+            anyhow::bail!(
+                "Duplicate milestone_order {} in {} and {}",
+                page.order,
+                previous.display(),
+                page.path.display()
+            );
+        }
+        if let Some(previous) = seen_ids.insert(page.id.clone(), page.path.clone()) {
+            anyhow::bail!(
+                "Duplicate milestone_id {} in {} and {}",
+                page.id,
+                previous.display(),
+                page.path.display()
+            );
+        }
+        milestones.push(parse_detail_milestone(&page.path, &page.id)?);
+    }
+
+    Ok(milestones)
+}
+
+#[derive(Debug)]
+struct SplitMilestonePage {
+    id: String,
+    order: u32,
+    path: PathBuf,
+}
+
+fn discover_split_milestone_pages(dir: &Path, pages: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            discover_split_milestone_pages(&path, pages)?;
+        } else if path.is_file() && name.ends_with(".milestones.org") {
+            pages.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn split_milestone_page_metadata(
+    path: &Path,
+    org: &Org,
+) -> anyhow::Result<Option<SplitMilestonePage>> {
+    let Some(section) = top_level_headline(org, "Split Milestone Page")
+        .or_else(|| top_level_headline(org, "Milestone Page"))
+        .or_else(|| top_level_headline(org, "Document"))
+    else {
+        return Ok(None);
+    };
+
+    let Some(id) = headline_property(&section, "milestone_id") else {
+        return Ok(None);
+    };
+    let Some(order_text) = headline_property(&section, "milestone_order") else {
+        return Ok(None);
+    };
+    let order = order_text.parse::<u32>().map_err(|err| {
+        anyhow::anyhow!(
+            "Invalid milestone_order {:?} in {}: {err}",
+            order_text,
+            path.display()
+        )
+    })?;
+
+    Ok(Some(SplitMilestonePage {
+        id,
+        order,
+        path: path.to_path_buf(),
+    }))
+}
+
+fn parse_milestones_from_org(org: &Org) -> Vec<Milestone> {
+    if let Some(section) = top_level_headline(org, "Milestones") {
+        return section.headlines().filter_map(parse_milestone_headline).collect();
+    }
+
+    if let Some(section) = top_level_headline(org, "Milestone Content") {
+        return section.headlines().filter_map(parse_milestone_headline).collect();
+    }
+
+    Vec::new()
+}
+
+fn parse_milestone_stubs_from_file(
+    root_path: &Path,
+    org: &Org,
+) -> anyhow::Result<Option<Vec<Milestone>>> {
+    let Some(section) = top_level_headline(org, "Milestones") else {
+        return Ok(None);
+    };
+
+    let stubs: Vec<_> = section
+        .headlines()
+        .filter_map(|headline| {
+            let (id, title) = split_milestone_heading(&headline_title(&headline))?;
+            let page = headline_property(&headline, "milestone_file")?;
+            Some(WikiMilestoneRef {
                 id,
                 title,
-                status: String::new(),
-                deliverables: Vec::new(),
-                verifications: Vec::new(),
-            });
+                status: headline_property(&headline, "status").unwrap_or_default(),
+                depends_on: headline_property(&headline, "depends_on").unwrap_or_default(),
+                page,
+            })
+        })
+        .collect();
+
+    if stubs.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(resolve_wiki_milestones(root_path, stubs)?))
+}
+
+fn parse_milestone_index_from_file(
+    root_path: &Path,
+    org: &Org,
+) -> anyhow::Result<Option<Vec<Milestone>>> {
+    let Some(index) = top_level_headline(org, "Milestone Index") else {
+        return Ok(None);
+    };
+    let Some(table) = headline_tables(&index).into_iter().next() else {
+        return Ok(None);
+    };
+
+    let rows: Vec<Vec<String>> =
+        table_rows(&table).into_iter().filter(|row| !row.is_empty()).collect();
+    if rows.len() < 2 {
+        return Ok(None);
+    }
+
+    let headers = normalized_header_map(&rows[0]);
+    let id_col = required_column(&headers, "milestone")?;
+    let title_col = required_column(&headers, "title")?;
+    let status_col = required_column(&headers, "status")?;
+    let depends_on_col = required_column(&headers, "depends on")?;
+    let page_col = required_column(&headers, "page")?;
+
+    let mut refs = Vec::new();
+    for row in rows.into_iter().skip(1) {
+        let Some(id) = row.get(id_col).map(|value| value.trim()).filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if !is_milestone_id(id) {
+            continue;
         }
-        // Detect sub-headings
-        else if trimmed.starts_with("*** Deliverables") {
-            in_deliverables = true;
-            in_verification = false;
-        } else if trimmed.starts_with("*** Verification") {
-            in_deliverables = false;
-            in_verification = true;
-        } else if trimmed.starts_with("*** ") {
-            in_deliverables = false;
-            in_verification = false;
+
+        let title = row.get(title_col).map_or("", String::as_str).trim();
+        let status = row.get(status_col).map_or("", String::as_str).trim();
+        let depends_on = row.get(depends_on_col).map_or("", String::as_str).trim();
+        let page_cell = row.get(page_col).map_or("", String::as_str).trim();
+        let page = extract_org_link_target(page_cell).unwrap_or_else(|| page_cell.to_string());
+        if page.is_empty() {
+            anyhow::bail!(
+                "Milestone {id} in {} has no Page target",
+                root_path.display()
+            );
         }
-        // Parse :status: property
-        else if trimmed.starts_with(":status:") {
-            if let Some(ref mut ms) = current {
-                if ms.status.is_empty() {
-                    ms.status = trimmed.trim_start_matches(":status:").trim().to_string();
-                }
-            }
+
+        refs.push(WikiMilestoneRef {
+            id: id.to_string(),
+            title: title.to_string(),
+            status: status.to_string(),
+            depends_on: depends_on.to_string(),
+            page,
+        });
+    }
+
+    if refs.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(resolve_wiki_milestones(root_path, refs)?))
+}
+
+#[derive(Debug)]
+struct WikiMilestoneRef {
+    id: String,
+    title: String,
+    status: String,
+    depends_on: String,
+    page: String,
+}
+
+fn resolve_wiki_milestones(
+    root_path: &Path,
+    refs: Vec<WikiMilestoneRef>,
+) -> anyhow::Result<Vec<Milestone>> {
+    let root_dir = root_path.parent().unwrap_or_else(|| Path::new("."));
+    let root_dir = root_dir.canonicalize().unwrap_or_else(|_| root_dir.to_path_buf());
+    let mut milestones = Vec::with_capacity(refs.len());
+
+    for reference in refs {
+        let page_path = resolve_wiki_page(&root_dir, &reference.page)?;
+        let mut milestone = parse_detail_milestone(&page_path, &reference.id)?;
+
+        if !reference.title.is_empty() && reference.title != milestone.title {
+            anyhow::bail!(
+                "Milestone {} title mismatch: root has {:?}, detail page {} has {:?}",
+                reference.id,
+                reference.title,
+                page_path.display(),
+                milestone.title
+            );
         }
-        // Parse deliverable checkboxes
-        else if in_deliverables && (trimmed.starts_with("- [") || trimmed.starts_with("+ [")) {
-            if let Some(ref mut ms) = current {
-                let checked = trimmed.contains("[X]") || trimmed.contains("[x]");
-                let text = trimmed
-                    .trim_start_matches("- [X] ")
-                    .trim_start_matches("- [x] ")
-                    .trim_start_matches("- [ ] ")
-                    .trim_start_matches("+ [X] ")
-                    .trim_start_matches("+ [x] ")
-                    .trim_start_matches("+ [ ] ")
-                    .to_string();
-                ms.deliverables.push(Deliverable { text, checked });
-            }
+
+        if !reference.status.is_empty()
+            && reference.status != "unspecified"
+            && !milestone.status.is_empty()
+            && reference.status != milestone.status
+        {
+            anyhow::bail!(
+                "Milestone {} status mismatch: root has {:?}, detail page {} has {:?}",
+                reference.id,
+                reference.status,
+                page_path.display(),
+                milestone.status
+            );
         }
-        // Parse verification entries
-        else if in_verification && trimmed.starts_with("- test_name:") {
-            if let Some(ref mut ms) = current {
-                let test_name = trimmed.trim_start_matches("- test_name:").trim().to_string();
-                ms.verifications.push(Verification {
-                    test_name,
-                    status: "pending".to_string(),
-                });
-            }
-        } else if in_verification && trimmed.starts_with("status:") {
-            if let Some(ref mut ms) = current {
-                if let Some(v) = ms.verifications.last_mut() {
-                    v.status = trimmed.trim_start_matches("status:").trim().to_string();
-                }
+
+        if normalized_dependency_list(&reference.depends_on)
+            != normalized_dependency_list(&milestone.depends_on)
+        {
+            anyhow::bail!(
+                "Milestone {} depends_on mismatch: root has {:?}, detail page {} has {:?}",
+                reference.id,
+                reference.depends_on,
+                page_path.display(),
+                milestone.depends_on
+            );
+        }
+
+        if milestone.status.is_empty() {
+            milestone.status = reference.status;
+        }
+        milestones.push(milestone);
+    }
+
+    Ok(milestones)
+}
+
+fn resolve_wiki_page(root_dir: &Path, target: &str) -> anyhow::Result<PathBuf> {
+    let target = target.strip_prefix("file:").unwrap_or(target);
+    let target = target.split_once("::").map_or(target, |(file, _)| file);
+    let target = target.split_once('#').map_or(target, |(file, _)| file);
+
+    if target.starts_with("http://") || target.starts_with("https://") {
+        anyhow::bail!("Wiki milestone page must be a local file path: {target}");
+    }
+
+    let page_path = root_dir.join(target);
+    let canonical = page_path.canonicalize().map_err(|err| {
+        anyhow::anyhow!(
+            "Milestone page {} does not exist or is unreadable: {err}",
+            page_path.display()
+        )
+    })?;
+    if !canonical.starts_with(root_dir) {
+        anyhow::bail!(
+            "Milestone page {} escapes wiki root {}",
+            canonical.display(),
+            root_dir.display()
+        );
+    }
+    Ok(canonical)
+}
+
+fn parse_detail_milestone(path: &Path, expected_id: &str) -> anyhow::Result<Milestone> {
+    let content = std::fs::read_to_string(path)?;
+    let milestones = parse_milestones(&content);
+    let mut matching: Vec<_> =
+        milestones.into_iter().filter(|milestone| milestone.id == expected_id).collect();
+
+    match matching.len() {
+        1 => Ok(matching.remove(0)),
+        0 => anyhow::bail!(
+            "Milestone detail page {} does not contain expected milestone {}",
+            path.display(),
+            expected_id
+        ),
+        count => anyhow::bail!(
+            "Milestone detail page {} contains {} copies of milestone {}",
+            path.display(),
+            count,
+            expected_id
+        ),
+    }
+}
+
+fn top_level_headline(org: &Org, title: &str) -> Option<Headline> {
+    org.document().headlines().find(|headline| headline_title(headline) == title)
+}
+
+fn parse_milestone_headline(headline: Headline) -> Option<Milestone> {
+    let (id, title) = split_milestone_heading(&headline_title(&headline))?;
+    Some(Milestone {
+        id,
+        title,
+        status: headline_property(&headline, "status").unwrap_or_default(),
+        depends_on: headline_property(&headline, "depends_on").unwrap_or_default(),
+        deliverables: parse_deliverables(&headline),
+        verifications: parse_verification(&headline),
+    })
+}
+
+fn normalized_dependency_list(value: &str) -> Vec<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("none.")
+    {
+        return Vec::new();
+    }
+
+    trimmed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.trim_end_matches('.').to_string())
+        .filter(|value| !value.eq_ignore_ascii_case("none"))
+        .collect()
+}
+
+fn split_milestone_heading(title: &str) -> Option<(String, String)> {
+    let (id, rest) = title.split_once(':')?;
+    let id = id.trim();
+    if !is_milestone_id(id) {
+        return None;
+    }
+    Some((id.to_string(), rest.trim().to_string()))
+}
+
+fn is_milestone_id(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('M') else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+fn headline_title(headline: &Headline) -> String {
+    headline.title_raw().trim().to_string()
+}
+
+fn headline_property(headline: &Headline, key: &str) -> Option<String> {
+    property_value(headline.properties(), key)
+}
+
+fn property_value(drawer: Option<PropertyDrawer>, key: &str) -> Option<String> {
+    drawer.and_then(|drawer| {
+        drawer.iter().find_map(|(property_key, value)| {
+            property_key
+                .to_string()
+                .eq_ignore_ascii_case(key)
+                .then(|| value.to_string().trim().to_string())
+        })
+    })
+}
+
+fn parse_deliverables(milestone: &Headline) -> Vec<Deliverable> {
+    let Some(deliverables) = child_headline(milestone, "Deliverables") else {
+        return Vec::new();
+    };
+
+    let mut parsed = Vec::new();
+    for list in headline_lists(&deliverables) {
+        for item in list.items() {
+            let Some(checkbox) = item.checkbox() else {
+                continue;
+            };
+            let checked = checkbox.to_string().eq_ignore_ascii_case("x");
+            let text = list_item_text(&item);
+            if !text.is_empty() {
+                parsed.push(Deliverable { text, checked });
             }
         }
     }
+    parsed
+}
 
-    if let Some(ms) = current {
-        milestones.push(ms);
+fn parse_verification(milestone: &Headline) -> Vec<Verification> {
+    let Some(verification) = child_headline(milestone, "Verification") else {
+        return Vec::new();
+    };
+
+    let mut parsed = Vec::new();
+    for list in headline_lists(&verification) {
+        for item in list.items() {
+            if let Some(entry) = parse_verification_entry(&list_item_text(&item)) {
+                parsed.push(entry);
+            }
+        }
+    }
+    parsed
+}
+
+fn child_headline(parent: &Headline, title: &str) -> Option<Headline> {
+    parent
+        .headlines()
+        .find(|headline| headline_title(headline).eq_ignore_ascii_case(title))
+}
+
+fn headline_lists(headline: &Headline) -> Vec<List> {
+    headline
+        .section()
+        .into_iter()
+        .flat_map(|section| section.syntax().children().filter_map(List::cast))
+        .collect()
+}
+
+fn headline_tables(headline: &Headline) -> Vec<OrgTable> {
+    headline
+        .section()
+        .into_iter()
+        .flat_map(|section| section.syntax().children().filter_map(OrgTable::cast))
+        .collect()
+}
+
+fn table_rows(table: &OrgTable) -> Vec<Vec<String>> {
+    table
+        .syntax()
+        .children()
+        .filter_map(OrgTableRow::cast)
+        .filter(|row| !row.is_rule())
+        .map(|row| parse_table_row(&row.raw()))
+        .collect()
+}
+
+fn parse_table_row(raw: &str) -> Vec<String> {
+    raw.lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn normalized_header_map(headers: &[String]) -> HashMap<String, usize> {
+    headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| (normalize_header(header), index))
+        .collect()
+}
+
+fn normalize_header(header: &str) -> String {
+    header
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn required_column(headers: &HashMap<String, usize>, name: &str) -> anyhow::Result<usize> {
+    headers
+        .get(&normalize_header(name))
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("Milestone Index table is missing required column {name:?}"))
+}
+
+fn extract_org_link_target(value: &str) -> Option<String> {
+    let start = value.find("[[")?;
+    let rest = &value[start + 2..];
+    let end = rest.find(']')?;
+    Some(rest[..end].trim().strip_prefix("file:").unwrap_or(&rest[..end]).to_string())
+}
+
+fn list_item_text(item: &orgize::ast::ListItem) -> String {
+    let raw = item.raw();
+    let mut lines = raw.lines();
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+
+    let mut text = Vec::new();
+    text.push(strip_list_marker(first).to_string());
+    text.extend(lines.map(|line| line.trim().to_string()));
+    text.join("\n").trim().to_string()
+}
+
+fn strip_list_marker(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    let after_bullet = if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        rest
+    } else if let Some(index) = trimmed.find(|c| c == '.' || c == ')') {
+        let (candidate, rest) = trimmed.split_at(index + 1);
+        if candidate[..candidate.len() - 1].chars().all(|c| c.is_ascii_digit())
+            && rest.starts_with(' ')
+        {
+            &rest[1..]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    after_bullet
+        .strip_prefix("[X] ")
+        .or_else(|| after_bullet.strip_prefix("[x] "))
+        .or_else(|| after_bullet.strip_prefix("[ ] "))
+        .or_else(|| after_bullet.strip_prefix("[-] "))
+        .unwrap_or(after_bullet)
+}
+
+fn parse_verification_entry(text: &str) -> Option<Verification> {
+    let mut test_name = None;
+    let mut status = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "test_name" => test_name = Some(value.trim().to_string()),
+            "status" => status = Some(value.trim().to_string()),
+            _ => {}
+        }
     }
 
-    milestones
+    test_name.map(|test_name| Verification {
+        test_name,
+        status: status.unwrap_or_else(|| "pending".to_string()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_ignores_non_executable_second_level_headings() {
+        let content = r#"#+TITLE: Test
+
+* Introduction
+** Specification References
+   This heading is navigation, not a milestone.
+
+* Milestones
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Create skeleton
+
+*** Verification
+    - test_name: test_bootstrap
+      status: pending
+
+* Milestone Groups
+** Foundation
+   This heading is also navigation.
+"#;
+
+        let milestones = parse_milestones(content);
+        assert_eq!(milestones.len(), 1);
+        assert_eq!(milestones[0].id, "M0");
+        assert_eq!(milestones[0].title, "Bootstrap");
+        assert_eq!(milestones[0].deliverables[0].text, "Create skeleton");
+        assert_eq!(milestones[0].verifications[0].test_name, "test_bootstrap");
+    }
+
+    #[test]
+    fn parser_reads_split_milestone_content_section() {
+        let content = r#"#+TITLE: M8B: Persistent MemWalk Storage
+
+* Split Milestone Page
+** Spec References
+   Navigation only.
+** Navigation
+   Navigation only.
+
+* Milestone Content
+** M8B: Persistent MemWalk Storage
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [x] Persist blobs
+
+*** Verification
+    - test_name: test_memwalk_persistence
+      status: passing
+"#;
+
+        let milestones = parse_milestones(content);
+        assert_eq!(milestones.len(), 1);
+        assert_eq!(milestones[0].id, "M8B");
+        assert_eq!(milestones[0].status, "planned");
+        assert!(milestones[0].deliverables[0].checked);
+        assert_eq!(
+            milestones[0].verifications[0].test_name,
+            "test_memwalk_persistence"
+        );
+    }
+
+    #[test]
+    fn parser_resolves_wiki_index_pages_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Implementation.milestones.org");
+        let pages = tmp.path().join("milestones/implementation");
+        std::fs::create_dir_all(&pages).unwrap();
+
+        std::fs::write(
+            pages.join("M000-bootstrap.milestones.org"),
+            r#"#+TITLE: M0: Bootstrap
+
+* Split Milestone Page
+** Navigation
+
+* Milestone Content
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Bootstrap
+
+*** Verification
+    - test_name: test_bootstrap
+      status: pending
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            pages.join("M008B-storage.milestones.org"),
+            r#"#+TITLE: M8B: Storage
+
+* Split Milestone Page
+** Navigation
+
+* Milestone Content
+** M8B: Storage
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Store data
+
+*** Verification
+    - test_name: test_storage
+      status: pending
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &root,
+            r#"#+TITLE: Implementation
+
+* Document
+  :PROPERTIES:
+  :current_milestone: M0
+  :END:
+
+* Introduction
+
+* Milestone Index
+  | Milestone | Title | Group | Status | Depends on | Page |
+  |---|---|---|---|---|---|
+  | M0 | Bootstrap | Foundation | planned | None | [[./milestones/implementation/M000-bootstrap.milestones.org][M0: Bootstrap]] |
+  | M8B | Storage | Foundation | planned | M0 | [[./milestones/implementation/M008B-storage.milestones.org][M8B: Storage]] |
+"#,
+        )
+        .unwrap();
+
+        let milestones = parse_milestones_from_file(&root).unwrap();
+        assert_eq!(milestones.len(), 2);
+        assert_eq!(milestones[0].id, "M0");
+        assert_eq!(milestones[1].id, "M8B");
+        assert_eq!(milestones[1].deliverables[0].text, "Store data");
+    }
+
+    #[test]
+    fn parser_reads_split_only_directory_by_milestone_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pages = tmp.path().join("milestones/implementation");
+        std::fs::create_dir_all(&pages).unwrap();
+
+        std::fs::write(
+            pages.join("M008B-storage.milestones.org"),
+            r#"#+TITLE: M8B: Storage
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M8B
+  :milestone_order: 2
+  :milestone_group: Foundation
+  :END:
+
+* Milestone Content
+** M8B: Storage
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Store data
+
+*** Verification
+    - test_name: test_storage
+      status: pending
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            pages.join("M000-bootstrap.milestones.org"),
+            r#"#+TITLE: M0: Bootstrap
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M0
+  :milestone_order: 1
+  :milestone_group: Foundation
+  :END:
+
+* Milestone Content
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [ ] Bootstrap
+
+*** Verification
+    - test_name: test_bootstrap
+      status: pending
+"#,
+        )
+        .unwrap();
+
+        let milestones = parse_milestones_from_file(&pages).unwrap();
+        assert_eq!(milestones.len(), 2);
+        assert_eq!(milestones[0].id, "M0");
+        assert_eq!(milestones[1].id, "M8B");
+        assert_eq!(milestones[1].depends_on, "M0");
+    }
 }

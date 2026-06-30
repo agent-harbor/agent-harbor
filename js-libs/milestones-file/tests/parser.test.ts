@@ -2,12 +2,16 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Tests for the status file parser.
+ * Tests for the milestone file parser.
  */
 
 import { describe, it, expect } from 'vitest';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   parseStatusFile,
+  parseStatusFileFromPath,
   getCurrentMilestone,
   getNextMilestone,
   areAllDeliverablesCompleted,
@@ -210,6 +214,202 @@ describe('parseStatusFile', () => {
     expect(result.references).toHaveLength(2);
     expect(result.references).toContain('ref1.md');
     expect(result.references).toContain('ref2.md');
+  });
+
+  it('parses split milestone detail pages with suffix milestone ids', () => {
+    const content = `#+TITLE: M8B Detail
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M8B
+  :milestone_index: ../../GRIP-Implementation.milestones.org
+  :END:
+
+* Milestone Content
+
+** M8B: Typed IR Bridge
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+*** Deliverables
+    - [ ] Build bridge
+
+*** Verification
+    - test_name: bridge_test
+      description: Verifies bridge
+      status: pending
+`;
+
+    const result = parseStatusFile(content);
+
+    expect(result.document.currentMilestone).toBe('M8B');
+    expect(result.milestones).toHaveLength(1);
+    expect(result.milestones[0]?.id).toBe('M8B');
+    expect(result.milestones[0]?.dependsOn).toBe('M8');
+    expect(result.milestones[0]?.deliverables[0]?.description).toBe('Build bridge');
+  });
+
+  it('resolves milestone wiki roots through the ordered milestone index', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'milestones-file-wiki-'));
+    const detailDir = path.join(tempDir, 'milestones');
+    await fs.mkdir(detailDir);
+
+    await fs.writeFile(
+      path.join(detailDir, 'M8.milestones.org'),
+      `#+TITLE: M8
+
+* Split Milestone Page
+
+* Milestone Content
+
+** M8: Base
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Base deliverable
+
+*** Verification
+    - test_name: base_test
+      description: Base test
+      status: passing
+`,
+      'utf-8',
+    );
+    await fs.writeFile(
+      path.join(detailDir, 'M8B.milestones.org'),
+      `#+TITLE: M8B
+
+* Split Milestone Page
+
+* Milestone Content
+
+** M8B: Bridge
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+*** Deliverables
+    - [ ] Bridge deliverable
+
+*** Verification
+    - test_name: bridge_test
+      description: Bridge test
+      status: pending
+`,
+      'utf-8',
+    );
+
+    const rootPath = path.join(tempDir, 'GRIP-Implementation.milestones.org');
+    await fs.writeFile(
+      rootPath,
+      `#+TITLE: Wiki Root
+
+* Document
+  :PROPERTIES:
+  :next_steps: Continue
+  :last_updated: 2026-06-29
+  :current_milestone: M8
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Test wiki root
+  :related_specs:
+  :END:
+
+* Milestone Index
+
+  | Milestone | Title  | Group | Status    | Depends on | Page                                    |
+  |-----------+--------+-------+-----------+------------+-----------------------------------------|
+  | M8        | Base   | Core  | completed |            | [[file:milestones/M8.milestones.org][M8]]   |
+  | M8B       | Bridge | Core  | planned   | M8         | [[file:milestones/M8B.milestones.org][M8B]] |
+`,
+      'utf-8',
+    );
+
+    const result = await parseStatusFileFromPath(rootPath);
+
+    expect(result.wiki?.rootPath).toBe(rootPath);
+    expect(result.milestones.map(m => m.id)).toEqual(['M8', 'M8B']);
+    expect(result.milestones[1]?.name).toBe('Bridge');
+    expect(result.milestones[1]?.dependsOn).toBe('M8');
+    expect(result.milestones[1]?.deliverables[0]?.description).toBe('Bridge deliverable');
+  });
+
+  it('parses split-only milestone directories by page order metadata', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'milestones-file-directory-'));
+    const detailDir = path.join(tempDir, 'implementation');
+    await fs.mkdir(detailDir);
+
+    await fs.writeFile(
+      path.join(detailDir, 'M8B.milestones.org'),
+      `#+TITLE: M8B
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M8B
+  :milestone_order: 2
+  :milestone_group: Core
+  :END:
+
+* Milestone Content
+
+** M8B: Bridge
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+*** Deliverables
+    - [ ] Bridge deliverable
+
+*** Verification
+    - test_name: bridge_test
+      description: Bridge test
+      status: pending
+`,
+      'utf-8',
+    );
+    await fs.writeFile(
+      path.join(detailDir, 'M8.milestones.org'),
+      `#+TITLE: M8
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M8
+  :milestone_order: 1
+  :milestone_group: Core
+  :END:
+
+* Milestone Content
+
+** M8: Base
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Base deliverable
+
+*** Verification
+    - test_name: base_test
+      description: Base test
+      status: passing
+`,
+      'utf-8',
+    );
+
+    const result = await parseStatusFileFromPath(detailDir);
+
+    expect(result.wiki?.rootKind).toBe('directory');
+    expect(result.milestones.map(m => m.id)).toEqual(['M8', 'M8B']);
+    expect(result.document.currentMilestone).toBe('M8');
+    expect(result.milestones[1]?.dependsOn).toBe('M8');
   });
 });
 

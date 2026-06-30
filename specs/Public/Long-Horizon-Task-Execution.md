@@ -903,13 +903,13 @@ This enables the research agent to conduct deep research across multiple platfor
 The execution phases can be driven manually via CLI commands, each producing
 a well-defined set of output files:
 
-| Phase          | Command              | Input                         | Output Files                                                    |
-| -------------- | -------------------- | ----------------------------- | --------------------------------------------------------------- |
-| Research       | `ah research "idea"` | Project description           | Feature map files (`specs/features/*.org`), `Feature-Index.org` |
-| Specification  | `ah spec "idea"`     | Description + feature catalog | PRD.md, Architecture.md, API.md, Spec-Index.md                  |
-| Planning       | `ah plan`            | Specs + features              | `.milestones.org` with deliverables and verification            |
-| Implementation | `ah implement`       | `.milestones.org`             | Code changes, test results, milestone status updates            |
-| Review         | `ah review`          | Code changes (git diff)       | Review JSON per reviewer type                                   |
+| Phase          | Command              | Input                                          | Output Files                                                    |
+| -------------- | -------------------- | ---------------------------------------------- | --------------------------------------------------------------- |
+| Research       | `ah research "idea"` | Project description                            | Feature map files (`specs/features/*.org`), `Feature-Index.org` |
+| Specification  | `ah spec "idea"`     | Description + feature catalog                  | PRD.md, Architecture.md, API.md, Spec-Index.md                  |
+| Planning       | `ah plan`            | Specs + features                               | `.milestones.org` with deliverables and verification            |
+| Implementation | `ah implement`       | `.milestones.org` or split milestone directory | Code changes, test results, milestone status updates            |
+| Review         | `ah review`          | Code changes (git diff)                        | Review JSON per reviewer type                                   |
 
 ### Workflow Pipeline
 
@@ -1782,6 +1782,15 @@ flowchart TD
 ### Milestone File Integration
 
 The loop driver orchestrates work through **milestone files** (`.milestones.org`) that track implementation progress. See [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) for the complete specification.
+
+Milestone files may be inline plans, indexed milestone wiki roots, or
+split-only milestone directories. For wiki inputs, the loop driver first
+extracts the authoritative ordered milestone list from the root execution index
+or split-page `:milestone_order:` metadata, resolves each entry to its detail
+page, and then runs the same implementation -> review -> supervisor loop over
+that normalized list. Navigation headings, reading lists, and grouping tables
+are context only; they are not executable milestones unless they appear in the
+authoritative execution index or split-page metadata.
 
 #### Implementation Agent Responsibility
 

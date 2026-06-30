@@ -2,18 +2,18 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Type definitions for org-mode status files.
+ * Type definitions for org-mode milestone files.
  *
- * Status files are used to track progress on multi-milestone projects.
+ * Milestone files are used to track progress on multi-milestone projects.
  * They follow the org-mode format with specific sections and properties.
  *
- * @see specs/Public/Status-Files.md
+ * @see specs/Public/Milestones-Files.md
  */
 // =============================================================================
 // Error Types
 // =============================================================================
 /**
- * Error thrown when parsing a status file fails.
+ * Error thrown when parsing a milestone file fails.
  */
 export class StatusFileParseError extends Error {
     line;

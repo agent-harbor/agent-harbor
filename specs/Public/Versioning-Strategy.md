@@ -81,7 +81,7 @@ The version is maintained in multiple locations that must be kept in sync:
 | `webui/shared/package.json`               | `version`                    | `X.Y.Z`   |
 | `webui/e2e-tests/package.json`            | `version`                    | `X.Y.Z`   |
 | `js-libs/sse-client/package.json`         | `version`                    | `X.Y.Z`   |
-| `js-libs/status-file/package.json`        | `version`                    | `X.Y.Z`   |
+| `js-libs/milestones-file/package.json`    | `version`                    | `X.Y.Z`   |
 | `js-libs/rest-client/package.json`        | `version`                    | `X.Y.Z`   |
 | `packages/loop-driver/package.json`       | `version`                    | `X.Y.Z`   |
 | `apps/macos/.../Info.plist`               | `CFBundleShortVersionString` | `X.Y`     |

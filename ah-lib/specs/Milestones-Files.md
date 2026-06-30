@@ -25,6 +25,9 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
 - Milestone files use the extension `.milestones.org`
 - They are placed in `specs/Public/` or subdirectories alongside related specification files
 - Naming convention: `<InitiativeName>.milestones.org` (e.g., `MVP.milestones.org`, `TUI.milestones.org`)
+- Large initiatives MAY be split into a milestone wiki. The entry point may be
+  either an index `.milestones.org` file or a directory of split milestone pages
+  such as `milestones/<initiative>/`.
 
 ## Property Syntax
 
@@ -50,7 +53,31 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
 
 The linter enforces this requirement and will reject files using the single-line property syntax.
 
-## Document Structure
+## Supported Layouts
+
+Three layouts are supported:
+
+1. **Inline milestone plan**: one `.milestones.org` file contains all milestone
+   headings, deliverables, and verification entries.
+2. **Indexed milestone wiki plan**: one root `.milestones.org` file contains
+   the authoritative execution index, while each detailed milestone body lives
+   in a separate `.milestones.org` page.
+3. **Split-only milestone wiki directory**: a directory contains one
+   `.milestones.org` page per executable milestone. Each page carries
+   `:milestone_id:` and `:milestone_order:` metadata in its page property
+   drawer.
+
+All three layouts are valid inputs to `ah implement`. Implementations MUST parse
+milestones only from the authoritative execution section described below; they
+MUST NOT treat arbitrary `**` headings in explanatory sections as milestones.
+Milestone tools MUST use an Org-mode parser or AST layer for document
+structure. Regexes or line scans are acceptable only inside already-scoped
+format-specific content, such as extracting `test_name:` fields from a
+`*** Verification` list item after the Org parser has identified the relevant
+subtree. A parser that treats every `**` heading in the file as an executable
+milestone is not conforming.
+
+## Inline Document Structure
 
 Milestone files have a strict structure with **exactly these sections** in order:
 
@@ -102,6 +129,169 @@ Milestone files have a strict structure with **exactly these sections** in order
 ** M1: <Next Milestone>
    ...
 ```
+
+## Milestone Wiki Structure
+
+Milestone wiki plans are for very large plans where a single file would be too
+large for routine agent context. A wiki plan has these parts:
+
+1. **Optional root index file**: an indexed wiki file passed to
+   `ah implement --file`.
+2. **Detail pages**: one file per implementation milestone or acceptance gate.
+3. **Optional navigation sections**: group tables, reading lists, and generated
+   prev/next links. These are never authoritative for execution unless they are
+   also represented in the execution index.
+4. **Split-only directory entry point**: when no root index is kept, the
+   directory containing split pages is passed to `ah implement --file`.
+
+### Indexed Root File
+
+An indexed root file MUST contain the normal `#+TITLE`, `* Document`, and
+`* Introduction` sections. It MUST also contain one authoritative execution
+index in one of these forms:
+
+1. A `* Milestones` section with milestone stubs:
+
+   ```org
+   * Milestones
+
+   ** M0: Linux Nix Bootstrap
+      :PROPERTIES:
+      :status: in_progress
+      :depends_on:
+      :milestone_file: milestones/implementation/M000-linux-nix-bootstrap.milestones.org
+      :END:
+   ```
+
+2. A `* Milestone Index` section with a table whose header includes at least
+   `Milestone`, `Title`, `Status`, `Depends on`, and `Page` columns:
+
+   ```org
+   * Milestone Index
+     | Milestone | Title               | Status      | Depends on | Page |
+     |---+---+---+---+---|
+     | M0 | Linux Nix Bootstrap | in_progress |            | [[./milestones/implementation/M000-linux-nix-bootstrap.milestones.org][M0]] |
+   ```
+
+The `* Milestones` stub form is preferred for new files because it reuses the
+same property drawer and dependency vocabulary as inline plans. The table form
+is supported for generated wiki indexes where a compact sortable overview is
+more useful.
+
+If both forms are present, `* Milestones` is authoritative and `* Milestone
+Index` is treated as a derived navigation table. Generators MUST keep duplicate
+representations synchronized.
+
+The root MAY contain additional top-level sections such as `* Milestone Wiki
+Layout`, `* Milestone Groups`, and `* References`. Headings inside those
+sections are explanatory or navigational. They MUST NOT be considered executable
+milestones by `ah implement`, `ah milestone list`, or milestone lint.
+
+### Split-Only Directory
+
+A split-only milestone wiki directory is valid when each executable page:
+
+- is a `.milestones.org` file under the directory, discovered recursively;
+- contains a `* Split Milestone Page`, `* Milestone Page`, or `* Document`
+  property drawer with `:milestone_id:` and `:milestone_order:`;
+- contains exactly one executable milestone under `* Milestone Content` or a
+  single inline `* Milestones` section;
+- stores the executable milestone's `:status:` and `:depends_on:` on that
+  detail page.
+
+The directory is the entry point passed to `ah implement --file`. The ordered
+execution list is built by sorting pages by numeric `:milestone_order:`. IDs and
+orders MUST be unique. There is no generated root-index file to synchronize;
+status changes are written back to the split detail page.
+
+### Ordered Milestone Extraction
+
+For a wiki plan, the root index or split-page metadata defines the ordered list
+that execution tools consume. `ah implement` MUST extract milestones using this
+algorithm:
+
+1. Read the path passed by the user.
+2. If the path is a directory, discover split pages recursively, parse their
+   page metadata, sort by `:milestone_order:`, and parse each detail page.
+3. If the path is a file, choose the authoritative execution index:
+   - Prefer `* Milestones` when it contains at least one milestone heading with
+     a `:milestone_file:` property.
+   - Otherwise use `* Milestone Index` when it contains a table with the
+     required columns.
+   - Otherwise treat the file as an inline milestone plan and parse only the
+     `** <ID>: <Title>` headings directly under `* Milestones`.
+4. Preserve source order exactly for file-backed indexes, or numeric
+   `:milestone_order:` for split-only directories. The first executable entry is
+   execution position 1, the second is position 2, and so on.
+5. For each entry, build a normalized record:
+   - `id`: milestone ID, such as `M0`, `M17B`, or `IP-M1`.
+   - `title`: human-readable milestone title.
+   - `status`: one of the milestone status values.
+   - `depends_on`: zero or more milestone IDs or approved dependency expressions.
+   - `page`: path to the detail page, relative to the root index file or split
+     directory.
+6. Reject the plan before launching agents if:
+   - an ID is duplicated in the execution index;
+   - a split-only directory has duplicate `:milestone_order:` values;
+   - a `page` path is missing, escapes the wiki root, or does not exist;
+   - the detail page does not contain exactly one executable milestone body with
+     the same ID;
+   - an indexed root and detail page disagree on `title`, `status`, or
+     `depends_on`;
+   - `:current_milestone:` names an ID absent from the extracted list.
+
+Milestone selectors operate on the extracted ordered list:
+
+- `ah implement M17B` selects the entry whose `id` is `M17B`.
+- `ah implement M3-M5` selects the contiguous extracted entries from ID `M3`
+  through ID `M5`, inclusive. Both endpoints must be present.
+- Omitting a selector selects every extracted entry whose status is `planned`,
+  `in_progress`, `partially_completed`, or empty, after dependency gating.
+
+Dependency gating uses the extracted list plus `:depends_on:`. A milestone can
+start only when every dependency that names another extracted milestone is
+`completed` or `done`. Non-ID dependency expressions such as
+`MilestoneCoverage(...)` or `computeProfileClosure(...)` are allowed only when
+the plan documents them in `:external_prereqs:` or in a generated dependency
+closure section; otherwise they are treated as unresolved dependencies.
+
+### Detail Pages
+
+Each detail page MUST contain exactly one implementation milestone body. The
+body MAY be represented as either:
+
+1. A normal inline plan with `* Document`, `* Introduction`, and `* Milestones`
+   containing exactly one `** <ID>: <Name>` heading.
+2. A split page with navigation metadata plus a `* Milestone Content` section
+   containing exactly one `** <ID>: <Name>` heading.
+
+For indexed wiki roots, the executable milestone heading in a detail page MUST
+match the root index row or stub:
+
+- ID and title match the root.
+- `:status:` and `:depends_on:` match the root before work starts.
+- `*** Deliverables` and `*** Verification` are present on the detail page.
+- `*** Required Test Roots` MAY be present to give a richer implementation
+  handoff checklist; it supplements but does not replace `*** Verification`.
+
+For new split pages, generated page metadata SHOULD use a property drawer under
+`* Document`, `* Milestone Page`, or `* Split Milestone Page` instead of
+top-level `#+PROPERTY:` lines, so the same linter rules apply to inline and
+wiki plans.
+
+### Page Resolution and Updates
+
+`ah implement` resolves `:milestone_file:` and table `Page` links relative to
+the root index file. Split-only directory pages are resolved relative to the
+directory entry point. When implementing a wiki milestone, agents receive the
+detail page path, and also the root index path when one exists.
+
+Milestone state is duplicated in the root index for dashboard and selection
+speed. The detail page remains the source of truth for deliverables,
+verification entries, implementation details, key source files, and outstanding
+tasks. When a milestone status changes in an indexed wiki, the supervisor MUST
+update both the detail page and the root index before advancing. In a split-only
+wiki directory, the supervisor updates the detail page only.
 
 ## Mandatory Properties
 

@@ -19,7 +19,7 @@
 import { Command } from 'commander';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
-import { parseStatusFileFromPath } from '@agent-harbor/status-file';
+import { parseStatusFileFromPath } from '@agent-harbor/milestones-file';
 import { createLoopDriver, LoopDriver, type LoopEventHandler } from './driver.js';
 import { generateSummary } from './dump/summary.js';
 import { defaultAcpAgentCmd, defaultApiBaseUrl } from './api-url.js';
@@ -45,7 +45,8 @@ program
   .requiredOption('-p, --prompt <text>', 'Task prompt to execute')
   .option('-d, --dump <dir>', 'Directory to store dump data')
   .option('-a, --api-url <url>', 'REST API base URL', defaultApiBaseUrl())
-  .option('-s, --status-file <path>', 'Path to status.org file')
+  .option('-s, --status-file <path>', 'Path to .status.org or .milestones.org file')
+  .option('--milestones-file <path>', 'Alias for --status-file')
   .requiredOption(
     '--strategy <strategy>',
     'Execution strategy (ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING)',
@@ -194,6 +195,7 @@ interface RunOptions {
   dump?: string;
   apiUrl: string;
   statusFile?: string;
+  milestonesFile?: string;
   strategy: string;
   agent: string;
   model: string;
@@ -224,7 +226,8 @@ async function runCommand(options: RunOptions): Promise<void> {
   // Resolve paths
   const workspace = path.resolve(options.workspace);
   const dumpDir = options.dump ? path.resolve(options.dump) : undefined;
-  const statusFilePath = options.statusFile ? path.resolve(options.statusFile) : undefined;
+  const statusFileInput = options.statusFile ?? options.milestonesFile;
+  const statusFilePath = statusFileInput ? path.resolve(statusFileInput) : undefined;
 
   // Validate workspace exists
   try {

@@ -1446,7 +1446,7 @@ agent-harbor/fleets/
 │   │           ├── default.nix            # makeMacOSVM function
 │   │           └── yaml-automation.nix    # YAML automation runner
 │   ├── rust-toolchain.nix                  # Rust toolchain config
-│   └── ah-status-lint.nix                  # Status file linter
+│   └── ah-cli.nix                          # Includes the in-process `ah lint` status/milestone linter
 ├── crates/
 │   └── ah-harness-vm/                      # Rust VM lifecycle management
 │       ├── src/

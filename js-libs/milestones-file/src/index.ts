@@ -2,9 +2,9 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * @agent-harbor/status-file - Org-mode status file parser and writer.
+ * @agent-harbor/milestones-file - Org-mode milestone file parser and writer.
  *
- * This package provides tools for reading and writing .status.org files,
+ * This package provides tools for reading and writing .milestones.org files,
  * which are used to track progress on multi-milestone projects in Agent Harbor.
  *
  * @example
@@ -14,10 +14,10 @@
  *   writeStatusFile,
  *   getCurrentMilestone,
  *   advanceToNextMilestone,
- * } from '@agent-harbor/status-file';
+ * } from '@agent-harbor/milestones-file';
  *
- * // Parse a status file
- * const content = await fs.readFile('project.status.org', 'utf-8');
+ * // Parse a milestone file
+ * const content = await fs.readFile('project.milestones.org', 'utf-8');
  * const statusFile = parseStatusFile(content);
  *
  * // Get current milestone
@@ -28,7 +28,7 @@
  * const updated = advanceToNextMilestone(statusFile);
  * if (updated) {
  *   const output = writeStatusFile(updated);
- *   await fs.writeFile('project.status.org', output);
+ *   await fs.writeFile('project.milestones.org', output);
  * }
  * ```
  *
@@ -44,6 +44,8 @@ export type {
   VerificationEntry,
   VerificationStatus,
   SourceFileEntry,
+  MilestoneWikiMetadata,
+  MilestoneWikiEntry,
 } from './types.js';
 
 // Re-export error types

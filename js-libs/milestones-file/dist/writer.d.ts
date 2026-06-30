@@ -2,12 +2,12 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Writer for org-mode status files.
+ * Writer for org-mode milestone files.
  *
- * Converts structured data back to .status.org format following the specification
- * in specs/Public/Status-Files.md.
+ * Converts structured data back to .milestones.org format following the
+ * specification in specs/Public/Milestones-Files.md.
  *
- * @see specs/Public/Status-Files.md
+ * @see specs/Public/Milestones-Files.md
  */
 import type { Milestone, SourceFileEntry, StatusFile, VerificationEntry } from './types.js';
 /**
@@ -19,19 +19,19 @@ import type { Milestone, SourceFileEntry, StatusFile, VerificationEntry } from '
  * @example
  * ```typescript
  * const content = writeStatusFile(statusFile);
- * await fs.writeFile('project.status.org', content);
+ * await fs.writeFile('project.milestones.org', content);
  * ```
  */
 export declare function writeStatusFile(statusFile: StatusFile): string;
 /**
- * Writes a status file to disk.
+ * Writes a milestone file to disk.
  *
  * @param filePath - Path to write the file
  * @param statusFile - Structured status file data
  *
  * @example
  * ```typescript
- * await writeStatusFileToPath('./project.status.org', statusFile);
+ * await writeStatusFileToPath('./project.milestones.org', statusFile);
  * ```
  */
 export declare function writeStatusFileToPath(filePath: string, statusFile: StatusFile): Promise<void>;

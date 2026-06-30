@@ -6,7 +6,7 @@
     "baseUrl": ".",
     "paths": {
       "@agent-harbor/sse-client": ["../../js-libs/sse-client/dist/index.d.ts"],
-      "@agent-harbor/status-file": ["../../js-libs/status-file/dist/index.d.ts"],
+      "@agent-harbor/milestones-file": ["../../js-libs/milestones-file/dist/index.d.ts"],
       "@agent-harbor/rest-client": ["../../js-libs/rest-client/dist/index.d.ts"]
     },
     "declaration": true,

@@ -80,7 +80,10 @@ fn verification_is_passing(raw: &str) -> bool {
 pub fn check_file(file: &StatusFile) -> Vec<StatusGateViolation> {
     let mut violations = Vec::new();
 
-    let milestones = match file.find_section("Milestones") {
+    let milestones = match file
+        .find_section("Milestones")
+        .or_else(|| file.find_section("Milestone Content"))
+    {
         Some(m) => m,
         None => return violations,
     };

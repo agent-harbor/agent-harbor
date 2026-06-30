@@ -297,14 +297,16 @@ ethereum_ssz_derive = { workspace = true }
 futures-util = "0.3"
 gethostname = { workspace = true }
 nucleo-matcher = "0.3"
+# `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
+orgize = "0.10.0-alpha.10"
 quinn = { workspace = true }
 # PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
 # `ah-vault`'s existing dependency so no new lockfile entry is introduced.
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 ratatui = "0.29"
 rcgen = { workspace = true }
-# `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
 regex = "1"
+rowan = "0.15"
 
 # HTTP client
 hex = { workspace = true }

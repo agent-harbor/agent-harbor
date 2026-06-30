@@ -2,12 +2,16 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Tests for the status file writer.
+ * Tests for the milestone file writer.
  */
 
 import { describe, it, expect } from 'vitest';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   writeStatusFile,
+  writeStatusFileToPath,
   updateDocumentProperties,
   updateLastUpdated,
   updateMilestone,
@@ -17,7 +21,7 @@ import {
   addOutstandingTask,
   removeOutstandingTask,
 } from '../src/writer.js';
-import { parseStatusFile } from '../src/parser.js';
+import { parseStatusFile, parseStatusFileFromPath } from '../src/parser.js';
 import type { StatusFile } from '../src/types.js';
 
 describe('writeStatusFile', () => {
@@ -239,5 +243,178 @@ describe('update helpers', () => {
 
       expect(updated.milestones[0]?.outstandingTasks).not.toContain('Task to remove');
     });
+  });
+});
+
+describe('writeStatusFileToPath', () => {
+  it('updates milestone wiki roots and detail pages without flattening the wiki', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'milestones-file-writer-wiki-'));
+    const detailDir = path.join(tempDir, 'milestones');
+    await fs.mkdir(detailDir);
+
+    const m0Path = path.join(detailDir, 'M0.milestones.org');
+    const m1Path = path.join(detailDir, 'M1.milestones.org');
+    await fs.writeFile(
+      m0Path,
+      `#+TITLE: M0
+
+* Split Milestone Page
+
+* Milestone Content
+
+** M0: First
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] First deliverable
+
+*** Verification
+    - test_name: first_test
+      description: First test
+      status: passing
+`,
+      'utf-8',
+    );
+    await fs.writeFile(
+      m1Path,
+      `#+TITLE: M1
+
+* Split Milestone Page
+
+* Milestone Content
+
+** M1: Second
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Second deliverable
+
+*** Verification
+    - test_name: second_test
+      description: Second test
+      status: pending
+`,
+      'utf-8',
+    );
+
+    const rootPath = path.join(tempDir, 'Plan.milestones.org');
+    await fs.writeFile(
+      rootPath,
+      `#+TITLE: Wiki Root
+
+* Document
+  :PROPERTIES:
+  :next_steps: Continue
+  :last_updated: 2026-06-01
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Test wiki writer
+  :related_specs:
+  :END:
+
+* Milestone Index
+
+  | Milestone | Title  | Status      | Depends on | Page                             |
+  |-----------+--------+-------------+------------+----------------------------------|
+  | M0        | First  | in_progress |            | [[file:milestones/M0.milestones.org][M0]] |
+  | M1        | Second | planned     | M0         | [[file:milestones/M1.milestones.org][M1]] |
+
+* Milestone Groups
+  This context section must survive write-back.
+`,
+      'utf-8',
+    );
+
+    const parsed = await parseStatusFileFromPath(rootPath);
+    const advanced = advanceToNextMilestone(parsed);
+    expect(advanced).not.toBeNull();
+    await writeStatusFileToPath(rootPath, advanced!);
+
+    const rootContent = await fs.readFile(rootPath, 'utf-8');
+    const m0Content = await fs.readFile(m0Path, 'utf-8');
+    const m1Content = await fs.readFile(m1Path, 'utf-8');
+
+    expect(rootContent).toContain(':current_milestone: M1');
+    expect(rootContent).toContain('* Milestone Index');
+    expect(rootContent).toContain('* Milestone Groups');
+    expect(rootContent).toMatch(/\|\s*M0\s*\|\s*First\s*\|\s*completed\s*\|/);
+    expect(m0Content).toContain(':status: completed');
+    expect(m1Content).toContain(':status: planned');
+  });
+
+  it('updates split-only milestone directories without requiring a root index', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'milestones-file-writer-dir-'));
+
+    const m0Path = path.join(tempDir, 'M0.milestones.org');
+    const m1Path = path.join(tempDir, 'M1.milestones.org');
+    await fs.writeFile(
+      m0Path,
+      `#+TITLE: M0
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M0
+  :milestone_order: 1
+  :END:
+
+* Milestone Content
+
+** M0: First
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] First deliverable
+
+*** Verification
+    - test_name: first_test
+      description: First test
+      status: passing
+`,
+      'utf-8',
+    );
+    await fs.writeFile(
+      m1Path,
+      `#+TITLE: M1
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M1
+  :milestone_order: 2
+  :END:
+
+* Milestone Content
+
+** M1: Second
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Second deliverable
+
+*** Verification
+    - test_name: second_test
+      description: Second test
+      status: pending
+`,
+      'utf-8',
+    );
+
+    const parsed = await parseStatusFileFromPath(tempDir);
+    const advanced = advanceToNextMilestone(parsed);
+    expect(advanced).not.toBeNull();
+    await writeStatusFileToPath(tempDir, advanced!);
+
+    expect(await fs.readFile(m0Path, 'utf-8')).toContain(':status: completed');
+    expect(await fs.readFile(m1Path, 'utf-8')).toContain(':status: planned');
   });
 });

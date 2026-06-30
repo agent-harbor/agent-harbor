@@ -109,8 +109,10 @@ fn check_title(file: &StatusFile, result: &mut LintResult) {
         result.error("Missing #+TITLE", Some(1));
     } else if let Some(ref title) = file.title {
         // `.milestones.org` titles end with "Milestones", `.plan.org` with
-        // "Plan", legacy `.status.org` with "Status". Accept any of them.
-        let ok = ["Milestones", "Plan", "Status"].iter().any(|s| title.ends_with(s));
+        // "Plan", legacy `.status.org` with "Status". Split wiki detail
+        // pages use the milestone heading itself as the title.
+        let ok = ["Milestones", "Plan", "Status"].iter().any(|s| title.ends_with(s))
+            || is_split_detail_page(file);
         if !ok {
             result.warning(
                 format!(
@@ -136,7 +138,23 @@ fn check_no_inline_properties(file: &StatusFile, result: &mut LintResult) {
 }
 
 fn check_required_sections(file: &StatusFile, result: &mut LintResult) {
-    let required = ["Document", "Introduction", "Milestones"];
+    if is_split_detail_page(file) {
+        if !has_any_section(
+            file,
+            &["Split Milestone Page", "Milestone Page", "Document"],
+        ) {
+            result.error(
+                "Missing required split-page metadata section: * Split Milestone Page",
+                None,
+            );
+        }
+        if file.find_section("Milestone Content").is_none() {
+            result.error("Missing required section: * Milestone Content", None);
+        }
+        return;
+    }
+
+    let required = ["Document", "Introduction"];
 
     for section_name in required {
         if file.find_section(section_name).is_none() {
@@ -146,9 +164,20 @@ fn check_required_sections(file: &StatusFile, result: &mut LintResult) {
             );
         }
     }
+
+    if !has_any_section(file, &["Milestones", "Milestone Index"]) {
+        result.error(
+            "Missing required section: * Milestones or * Milestone Index",
+            None,
+        );
+    }
 }
 
 fn check_document_properties(file: &StatusFile, result: &mut LintResult) {
+    if is_split_detail_page(file) && file.find_section("Document").is_none() {
+        return;
+    }
+
     if let Some(doc) = file.find_section("Document") {
         let required_props = ["next_steps", "last_updated", "current_milestone"];
 
@@ -179,7 +208,8 @@ fn check_document_properties(file: &StatusFile, result: &mut LintResult) {
             // Only the leading token is significant; a trailing annotation
             // such as "M7 (completed)" is allowed.
             let token = prop.value.split_whitespace().next().unwrap_or("");
-            let milestone_re = Regex::new(r"^([A-Z]+-)?[A-Z]+\.?\d+[a-z]?$").unwrap();
+            let milestone_re =
+                Regex::new(r"^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*$").unwrap();
             if !milestone_re.is_match(token) {
                 result.error(
                     format!(
@@ -194,6 +224,10 @@ fn check_document_properties(file: &StatusFile, result: &mut LintResult) {
 }
 
 fn check_introduction_properties(file: &StatusFile, result: &mut LintResult) {
+    if is_split_detail_page(file) && file.find_section("Introduction").is_none() {
+        return;
+    }
+
     if let Some(intro) = file.find_section("Introduction") {
         let required_props = ["initiative_goals", "related_specs"];
 
@@ -212,14 +246,16 @@ fn check_introduction_properties(file: &StatusFile, result: &mut LintResult) {
 }
 
 fn check_milestones(file: &StatusFile, result: &mut LintResult) {
-    let milestones = match file.find_section("Milestones") {
+    let milestones = match executable_milestone_section(file) {
         Some(m) => m,
         None => return,
     };
 
     // Accepts phase-letter milestone IDs with an optional workflow prefix:
-    // `M0:`, `F.13:`, `S.2:`, `A.1:`, `E.4:`, `M0b:`, `IP-M1:`, etc.
-    let milestone_re = Regex::new(r"^([A-Z]+-)?[A-Z]+\.?\d+[a-z]?:\s*.+$").unwrap();
+    // `M0:`, `M8B:`, `F.13:`, `S.2:`, `A.1:`, `E.4:`, `M0.a1:`,
+    // `M0b:`, `IP-M1:`, etc.
+    let milestone_re =
+        Regex::new(r"^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*:\s*.+$").unwrap();
 
     for milestone in &milestones.subsections {
         // Check milestone title format
@@ -263,6 +299,10 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
             }
         }
 
+        if is_wiki_stub(milestone) {
+            continue;
+        }
+
         // Check required subsections
         let subsection_titles: HashSet<_> =
             milestone.subsections.iter().map(|s| s.title.as_str()).collect();
@@ -303,6 +343,7 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
             "Deferred",
             "Deviations",
             "Manual steps required",
+            "Required Test Roots",
             "Supplementary verification",
         ];
         for subsection in &milestone.subsections {
@@ -398,7 +439,7 @@ fn check_verification_entries(
     check_tests: bool,
     repo_root: Option<&Path>,
 ) {
-    let milestones = match file.find_section("Milestones") {
+    let milestones = match executable_milestone_section(file) {
         Some(m) => m,
         None => return,
     };
@@ -592,7 +633,7 @@ fn check_file_paths(file: &StatusFile, result: &mut LintResult, repo_root: Optio
         None => return,
     };
 
-    let milestones = match file.find_section("Milestones") {
+    let milestones = match executable_milestone_section(file) {
         Some(m) => m,
         None => return,
     };
@@ -613,6 +654,23 @@ fn check_file_paths(file: &StatusFile, result: &mut LintResult, repo_root: Optio
             }
         }
     }
+}
+
+fn is_split_detail_page(file: &StatusFile) -> bool {
+    file.find_section("Milestone Content").is_some()
+}
+
+fn has_any_section(file: &StatusFile, names: &[&str]) -> bool {
+    names.iter().any(|name| file.find_section(name).is_some())
+}
+
+fn executable_milestone_section(file: &StatusFile) -> Option<&super::parser::Section> {
+    file.find_section("Milestones")
+        .or_else(|| file.find_section("Milestone Content"))
+}
+
+fn is_wiki_stub(section: &super::parser::Section) -> bool {
+    section.properties.contains_key("milestone_file")
 }
 
 #[cfg(test)]
@@ -699,6 +757,80 @@ mod tests {
     - test_name: test_something
       description: Tests something
       status: pending
+"#;
+        let result = lint_content(content);
+        assert!(
+            result.errors.is_empty(),
+            "Expected no errors, got: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn test_valid_wiki_root_with_milestone_index() {
+        let content = r#"#+TITLE: Test Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0
+  :last_updated: 2026-06-29
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Test goals
+  :related_specs: None
+  :END:
+
+** Specification References
+   This is navigation, not an executable milestone.
+
+* Milestone Index
+  | Milestone | Title | Status | Depends on | Page |
+  |---|---|---|---|---|
+  | M0 | Bootstrap | planned | None | [[./milestones/M000-bootstrap.milestones.org][M0]] |
+"#;
+        let result = lint_content(content);
+        assert!(
+            result.errors.is_empty(),
+            "Expected no errors, got: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn test_valid_split_milestone_detail_page() {
+        let content = r#"#+TITLE: M8B: Persistent Storage
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M8B
+  :milestone_order: 9
+  :milestone_index: ../../Implementation.milestones.org
+  :END:
+
+** Spec References
+   Navigation only.
+
+* Milestone Content
+** M8B: Persistent Storage
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+*** Deliverables
+    - [ ] Persist storage
+
+*** Verification
+    - test_name: test_storage
+      description: Tests storage
+      status: pending
+
+*** Required Test Roots
+    - verification roots:
+      - `test_storage`
 "#;
         let result = lint_content(content);
         assert!(

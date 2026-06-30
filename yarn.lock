@@ -75,9 +75,9 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@agent-harbor/loop-driver@workspace:packages/loop-driver"
   dependencies:
+    "@agent-harbor/milestones-file": "workspace:*"
     "@agent-harbor/rest-client": "workspace:*"
     "@agent-harbor/sse-client": "workspace:*"
-    "@agent-harbor/status-file": "workspace:*"
     "@types/eventsource": "npm:^1.1.15"
     "@types/node": "npm:^24.10.1"
     commander: "npm:^13.1.0"
@@ -87,6 +87,17 @@ __metadata:
     zod: "npm:^4.1.13"
   bin:
     loop-driver: dist/cli.js
+  languageName: unknown
+  linkType: soft
+
+"@agent-harbor/milestones-file@workspace:*, @agent-harbor/milestones-file@workspace:js-libs/milestones-file":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/milestones-file@workspace:js-libs/milestones-file"
+  dependencies:
+    "@types/node": "npm:^24.10.1"
+    orga: "npm:^4.5.1"
+    typescript: "npm:5.9.3"
+    vitest: "npm:^3.1.4"
   languageName: unknown
   linkType: soft
 
@@ -168,17 +179,6 @@ __metadata:
   peerDependenciesMeta:
     "@agent-harbor/rest-client":
       optional: true
-  languageName: unknown
-  linkType: soft
-
-"@agent-harbor/status-file@workspace:*, @agent-harbor/status-file@workspace:js-libs/status-file":
-  version: 0.0.0-use.local
-  resolution: "@agent-harbor/status-file@workspace:js-libs/status-file"
-  dependencies:
-    "@types/node": "npm:^24.10.1"
-    orga: "npm:^4.5.1"
-    typescript: "npm:5.9.3"
-    vitest: "npm:^3.1.4"
   languageName: unknown
   linkType: soft
 

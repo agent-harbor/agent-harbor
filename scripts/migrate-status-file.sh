@@ -186,5 +186,5 @@ fi
 echo ""
 echo "Next steps:"
 echo "  1. Review the converted file: $OUTPUT_FILE"
-echo "  2. Run the linter (when available): just lint-status-files"
+echo "  2. Run the linter: just lint-milestone-files"
 echo "  3. Delete the original if satisfied: rm '$INPUT_FILE'"

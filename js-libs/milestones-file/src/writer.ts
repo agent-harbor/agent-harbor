@@ -2,12 +2,12 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Writer for org-mode status files.
+ * Writer for org-mode milestone files.
  *
- * Converts structured data back to .status.org format following the specification
- * in specs/Public/Status-Files.md.
+ * Converts structured data back to .milestones.org format following the
+ * specification in specs/Public/Milestones-Files.md.
  *
- * @see specs/Public/Status-Files.md
+ * @see specs/Public/Milestones-Files.md
  */
 
 import * as fs from 'node:fs/promises';
@@ -32,7 +32,7 @@ import type {
  * @example
  * ```typescript
  * const content = writeStatusFile(statusFile);
- * await fs.writeFile('project.status.org', content);
+ * await fs.writeFile('project.milestones.org', content);
  * ```
  */
 export function writeStatusFile(statusFile: StatusFile): string {
@@ -90,22 +90,291 @@ export function writeStatusFile(statusFile: StatusFile): string {
 }
 
 /**
- * Writes a status file to disk.
+ * Writes a milestone file to disk.
  *
  * @param filePath - Path to write the file
  * @param statusFile - Structured status file data
  *
  * @example
  * ```typescript
- * await writeStatusFileToPath('./project.status.org', statusFile);
+ * await writeStatusFileToPath('./project.milestones.org', statusFile);
  * ```
  */
 export async function writeStatusFileToPath(
   filePath: string,
   statusFile: StatusFile,
 ): Promise<void> {
+  if (statusFile.wiki) {
+    await writeMilestoneWikiStatusFile(filePath, statusFile);
+    return;
+  }
+
   const content = writeStatusFile(statusFile);
   await fs.writeFile(filePath, content, 'utf-8');
+}
+
+async function writeMilestoneWikiStatusFile(
+  filePath: string,
+  statusFile: StatusFile,
+): Promise<void> {
+  const wiki = statusFile.wiki;
+  if (!wiki) return;
+
+  const rootPath = wiki.rootPath || filePath;
+  const milestoneById = new Map(statusFile.milestones.map(milestone => [milestone.id, milestone]));
+
+  if (wiki.rootKind !== 'directory') {
+    let rootContent = await fs.readFile(rootPath, 'utf-8');
+    rootContent = updateTopLevelSectionProperty(
+      rootContent,
+      'Document',
+      'last_updated',
+      statusFile.document.lastUpdated,
+    );
+    rootContent = updateTopLevelSectionProperty(
+      rootContent,
+      'Document',
+      'current_milestone',
+      statusFile.document.currentMilestone,
+    );
+    rootContent = updateMilestoneIndexStatuses(rootContent, milestoneById);
+    rootContent = updateMilestoneStubStatuses(rootContent, milestoneById);
+    await fs.writeFile(rootPath, rootContent, 'utf-8');
+  }
+
+  for (const entry of wiki.entries) {
+    const milestone = milestoneById.get(entry.id);
+    if (!milestone) continue;
+
+    let pageContent = await fs.readFile(entry.pagePath, 'utf-8');
+    pageContent = updateMilestoneHeadingProperty(pageContent, entry.id, 'status', milestone.status);
+    await fs.writeFile(entry.pagePath, pageContent, 'utf-8');
+  }
+}
+
+function updateTopLevelSectionProperty(
+  content: string,
+  sectionTitle: string,
+  property: string,
+  value: string,
+): string {
+  const lines = content.split('\n');
+  const range = findSectionLineRange(lines, 1, sectionTitle);
+  if (!range) return content;
+
+  updatePropertyWithinRange(lines, range.start + 1, range.end, property, value);
+  return lines.join('\n');
+}
+
+function updateMilestoneIndexStatuses(
+  content: string,
+  milestoneById: Map<string, Milestone>,
+): string {
+  const lines = content.split('\n');
+  const range = findSectionLineRange(lines, 1, 'Milestone Index');
+  if (!range) return content;
+
+  let milestoneColumn: number | undefined;
+  let statusColumn: number | undefined;
+
+  for (let index = range.start + 1; index < range.end; index += 1) {
+    const line = lines[index] ?? '';
+    if (!isOrgTableLine(line) || isOrgTableSeparator(line)) continue;
+    const cells = parseOrgTableLine(line);
+    if (!cells) continue;
+
+    if (milestoneColumn === undefined || statusColumn === undefined) {
+      milestoneColumn = cells.values.findIndex(cell => normalizeTableHeader(cell) === 'milestone');
+      statusColumn = cells.values.findIndex(cell => normalizeTableHeader(cell) === 'status');
+      continue;
+    }
+
+    const milestoneId = cells.values[milestoneColumn]?.trim() ?? '';
+    const milestone = milestoneById.get(milestoneId);
+    if (!milestone) continue;
+
+    lines[index] = replaceOrgTableCell(line, cells, statusColumn, milestone.status);
+  }
+
+  return lines.join('\n');
+}
+
+function updateMilestoneStubStatuses(
+  content: string,
+  milestoneById: Map<string, Milestone>,
+): string {
+  const lines = content.split('\n');
+  const range = findSectionLineRange(lines, 1, 'Milestones');
+  if (!range) return content;
+
+  for (const milestone of milestoneById.values()) {
+    updateMilestoneHeadingPropertyInLines(
+      lines,
+      range.start + 1,
+      range.end,
+      milestone.id,
+      'status',
+      milestone.status,
+    );
+  }
+
+  return lines.join('\n');
+}
+
+function updateMilestoneHeadingProperty(
+  content: string,
+  milestoneId: string,
+  property: string,
+  value: string,
+): string {
+  const lines = content.split('\n');
+  updateMilestoneHeadingPropertyInLines(lines, 0, lines.length, milestoneId, property, value);
+  return lines.join('\n');
+}
+
+function updateMilestoneHeadingPropertyInLines(
+  lines: string[],
+  start: number,
+  end: number,
+  milestoneId: string,
+  property: string,
+  value: string,
+): void {
+  const escapedId = escapeRegExp(milestoneId);
+  for (let index = start; index < end; index += 1) {
+    const line = lines[index] ?? '';
+    const match = line.match(/^(\s*)(\*+)\s+(.+)$/);
+    if (!match) continue;
+
+    const headingText = match[3] ?? '';
+    if (!new RegExp(`^${escapedId}:\\s+`).test(headingText)) continue;
+
+    const level = match[2]?.length ?? 1;
+    const sectionEnd = findSectionEnd(lines, index + 1, end, level);
+    updatePropertyWithinRange(lines, index + 1, sectionEnd, property, value);
+    return;
+  }
+}
+
+function updatePropertyWithinRange(
+  lines: string[],
+  start: number,
+  end: number,
+  property: string,
+  value: string,
+): void {
+  const propertyPattern = new RegExp(`^(\\s*:${escapeRegExp(property)}:\\s*).*$`, 'i');
+  for (let index = start; index < end; index += 1) {
+    const match = lines[index]?.match(propertyPattern);
+    if (match) {
+      lines[index] = `${match[1]}${value}`;
+      return;
+    }
+  }
+
+  const endDrawerIndex = lines.findIndex(
+    (line, index) => index >= start && index < end && /^\s*:END:\s*$/i.test(line),
+  );
+  if (endDrawerIndex !== -1) {
+    const indent = lines[endDrawerIndex]?.match(/^(\s*)/)?.[1] ?? '';
+    lines.splice(endDrawerIndex, 0, `${indent}:${property}: ${value}`);
+  }
+}
+
+function findSectionLineRange(
+  lines: string[],
+  level: number,
+  sectionTitle: string,
+): { start: number; end: number } | undefined {
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = lines[index]?.match(/^(\s*)(\*+)\s+(.+?)\s*$/);
+    if (!match) continue;
+    const headingLevel = match[2]?.length ?? 0;
+    const headingTitle = match[3]?.trim() ?? '';
+    if (headingLevel !== level || headingTitle.toLowerCase() !== sectionTitle.toLowerCase()) {
+      continue;
+    }
+    return {
+      start: index,
+      end: findSectionEnd(lines, index + 1, lines.length, level),
+    };
+  }
+  return undefined;
+}
+
+function findSectionEnd(lines: string[], start: number, limit: number, level: number): number {
+  for (let index = start; index < limit; index += 1) {
+    const match = lines[index]?.match(/^\s*(\*+)\s+/);
+    if (match && (match[1]?.length ?? 0) <= level) {
+      return index;
+    }
+  }
+  return limit;
+}
+
+function isOrgTableLine(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.startsWith('|') && trimmed.endsWith('|');
+}
+
+function isOrgTableSeparator(line: string): boolean {
+  return /^\s*\|[-+|\s]+\|\s*$/.test(line);
+}
+
+function normalizeTableHeader(header: string): string {
+  return header
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, ' ');
+}
+
+interface ParsedOrgTableLine {
+  values: string[];
+  starts: number[];
+  ends: number[];
+}
+
+function parseOrgTableLine(line: string): ParsedOrgTableLine | undefined {
+  const pipeIndices: number[] = [];
+  for (let index = 0; index < line.length; index += 1) {
+    if (line[index] === '|') {
+      pipeIndices.push(index);
+    }
+  }
+  if (pipeIndices.length < 2) return undefined;
+
+  const values: string[] = [];
+  const starts: number[] = [];
+  const ends: number[] = [];
+  for (let index = 0; index < pipeIndices.length - 1; index += 1) {
+    const start = (pipeIndices[index] ?? 0) + 1;
+    const end = pipeIndices[index + 1] ?? line.length;
+    starts.push(start);
+    ends.push(end);
+    values.push(line.slice(start, end).trim());
+  }
+
+  return { values, starts, ends };
+}
+
+function replaceOrgTableCell(
+  line: string,
+  parsed: ParsedOrgTableLine,
+  column: number,
+  value: string,
+): string {
+  const start = parsed.starts[column];
+  const end = parsed.ends[column];
+  if (start === undefined || end === undefined) return line;
+
+  const original = line.slice(start, end);
+  const leading = original.match(/^\s*/)?.[0] ?? '';
+  const trailing = original.match(/\s*$/)?.[0] ?? '';
+  return `${line.slice(0, start)}${leading}${value}${trailing}${line.slice(end)}`;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 // =============================================================================
@@ -122,6 +391,9 @@ function formatMilestone(milestone: Milestone): string[] {
   lines.push(`** ${milestone.id}: ${milestone.name}`);
   lines.push('   :PROPERTIES:');
   lines.push(`   :status: ${milestone.status}`);
+  if (milestone.dependsOn !== undefined) {
+    lines.push(`   :depends_on: ${milestone.dependsOn}`);
+  }
   lines.push('   :END:');
   lines.push('');
 

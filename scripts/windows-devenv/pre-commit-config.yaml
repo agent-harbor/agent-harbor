@@ -129,12 +129,12 @@ repos:
         pass_filenames: false
         files: '\.(rs|toml)$'
 
-      - id: status-lint
-        name: Lint status.org files
+      - id: milestone-lint
+        name: Lint milestone/status org files
         entry: cargo run -q -p ah-cli --bin ah -- lint
         language: system
         pass_filenames: true
-        files: '\.status\.org$'
+        files: '\.(milestones|plan|status)\.org$'
 
       - id: spdx-addlicense
         name: SPDX headers (addlicense, fix then fail-on-change)

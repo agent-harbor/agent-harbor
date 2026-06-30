@@ -22,7 +22,7 @@ import {
 } from '../src/learned-context.js';
 import { renderSynthesizerPrompt } from '../src/prompts/synthesizer-prompt.js';
 import { buildImplementationPrompt } from '../src/prompts/implementation-prompt.js';
-import type { Milestone, StatusFile } from '@agent-harbor/status-file';
+import type { Milestone, StatusFile } from '@agent-harbor/milestones-file';
 
 describe('learned-context file IO', () => {
   let workspace: string;

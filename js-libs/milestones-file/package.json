@@ -1,7 +1,7 @@
 {
-  "name": "@agent-harbor/status-file",
+  "name": "@agent-harbor/milestones-file",
   "version": "0.2.0",
-  "description": "Org-mode status file parser and writer for Agent Harbor",
+  "description": "Org-mode milestone file parser and writer for Agent Harbor",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -25,7 +25,7 @@
   ],
   "keywords": [
     "agent-harbor",
-    "status-file",
+    "milestones-file",
     "org-mode",
     "parser"
   ],

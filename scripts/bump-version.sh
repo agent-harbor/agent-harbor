@@ -56,7 +56,7 @@ PACKAGE_JSON_FILES=(
   "webui/shared/package.json"
   "webui/e2e-tests/package.json"
   "js-libs/sse-client/package.json"
-  "js-libs/status-file/package.json"
+  "js-libs/milestones-file/package.json"
   "js-libs/rest-client/package.json"
   "packages/loop-driver/package.json"
 )

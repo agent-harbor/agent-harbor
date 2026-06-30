@@ -3,17 +3,15 @@
 
 //! Parser for Org-mode status files.
 //!
-//! This module provides a lightweight parser for the subset of Org-mode syntax
-//! used in Agent Harbor status files. It extracts:
-//!
-//! - Document title (`#+TITLE:`)
-//! - Sections (headlines with `*`, `**`, `***`)
-//! - Property drawers (`:PROPERTIES:` blocks)
-//! - Verification entries (YAML-like list items)
-//! - File paths in Key Source Files sections
+//! This module uses `orgize` for Org document structure. Regexes are kept only
+//! for scoped field formats inside already-identified Org subtrees, such as
+//! verification list item fields and Key Source Files entries.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use orgize::Org;
+use orgize::ast::{Headline, Keyword, List, ListItem, PropertyDrawer, Section as OrgSection};
 use regex::Regex;
+use rowan::ast::AstNode;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -113,51 +111,37 @@ impl StatusFile {
     /// Parse a status file from its content.
     pub fn parse(content: &str, _path: &Path) -> Result<Self> {
         let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+        let line_index = LineIndex::new(content);
+        let org = Org::parse(content);
+        let document = org.document();
 
-        let title_re = Regex::new(r"^#\+TITLE:\s*(.+)$").unwrap();
-        let property_re = Regex::new(r"^#\+PROPERTY:\s*(\S+)\s+(.*)$").unwrap();
-        let section_re = Regex::new(r"^(\*+)\s+(.+)$").unwrap();
+        let title = document.title();
+        let title_line = document
+            .keywords()
+            .find(|keyword| keyword_key(keyword).eq_ignore_ascii_case("TITLE"))
+            .map(|keyword| line_index.line_for(keyword.start()));
 
-        let mut title = None;
-        let mut title_line = None;
-        let mut inline_properties = Vec::new();
-        let mut sections = Vec::new();
-
-        // First pass: find title and inline properties
-        for (i, line) in lines.iter().enumerate() {
-            let line_num = i + 1;
-
-            if let Some(caps) = title_re.captures(line) {
-                title = Some(caps[1].to_string());
-                title_line = Some(line_num);
-            }
-
-            if let Some(caps) = property_re.captures(line) {
-                // Check if we're inside a code block
-                if !is_in_code_block(&lines, i) {
-                    inline_properties.push(InlineProperty {
-                        name: caps[1].to_string(),
-                        value: caps[2].to_string(),
-                        line: line_num,
-                    });
+        let inline_properties = document
+            .keywords()
+            .filter(|keyword| keyword_key(keyword).eq_ignore_ascii_case("PROPERTY"))
+            .filter(|keyword| {
+                let line = line_index.line_for(keyword.start());
+                !is_in_code_block(&lines, line.saturating_sub(1))
+            })
+            .map(|keyword| {
+                let (name, value) = split_property_keyword_value(&keyword_value(keyword));
+                InlineProperty {
+                    name,
+                    value,
+                    line: line_index.line_for(keyword.start()),
                 }
-            }
-        }
+            })
+            .collect();
 
-        // Second pass: parse sections
-        let mut i = 0;
-        while i < lines.len() {
-            if let Some(caps) = section_re.captures(&lines[i]) {
-                let level = caps[1].len();
-                if level == 1 {
-                    let (section, new_i) = parse_section(&lines, i, level)?;
-                    sections.push(section);
-                    i = new_i;
-                    continue;
-                }
-            }
-            i += 1;
-        }
+        let sections = document
+            .headlines()
+            .map(|headline| parse_headline(&headline, &line_index))
+            .collect();
 
         Ok(StatusFile {
             title,
@@ -174,7 +158,114 @@ impl StatusFile {
     }
 }
 
-/// Check if a line index is inside a code block.
+struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(content: &str) -> Self {
+        let mut starts = vec![0];
+        for (offset, byte) in content.bytes().enumerate() {
+            if byte == b'\n' && offset + 1 < content.len() {
+                starts.push(offset + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    fn line_for(&self, offset: rowan::TextSize) -> usize {
+        let offset = u32::from(offset) as usize;
+        match self.starts.binary_search(&offset) {
+            Ok(index) => index + 1,
+            Err(index) => index.max(1),
+        }
+    }
+}
+
+fn parse_headline(headline: &Headline, line_index: &LineIndex) -> Section {
+    let title = headline.title_raw().trim().to_string();
+    let content = section_content(headline.section(), line_index);
+    let verification_entries = if title == "Verification" {
+        parse_verification_entries(headline.section(), line_index)
+    } else {
+        Vec::new()
+    };
+    let file_paths = if title == "Key Source Files" {
+        parse_file_paths(headline.section(), line_index)
+    } else {
+        Vec::new()
+    };
+
+    Section {
+        level: headline.level(),
+        title,
+        line: line_index.line_for(headline.start()),
+        properties: parse_properties(headline.properties(), line_index),
+        subsections: headline.headlines().map(|child| parse_headline(&child, line_index)).collect(),
+        content,
+        verification_entries,
+        file_paths,
+    }
+}
+
+fn parse_properties(
+    drawer: Option<PropertyDrawer>,
+    line_index: &LineIndex,
+) -> HashMap<String, PropertyValue> {
+    drawer
+        .into_iter()
+        .flat_map(|drawer| {
+            drawer.iter().map(|(key, value)| {
+                (
+                    key.to_string().to_lowercase(),
+                    PropertyValue {
+                        value: value.to_string().trim().to_string(),
+                        line: line_index.line_for(key.start()),
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+fn section_content(section: Option<OrgSection>, line_index: &LineIndex) -> Vec<ContentLine> {
+    let Some(section) = section else {
+        return Vec::new();
+    };
+
+    let start_line = line_index.line_for(section.start());
+    section
+        .raw()
+        .lines()
+        .enumerate()
+        .map(|(offset, text)| ContentLine {
+            text: text.to_string(),
+            line: start_line + offset,
+        })
+        .collect()
+}
+
+fn keyword_key(keyword: &Keyword) -> String {
+    keyword.key().to_string()
+}
+
+fn keyword_value(keyword: &Keyword) -> String {
+    keyword.raw().split_once(':').map_or("", |(_, value)| value).trim().to_string()
+}
+
+fn split_property_keyword_value(raw: &str) -> (String, String) {
+    let raw = raw.trim();
+    let Some(split_at) = raw.find(char::is_whitespace) else {
+        return (raw.to_string(), String::new());
+    };
+
+    let (name, value) = raw.split_at(split_at);
+    (name.to_string(), value.trim().to_string())
+}
+
+/// Check whether a raw line index is inside an Org or Markdown-style example
+/// block. `orgize` handles real Org source/example blocks, but existing AH
+/// files also contain fenced Markdown examples inside Org prose.
 fn is_in_code_block(lines: &[String], index: usize) -> bool {
     let mut in_block = false;
     for (i, line) in lines.iter().enumerate() {
@@ -191,180 +282,123 @@ fn is_in_code_block(lines: &[String], index: usize) -> bool {
     in_block
 }
 
-/// Parse a section starting at the given line index.
-fn parse_section(lines: &[String], start: usize, level: usize) -> Result<(Section, usize)> {
-    let section_re = Regex::new(r"^(\*+)\s+(.+)$").unwrap();
-    let prop_start_re = Regex::new(r"^\s*:PROPERTIES:\s*$").unwrap();
-    let prop_end_re = Regex::new(r"^\s*:END:\s*$").unwrap();
-    let prop_line_re = Regex::new(r"^\s*:([^:]+):\s*(.*)$").unwrap();
-
-    let caps = section_re.captures(&lines[start]).context("Expected section header")?;
-    let title = caps[2].to_string();
-    let line = start + 1;
-
-    let mut properties = HashMap::new();
-    let mut subsections = Vec::new();
-    let mut content = Vec::new();
-    let mut verification_entries = Vec::new();
-    let mut file_paths = Vec::new();
-
-    let mut i = start + 1;
-
-    // Parse properties drawer if present
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
-        }
-        if prop_start_re.is_match(trimmed) {
-            i += 1;
-            while i < lines.len() && !prop_end_re.is_match(lines[i].trim()) {
-                if let Some(caps) = prop_line_re.captures(&lines[i]) {
-                    properties.insert(
-                        caps[1].to_string().to_lowercase(),
-                        PropertyValue {
-                            value: caps[2].to_string(),
-                            line: i + 1,
-                        },
-                    );
-                }
-                i += 1;
-            }
-            i += 1; // Skip :END:
-        }
-        break;
-    }
-
-    // Parse content and subsections
-    while i < lines.len() {
-        if let Some(caps) = section_re.captures(&lines[i]) {
-            let sub_level = caps[1].len();
-            if sub_level <= level {
-                // End of this section
-                break;
-            }
-            if sub_level == level + 1 {
-                let (subsection, new_i) = parse_section(lines, i, sub_level)?;
-                subsections.push(subsection);
-                i = new_i;
-                continue;
-            }
-        }
-
-        content.push(ContentLine {
-            text: lines[i].clone(),
-            line: i + 1,
-        });
-        i += 1;
-    }
-
-    // Parse verification entries if this is a Verification section
-    if title.trim() == "Verification" {
-        verification_entries = parse_verification_entries(&content);
-    }
-
-    // Parse file paths if this is a Key Source Files section
-    if title.trim() == "Key Source Files" {
-        file_paths = parse_file_paths(&content);
-    }
-
-    Ok((
-        Section {
-            level,
-            title,
-            line,
-            properties,
-            subsections,
-            content,
-            verification_entries,
-            file_paths,
-        },
-        i,
-    ))
-}
-
-/// Parse verification entries from content lines.
+/// Parse verification entries from Org list items inside a Verification section.
 ///
 /// Format expected:
-/// ```
+/// ```org
 /// - test_name: some_test
 ///   file: path/to/file.rs
 ///   description: What this tests
 ///   status: passing
 /// ```
-fn parse_verification_entries(content: &[ContentLine]) -> Vec<VerificationEntry> {
-    let entry_start_re = Regex::new(r"^\s*-\s+test_name:\s*(.+)$").unwrap();
-    let field_re = Regex::new(r"^\s+(\w+):\s*(.+)$").unwrap();
-
-    let mut entries = Vec::new();
-    let mut current_entry: Option<VerificationEntry> = None;
-
-    for line in content {
-        if let Some(caps) = entry_start_re.captures(&line.text) {
-            // Save previous entry if any
-            if let Some(entry) = current_entry.take() {
-                entries.push(entry);
-            }
-            current_entry = Some(VerificationEntry {
-                test_name: Some(caps[1].trim().to_string()),
-                file: None,
-                description: None,
-                status: None,
-                start_line: line.line,
-            });
-        } else if let Some(ref mut entry) = current_entry {
-            if let Some(caps) = field_re.captures(&line.text) {
-                let field = caps[1].to_lowercase();
-                let value = caps[2].trim().to_string();
-                match field.as_str() {
-                    "file" => entry.file = Some(value),
-                    "description" => entry.description = Some(value),
-                    "status" => entry.status = Some(value),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // Don't forget the last entry
-    if let Some(entry) = current_entry {
-        entries.push(entry);
-    }
-
-    entries
+fn parse_verification_entries(
+    section: Option<OrgSection>,
+    line_index: &LineIndex,
+) -> Vec<VerificationEntry> {
+    section
+        .into_iter()
+        .flat_map(|section| section.syntax().children().filter_map(List::cast))
+        .flat_map(|list| list.items())
+        .filter_map(|item| parse_verification_item(&item, line_index))
+        .collect()
 }
 
-/// Parse file paths from Key Source Files content.
-///
-/// Format expected:
-/// ```
-/// - path/to/file.rs - Description of the file
-/// - path/to/file.rs:123-456 - Description with line numbers
-/// ```
-///
-/// Line number suffixes (`:123`, `:123-456`, `:123-...`) are stripped for validation.
-fn parse_file_paths(content: &[ContentLine]) -> Vec<FilePath> {
-    let path_re = Regex::new(r"^\s*-\s+(\S+)\s*(?:-\s*(.+))?$").unwrap();
-    let line_suffix_re = Regex::new(r":\d+(-\d+|-\.\.\.)?$").unwrap();
+fn parse_verification_item(item: &ListItem, line_index: &LineIndex) -> Option<VerificationEntry> {
+    let mut entry = VerificationEntry {
+        test_name: None,
+        file: None,
+        description: None,
+        status: None,
+        start_line: line_index.line_for(item.start()),
+    };
 
-    let mut paths = Vec::new();
-
-    for line in content {
-        if let Some(caps) = path_re.captures(&line.text) {
-            // Strip line number suffixes like :123, :123-456, :123-...
-            let raw_path = caps[1].to_string();
-            let clean_path = line_suffix_re.replace(&raw_path, "").to_string();
-
-            paths.push(FilePath {
-                path: clean_path,
-                description: caps.get(2).map(|m| m.as_str().to_string()),
-                line: line.line,
-            });
+    for line in list_item_text(item).lines() {
+        let Some((key, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "test_name" => entry.test_name = Some(value.trim().to_string()),
+            "file" => entry.file = Some(value.trim().to_string()),
+            "description" => entry.description = Some(value.trim().to_string()),
+            "status" => entry.status = Some(value.trim().to_string()),
+            _ => {}
         }
     }
 
-    paths
+    (entry.test_name.is_some()
+        || entry.file.is_some()
+        || entry.description.is_some()
+        || entry.status.is_some())
+    .then_some(entry)
+}
+
+/// Parse file paths from Key Source Files Org list items.
+///
+/// Line number suffixes (`:123`, `:123-456`, `:123-...`) are stripped for validation.
+fn parse_file_paths(section: Option<OrgSection>, line_index: &LineIndex) -> Vec<FilePath> {
+    let path_re = Regex::new(r"^(\S+)\s*(?:-\s*(.+))?$").unwrap();
+    let line_suffix_re = Regex::new(r":\d+(-\d+|-\.\.\.)?$").unwrap();
+
+    section
+        .into_iter()
+        .flat_map(|section| section.syntax().children().filter_map(List::cast))
+        .flat_map(|list| list.items())
+        .filter_map(|item| {
+            let text = list_item_text(&item);
+            let first_line = text.lines().next()?.trim();
+            let captures = path_re.captures(first_line)?;
+            let raw_path = captures.get(1)?.as_str();
+            let clean_path = line_suffix_re.replace(raw_path, "").to_string();
+
+            Some(FilePath {
+                path: clean_path,
+                description: captures.get(2).map(|m| m.as_str().to_string()),
+                line: line_index.line_for(item.start()),
+            })
+        })
+        .collect()
+}
+
+fn list_item_text(item: &ListItem) -> String {
+    let raw = item.raw();
+    let mut lines = raw.lines();
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+
+    let mut text = Vec::new();
+    text.push(strip_list_marker(first).to_string());
+    text.extend(lines.map(|line| line.trim().to_string()));
+    text.join("\n").trim().to_string()
+}
+
+fn strip_list_marker(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    let after_bullet = if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        rest
+    } else if let Some(index) = trimmed.find(|c| c == '.' || c == ')') {
+        let (candidate, rest) = trimmed.split_at(index + 1);
+        if candidate[..candidate.len() - 1].chars().all(|c| c.is_ascii_digit())
+            && rest.starts_with(' ')
+        {
+            &rest[1..]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    after_bullet
+        .strip_prefix("[X] ")
+        .or_else(|| after_bullet.strip_prefix("[x] "))
+        .or_else(|| after_bullet.strip_prefix("[ ] "))
+        .or_else(|| after_bullet.strip_prefix("[-] "))
+        .unwrap_or(after_bullet)
 }
 
 #[cfg(test)]

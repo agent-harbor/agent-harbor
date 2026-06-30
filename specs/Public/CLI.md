@@ -2957,13 +2957,23 @@ DESCRIPTION
   full plan or specific milestones. Runs `ah review` automatically at
   milestone boundaries.
 
+  The plan path may be an inline `.milestones.org` file, an indexed milestone
+  wiki root, or a split-only milestone directory. For wiki inputs,
+  `ah implement` extracts the ordered execution list from the authoritative
+  `* Milestones` stubs, `* Milestone Index` table, or per-page
+  `:milestone_order:` metadata defined in `ah-lib/specs/Milestones-Files.md`,
+  then proceeds through that normalized list as if it had come from a single
+  inline file.
+
 ARGUMENTS
   MILESTONE_RANGE       Specific milestone (M3) or range (M3-M5).
-                        Omit to run all pending milestones.
+                        For wiki roots, ranges are resolved against the
+                        extracted ordered milestone list. Omit to run all
+                        pending milestones.
 
 OPTIONS
-  --plan <FILE>         Milestone file to execute (default: *.milestones.org
-                        in current directory)
+  -f, --file <PATH>     Milestone file or split milestone directory to execute
+                        (default: plan.milestones.org)
   --agent <TYPE>        Agent software to use (default: claude)
   --parallel            Run independent milestones in parallel
   --dry-run             Show execution plan without executing
@@ -2972,7 +2982,10 @@ OPTIONS
 OUTPUT FILES
   Code changes per milestone
   Review JSON files per milestone boundary
-  Updated milestone status in .milestones.org
+  Updated milestone status in .milestones.org. For indexed milestone wiki
+  plans, status updates are written to both the root execution index and the
+  selected detail page. For split-only directories, updates are written to the
+  selected detail page.
 
 CONFIGURATION
   [implement]
@@ -2995,7 +3008,7 @@ ah implement M3-M5
 ah implement --dry-run
 
 # Use a specific agent and plan file
-ah implement --agent codex --plan specs/Public/MVP.milestones.org
+ah implement --agent codex --file specs/Public/MVP.milestones.org
 ```
 
 #### Multi-provider output format

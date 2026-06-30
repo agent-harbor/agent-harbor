@@ -59,7 +59,7 @@ agent-harbor/
 │  ├─ ah-fs-snapshots-daemon     # Wrapper exec'ing the Rust ah-fs-snapshots-daemon
 │  ├─ download-internet-resources
 │  ├─ get-task, install-extras, mock-agent, start-work
-├─ dev-bin/                      # Per-developer convenience binaries (cargo, ah-status-lint, …)
+├─ dev-bin/                      # Per-developer convenience binaries (cargo, local wrappers, …)
 ├─ src/                          # Top-level main.rs stub (kept minimal; real binaries live in crates/)
 ├─ public-repo/                  # Mirror staging directory used by repo-publication tooling
 │  ├─ api/openapi.json           # Generated OpenAPI spec exposed publicly
@@ -88,7 +88,7 @@ agent-harbor/
 │  ├─ rest-client/               # `@agent-harbor/rest-client` — TS client for the REST API
 │  ├─ sdk/                       # `@agent-harbor/sdk` — high-level TS SDK
 │  ├─ sse-client/                # `@agent-harbor/sse-client` — SSE event consumer
-│  └─ status-file/               # `@agent-harbor/status-file` — .status.org parser
+│  └─ milestones-file/               # `@agent-harbor/milestones-file` — milestone Org parser/writer
 ├─ packages/                     # Yarn-workspace TS harnesses (legacy / experimental)
 │  ├─ coding-agent-harness/      # Old TS coding-agent harness (being superseded by Rust)
 │  ├─ delegating-agent-harness/  # Delegating-agent shim
@@ -127,7 +127,7 @@ agent-harbor/
 │  ├─ darwin-module.nix
 │  ├─ devshell.nix, packages.nix, package-sets/
 │  ├─ home-manager-module.nix
-│  ├─ nixos-modules/             # Reusable NixOS modules (vm-recipes, ah-status-lint, …)
+│  ├─ nixos-modules/             # Reusable NixOS modules (vm-recipes, test isolation, …)
 │  ├─ sc27-base-images.nix       # SC27 base-image flake outputs
 │  ├─ sc28-devcontainer-images.nix # SC28 devcontainer flake outputs
 │  ├─ ai-coding-agents-musl.nix  # Musl-static agent CLI bundle
@@ -391,7 +391,7 @@ Per-OS sandbox providers:
 - `loop-driver-poc` — **Bin** rudimentary M0 agent-loop proof-of-concept.
 - `cargo-test-catalog` — **Bin** cargo subcommand for building/managing a test catalog from Rust test metadata.
 - `ci-skip-tracker` — Helper crate for tracking tests skipped in CI with reasons.
-- `ah-status-lint` — **Bin** linter for AH `status.org` files.
+- `ah lint` — `ah-cli` subcommand for AH `.status.org`, `.plan.org`, and `.milestones.org` files.
 
 ### Build, packaging, and bundled OS images
 
@@ -404,7 +404,7 @@ Production artifacts produced from this workspace:
 - **SC27 cloud-VM base images** — `packaging/sc27-base-images/{nixos,ubuntu}/` produce Tart vmpackages and OCI image families. The Ubuntu build (`Dockerfile`, `Makefile`, systemd units `agentfs-daemon.service`, `ah-bootstrap-from-carrier.service`, `ah-server-enrollment-agent.service`) is the source of the base images consumed by `ah-cloud-bootstrap` (BI1) and validated by `ah-image-credential-guard` (BI4). The NixOS variant is driven from `nix/sc27-base-images.nix`.
 - **SC28 devcontainer base images** — `packaging/devcontainers/{nixos-base,ubuntu-base,nix-on-ubuntu-base,agents-base}/` produce reusable devcontainer images. Each ships its own `vm-recipe.toml`. The `agents-base` image adds AH-specific hooks under `hooks/` (`ah-emit-session-moment.sh`, `claude/`, `codex/`). Flake outputs in `nix/sc28-devcontainer-images.nix`.
 - **AppImage** — `packaging/appimage/` for portable Linux distribution.
-- **NixOS modules** — `nix/nixos-modules/` exposes reusable modules (vm-recipes, ah-status-lint, …) via the flake.
+- **NixOS modules** — `nix/nixos-modules/` exposes reusable modules (vm-recipes, test isolation, …) via the flake.
 - **Emacs package** — `packaging/melpa/` for MELPA submission; `ide-plugins/emacs/` contains the package source.
 - **Docker** — `packaging/docker/` and `deploy/docker/` for production container images; `deploy/{helm,kubernetes}` for orchestrated deployments; `deploy/postgres/` for the production DB.
 
@@ -572,7 +572,7 @@ They are external helpers and may call into Rust binaries as migration proceeds.
 - CI fans out per crate (build/test/lint) and runs privileged lanes only where necessary (FUSE / WinFsp / FSKit / sandbox-net / fleet-vm-e2e).
 - `cargo-test-catalog` builds a unified catalog of test metadata across the workspace, consumed by CI shard-distribution and reporting.
 - `ci-skip-tracker` records and surfaces tests intentionally skipped in CI along with reasons.
-- `ah-status-lint` enforces structure on `status.org` files used by the milestone/planning workflows.
+- `ah lint` enforces structure on `.status.org`, `.plan.org`, and `.milestones.org` files used by the milestone/planning workflows.
 
 ### Note on renamed / removed crates
 

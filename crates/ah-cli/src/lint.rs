@@ -10,7 +10,7 @@
 //! (also applied to legacy `.status.org` and `.plan.org` files). It checks:
 //!
 //! - Property syntax (must use :PROPERTIES: blocks, not #+PROPERTY:)
-//! - Document structure (required sections: Document, Introduction, Milestones)
+//! - Document structure (inline plans and milestone wiki roots/detail pages)
 //! - Milestone structure (required subsections: Deliverables, Verification)
 //! - Property values (valid dates, status values, etc.)
 //! - Test verification (file paths exist, test names exist in files)

@@ -59,8 +59,7 @@ impl ImplementArgs {
     pub async fn run(self, repo_root: &Path) -> anyhow::Result<()> {
         // 1. Resolve and read the milestones file
         let path = resolve_file(&self.file, repo_root)?;
-        let content = std::fs::read_to_string(&path)?;
-        let all_milestones = milestone::parse_milestones(&content);
+        let all_milestones = milestone::parse_milestones_from_file(&path)?;
 
         if all_milestones.is_empty() {
             anyhow::bail!("No milestones found in {}", path.display());
@@ -441,23 +440,20 @@ fn select_milestones<'a>(
                 .collect())
         }
         Some(sel) => {
-            if let Some((start_str, end_str)) = sel.split_once('-') {
-                // Range: M3-M5
-                let start = parse_milestone_number(start_str)?;
-                let end = parse_milestone_number(end_str)?;
+            if let Some((start_id, end_id)) = sel.split_once('-') {
+                // Range: M3-M5, resolved against the extracted milestone order.
+                let start = milestones
+                    .iter()
+                    .position(|m| m.id == start_id)
+                    .ok_or_else(|| anyhow::anyhow!("Milestone {start_id} not found in file"))?;
+                let end = milestones
+                    .iter()
+                    .position(|m| m.id == end_id)
+                    .ok_or_else(|| anyhow::anyhow!("Milestone {end_id} not found in file"))?;
                 if end < start {
                     anyhow::bail!("Invalid range: {sel} (end < start)");
                 }
-                let mut result = Vec::new();
-                for num in start..=end {
-                    let id = format!("M{num}");
-                    if let Some(ms) = milestones.iter().find(|m| m.id == id) {
-                        result.push(ms);
-                    } else {
-                        anyhow::bail!("Milestone {id} not found in file");
-                    }
-                }
-                Ok(result)
+                Ok(milestones[start..=end].iter().collect())
             } else {
                 // Single milestone: M3
                 let id = sel.to_string();
@@ -472,6 +468,7 @@ fn select_milestones<'a>(
 }
 
 /// Extract the numeric part from a milestone identifier like "M3".
+#[cfg(test)]
 fn parse_milestone_number(s: &str) -> anyhow::Result<u32> {
     let digits = s.trim_start_matches('M').trim_start_matches('m');
     digits
@@ -718,6 +715,55 @@ mod tests {
         assert_eq!(selected[0].id, "M1");
         assert_eq!(selected[1].id, "M2");
         assert_eq!(selected[2].id, "M3");
+    }
+
+    #[test]
+    fn select_range_uses_extracted_order_for_suffix_ids() {
+        let content = r#"#+TITLE: Test Milestones
+
+* Milestones
+
+** M7: Core DB
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Build DB
+
+*** Verification
+    - test_name: test_db
+      status: pending
+
+** M8B: Persistent Storage
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Persist data
+
+*** Verification
+    - test_name: test_storage
+      status: pending
+
+** M17B: Surface Contracts
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Publish contracts
+
+*** Verification
+    - test_name: test_contracts
+      status: pending
+"#;
+        let milestones = parse_milestones(content);
+        let selected = select_milestones(&milestones, Some("M8B-M17B")).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].id, "M8B");
+        assert_eq!(selected[1].id, "M17B");
     }
 
     #[test]

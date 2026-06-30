@@ -2,12 +2,12 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Type definitions for org-mode status files.
+ * Type definitions for org-mode milestone files.
  *
- * Status files are used to track progress on multi-milestone projects.
+ * Milestone files are used to track progress on multi-milestone projects.
  * They follow the org-mode format with specific sections and properties.
  *
- * @see specs/Public/Status-Files.md
+ * @see specs/Public/Milestones-Files.md
  */
 
 // =============================================================================
@@ -15,9 +15,9 @@
 // =============================================================================
 
 /**
- * Structured representation of a .status.org file.
+ * Structured representation of a milestone org file.
  *
- * A status file tracks progress on a project, including milestones,
+ * A milestone file tracks progress on a project, including milestones,
  * deliverables, and verification tests.
  */
 export interface StatusFile {
@@ -49,10 +49,13 @@ export interface StatusFile {
 
   /** Optional references section */
   references?: string[];
+
+  /** Metadata for milestone wiki roots parsed from an index plus split pages. */
+  wiki?: MilestoneWikiMetadata;
 }
 
 /**
- * A milestone in the status file.
+ * A milestone in the milestone file.
  *
  * Milestones represent discrete phases of work, each with specific
  * deliverables and verification tests.
@@ -66,6 +69,9 @@ export interface Milestone {
 
   /** Current status of the milestone */
   status: MilestoneStatus;
+
+  /** Dependency expression from :depends_on: or the wiki index. */
+  dependsOn?: string;
 
   /** Deliverables with completion status */
   deliverables: Deliverable[];
@@ -84,9 +90,55 @@ export interface Milestone {
 }
 
 /**
- * Possible status values for a milestone.
+ * Accepted milestone status values in milestone/status files.
  */
-export type MilestoneStatus = 'planned' | 'in_progress' | 'completed' | 'blocked';
+export type MilestoneStatus =
+  | 'planned'
+  | 'in_progress'
+  | 'partially_completed'
+  | 'completed'
+  | 'blocked'
+  | 'done';
+
+/**
+ * Path metadata for a milestone wiki root.
+ */
+export interface MilestoneWikiMetadata {
+  /** Absolute path to the wiki root index file. */
+  rootPath: string;
+
+  /** Whether rootPath is an index file or a split-only directory. */
+  rootKind: 'file' | 'directory';
+
+  /** Ordered root-index entries backing the parsed milestones. */
+  entries: MilestoneWikiEntry[];
+}
+
+/**
+ * One executable milestone entry in a milestone wiki root.
+ */
+export interface MilestoneWikiEntry {
+  /** Milestone ID from the root execution index. */
+  id: string;
+
+  /** Title from the root execution index. */
+  title: string;
+
+  /** Status from the root execution index. */
+  status: MilestoneStatus;
+
+  /** Dependency expression from the root execution index. */
+  dependsOn: string;
+
+  /** Page target as written in the root execution index. */
+  page: string;
+
+  /** Absolute path to the split detail page. */
+  pagePath: string;
+
+  /** Optional execution order from a split-only directory page. */
+  order?: number;
+}
 
 /**
  * A deliverable item in a milestone.
@@ -145,7 +197,7 @@ export interface SourceFileEntry {
 // =============================================================================
 
 /**
- * Error thrown when parsing a status file fails.
+ * Error thrown when parsing a milestone file fails.
  */
 export class StatusFileParseError extends Error {
   override readonly name = 'StatusFileParseError';

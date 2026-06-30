@@ -140,7 +140,7 @@ export {
 } from '@agent-harbor/sse-client';
 
 // =============================================================================
-// Status File Parser/Writer (re-exported from @agent-harbor/status-file)
+// Status File Parser/Writer (re-exported from @agent-harbor/milestones-file)
 // =============================================================================
 
 export {
@@ -179,7 +179,7 @@ export {
   addKeySourceFile,
   updateImplementationDetails,
   appendImplementationDetails,
-} from '@agent-harbor/status-file';
+} from '@agent-harbor/milestones-file';
 
 // =============================================================================
 // Dump Recording

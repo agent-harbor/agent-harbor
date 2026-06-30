@@ -165,10 +165,10 @@
 
 *** Deliverables
     - [x] Create =packages/manager-harness/= package with tsconfig, package.json
-    - [x] Define =ManagerHarness= interface wrapping REST client + SSE client + status-file
+    - [x] Define =ManagerHarness= interface wrapping REST client + SSE client + milestones-file
     - [x] Implement session lifecycle methods (createTask, createSession, subscribeToSession, sendPrompt, listSessions, getSession, cancelSession)
     - [x] Implement workspace operations (createSnapshot, createBranch)
-    - [x] Implement status file operations using =@agent-harbor/status-file=
+    - [x] Implement status file operations using =@agent-harbor/milestones-file=
     - [x] Implement semantic search and memory file access
     - [x] Build system prompt with strategy documentation + REST API spec
 

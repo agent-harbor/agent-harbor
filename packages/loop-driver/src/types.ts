@@ -24,7 +24,7 @@ import type {
   Deliverable,
   VerificationEntry,
   SourceFileEntry,
-} from '@agent-harbor/status-file';
+} from '@agent-harbor/milestones-file';
 
 import type {
   Repository,
@@ -620,7 +620,7 @@ export const StartupDecisionSchema = z.object({
 });
 
 // =============================================================================
-// Status File Types (re-exported from @agent-harbor/status-file)
+// Status File Types (re-exported from @agent-harbor/milestones-file)
 // =============================================================================
 // See types imported at top of file
 

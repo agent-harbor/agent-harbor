@@ -2,42 +2,42 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Parser for org-mode status files.
+ * Parser for org-mode milestone files.
  *
- * Parses .status.org files into structured data following the specification
- * in specs/Public/Status-Files.md.
+ * Parses .milestones.org files into structured data following the specification
+ * in specs/Public/Milestones-Files.md.
  *
  * This parser uses the `orga` package to parse org-mode content into an AST,
- * then walks the AST to extract our status file structure.
+ * then walks the AST to extract our milestone file structure.
  *
- * @see specs/Public/Status-Files.md
+ * @see specs/Public/Milestones-Files.md
  * @see https://github.com/orgapp/orgajs - orga parser documentation
  */
 import type { Milestone, StatusFile } from './types.js';
 /**
- * Parses a status.org file content into structured data.
+ * Parses milestone Org content into structured data.
  *
- * @param content - Raw content of the status file
- * @returns Parsed status file structure
+ * @param content - Raw content of the milestone file
+ * @returns Parsed milestone file structure
  * @throws StatusFileParseError if parsing fails
  *
  * @example
  * ```typescript
- * const content = await fs.readFile('project.status.org', 'utf-8');
+ * const content = await fs.readFile('project.milestones.org', 'utf-8');
  * const statusFile = parseStatusFile(content);
  * console.log(statusFile.milestones);
  * ```
  */
 export declare function parseStatusFile(content: string): StatusFile;
 /**
- * Parses a status file from a file path.
+ * Parses a milestone file or split milestone directory from a path.
  *
- * @param filePath - Path to the status.org file
- * @returns Parsed status file structure
+ * @param filePath - Path to the milestone file or split milestone directory
+ * @returns Parsed milestone file structure
  *
  * @example
  * ```typescript
- * const statusFile = await parseStatusFileFromPath('./project.status.org');
+ * const statusFile = await parseStatusFileFromPath('./project.milestones.org');
  * ```
  */
 export declare function parseStatusFileFromPath(filePath: string): Promise<StatusFile>;
