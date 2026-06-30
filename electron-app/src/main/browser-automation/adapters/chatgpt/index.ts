@@ -299,6 +299,55 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   private static readonly STREAMING_POLL_INTERVAL_MS = 50;
 
   /**
+   * Prompts longer than this are pasted (and become a file attachment) rather
+   * than typed into the message textarea. ChatGPT's composer rejects/clips very
+   * long text, and a huge inline message would also blow the model context;
+   * attaching lets ChatGPT ingest the document. ~12k chars is well under the
+   * textarea's practical limit while still catching real "review this file"
+   * payloads (e.g. a repomix bundle).
+   */
+  private static readonly LARGE_PROMPT_PASTE_THRESHOLD = 12000;
+
+  /**
+   * Paste a large buffer into the composer so ChatGPT converts it to a file
+   * attachment. A synthetic `paste` event carrying a `DataTransfer` is dispatched
+   * (no dependency on the OS clipboard, which may be unavailable on a headless
+   * host), then we wait for the attachment chip to appear.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param text - The content to attach
+   */
+  private async pasteAsAttachment(frame: Frame, text: string): Promise<void> {
+    const builder = this.inputSelector() as import('../selector.js').SelectorBuilder;
+    const input = await builder.waitOn(frame);
+    await input.focus();
+    await input.evaluate((el, payload) => {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', payload);
+      el.dispatchEvent(
+        new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }),
+      );
+    }, text);
+
+    // Wait for ChatGPT to ingest the paste into an attachment chip (it shows a
+    // file/“Pasted text” card and an upload spinner). Poll for it, then for the
+    // spinner to clear, up to a bound.
+    const page = frame.page();
+    const attachDeadline = Date.now() + 30000;
+    const attachmentSelector =
+      '[data-testid*="attachment"], [class*="attachment"], button[aria-label*="Remove"], [data-testid="composer-attachment"]';
+    while (Date.now() < attachDeadline) {
+      const hasAttachment = await frame
+        .evaluate(sel => !!document.querySelector(sel), attachmentSelector)
+        .catch(() => false);
+      if (hasAttachment) break;
+      await page.waitForTimeout(500);
+    }
+    // Give any upload/processing a moment to settle.
+    await page.waitForTimeout(2000);
+  }
+
+  /**
    * Submit a prompt and receive streaming events.
    *
    * This method:
@@ -328,8 +377,19 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
-    // Step 1: Type the prompt into the input field
-    await this.typeIntoInput(frame, prompt);
+    // Step 1: Put the prompt into the composer. A very large prompt won't fit in
+    // the message textarea (and would blow the context if it did), so paste it —
+    // ChatGPT converts a large pasted buffer into a file attachment. A short
+    // instruction is then typed as the actual message referencing it.
+    if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
+      await this.pasteAsAttachment(frame, prompt);
+      await this.typeIntoInput(
+        frame,
+        'Please review the attached content thoroughly and report your findings in detail.',
+      );
+    } else {
+      await this.typeIntoInput(frame, prompt);
+    }
 
     // Step 2: Click the send button, fall back to pressing Enter
     try {
@@ -515,16 +575,19 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @returns True if streaming is in progress (stop button visible)
    */
   async isStreaming(frame: Frame): Promise<boolean> {
-    // Primary signal: ChatGPT marks the in-progress assistant turn with
-    // `aria-busy="true"` while generating, `.result-streaming` while tokens
-    // stream, and `.result-thinking` while a reasoning ("Thinking") model works
-    // (which can pause between steps for many seconds with no visible text).
-    // These are more robust than the stop-button selector, which changes often.
+    // ChatGPT signals an in-progress turn several ways; check all of them. The
+    // most reliable across UI changes is the **stop button** in the composer,
+    // which is present for the *entire* generation including the silent gaps a
+    // reasoning ("Thinking") model spends between steps. `aria-busy` /
+    // `.result-streaming` / `.result-thinking` cover token streaming and the
+    // visible thinking indicator.
     const busy = await frame
       .evaluate(
         () =>
           !!document.querySelector(
-            '[data-message-author-role="assistant"] [aria-busy="true"], .result-streaming, .result-thinking',
+            '[data-message-author-role="assistant"] [aria-busy="true"], ' +
+              '.result-streaming, .result-thinking, ' +
+              'button[data-testid="stop-button"], button[aria-label*="Stop"]',
           ),
       )
       .catch(() => false);
@@ -532,7 +595,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       return true;
     }
 
-    // Fallback: the stop button (visible only during generation).
+    // Fallback: the adapter's configured stop selector.
     const stopSelectorObj = this.stopSelector();
     if (!stopSelectorObj) {
       return false;
