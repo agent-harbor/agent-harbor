@@ -382,10 +382,23 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // ChatGPT converts a large pasted buffer into a file attachment. A short
     // instruction is then typed as the actual message referencing it.
     if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
-      await this.pasteAsAttachment(frame, prompt);
+      // A review-style prompt is naturally "<instruction>\n\n<huge content>".
+      // Split on the first blank line: if the lead is a short instruction, type
+      // it as the message and attach only the bulk. Otherwise attach everything
+      // and fall back to a generic review instruction.
+      const sep = prompt.indexOf('\n\n');
+      const lead = sep > 0 ? prompt.slice(0, sep).trim() : '';
+      const body = sep > 0 ? prompt.slice(sep + 2) : prompt;
+      const useLead =
+        lead.length > 0 &&
+        lead.length <= 500 &&
+        body.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD;
+      await this.pasteAsAttachment(frame, useLead ? body : prompt);
       await this.typeIntoInput(
         frame,
-        'Please review the attached content thoroughly and report your findings in detail.',
+        useLead
+          ? lead
+          : 'Please review the attached content thoroughly and report your findings in detail.',
       );
     } else {
       await this.typeIntoInput(frame, prompt);
@@ -406,9 +419,19 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     let lastContent = '';
     let lastChangeTime = Date.now();
     let responseAppeared = false;
+    // Tracks the most recent moment we observed an in-progress ("streaming")
+    // signal. A reasoning ("Thinking") model spends long silent gaps between
+    // steps where the extracted text doesn't change; we must NOT conclude the
+    // turn just because the text was momentarily stable. We only break once the
+    // streaming signal has been *continuously* absent for the stability window,
+    // so a brief flicker of the stop button mid-reasoning can't end the poll
+    // early on the reasoning preamble.
+    let lastStreamingTime = Date.now();
     // For deep research, use a much longer stability threshold since the
-    // response text may not change for minutes during the research phase.
-    const stabilityThresholdMs = options?.deepResearch ? 60000 : 2000;
+    // response text may not change for minutes during the research phase. For
+    // regular queries use a generous window so reasoning models — whose answer
+    // renders only after a silent thinking phase — are not cut off prematurely.
+    const stabilityThresholdMs = options?.deepResearch ? 60000 : 6000;
     // For regular queries, give up after 30s if no response appears.
     // For deep research, wait the full timeout since research takes minutes.
     const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
@@ -417,6 +440,17 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       const content = await this.extractLastResponseContent(frame, {
         deepResearch: options?.deepResearch,
       });
+      const streaming = await this.isStreaming(frame);
+      if (streaming) {
+        lastStreamingTime = Date.now();
+      }
+      // The turn is "settled" only when content has been stable AND no streaming
+      // signal has been seen, both for the full stability window. Requiring the
+      // streaming signal to be continuously absent (not just absent right now)
+      // rides through the silent gaps of a reasoning model.
+      const settled =
+        Date.now() - lastChangeTime > stabilityThresholdMs &&
+        Date.now() - lastStreamingTime > stabilityThresholdMs;
 
       if (content && content !== prompt && !prompt.startsWith(content)) {
         if (content !== lastContent) {
@@ -435,7 +469,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
           lastContent = content;
           lastChangeTime = Date.now();
-        } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
+        } else if (responseAppeared && settled) {
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
@@ -445,7 +479,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         // `result-streaming` state (no extractable text yet) for longer than
         // `maxWaitForResponseMs`, especially on slow/headless hosts. If it is
         // still streaming, keep waiting (up to the overall `timeout`).
-        if (await this.isStreaming(frame)) {
+        if (streaming) {
           await new Promise(resolve => setTimeout(resolve, 1000));
           continue;
         }
@@ -463,11 +497,8 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         break;
       }
 
-      if (responseAppeared) {
-        const streaming = await this.isStreaming(frame);
-        if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
-          break;
-        }
+      if (responseAppeared && settled) {
+        break;
       }
 
       // Poll less frequently for deep research (every 5s instead of 50ms)
@@ -525,17 +556,47 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       const assistantMessages = document.querySelectorAll('[data-message-author-role="assistant"]');
       if (assistantMessages.length > 0) {
         const last = assistantMessages[assistantMessages.length - 1];
-        // Look for markdown content within the message
-        const markdown =
-          last.querySelector('.markdown') ||
-          last.querySelector('[class*="markdown"]') ||
-          last.querySelector('.prose');
-        if (markdown) {
-          const text = markdown.textContent?.trim();
+        // A reasoning ("Thinking") model renders its reasoning summary in a
+        // `.markdown.result-thinking` block and the actual answer in a separate
+        // `.markdown`. Prefer the LAST non-reasoning markdown so we return the
+        // answer, not the reasoning preamble. While the model is still thinking
+        // there is no such block yet → return '' and let the caller keep polling.
+        const answerBlocks = Array.from(
+          last.querySelectorAll(
+            '.markdown:not(.result-thinking), [class*="markdown"]:not(.result-thinking), .prose:not(.result-thinking)',
+          ),
+        );
+        const answer = answerBlocks[answerBlocks.length - 1] as HTMLElement | undefined;
+        if (answer) {
+          const text = answer.textContent?.trim();
           if (text) return text;
         }
-        const text = last.textContent?.trim();
-        if (text) return text;
+        // No answer block yet, but if the only content is a reasoning block,
+        // don't fall through to `last.textContent` (that would capture the
+        // reasoning preamble). Only use the whole-message text when there is no
+        // reasoning block in flight.
+        if (!last.querySelector('.result-thinking')) {
+          // A reasoning model that has finished collapses its chain-of-thought
+          // to a short disclosure header ("Thinking", "Thought for 5s",
+          // "Reasoned…") that otherwise glues onto the front of the answer when
+          // we read `textContent`. Strip that header structurally (remove the
+          // leaf element that holds only the label) before reading the text.
+          const labelRe =
+            /^(Thinking|Thought\b|Thought for\b|Thought about\b|Reasoned\b|Reasoning\b)/;
+          const clone = last.cloneNode(true) as HTMLElement;
+          clone.querySelectorAll('.result-thinking').forEach(e => e.remove());
+          clone.querySelectorAll('button, summary, h1, h2, h3, span, div').forEach(e => {
+            const t = (e.textContent || '').trim();
+            if (t && t.length <= 60 && labelRe.test(t) && e.querySelector('*') === null) {
+              e.remove();
+            }
+          });
+          let text = (clone.textContent || '').trim();
+          // Backstop: if a bare leading "Thinking" label is still glued on,
+          // drop just that word (safe — answers don't begin with it).
+          text = text.replace(/^Thinking(?=\S)/, '').trim();
+          if (text) return text;
+        }
       }
 
       // Strategy 2: Look for assistant response containers
