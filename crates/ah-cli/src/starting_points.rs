@@ -31,7 +31,8 @@ use ah_domain_types::starting_point::{
 };
 use ah_fs_snapshots_traits::PreparedWorkspace;
 use ah_local_db::{
-    CreateStartingPointParams, Database, StartingPointRecord, StartingPointStore, TenantContext,
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
+    StartingPointStore, TenantContext,
 };
 use ah_starting_point::StartingPointProvider;
 use anyhow::{Context, Result};
@@ -638,6 +639,7 @@ async fn persist_created_starting_points(created: &[StartingPoint]) -> Result<()
             disk_usage_bytes: i64::try_from(sp.disk_usage_bytes).unwrap_or(i64::MAX),
             creation_duration_ms: i64::try_from(sp.creation_duration.as_millis())
                 .unwrap_or(i64::MAX),
+            artifact: artifact_params(sp)?,
         };
         store
             .insert(&params)
@@ -646,6 +648,38 @@ async fn persist_created_starting_points(created: &[StartingPoint]) -> Result<()
     }
 
     Ok(())
+}
+
+fn artifact_params(sp: &StartingPoint) -> Result<Option<CreateStartingPointArtifactParams>> {
+    let Some(artifact) = sp.artifact_or_derived() else {
+        return Ok(None);
+    };
+
+    let provider_artifact_ref_json = serde_json::to_string(&artifact.provider_native_artifact_ref)
+        .context("Failed to serialize starting-point artifact provider reference")?;
+
+    Ok(Some(CreateStartingPointArtifactParams {
+        artifact_json: serde_json::to_string(&artifact)
+            .context("Failed to serialize starting-point artifact metadata")?,
+        artifact_kind: artifact.kind.as_str().to_string(),
+        artifact_identity: artifact.id.as_str().to_string(),
+        parent_artifact_identity: artifact.parent_layer.as_ref().map(|id| id.as_str().to_string()),
+        recipe_cache_key: artifact.recipe_cache_key.clone(),
+        resolved_source_commit: artifact.resolved_source_commit.clone(),
+        source_ref: artifact.source_ref.clone(),
+        execution_environment_json: serde_json::to_string(&artifact.execution_environment)
+            .context("Failed to serialize starting-point artifact execution environment")?,
+        architecture_json: serde_json::to_string(&artifact.architecture)
+            .context("Failed to serialize starting-point artifact architecture")?,
+        provider_artifact_ref_json,
+        artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+        artifact_build_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+            .unwrap_or(i64::MAX),
+        artifact_created_at: artifact.created_at.to_rfc3339(),
+        artifact_last_used_at: artifact.last_used_at.map(|used_at| used_at.to_rfc3339()),
+        artifact_use_count: i64::try_from(artifact.use_count).unwrap_or(i64::MAX),
+        retention_class: artifact.retention_class.as_str().to_string(),
+    }))
 }
 
 fn starting_point_kind_string(kind: StartingPointKind) -> &'static str {
@@ -738,6 +772,7 @@ pub fn format_json(records: &[StartingPointRecord]) -> Result<String> {
     let items: Vec<serde_json::Value> = records
         .iter()
         .map(|r| {
+            let artifact = record_artifact_json(r);
             serde_json::json!({
                 "id": r.id,
                 "kind": r.kind,
@@ -747,6 +782,7 @@ pub fn format_json(records: &[StartingPointRecord]) -> Result<String> {
                 "creation_duration_ms": r.creation_duration_ms,
                 "created_at": r.created_at,
                 "age": format_age(&r.created_at),
+                "artifact": artifact,
             })
         })
         .collect();
@@ -825,6 +861,7 @@ pub fn format_show_json(r: &StartingPointRecord) -> serde_json::Value {
         "creation_duration_ms": r.creation_duration_ms,
         "storage": serde_json::from_str::<serde_json::Value>(&r.storage_json)
             .unwrap_or(serde_json::Value::String(r.storage_json.clone())),
+        "artifact": record_artifact_json(r),
         "status": r.status,
         "has_patch": r.working_copy_patch.is_some(),
         "updated_at": r.updated_at,
@@ -894,7 +931,105 @@ pub fn format_create_json(sp: &StartingPoint) -> serde_json::Value {
         "created_at": sp.created_at.to_rfc3339(),
         "disk_usage_bytes": sp.disk_usage_bytes,
         "creation_duration_ms": sp.creation_duration.as_millis() as u64,
+        "artifact": sp.artifact_or_derived(),
     })
+}
+
+fn record_artifact_json(r: &StartingPointRecord) -> serde_json::Value {
+    let Some(json) = r.artifact_json.as_deref() else {
+        return serde_json::Value::Null;
+    };
+
+    let Ok(mut artifact) = serde_json::from_str::<serde_json::Value>(json) else {
+        return serde_json::Value::Null;
+    };
+
+    if let serde_json::Value::Object(fields) = &mut artifact {
+        overlay_string(fields, "id", r.artifact_identity.as_deref());
+        overlay_string(fields, "kind", r.artifact_kind.as_deref());
+        overlay_string(
+            fields,
+            "parent_layer",
+            r.parent_artifact_identity.as_deref(),
+        );
+        overlay_string(fields, "recipe_cache_key", r.recipe_cache_key.as_deref());
+        overlay_string(
+            fields,
+            "resolved_source_commit",
+            r.resolved_source_commit.as_deref(),
+        );
+        overlay_string(fields, "source_ref", r.source_ref.as_deref());
+        overlay_json(
+            fields,
+            "execution_environment",
+            r.execution_environment_json.as_deref(),
+        );
+        overlay_json(fields, "architecture", r.architecture_json.as_deref());
+        overlay_json(
+            fields,
+            "provider_native_artifact_ref",
+            r.provider_artifact_ref_json.as_deref(),
+        );
+        overlay_i64(fields, "size_bytes", r.artifact_size_bytes);
+        overlay_i64(fields, "build_duration", r.artifact_build_duration_ms);
+        overlay_string(fields, "created_at", r.artifact_created_at.as_deref());
+        overlay_string(fields, "last_used_at", r.artifact_last_used_at.as_deref());
+        overlay_i64(fields, "use_count", r.artifact_use_count);
+        overlay_string(fields, "retention_class", r.retention_class.as_deref());
+    }
+
+    artifact
+}
+
+fn overlay_string(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<&str>,
+) {
+    match value {
+        Some(value) => {
+            fields.insert(
+                key.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
+        }
+        None => {
+            fields.remove(key);
+        }
+    }
+}
+
+fn overlay_json(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<&str>,
+) {
+    match value.and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok()) {
+        Some(value) => {
+            fields.insert(key.to_string(), value);
+        }
+        None => {
+            fields.remove(key);
+        }
+    }
+}
+
+fn overlay_i64(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<i64>,
+) {
+    match value {
+        Some(value) => {
+            fields.insert(
+                key.to_string(),
+                serde_json::Value::Number(serde_json::Number::from(value)),
+            );
+        }
+        None => {
+            fields.remove(key);
+        }
+    }
 }
 
 /// Format a `StartingPoint` (from the provider layer) as human-readable text

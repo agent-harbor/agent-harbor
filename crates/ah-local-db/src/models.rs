@@ -5723,6 +5723,38 @@ pub struct StartingPointRecord {
     pub last_used_at: Option<String>,
     /// Number of times this starting point has been used to launch sessions.
     pub use_count: i64,
+    /// Full JSON-serialized starting-point artifact metadata.
+    pub artifact_json: Option<String>,
+    /// Canonical artifact kind, such as "filesystem-snapshot" or "oci-image".
+    pub artifact_kind: Option<String>,
+    /// Deterministic artifact identity.
+    pub artifact_identity: Option<String>,
+    /// Optional parent artifact identity.
+    pub parent_artifact_identity: Option<String>,
+    /// Optional recipe cache key that produced the artifact.
+    pub recipe_cache_key: Option<String>,
+    /// Resolved source commit materialized in the artifact.
+    pub resolved_source_commit: Option<String>,
+    /// Source ref requested before commit resolution.
+    pub source_ref: Option<String>,
+    /// JSON-serialized execution environment selector.
+    pub execution_environment_json: Option<String>,
+    /// JSON-serialized architecture selector.
+    pub architecture_json: Option<String>,
+    /// JSON-serialized provider-native artifact reference.
+    pub provider_artifact_ref_json: Option<String>,
+    /// Artifact size in bytes.
+    pub artifact_size_bytes: Option<i64>,
+    /// Artifact build or capture duration in milliseconds.
+    pub artifact_build_duration_ms: Option<i64>,
+    /// ISO 8601 timestamp when the artifact was created.
+    pub artifact_created_at: Option<String>,
+    /// ISO 8601 timestamp of the most recent artifact use.
+    pub artifact_last_used_at: Option<String>,
+    /// Number of times the artifact has been used.
+    pub artifact_use_count: Option<i64>,
+    /// Artifact retention class.
+    pub retention_class: Option<String>,
 }
 
 /// Parameters for creating a new starting point record.
@@ -5744,6 +5776,29 @@ pub struct CreateStartingPointParams {
     pub disk_usage_bytes: i64,
     /// Creation duration in milliseconds.
     pub creation_duration_ms: i64,
+    /// Optional image-backed artifact metadata to persist with the record.
+    pub artifact: Option<CreateStartingPointArtifactParams>,
+}
+
+/// Parameters for persisting starting-point artifact metadata.
+#[derive(Debug, Clone)]
+pub struct CreateStartingPointArtifactParams {
+    pub artifact_json: String,
+    pub artifact_kind: String,
+    pub artifact_identity: String,
+    pub parent_artifact_identity: Option<String>,
+    pub recipe_cache_key: Option<String>,
+    pub resolved_source_commit: String,
+    pub source_ref: Option<String>,
+    pub execution_environment_json: String,
+    pub architecture_json: String,
+    pub provider_artifact_ref_json: String,
+    pub artifact_size_bytes: i64,
+    pub artifact_build_duration_ms: i64,
+    pub artifact_created_at: String,
+    pub artifact_last_used_at: Option<String>,
+    pub artifact_use_count: i64,
+    pub retention_class: String,
 }
 
 /// Filter for querying starting points.
@@ -5794,8 +5849,13 @@ impl<'a> StartingPointStore<'a> {
             INSERT INTO starting_points
                 (id, tenant_id, kind, repo_url, base_commit, working_copy_patch,
                  storage_json, created_at, disk_usage_bytes, creation_duration_ms,
-                 status, tombstoned_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?)
+                 status, tombstoned_at, updated_at, artifact_json, artifact_kind,
+                 artifact_identity, parent_artifact_identity, recipe_cache_key,
+                 resolved_source_commit, source_ref, execution_environment_json,
+                 architecture_json, provider_artifact_ref_json, artifact_size_bytes,
+                 artifact_build_duration_ms, artifact_created_at, artifact_last_used_at,
+                 artifact_use_count, retention_class)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -5809,6 +5869,67 @@ impl<'a> StartingPointStore<'a> {
         .bind(params.disk_usage_bytes)
         .bind(params.creation_duration_ms)
         .bind(&now)
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_json.as_str()))
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_kind.as_str()))
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_identity.as_str()))
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.parent_artifact_identity.as_deref()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.recipe_cache_key.as_deref()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.resolved_source_commit.as_str()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.source_ref.as_deref()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.execution_environment_json.as_str()),
+        )
+        .bind(params.artifact.as_ref().map(|artifact| artifact.architecture_json.as_str()))
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.provider_artifact_ref_json.as_str()),
+        )
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_size_bytes))
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.artifact_build_duration_ms),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.artifact_created_at.as_str()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.artifact_last_used_at.as_deref()),
+        )
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_use_count))
+        .bind(params.artifact.as_ref().map(|artifact| artifact.retention_class.as_str()))
         .execute(self.pool)
         .await?;
 
@@ -5826,7 +5947,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE id = ? AND tenant_id = ? AND status = 'active'
             "#,
@@ -5853,7 +5980,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE id = ? AND tenant_id = ?
             "#,
@@ -5881,7 +6014,13 @@ impl<'a> StartingPointStore<'a> {
         let mut sql = String::from(
             "SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json, \
                     created_at, disk_usage_bytes, creation_duration_ms, \
-                    status, tombstoned_at, updated_at, last_used_at, use_count \
+                    status, tombstoned_at, updated_at, last_used_at, use_count, \
+                    artifact_json, artifact_kind, artifact_identity, \
+                    parent_artifact_identity, recipe_cache_key, resolved_source_commit, \
+                    source_ref, execution_environment_json, architecture_json, \
+                    provider_artifact_ref_json, artifact_size_bytes, \
+                    artifact_build_duration_ms, artifact_created_at, \
+                    artifact_last_used_at, artifact_use_count, retention_class \
              FROM starting_points \
              WHERE tenant_id = ? AND repo_url = ? AND base_commit = ? AND status = 'active'",
         );
@@ -5925,7 +6064,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE tenant_id = ? AND repo_url = ? AND status = 'active'
             ORDER BY created_at DESC
@@ -5952,7 +6097,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE tenant_id = ? AND status = 'active'
             ORDER BY created_at DESC
@@ -5981,7 +6132,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE tenant_id = ?
             ORDER BY created_at DESC
@@ -6072,7 +6229,13 @@ impl<'a> StartingPointStore<'a> {
     /// Expects columns in the order returned by the standard SELECT list:
     ///   id(0), kind(1), repo_url(2), base_commit(3), working_copy_patch(4),
     ///   storage_json(5), created_at(6), disk_usage_bytes(7), creation_duration_ms(8),
-    ///   status(9), tombstoned_at(10), updated_at(11), last_used_at(12), use_count(13)
+    ///   status(9), tombstoned_at(10), updated_at(11), last_used_at(12), use_count(13),
+    ///   artifact_json(14), artifact_kind(15), artifact_identity(16),
+    ///   parent_artifact_identity(17), recipe_cache_key(18), resolved_source_commit(19),
+    ///   source_ref(20), execution_environment_json(21), architecture_json(22),
+    ///   provider_artifact_ref_json(23), artifact_size_bytes(24),
+    ///   artifact_build_duration_ms(25), artifact_created_at(26),
+    ///   artifact_last_used_at(27), artifact_use_count(28), retention_class(29)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<StartingPointRecord> {
         Ok(StartingPointRecord {
             id: row.try_get(0)?,
@@ -6089,6 +6252,22 @@ impl<'a> StartingPointStore<'a> {
             updated_at: row.try_get(11)?,
             last_used_at: row.try_get(12)?,
             use_count: row.try_get(13)?,
+            artifact_json: row.try_get(14)?,
+            artifact_kind: row.try_get(15)?,
+            artifact_identity: row.try_get(16)?,
+            parent_artifact_identity: row.try_get(17)?,
+            recipe_cache_key: row.try_get(18)?,
+            resolved_source_commit: row.try_get(19)?,
+            source_ref: row.try_get(20)?,
+            execution_environment_json: row.try_get(21)?,
+            architecture_json: row.try_get(22)?,
+            provider_artifact_ref_json: row.try_get(23)?,
+            artifact_size_bytes: row.try_get(24)?,
+            artifact_build_duration_ms: row.try_get(25)?,
+            artifact_created_at: row.try_get(26)?,
+            artifact_last_used_at: row.try_get(27)?,
+            artifact_use_count: row.try_get(28)?,
+            retention_class: row.try_get(29)?,
         })
     }
 
@@ -6143,9 +6322,20 @@ impl<'a> StartingPointStore<'a> {
 
         sqlx::query(
             "UPDATE starting_points \
-             SET use_count = use_count + 1, last_used_at = ?, updated_at = ? \
+             SET use_count = use_count + 1, \
+                 last_used_at = ?, \
+                 artifact_use_count = CASE \
+                     WHEN artifact_identity IS NULL THEN artifact_use_count \
+                     ELSE COALESCE(artifact_use_count, 0) + 1 \
+                 END, \
+                 artifact_last_used_at = CASE \
+                     WHEN artifact_identity IS NULL THEN artifact_last_used_at \
+                     ELSE ? \
+                 END, \
+                 updated_at = ? \
              WHERE id = ? AND tenant_id = ? AND status = 'active'",
         )
+        .bind(&now)
         .bind(&now)
         .bind(&now)
         .bind(id)

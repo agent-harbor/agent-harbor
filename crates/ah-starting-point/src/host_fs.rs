@@ -26,7 +26,8 @@ use std::path::Path;
 
 use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{
-    BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StorageBackend, StorageStats,
+    BuildConfig, StartingPoint, StartingPointArtifact, StartingPointId, StartingPointKind,
+    StorageBackend, StorageStats,
 };
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef};
 use anyhow::{Context, Result, bail};
@@ -331,6 +332,7 @@ fn snapshot_ref_to_starting_point(
     commit: &str,
     kind: StartingPointKind,
 ) -> StartingPoint {
+    let created_at = chrono::Utc::now();
     StartingPoint {
         id,
         kind,
@@ -342,7 +344,16 @@ fn snapshot_ref_to_starting_point(
             provider_kind: snap.provider.clone(),
             snapshot_meta: snap.meta.clone(),
         },
-        created_at: chrono::Utc::now(),
+        artifact: Some(StartingPointArtifact::filesystem_snapshot(
+            snap.id.clone(),
+            snap.provider.clone(),
+            &snap.meta,
+            commit.to_owned(),
+            0,
+            Duration::ZERO,
+            created_at,
+        )),
+        created_at,
         // Disk usage is not known at creation time; will be populated
         // by Layer 1 queries in a future milestone.
         disk_usage_bytes: 0,
@@ -534,6 +545,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
 
         let creation_duration = start.elapsed();
+        let created_at = chrono::Utc::now();
         let sp = StartingPoint {
             id,
             kind: StartingPointKind::CleanClone,
@@ -545,7 +557,16 @@ impl StartingPointProvider for HostFsStartingPointProvider {
                 provider_kind: snap.provider.clone(),
                 snapshot_meta: snap.meta.clone(),
             },
-            created_at: chrono::Utc::now(),
+            artifact: Some(StartingPointArtifact::filesystem_snapshot(
+                snap.id.clone(),
+                snap.provider.clone(),
+                &snap.meta,
+                commit.to_owned(),
+                0,
+                creation_duration,
+                created_at,
+            )),
+            created_at,
             disk_usage_bytes: 0,
             creation_duration,
             last_used_at: None,
@@ -633,6 +654,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
 
         let creation_duration = start.elapsed();
+        let created_at = chrono::Utc::now();
         let sp = StartingPoint {
             id,
             kind: StartingPointKind::CleanBuild,
@@ -644,7 +666,16 @@ impl StartingPointProvider for HostFsStartingPointProvider {
                 provider_kind: snap.provider.clone(),
                 snapshot_meta: snap.meta.clone(),
             },
-            created_at: chrono::Utc::now(),
+            artifact: Some(StartingPointArtifact::filesystem_snapshot(
+                snap.id.clone(),
+                snap.provider.clone(),
+                &snap.meta,
+                commit.to_owned(),
+                0,
+                creation_duration,
+                created_at,
+            )),
+            created_at,
             disk_usage_bytes: 0,
             creation_duration,
             last_used_at: None,
@@ -868,6 +899,7 @@ exit 1
                 provider_kind: SnapshotProviderKind::Git,
                 snapshot_meta: HashMap::new(),
             },
+            artifact: None,
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 0,
             creation_duration: Duration::ZERO,

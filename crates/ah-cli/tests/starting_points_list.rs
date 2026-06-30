@@ -17,7 +17,10 @@
 use ah_cli::starting_points::{
     ListArgs, ShowArgs, format_json, format_show_json, format_show_text, format_text,
 };
-use ah_local_db::{CreateStartingPointParams, Database, StartingPointStore, TenantContext};
+use ah_local_db::{
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointStore,
+    TenantContext,
+};
 
 // ---------------------------------------------------------------------------
 // Helper: build fixture params with sensible defaults
@@ -40,6 +43,7 @@ fn fixture_params(id: &str, kind: &str, repo_url: &str, commit: &str) -> CreateS
         .to_string(),
         disk_usage_bytes: 4096,
         creation_duration_ms: 500,
+        artifact: None,
     }
 }
 
@@ -179,6 +183,101 @@ async fn test_cli_starting_points_list_json() {
     assert_eq!(sp2["creation_duration_ms"], 500);
 }
 
+/// Verify that CLI JSON output includes persisted artifact metadata.
+#[tokio::test]
+async fn test_cli_starting_points_list_json_includes_artifact() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+
+    store
+        .insert(&CreateStartingPointParams {
+            id: Some("sp-artifact-json".to_string()),
+            kind: "clean-build".to_string(),
+            repo_url: "https://github.com/test/repo.git".to_string(),
+            base_commit: "cafebabe".to_string(),
+            working_copy_patch: None,
+            storage_json: r#"{"type":"fs-snapshot","snapshot_id":"snap-artifact-json","provider_kind":"git","snapshot_meta":{}}"#.to_string(),
+            disk_usage_bytes: 321,
+            creation_duration_ms: 654,
+            artifact: Some(CreateStartingPointArtifactParams {
+                artifact_json: serde_json::json!({
+                    "id": "sp-artifact-sha256-local-vm",
+                    "kind": "local-vm-image",
+                    "resolved_source_commit": "cafebabe",
+                    "execution_environment": {"kind": "local-vm", "name": "lima-default"},
+                    "architecture": {"os": "linux", "arch": "aarch64"},
+                    "provider_native_artifact_ref": {
+                        "provider": "qcow2",
+                        "reference": "/var/lib/ah/images/cafebabe.qcow2"
+                    },
+                    "size_bytes": 321,
+                    "build_duration": 654,
+                    "created_at": "2026-06-30T12:00:00Z",
+                    "use_count": 0,
+                    "retention_class": "cache"
+                })
+                .to_string(),
+                artifact_kind: "local-vm-image".to_string(),
+                artifact_identity: "sp-artifact-sha256-local-vm".to_string(),
+                parent_artifact_identity: None,
+                recipe_cache_key: None,
+                resolved_source_commit: "cafebabe".to_string(),
+                source_ref: Some("refs/heads/main".to_string()),
+                execution_environment_json: r#"{"kind":"local-vm","name":"lima-default"}"#.to_string(),
+                architecture_json: r#"{"os":"linux","arch":"aarch64"}"#.to_string(),
+                provider_artifact_ref_json:
+                    r#"{"provider":"qcow2","reference":"/var/lib/ah/images/cafebabe.qcow2"}"#
+                        .to_string(),
+                artifact_size_bytes: 321,
+                artifact_build_duration_ms: 654,
+                artifact_created_at: "2026-06-30T12:00:00+00:00".to_string(),
+                artifact_last_used_at: None,
+                artifact_use_count: 0,
+                retention_class: "cache".to_string(),
+            }),
+        })
+        .await
+        .unwrap();
+
+    let records = store.list_all().await.unwrap();
+    let json_str = format_json(&records).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_str).expect("format_json output must be valid JSON");
+    let artifact = &parsed["starting_points"][0]["artifact"];
+
+    assert_eq!(artifact["kind"], "local-vm-image");
+    assert_eq!(artifact["id"], "sp-artifact-sha256-local-vm");
+    assert_eq!(artifact["resolved_source_commit"], "cafebabe");
+    assert_eq!(artifact["execution_environment"]["kind"], "local-vm");
+    assert_eq!(artifact["architecture"]["arch"], "aarch64");
+    assert_eq!(
+        artifact["provider_native_artifact_ref"]["reference"],
+        "/var/lib/ah/images/cafebabe.qcow2"
+    );
+    assert_eq!(artifact["size_bytes"], 321);
+    assert_eq!(artifact["retention_class"], "cache");
+
+    store
+        .record_usage("sp-artifact-json")
+        .await
+        .expect("record usage should update artifact lifecycle columns");
+    let records = store.list_all().await.unwrap();
+    let json_str = format_json(&records).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_str).expect("format_json output must be valid JSON");
+    let artifact = &parsed["starting_points"][0]["artifact"];
+
+    assert_eq!(
+        artifact["use_count"], 1,
+        "CLI JSON should reflect normalized artifact usage counters"
+    );
+    assert!(
+        artifact["last_used_at"].as_str().is_some(),
+        "CLI JSON should include normalized artifact last-used timestamp"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Test 3: --repo filter
 // ---------------------------------------------------------------------------
@@ -287,6 +386,7 @@ async fn test_cli_starting_points_show() {
             storage_json: r#"{"type":"fs-snapshot","snapshot_id":"snap-42","provider_kind":"Zfs","snapshot_meta":{"pool":"tank"}}"#.to_string(),
             disk_usage_bytes: 8192,
             creation_duration_ms: 1500,
+            artifact: None,
         })
         .await
         .unwrap();

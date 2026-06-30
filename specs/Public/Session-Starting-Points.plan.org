@@ -3143,7 +3143,7 @@
 
 ** M57: Define Image-Backed Starting Point Artifact Model
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -3154,25 +3154,39 @@
     image.
 
 *** Deliverables
-     - [ ] Define artifact kinds: filesystem snapshot, OCI image, local VM image, cloud VM image
-     - [ ] Store parent layer, recipe cache key, resolved source commit, source ref, execution environment, architecture, and provider-native artifact ref
-     - [ ] Store size, build duration, created_at, last_used_at, use_count, and retention class
-     - [ ] Add DB schema and migrations for image-backed starting-point artifacts
-     - [ ] Update REST representations and CLI JSON output
-     - [ ] Document artifact identity and immutability rules
+     - [X] Define artifact kinds: filesystem snapshot, OCI image, local VM image, cloud VM image
+     - [X] Store parent layer, recipe cache key, resolved source commit, source ref, execution environment, architecture, and provider-native artifact ref
+     - [X] Store size, build duration, created_at, last_used_at, use_count, and retention class
+     - [X] Add DB schema and migrations for image-backed starting-point artifacts
+     - [X] Update REST representations and CLI JSON output
+     - [X] Document artifact identity and immutability rules
 
 *** Verification
-     - test_name: test_starting_point_artifact_round_trip
+     - test_name: test_starting_point_artifact_json_round_trip / test_db_starting_point_artifact_insert
        description: Filesystem and image-backed artifacts serialize, persist, and load without losing provider-native metadata
        test_type: integration (SQLite in-memory DB)
        mocks: none
-       status: pending
+       status: completed
 
-     - test_name: test_artifact_identity_includes_layer_and_recipe_inputs
+     - test_name: test_starting_point_artifact_identity_changes_on_immutable_inputs
        description: Artifact keys differ when source commit, recipe key, base image digest, architecture, or execution environment differ
        test_type: unit
        mocks: none
-       status: pending
+       status: completed
+
+     - test_name: test_cli_starting_points_list_json_includes_artifact / e2e_starting_points_rest_workflow
+       description: CLI and REST starting-point JSON include artifact metadata without breaking existing filesystem-snapshot starting points
+       test_type: integration
+       mocks: none
+       status: completed
+
+*** Implementation Details
+     - Added a first-class StartingPointArtifact model with deterministic identities for filesystem snapshots, OCI images, local VM images, and cloud VM images.
+     - Artifact identity is derived from immutable artifact inputs: kind, parent layer, recipe cache key, resolved source commit, source ref, execution environment, architecture, and provider-native artifact ref. Mutable lifecycle fields are persisted but excluded from identity.
+     - Added SQLite and PostgreSQL migrations that persist artifact JSON plus indexed query columns for artifact kind, identity, parent identity, recipe cache key, source commit, source ref, size, timing, usage, and retention class.
+     - Existing filesystem-snapshot starting points remain backward-compatible through derived artifact metadata when older records do not have artifact_json.
+     - CLI and REST JSON responses now expose artifact metadata, while create/list/get paths keep existing provider behavior.
+     - Verification completed on 2026-06-30 with focused domain, DB, CLI, REST, formatting, diff, and targeted Clippy checks.
 
 *** Key Source Files
      - crates/ah-domain-types/src/starting_point.rs

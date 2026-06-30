@@ -60,6 +60,7 @@ fn fixture_params(
         .to_string(),
         disk_usage_bytes,
         creation_duration_ms: 500,
+        artifact: None,
     }
 }
 

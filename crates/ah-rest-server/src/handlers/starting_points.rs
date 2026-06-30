@@ -29,7 +29,9 @@ use crate::{
     config::DeploymentMode,
     error::{ServerError, ServerResult},
 };
-use ah_domain_types::starting_point::{BuildConfig, StartingPointId, StartingPointKind};
+use ah_domain_types::starting_point::{
+    BuildConfig, StartingPointArtifact, StartingPointId, StartingPointKind,
+};
 use ah_local_db::TenantContext;
 use ah_starting_point::StartingPointProvider;
 use axum::{
@@ -93,6 +95,9 @@ pub struct StartingPointResponse {
 
     /// Wall-clock time taken to create this starting point, in milliseconds.
     pub creation_duration_ms: u64,
+
+    /// Provider-neutral backing artifact metadata.
+    pub artifact: Option<StartingPointArtifact>,
 }
 
 /// Response for `GET /api/v1/starting-points` — lists matching starting points.
@@ -127,6 +132,7 @@ fn to_response(sp: &ah_domain_types::starting_point::StartingPoint) -> StartingP
         created_at: sp.created_at.to_rfc3339(),
         disk_usage_bytes: sp.disk_usage_bytes,
         creation_duration_ms: sp.creation_duration.as_millis() as u64,
+        artifact: sp.artifact_or_derived(),
     }
 }
 

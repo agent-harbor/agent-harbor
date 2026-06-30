@@ -41,6 +41,27 @@ storage, and predictability:
 | **clean-build** | Clean clone + result of running the configured build command                                  | Fast agent launches with pre-built dependencies     |
 | **dirty**       | Snapshot of your current development state, including uncommitted changes and build artifacts | "Hand off to the agent exactly what I'm looking at" |
 
+### Backing Artifacts
+
+Every new starting point also records a provider-neutral backing artifact. Artifact kinds are:
+
+| Artifact kind         | Backing storage example                                      |
+| --------------------- | ------------------------------------------------------------ |
+| `filesystem-snapshot` | ZFS, Btrfs, AgentFS, or Git snapshot                         |
+| `oci-image`           | OCI image tag or digest                                      |
+| `local-vm-image`      | QCOW2/raw/VHDX or another local VM image reference           |
+| `cloud-vm-image`      | AMI, GCE image, Azure gallery image version, or Glance image |
+
+Artifact identity is deterministic and immutable. It is computed from the artifact kind,
+parent layer, recipe cache key, resolved source commit, source ref, execution environment,
+architecture, and provider-native artifact reference. If any of those inputs changes, the
+artifact is a different artifact and gets a different identity.
+
+Artifact lifecycle metadata is mutable and does not affect identity: size, build duration,
+created timestamp, last-used timestamp, use count, and retention class may be updated as
+the cache is used or reconciled. Reusing an existing artifact ID for different content or a
+different provider-native reference is invalid; create a new artifact record instead.
+
 The auto-selection algorithm (mode `auto`) picks the best available starting point using a
 cost function that balances launch time, disk usage, and predictability. See
 [Configuration Reference](#configuration-reference) for how to tune the weights.

@@ -311,6 +311,42 @@ builder SHOULD advance from the nearest existing Layer 4 ancestor or from the
 Layer 3 project image, apply only source-level VCS changes, run the configured
 build command, and publish the resulting image atomically.
 
+### Artifact Identity and Immutability
+
+Starting points have a provider-neutral backing artifact record so schedulers,
+CLI clients, and REST clients can reason about filesystem snapshots and reusable
+images without provider-specific branching. Supported artifact kinds are:
+
+- `filesystem-snapshot`
+- `oci-image`
+- `local-vm-image`
+- `cloud-vm-image`
+
+Each artifact stores:
+
+- parent layer identity, when built from another reusable layer
+- recipe cache key, when recipe-driven
+- resolved source commit and requested source ref
+- execution environment selector
+- target architecture selector
+- provider-native artifact reference
+- size, build duration, created timestamp, last-used timestamp, use count, and
+  retention class
+
+Artifact identity is deterministic over the immutable selector fields: artifact
+kind, parent layer, recipe cache key, resolved source commit, source ref,
+execution environment, architecture, and provider-native artifact reference.
+Changing any of those fields produces a different artifact identity. Mutable
+lifecycle fields (`size_bytes`, `build_duration`, `created_at`, `last_used_at`,
+`use_count`, and `retention_class`) are excluded from identity so usage tracking,
+size reconciliation, and retention policy changes do not rewrite artifact
+identity.
+
+An artifact record is immutable with respect to its selector fields. A provider
+must never repoint an existing artifact identity at different backing content or
+a different provider-native reference. Instead, it must create a new artifact
+record and update starting-point selection to reference the new identity.
+
 ### Portable Recipe Semantics
 
 The project recipe is the source of truth for Layer 3 and Layer 4 setup. The

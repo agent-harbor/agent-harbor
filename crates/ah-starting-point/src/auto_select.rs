@@ -234,6 +234,7 @@ mod tests {
                 provider_kind: SnapshotProviderKind::Git,
                 snapshot_meta: Default::default(),
             },
+            artifact: None,
             created_at: chrono::Utc::now(),
             disk_usage_bytes: disk_bytes,
             creation_duration: std::time::Duration::from_secs(creation_secs),

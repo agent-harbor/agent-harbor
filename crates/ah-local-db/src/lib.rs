@@ -282,6 +282,7 @@ pub use models::{
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
     // Starting point types (M7 — Session Starting Points)
+    CreateStartingPointArtifactParams,
     CreateStartingPointParams,
     // Task types (first-class user entity)
     CreateTaskParams,
@@ -682,6 +683,7 @@ mod integration_tests {
             .to_string(),
             disk_usage_bytes: 1024,
             creation_duration_ms: 500,
+            artifact: None,
         }
     }
 
@@ -708,6 +710,7 @@ mod integration_tests {
             .to_string(),
             disk_usage_bytes: 4096,
             creation_duration_ms: 1200,
+            artifact: None,
         };
 
         let record = store.insert(&params).await.unwrap();
@@ -730,6 +733,115 @@ mod integration_tests {
         let fetched = store.get("sp-001").await.unwrap().expect("record should exist");
         assert_eq!(fetched.id, record.id);
         assert_eq!(fetched.base_commit, "abc123");
+    }
+
+    /// Test: Persist and retrieve image-backed artifact metadata.
+    #[tokio::test]
+    async fn test_db_starting_point_artifact_insert() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        let artifact_json = serde_json::json!({
+            "id": "sp-artifact-sha256-test",
+            "kind": "oci-image",
+            "parent_layer": "sp-artifact-parent",
+            "recipe_cache_key": "recipe-linux-x86_64-v1",
+            "resolved_source_commit": "feedface",
+            "source_ref": "refs/heads/main",
+            "execution_environment": {
+                "kind": "devcontainer",
+                "name": "default-devcontainer"
+            },
+            "architecture": {
+                "os": "linux",
+                "arch": "x86_64"
+            },
+            "provider_native_artifact_ref": {
+                "provider": "oci",
+                "reference": "registry.example.com/acme/repo:feedface",
+                "metadata": {
+                    "digest": "sha256:abcdef"
+                }
+            },
+            "size_bytes": 123456,
+            "build_duration": 9876,
+            "created_at": "2026-06-30T12:00:00Z",
+            "use_count": 2,
+            "retention_class": "cache"
+        })
+        .to_string();
+
+        let params = CreateStartingPointParams {
+            id: Some("sp-artifact-row".to_string()),
+            kind: "clean-build".to_string(),
+            repo_url: "https://github.com/test/repo.git".to_string(),
+            base_commit: "feedface".to_string(),
+            working_copy_patch: None,
+            storage_json: r#"{"type":"fs-snapshot","snapshot_id":"snap-artifact","provider_kind":"git","snapshot_meta":{}}"#.to_string(),
+            disk_usage_bytes: 123456,
+            creation_duration_ms: 9876,
+            artifact: Some(CreateStartingPointArtifactParams {
+                artifact_json,
+                artifact_kind: "oci-image".to_string(),
+                artifact_identity: "sp-artifact-sha256-test".to_string(),
+                parent_artifact_identity: Some("sp-artifact-parent".to_string()),
+                recipe_cache_key: Some("recipe-linux-x86_64-v1".to_string()),
+                resolved_source_commit: "feedface".to_string(),
+                source_ref: Some("refs/heads/main".to_string()),
+                execution_environment_json:
+                    r#"{"kind":"devcontainer","name":"default-devcontainer"}"#.to_string(),
+                architecture_json: r#"{"os":"linux","arch":"x86_64"}"#.to_string(),
+                provider_artifact_ref_json:
+                    r#"{"provider":"oci","reference":"registry.example.com/acme/repo:feedface","metadata":{"digest":"sha256:abcdef"}}"#.to_string(),
+                artifact_size_bytes: 123456,
+                artifact_build_duration_ms: 9876,
+                artifact_created_at: "2026-06-30T12:00:00+00:00".to_string(),
+                artifact_last_used_at: Some("2026-06-30T12:30:00+00:00".to_string()),
+                artifact_use_count: 2,
+                retention_class: "cache".to_string(),
+            }),
+        };
+
+        let record = store.insert(&params).await.unwrap();
+
+        assert_eq!(record.artifact_kind.as_deref(), Some("oci-image"));
+        assert_eq!(
+            record.artifact_identity.as_deref(),
+            Some("sp-artifact-sha256-test")
+        );
+        assert_eq!(
+            record.parent_artifact_identity.as_deref(),
+            Some("sp-artifact-parent")
+        );
+        assert_eq!(
+            record.recipe_cache_key.as_deref(),
+            Some("recipe-linux-x86_64-v1")
+        );
+        assert_eq!(record.resolved_source_commit.as_deref(), Some("feedface"));
+        assert_eq!(record.source_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(record.artifact_size_bytes, Some(123456));
+        assert_eq!(record.artifact_build_duration_ms, Some(9876));
+        assert_eq!(
+            record.artifact_created_at.as_deref(),
+            Some("2026-06-30T12:00:00+00:00")
+        );
+        assert_eq!(
+            record.artifact_last_used_at.as_deref(),
+            Some("2026-06-30T12:30:00+00:00")
+        );
+        assert_eq!(record.artifact_use_count, Some(2));
+        assert_eq!(record.retention_class.as_deref(), Some("cache"));
+        assert!(record.artifact_json.as_deref().unwrap().contains("oci-image"));
+        assert!(record.execution_environment_json.as_deref().unwrap().contains("devcontainer"));
+        assert!(record.architecture_json.as_deref().unwrap().contains("x86_64"));
+        assert!(
+            record
+                .provider_artifact_ref_json
+                .as_deref()
+                .unwrap()
+                .contains("registry.example.com")
+        );
     }
 
     /// Test: Find starting points by repository URL and commit.
@@ -1037,6 +1149,7 @@ mod integration_tests {
                 storage_json: r#"{"FsSnapshot":{"snapshot_id":"snap-1","provider_kind":"Git","snapshot_meta":{}}}"#.to_string(),
                 disk_usage_bytes: 1024,
                 creation_duration_ms: 100,
+                artifact: None,
             })
             .await
             .unwrap();
@@ -1104,6 +1217,7 @@ mod integration_tests {
                 storage_json: r#"{"FsSnapshot":{"snapshot_id":"snap-2","provider_kind":"Git","snapshot_meta":{}}}"#.to_string(),
                 disk_usage_bytes: 2048,
                 creation_duration_ms: 200,
+                artifact: None,
             })
             .await
             .unwrap();
@@ -1315,6 +1429,7 @@ mod integration_tests {
                     .to_string(),
             disk_usage_bytes: 999,
             creation_duration_ms: 42,
+            artifact: None,
         };
         let record = store.insert(&params).await.unwrap();
 

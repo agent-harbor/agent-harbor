@@ -97,6 +97,7 @@ impl InMemoryStartingPointProvider {
                 provider_kind: SnapshotProviderKind::Git,
                 snapshot_meta: HashMap::new(),
             },
+            artifact: None,
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 0,
             creation_duration: Duration::ZERO,
