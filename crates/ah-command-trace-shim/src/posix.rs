@@ -608,6 +608,24 @@ unsafe fn emit_exec_command_start(
     send_command_start(child_pid, parent_pid, &executable, args, env, cwd);
 }
 
+/// Resolve the passthrough rewrite config for a `posix_spawn`/`posix_spawnp`
+/// hook. Unlike the `execve` family, these hooks run in the long-lived PARENT
+/// process. Under SSH-Remote-Sessions in-place routing
+/// (`AH_REMOTE_COMMAND_EXEC_SOCKET` set) we must NOT consume the one-shot
+/// `AH_CMDTRACE_PASSTHROUGH` marker here: an agent (e.g. codex) that spawns
+/// every tool command via `posix_spawn` from the same parent would otherwise
+/// lose passthrough after its first spawn, and later commands would run locally
+/// instead of being rewritten and forwarded to the remote command-exec service.
+/// Without remote routing the historical consuming behaviour is preserved
+/// byte-for-byte. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+fn passthrough_config_for_spawn() -> Option<PassthroughConfig> {
+    if std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some() {
+        PassthroughConfig::from_env_keep_marker()
+    } else {
+        PassthroughConfig::from_env()
+    }
+}
+
 stackable_hooks::hook! {
     unsafe fn execve(path: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execve {
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -766,8 +784,11 @@ stackable_hooks::hook! {
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         let sudo_cfg = SudoInterceptConfig::from_env();
         let mut _sudo_buffers: Option<RewriteBuffers> = None;
-        // Check passthrough mode (command recording)
-        let rewrite_cfg = PassthroughConfig::from_env();
+        // Check passthrough mode (command recording). Parent-side spawn hooks
+        // keep the one-shot passthrough marker under remote routing so a
+        // long-lived agent's later commands stay rewritten (see
+        // `passthrough_config_for_spawn`).
+        let rewrite_cfg = passthrough_config_for_spawn();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
@@ -866,8 +887,11 @@ stackable_hooks::hook! {
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         let sudo_cfg = SudoInterceptConfig::from_env();
         let mut _sudo_buffers: Option<RewriteBuffers> = None;
-        // Check passthrough mode (command recording)
-        let rewrite_cfg = PassthroughConfig::from_env();
+        // Check passthrough mode (command recording). Parent-side spawn hooks
+        // keep the one-shot passthrough marker under remote routing so a
+        // long-lived agent's later commands stay rewritten (see
+        // `passthrough_config_for_spawn`).
+        let rewrite_cfg = passthrough_config_for_spawn();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer

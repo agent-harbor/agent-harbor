@@ -21,6 +21,12 @@ const ENV_SKIP: &str = "AH_CMDTRACE_SKIP_REWRITE";
 const ENV_SESSION_SOCKET: &str = "AH_CMDTRACE_SESSION_SOCKET";
 const ENV_PARENT_SOCKET: &str = "AH_CMDTRACE_PARENT_SOCKET";
 const ENV_AH_PATH: &str = "AH_CMDTRACE_AH_PATH";
+/// SSH-Remote-Sessions in-place command-exec socket. When present, the agent's
+/// launched command must be forwarded to the remote daemon's command-exec
+/// service (the selection hook in `crates/ah-tui/src/record.rs`). That hook
+/// only runs on the headless passthrough-recorder path, so under remote routing
+/// the rewrite emits `--headless`. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+const ENV_REMOTE_COMMAND_EXEC_SOCKET: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
 
 /// Environment keys controlling sudo-interception rewrite (Sudo-Broker M7).
 ///
@@ -44,12 +50,51 @@ pub struct PassthroughConfig {
     pub ah_path: CString,
     pub session_socket: CString,
     pub parent_socket: Option<CString>,
+    /// Emit `--headless` in the rewritten `ah agent record` invocation. Set when
+    /// SSH-Remote-Sessions in-place routing is active
+    /// (`AH_REMOTE_COMMAND_EXEC_SOCKET`): the remote command-exec selection hook
+    /// lives on the headless passthrough-recorder path, so the rewrite must run
+    /// headless for the command to forward to the remote daemon. Off otherwise,
+    /// preserving the historical local rewrite byte-for-byte.
+    pub headless: bool,
 }
 
 impl PassthroughConfig {
     /// Build configuration from the current process environment.
     /// Returns `None` when passthrough is disabled or misconfigured.
+    ///
+    /// Consumes the one-shot `AH_CMDTRACE_PASSTHROUGH` marker (see
+    /// [`from_env_impl`]). Use this from the `execve`-family hooks, where the
+    /// calling process is about to be replaced by the exec, so the removal has
+    /// no lasting effect on a surviving process environment.
     pub fn from_env() -> Option<Self> {
+        Self::from_env_impl(true)
+    }
+
+    /// Like [`from_env`](Self::from_env) but does NOT consume (remove) the
+    /// `AH_CMDTRACE_PASSTHROUGH` marker from the current process environment.
+    ///
+    /// Used by the `posix_spawn`/`posix_spawnp` hooks under SSH-Remote-Sessions
+    /// in-place routing. Those hooks run in the **parent** process, which —
+    /// unlike the `execve` family — survives the spawn. Some real agents (e.g.
+    /// codex) are long-lived processes that launch EVERY tool command via
+    /// `posix_spawn` from the same parent; consuming the marker on the parent's
+    /// first spawn (often an unrelated startup probe such as `lsb_release`)
+    /// would strip passthrough from all later spawns, so the actual tool command
+    /// would run locally instead of being rewritten to `ah agent record
+    /// --passthrough` and routed to the remote command-exec service. Keeping the
+    /// marker is safe: re-wrap protection does not depend on the removal —
+    /// [`rewrite`](Self::rewrite) injects `AH_CMDTRACE_SKIP_REWRITE=1` into each
+    /// rewritten child's env and [`is_already_wrapped`] guards the argv.
+    pub fn from_env_keep_marker() -> Option<Self> {
+        Self::from_env_impl(false)
+    }
+
+    /// Shared body for [`from_env`](Self::from_env) /
+    /// [`from_env_keep_marker`](Self::from_env_keep_marker). When
+    /// `consume_marker` is true the one-shot `AH_CMDTRACE_PASSTHROUGH` flag is
+    /// removed from the current process environment.
+    fn from_env_impl(consume_marker: bool) -> Option<Self> {
         if is_truthy(std::env::var(ENV_SKIP).ok().as_deref()) {
             return None;
         }
@@ -60,7 +105,9 @@ impl PassthroughConfig {
         // Prevent the marker from leaking into grandchildren; once we decide to run
         // in passthrough mode inside the agent process, clear the flag so indirect
         // children fall back to capture-only semantics.
-        std::env::remove_var(ENV_PASSTHROUGH);
+        if consume_marker {
+            std::env::remove_var(ENV_PASSTHROUGH);
+        }
 
         let session = std::env::var(ENV_SESSION_SOCKET).ok()?;
         let ah = std::env::var(ENV_AH_PATH).ok().unwrap_or_else(|| "ah".into());
@@ -70,10 +117,17 @@ impl PassthroughConfig {
         let parent_socket =
             std::env::var(ENV_PARENT_SOCKET).ok().and_then(|p| CString::new(p).ok());
 
+        // Under SSH-Remote-Sessions in-place routing the rewrite must run headless
+        // so it reaches the remote command-exec selection hook (see
+        // `ENV_REMOTE_COMMAND_EXEC_SOCKET`).
+        let headless =
+            std::env::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET).is_some_and(|v| !v.is_empty());
+
         Some(Self {
             ah_path,
             session_socket,
             parent_socket,
+            headless,
         })
     }
 
@@ -107,6 +161,11 @@ impl PassthroughConfig {
             CString::new("--session-socket").ok()?,
             self.session_socket.clone(),
         ];
+        if self.headless {
+            // SSH-Remote-Sessions in-place routing: the remote command-exec
+            // selection hook only runs on the headless passthrough-recorder path.
+            argv_storage.push(CString::new("--headless").ok()?);
+        }
         if let Some(parent) = &self.parent_socket {
             argv_storage.push(CString::new("--parent-recorder-socket").ok()?);
             argv_storage.push(parent.clone());
@@ -435,6 +494,89 @@ mod tests {
         std::env::remove_var(ENV_SESSION_SOCKET);
     }
 
+    /// Verifies that `from_env_keep_marker` does NOT consume the one-shot
+    /// passthrough marker, while `from_env` does. This is the SSH-Remote-Sessions
+    /// fix: a long-lived agent that spawns every command via `posix_spawn` from
+    /// the same parent must keep passthrough armed across spawns.
+    #[test]
+    fn keep_marker_preserves_passthrough_flag() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var(ENV_PARENT_SOCKET);
+        std::env::remove_var(ENV_AH_PATH);
+        std::env::set_var(ENV_PASSTHROUGH, "1");
+        std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
+        // Keep variant leaves the marker in place.
+        let cfg = PassthroughConfig::from_env_keep_marker().expect("config");
+        assert_eq!(cfg.session_socket.to_str().unwrap(), "/tmp/sock");
+        assert_eq!(std::env::var(ENV_PASSTHROUGH).as_deref(), Ok("1"));
+        // Consuming variant clears it.
+        let _ = PassthroughConfig::from_env().expect("config");
+        assert!(std::env::var(ENV_PASSTHROUGH).is_err());
+        std::env::remove_var(ENV_SESSION_SOCKET);
+    }
+
+    /// Verifies the rewrite emits `--headless` exactly when the remote
+    /// command-exec socket is configured (SSH-Remote-Sessions in-place routing),
+    /// and never otherwise (local behavior unchanged).
+    #[test]
+    fn rewrite_emits_headless_only_under_remote_routing() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let (_argv_store, argv_ptrs) = make_argv(&["/bin/sh", "-c", "echo hi"]);
+        let env = CString::new("PATH=/usr/bin").unwrap();
+        let env_ptrs: Vec<*mut c_char> = vec![env.as_ptr() as *mut c_char, std::ptr::null_mut()];
+
+        // Local (no remote socket): no `--headless`.
+        std::env::remove_var(ENV_REMOTE_COMMAND_EXEC_SOCKET);
+        let local = PassthroughConfig {
+            ah_path: CString::new("ah").unwrap(),
+            session_socket: CString::new("/tmp/session.sock").unwrap(),
+            parent_socket: None,
+            headless: false,
+        };
+        let buffers = unsafe { local.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }.expect("rw");
+        let rendered = unsafe { collect_args(buffers.argv_ptr()) };
+        assert!(
+            !rendered.iter().any(|a| a == b"--headless"),
+            "local rewrite must NOT emit --headless"
+        );
+
+        // Remote routing: `--headless` present right after `--passthrough`.
+        let remote = PassthroughConfig {
+            ah_path: CString::new("ah").unwrap(),
+            session_socket: CString::new("/tmp/session.sock").unwrap(),
+            parent_socket: None,
+            headless: true,
+        };
+        let buffers = unsafe { remote.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }.expect("rw");
+        let rendered = unsafe { collect_args(buffers.argv_ptr()) };
+        assert!(
+            rendered.iter().any(|a| a == b"--headless"),
+            "remote-routing rewrite must emit --headless"
+        );
+    }
+
+    /// Verifies `headless` is derived from `AH_REMOTE_COMMAND_EXEC_SOCKET`.
+    #[test]
+    fn headless_flag_follows_remote_socket_env() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var(ENV_PARENT_SOCKET);
+        std::env::remove_var(ENV_AH_PATH);
+        std::env::set_var(ENV_PASSTHROUGH, "1");
+        std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
+
+        std::env::remove_var(ENV_REMOTE_COMMAND_EXEC_SOCKET);
+        assert!(!PassthroughConfig::from_env_keep_marker().expect("cfg").headless);
+
+        std::env::set_var(ENV_REMOTE_COMMAND_EXEC_SOCKET, "/tmp/cmd-exec.sock");
+        assert!(PassthroughConfig::from_env_keep_marker().expect("cfg").headless);
+
+        std::env::remove_var(ENV_REMOTE_COMMAND_EXEC_SOCKET);
+        std::env::remove_var(ENV_SESSION_SOCKET);
+        std::env::remove_var(ENV_PASSTHROUGH);
+    }
+
     /// Verifies that config returns None when session socket is missing.
     #[test]
     fn config_fail_open_without_session_socket() {
@@ -475,6 +617,7 @@ mod tests {
             ah_path: CString::new("ah").unwrap(),
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
+            headless: false,
         };
 
         unsafe {
