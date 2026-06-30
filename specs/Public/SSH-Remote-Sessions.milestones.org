@@ -476,16 +476,24 @@
    ~ah ssh~ in (default) in-place mode so their file edits + commands resolve on
    the remote and persist on the real remote FS.
 
-   *Status (root-caused; two AH fixes landed; deeper blocker deferred):* the
-   proxy-driven real-agent matrix now drives the **REAL production launch** —
+   *Status (root-caused; four AH fixes landed incl. the ACP-mode forwarding;
+   real-agent cells blocked host-specifically):* the proxy-driven real-agent
+   matrix drives the **REAL production launch** —
    ~ah agent record --passthrough --session-socket -- ah agent start --agent acp
    -- ah tui acp-client -- <real agent>~ — against an in-place ~RemoteSession~
    over local SSH (real agent binary, real recorder, real ~ah agent start~, real
-   sshd/daemon; only the LLM is mocked by the scripted proxy). Two AH-owned bugs
-   in that launch path were found and FIXED (below). The remaining blocker is
-   DEEPER than the named gap #1 and is documented + deferred; the two
-   verification cells stay ~#[ignore]~'d on a precise, root-caused reason (NOT a
-   blanket ignore) and M12 remains in-progress.
+   sshd/daemon; only the LLM is mocked by the scripted proxy). FOUR AH-owned
+   fixes in that launch path landed (below), including the architecturally-correct
+   ACP-mode forwarding: in ACP mode the agent TELLS the ~ah~ client which commands
+   to run (ACP ~terminal/create~) and which files to write (ACP
+   ~fs/write_text_file~), and WE execute them — so the client's terminal executor
+   AND fs handlers now route to the remote command-exec service. Both are proven
+   end-to-end by two NEW always-on mock-agent cells that land edits on the REAL
+   remote disk. The two REAL-agent verification cells stay ~#[ignore]~'d on this
+   host for an agent-specific (NOT AH-routing) reason — no installed agent both
+   delegates command execution to the ACP client AND completes its prompt turn
+   here (codex self-execs; claude/goose hang; opencode SIGILLs) — so M12 remains
+   in-progress.
 
 *** Fixes landed in this milestone
     - *gap #1 — LD_PRELOAD shim merge (FIXED, unit-tested).*
@@ -512,6 +520,35 @@
       ~AH_CMDTRACE_SKIP_REWRITE~ on the wrapper for the ACP launch, and
       ~spawn_and_initialize~ (~crates/ah-agents/src/agent_init.rs~) strips that
       guard from the agent's env so the agent's command children stay eligible.
+    - *gap #3 — ACP ~terminal/create~ remote routing (FIXED, end-to-end tested).*
+      In ACP mode the agent does NOT exec its command directly: it asks the ~ah~
+      ACP client to run it (ACP ~terminal/create~), and WE execute it. The client's
+      ~crates/ah-agents/src/terminal_executor.rs::create_terminal~ previously ran
+      every command in a LOCAL ~PassthroughRecorder::start~ PTY regardless of
+      session, so an ACP-terminal command never reached the remote. It now mirrors
+      ~crates/ah-tui/src/record.rs~'s ~AH_REMOTE_COMMAND_EXEC_SOCKET~ selection
+      hook: when that socket is wired into the client's env (an in-place
+      ~RemoteSession~) the command is forwarded via
+      ~PassthroughRecorder::from_remote_command_exec~ and executed on the REMOTE
+      host's command-exec service. Proven end-to-end (always-on, mock-agent) by
+      ~remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs~: a relative
+      file the agent's ~terminal/create~ command writes persists on the REAL remote
+      disk (independent ssh probe) and does NOT leak locally.
+    - *ACP ~fs/write_text_file~ / ~fs/read_text_file~ remote routing (FIXED,
+      end-to-end tested).* The ACP fs handlers in
+      ~crates/ah-agents/src/acp_session.rs~ run in the ACP CLIENT process, which
+      (in in-place mode) carries NO FS-interpose ~LD_PRELOAD~ shim — the shim is
+      forwarded only to the third-party agent subprocess — so a bare
+      ~std::fs::write~ here always landed on the LOCAL disk even in a remote
+      session. The handlers now route to the remote command-exec service (the same
+      leg as ~terminal/create~) when ~AH_REMOTE_COMMAND_EXEC_SOCKET~ is set, so the
+      agent's edits land on the same remote filesystem view its commands act on.
+      Proven end-to-end (always-on, mock-agent) by
+      ~remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs~: an agent
+      ~fs/write_text_file~ persists on the REAL remote disk (independent ssh probe),
+      no local leak. The LOCAL (non-remote) ACP path is byte-for-byte unchanged
+      (env unset → original local handlers), verified by the ~acp-client-runs-scenario~
+      local-harness terminal/edit cells.
 
 *** Remaining blocker (root-caused, deferred)
     The canonical scenario drives a ~runCmd~ that edits a file and reads it back.
@@ -527,31 +564,45 @@
     bridge active (verified: passing ~--task-manager-socket~ makes
     ~ah tui acp-client~'s ~setup_command_tracing~ start the bridge and log
     "Command tracing enabled"), the per-agent command path still does not forward:
+    The AH-owned routing is now FIXED and proven (see "Fixes landed": ACP
+    ~terminal/create~ and ~fs/write_text_file~ both forward to the remote, with
+    always-on mock-agent tests landing edits on the REAL remote disk). The
+    remaining blocker is now agent-specific — the real agents installed on THIS
+    host do not REACH or COMPLETE the ACP-client command path that the fixes
+    target:
     - *Codex* (~codex-acp 0.12.0~): executes its tool command via its OWN internal
       exec/edit machinery — it surfaces only ~assistant~ ACP events (no ~runCmd~/
       tool-call event reaches AH's ACP translation layer) and writes the marker to
-      its local cwd. Its internal exec is not rewritten to
-      ~ah agent record --passthrough~, so it never routes to
-      ~AH_REMOTE_COMMAND_EXEC_SOCKET~ (verified: the marker leaks onto the local
-      recorder workdir).
-    - *Claude / OpenCode*: run the command via ACP ~terminal/create~, executed
-      IN-PROCESS by the local ACP client ~TerminalExecutor~ →
-      ~PassthroughRecorder::start~ (a local PTY, no remote routing) — gap #3.
-    The precise follow-up: make AH's command-trace path honor remote routing
-    rather than capture-only —
-    ~crates/ah-tui/src/acp_client.rs::setup_command_tracing~ +
-    ~crates/ah-agents/src/command_trace_bridge.rs::shim_environment_vars~ must add
-    ~AH_CMDTRACE_PASSTHROUGH~ + ~AH_REMOTE_COMMAND_EXEC_SOCKET~ to the agent's shim
-    env (and the bridge must forward, not just capture) — plus, for ACP-terminal
-    agents, remote-awareness in ~crates/ah-agents/src/terminal_executor.rs~ (gap #3
-    note added inline there).
+      its local cwd. It does NOT delegate execution to the ACP client via
+      ~terminal/create~, so the terminal-executor routing cannot reach it; closing
+      it needs the deeper native-exec command-trace passthrough-rewrite path
+      (~crates/ah-tui/src/acp_client.rs::setup_command_tracing~ +
+      ~crates/ah-agents/src/command_trace_bridge.rs::shim_environment_vars~ honoring
+      ~AH_CMDTRACE_PASSTHROUGH~ + ~AH_REMOTE_COMMAND_EXEC_SOCKET~ rather than being
+      capture-only) — verified: the marker leaks onto the local recorder workdir.
+    - *Claude* (~claude-agent-acp 0.32.0~) / *Goose* (~goose 1.28~): the agent's
+      prompt turn HANGS (~120 s ~AH_ACP_CLIENT_TEST_WATCHDOG_MS~ timeout) without
+      ever issuing a ~terminal/create~ — claude even with
+      ~CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1~ + a pinned compatible
+      ~CLAUDE_CODE_EXECUTABLE~ (≥2.1.119, the SDK's ~session_state_changed: idle~
+      requirement). The agent never reaches the (now-correct) routing on this host,
+      so the cell cannot be un-ignored here. This is an agent/SDK-integration
+      blocker independent of the routing fix.
+    - *OpenCode*: ~opencode-local~ SIGILLs on this host (CPU-baseline mismatch) —
+      genuine environment skip.
+    The two real-agent cells therefore stay ~#[ignore]~'d on this host. The two
+    new always-on cells above prove the AH routing the cells depend on is correct,
+    so on a host where a ~terminal/create~-delegating agent completes its turn
+    (e.g. claude on a compatible runtime) the real-agent cells should pass with no
+    further AH change.
 
 *** Deliverables
     - [X] Reuse the LLM API Proxy harness pattern (~tests/e2e-tests/acp-client-runs-scenario~: ~proxy_handle.rs~, ~config_gen.rs~, ~agent_types.rs~, ~prerequisites.rs~) — re-implemented minimally in ~crates/ah-cli/tests/remote_agent_matrix.rs~ (~ScriptedProxy~) because that harness crate already depends on ~ah-cli~ (a dev-dep would cycle). Starts ~llm-api-proxy test-server~ on a dynamic port with the agent-type + detected agent-version, and points each agent's provider base URL at it (per-agent env mirroring ~agent_launcher.rs~: OpenCode config file, Codex ~CODEX_HOME/config.toml~ provider + ~sandbox_mode=danger-full-access~, Claude ~ANTHROPIC_BASE_URL~, Goose ~OPENAI_HOST~).
     - [X] Launch each detected real agent via the REAL production ~ah agent record --passthrough --session-socket -- ah agent start --agent acp -- ah tui acp-client -- <agent>~ stack against the M1 local sshd fixture, in default in-place mode (~ServerMode::InPlace~ + real ~--workdir~), with the production ~remote_agent_env~ command-exec routing, driven by ONE canonical scenario that edits a file and runs a command. Agents are skipped ONLY when genuinely absent OR present-but-non-executable on this host (~opencode-local~ SIGILLs — CPU baseline mismatch); detection uses real ~which~ + a ~--version~ executability pre-flight, never a blanket ignore.
     - [X] Fix gap #1 (LD_PRELOAD shim merge) + the acp-client passthrough-consumption bug so the agent carries BOTH shims and the wrapper does not consume the agent's rewrite — see "Fixes landed" above.
-    - [X] Determine + document which agents forward correctly vs delegate to ACP fs/terminal methods — see "Remaining blocker" above + the gap #3 note in ~crates/ah-agents/src/terminal_executor.rs~.
-    - [ ] *(blocked)* Drop the ~#[ignore]~ on the now-runnable cells and assert remote-FS persistence — blocked on the command-trace path honoring remote routing rather than capture-only (see "Remaining blocker"). The cells remain ~#[ignore]~'d with the root-caused reason inline.
+    - [X] Determine + document which agents forward correctly vs delegate to ACP fs/terminal methods — see "Remaining blocker" above.
+    - [X] Route the ACP ~terminal/create~ executor AND the ACP ~fs/write_text_file~ / ~fs/read_text_file~ handlers to the remote command-exec service when the in-place ~RemoteSession~ wires ~AH_REMOTE_COMMAND_EXEC_SOCKET~ — the architecturally-correct ACP-mode forwarding (gap #3 + fs-write). Proven end-to-end with always-on mock-agent cells (~remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs~, ~remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs~) that land edits on the REAL remote disk; LOCAL ACP path non-regressed.
+    - [ ] *(blocked, host-specific)* Drop the ~#[ignore]~ on the two real-agent cells and assert remote-FS persistence — the AH routing they depend on is now FIXED + proven, but no installed agent both delegates to the ACP client AND completes its turn on THIS host (codex self-execs; claude/goose hang their prompt turn; opencode SIGILLs — see "Remaining blocker"). The cells remain ~#[ignore]~'d with the root-caused reason inline; un-gate on a host with a compatible terminal/create-delegating agent.
 
 *** Verification
     - test_name: remote_agent_matrix_real_agents_over_ssh
@@ -562,6 +613,14 @@
       description: The proxy-scripted scenario is deterministic (no real LLM/network); the same scenario yields the same agent actions across runs. #[ignore]'d together with the companion cell because it asserts on the real-remote-FS edit the focused launch path does not yet produce.
       file: crates/ah-cli/tests/remote_agent_matrix.rs
       status: pending
+    - test_name: remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs
+      description: Proves the gap #3 fix end-to-end with the always-available mock-agent — an ACP agent's terminal/create command executes on the REMOTE host in a default in-place ah ssh session, so a relative file it writes persists on the real remote disk (independent ssh probe) and does not leak onto any local path. Distinguishes local-vs-remote where the absolute-path M8 command_io cell cannot.
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+      status: passed
+    - test_name: remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs
+      description: Proves the ACP fs/write_text_file remote-routing fix end-to-end with the always-available mock-agent — an agent fs/write in a default in-place ah ssh session persists on the real remote disk (independent ssh probe) and does not leak onto any local path.
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+      status: passed
 
 ** M13: Cross-OS VM test matrix (Test B)
    :PROPERTIES:

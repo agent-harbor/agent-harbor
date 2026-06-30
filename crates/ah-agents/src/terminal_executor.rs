@@ -437,9 +437,28 @@ impl TerminalCommandExecutor {
         let effective_cwd =
             cwd.map(|p| p.to_path_buf()).or_else(|| self.config.default_cwd.clone());
 
-        // Build the effective command and args, potentially wrapping for sandbox
-        // On Linux with sandbox_config, this wraps the command with `ah agent sandbox`
-        let (effective_command, effective_args) = self.build_sandboxed_command(command, args, cwd);
+        // SSH-Remote-Sessions M3/M12: when a remote command-exec socket is wired
+        // into our process environment (`AH_REMOTE_COMMAND_EXEC_SOCKET`, set by an
+        // `ah ssh` / `ah task --remote` in-place RemoteSession), the agent's ACP
+        // `terminal/create` command must execute on the REMOTE host's filesystem
+        // via the daemon's command-exec service — NOT in a local PTY. This mirrors
+        // the selection hook in `crates/ah-tui/src/record.rs` (the native-exec
+        // passthrough path). We connect to that socket below and drive the
+        // recorder via `PassthroughRecorder::from_remote_command_exec`.
+        let remote_cmd_socket: Option<PathBuf> = std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        // Build the effective command and args. For LOCAL execution we may wrap
+        // the command with `ah agent sandbox` (Linux). For REMOTE execution the
+        // daemon's command-exec service owns process/filesystem isolation on the
+        // remote host, so we forward the ORIGINAL command unchanged (matching
+        // `record.rs`, which forwards `args.command` verbatim to the remote).
+        let (effective_command, effective_args) = if remote_cmd_socket.is_some() {
+            (command.to_string(), args.to_vec())
+        } else {
+            self.build_sandboxed_command(command, args, cwd)
+        };
 
         let is_sandboxed = self.config.sandbox_config.is_some();
 
@@ -448,6 +467,7 @@ impl TerminalCommandExecutor {
             original_command = %full_command,
             effective_command = %effective_command,
             sandboxed = is_sandboxed,
+            remote = remote_cmd_socket.is_some(),
             cwd = ?effective_cwd,
             socket_path = %session_socket_path.display(),
             "Creating terminal execution"
@@ -462,20 +482,16 @@ impl TerminalCommandExecutor {
         // Note: We import ah_recorder types here. The ah-recorder dependency
         // must be added to Cargo.toml
         //
-        // SSH-Remote-Sessions gap #3 (known limitation / follow-up): when an
-        // agent runs a command via ACP `terminal/create` (e.g. Claude via
-        // claude-agent-acp, opencode), it is intercepted here and executed by a
-        // LOCAL `PassthroughRecorder` (a local PTY on this host). There is no
-        // `AH_REMOTE_COMMAND_EXEC_SOCKET` selection here, so an ACP-terminal
-        // command does NOT forward to the remote daemon's command-exec service
-        // over an `ah ssh` / `ah task --remote` session — it runs locally,
-        // bypassing the shim-based rewrite that native-exec agents use. To make
-        // ACP-terminal agents remote-aware, this site would need to mirror
-        // `crates/ah-tui/src/record.rs`'s `AH_REMOTE_COMMAND_EXEC_SOCKET` branch
-        // (`PassthroughRecorder::from_remote_command_exec`) when a remote
-        // command-exec socket is present in the session env, so the terminal
-        // command is forwarded to the daemon and executed remote-local. M12 does
-        // NOT block on this; native-I/O agents are the M12 success criterion.
+        // SSH-Remote-Sessions M3/M12: when an agent runs a command via ACP
+        // `terminal/create` (e.g. Claude via claude-agent-acp), it is intercepted
+        // here. If `AH_REMOTE_COMMAND_EXEC_SOCKET` is wired into our process env
+        // (an `ah ssh` / `ah task --remote` in-place RemoteSession), the spawn
+        // below routes through `PassthroughRecorder::from_remote_command_exec`
+        // (the `remote_cmd_socket` branch), so the command executes on the REMOTE
+        // host via the daemon's command-exec service — mirroring the native-exec
+        // selection hook in `crates/ah-tui/src/record.rs`. Otherwise it runs in a
+        // LOCAL `PassthroughRecorder` PTY on this host (the `ah task` local-ACP
+        // path, unchanged).
         let recorder_config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
             command: effective_command,
             args: effective_args,
@@ -506,6 +522,7 @@ impl TerminalCommandExecutor {
         let exec_id_clone = execution_id.clone();
         let full_cmd_clone = full_command.clone();
         let cwd_clone = effective_cwd.clone();
+        let remote_cmd_socket_clone = remote_cmd_socket.clone();
 
         // Use a oneshot channel to signal when the recorder has started and socket is ready
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
@@ -541,12 +558,41 @@ impl TerminalCommandExecutor {
                     }
                 }
 
-                // Start the PassthroughRecorder
-                match ah_recorder::passthrough_recorder::PassthroughRecorder::start(
-                    recorder_config.clone(),
-                )
-                .await
-                {
+                // Start the PassthroughRecorder. When a remote command-exec
+                // socket is configured, connect to it and forward the command to
+                // the daemon's command-exec service (remote execution); otherwise
+                // spawn a local PTY. This mirrors `crates/ah-tui/src/record.rs`'s
+                // `AH_REMOTE_COMMAND_EXEC_SOCKET` selection hook.
+                let recorder_start = match remote_cmd_socket_clone {
+                    Some(ref socket_path) => {
+                        info!(
+                            execution_id = %exec_id_clone,
+                            socket = %socket_path.display(),
+                            "Routing ACP terminal command to remote command-exec service"
+                        );
+                        match tokio::net::UnixStream::connect(socket_path).await {
+                            Ok(stream) => {
+                                ah_recorder::passthrough_recorder::PassthroughRecorder::from_remote_command_exec(
+                                    stream,
+                                    recorder_config.clone(),
+                                )
+                                .await
+                            }
+                            Err(e) => Err(anyhow::anyhow!(
+                                "Failed to connect to remote command-exec socket {}: {}",
+                                socket_path.display(),
+                                e
+                            )),
+                        }
+                    }
+                    None => {
+                        ah_recorder::passthrough_recorder::PassthroughRecorder::start(
+                            recorder_config.clone(),
+                        )
+                        .await
+                    }
+                };
+                match recorder_start {
                     Ok(mut recorder) => {
                         // Verify the session socket is ready.
                         // On Unix, IpcListener creates a socket file on disk, so

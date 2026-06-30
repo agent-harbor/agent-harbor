@@ -102,6 +102,192 @@ fn write_acp_text_file(
     Ok(full_path)
 }
 
+/// The remote command-exec socket wired into this process's environment by an
+/// `ah ssh` / `ah task --remote` in-place `RemoteSession` (M3 selection hook,
+/// `AH_REMOTE_COMMAND_EXEC_SOCKET`). When present, the ACP client must NOT touch
+/// the local filesystem for the agent's file ops — the agent's view lives on the
+/// REMOTE host. Returns the socket path when remote routing is active.
+///
+/// SSH-Remote-Sessions M12 — fs-write routing: the ACP `fs/write_text_file`
+/// handler runs **in the ACP client process** (`ah agent start` → this crate),
+/// which does NOT carry the AgentFS interpose `LD_PRELOAD` shim — the shim is
+/// forwarded only to the third-party *agent* subprocess (via `--agent-flags`),
+/// never to this writer. So a bare `std::fs::write` here always lands on the
+/// LOCAL disk, even in a remote session. We therefore route the write to the
+/// REMOTE command-exec service (the same leg fix #1 routes ACP `terminal/create`
+/// through), which lands it on the same filesystem view the agent's commands act
+/// on: the real remote disk in in-place mode (provable by an independent SSH
+/// probe), or the shared FsCore overlay in provisioned mode.
+fn remote_command_exec_socket() -> Option<PathBuf> {
+    std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Encode bytes as standard (RFC 4648) base64 — a tiny dependency-free encoder so
+/// arbitrary file content travels safely inside an argv-embedded shell command
+/// (base64's alphabet `A–Z a–z 0–9 + / =` needs no shell quoting).
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Single-quote a string for safe embedding in a POSIX `sh -c` command.
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Decode standard base64 (ignoring any non-alphabet bytes, e.g. the CR/LF a PTY
+/// inserts into the captured command output). Returns the decoded bytes.
+fn base64_decode(input: &str) -> Vec<u8> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let symbols: Vec<u8> = input.bytes().filter_map(val).collect();
+    let mut out = Vec::with_capacity(symbols.len() / 4 * 3);
+    for chunk in symbols.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let n = (chunk[0] as u32) << 18
+            | (chunk[1] as u32) << 12
+            | (*chunk.get(2).unwrap_or(&0) as u32) << 6
+            | (*chunk.get(3).unwrap_or(&0) as u32);
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    out
+}
+
+/// Read `path` from the REMOTE host via the command-exec service, returning its
+/// contents as a string (lossy for non-UTF-8). Missing files yield an empty
+/// string, matching the local handler's best-effort behavior. The file is
+/// base64-encoded on the remote (`base64 -w0`) so binary content survives the
+/// PTY transport, then decoded here.
+async fn read_remote_text_file(socket: &std::path::Path, path_str: &str) -> Result<String> {
+    let qpath = sh_single_quote(path_str);
+    // `-w0` keeps the encoding on a single line; the `|| true` keeps a missing
+    // file from failing the command (we surface empty content, like the local
+    // handler). Some `base64` builds spell the flag `--wrap=0`; fall back.
+    let script = format!("base64 -w0 {qpath} 2>/dev/null || base64 {qpath} 2>/dev/null || true");
+    let output_buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+    run_remote_exec(
+        socket,
+        vec!["-c".to_string(), script],
+        Some(output_buffer.clone()),
+    )
+    .await
+    .context("remote fs/read command")?;
+    let raw = output_buffer.lock().ok().map(|b| b.clone()).unwrap_or_default();
+    let encoded = String::from_utf8_lossy(&raw);
+    let bytes = base64_decode(&encoded);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Write `content` to `path` on the REMOTE host via the command-exec service.
+///
+/// The path is forwarded VERBATIM (relative paths resolve against the
+/// command-exec child's cwd — the session `--workdir` — exactly as the agent's
+/// `terminal/create` commands do; absolute paths are honored as-is). Content is
+/// base64-embedded in the command so any bytes survive transport.
+async fn write_remote_text_file(
+    socket: &std::path::Path,
+    path_str: &str,
+    content: &str,
+) -> Result<()> {
+    let b64 = base64_encode(content.as_bytes());
+    let qpath = sh_single_quote(path_str);
+    // `mkdir -p` the parent so nested writes match the local handler's
+    // create_dir_all behavior. `dirname` is POSIX; the parent of a bare
+    // filename is `.` (the workdir), which mkdir -p accepts.
+    let script =
+        format!("set -e; mkdir -p \"$(dirname {qpath})\"; printf %s '{b64}' | base64 -d > {qpath}");
+    let code = run_remote_exec(socket, vec!["-c".to_string(), script], None)
+        .await
+        .context("remote fs/write command")?;
+    if code != Some(0) {
+        anyhow::bail!("remote fs/write of {} exited with {:?}", path_str, code);
+    }
+    Ok(())
+}
+
+/// Run `sh <args…>` on the REMOTE host via the command-exec service and return
+/// the child's exit code.
+///
+/// `PassthroughRecorder` holds non-`Send` internals (a local PTY abstraction even
+/// in the remote case), so — exactly like `terminal_executor::create_terminal` —
+/// we drive it on a DEDICATED thread with its own current-thread runtime rather
+/// than awaiting it directly inside the (multi-thread) ACP message loop, whose
+/// task future must stay `Send`.
+async fn run_remote_exec(
+    socket: &std::path::Path,
+    sh_args: Vec<String>,
+    output_buffer: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> Result<Option<u32>> {
+    let socket = socket.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build runtime for remote command-exec")?;
+        rt.block_on(async move {
+            let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+                command: "sh".to_string(),
+                args: sh_args,
+                pty_cols: 80,
+                pty_rows: 24,
+                session_socket_grace_period_ms: 0,
+                output_buffer,
+                ..Default::default()
+            };
+            let stream = tokio::net::UnixStream::connect(&socket).await.with_context(|| {
+                format!("connect remote command-exec socket {}", socket.display())
+            })?;
+            let mut recorder =
+                ah_recorder::passthrough_recorder::PassthroughRecorder::from_remote_command_exec(
+                    stream, config,
+                )
+                .await
+                .context("start remote command-exec recorder")?;
+            let result = recorder.run().await.context("run remote command-exec")?;
+            Ok::<Option<u32>, anyhow::Error>(result.exit_status.code)
+        })
+    })
+    .await
+    .context("join remote command-exec thread")?
+}
+
 /// Configuration for an ACP agent session.
 #[derive(Debug, Clone)]
 pub struct AcpSessionConfig {
@@ -1663,19 +1849,43 @@ impl AcpAgentSession {
                             params.get("path").and_then(|p| p.as_str()),
                             params.get("content").and_then(|c| c.as_str()),
                         ) {
-                            match write_acp_text_file(workspace_dir, path_str, content) {
-                                Ok(full_path) => {
-                                    debug!(session_id = %session_id, path = %full_path.display(), "Wrote file");
+                            // SSH-Remote-Sessions M12 (fs-write routing): in a
+                            // remote in-place session this writer process does NOT
+                            // carry the FS-interpose shim, so a local write would
+                            // leak onto THIS host's disk. Route to the remote
+                            // command-exec service so the agent's edit lands on the
+                            // REMOTE filesystem view (see `write_remote_text_file`).
+                            if let Some(socket) = remote_command_exec_socket() {
+                                match write_remote_text_file(&socket, path_str, content).await {
+                                    Ok(()) => {
+                                        debug!(session_id = %session_id, path = %path_str, socket = %socket.display(), "Wrote file on remote host");
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(
+                                            session_id = %session_id,
+                                            path = %path_str,
+                                            socket = %socket.display(),
+                                            error = %format!("{e:#}"),
+                                            "Failed to write file on remote host"
+                                        );
+                                    }
                                 }
-                                Err(e) => {
-                                    let full_path = resolve_acp_file_path(workspace_dir, path_str);
-                                    tracing::error!(
-                                        session_id = %session_id,
-                                        path = %full_path.display(),
-                                        error = %e,
-                                        workspace_dir = ?workspace_dir,
-                                        "Failed to write file"
-                                    );
+                            } else {
+                                match write_acp_text_file(workspace_dir, path_str, content) {
+                                    Ok(full_path) => {
+                                        debug!(session_id = %session_id, path = %full_path.display(), "Wrote file");
+                                    }
+                                    Err(e) => {
+                                        let full_path =
+                                            resolve_acp_file_path(workspace_dir, path_str);
+                                        tracing::error!(
+                                            session_id = %session_id,
+                                            path = %full_path.display(),
+                                            error = %e,
+                                            workspace_dir = ?workspace_dir,
+                                            "Failed to write file"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1703,28 +1913,47 @@ impl AcpAgentSession {
                     // Read the file content if possible
                     let content = if let Some(params) = val.get("params") {
                         if let Some(path_str) = params.get("path").and_then(|p| p.as_str()) {
-                            // Resolve relative paths against the workspace directory.
-                            // This is essential for `in_place` working copy mode where
-                            // the agent sends relative paths.
-                            let path = std::path::Path::new(path_str);
-                            let full_path = if path.is_relative() {
-                                workspace_dir
-                                    .as_ref()
-                                    .cloned()
-                                    .or_else(|| std::env::current_dir().ok())
-                                    .unwrap_or_else(|| PathBuf::from("/"))
-                                    .join(path)
-                            } else {
-                                path.to_path_buf()
-                            };
-                            match std::fs::read_to_string(&full_path) {
-                                Ok(content) => {
-                                    debug!(session_id = %session_id, path = %full_path.display(), "Read file");
-                                    content
+                            // SSH-Remote-Sessions M12 (fs-read routing): in a
+                            // remote session the agent's file view lives on the
+                            // REMOTE host; a local read would return stale/missing
+                            // content. Route to the remote command-exec service so
+                            // the read reflects the same filesystem view the
+                            // agent's writes and commands act on.
+                            if let Some(socket) = remote_command_exec_socket() {
+                                match read_remote_text_file(&socket, path_str).await {
+                                    Ok(content) => {
+                                        debug!(session_id = %session_id, path = %path_str, socket = %socket.display(), "Read file from remote host");
+                                        content
+                                    }
+                                    Err(e) => {
+                                        debug!(session_id = %session_id, path = %path_str, err = %format!("{e:#}"), "Failed to read file from remote host");
+                                        String::new()
+                                    }
                                 }
-                                Err(e) => {
-                                    debug!(session_id = %session_id, path = %full_path.display(), err = %e, "Failed to read file");
-                                    String::new()
+                            } else {
+                                // Resolve relative paths against the workspace
+                                // directory. Essential for `in_place` working copy
+                                // mode where the agent sends relative paths.
+                                let path = std::path::Path::new(path_str);
+                                let full_path = if path.is_relative() {
+                                    workspace_dir
+                                        .as_ref()
+                                        .cloned()
+                                        .or_else(|| std::env::current_dir().ok())
+                                        .unwrap_or_else(|| PathBuf::from("/"))
+                                        .join(path)
+                                } else {
+                                    path.to_path_buf()
+                                };
+                                match std::fs::read_to_string(&full_path) {
+                                    Ok(content) => {
+                                        debug!(session_id = %session_id, path = %full_path.display(), "Read file");
+                                        content
+                                    }
+                                    Err(e) => {
+                                        debug!(session_id = %session_id, path = %full_path.display(), err = %e, "Failed to read file");
+                                        String::new()
+                                    }
                                 }
                             }
                         } else {

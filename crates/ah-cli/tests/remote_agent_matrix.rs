@@ -116,22 +116,40 @@
 //! `setup_command_tracing` DOES start that bridge (the inner log shows "Command
 //! tracing enabled"), so the shim is active on the agent. But:
 //!
+//! **ACP-mode routing FIXED (gap #3 + fs-write).** In ACP mode the agent does not
+//! exec its command/edit directly — it asks the `ah` ACP client to do so (ACP
+//! `terminal/create`, `fs/write_text_file`), and WE execute it. Those client legs
+//! now forward to the remote command-exec service when an in-place `RemoteSession`
+//! wires `AH_REMOTE_COMMAND_EXEC_SOCKET`:
+//!   * `crates/ah-agents/src/terminal_executor.rs::create_terminal` mirrors
+//!     `crates/ah-tui/src/record.rs`'s selection hook
+//!     (`PassthroughRecorder::from_remote_command_exec`);
+//!   * `crates/ah-agents/src/acp_session.rs`'s `fs/write_text_file` /
+//!     `fs/read_text_file` handlers route through the same command-exec leg.
+//!
+//! Both are proven end-to-end (always-on, mock-agent) by
+//! `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs` and
+//! `remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs`, which land edits on
+//! the REAL remote disk (independent ssh probe) with no local leak; the LOCAL ACP
+//! path is byte-for-byte unchanged.
+//!
+//! With the routing fixed, the remaining real-agent blocker is host-specific:
 //!   * **codex-acp 0.12.0** executes its tool command via its OWN internal exec /
 //!     edit machinery: it surfaces only `assistant` ACP events (no `runCmd`/
 //!     tool-call event reaches AH's translation layer) and writes the marker to
-//!     its local cwd. Its internal exec is not rewritten to `ah agent record
-//!     --passthrough`, so it never routes to `AH_REMOTE_COMMAND_EXEC_SOCKET`.
-//!   * **claude / opencode** run commands via ACP `terminal/create`, executed
-//!     in-process by the local ACP client `TerminalExecutor` (gap #3 below).
+//!     its local cwd. It does NOT delegate to ACP `terminal/create`, so the
+//!     terminal-executor routing cannot reach it — closing codex needs the deeper
+//!     native-exec command-trace passthrough-rewrite path
+//!     (`crates/ah-tui/src/acp_client.rs::setup_command_tracing` +
+//!     `crates/ah-agents/src/command_trace_bridge.rs::shim_environment_vars`
+//!     honoring remote routing rather than capture-only).
+//!   * **claude-agent-acp 0.32.0 / goose 1.28** HANG their prompt turn (120s
+//!     watchdog) without ever issuing a `terminal/create` on this host (claude
+//!     even with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` + a pinned compatible
+//!     `CLAUDE_CODE_EXECUTABLE`) — an agent/SDK-integration blocker independent of
+//!     the routing. **opencode-local** SIGILLs (CPU baseline).
 //!
-//! The precise follow-up is to make AH's command-trace path honor remote routing
-//! rather than capture-only — concretely
-//! `crates/ah-tui/src/acp_client.rs::setup_command_tracing` +
-//! `crates/ah-agents/src/command_trace_bridge.rs::shim_environment_vars` must add
-//! `AH_CMDTRACE_PASSTHROUGH` + `AH_REMOTE_COMMAND_EXEC_SOCKET` to the agent's
-//! shim env (and the bridge must forward, not just capture) — plus the gap #3
-//! `TerminalExecutor` remote-awareness for ACP-terminal agents. The agent's own
-//! forwarded-FS leg is separately proven by the M8 Part-1 test
+//! The agent's own forwarded-FS leg is separately proven by the M8 Part-1 test
 //! `remote_session_child_shares_agent_fs_view` and the M9
 //! `ah_ssh_inplace_agent_edits_real_remote_fs` loopback test.
 //!
@@ -1014,6 +1032,23 @@ fn real_agent_acp_cmd(
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
                 "1".into(),
             ));
+            // claude-agent-acp 0.26.0+ embeds a Claude SDK that waits for a
+            // `system/session_state_changed: idle` event after each prompt
+            // response. That event only exists in the claude CLI ≥ 2.1.119; an
+            // older (or the nixpkgs-wrapper's broken stub-ld) fallback binary
+            // never emits it, so the prompt RPC hangs until the watchdog fires.
+            // Pin a compatible `claude` so the agent actually completes a turn —
+            // mirroring `acp-client-runs-scenario::agent_launcher`'s
+            // `find_compatible_claude_binary`. Without this the cell hangs ~120s
+            // and the agent never issues its terminal/create command.
+            if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+                if let Some(claude) = find_compatible_claude_binary() {
+                    env.push((
+                        "CLAUDE_CODE_EXECUTABLE".into(),
+                        claude.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Goose => {
@@ -1037,6 +1072,70 @@ fn real_agent_acp_cmd(
     }
     parts.extend(extra_args);
     (shell_join(&parts), env)
+}
+
+/// Minimum `claude` CLI version that emits the `system/session_state_changed:
+/// idle` event the claude-agent-acp SDK waits for (see the ClaudeCode arm).
+const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 119);
+
+fn parse_claude_version(s: &str) -> Option<(u32, u32, u32)> {
+    // Accept "2.1.123", "2.1.123 (Claude Code)", or a nix-store version segment.
+    let head = s.split_whitespace().next().unwrap_or("");
+    let mut it = head.split('.');
+    let a = it.next()?.parse().ok()?;
+    let b = it.next()?.parse().ok()?;
+    // Patch may carry a trailing non-digit suffix (e.g. from a store path).
+    let c_raw = it.next().unwrap_or("0");
+    let c = c_raw
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    Some((a, b, c))
+}
+
+fn claude_version_at_least(path: &Path, min: (u32, u32, u32)) -> bool {
+    Command::new(path)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| parse_claude_version(&String::from_utf8_lossy(&o.stdout)))
+        .is_some_and(|v| v >= min)
+}
+
+/// Resolve a `claude` binary new enough to drive claude-agent-acp without the
+/// prompt RPC hanging. Mirrors `acp-client-runs-scenario`'s resolver: prefer
+/// `which claude` when recent enough, else scan the Nix store for the newest
+/// compatible `claude-code-X.Y.Z` derivation.
+fn find_compatible_claude_binary() -> Option<PathBuf> {
+    if let Ok(path) = which::which("claude") {
+        if claude_version_at_least(&path, MIN_CLAUDE_VERSION) {
+            return Some(path);
+        }
+    }
+    let mut best: Option<((u32, u32, u32), PathBuf)> = None;
+    for entry in std::fs::read_dir("/nix/store").ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(version_str) = name.split("-claude-code-").nth(1) else {
+            continue;
+        };
+        let Some(version) = parse_claude_version(version_str) else {
+            continue;
+        };
+        if version < MIN_CLAUDE_VERSION {
+            continue;
+        }
+        let path = entry.path().join("bin/claude");
+        if !path.is_file() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(v, _)| version > *v) {
+            best = Some((version, path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// Quote argv parts for an `--acp-agent-cmd` string parsed by `shell_words`.
@@ -1497,29 +1596,27 @@ async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<R
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M12 forwarding gap (root-caused, multi-layer): this cell now drives the REAL production \
+#[ignore = "M12 host-specific agent blocker (root-caused): this cell drives the REAL production \
             launch — `ah agent record --passthrough --session-socket -- ah agent start --agent acp \
-            -- ah tui acp-client -- <real agent>` — with the in-place RemoteSession + scripted proxy, \
-            and `ah agent start` injects the command-trace shim into the agent's LD_PRELOAD (gap #1 \
-            fix, verified: the shim loads on the agent) AND arms `AH_CMDTRACE_SKIP_REWRITE` on the \
-            acp-client wrapper so it does not consume the agent's one-shot passthrough rewrite. The \
-            remaining blocker is DEEPER than gap #1: the command-trace shim's exec hooks (and thus the \
-            passthrough rewrite that forwards a launched command to the remote command-exec service) \
-            only activate when the shim reaches `Ready` state, which requires a live `AH_CMDTRACE_SOCKET` \
-            capture bridge (`stackable_hooks::hooks_allowed()` gates the rewrite). Even with that bridge \
-            active (acp-client's `setup_command_tracing` runs and logs 'Command tracing enabled'), \
-            codex-acp 0.12.0 executes its tool command via its OWN internal exec/edit (it surfaces only \
-            `assistant` ACP events, no `runCmd`/tool-call event to AH) and writes the marker to its \
-            local cwd — its exec is not rewritten to `ah agent record --passthrough` and so does not \
-            route to `AH_REMOTE_COMMAND_EXEC_SOCKET`. Claude/opencode route commands via ACP \
-            `terminal/create`, executed in-process by the local ACP client `TerminalExecutor` (gap #3). \
-            Closing this needs (1) acp-client's command-trace path (`crates/ah-tui/src/acp_client.rs::\
-            setup_command_tracing` + `crates/ah-agents/src/command_trace_bridge.rs::shim_environment_vars`) \
-            to honor passthrough-rewrite + `AH_REMOTE_COMMAND_EXEC_SOCKET` remote routing rather than \
-            capture-only, AND (2) for ACP-terminal agents, remote-awareness in the client's \
-            `TerminalExecutor` (see the gap #3 note in the module docs). The cell still RUNS each \
-            detected agent end-to-end through the real launch; flip off `#[ignore]` once the rewrite \
-            forwards to the remote command-exec service."]
+            -- ah tui acp-client -- <real agent>` — over an in-place RemoteSession + scripted proxy. \
+            The AH-owned ACP-mode forwarding is now FIXED and proven independently: the ACP \
+            `terminal/create` executor (crates/ah-agents/src/terminal_executor.rs) and the ACP \
+            `fs/write_text_file`/`fs/read_text_file` handlers (crates/ah-agents/src/acp_session.rs) \
+            route to the remote command-exec service when `AH_REMOTE_COMMAND_EXEC_SOCKET` is wired in — \
+            see the always-on mock-agent cells `remote_agent_matrix_acp_terminal_command_lands_on_real_\
+            remote_fs` and `remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs`, which land edits \
+            on the REAL remote disk. The remaining blocker is the real agents installed on THIS host: \
+            codex-acp 0.12.0 self-execs its tool command (no ACP `terminal/create`; surfaces only \
+            `assistant` events) so it bypasses the ACP-client routing and leaks the marker to the local \
+            recorder workdir — closing codex needs the deeper native-exec command-trace passthrough-\
+            rewrite path (acp_client.rs::setup_command_tracing + command_trace_bridge.rs::\
+            shim_environment_vars honoring remote routing rather than capture-only). claude-agent-acp \
+            0.32.0 and goose 1.28 HANG their prompt turn (120s watchdog) without ever issuing a \
+            `terminal/create` — claude even with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 + a pinned \
+            compatible CLAUDE_CODE_EXECUTABLE — an agent/SDK-integration blocker independent of the (now \
+            correct) routing. opencode-local SIGILLs (CPU baseline). Un-gate on a host with a \
+            terminal/create-delegating agent that completes its turn; no further AH routing change is \
+            expected to be needed."]
 async fn remote_agent_matrix_real_agents_over_ssh() {
     // The LLM API Proxy is a hard prerequisite — without it nothing can run
     // deterministically. Treat its absence as an environment error, not a skip.
@@ -1591,13 +1688,14 @@ async fn remote_agent_matrix_real_agents_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M12 forwarding gap (root-caused): determinism asserts on the real-remote-FS edit, which \
-            the production launch path does not yet produce for real agents — the command-trace \
-            passthrough rewrite that would forward the agent's command to the remote command-exec \
-            service does not engage for the real agents on this host (see \
-            `remote_agent_matrix_real_agents_over_ssh`'s ignore reason for the multi-layer root cause). \
-            The proxy itself IS deterministic; un-gate together with the companion cell once the \
-            launch path forwards."]
+#[ignore = "M12 host-specific agent blocker (root-caused): determinism asserts on the real-remote-FS \
+            edit, which the real agents on THIS host do not produce — not because of AH routing (the \
+            ACP terminal/create + fs-write remote routing is FIXED and proven by the always-on \
+            mock-agent cells) but because no installed agent both delegates to the ACP client AND \
+            completes its turn here (codex self-execs; claude/goose hang their prompt turn; opencode \
+            SIGILLs — see `remote_agent_matrix_real_agents_over_ssh`'s ignore reason). The proxy itself \
+            IS deterministic; un-gate together with the companion cell on a host with a compatible \
+            terminal/create-delegating agent."]
 async fn remote_agent_matrix_proxy_scenario_deterministic() {
     assert!(
         require_llm_api_proxy().is_some(),
@@ -1648,4 +1746,266 @@ async fn remote_agent_matrix_proxy_scenario_deterministic() {
         !first.recording_sig.trim().is_empty() && !second.recording_sig.trim().is_empty(),
         "{agent:?}: both runs must produce a non-empty recording"
     );
+}
+
+/// `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs` (M12 /
+/// fix-#1): an ACP agent's `terminal/create` command must EXECUTE on the remote
+/// host in a default in-place `ah ssh` session, so a relative file it writes
+/// lands on the **real remote disk** — NOT in a local PTY on the ACP client.
+///
+/// The ACP `terminal/create` handler runs in the ACP CLIENT process via
+/// `TerminalCommandExecutor`; fix #1 routes it to the remote command-exec service
+/// when `AH_REMOTE_COMMAND_EXEC_SOCKET` is wired in. This cell proves it
+/// end-to-end with the always-available mock-agent (so it is NOT `#[ignore]`d):
+/// the agent runs `printf … > <relative-marker>; cat …` via `terminal/create`,
+/// and an INDEPENDENT ssh probe of the real remote disk under `--workdir` finds
+/// the marker — while no marker leaks onto any local path. (The existing M8
+/// `command_io_is_remote_local` cell writes an ABSOLUTE root path that also fails
+/// a LOCAL write, so it cannot distinguish local-vs-remote; this relative-path
+/// cell does.)
+///
+/// @tag ah-cli ssh-remote-sessions m12 terminal-exec loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
+    use_short_socket_tmpdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scen_dir = tmp.path().join("scenario");
+    std::fs::create_dir_all(&scen_dir).unwrap();
+
+    let sshd = LocalSshd::start().expect("local sshd fixture");
+    let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
+        .await
+        .expect("probe executor");
+    let workdir = format!("/tmp/ah-m12-termcmd-{}", std::process::id());
+    probe
+        .exec(&format!("mkdir -p '{workdir}'"), Duration::from_secs(15))
+        .await
+        .expect("create remote workdir");
+
+    // Relative marker → the remote command-exec child (cwd == --workdir) lands it
+    // at `<workdir>/term_cmd_marker.txt` on the real remote disk.
+    let marker_rel = "term_cmd_marker.txt";
+    let scenario = write_canonical_scenario(&scen_dir, marker_rel);
+
+    let mut session = RemoteSession::open(RemoteSessionConfig {
+        host: sshd.remote_host(),
+        ssh_config: sshd.ssh_config(),
+        daemon_binary: require_daemon(),
+        fs_shim_binary: None,
+        idle_timeout_secs: None,
+        mode: ServerMode::InPlace,
+        workdir: Some(workdir.clone()),
+        provision_source: Default::default(),
+    })
+    .await
+    .expect("open in-place remote session over loopback ssh");
+
+    let cmd_exec_socket = session.local_command_exec_socket().to_string_lossy().into_owned();
+    let extra_env = vec![("AH_REMOTE_COMMAND_EXEC_SOCKET".to_string(), cmd_exec_socket)];
+
+    let workdir_local = tmp.path().join("ws");
+    std::fs::create_dir_all(&workdir_local).unwrap();
+    let ahr = tmp.path().join("termcmd.ahr");
+    let scenario_c = scenario.clone();
+    let workdir_local_c = workdir_local.clone();
+    let ahr_c = ahr.clone();
+    let recording_sig = tokio::task::spawn_blocking(move || {
+        run_mock_agent_recorded(&scenario_c, &workdir_local_c, &ahr_c, &extra_env)
+    })
+    .await
+    .expect("join recorder thread");
+    assert!(
+        !recording_sig.trim().is_empty(),
+        "the agent session recording must be non-empty"
+    );
+
+    // The command's write must NOT have leaked onto any LOCAL path.
+    for p in [
+        workdir_local.join(marker_rel),
+        std::env::current_dir().unwrap_or_default().join(marker_rel),
+    ] {
+        if p.exists() {
+            let leaked = std::fs::read_to_string(&p).unwrap_or_default();
+            assert!(
+                !leaked.contains("edit+command marker"),
+                "the terminal command's write leaked onto a LOCAL path ({}); it must run on \
+                 the remote, not in a local PTY",
+                p.display()
+            );
+        }
+    }
+
+    // === Independent probe of the REAL remote disk ===
+    let remote_path = format!("{workdir}/{marker_rel}");
+    let mut remote_bytes = String::new();
+    for _ in 0..40 {
+        let out = probe
+            .exec(
+                &format!("cat '{remote_path}' 2>/dev/null || true"),
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("probe remote disk");
+        if out.stdout.contains("edit+command marker") {
+            remote_bytes = out.stdout;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        remote_bytes.contains("edit+command marker"),
+        "the agent's ACP terminal/create command must execute on the real remote FS under \
+         --workdir (independent ssh probe); got: {remote_bytes:?}"
+    );
+
+    session.close().await.expect("close in-place session");
+}
+
+/// Write a scenario whose agent (mock-agent) issues an ACP `fs/write_text_file`
+/// for `rel_path` with `content` (the extended `agentEdits` format), then a
+/// trivial text turn. This drives the ACP client's fs-write handler — the M12
+/// fix-#2 routing under test.
+fn write_agent_edits_scenario(dir: &Path, rel_path: &str, content: &str) -> PathBuf {
+    let scenario = format!(
+        r#"# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+name: m12_acp_fs_write_remote
+tags: [acp, fs-write, ssh-remote-sessions, m12]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Write the marker file'
+  - agentEdits:
+      files:
+        - path: '{rel_path}'
+          content: '{content}'
+          mode: create
+      verifyWrite: false
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Wrote the marker file.'
+"#,
+        rel_path = rel_path,
+        content = content,
+    );
+    let path = dir.join("m12_acp_fs_write_remote.yaml");
+    std::fs::write(&path, scenario).expect("write fs-write scenario");
+    path
+}
+
+/// `remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs` (M12 / fix-#2): an
+/// ACP agent's `fs/write_text_file` must persist on the **real remote disk** in a
+/// default in-place `ah ssh` session — NOT on the local disk of the ACP client.
+///
+/// The ACP `fs/write_text_file` handler runs in the ACP CLIENT process, which (by
+/// design, in in-place mode) carries NO FS-interpose shim, so a bare local write
+/// would leak onto this host. The fix routes the write to the remote command-exec
+/// service. This cell proves it end-to-end with the always-available mock-agent
+/// (so it is NOT `#[ignore]`d): the agent issues a relative `fs/write_text_file`,
+/// and an INDEPENDENT ssh probe of the real remote disk under `--workdir` finds
+/// it — while no marker leaks onto any local path.
+///
+/// @tag ah-cli ssh-remote-sessions m12 fs-write loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
+    use_short_socket_tmpdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scen_dir = tmp.path().join("scenario");
+    std::fs::create_dir_all(&scen_dir).unwrap();
+
+    let sshd = LocalSshd::start().expect("local sshd fixture");
+    let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
+        .await
+        .expect("probe executor");
+    let workdir = format!("/tmp/ah-m12-fswrite-{}", std::process::id());
+    probe
+        .exec(&format!("mkdir -p '{workdir}'"), Duration::from_secs(15))
+        .await
+        .expect("create remote workdir");
+
+    // Relative path → the remote command-exec child (cwd == --workdir) lands it at
+    // `<workdir>/acp_fs_marker.txt` on the real remote disk.
+    let marker_rel = "acp_fs_marker.txt";
+    let marker_content = "acp-fs-write marker";
+    let scenario = write_agent_edits_scenario(&scen_dir, marker_rel, marker_content);
+
+    // Default in-place session (no FS-interpose shim deployed — exactly the
+    // production `ah task --remote` in-place wiring).
+    let mut session = RemoteSession::open(RemoteSessionConfig {
+        host: sshd.remote_host(),
+        ssh_config: sshd.ssh_config(),
+        daemon_binary: require_daemon(),
+        fs_shim_binary: None,
+        idle_timeout_secs: None,
+        mode: ServerMode::InPlace,
+        workdir: Some(workdir.clone()),
+        provision_source: Default::default(),
+    })
+    .await
+    .expect("open in-place remote session over loopback ssh");
+
+    // The ONLY env applied is the command-exec routing — exactly the entry that
+    // makes the ACP client's fs-write handler forward to the remote.
+    let cmd_exec_socket = session.local_command_exec_socket().to_string_lossy().into_owned();
+    let extra_env = vec![("AH_REMOTE_COMMAND_EXEC_SOCKET".to_string(), cmd_exec_socket)];
+
+    let workdir_local = tmp.path().join("ws");
+    std::fs::create_dir_all(&workdir_local).unwrap();
+    let ahr = tmp.path().join("fswrite.ahr");
+    let scenario_c = scenario.clone();
+    let workdir_local_c = workdir_local.clone();
+    let ahr_c = ahr.clone();
+    let recording_sig = tokio::task::spawn_blocking(move || {
+        run_mock_agent_recorded(&scenario_c, &workdir_local_c, &ahr_c, &extra_env)
+    })
+    .await
+    .expect("join recorder thread");
+    assert!(
+        !recording_sig.trim().is_empty(),
+        "the agent session recording must be non-empty"
+    );
+
+    // The write must NOT have leaked onto any LOCAL path (it was forwarded).
+    for p in [
+        workdir_local.join(marker_rel),
+        std::env::current_dir().unwrap_or_default().join(marker_rel),
+    ] {
+        if p.exists() {
+            let leaked = std::fs::read_to_string(&p).unwrap_or_default();
+            assert!(
+                !leaked.contains(marker_content),
+                "ACP fs/write leaked onto a LOCAL path ({}); it must be forwarded to the \
+                 remote FS, not written locally",
+                p.display()
+            );
+        }
+    }
+
+    // === Independent probe of the REAL remote disk ===
+    let remote_path = format!("{workdir}/{marker_rel}");
+    let mut remote_bytes = String::new();
+    for _ in 0..40 {
+        let out = probe
+            .exec(
+                &format!("cat '{remote_path}' 2>/dev/null || true"),
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("probe remote disk");
+        if out.stdout.contains(marker_content) {
+            remote_bytes = out.stdout;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        remote_bytes.contains(marker_content),
+        "the agent's ACP fs/write_text_file must persist on the real remote FS under \
+         --workdir (independent ssh probe); got: {remote_bytes:?}"
+    );
+
+    session.close().await.expect("close in-place session");
 }
