@@ -35,6 +35,7 @@
 
 use std::time::Duration;
 
+use ah_domain_types::remote_view::RemoteViewProvider;
 use axum::{
     Router,
     body::Body,
@@ -46,7 +47,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use ah_domain_types::remote_view::RemoteViewProvider;
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as WsClientMessage;
 use tracing::{debug, warn};
@@ -149,17 +149,15 @@ async fn proxy_http(authority: String, path: String, query: Option<String>) -> R
         }
     };
 
-    let status = StatusCode::from_u16(upstream.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = upstream
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let is_html = content_type
-        .as_deref()
-        .is_some_and(|ct| ct.starts_with("text/html"));
+    let is_html = content_type.as_deref().is_some_and(|ct| ct.starts_with("text/html"));
 
     // The noVNC client page (`vnc.html`) is buffered so we can inject the
     // clipboard bridge (see `CLIPBOARD_BRIDGE`) before serving it. Everything
@@ -213,21 +211,36 @@ fn inject_clipboard_bridge(html: &str) -> String {
 }
 
 /// Client-side bridge that makes a local paste (Ctrl/Cmd+V) work inside the VNC
-/// session.
+/// session by **synchronizing the clipboard**, not by simulating keystrokes.
 ///
 /// noVNC 1.6.0 only offers a *manual* clipboard side-panel, and forwarding a raw
 /// Ctrl+V to the session merely pastes the server-side Wayland selection — which
 /// is never synced with the viewer's local clipboard, so nothing useful appears.
-/// Instead we intercept Ctrl/Cmd+V before noVNC forwards it (a capture-phase
-/// `window` keydown listener runs ahead of noVNC's canvas listener), read the
-/// text directly off the `paste` event's `clipboardData` (synchronous, needs no
-/// clipboard permission prompt), and type it into the session via the public
-/// `RFB.sendKey` API. This is deterministic and avoids the clipboard round-trip
-/// race. `ui.js` exports `UI` as an ES-module singleton, so importing it here
-/// yields the same instance (and its live `UI.rfb`).
+///
+/// Rather than typing the pasted text out character-by-character (which defeats
+/// any application that handles Ctrl+V specially — e.g. an editor that pastes
+/// with re-indentation, or a terminal in bracketed-paste mode), we:
+///
+/// 1. read the text off the local `paste` event's `clipboardData` (synchronous,
+///    needs no clipboard permission prompt);
+/// 2. push it to the **server's** Wayland selection via `RFB.clipboardPasteFrom`,
+///    which sends an RFB `ClientCutText` message. `wayvnc` applies it to the seat
+///    selection through the `wlr-data-control` protocol (sway implements it);
+/// 3. send a *real* Ctrl+V key chord into the session, so the focused
+///    application performs its own native paste from the now-synced selection,
+///    preserving whatever custom Ctrl+V behaviour it has.
+///
+/// The Ctrl+V is sent on a short timer so the `ClientCutText` has reached
+/// `wayvnc` and the selection is in place before the app reads it. We intercept
+/// the local Ctrl/Cmd+V keydown (capture phase, ahead of noVNC's canvas
+/// listener) so noVNC does not *also* forward the chord against the stale
+/// selection. Browsers that expose no `clipboardData` text fall back to typing
+/// the characters directly. `ui.js` exports `UI` as an ES-module singleton, so
+/// importing it here yields the same instance (and its live `UI.rfb`).
 const CLIPBOARD_BRIDGE: &str = r#"<script type="module">
 import UI from './app/ui.js';
 (function () {
+  var XK_Control_L = 0xffe3, XK_v = 0x76;
   function keysymFor(ch) {
     if (ch === '\n' || ch === '\r') return 0xff0d; // XK_Return
     if (ch === '\t') return 0xff09;                // XK_Tab
@@ -240,6 +253,15 @@ import UI from './app/ui.js';
       try { rfb.sendKey(keysymFor(ch), null); } catch (_) { /* ignore */ }
     }
   }
+  // Send a genuine Ctrl+V chord so the focused app does its own paste.
+  function sendCtrlV(rfb) {
+    try {
+      rfb.sendKey(XK_Control_L, 'ControlLeft', true);
+      rfb.sendKey(XK_v, 'KeyV', true);
+      rfb.sendKey(XK_v, 'KeyV', false);
+      rfb.sendKey(XK_Control_L, 'ControlLeft', false);
+    } catch (_) { /* ignore */ }
+  }
   function whenReady(cb) {
     if (UI && UI.rfb) { cb(UI.rfb); return; }
     const t = setInterval(function () {
@@ -247,8 +269,9 @@ import UI from './app/ui.js';
     }, 150);
   }
   whenReady(function (rfb) {
-    // Keep noVNC from forwarding Ctrl/Cmd+V (which would paste the unsynced
-    // server clipboard). Don't preventDefault, so the 'paste' event still fires.
+    // Stop noVNC from forwarding the local Ctrl/Cmd+V itself: it would paste the
+    // not-yet-synced server selection. We resend a real Ctrl+V after syncing.
+    // Don't preventDefault here, so the 'paste' event still fires.
     window.addEventListener('keydown', function (e) {
       if ((e.ctrlKey || e.metaKey) && (e.key === 'v' || e.key === 'V')) {
         e.stopImmediatePropagation();
@@ -258,6 +281,15 @@ import UI from './app/ui.js';
       const text = e.clipboardData && e.clipboardData.getData('text');
       if (!text) { return; }
       e.preventDefault();
+      // Push the local clipboard to the server selection, then trigger a native
+      // paste once it has landed. Fall back to typing if the API is absent.
+      if (typeof rfb.clipboardPasteFrom === 'function') {
+        try {
+          rfb.clipboardPasteFrom(text);
+          setTimeout(function () { sendCtrlV(rfb); }, 60);
+          return;
+        } catch (_) { /* fall through to typing */ }
+      }
       typeString(rfb, text);
     }, true);
   });
@@ -332,10 +364,7 @@ async fn relay_websocket(client: WebSocket, upstream_url: &str) -> Result<(), St
             }
             let is_close = matches!(msg, WsClientMessage::Close(_));
             let out = client_to_axum(msg);
-            client_tx
-                .send(out)
-                .await
-                .map_err(|err| format!("client send error: {err}"))?;
+            client_tx.send(out).await.map_err(|err| format!("client send error: {err}"))?;
             if is_close {
                 break;
             }
@@ -354,8 +383,8 @@ async fn relay_websocket(client: WebSocket, upstream_url: &str) -> Result<(), St
 /// Translate an axum (browser-side) WebSocket message into its tungstenite
 /// (upstream-side) equivalent, preserving Close code/reason.
 fn axum_to_client(msg: AxumMessage) -> WsClientMessage {
-    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungCloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     match msg {
         AxumMessage::Text(text) => WsClientMessage::Text(text),
