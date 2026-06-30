@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M11 done (M11: download-on-target binary provisioning with checksum verify + local-vs-download Auto policy + target-side version+checksum cache landed); M5/M6 (macOS via ah ssh / Windows via ah winrm) + M8 Test B remain
+  :next_steps: M0–M11 landed in dev/main/agents; next M12 (proxy-driven real-agent matrix), then M13 (cross-OS VM Test B); M5/M6 need mac/Windows hosts
   :last_updated: 2026-06-27
-  :current_milestone: M11
+  :current_milestone: M12
   :status: draft
   :END:
 
@@ -465,6 +465,54 @@
       description: With Auto, a present local binary is SCP-uploaded (no HTTP download); when no usable local binary exists the on-target download fallback runs (asserts which path ran via ProvisionMethod and the body-transfer count of the test HTTP server)
       file: crates/ah-remote-session/tests/provision_download.rs
       status: passed
+
+** M12: Proxy-driven real-agent matrix over SSH
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Un-gate the real external agents in the remote agent matrix (M8 Test A) by
+   driving them with the LLM API Proxy under pre-scripted scenarios, launched via
+   ~ah ssh~ in (default) in-place mode so their file edits + commands resolve on
+   the remote and persist on the real remote FS. Now unblocked: in-place mode
+   gives the agent a real remote workspace.
+
+*** Deliverables
+    - [ ] Reuse the LLM API Proxy harness (~tests/e2e-tests/acp-client-runs-scenario~: ~proxy_handle.rs~, ~full_stack_orchestrator.rs~, ~config_gen.rs~, ~agent_types.rs~, ~prerequisites.rs~) to start a scripted-LLM proxy and point the agent's provider base URL at it.
+    - [ ] Launch each detected real agent (claude/codex/opencode/goose/...) via ~ah ssh~ against the local sshd fixture (or a real guest), in default in-place mode, with the proxy env + the remote interpose/command-exec env, driven by ONE canonical scenario that edits a file and runs a command. Skip a cell only when the agent binary is genuinely absent (real ~detect_available_agents~ gating) -- not a blanket ignore.
+    - [ ] Determine + document which agents forward correctly (native file I/O -> interpose) vs delegate to ACP fs methods (and how the latter are handled), per agent.
+    - [ ] Drop the ~#[ignore]~ on the now-runnable cells in ~remote_agent_matrix.rs~ and route them through ~run_cell~.
+
+*** Verification
+    - test_name: remote_agent_matrix_real_agents_over_ssh
+      description: Each detected real agent, driven by the LLM API Proxy under a scripted scenario, runs via ah ssh in-place over local SSH; its file edit persists on the real remote FS and its recording matches the scenario expectations
+      status: pending
+    - test_name: remote_agent_matrix_proxy_scenario_deterministic
+      description: The proxy-scripted scenario is deterministic (no real LLM/network); the same scenario yields the same agent actions across runs
+      status: pending
+
+** M13: Cross-OS VM test matrix (Test B)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The cross-OS guest-VM matrix (Test B) built on the existing VM infrastructure:
+   a real guest VM per OS as the SSH/WinRM server, fast-launched where possible.
+
+*** Deliverables
+    - [ ] Linux guest cell (runnable now): launch a real Ubuntu guest via ~crates/ah-harness-vm~ (~VMInstance~, key auth @2224) -- or the faster ~ah-vm~ qcow2-backing-overlay / Incus snapshot->copy clone path -- and run a remote ~ah ssh~ in-place session (edit + command) against it, asserting parity with the local-sshd cell.
+    - [ ] Fast-launch: prefer a clone/snapshot path (qcow2 overlay or ~incus copy~ from a snapshot; ~-running~/managed-save where available) over cold boot; document boot vs clone timings.
+    - [ ] macOS guest cell (gated): via ~ah ssh~ against a ~DarwinVMInstance~ (needs a prebuilt ~DARWIN_VM_DIR~ image / Apple-Silicon for Tart) -- gated on image availability.
+    - [ ] Windows guest cell (gated): via ~ah winrm~ (M6) against a ~WindowsVMInstance~ -- gated on M6 + a prebuilt ~WINDOWS_VM_DIR~ image.
+    - [ ] New suite ~tests/e2e-tests/remote-ssh-vm-e2e/~ gated like other VM suites (env/label, ~just~ target), runs the available guests.
+
+*** Verification
+    - test_name: remote_ssh_vm_linux_guest_inplace_session
+      description: A real Ubuntu guest VM is launched and an ah ssh in-place session edits a file + runs a command on it; the edit persists on the guest real FS
+      status: pending
+    - test_name: remote_ssh_vm_matrix_available_guests
+      description: The VM matrix runs an ah ssh in-place session against each AVAILABLE guest OS and passes the parity assertions; unavailable guests skip with a clear reason
+      status: pending
 
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)
 
