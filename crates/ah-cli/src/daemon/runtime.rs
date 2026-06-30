@@ -1361,13 +1361,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             uploader,
         );
         if reconcile_stale_sessions_on_startup {
-            let marked = aggregator.reconcile_stale_recordings_on_startup();
-            if marked > 0 {
-                info!(
-                    marked,
-                    "marked stale non-terminal recording sessions as stopped before publishing daemon PID file"
-                );
-            }
+            aggregator.spawn_startup_stale_recording_reconciliation();
         }
         info!(
             path = %tm_pre.socket_path.display(),

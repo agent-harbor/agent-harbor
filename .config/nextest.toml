@@ -143,6 +143,10 @@ daemon-spawn-heavy = { max-threads = 2 }
 # updated`. Each test still isolates its own DATABASE, so serializing the binary
 # (not the whole suite) removes the only shared-catalog contention point.
 hosted-rls-boot = { max-threads = 1 }
+# Scheduled task runtime integration tests share a serial_test file lock across
+# binaries. Let nextest queue them before process start so lock wait time does
+# not count against the per-test timeout.
+scheduled-tasks-runtime = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -159,6 +163,14 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 # `pg_authid` with `tuple concurrently updated`.
 filter = 'package(ah-rest-server) & binary(hosted_rls_boot)'
 test-group = 'hosted-rls-boot'
+
+[[profile.default.overrides]]
+# These tests already use `serial_test::file_serial(scheduled_tasks_runtime)`.
+# Without a nextest group, workspace runs can launch many processes that wait on
+# the same lock and hit the 60s timeout before the test body runs.
+filter = 'package(ah-scheduled-tasks-runtime) & binary(/^(runner_integration|policy_integration|cross_host_wakeup_integration|failure_reason_integration)$/)'
+test-group = 'scheduled-tasks-runtime'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # ah-starting-point host_fs_agentfs tests exercise a shared AgentFS daemon/FUSE
@@ -421,7 +433,9 @@ package(ah-mux) & (
   | test(integration_test_agent_start_with_screenshots)
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
+  | test(/server::in_vm_local_services::tests::/)
 )
+| package(ah-fs-snapshots-daemon) & binary(run_elevated)
 | package(ah-agents) & (
   test(/terminal_executor::tests::/)
   | test(/terminal_interceptor::tests::/)
@@ -651,7 +665,9 @@ package(ah-mux) & (
   | test(integration_test_agent_start_with_screenshots)
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
+  | test(/server::in_vm_local_services::tests::/)
 )
+| package(ah-fs-snapshots-daemon) & binary(run_elevated)
 | package(ah-agents) & (
   test(/terminal_executor::tests::/)
   | test(/terminal_interceptor::tests::/)

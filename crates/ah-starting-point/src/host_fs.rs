@@ -106,12 +106,28 @@ fn workspace_head_matches_commit(cwd: &std::path::Path, commit: &str) -> Result<
     Ok(head.trim() == commit)
 }
 
+fn resolve_workspace_commit(cwd: &std::path::Path, commit: &str) -> Result<String> {
+    let commitish = format!("{commit}^{{commit}}");
+    let output = run_git_command(
+        cwd,
+        &["rev-parse", "--verify", "--end-of-options", &commitish],
+        "rev-parse --verify commit",
+    )?;
+    let resolved = ensure_git_success(output, "rev-parse --verify commit")?;
+    Ok(resolved.trim().to_owned())
+}
+
 fn checkout_workspace_commit(cwd: &std::path::Path, commit: &str) -> Result<()> {
-    if workspace_head_matches_commit(cwd, commit)? {
+    let resolved_commit = resolve_workspace_commit(cwd, commit)?;
+    if workspace_head_matches_commit(cwd, &resolved_commit)? {
         return Ok(());
     }
 
-    let output = run_git_command(cwd, &["checkout", "--", commit], "checkout")?;
+    let output = run_git_command(
+        cwd,
+        &["checkout", "--detach", "--force", &resolved_commit],
+        "checkout",
+    )?;
     ensure_git_success(output, "checkout").map(|_| ())
 }
 
@@ -795,7 +811,11 @@ for arg in "$@"; do
 done
 printf '\n' >> "$AH_FAKE_GIT_ARGV_LOG"
 if [ "$1" = "rev-parse" ]; then
-  printf 'current-head\n'
+  if [ "$2" = "HEAD" ]; then
+    printf 'current-head\n'
+  else
+    printf 'resolved-commit\n'
+  fi
   exit 0
 fi
 if [ "$1" = "checkout" ]; then
@@ -821,8 +841,15 @@ exit 1
 
         let log = std::fs::read_to_string(&log_path).expect("read fake git argv log");
         assert!(
-            log.lines().any(|line| line == "3\tcheckout\t--\t--orphan=pwn"),
-            "checkout must pass -- before attacker-controlled commit names; log:\n{log}"
+            log.lines()
+                .any(|line| line
+                    == "4\trev-parse\t--verify\t--end-of-options\t--orphan=pwn^{commit}"),
+            "rev-parse must terminate options before attacker-controlled commit names; log:\n{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line == "4\tcheckout\t--detach\t--force\tresolved-commit"),
+            "checkout must use the resolved object ID, not attacker-controlled commit names; log:\n{log}"
         );
     }
 

@@ -651,7 +651,8 @@ endfunction
 
 function! s:DiffFiles(diff) abort
   let l:files = {}
-  for l:file in s:Get(a:diff, 'untracked_files', [])
+  let l:untracked = s:Get(a:diff, 'untrackedFiles', s:Get(a:diff, 'untracked_files', []))
+  for l:file in l:untracked
     let l:files[l:file] = v:true
   endfor
   for l:line in split(s:Get(a:diff, 'stat', ''), "\n")
@@ -665,10 +666,25 @@ endfunction
 
 function! s:ModifiedFiles() abort
   let l:files = {}
-  for l:card in s:state.timeline_cards
-    if s:Get(l:card, 'filePath') isnot v:null
-      let l:files[l:card.filePath] = v:true
+  for l:session in s:SelectedSessions()
+    let l:sid = s:SessionId(l:session)
+    if l:sid is v:null
+      continue
     endif
+    for l:event in get(s:state.session_events, l:sid, [])
+      let l:effective = s:EffectiveEvent(l:event)
+      let l:type = s:EventType(l:event)
+      if l:type ==# 'file_edit'
+        let l:file = s:TextField(l:effective, 'file_path')
+      elseif l:type ==# 'diff'
+        let l:file = s:TextField(l:effective, 'path')
+      else
+        let l:file = v:null
+      endif
+      if l:file isnot v:null
+        let l:files[l:file] = v:true
+      endif
+    endfor
   endfor
   let l:selected = s:SelectedTaskId()
   for l:file in get(s:state.task_diff_files, l:selected, [])

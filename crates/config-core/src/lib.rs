@@ -277,7 +277,18 @@ mod tests {
         let paths = paths::discover_paths(Some(&repo_root));
 
         assert!(paths.system.to_string_lossy().contains("agent-harbor"));
-        assert!(paths.user.to_string_lossy().contains("agent-harbor"));
+        assert_eq!(paths.user.file_name().unwrap(), "config.toml");
+        if let Ok(ah_home) = std::env::var("AH_HOME") {
+            assert_eq!(
+                paths.user,
+                std::path::Path::new(&ah_home).join("config.toml")
+            );
+        } else {
+            assert_eq!(
+                paths.user.parent().unwrap().file_name().unwrap(),
+                "agent-harbor"
+            );
+        }
         assert!(paths.repo.unwrap().starts_with(&repo_root));
         assert!(paths.repo_user.unwrap().starts_with(&repo_root));
     }

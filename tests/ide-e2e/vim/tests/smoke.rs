@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::ScenarioHarness;
@@ -101,6 +101,51 @@ os.exit(0)
     Ok(())
 }
 
+#[tokio::test]
+async fn neovim_diff_parser_accepts_camel_case_untracked_files() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-diff-parser",
+        r#"
+local panel = require("agent-harbor.panel")
+local payload = {
+  camel = panel._test_diff_files_from_response({
+    untrackedFiles = { ".ah/feedback/immediate-response.txt" },
+    stat = " .status.org | 2 ++\n"
+  }),
+  snake = panel._test_diff_files_from_response({
+    untracked_files = { "src/lib.rs" },
+    stat = " README.md | 1 +\n"
+  }),
+}
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert!(
+        value["camel"].as_array().is_some_and(|files| files
+            .iter()
+            .any(|file| file == ".ah/feedback/immediate-response.txt")),
+        "camelCase untrackedFiles should be retained: {value}"
+    );
+    assert!(
+        value["camel"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file == ".status.org")),
+        "stat files should still be retained: {value}"
+    );
+    assert!(
+        value["snake"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file == "src/lib.rs")),
+        "snake_case untracked_files should remain supported: {value}"
+    );
+    Ok(())
+}
+
 async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<Value> {
     let repo = repo_root()?;
     let plugin_dir = repo.join("ide-plugins").join("nvim");
@@ -183,6 +228,84 @@ async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<
     extract_marked_json(&format!("{stdout}{stderr}")).with_context(|| {
         format!(
             "extracting marked JSON from Neovim output; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        )
+    })
+}
+
+async fn run_standalone_neovim_json(script_stem: &str, lua_source: &str) -> Result<Value> {
+    let repo = repo_root()?;
+    let plugin_dir = repo.join("ide-plugins").join("nvim");
+    let tmp_root = repo.join(".tmp").join("codex-tmp");
+    std::fs::create_dir_all(&tmp_root)
+        .with_context(|| format!("creating {}", tmp_root.display()))?;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let run_dir = tmp_root.join(format!("{script_stem}-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
+
+    let script = run_dir.join(format!("{script_stem}.lua"));
+    let log = run_dir.join(format!("{script_stem}.log"));
+    let stdout_path = run_dir.join(format!("{script_stem}.stdout"));
+    let stderr_path = run_dir.join(format!("{script_stem}.stderr"));
+    std::fs::write(
+        &script,
+        format!(
+            "vim.opt.runtimepath:prepend({:?})\n{}",
+            plugin_dir.to_string_lossy(),
+            lua_source
+        ),
+    )
+    .with_context(|| format!("writing Neovim script {}", script.display()))?;
+
+    let stdout_file = std::fs::File::create(&stdout_path)
+        .with_context(|| format!("creating {}", stdout_path.display()))?;
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .with_context(|| format!("creating {}", stderr_path.display()))?;
+    let mut child = Command::new("nvim")
+        .kill_on_drop(true)
+        .arg("--headless")
+        .arg("--clean")
+        .arg("-u")
+        .arg("NONE")
+        .arg("-l")
+        .arg(&script)
+        .env("TMPDIR", &run_dir)
+        .env_remove("AH_DAEMON_URL")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .context("spawning standalone Neovim harness")?;
+
+    let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+        Ok(result) => result.context("running standalone Neovim harness")?,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            write_neovim_log(&log, &script, "timed out after 30s", &stdout, &stderr)?;
+            return Err(error).context(format!(
+                "standalone Neovim harness timed out after 30s; log: {} ({} bytes)",
+                log.display(),
+                std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0)
+            ));
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    write_neovim_log(&log, &script, &status.to_string(), &stdout, &stderr)?;
+    if !status.success() {
+        bail!(
+            "standalone Neovim exited with status {}; log: {} ({} bytes)",
+            status,
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+    }
+    extract_marked_json(&format!("{stdout}{stderr}")).with_context(|| {
+        format!(
+            "extracting marked JSON from standalone Neovim output; log: {} ({} bytes)",
             log.display(),
             std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
         )

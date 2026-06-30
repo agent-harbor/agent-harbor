@@ -204,7 +204,10 @@ fn run_ah(ah_home: &std::path::Path, passphrase: &str, args: &[&str]) -> (bool, 
 }
 
 fn creds_config(ah_home: &std::path::Path) -> ah_credentials::CredentialsConfig {
-    ah_credentials::CredentialsConfig::default().with_base_config_dir(ah_home.to_path_buf())
+    ah_credentials::CredentialsConfig {
+        ah_home_override: Some(ah_home.to_path_buf()),
+        ..Default::default()
+    }
 }
 
 /// Register a plaintext account + write its credential file, exactly as
@@ -219,7 +222,11 @@ async fn write_plaintext_account(ah_home: &std::path::Path, account: &str, paylo
     registry.load().await.expect("load registry");
 
     let acct = Account::new(account.to_string(), AgentSoftware::Codex);
-    if registry.find_account(account).await.is_none() {
+    if registry
+        .find_account_by_name_and_agent(account, &AgentSoftware::Codex)
+        .await
+        .is_none()
+    {
         registry.add_account(acct.clone()).await.expect("add account");
         registry.save().await.expect("save registry");
     }

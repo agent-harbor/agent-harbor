@@ -133,7 +133,10 @@ async fn capture(State(state): State<MockExecutorState>, Json(body): Json<Value>
 // =============================================================================
 
 fn creds_config(ah_home: &std::path::Path) -> CredentialsConfig {
-    CredentialsConfig::default().with_base_config_dir(ah_home.to_path_buf())
+    CredentialsConfig {
+        ah_home_override: Some(ah_home.to_path_buf()),
+        ..Default::default()
+    }
 }
 
 // =============================================================================

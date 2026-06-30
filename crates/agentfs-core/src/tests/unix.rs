@@ -2220,6 +2220,116 @@ fn test_mkdir_workspace_persists_to_disk_in_interpose() {
     assert!(std::fs::symlink_metadata(&nested).unwrap().is_dir());
 }
 
+/// Closing an interpose session must drop both the in-memory branch and the
+/// HostFs upper entries it created.  The Linux sandbox bind-mounts the shared
+/// backstore over the workspace path; if close-session only removes VFS nodes,
+/// raw kernel lookups in the next branch can see stale files before the shim
+/// can reject them.
+#[test]
+fn test_drop_branch_with_hook_removes_exclusive_interpose_backstore_entries() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let branch_id = core
+        .branch_create_blank(Some("drop-backstore-stale-entries"))
+        .expect("branch_create_blank must succeed");
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, 4242)
+        .expect("bind_process_to_branch_for_interpose_with_pid must succeed");
+
+    for dir in [
+        lower_dir.join("dist"),
+        lower_dir.join("dist/nimble"),
+        lower_dir.join("dist/nimble/vendor"),
+        lower_dir.join("dist/nimble/vendor/checksums"),
+    ] {
+        core.mkdir(&pid, &dir, 0o755).expect("mkdir branch dir");
+    }
+
+    let write_interpose_file = |path: &std::path::Path, bytes: &[u8]| {
+        let fd = core
+            .fd_open(
+                4242,
+                path,
+                (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u32,
+                0o644,
+            )
+            .expect("fd_open create must succeed");
+        assert!(fd >= 0);
+        let written =
+            unsafe { libc::write(fd as libc::c_int, bytes.as_ptr() as *const _, bytes.len()) };
+        assert_eq!(written, bytes.len() as isize);
+        unsafe {
+            libc::close(fd as libc::c_int);
+        }
+    };
+
+    let gitmodules = lower_dir.join("dist/nimble/.gitmodules");
+    let nested_git = lower_dir.join("dist/nimble/vendor/checksums/.git");
+    write_interpose_file(
+        &gitmodules,
+        b"[submodule \"vendor/checksums\"]\n\tpath = vendor/checksums\n",
+    );
+    write_interpose_file(
+        &nested_git,
+        b"gitdir: ../../.git/modules/vendor/checksums\n",
+    );
+
+    let backstore_root = temp_dir.path().join("agentfs-backstore");
+    let upper_gitmodules = backstore_root.join("dist/nimble/.gitmodules");
+    let upper_nested_git = backstore_root.join("dist/nimble/vendor/checksums/.git");
+    assert!(
+        upper_gitmodules.exists(),
+        "fd_open create must materialize .gitmodules in the HostFs backstore"
+    );
+    assert!(
+        upper_nested_git.exists(),
+        "fd_open create must materialize nested .git file in the HostFs backstore"
+    );
+
+    let mut evicted_count = 0usize;
+    core.drop_branch_with_hook(branch_id, |nid| {
+        if let Some(fd) = core.take_passthrough_fd(nid) {
+            evicted_count += 1;
+            drop(fd);
+        }
+    })
+    .expect("drop_branch_with_hook must succeed");
+    assert_eq!(evicted_count, 2, "both cached file fds should be evicted");
+
+    assert!(
+        !upper_gitmodules.exists(),
+        "close-session must remove exclusive .gitmodules from the shared backstore"
+    );
+    assert!(
+        !upper_nested_git.exists(),
+        "close-session must remove exclusive nested .git from the shared backstore"
+    );
+    assert!(
+        !backstore_root.join("dist").exists(),
+        "exclusive empty parent directories should be pruned bottom-up"
+    );
+
+    let fresh_branch = core
+        .branch_create_blank(Some("fresh-after-drop"))
+        .expect("fresh branch_create_blank must succeed");
+    core.bind_process_to_branch_for_interpose_with_pid(fresh_branch, 4242)
+        .expect("bind fresh branch must succeed");
+    assert!(
+        matches!(
+            core.lstat(&pid, &gitmodules),
+            Err(crate::error::FsError::NotFound)
+        ),
+        "fresh branch must not see stale .gitmodules after close-session"
+    );
+}
+
 /// Regression test for bench-nim's `mkdir -p csources_v3` followed by
 /// `cd csources_v3`. The mkdir request can arrive as a relative path;
 /// the VFS update worked, but the synchronous host mkdir used the raw

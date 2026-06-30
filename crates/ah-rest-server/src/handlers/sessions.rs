@@ -761,12 +761,10 @@ fn merge_session_event_sources(
     }
 
     let mut sql_status_counts = status_counts(&sql_events);
-    let mut seen = HashSet::new();
+    let mut sql_event_counts = history_replay_filter(&sql_events);
     let mut merged = Vec::with_capacity(sql_events.len() + ahr_events.len());
     for event in sql_events {
-        if seen.insert(history_replay_key(&event)) {
-            merged.push(event);
-        }
+        merged.push(event);
     }
     for event in ahr_events {
         if let SessionEvent::Status(status) = &event {
@@ -774,9 +772,17 @@ fn merge_session_event_sources(
                 continue;
             }
         }
-        if seen.insert(history_replay_key(&event)) {
-            merged.push(event);
+        let key = history_replay_key(&event);
+        if let Some(count) = sql_event_counts.get_mut(&key) {
+            if *count > 0 {
+                *count -= 1;
+                if *count == 0 {
+                    sql_event_counts.remove(&key);
+                }
+                continue;
+            }
         }
+        merged.push(event);
     }
     merged
 }
@@ -5919,6 +5925,25 @@ mod tests {
             merged,
             vec![sql_running, ahr_completed, ahr_running_again],
             "SQL-backed lifecycle statuses and uploaded AHR statuses can carry slightly different timestamps; matching status transitions should still collapse while AHR-only statuses remain; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn mixed_sql_and_ahr_merge_preserves_ahr_status_multiplicity() {
+        let log_path = create_test_log("mixed-sql-and-ahr-status-multiplicity");
+        let sql_running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
+        let ahr_running_duplicate = SessionEvent::status(SessionStatus::Running, 1_700_000_000_500);
+
+        let merged = merge_session_event_sources(
+            vec![sql_running.clone()],
+            vec![ahr_running_duplicate.clone(), ahr_running_duplicate.clone()],
+        );
+
+        assert_eq!(
+            merged,
+            vec![sql_running, ahr_running_duplicate],
+            "dedup should remove only SQL/AHR overlap and preserve repeated AHR events beyond that overlap; log={}",
             log_path.display()
         );
     }

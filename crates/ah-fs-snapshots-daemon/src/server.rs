@@ -61,6 +61,75 @@ fn lchown_socket_path(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
+struct ReceivedFdGuard {
+    fds: Vec<std::os::unix::io::RawFd>,
+}
+
+#[cfg(unix)]
+impl ReceivedFdGuard {
+    fn new(fds: Vec<std::os::unix::io::RawFd>) -> Self {
+        Self { fds }
+    }
+
+    fn as_slice(&self) -> &[std::os::unix::io::RawFd] {
+        &self.fds
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReceivedFdGuard {
+    fn drop(&mut self) {
+        for fd in self.fds.drain(..) {
+            // SAFETY: these descriptors were received via SCM_RIGHTS and are
+            // owned by this process.  Child stdio uses duplicated descriptors,
+            // so closing the originals here cannot invalidate the spawned
+            // process, and it releases pipe write ends promptly for callers
+            // waiting on EOF.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn duplicate_fd_for_child(
+    fd: std::os::unix::io::RawFd,
+) -> std::io::Result<std::os::unix::io::RawFd> {
+    // SAFETY: dup has no Rust-level aliasing requirements; it returns a fresh
+    // descriptor or -1 with errno set.
+    let duped = unsafe { libc::dup(fd) };
+    if duped < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(duped)
+    }
+}
+
+#[cfg(unix)]
+fn duplicate_fds_for_child(
+    fds: &[std::os::unix::io::RawFd],
+    count: usize,
+) -> std::io::Result<Vec<std::os::unix::io::RawFd>> {
+    let mut out = Vec::with_capacity(count);
+    for fd in fds.iter().take(count) {
+        match duplicate_fd_for_child(*fd) {
+            Ok(duped) => out.push(duped),
+            Err(err) => {
+                for duped in out {
+                    // SAFETY: descriptors in `out` were created by dup above.
+                    unsafe {
+                        libc::close(duped);
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
 fn chown_socket_path_to_parent_owner(socket_path: &Path) -> std::io::Result<Option<(u32, u32)>> {
     use std::os::unix::fs::MetadataExt;
 
@@ -283,6 +352,7 @@ fn canonical_command_from_argv_bytes(argv: &[Vec<u8>]) -> std::result::Result<Ve
 const SANDBOX_CHROOT_STAGING_ENV: &str = "AH_SANDBOX_CHROOT_STAGING";
 const SANDBOX_CHROOT_STAGING_DIR: &str = "ah-sandbox-chroot";
 const SANDBOX_CHROOT_ENTRY_PREFIX: &str = "sandbox-";
+const RUN_ELEVATED_ARG0_ENV: &str = "AH_RUN_ELEVATED_ARG0";
 
 /// Env var pointing at one or more colon-separated absolute paths that the
 /// daemon will accept as legitimate roots for `SetMountpointZfs` mountpoint
@@ -1640,7 +1710,7 @@ impl DaemonState {
             return Response::error("argv is empty".to_string());
         }
 
-        let env: Vec<(String, String)> = match request
+        let mut env: Vec<(String, String)> = match request
             .env
             .into_iter()
             .map(|(k, v)| {
@@ -1653,6 +1723,15 @@ impl DaemonState {
             Ok(env) => env,
             Err(err) => return Response::error(format!("invalid env: {err}")),
         };
+        let mut arg0_override = None;
+        env.retain(|(key, value)| {
+            if key == RUN_ELEVATED_ARG0_ENV {
+                arg0_override = Some(value.clone());
+                false
+            } else {
+                true
+            }
+        });
 
         let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
         let chroot_path = String::from_utf8(request.chroot).unwrap_or_default();
@@ -1768,6 +1847,11 @@ impl DaemonState {
         }
 
         let mut cmd = Command::new(&argv[0]);
+        #[cfg(unix)]
+        if let Some(arg0) = arg0_override.as_deref() {
+            use std::os::unix::process::CommandExt;
+            cmd.arg0(arg0);
+        }
         if argv.len() > 1 {
             cmd.args(&argv[1..]);
         }
@@ -2679,6 +2763,7 @@ impl DaemonState {
     ) -> Response {
         use std::os::unix::io::{AsRawFd, FromRawFd};
 
+        let recv_fds = ReceivedFdGuard::new(recv_fds);
         let session_start = std::time::Instant::now();
 
         let argv: Vec<String> = match request
@@ -2694,7 +2779,7 @@ impl DaemonState {
             return Response::error("argv is empty".to_string());
         }
 
-        let env: Vec<(String, String)> = match request
+        let mut env: Vec<(String, String)> = match request
             .env
             .into_iter()
             .map(|(k, v)| {
@@ -2707,6 +2792,15 @@ impl DaemonState {
             Ok(env) => env,
             Err(err) => return Response::error(format!("invalid env: {err}")),
         };
+        let mut arg0_override = None;
+        env.retain(|(key, value)| {
+            if key == RUN_ELEVATED_ARG0_ENV {
+                arg0_override = Some(value.clone());
+                false
+            } else {
+                true
+            }
+        });
 
         let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
         let uid = request.run_as_uid;
@@ -2721,6 +2815,9 @@ impl DaemonState {
         let daemon_gid = unsafe { libc::getegid() };
 
         let mut cmd = Command::new(&argv[0]);
+        if let Some(arg0) = arg0_override.as_deref() {
+            cmd.arg0(arg0);
+        }
         if argv.len() > 1 {
             cmd.args(&argv[1..]);
         }
@@ -2729,30 +2826,55 @@ impl DaemonState {
         let mut pty_reader: Option<tokio::io::ReadHalf<tokio::fs::File>> = None;
         let mut pty_writer: Option<tokio::io::WriteHalf<tokio::fs::File>> = None;
 
-        if stdio_mode == 1 && fd_count >= 3 && recv_fds.len() >= 3 {
+        if stdio_mode == 1 && fd_count >= 3 && recv_fds.as_slice().len() >= 3 {
             // Caller-provided stdio fds via SCM_RIGHTS.
-            // SAFETY: each fd was received via SCM_RIGHTS and is owned here;
-            // `Stdio::from` takes ownership and the child closes it.
+            let stdio_fds = match duplicate_fds_for_child(recv_fds.as_slice(), 3) {
+                Ok(fds) => fds,
+                Err(err) => {
+                    return Response::error(format!("failed to duplicate stdio fds: {err}"));
+                }
+            };
+            // SAFETY: each fd was duplicated from an SCM_RIGHTS descriptor and
+            // is owned here; `Stdio::from` takes ownership. The received
+            // originals stay in `recv_fds` and are closed by its guard.
             unsafe {
                 cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    recv_fds[0],
+                    stdio_fds[0],
                 )));
                 cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    recv_fds[1],
+                    stdio_fds[1],
                 )));
                 cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    recv_fds[2],
+                    stdio_fds[2],
                 )));
             }
-        } else if stdio_mode == 3 && fd_count >= 1 && !recv_fds.is_empty() {
+        } else if stdio_mode == 3 && fd_count >= 1 && !recv_fds.as_slice().is_empty() {
             // Client-owned PTY: we received the slave FD; the agent-side shim
             // owns the master and drives the terminal directly.
-            let slave_fd = recv_fds[0];
+            let slave_fd = match duplicate_fd_for_child(recv_fds.as_slice()[0]) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    return Response::error(format!("failed to duplicate PTY slave fd: {err}"));
+                }
+            };
             // SAFETY: slave_fd is a valid PTY slave received via SCM_RIGHTS;
             // dup'ing yields independent owned descriptors for stdout/stderr.
             unsafe {
                 let slave_stdout_fd = libc::dup(slave_fd);
                 let slave_stderr_fd = libc::dup(slave_fd);
+                if slave_stdout_fd < 0 || slave_stderr_fd < 0 {
+                    libc::close(slave_fd);
+                    if slave_stdout_fd >= 0 {
+                        libc::close(slave_stdout_fd);
+                    }
+                    if slave_stderr_fd >= 0 {
+                        libc::close(slave_stderr_fd);
+                    }
+                    return Response::error(format!(
+                        "failed to duplicate PTY stdio fd: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
                 cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
                     slave_fd,
                 )));

@@ -346,9 +346,20 @@ mod tests {
         // Test without custom storage path (should use default logic)
         config.storage_path = None;
         let storage_dir = config.storage_dir().unwrap();
-        // Should contain "agent-harbor" and "credentials"
-        assert!(storage_dir.to_string_lossy().contains("agent-harbor"));
-        assert!(storage_dir.to_string_lossy().ends_with("credentials"));
+        // Should use the standard agent-harbor credentials suffix even when
+        // the platform config root itself is user-customized.
+        assert_eq!(storage_dir.file_name().unwrap(), "credentials");
+        if let Ok(ah_home) = std::env::var("AH_HOME") {
+            assert_eq!(
+                storage_dir,
+                std::path::Path::new(&ah_home).join("credentials")
+            );
+        } else {
+            assert_eq!(
+                storage_dir.parent().unwrap().file_name().unwrap(),
+                "agent-harbor"
+            );
+        }
     }
 
     /// Tests default account lookup returns correct agent mappings or None.

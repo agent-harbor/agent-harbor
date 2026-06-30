@@ -1392,6 +1392,23 @@ fn seed_codex_workspace_trust(agent_home: &Path, workspace: &Path) -> anyhow::Re
     Ok(config_path)
 }
 
+fn managed_agent_home(
+    ah_home: Option<&Path>,
+    temp_home_fallback: &Path,
+    agent_name: &str,
+) -> PathBuf {
+    let base_dir = ah_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| temp_home_fallback.join(".agent-harbor"));
+
+    base_dir.join("agents").join(agent_name)
+}
+
+fn managed_agent_home_from_env(temp_home_fallback: &Path, agent_name: &str) -> PathBuf {
+    let ah_home = std::env::var_os("AH_HOME").map(PathBuf::from);
+    managed_agent_home(ah_home.as_deref(), temp_home_fallback, agent_name)
+}
+
 fn seed_goose_telemetry_opt_out(agent_home: &Path) -> anyhow::Result<PathBuf> {
     // Goose prompts for anonymous telemetry on a fresh interactive TUI home.
     // The same YAML key is written by `goose configure` after choosing "No".
@@ -1600,6 +1617,29 @@ fn seed_goose_telemetry_opt_out_writes_config() {
 }
 
 #[test]
+fn managed_agent_home_prefers_ah_home_when_available() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let ah_home = temp_dir.path().join("ah-home");
+    let temp_home = temp_dir.path().join("outer-home");
+
+    assert_eq!(
+        managed_agent_home(Some(&ah_home), &temp_home, "codex"),
+        ah_home.join("agents/codex")
+    );
+}
+
+#[test]
+fn managed_agent_home_falls_back_to_temp_home_without_ah_home() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let temp_home = temp_dir.path().join("outer-home");
+
+    assert_eq!(
+        managed_agent_home(None, &temp_home, "cursor-cli"),
+        temp_home.join(".agent-harbor/agents/cursor-cli")
+    );
+}
+
+#[test]
 fn claude_interactive_config_submits_prompt_through_pty_input() {
     let config = claude_config();
 
@@ -1609,6 +1649,34 @@ fn claude_interactive_config_submits_prompt_through_pty_input() {
         Some(InitialRecorderInput::ChildPty {
             text: CLAUDE_SNAPSHOT_TEST_PROMPT,
             delay_ms: 1_500,
+        })
+    );
+}
+
+#[test]
+fn codex_tui_config_submits_prompt_through_pty_input() {
+    let config = codex_tui_config();
+
+    assert!(!config.force_non_interactive);
+    assert_eq!(
+        config.initial_recorder_input,
+        Some(InitialRecorderInput::ChildPty {
+            text: SNAPSHOT_TEST_PROMPT,
+            delay_ms: 2_500,
+        })
+    );
+}
+
+#[test]
+fn cursor_tui_config_submits_prompt_through_pty_input() {
+    let config = cursor_tui_config();
+
+    assert!(!config.force_non_interactive);
+    assert_eq!(
+        config.initial_recorder_input,
+        Some(InitialRecorderInput::ChildPty {
+            text: CURSOR_ALL_EVENTS_PROMPT,
+            delay_ms: 2_500,
         })
     );
 }
@@ -1707,17 +1775,17 @@ impl TestHarness {
         let snapshot_name = config.snapshot_name;
         seed_snapshot_workspace(agent_cmd, &workspace)?;
         if agent_cmd == "codex" && !config.force_non_interactive {
-            let agent_home = temp_canonical.join(".agent-harbor/agents/codex");
+            let agent_home = managed_agent_home_from_env(&temp_canonical, "codex");
             let config_path = seed_codex_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Codex workspace trust: {}", config_path.display());
         }
         if agent_cmd == "cursor" && !config.force_non_interactive {
-            let agent_home = temp_canonical.join(".agent-harbor/agents/cursor-cli");
+            let agent_home = managed_agent_home_from_env(&temp_canonical, "cursor-cli");
             let trust_path = seed_cursor_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Cursor workspace trust: {}", trust_path.display());
         }
         if agent_cmd == "goose" {
-            let agent_home = temp_canonical.join(".agent-harbor/agents/goose");
+            let agent_home = managed_agent_home_from_env(&temp_canonical, "goose");
             let config_path = seed_goose_telemetry_opt_out(&agent_home)?;
             eprintln!("Seeded Goose telemetry opt-out: {}", config_path.display());
         }
@@ -1775,9 +1843,9 @@ impl TestHarness {
             std::fs::create_dir_all(&claude_dir)?;
             std::fs::write(claude_dir.join("statsig_cache.json"), "{}")?;
 
-            // `ah claude` creates an isolated HOME at $HOME/.agent-harbor/agents/claude
-            // and writes its own .claude.json there.
-            let agent_home = temp_canonical.join(".agent-harbor/agents/claude");
+            // `ah claude` creates an isolated managed HOME and writes its own
+            // .claude.json there.
+            let agent_home = managed_agent_home_from_env(&temp_canonical, "claude");
             let agent_claude_dir = agent_home.join(".claude");
             std::fs::create_dir_all(&agent_claude_dir)?;
             std::fs::write(agent_claude_dir.join("statsig_cache.json"), "{}")?;
@@ -4148,7 +4216,10 @@ fn codex_tui_config() -> AgentTestConfig {
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 5_000,
-        initial_recorder_input: None,
+        initial_recorder_input: Some(InitialRecorderInput::ChildPty {
+            text: SNAPSHOT_TEST_PROMPT,
+            delay_ms: 2_500,
+        }),
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: Some(RecordingPositionValidation::CodexTuiToolBoundaries),
         force_non_interactive: false,
@@ -4323,7 +4394,10 @@ fn cursor_tui_config() -> AgentTestConfig {
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 3_000,
-        initial_recorder_input: None,
+        initial_recorder_input: Some(InitialRecorderInput::ChildPty {
+            text: CURSOR_ALL_EVENTS_PROMPT,
+            delay_ms: 2_500,
+        }),
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         // Cursor Agent 2026.02.27's regular TUI renders final assistant/status
         // text, but not durable completed write/edit rows. Keep validation at

@@ -90,6 +90,7 @@ impl Drop for RunningBroker {
 fn start_broker(socket: PathBuf, allowlist: &str, allow_dynamic: bool) -> RunningBroker {
     let mut config = BrokerConfig::new(socket, allowlist.to_string(), allow_dynamic);
     config.keepalive_secs = 1;
+    config.use_daemon = false;
     let broker = Broker::bind(config).expect("broker should bind and arm with fake sudo");
     let stop = broker.stop_flag();
     let handle = std::thread::spawn(move || {
@@ -289,6 +290,7 @@ fn start_broker_with_decider(
 ) -> RunningBroker {
     let mut config = BrokerConfig::new(socket, allowlist.to_string(), true);
     config.keepalive_secs = 1;
+    config.use_daemon = false;
     config.session_id = "e2e-sess".to_string();
     let audit = AuditLog::to_file(audit_path);
     let user_store = UserStore::open(user_store_path).expect("user store should open");

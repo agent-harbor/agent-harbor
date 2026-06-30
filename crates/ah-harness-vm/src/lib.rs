@@ -504,9 +504,8 @@ impl VMInstance {
     /// # Errors
     /// Returns `VMError::StartFailed` if no matching QEMU process is found.
     async fn find_qemu_process(&self) -> Result<i32, VMError> {
-        let vm_path = std::fs::canonicalize(&self.vm_result_path)
-            .unwrap_or_else(|_| self.vm_result_path.clone());
-        let vm_path_str = vm_path.to_string_lossy();
+        let vm_result_paths = vm_result_path_candidates(&self.vm_result_path);
+        let vm_result_path_refs = vm_result_paths.iter().map(String::as_str).collect::<Vec<_>>();
         let output = Command::new("ps")
             .args(["-eo", "pid=,args="])
             .output()
@@ -520,19 +519,19 @@ impl VMInstance {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let pids = owned_qemu_pids_from_ps(&stdout, vm_path_str.as_ref(), self.config.ssh_port);
+        let pids =
+            owned_qemu_pids_from_ps_for_paths(&stdout, &vm_result_path_refs, self.config.ssh_port);
         if pids.is_empty() {
             return Err(VMError::StartFailed(format!(
-                "No QEMU process found for VM result '{}' and forwarded SSH port {} after daemonization",
-                vm_path.display(),
-                self.config.ssh_port
+                "No QEMU process found for VM result candidates {:?} and forwarded SSH port {} after daemonization",
+                vm_result_paths, self.config.ssh_port
             )));
         }
 
         if pids.len() > 1 {
             warn!(
                 vm = %self.config.name,
-                vm_result = %vm_path.display(),
+                vm_result_candidates = ?vm_result_paths,
                 ssh_port = self.config.ssh_port,
                 pids = ?pids,
                 "multiple matching QEMU processes found; using newest matching PID"
@@ -1108,17 +1107,20 @@ impl VMInstance {
     /// this VM's result path. It avoids flagging other concurrently running
     /// VMs as orphans.
     async fn has_orphan_qemu_processes(&self) -> bool {
-        let vm_path = std::fs::canonicalize(&self.vm_result_path)
-            .unwrap_or_else(|_| self.vm_result_path.clone());
-        let vm_path_str = vm_path.to_string_lossy();
+        let vm_result_paths = vm_result_path_candidates(&self.vm_result_path);
+        let vm_result_path_refs = vm_result_paths.iter().map(String::as_str).collect::<Vec<_>>();
 
         let output = Command::new("ps").args(["-eo", "pid,args"]).output().await;
 
         match output {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                !owned_qemu_pids_from_ps(&stdout, vm_path_str.as_ref(), self.config.ssh_port)
-                    .is_empty()
+                !owned_qemu_pids_from_ps_for_paths(
+                    &stdout,
+                    &vm_result_path_refs,
+                    self.config.ssh_port,
+                )
+                .is_empty()
             }
             _ => false,
         }
@@ -1177,16 +1179,47 @@ fn qemu_start_failed_due_to_hostfwd_port_conflict(message: &str) -> bool {
     message.contains("hostfwd=") && message.contains("Could not set up host forwarding rule")
 }
 
-fn owned_qemu_pids_from_ps(ps_output: &str, vm_result_path: &str, ssh_port: u16) -> Vec<i32> {
+fn owned_qemu_pids_from_ps_for_paths(
+    ps_output: &str,
+    vm_result_paths: &[&str],
+    ssh_port: u16,
+) -> Vec<i32> {
     ps_output
         .lines()
         .filter_map(|line| {
             let line = line.trim_start();
             let (pid, args) = line.split_once(char::is_whitespace)?;
             let pid = pid.parse::<i32>().ok()?;
-            qemu_args_match_vm(args, vm_result_path, ssh_port).then_some(pid)
+            vm_result_paths
+                .iter()
+                .any(|vm_result_path| qemu_args_match_vm(args, vm_result_path, ssh_port))
+                .then_some(pid)
         })
         .collect()
+}
+
+fn vm_result_path_candidates(vm_result_path: &Path) -> Vec<String> {
+    fn push_candidate(candidates: &mut Vec<String>, path: PathBuf) {
+        let candidate = path.to_string_lossy().to_string();
+        if !candidate.is_empty() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    push_candidate(&mut candidates, vm_result_path.to_path_buf());
+
+    if !vm_result_path.is_absolute() {
+        if let Ok(current_dir) = std::env::current_dir() {
+            push_candidate(&mut candidates, current_dir.join(vm_result_path));
+        }
+    }
+
+    if let Ok(canonical) = std::fs::canonicalize(vm_result_path) {
+        push_candidate(&mut candidates, canonical);
+    }
+
+    candidates
 }
 
 fn qemu_args_match_vm(args: &str, vm_result_path: &str, ssh_port: u16) -> bool {
@@ -1197,9 +1230,11 @@ fn qemu_args_match_vm(args: &str, vm_result_path: &str, ssh_port: u16) -> bool {
 
 fn qemu_args_match_host_forward(args: &str, ssh_port: u16) -> bool {
     let port = ssh_port.to_string();
-    args.split(',').any(|part| {
-        part.strip_prefix("hostfwd=tcp:")
-            .is_some_and(|rule| rule.ends_with("-:22") && rule.contains(&format!(":{port}-")))
+    args.split_whitespace().flat_map(|token| token.split(',')).any(|part| {
+        part.strip_prefix("hostfwd=tcp:").is_some_and(|rule| {
+            rule.ends_with("-:22")
+                && (rule.contains(&format!(":{port}-")) || rule.starts_with(&format!("{port}-")))
+        })
     })
 }
 
@@ -1310,7 +1345,7 @@ mod tests {
         ";
 
         assert_eq!(
-            owned_qemu_pids_from_ps(ps, "/nix/store/owned-vm", 41001),
+            owned_qemu_pids_from_ps_for_paths(ps, &["/nix/store/owned-vm"], 41001),
             vec![101]
         );
     }
@@ -1323,12 +1358,69 @@ mod tests {
         ";
 
         assert_eq!(
-            owned_qemu_pids_from_ps(ps, "/nix/store/owned-vm", 41002),
+            owned_qemu_pids_from_ps_for_paths(ps, &["/nix/store/owned-vm"], 41002),
             vec![202]
         );
         assert!(
-            owned_qemu_pids_from_ps(ps, "/nix/store/owned-vm", 41003).is_empty(),
+            owned_qemu_pids_from_ps_for_paths(ps, &["/nix/store/owned-vm"], 41003).is_empty(),
             "QEMU process ownership must include the forwarded SSH port"
+        );
+    }
+
+    #[test]
+    fn qemu_pid_selection_accepts_result_symlink_path() {
+        let ps = "\
+          101 /nix/store/qemu/bin/qemu-system-x86_64 -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-exec/disk.qcow2,if=virtio -netdev user,id=net0,hostfwd=tcp::41335-:22 -daemonize
+        ";
+
+        assert_eq!(
+            owned_qemu_pids_from_ps_for_paths(
+                ps,
+                &[
+                    "/nix/store/b363qdyqviw53ylv4aaf60qa1qb1sp8v-ubuntu-2404-vm",
+                    "/workspace/crates/ah-harness-vm/result-test-ubuntu-exec",
+                ],
+                41335,
+            ),
+            vec![101],
+            "QEMU launched by the Nix run-vm script may keep the result symlink path in argv"
+        );
+    }
+
+    #[test]
+    fn qemu_pid_selection_accepts_qemu_netdev_followed_by_device_arg() {
+        let ps = "\
+          101 /nix/store/qemu/bin/qemu-system-x86_64 -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-exec/disk.qcow2,if=virtio -netdev user,id=net0,hostfwd=tcp::41335-:22 -device virtio-net-pci,netdev=net0 -daemonize
+        ";
+
+        assert_eq!(
+            owned_qemu_pids_from_ps_for_paths(
+                ps,
+                &["/workspace/crates/ah-harness-vm/result-test-ubuntu-exec"],
+                41335,
+            ),
+            vec![101],
+            "the hostfwd rule must still match when the next QEMU argument follows it"
+        );
+    }
+
+    #[test]
+    fn qemu_pid_selection_accepts_absolute_candidate_for_relative_result_path() {
+        let ps = "\
+          101 /nix/store/qemu/bin/qemu-system-x86_64 -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-exec/disk.qcow2,if=virtio -netdev user,id=net0,hostfwd=tcp::41335-:22 -device virtio-net-pci,netdev=net0 -daemonize
+        ";
+
+        assert_eq!(
+            owned_qemu_pids_from_ps_for_paths(
+                ps,
+                &[
+                    "result-test-ubuntu-exec",
+                    "/workspace/crates/ah-harness-vm/result-test-ubuntu-exec",
+                ],
+                41335,
+            ),
+            vec![101],
+            "runtime process discovery needs the absolute symlink candidate when QEMU argv is absolute"
         );
     }
 }

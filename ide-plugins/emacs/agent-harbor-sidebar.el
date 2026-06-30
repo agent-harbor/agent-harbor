@@ -926,6 +926,16 @@ never visits."
   (when-let ((session-id (agent-harbor-sidebar--selected-session-id)))
     (list (cons session-id (or (gethash session-id agent-harbor-sidebar--session-events) nil)))))
 
+(defun agent-harbor-sidebar--selected-task-session-events ()
+  "Return all session event streams for the selected task."
+  (delq nil
+        (mapcar
+         (lambda (session)
+           (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+             (cons session-id
+                   (or (gethash session-id agent-harbor-sidebar--session-events) nil))))
+         (agent-harbor-sidebar--selected-sessions))))
+
 (defun agent-harbor-sidebar--channel-routing-indicator ()
   "Return the latest user presence route rendered for the focused task.
 
@@ -984,7 +994,10 @@ task header surfaces the live route."
   "Return modified files for the selected task.
 
 Unwrap sub_agent envelopes so a child session's file_edit / diff events
-still register as modified files under the parent task.
+still register as modified files under the parent task. Unlike the
+timeline card list, this scans every selected-task session rather than
+only the selected stream so the task summary does not drop files edited
+by implementation or supervisor fan-out sessions.
 
 We `copy-sequence' the diff-file list before splicing because `append'
 shares its last argument's tail with the result, and the subsequent
@@ -993,11 +1006,11 @@ Without the copy, those mutations would corrupt the cached value stored
 in `agent-harbor-sidebar--task-diff-files', shrinking it on every
 side-panel render."
   (let ((files nil))
-    (dolist (entry (agent-harbor-sidebar--timeline-session-events))
+    (dolist (entry (agent-harbor-sidebar--selected-task-session-events))
       (dolist (event (cdr entry))
         (let ((effective (agent-harbor-timeline-effective-event event)))
-          (when (equal (agent-harbor-timeline--event-type effective) "file_edit")
-            (when-let ((file (agent-harbor-timeline--text-field "file_path" effective)))
+          (when (member (agent-harbor-timeline--event-type effective) '("file_edit" "diff"))
+            (when-let ((file (agent-harbor-timeline--event-file-path effective)))
               (push file files))))))
     (when-let ((task-id (agent-harbor-sidebar--selected-task-id)))
       (let ((diff-files (gethash task-id agent-harbor-sidebar--task-diff-files)))

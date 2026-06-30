@@ -64,6 +64,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 // ===== Cross-platform fixtures =====
 
@@ -234,27 +235,70 @@ read_op() {
 
 // ===== Skip helpers — provider availability =====
 
+static PROVIDER_PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+
 fn skip_if_provider_unavailable(name: &str) -> bool {
     // Bench harness already auto-skips when a provider's prerequisites
     // aren't met; mirror the contract here so the test catalog doesn't
     // hard-fail in environments missing WinFsp / macFUSE / libfuse.
-    let probe = Command::new(ah_binary())
-        .args([
-            "agent",
-            "sandbox",
-            "--fs-snapshots",
-            canonical_provider(),
-            "--help",
-        ])
-        .output();
-    if probe.is_err() {
+    let probe = PROVIDER_PROBE.get_or_init(probe_provider_availability);
+    if let Err(reason) = probe {
+        ci_skip_tracker::record_skipped_test(name, reason);
         #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
         {
-            eprintln!("[skip {name}] ah binary not runnable");
+            eprintln!("[skip {name}] {reason}");
         }
         return true;
     }
     false
+}
+
+fn probe_provider_availability() -> Result<(), String> {
+    let workspace = fresh_workspace();
+    let probe = Command::new(ah_binary())
+        .arg("agent")
+        .arg("sandbox")
+        .arg("--fs-snapshots")
+        .arg(canonical_provider())
+        .arg("--")
+        .arg("bash")
+        .arg("-c")
+        .arg("echo AH_SANDBOX_PROVIDER_PROBE")
+        .current_dir(workspace.path())
+        .output()
+        .map_err(|err| format!("ah binary not runnable: {err}"))?;
+
+    if probe.status.success()
+        && String::from_utf8_lossy(&probe.stdout).contains("AH_SANDBOX_PROVIDER_PROBE")
+    {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&probe.stderr);
+    let stdout = String::from_utf8_lossy(&probe.stdout);
+    if provider_prerequisite_error(&stderr) || provider_prerequisite_error(&stdout) {
+        return Err(format!(
+            "{} provider unavailable for sandbox path-class tests: {}",
+            canonical_provider(),
+            stderr.trim()
+        ));
+    }
+
+    panic!(
+        "sandbox provider probe failed unexpectedly; status={:?}\nstdout:\n{}\n\nstderr:\n{}",
+        probe.status.code(),
+        stdout,
+        stderr
+    );
+}
+
+fn provider_prerequisite_error(output: &str) -> bool {
+    output.contains("AgentFS FUSE mode explicitly requested but failed")
+        || output.contains("AgentFS control file not found")
+        || output.contains("Failed to prepare writable workspace with any provider")
+        || output.contains("macFUSE is installed")
+        || output.contains("libfuse is available")
+        || output.contains("WinFSP is installed")
 }
 
 // ===== One test per spec §5.2 class =====

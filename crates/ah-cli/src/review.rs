@@ -599,8 +599,15 @@ impl ReviewInvocation {
         }
 
         if self.common.dry_run {
+            let per_reviewer_accounts = resolve_per_reviewer_accounts(
+                &self.common,
+                self.mode,
+                &reviewers,
+                chrono::Utc::now(),
+            )
+            .await?;
             println!("\n--- Dry Run ---");
-            for run in &reviewer_runs {
+            for (reviewer_index, run) in reviewer_runs.iter().enumerate() {
                 let dry_run_working_copy = if execution.uses_prepared_workspaces() {
                     WorkingCopyMode::InPlace
                 } else {
@@ -619,11 +626,13 @@ impl ReviewInvocation {
                         execution.working_copy.as_str()
                     );
                 }
-                let args = build_launcher_args(
+                let args = build_launcher_args_with_account(
                     &self.common,
                     &run.prompt_file,
                     dry_run_repo_root,
                     dry_run_working_copy,
+                    &[],
+                    per_reviewer_accounts[reviewer_index].as_deref(),
                 )?;
                 println!("{}: {}", run.reviewer, format_command_for_display(&args));
                 println!("  prompt: {}", run.prompt_file.display());
@@ -1032,7 +1041,8 @@ impl ReviewInvocation {
         // vector of `None` so each per-reviewer launcher resolves its
         // own account via the existing M9 single-account path.
         let per_reviewer_accounts =
-            resolve_per_reviewer_accounts(&self.common, reviewers, chrono::Utc::now()).await?;
+            resolve_per_reviewer_accounts(&self.common, self.mode, reviewers, chrono::Utc::now())
+                .await?;
         for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
             let workspace =
                 prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
@@ -2353,6 +2363,7 @@ fn build_launcher_args(
 /// without making the registry a hard dependency of every review run.
 async fn resolve_per_reviewer_accounts(
     common: &ReviewCommonArgs,
+    mode: ReviewSubjectKind,
     reviewers: &[String],
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Vec<Option<String>>> {
@@ -2374,6 +2385,14 @@ async fn resolve_per_reviewer_accounts(
     };
     if let Some(strategy_override) = common.accounts_strategy {
         credentials_config.selection_strategy = strategy_override;
+    } else if matches!(mode, ReviewSubjectKind::Codebase)
+        && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
+    {
+        // Codebase review fans out over many independent reviewer slots by
+        // default. Preserve explicit config choices such as RoundRobin or
+        // HighestLimit, but turn the omitted/default strategy into Auto so
+        // large campaigns do not pile every reviewer onto one account.
+        credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
     }
 
     // Rule 3a: only Auto triggers the multi-slot fan-out path. Other

@@ -471,6 +471,13 @@ async fn cleanup_stale(pid_file: &Path, control_sock: &Path) {
 async fn terminate_unreachable_daemon(pid: u32) {
     #[cfg(unix)]
     {
+        if pid == std::process::id() {
+            warn!(
+                pid,
+                "refusing to signal current process while cleaning up unreachable daemon PID file"
+            );
+            return;
+        }
         // The PID came from Agent Harbor's owner-only PID file. If that
         // process cannot be reached through its advertised control socket, it
         // is no longer manageable by clients; terminate it before respawning so

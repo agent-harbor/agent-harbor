@@ -48,6 +48,8 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
     "test(integration_test_agent_start_with_screenshots)",
     "test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)",
+    "test(/server::in_vm_local_services::tests::/)",
+    "binary(run_elevated)",
     "package(ah-agents)",
     "test(/terminal_executor::tests::/)",
     "test(/terminal_interceptor::tests::/)",
@@ -311,6 +313,17 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
             "package(ah-cli)",
             "test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)",
         ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-cli/src/server/in_vm_local_services.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "test(/server::in_vm_local_services::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-fs-snapshots-daemon/tests/run_elevated.rs",
+        filter_fragments: &["binary(run_elevated)"],
     },
     CoveredPtySource {
         // `repo_init_dry_run_uses_ah_lib_prompt_fragments` drives the `ah` TUI

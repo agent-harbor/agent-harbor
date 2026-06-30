@@ -1034,7 +1034,7 @@ fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
 
     assert_eq!(
         output.status.code(),
-        Some(1),
+        Some(124),
         "silent Electron should return a typed error; log={} elapsed={elapsed:?}",
         env.log_path.display()
     );
@@ -1045,13 +1045,13 @@ fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
     );
     let envelope = env.parse_json_stdout(&output);
     assert_eq!(envelope["status"], "error");
-    assert_eq!(envelope["error"]["code"], "INTERNAL");
+    assert_eq!(envelope["error"]["code"], "TIMEOUT");
     assert!(
         envelope["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("Timeout waiting for Electron RPC server to be ready"),
-        "timeout should identify Electron readiness: {envelope}"
+            .contains("browser script exceeded 5s timeout"),
+        "timeout should identify the browser script deadline: {envelope}"
     );
 }
 

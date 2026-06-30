@@ -385,7 +385,10 @@ async fn ensure_local_daemon_rest_base_url(
     let base_url = local_daemon_rest_base_url_from_pid_file(&pid_file_path)?;
     match probe_local_daemon_sessions_ready(&base_url, auth).await {
         Ok(()) => Ok(base_url),
-        Err(first_error) if mode.restart_unhealthy() => {
+        Err(first_error)
+            if mode.restart_unhealthy()
+                || local_daemon_session_probe_failure_is_restartable(&first_error) =>
+        {
             warn!(
                 error = %first_error,
                 pid_file = %pid_file_path.display(),
@@ -446,6 +449,11 @@ async fn probe_local_daemon_sessions_ready(base_url: &str, auth: &AuthConfig) ->
 
     let body = response.text().await.unwrap_or_default();
     bail!("local daemon session readiness probe failed with HTTP {status}: {body}");
+}
+
+fn local_daemon_session_probe_failure_is_restartable(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    message.contains("no such table: sessions")
 }
 
 async fn restart_local_daemon_from_pid_file(pid_file_path: &Path) -> Result<()> {
@@ -708,6 +716,16 @@ mod tests {
             msg.contains("HTTP 500"),
             "probe failure should include the server status: {msg}"
         );
+    }
+
+    #[test]
+    fn session_probe_schema_bootstrap_failure_is_restartable() {
+        let err = anyhow::anyhow!(
+            "local daemon session readiness probe failed with HTTP 500 Internal Server Error: \
+             {{\"detail\":\"Database error: no such table: sessions\"}}"
+        );
+
+        assert!(local_daemon_session_probe_failure_is_restartable(&err));
     }
 
     #[test]

@@ -561,8 +561,7 @@ ah_project_mark_git_source_safe() {
       continue
     fi
     if ! git config --global --add safe.directory "$candidate" >/dev/null 2>&1; then
-      ah_project_fail "could not mark git source '$candidate' as a safe.directory"
-      return 1
+      echo "WARN: could not mark git source '$candidate' as a safe.directory" >&2
     fi
   done
 }

@@ -37,6 +37,8 @@ use ssz::Decode;
 
 use crate::{RunAsIdentity, SudoInvocation};
 
+const RUN_ELEVATED_ARG0_ENV: &str = "AH_RUN_ELEVATED_ARG0";
+
 /// Which privileged-execution backend runs an approved command. Both reuse the
 /// identical FD-forwarding path so the terminal illusion is the same.
 pub enum Backend {
@@ -138,17 +140,20 @@ fn run_via_daemon(
     // status relay. Created in a fresh temp path; removed on drop.
     let exit_listener = ExitStatusListener::bind()?;
 
-    let argv: Vec<Vec<u8>> = std::iter::once(inv.program.to_string_lossy().into_owned())
-        .chain(inv.argv.iter().skip(1).cloned())
-        .map(|s| s.into_bytes())
+    let mut request_env: Vec<(Vec<u8>, Vec<u8>)> = env
+        .iter()
+        .map(|(k, v)| (k.clone().into_bytes(), v.clone().into_bytes()))
         .collect();
+    if let Some(arg0) = inv.argv.first() {
+        request_env.push((
+            RUN_ELEVATED_ARG0_ENV.as_bytes().to_vec(),
+            arg0.clone().into_bytes(),
+        ));
+    }
 
     let request = RunElevatedRequest {
-        argv,
-        env: env
-            .iter()
-            .map(|(k, v)| (k.clone().into_bytes(), v.clone().into_bytes()))
-            .collect(),
+        argv: daemon_argv(inv),
+        env: request_env,
         workdir: cwd.as_bytes().to_vec(),
         run_as_uid: uid,
         run_as_gid: gid,
@@ -169,6 +174,13 @@ fn run_via_daemon(
     // socket closes). The daemon returns immediately after spawn, so the exit
     // status arrives asynchronously over the session socket.
     Ok(exit_listener.wait_for_exit_status())
+}
+
+fn daemon_argv(inv: &SudoInvocation) -> Vec<Vec<u8>> {
+    let mut argv = Vec::with_capacity(inv.argv.len().max(1));
+    argv.push(inv.program.to_string_lossy().into_owned());
+    argv.extend(inv.argv.iter().skip(1).cloned());
+    argv.into_iter().map(|s| s.into_bytes()).collect()
 }
 
 /// Map a [`RunAsIdentity`] to the (uid, gid) the daemon should run as. `Root`
@@ -346,5 +358,30 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
         assert!(a.iter().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn daemon_argv_uses_canonical_program_and_preserves_args() {
+        let inv = SudoInvocation {
+            front_end: crate::ElevationKind::Sudo,
+            program: PathBuf::from("/nix/store/coreutils/bin/echo"),
+            argv: vec!["echo".to_string(), "daemon-hello".to_string()],
+            run_as: RunAsIdentity::Root,
+            cwd: PathBuf::from("/tmp"),
+            peer: crate::PeerIdentity {
+                uid: Some(1000),
+                gid: Some(1000),
+                sid: None,
+            },
+        };
+
+        let argv = daemon_argv(&inv);
+        assert_eq!(
+            argv,
+            vec![
+                b"/nix/store/coreutils/bin/echo".to_vec(),
+                b"daemon-hello".to_vec()
+            ]
+        );
     }
 }

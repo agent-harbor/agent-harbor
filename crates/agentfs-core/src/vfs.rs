@@ -4371,6 +4371,85 @@ impl FsCore {
         out.push(node_id);
     }
 
+    fn collect_subtree_paths_post_order(
+        nodes: &HashMap<NodeId, Node>,
+        node_id: NodeId,
+        path: &Path,
+        out: &mut Vec<(NodeId, PathBuf)>,
+    ) {
+        if let Some(node) = nodes.get(&node_id) {
+            if let NodeKind::Directory { children } = &node.kind {
+                let mut child_entries: Vec<(&String, &NodeId)> = children.iter().collect();
+                child_entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+                for (name, child_id) in child_entries {
+                    let child_path = if path == Path::new("/") {
+                        PathBuf::from("/").join(name)
+                    } else {
+                        path.join(name)
+                    };
+                    Self::collect_subtree_paths_post_order(nodes, *child_id, &child_path, out);
+                }
+            }
+        }
+        out.push((node_id, path.to_path_buf()));
+    }
+
+    fn remove_exclusive_interpose_backstore_paths(&self, paths: Vec<PathBuf>) {
+        if !self.config.interpose.enabled {
+            return;
+        }
+        let Some(backstore) = &self.backstore else {
+            return;
+        };
+        let backstore_root = backstore.root_path();
+        if backstore_root.as_os_str().is_empty() {
+            return;
+        }
+
+        for vfs_path in paths {
+            if vfs_path == Path::new("/") {
+                continue;
+            }
+            let rel = vfs_path.strip_prefix("/").unwrap_or(&vfs_path);
+            let upper_path = backstore_root.join(rel);
+            match fs::symlink_metadata(&upper_path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    if let Err(error) = fs::remove_dir(&upper_path) {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            debug!(
+                                path = %vfs_path.display(),
+                                upper_path = %upper_path.display(),
+                                %error,
+                                "failed to remove exclusive interpose backstore directory during branch drop"
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if let Err(error) = fs::remove_file(&upper_path) {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            debug!(
+                                path = %vfs_path.display(),
+                                upper_path = %upper_path.display(),
+                                %error,
+                                "failed to remove exclusive interpose backstore file during branch drop"
+                            );
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    debug!(
+                        path = %vfs_path.display(),
+                        upper_path = %upper_path.display(),
+                        %error,
+                        "failed to stat exclusive interpose backstore entry during branch drop"
+                    );
+                }
+            }
+        }
+    }
+
     /// Take (evict) the cached `MetadataOnlyFd` for a node, if any.
     ///
     /// Used by `agentfs-daemon::evict_session_resources` (Milestone 2
@@ -4428,13 +4507,23 @@ impl FsCore {
             }
         };
 
-        // Collect the branch's full node tree (post-order so the hook
-        // sees children before their parent).
-        let mut branch_nodes: Vec<NodeId> = Vec::new();
+        // Collect the branch's full node tree (post-order so the hook sees
+        // children before their parent).  Keep VFS paths as well: HostFs
+        // interpose backstores are path-keyed, so close-session has to remove
+        // branch-exclusive upper entries from disk or a later sandbox bind
+        // mount can see stale files before the shim has a chance to hide them.
+        let mut branch_node_paths: Vec<(NodeId, PathBuf)> = Vec::new();
         {
             let nodes = self.nodes.lock().unwrap();
-            Self::collect_subtree_post_order(&nodes, branch_root_id, &mut branch_nodes);
+            Self::collect_subtree_paths_post_order(
+                &nodes,
+                branch_root_id,
+                Path::new("/"),
+                &mut branch_node_paths,
+            );
         }
+        let branch_nodes: Vec<NodeId> =
+            branch_node_paths.iter().map(|(node_id, _)| *node_id).collect();
 
         // Run the per-node hook on each (Stage A: no-op; M2: cached-fd
         // eviction).
@@ -4472,16 +4561,35 @@ impl FsCore {
             snapshots.values().map(|s| s.root_id).collect()
         };
 
-        let shared_nodes: HashSet<NodeId> = {
+        let (shared_nodes, retained_paths): (HashSet<NodeId>, HashSet<PathBuf>) = {
             let nodes = self.nodes.lock().unwrap();
             let mut shared: HashSet<NodeId> = HashSet::new();
+            let mut retained_paths: HashSet<PathBuf> = HashSet::new();
             for root_id in other_branch_roots.iter().chain(snapshot_roots.iter()) {
-                let mut collected: Vec<NodeId> = Vec::new();
-                Self::collect_subtree_post_order(&nodes, *root_id, &mut collected);
-                shared.extend(collected);
+                let mut collected: Vec<(NodeId, PathBuf)> = Vec::new();
+                Self::collect_subtree_paths_post_order(
+                    &nodes,
+                    *root_id,
+                    Path::new("/"),
+                    &mut collected,
+                );
+                for (node_id, path) in collected {
+                    shared.insert(node_id);
+                    retained_paths.insert(path);
+                }
             }
-            shared
+            (shared, retained_paths)
         };
+
+        let exclusive_interpose_paths: Vec<PathBuf> = branch_node_paths
+            .iter()
+            .filter(|(node_id, path)| {
+                path != Path::new("/")
+                    && !shared_nodes.contains(node_id)
+                    && !retained_paths.contains(path)
+            })
+            .map(|(_, path)| path.clone())
+            .collect();
 
         // Force-unbind processes from this branch.  The bench-nim
         // workload routinely keeps a shell process alive across
@@ -4504,6 +4612,8 @@ impl FsCore {
                 }
             }
         }
+
+        self.remove_exclusive_interpose_backstore_paths(exclusive_interpose_paths);
 
         // Finally remove the branch entry.
         self.branches.lock().unwrap().remove(&branch_id);

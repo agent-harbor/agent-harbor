@@ -222,6 +222,10 @@ endpoints:
     scenarios: [complete-rest-sc32-running-agent-input-model-permissions]
   - endpoint: POST /api/v1/sessions/{id}/permissions/{req_id}
     scenarios: [complete-rest-sc32-running-agent-input-model-permissions]
+  - endpoint: GET /api/v1/sessions/{id}/sudo-approvals
+    scenarios: [complete-rest-m16-task-details-full-surface]
+  - endpoint: POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision
+    scenarios: [complete-rest-m16-task-details-full-surface]
   - endpoint: GET /api/v1/sessions/{id}/logs
     scenarios: [complete-rest-m5-conversation-export-downloads]
   - endpoint: GET /api/v1/sessions/{id}/events

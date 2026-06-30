@@ -669,14 +669,10 @@ local function async_get(url, on_success)
   end, { timeout_ms = 5000 })
 end
 
-local function store_diff_files(id, diff)
-  if type(diff) ~= "table" then
-    state.task_diff_status[id] = { ok = false, error = "daemon diff response was not an object" }
-    state.diff_loaded[id] = true
-    return
-  end
+local function diff_files_from_response(diff)
   local files = {}
-  for _, file in ipairs(get(diff, "untracked_files") or {}) do
+  local untracked = get(diff, "untrackedFiles") or get(diff, "untracked_files") or {}
+  for _, file in ipairs(untracked) do
     files[file] = true
   end
   for line in tostring(get(diff, "stat") or ""):gmatch("[^\n]+") do
@@ -690,7 +686,16 @@ local function store_diff_files(id, diff)
     table.insert(out, file)
   end
   table.sort(out)
-  state.task_diff_files[id] = out
+  return out
+end
+
+local function store_diff_files(id, diff)
+  if type(diff) ~= "table" then
+    state.task_diff_status[id] = { ok = false, error = "daemon diff response was not an object" }
+    state.diff_loaded[id] = true
+    return
+  end
+  state.task_diff_files[id] = diff_files_from_response(diff)
   state.task_diff_status[id] = { ok = true, error = nil }
   state.diff_loaded[id] = true
 end
@@ -955,8 +960,9 @@ end
 
 local function modified_files()
   local files = {}
-  for _, entry in ipairs(timeline_session_events()) do
-    for _, event in ipairs(entry.events or {}) do
+  for _, session in ipairs(selected_sessions()) do
+    local sid = session_id(session)
+    for _, event in ipairs(sid and state.session_events[sid] or {}) do
       -- Unwrap sub_agent envelopes so a child session's file_edit / diff
       -- events still register as modified files under the parent task.
       local effective = timeline.effective_event(event)
@@ -1751,6 +1757,10 @@ function M.side_panel_state()
       modifiedFiles = diff_files,
     },
   }
+end
+
+function M._test_diff_files_from_response(diff)
+  return diff_files_from_response(diff)
 end
 
 return M

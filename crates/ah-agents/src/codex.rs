@@ -917,15 +917,6 @@ impl AgentExecutor for CodexAgent {
             cmd.env("OPENAI_BASE_URL", api_server);
             cmd.env("CODEX_API_BASE", api_server);
 
-            // Codex 0.118 honored `OPENAI_BASE_URL` (with a deprecation
-            // warning); codex 0.125+ removed that env var entirely and only
-            // reads `openai_base_url` from config.toml. Pass it as a CLI
-            // override so we work across both versions without depending on
-            // a writable session config file. The value is parsed as TOML —
-            // `=value` works for plain strings without spaces.
-            cmd.arg("-c");
-            cmd.arg(format!("openai_base_url=\"{}\"", api_server));
-
             // Routing through a custom API server (e.g. test mock or proxy)
             // requires Codex to use ApiKey auth, not ChatGPT OAuth — the
             // ChatGPT auth path uses fixed endpoints and ignores the base
@@ -1633,11 +1624,9 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        let config_flag_idx =
-            args.iter().position(|arg| arg == "-c").expect("-c should be present");
-        assert_eq!(
-            args[config_flag_idx + 1],
-            "openai_base_url=\"http://127.0.0.1:52795/v1\""
+        assert!(
+            args.iter().any(|arg| arg == "openai_base_url=\"http://127.0.0.1:52795/v1\""),
+            "Codex launch should pass the OpenAI base URL config override: {args:?}"
         );
 
         let env_map: std::collections::HashMap<String, String> = cmd
@@ -1912,11 +1901,9 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        let config_flag_idx =
-            args.iter().position(|arg| arg == "-c").expect("-c should be present");
-        assert_eq!(
-            args[config_flag_idx + 1],
-            "openai_base_url=\"http://127.0.0.1:53800/v1\""
+        assert!(
+            args.iter().any(|arg| arg == "openai_base_url=\"http://127.0.0.1:53800/v1\""),
+            "Codex launch should translate inherited OPENAI_BASE_URL into a config override: {args:?}"
         );
     }
 

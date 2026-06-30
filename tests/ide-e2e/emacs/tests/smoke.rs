@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::ScenarioHarness;
@@ -147,6 +147,76 @@ async fn test_emacs_rest_client_round_trip() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn emacs_modified_files_include_all_selected_task_sessions() -> Result<()> {
+    let value = run_standalone_emacs_json(
+        "emacs-modified-files-all-sessions",
+        r#"
+(progn
+  (require 'json)
+  (require 'agent-harbor-sidebar)
+  (setq agent-harbor-sidebar--tasks
+        '(((id . "task-1") (status . "completed") (prompt . "Presence route switch"))))
+  (setq agent-harbor-sidebar--selected-task-id "task-1")
+  (setq agent-harbor-sidebar--selected-stream-session-id "supervisor")
+  (setq agent-harbor-sidebar--task-sessions (make-hash-table :test 'equal))
+  (setq agent-harbor-sidebar--session-events (make-hash-table :test 'equal))
+  (setq agent-harbor-sidebar--task-diff-files (make-hash-table :test 'equal))
+  (puthash "task-1"
+           '(((id . "manager") (status . "completed"))
+             ((id . "implementation") (status . "completed"))
+             ((id . "supervisor") (status . "completed")))
+           agent-harbor-sidebar--task-sessions)
+  (puthash "implementation"
+           '(((type . "file_edit")
+              (timestamp . 1)
+              (file_path . ".ah/notifications/route.txt")))
+           agent-harbor-sidebar--session-events)
+  (puthash "supervisor"
+           '(((type . "file_edit")
+              (timestamp . 2)
+              (file_path . ".status.org")))
+           agent-harbor-sidebar--session-events)
+  (puthash "manager"
+           '(((type . "diff")
+              (timestamp . 3)
+              (path . "review/notes.txt")))
+           agent-harbor-sidebar--session-events)
+  (let ((payload `((selectedSessionId . ,(agent-harbor-sidebar--selected-session-id))
+                   (modifiedFiles . ,(vconcat (agent-harbor-sidebar--modified-files))))))
+    (princ "AH_JSON_BEGIN\n")
+    (princ (json-encode payload))
+    (princ "\nAH_JSON_END\n")))
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("supervisor"),
+        "test fixture should keep supervisor as the selected stream: {value}"
+    );
+    assert!(
+        value["modifiedFiles"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file == ".ah/notifications/route.txt")),
+        "modified files should include implementation-session edits: {value}"
+    );
+    assert!(
+        value["modifiedFiles"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file == ".status.org")),
+        "modified files should still include selected-stream edits: {value}"
+    );
+    assert!(
+        value["modifiedFiles"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file == "review/notes.txt")),
+        "modified files should include diff event paths: {value}"
+    );
+    Ok(())
+}
+
 async fn run_emacs_json(harness: &ScenarioHarness, expression: &str) -> Result<Value> {
     let repo = repo_root()?;
     let emacs_dir = repo.join("ide-plugins").join("emacs");
@@ -182,6 +252,92 @@ async fn run_emacs_json(harness: &ScenarioHarness, expression: &str) -> Result<V
     extract_marked_json(&stdout).with_context(|| {
         format!("extracting marked JSON from Emacs stdout\nstdout:\n{stdout}\nstderr:\n{stderr}")
     })
+}
+
+async fn run_standalone_emacs_json(script_stem: &str, expression: &str) -> Result<Value> {
+    let repo = repo_root()?;
+    let emacs_dir = repo.join("ide-plugins").join("emacs");
+    let tmp_root = repo.join(".tmp").join("codex-tmp");
+    std::fs::create_dir_all(&tmp_root)
+        .with_context(|| format!("creating {}", tmp_root.display()))?;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let run_dir = tmp_root.join(format!("{script_stem}-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
+
+    let log = run_dir.join(format!("{script_stem}.log"));
+    let stdout_path = run_dir.join(format!("{script_stem}.stdout"));
+    let stderr_path = run_dir.join(format!("{script_stem}.stderr"));
+    let stdout_file = std::fs::File::create(&stdout_path)
+        .with_context(|| format!("creating {}", stdout_path.display()))?;
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .with_context(|| format!("creating {}", stderr_path.display()))?;
+
+    let mut command = Command::new("emacs");
+    command
+        .kill_on_drop(true)
+        .arg("--quick")
+        .arg("--batch")
+        .arg("-L")
+        .arg(&emacs_dir)
+        .arg("--eval")
+        .arg(expression)
+        .env("TMPDIR", &run_dir)
+        .env_remove("AH_DAEMON_URL")
+        .env_remove("AH_WEBUI_PID_FILE")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+
+    let mut child = command.spawn().context("spawning standalone Emacs harness")?;
+    let status = match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+        Ok(result) => result.context("running standalone Emacs harness")?,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            write_emacs_log(&log, expression, "timed out after 60s", &stdout, &stderr)?;
+            return Err(error).context(format!(
+                "standalone Emacs harness timed out after 60s; log: {} ({} bytes)",
+                log.display(),
+                std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0)
+            ));
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    write_emacs_log(&log, expression, &status.to_string(), &stdout, &stderr)?;
+
+    if !status.success() {
+        bail!(
+            "Emacs exited with status {}; log: {} ({} bytes)",
+            status,
+            log.display(),
+            std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0)
+        );
+    }
+    extract_marked_json(&stdout).with_context(|| {
+        format!(
+            "extracting marked JSON from Emacs stdout; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0)
+        )
+    })
+}
+
+fn write_emacs_log(
+    log: &Path,
+    expression: &str,
+    status: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<()> {
+    std::fs::write(
+        log,
+        format!(
+            "status: {status}\nexpression:\n{expression}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        ),
+    )
+    .with_context(|| format!("writing Emacs log {}", log.display()))
 }
 
 fn extract_marked_json(stdout: &str) -> Result<Value> {

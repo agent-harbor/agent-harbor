@@ -796,8 +796,20 @@ fn stateless_or_out_of_scope_reason(component: &str, _source: &str) -> Option<&'
         "ah-m5-failover-check" => {
             "Durable-HA M5 failover system-test harness; built only so the `nixos_test_sharded_two_replicas_failover` VM test can drive the real M5 stores. It is exposed as a top-level Nix package for that test machine and is never bundled into any nFPM/Homebrew/Electron/Windows/Portable/Docker runtime payload"
         }
+        "ah-m8-faults-check" => {
+            "Durable-HA M8 fault-injection gate harness; built only so NixOS VM tests can drive real M8 stores and deterministic failures. It is exposed as a top-level Nix package for test machines and is not a shipped runtime payload"
+        }
+        "ah-m0-hosted-cell-check" => {
+            "Hosted-cell M0 multi-node system-test harness; built only so NixOS VM tests can drive hosted-cell boot and failover smoke flows. It is exposed as a top-level Nix package for test machines and is not a shipped runtime payload"
+        }
+        "ah-m16-redteam-check" => {
+            "Hosted-cell M16 red-team release-gate harness; built only so NixOS VM tests can run adversarial hosted-cell checks. It is exposed as a top-level Nix package for test machines and is not a shipped runtime payload"
+        }
         "writetext" => {
             "Nix text-file builder helper; generated service config is not an executable payload"
+        }
+        "formats.toml" => {
+            "Nix module TOML formatter helper; generated service config is covered by the owning service component"
         }
         "cacert" => {
             "third-party certificate authority bundle is data-only container support, not an Agent Harbor process or hook"
@@ -852,10 +864,12 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`ah_sandbox_interpose_shim.dll`",
             aliases: &["`ah_sandbox_interpose_shim.dll`"],
         },
-        "sandbox-tools" => ComponentRequirement {
-            canonical: "macOS/Linux interpose shims and sandbox tools",
-            aliases: &["sandbox tools"],
-        },
+        "sandbox-tools" | "agentfs-interpose-shim" | "libagentfs_interpose_shim.so" => {
+            ComponentRequirement {
+                canonical: "macOS/Linux interpose shims and sandbox tools",
+                aliases: &["interpose shims", "sandbox tools"],
+            }
+        }
         "ah-fs-snapshots-daemon"
         | "ah-fs-snapshot-daemon-binary"
         | "ah-fs-snapshots-daemon-musl" => ComponentRequirement {
@@ -923,12 +937,19 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`ah-followerd` and fleet follower payloads",
             aliases: &["`ah-followerd`", "fleet follower"],
         },
-        "ah-rest-server" | "ah-admin-api" | "ah-admin-api-binary" | "ah-access-pointd" => {
-            ComponentRequirement {
-                canonical: "`ah-rest-server`, `ah-admin-api`, `ah-access-pointd`",
-                aliases: &["`ah-rest-server`", "`ah-admin-api`", "`ah-access-pointd`"],
-            }
-        }
+        "ah-rest-server"
+        | "ah-admin-api"
+        | "ah-admin-api-binary"
+        | "ah-access-pointd"
+        | "ah-billing" => ComponentRequirement {
+            canonical: "`ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`",
+            aliases: &[
+                "`ah-rest-server`",
+                "`ah-admin-api`",
+                "`ah-access-pointd`",
+                "`ah-billing`",
+            ],
+        },
         _ => return None,
     };
 

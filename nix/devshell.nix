@@ -74,7 +74,8 @@
       # Common packages for all systems
       commonPackages =
         computerUseRuntimes
-        ++ aiCodingAgents
+        ++ reviewCodingAgents
+        ++ (pkgs.lib.subtractLists reviewCodingAgents aiCodingAgents)
         ++ versionControlSystems
         ++ markdownTools
         ++ formattingTools

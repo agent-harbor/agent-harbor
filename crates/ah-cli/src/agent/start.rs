@@ -6327,7 +6327,7 @@ impl AgentStartArgs {
     /// When set to `"auto"`, the method tries available backends in order of
     /// preference for the current platform:
     /// - macOS: Lima
-    /// - Linux: (QEMU -- not yet implemented)
+    /// - Linux: QEMU/KVM for Linux guests
     /// - Windows: (Hyper-V -- not yet implemented)
     ///
     /// When a specific backend is named (`"lima"`, `"qemu"`, etc.), only that
@@ -12190,19 +12190,53 @@ AH_AGENT_NIX_DEVELOP = "always"
 
         #[cfg(not(target_os = "macos"))]
         {
-            match result {
-                Err(e) => {
-                    let msg = e.to_string();
-                    assert!(
-                        msg.contains("no VM orchestrator available"),
-                        "unexpected error: {msg}"
-                    );
+            #[cfg(target_os = "linux")]
+            {
+                match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+                    Ok(qemu) if qemu.is_available() => match result {
+                        Ok(orch) => assert_eq!(
+                            orch.id(),
+                            "qemu",
+                            "auto + linux guest on Linux should select QEMU/KVM; got id={}",
+                            orch.id()
+                        ),
+                        Err(e) => panic!(
+                            "auto + linux guest on Linux must succeed when QEMU/KVM is available: {e}"
+                        ),
+                    },
+                    _ => match result {
+                        Err(e) => {
+                            let msg = e.to_string();
+                            assert!(
+                                msg.contains("no VM orchestrator available"),
+                                "unexpected error: {msg}"
+                            );
+                        }
+                        Ok(orch) => panic!(
+                            "auto must fail on Linux when QEMU/KVM is unavailable; \
+                             got orchestrator id={}",
+                            orch.id()
+                        ),
+                    },
                 }
-                Ok(orch) => panic!(
-                    "auto must fail off-macOS where no backend is wired in; \
-                     got orchestrator id={}",
-                    orch.id()
-                ),
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                match result {
+                    Err(e) => {
+                        let msg = e.to_string();
+                        assert!(
+                            msg.contains("no VM orchestrator available"),
+                            "unexpected error: {msg}"
+                        );
+                    }
+                    Ok(orch) => panic!(
+                        "auto must fail on this platform where no backend is wired in; \
+                         got orchestrator id={}",
+                        orch.id()
+                    ),
+                }
             }
         }
     }
