@@ -207,6 +207,15 @@ pub async fn spawn_and_initialize(
     let mut cmd = Command::new(&command.binary);
     cmd.args(&command.args)
         .envs(config.env_vars.iter().cloned())
+        // The command-trace passthrough skip-guard (`AH_CMDTRACE_SKIP_REWRITE`)
+        // may be set on THIS wrapper process (`ah tui acp-client`) so the shim
+        // does not rewrite/consume the one-shot passthrough on OUR launch of the
+        // agent. It must NOT be inherited by the agent itself: the agent's own
+        // launched commands DO need to be rewritten (so they forward to the
+        // remote command-exec service over SSH-Remote-Sessions). Strip it here so
+        // the agent process starts with passthrough still armed.
+        // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        .env_remove("AH_CMDTRACE_SKIP_REWRITE")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())

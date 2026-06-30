@@ -3936,8 +3936,30 @@ impl AgentStartArgs {
                 } else {
                     "LD_PRELOAD"
                 };
-                let merged = prepend_path_var(preload_var, &shim_path);
+                // Merge against the value already pending on the agent config
+                // (NOT `ah`'s process env): for a remote session
+                // `remote_agent_env` has set `LD_PRELOAD=<agentfs-interpose-shim>`
+                // on the config, and the agent must carry BOTH the FS-interpose
+                // and command-trace shims. Seeding from the process env (empty)
+                // would overwrite the FS shim and the agent's file edits would
+                // leak to the local disk.
+                let merged = prepend_path_var_in_config(&config, preload_var, &shim_path);
                 config = config.env(preload_var, merged);
+
+                // ACP launch (`--agent acp` / `--acp-agent-cmd`) execs an
+                // intermediate `ah tui acp-client` that SPAWNS the real agent.
+                // That wrapper would otherwise consume the one-shot passthrough
+                // rewrite on ITS launch of the agent (wrapping the agent itself
+                // in `ah agent record --passthrough` and clearing the flag), so
+                // the agent's OWN launched commands would never be rewritten and
+                // would not forward to the remote command-exec service. Arm the
+                // skip-guard on the wrapper so it does not rewrite/consume its
+                // agent launch; `spawn_and_initialize` strips the guard from the
+                // agent's env so the agent's command children ARE rewritten.
+                // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+                if self.acp_agent_cmd.is_some() {
+                    config = config.env("AH_CMDTRACE_SKIP_REWRITE", "1");
+                }
             } else {
                 tracing::warn!(
                     "AH_CMDTRACE_SESSION_SOCKET set but command-trace shim not found; \
@@ -8038,7 +8060,11 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
 
     if let Some(shim_path) = raw_connect_redirect_shim_path() {
         let preload_var = native_preload_var();
-        config = config.env(preload_var, prepend_path_var(preload_var, &shim_path));
+        // Merge against the config's pending preload value (not `ah`'s process
+        // env) so a remote session's FS-interpose shim and the command-trace
+        // shim are preserved alongside the request-capture redirect shim.
+        let merged = prepend_path_var_in_config(&config, preload_var, &shim_path);
+        config = config.env(preload_var, merged);
     } else {
         tracing::warn!(
             "AH_CMDTRACE_CONNECT_REDIRECTS set but command-trace shim not found; \
@@ -8051,8 +8077,41 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
 
 /// Merge a shim path into an existing preload variable, avoiding duplicates.
 fn prepend_path_var(var: &str, shim_path: &Path) -> String {
+    merge_path_var(var, shim_path, &std::env::var(var).unwrap_or_default())
+}
+
+/// Merge a shim path into the value of `var` **already pending on the agent
+/// config** rather than `ah`'s own process env.
+///
+/// This is the remote-session-correct merge: a remote `ah ssh` / `ah task
+/// --remote` launch sets `LD_PRELOAD=<agentfs-interpose-shim>` on the agent
+/// config (via `remote_agent_env`, flowing in as `--agent-flags`), and the
+/// command-trace block must then *prepend* the command-trace shim so the agent
+/// loads BOTH libraries. Reading `std::env::var(var)` (as `prepend_path_var`
+/// does) would only ever see `ah`'s empty `LD_PRELOAD`, so the subsequent
+/// `config.env(var, ..)` would OVERWRITE the FS-interpose shim and the agent's
+/// file edits would leak to the local disk. We therefore seed the merge from
+/// the most recent value already accumulated on `config.env_vars`, falling
+/// back to the process env (the local, non-remote passthrough path) when the
+/// config has not set the variable yet.
+fn prepend_path_var_in_config(config: &AgentLaunchConfig, var: &str, shim_path: &Path) -> String {
+    // `env_vars` is applied last-wins (`Command::envs`), so the effective
+    // pending value is the *last* matching entry.
+    let pending = config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(k, _)| k == var)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| std::env::var(var).unwrap_or_default());
+    merge_path_var(var, shim_path, &pending)
+}
+
+/// Prepend `shim_path` onto `existing` for a preload/path variable, avoiding
+/// duplicates. Shared by [`prepend_path_var`] (process-env seed) and
+/// [`prepend_path_var_in_config`] (agent-config seed).
+fn merge_path_var(var: &str, shim_path: &Path, existing: &str) -> String {
     let shim = shim_path.to_string_lossy();
-    let existing = std::env::var(var).unwrap_or_default();
     // `PATH` uses the platform path-list separator (`;` on Windows, `:` on
     // POSIX). The library-injection variables (`LD_PRELOAD`,
     // `DYLD_INSERT_LIBRARIES`) are POSIX-only and always use `:`. Using `:`
@@ -8064,7 +8123,7 @@ fn prepend_path_var(var: &str, shim_path: &Path) -> String {
         ':'
     };
     if existing.split(sep).any(|entry| entry == shim) {
-        return existing;
+        return existing.to_string();
     }
     if existing.is_empty() {
         shim.into_owned()
@@ -8107,6 +8166,60 @@ mod tests {
         assert_eq!(
             sandbox_agent_execution_context(true),
             "Failed to execute agent in sandbox"
+        );
+    }
+
+    /// SSH-Remote-Sessions gap #1: the command-trace shim injection must merge
+    /// with the `LD_PRELOAD` ALREADY pending on the agent config (e.g. the
+    /// AgentFS FS-interpose shim set by `remote::remote_agent_env`), NOT with
+    /// `ah`'s own (empty) process env. Both shims must end up colon-joined so the
+    /// agent's file ops AND its launched commands are interposed. The regression
+    /// this guards: reading `std::env::var("LD_PRELOAD")` and then
+    /// `config.env("LD_PRELOAD", ..)` OVERWROTE the FS shim, leaking the agent's
+    /// file edits to the local disk.
+    ///
+    /// @tag ah-cli ssh-remote-sessions m12 gap1
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn prepend_path_var_in_config_merges_with_pending_fs_shim() {
+        let fs_shim = "/lib/libagentfs_interpose_shim.so";
+        let cmdtrace_shim = Path::new("/lib/libah_command_trace_shim.so");
+
+        // The agent config already carries the FS-interpose shim (as
+        // `remote_agent_env` sets it, flowing in via --agent-flags).
+        let config = AgentLaunchConfig::new("/home/agent").env("LD_PRELOAD", fs_shim);
+
+        let merged = prepend_path_var_in_config(&config, "LD_PRELOAD", cmdtrace_shim);
+
+        // BOTH shims must be present, command-trace first (prepended).
+        assert_eq!(
+            merged,
+            format!("{}:{}", cmdtrace_shim.display(), fs_shim),
+            "the merge must combine the command-trace shim with the FS-interpose \
+             shim already pending on the config"
+        );
+
+        // When the config has no pending LD_PRELOAD, fall back to the (here
+        // empty) process env: just the command-trace shim.
+        // SAFETY: single-threaded unit test; we explicitly clear the var.
+        unsafe { std::env::remove_var("LD_PRELOAD") };
+        let empty = AgentLaunchConfig::new("/home/agent");
+        assert_eq!(
+            prepend_path_var_in_config(&empty, "LD_PRELOAD", cmdtrace_shim),
+            cmdtrace_shim.display().to_string(),
+            "with no pending value and an empty process env, only the \
+             command-trace shim is set (local passthrough non-regression)"
+        );
+
+        // The last pending entry wins (env_vars is applied last-wins by
+        // `Command::envs`), and a duplicate shim is not doubled.
+        let dup = AgentLaunchConfig::new("/home/agent")
+            .env("LD_PRELOAD", fs_shim)
+            .env("LD_PRELOAD", cmdtrace_shim.to_string_lossy().into_owned());
+        assert_eq!(
+            prepend_path_var_in_config(&dup, "LD_PRELOAD", cmdtrace_shim),
+            cmdtrace_shim.display().to_string(),
+            "merging a shim already present in the pending value must not duplicate it"
         );
     }
 

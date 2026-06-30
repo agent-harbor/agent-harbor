@@ -461,6 +461,21 @@ impl TerminalCommandExecutor {
         // Create PassthroughRecorder config
         // Note: We import ah_recorder types here. The ah-recorder dependency
         // must be added to Cargo.toml
+        //
+        // SSH-Remote-Sessions gap #3 (known limitation / follow-up): when an
+        // agent runs a command via ACP `terminal/create` (e.g. Claude via
+        // claude-agent-acp, opencode), it is intercepted here and executed by a
+        // LOCAL `PassthroughRecorder` (a local PTY on this host). There is no
+        // `AH_REMOTE_COMMAND_EXEC_SOCKET` selection here, so an ACP-terminal
+        // command does NOT forward to the remote daemon's command-exec service
+        // over an `ah ssh` / `ah task --remote` session — it runs locally,
+        // bypassing the shim-based rewrite that native-exec agents use. To make
+        // ACP-terminal agents remote-aware, this site would need to mirror
+        // `crates/ah-tui/src/record.rs`'s `AH_REMOTE_COMMAND_EXEC_SOCKET` branch
+        // (`PassthroughRecorder::from_remote_command_exec`) when a remote
+        // command-exec socket is present in the session env, so the terminal
+        // command is forwarded to the daemon and executed remote-local. M12 does
+        // NOT block on this; native-I/O agents are the M12 success criterion.
         let recorder_config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
             command: effective_command,
             args: effective_args,

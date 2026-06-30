@@ -231,6 +231,21 @@ filter = 'package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# SSH-Remote-Sessions M12: the proxy-driven REAL-agent matrix
+# (`remote_agent_matrix.rs`) launches actual coding agents (codex/claude/goose/…)
+# through `ah agent record` → `ah tui acp-client` → `<agent>`, each pointed at a
+# scripted LLM API Proxy, over a real loopback sshd + in-place remote-session
+# daemon. A single real ACP turn (spawn + initialize + session/new + prompt +
+# tool-call + command-exec over SSH) routinely takes 30–60s per agent, and the
+# `real_agents_over_ssh` cell iterates every detected agent while
+# `proxy_scenario_deterministic` runs the same agent twice. The default
+# 60s × 2 ceiling is far too tight; give the binary the same generous window the
+# other real-agent matrices use. Filter by binary so only these M12 cells (and
+# the M8 mock cells in the same file, which finish fast anyway) are affected.
+filter = 'package(ah-cli) & binary(remote_agent_matrix)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
+
+[[profile.default.overrides]]
 # Match all VM tests in ah-harness-vm package.
 # These tests spawn QEMU VMs with 2GB RAM each and must run serially to:
 # - Avoid excessive memory consumption (6GB+ if all 3 run in parallel)
