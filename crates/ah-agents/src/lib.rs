@@ -234,7 +234,7 @@ pub use grok_session::{
     validate_grok_session_structure,
 };
 
-pub use session_writer_registry::register_production_session_writers;
+pub use session_writer_registry::{production_session_forker, register_production_session_writers};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 

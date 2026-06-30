@@ -24,10 +24,15 @@ use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::models::InternalSession;
 use crate::state::AppState;
+use ah_core::AgentType as CoreAgentType;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_fs_snapshots::{
     SnapshotPinReason, SnapshotReportability, SnapshotUsage, snapshot_pin_reason,
+};
+use ah_fs_snapshots_traits::{
+    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, SnapshotInfo,
+    SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use ah_local_db::{
     FsSnapshotRecord, FsSnapshotStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
@@ -56,6 +61,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{convert::Infallible, pin::Pin};
 use tokio::sync::broadcast::error::RecvError;
@@ -160,6 +166,137 @@ fn child_workspace_path(parent_workspace: &str, child_session_id: &str) -> Serve
 
     let base = parent_workspace.parent().map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     Ok(base.join(".ah-session-branches").join(child_session_id))
+}
+
+struct MaterializedBranchSnapshotProvider {
+    workspace_path: PathBuf,
+}
+
+impl FsSnapshotProvider for MaterializedBranchSnapshotProvider {
+    fn kind(&self) -> SnapshotProviderKind {
+        SnapshotProviderKind::AgentFs
+    }
+
+    fn detect_capabilities(&self, _repo: &FsPath) -> ProviderCapabilities {
+        ProviderCapabilities {
+            kind: SnapshotProviderKind::AgentFs,
+            score: 100,
+            supports_cow_overlay: true,
+            notes: vec!["materialized REST session branch workspace".to_string()],
+            metadata: HashMap::new(),
+        }
+    }
+
+    fn prepare_writable_workspace(
+        &self,
+        _repo: &FsPath,
+        mode: WorkingCopyMode,
+    ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
+        Ok(self.prepared_workspace(mode))
+    }
+
+    fn snapshot_now(
+        &self,
+        _ws: &PreparedWorkspace,
+        label: Option<&str>,
+    ) -> ah_fs_snapshots_traits::Result<SnapshotRef> {
+        Ok(SnapshotRef {
+            id: "materialized-rest-branch".to_string(),
+            label: label.map(str::to_string),
+            provider: SnapshotProviderKind::AgentFs,
+            meta: HashMap::new(),
+        })
+    }
+
+    fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<PathBuf> {
+        Ok(self.workspace_path.clone())
+    }
+
+    fn branch_from_snapshot(
+        &self,
+        _snap: &SnapshotRef,
+        mode: WorkingCopyMode,
+    ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
+        Ok(self.prepared_workspace(mode))
+    }
+
+    fn list_snapshots(
+        &self,
+        _directory: &FsPath,
+    ) -> ah_fs_snapshots_traits::Result<Vec<SnapshotInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn cleanup(&self, _token: &str) -> ah_fs_snapshots_traits::Result<()> {
+        Ok(())
+    }
+}
+
+impl MaterializedBranchSnapshotProvider {
+    fn prepared_workspace(&self, mode: WorkingCopyMode) -> PreparedWorkspace {
+        PreparedWorkspace {
+            exec_path: self.workspace_path.clone(),
+            working_copy: mode,
+            provider: SnapshotProviderKind::AgentFs,
+            cleanup_token: format!("rest-branch:{}", self.workspace_path.display()),
+        }
+    }
+}
+
+fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
+    match choice.agent.software {
+        AgentSoftware::Claude => Some(CoreAgentType::ClaudeCode),
+        AgentSoftware::Codex => Some(CoreAgentType::Codex),
+        AgentSoftware::Goose => Some(CoreAgentType::Goose),
+        AgentSoftware::Opencode => Some(CoreAgentType::OpenCode),
+        AgentSoftware::Grok => Some(CoreAgentType::Grok),
+        _ => None,
+    }
+}
+
+async fn seed_native_session_for_branch(
+    parent: &InternalSession,
+    snapshot: &SnapshotMetadata,
+    workspace_path: &FsPath,
+    injected_message: &str,
+) -> ServerResult<Option<PathBuf>> {
+    let Some(timeline) = parent.observed_timeline.as_ref() else {
+        return Ok(None);
+    };
+    let Some(agent_type) = native_fork_agent_type(&parent.session.agent) else {
+        return Ok(None);
+    };
+
+    let provider = Arc::new(MaterializedBranchSnapshotProvider {
+        workspace_path: workspace_path.to_path_buf(),
+    }) as Arc<dyn FsSnapshotProvider>;
+    let forker = ah_agents::production_session_forker(provider);
+    if !forker.has_writer(&agent_type) {
+        return Ok(None);
+    }
+
+    let snapshot_ref = SnapshotRef {
+        id: snapshot.id.clone(),
+        label: snapshot.name.clone(),
+        provider: SnapshotProviderKind::AgentFs,
+        meta: HashMap::new(),
+    };
+    let forked = forker
+        .fork_session(
+            &snapshot_ref,
+            timeline,
+            timeline.len(),
+            injected_message,
+            agent_type,
+        )
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to seed native session files for branched session: {err}"
+            ))
+        })?;
+
+    Ok(Some(forked.session_file_path))
 }
 
 fn seek_workspace_path(
@@ -1967,6 +2104,17 @@ async fn create_session_branch_from_request(
         .injected_message
         .clone()
         .unwrap_or_else(|| parent.session.task.prompt.clone());
+
+    let seeded_native_session_path =
+        seed_native_session_for_branch(&parent, &snapshot, &workspace_path, &prompt).await?;
+    if let Some(path) = seeded_native_session_path.as_ref() {
+        tracing::info!(
+            parent_session_id = %parent_session_id,
+            child_session_id = %child_session_id,
+            session_file_path = %path.display(),
+            "Seeded native agent session files for branched session"
+        );
+    }
 
     let child_session = Session {
         id: child_session_id.clone(),
@@ -6051,6 +6199,141 @@ mod tests {
         std::fs::write(&path, format!("starting {test_name}\n"))
             .expect("test log should be created");
         path
+    }
+
+    #[test]
+    fn native_fork_agent_type_maps_grok_to_core_grok() {
+        let choice = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Grok,
+                version: "latest".to_string(),
+            },
+            model: "grok-composer-2.5-fast".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+
+        assert_eq!(native_fork_agent_type(&choice), Some(CoreAgentType::Grok));
+    }
+
+    #[tokio::test]
+    async fn seed_native_session_for_branch_writes_grok_resume_layout() {
+        use ah_core::observed_events::{
+            ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata, ToolResult,
+        };
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace_path = temp_dir.path().join("branch workspace");
+        std::fs::create_dir_all(&workspace_path).expect("workspace");
+
+        let mut parent_session = test_session("parent-grok", SessionStatus::Running, Utc::now());
+        parent_session.agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Grok,
+                version: "latest".to_string(),
+            },
+            model: "grok-composer-2.5-fast".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        parent_session.workspace.mount_path = workspace_path.to_string_lossy().to_string();
+
+        let metadata =
+            SessionMetadata::new("parent-grok-session".to_string(), workspace_path.clone())
+                .with_model("grok-composer-2.5-fast")
+                .with_provider("xai");
+        let mut timeline = ObservedEventTimeline::new(CoreAgentType::Grok, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "user-1".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "Inspect README.md".to_string(),
+            },
+            0,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "tool-1".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Read".to_string(),
+                args: serde_json::json!({"file_path": "README.md"}),
+                result: ToolResult::success("hello from README"),
+                duration_ms: 7,
+            },
+            10,
+        ));
+
+        let parent = InternalSession {
+            session: parent_session,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            logs: Vec::new(),
+            events: Vec::new(),
+            observed_timeline: Some(timeline),
+            fleet_assignment: None,
+        };
+        let snapshot = SnapshotMetadata {
+            id: "snapshot-grok".to_string(),
+            content_id: "ah1s:grok".to_string(),
+            algorithm: "b3".to_string(),
+            root_hash: "grokhash".to_string(),
+            size_bytes: 42,
+            workspace_path: workspace_path.to_string_lossy().to_string(),
+            session_id: Some("parent-grok".to_string()),
+            branch_id: None,
+            name: Some("Grok branch snapshot".to_string()),
+            created_at: Utc::now(),
+        };
+
+        let seeded_path = seed_native_session_for_branch(
+            &parent,
+            &snapshot,
+            &workspace_path,
+            "Continue from here.",
+        )
+        .await
+        .expect("seed native session")
+        .expect("grok session path");
+
+        assert_eq!(
+            seeded_path.file_name().and_then(|name| name.to_str()),
+            Some("chat_history.jsonl")
+        );
+        assert!(
+            seeded_path.starts_with(workspace_path.join(".grok").join("sessions")),
+            "Grok branch seed must be under synthetic GROK_HOME sessions, got {}",
+            seeded_path.display()
+        );
+        assert!(
+            !seeded_path.to_string_lossy().contains("sessions/forked/chat_history.jsonl"),
+            "Grok branch seed must not use the legacy sessions/forked path"
+        );
+
+        let session_dir = seeded_path.parent().expect("session dir");
+        let resume_id = session_dir.file_name().and_then(|name| name.to_str()).expect("resume id");
+        uuid::Uuid::parse_str(resume_id).expect("resume id is uuid");
+        let encoded_cwd = session_dir
+            .parent()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .expect("encoded cwd");
+        assert!(
+            encoded_cwd.starts_with("%2F") && encoded_cwd.contains("branch%20workspace"),
+            "unexpected encoded cwd segment: {encoded_cwd}"
+        );
+        assert!(
+            !encoded_cwd.contains('/'),
+            "encoded cwd must not contain raw path separators: {encoded_cwd}"
+        );
+
+        for companion in ["summary.json", "updates.jsonl", "rewind_points.jsonl"] {
+            assert!(
+                session_dir.join(companion).is_file(),
+                "missing Grok companion file {companion}"
+            );
+        }
     }
 
     fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {

@@ -597,9 +597,9 @@ impl AgentSessionWriter for GrokSessionWriter {
     }
 
     fn storage_pattern(&self, project_path: &Path) -> PathBuf {
-        let home = dirs_home();
+        let grok_home = grok_home();
         let encoded_cwd = url_encode_absolute_path(project_path);
-        home.join(".grok")
+        grok_home
             .join("sessions")
             .join(encoded_cwd)
             .join("forked")
@@ -749,11 +749,11 @@ fn generate_model_fingerprint() -> String {
     format!("fp_{}", &uuid.as_simple().to_string()[..10])
 }
 
-fn dirs_home() -> PathBuf {
+fn grok_home() -> PathBuf {
     std::env::var("GROK_HOME")
-        .or_else(|_| std::env::var("HOME"))
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        .or_else(|_| std::env::var("HOME").map(|home| PathBuf::from(home).join(".grok")))
+        .unwrap_or_else(|_| PathBuf::from("/tmp/.grok"))
 }
 
 fn url_encode_absolute_path(path: &Path) -> String {
@@ -932,8 +932,43 @@ mod tests {
     fn test_grok_storage_pattern_encoding() {
         let writer = GrokSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-        assert!(pattern.to_string_lossy().contains(".grok/sessions/"));
+        assert!(pattern.to_string_lossy().contains("sessions/"));
         assert!(pattern.to_string_lossy().contains("%2Fhome%2Fuser%2Fproject"));
         assert!(pattern.ends_with("chat_history.jsonl"));
+    }
+
+    #[test]
+    fn test_grok_storage_pattern_respects_grok_home_as_base() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let grok_home = dir.path().join("synthetic-grok-home");
+        let previous_grok_home = std::env::var_os("GROK_HOME");
+        unsafe {
+            std::env::set_var("GROK_HOME", &grok_home);
+        }
+
+        let writer = GrokSessionWriter::new();
+        let pattern = writer.storage_pattern(Path::new("/workspace/project"));
+
+        match previous_grok_home {
+            Some(value) => unsafe {
+                std::env::set_var("GROK_HOME", value);
+            },
+            None => unsafe {
+                std::env::remove_var("GROK_HOME");
+            },
+        }
+
+        assert!(
+            pattern.starts_with(grok_home.join("sessions")),
+            "GROK_HOME must be the Grok home itself, got {}",
+            pattern.display()
+        );
+        assert!(
+            !pattern.to_string_lossy().contains(".grok/.grok"),
+            "must not append .grok when GROK_HOME is already set: {}",
+            pattern.display()
+        );
     }
 }

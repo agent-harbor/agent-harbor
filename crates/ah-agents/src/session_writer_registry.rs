@@ -8,6 +8,7 @@
 //! can generate forked session files.
 
 use ah_core::{AgentType, SessionForker};
+use ah_fs_snapshots_traits::FsSnapshotProvider;
 use std::sync::Arc;
 
 use crate::claude_code::ClaudeCodeSessionWriter;
@@ -38,6 +39,17 @@ pub fn register_production_session_writers(forker: &mut SessionForker) {
 
     #[cfg(feature = "grok-build")]
     forker.register_writer(AgentType::Grok, Arc::new(GrokSessionWriter::new()));
+}
+
+/// Construct a production [`SessionForker`] with every supported writer registered.
+///
+/// REST/time-travel/session-branching paths should use this constructor instead
+/// of calling [`SessionForker::new`] directly, so new agent writers such as
+/// Grok cannot be accidentally omitted from production forking.
+pub fn production_session_forker(snapshot_provider: Arc<dyn FsSnapshotProvider>) -> SessionForker {
+    let mut forker = SessionForker::new(snapshot_provider);
+    register_production_session_writers(&mut forker);
+    forker
 }
 
 #[cfg(test)]
@@ -135,5 +147,19 @@ mod tests {
             assert_eq!(writer.agent_type(), AgentType::Grok);
             assert_eq!(writer.file_extension(), "jsonl");
         }
+    }
+
+    #[test]
+    fn production_session_forker_includes_grok() {
+        let provider = Arc::new(RegistryTestProvider);
+        let forker = production_session_forker(provider);
+
+        assert!(forker.has_writer(&AgentType::ClaudeCode));
+        assert!(forker.has_writer(&AgentType::Codex));
+        assert!(forker.has_writer(&AgentType::Goose));
+        assert!(forker.has_writer(&AgentType::OpenCode));
+
+        #[cfg(feature = "grok-build")]
+        assert!(forker.has_writer(&AgentType::Grok));
     }
 }

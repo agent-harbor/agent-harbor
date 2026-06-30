@@ -460,6 +460,51 @@
       status: done
       file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_session_writer.rs
 
+    - test_name: test_grok_fork_uses_uuid_resume_and_session_directory_layout
+      description: SessionForker writes Grok forks under .grok/sessions/<encoded-cwd>/<uuid>/, creates companion files, and resumes by UUID instead of chat_history path
+      status: done
+      file: crates/ah-core/src/session_forker.rs
+
+    - test_name: test_grok_launch_config_prefers_resume_identifier_over_path
+      description: Grok launch config passes --resume <session-uuid> and never passes chat_history.jsonl as the resume target
+      status: done
+      file: crates/ah-core/src/session_forker.rs
+
+    - test_name: test_grok_storage_pattern_respects_grok_home_as_base
+      description: GrokSessionWriter treats GROK_HOME as the Grok home itself and does not append an extra .grok directory
+      status: done
+      file: crates/ah-agents/src/grok_session/session_writer.rs
+
+    - test_name: production_session_forker_includes_grok
+      description: Production SessionForker constructor registers GrokSessionWriter with the rest of the production writers
+      status: done
+      file: crates/ah-agents/src/session_writer_registry.rs
+
+    - test_name: native_fork_agent_type_maps_grok_to_core_grok
+      description: REST session branch seeding maps AgentSoftware::Grok to the core Grok forking writer path
+      status: done
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+    - test_name: seed_native_session_for_branch_writes_grok_resume_layout
+      description: REST session branch seeding uses the production SessionForker and writes Grok chat_history plus companion files under the encoded-cwd UUID resume layout
+      status: done
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+    - test_name: test_prepare_grok_resume_home_uses_uuid_session_layout
+      description: ACP e2e launcher resume mode builds a synthetic GROK_HOME with encoded cwd, UUID session directory, chat_history.jsonl, summary.json, updates.jsonl, and rewind_points.jsonl
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs
+
+    - test_name: test_grok_resume_session_id_rejects_non_uuid_path_resume
+      description: ACP e2e launcher refuses invalid non-UUID Grok resume identifiers instead of silently using a bad resume token
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs
+
+    - test_name: test_grok_resume_session_id_prefers_uuid_parent_directory
+      description: ACP e2e launcher derives the UUID resume token from a Grok chat_history.jsonl parent session directory
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs
+
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:
    :status: planned

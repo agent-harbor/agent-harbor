@@ -44,6 +44,7 @@ rust-proxy-tests = []
 
 [dependencies]
 ah-domain-types = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = "0.4"
@@ -85,7 +86,6 @@ path = "../ah-command-trace-server"
 path = "../ah-config-types"
 
 [dev-dependencies]
-ah-fs-snapshots-traits = { workspace = true }
 ah-repo = { workspace = true }
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }

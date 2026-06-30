@@ -2616,6 +2616,7 @@ dependencies = [
  "ah-executor-control-proto",
  "ah-followerd",
  "ah-fs-snapshots",
+ "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-lib-loader",
  "ah-local-db",

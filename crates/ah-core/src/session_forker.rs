@@ -65,9 +65,16 @@ use crate::AgentType;
 use crate::observed_events::ObservedEventTimeline;
 use crate::session_writer::{AgentSessionWriter, SessionFileContent};
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef, WorkingCopyMode};
+use chrono::Utc;
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use uuid::Uuid;
+
+const GROK_HOME_DIR: &str = ".grok";
+const GROK_SESSIONS_DIR: &str = "sessions";
+const GROK_CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
 
 /// Configuration for launching the forked agent.
 ///
@@ -85,8 +92,10 @@ use std::sync::Arc;
 ///     agent_type: AgentType::ClaudeCode,
 ///     workspace_path: PathBuf::from("/tmp/forked-workspace"),
 ///     session_file_path: Some(PathBuf::from("/tmp/forked-workspace/.claude/projects/forked-session.jsonl")),
+///     resume_identifier: None,
 ///     resume_mode: true,
 ///     extra_args: vec!["--model".to_string(), "claude-sonnet-4-20250514".to_string()],
+///     env_vars: Vec::new(),
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +111,13 @@ pub struct AgentLaunchConfig {
     /// If `None`, the agent will start a fresh session.
     pub session_file_path: Option<PathBuf>,
 
+    /// Agent-native identifier to pass to the resume flag.
+    ///
+    /// Some agents resume by session ID rather than by file path. Grok Build is
+    /// one such agent: its `--resume` flag takes the session UUID and resolves
+    /// files from `$GROK_HOME/sessions/<encoded-cwd>/<session-uuid>/`.
+    pub resume_identifier: Option<String>,
+
     /// Whether to use resume mode.
     /// When `true`, the agent should be launched with flags to resume from the session file.
     pub resume_mode: bool,
@@ -109,6 +125,9 @@ pub struct AgentLaunchConfig {
     /// Additional CLI arguments to pass to the agent.
     /// These are appended to the base command line.
     pub extra_args: Vec<String>,
+
+    /// Environment variables required for the generated session to be runnable.
+    pub env_vars: Vec<(String, String)>,
 }
 
 impl AgentLaunchConfig {
@@ -128,9 +147,17 @@ impl AgentLaunchConfig {
             agent_type,
             workspace_path,
             session_file_path: Some(session_file_path),
+            resume_identifier: None,
             resume_mode: true,
             extra_args: Vec::new(),
+            env_vars: Vec::new(),
         }
+    }
+
+    /// Set the agent-native resume identifier.
+    pub fn with_resume_identifier(mut self, identifier: impl Into<String>) -> Self {
+        self.resume_identifier = Some(identifier.into());
+        self
     }
 
     /// Add extra arguments to the configuration.
@@ -144,6 +171,12 @@ impl AgentLaunchConfig {
         S: Into<String>,
     {
         self.extra_args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Add an environment variable required for launching the forked agent.
+    pub fn with_env_var(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env_vars.push((key.into(), value.into()));
         self
     }
 
@@ -161,6 +194,14 @@ impl AgentLaunchConfig {
 
         // Add resume flag if applicable
         if self.resume_mode {
+            let session_path_arg =
+                self.session_file_path.as_ref().map(|path| path.to_string_lossy().to_string());
+            let resume_target = if self.agent_type == AgentType::Grok {
+                self.resume_identifier.clone()
+            } else {
+                self.resume_identifier.clone().or_else(|| session_path_arg.clone())
+            };
+
             if let Some(session_path) = &self.session_file_path {
                 match self.agent_type {
                     AgentType::ClaudeCode => {
@@ -175,15 +216,26 @@ impl AgentLaunchConfig {
                         args.push("--session".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
-                    AgentType::OpenCode | AgentType::Grok => {
+                    AgentType::OpenCode => {
                         args.push("--resume".to_string());
                         args.push(session_path.to_string_lossy().to_string());
+                    }
+                    AgentType::Grok => {
+                        if let Some(target) = resume_target {
+                            args.push("--resume".to_string());
+                            args.push(target);
+                        }
                     }
                     AgentType::MockAgent | AgentType::Unknown(_) => {
                         // Generic --resume flag for unknown agents
                         args.push("--resume".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
+                }
+            } else if self.agent_type == AgentType::Grok {
+                if let Some(target) = resume_target {
+                    args.push("--resume".to_string());
+                    args.push(target);
                 }
             }
         }
@@ -477,7 +529,14 @@ impl SessionForker {
         writer.inject_message(&mut session_content, injected_message)?;
 
         // 5. Write session file to workspace
-        let session_file_path = self.compute_session_path(&workspace, &agent_type)?;
+        let session_metadata = &event_timeline.session;
+        let grok_session_id = (agent_type == AgentType::Grok).then(generate_grok_fork_session_id);
+        let session_file_path = self.compute_session_path_for_metadata(
+            &workspace,
+            &agent_type,
+            session_metadata,
+            grok_session_id.as_deref(),
+        )?;
 
         // Ensure parent directory exists
         if let Some(parent) = session_file_path.parent() {
@@ -487,11 +546,32 @@ impl SessionForker {
         std::fs::write(&session_file_path, &session_content.bytes)?;
 
         // 6. Prepare launch configuration
-        let launch_config = AgentLaunchConfig::new_for_fork(
+        if let Some(fork_session_id) = grok_session_id.as_deref() {
+            self.write_grok_companion_files(
+                &workspace,
+                &session_file_path,
+                fork_session_id,
+                session_metadata,
+                &session_content,
+            )?;
+        }
+
+        let mut launch_config = AgentLaunchConfig::new_for_fork(
             agent_type,
             workspace.exec_path.clone(),
             session_file_path.clone(),
         );
+        if let Some(fork_session_id) = grok_session_id {
+            let grok_home = grok_home_for_workspace(&workspace);
+            launch_config = launch_config
+                .with_resume_identifier(fork_session_id)
+                .with_env_var("GROK_HOME", grok_home.to_string_lossy().to_string())
+                .with_env_var("HOME", workspace.exec_path.to_string_lossy().to_string())
+                .with_env_var(
+                    "USERPROFILE",
+                    workspace.exec_path.to_string_lossy().to_string(),
+                );
+        }
 
         Ok(ForkedSession {
             workspace,
@@ -555,11 +635,27 @@ impl SessionForker {
     /// - **Codex**: `.codex/sessions/forked.rollout.jsonl`
     /// - **Goose**: `.local/share/goose/sessions/forked.jsonl`
     /// - **OpenCode**: `.local/share/opencode/sessions/forked.json`
+    /// - **Grok**: `.grok/sessions/<url-encoded-cwd>/<session-uuid>/chat_history.jsonl`
     /// - **MockAgent**: `.mock-agent/sessions/forked.jsonl`
+    #[cfg(test)]
     fn compute_session_path(
         &self,
         workspace: &PreparedWorkspace,
         agent_type: &AgentType,
+    ) -> Result<PathBuf, ForkError> {
+        let metadata = crate::observed_events::SessionMetadata::new(
+            "forked".to_string(),
+            workspace.exec_path.clone(),
+        );
+        self.compute_session_path_for_metadata(workspace, agent_type, &metadata, Some("forked"))
+    }
+
+    fn compute_session_path_for_metadata(
+        &self,
+        workspace: &PreparedWorkspace,
+        agent_type: &AgentType,
+        session_metadata: &crate::observed_events::SessionMetadata,
+        fork_session_id: Option<&str>,
     ) -> Result<PathBuf, ForkError> {
         let base = &workspace.exec_path;
 
@@ -590,7 +686,8 @@ impl SessionForker {
                     .join("forked.json")
             }
             AgentType::Grok => {
-                base.join(".grok").join("sessions").join("forked").join("chat_history.jsonl")
+                let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
+                grok_session_dir_for_workspace(workspace, session_id).join(GROK_CHAT_HISTORY_FILE)
             }
             AgentType::MockAgent => {
                 // Mock agent for testing
@@ -604,6 +701,100 @@ impl SessionForker {
 
         Ok(path)
     }
+
+    fn write_grok_companion_files(
+        &self,
+        workspace: &PreparedWorkspace,
+        session_file_path: &std::path::Path,
+        fork_session_id: &str,
+        session_metadata: &crate::observed_events::SessionMetadata,
+        session_content: &SessionFileContent,
+    ) -> Result<(), ForkError> {
+        let session_dir = session_file_path.parent().ok_or_else(|| {
+            ForkError::SessionPathComputation(format!(
+                "Grok chat history path has no parent: {}",
+                session_file_path.display()
+            ))
+        })?;
+        std::fs::create_dir_all(session_dir)?;
+
+        let now = Utc::now().to_rfc3339();
+        let message_count = session_content
+            .bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .count();
+        let cwd = workspace.exec_path.to_string_lossy().to_string();
+        let summary = json!({
+            "info": {
+                "id": fork_session_id,
+                "cwd": cwd,
+            },
+            "session_summary": format!(
+                "Agent Harbor fork of session {}",
+                session_metadata.session_id
+            ),
+            "created_at": now,
+            "updated_at": now,
+            "num_messages": message_count,
+            "num_chat_messages": message_count.saturating_sub(1),
+            "current_model_id": session_metadata
+                .model
+                .clone()
+                .unwrap_or_else(|| "grok-composer-2.5-fast".to_string()),
+            "chat_format_version": 1,
+            "forked_from": {
+                "session_id": session_metadata.session_id,
+                "cwd": session_metadata.cwd.to_string_lossy(),
+            },
+        });
+
+        let summary_bytes = serde_json::to_vec_pretty(&summary).map_err(|err| {
+            ForkError::SessionPathComputation(format!(
+                "failed to serialize Grok summary.json: {err}"
+            ))
+        })?;
+        std::fs::write(session_dir.join("summary.json"), summary_bytes)?;
+        std::fs::write(session_dir.join("updates.jsonl"), [])?;
+        std::fs::write(session_dir.join("rewind_points.jsonl"), [])?;
+        Ok(())
+    }
+}
+
+fn generate_grok_fork_session_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+fn grok_home_for_workspace(workspace: &PreparedWorkspace) -> PathBuf {
+    workspace.exec_path.join(GROK_HOME_DIR)
+}
+
+fn grok_session_dir_for_workspace(workspace: &PreparedWorkspace, session_id: &str) -> PathBuf {
+    grok_home_for_workspace(workspace)
+        .join(GROK_SESSIONS_DIR)
+        .join(url_encode_absolute_path(&workspace.exec_path))
+        .join(session_id)
+}
+
+fn url_encode_absolute_path(path: &std::path::Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    };
+
+    absolute
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .map(|byte| match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (*byte as char).to_string()
+            }
+            b'/' => "%2F".to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect()
 }
 
 // Implement Debug manually to avoid exposing internal details
@@ -1142,6 +1333,96 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_grok_fork_uses_uuid_resume_and_session_directory_layout() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace_path = temp_dir.path().join("fork workspace");
+        std::fs::create_dir_all(&workspace_path).expect("workspace dir");
+        let workspace = PreparedWorkspace {
+            exec_path: workspace_path.clone(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentFs,
+            cleanup_token: "grok-fork-cleanup".to_string(),
+        };
+        let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
+        let mut forker = SessionForker::new(provider);
+        forker.register_writer(
+            AgentType::Grok,
+            Arc::new(MockSessionWriter::new(AgentType::Grok)),
+        );
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline();
+        let forked = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                2,
+                "Continue this Grok branch.",
+                AgentType::Grok,
+            )
+            .await
+            .expect("grok fork");
+
+        let resume_id = forked.launch_config.resume_identifier.as_deref().expect("grok resume id");
+        let parsed_uuid = Uuid::parse_str(resume_id).expect("resume id is uuid");
+        assert_eq!(parsed_uuid.get_version_num(), 7);
+
+        let encoded_cwd = url_encode_absolute_path(&workspace_path);
+        let expected_session_dir = workspace_path
+            .join(GROK_HOME_DIR)
+            .join(GROK_SESSIONS_DIR)
+            .join(encoded_cwd)
+            .join(resume_id);
+        assert_eq!(
+            forked.session_file_path,
+            expected_session_dir.join(GROK_CHAT_HISTORY_FILE)
+        );
+        assert!(
+            !forked
+                .session_file_path
+                .to_string_lossy()
+                .contains("sessions/forked/chat_history.jsonl"),
+            "Grok fork must not use the old ad-hoc sessions/forked path"
+        );
+
+        for companion in ["updates.jsonl", "summary.json", "rewind_points.jsonl"] {
+            assert!(
+                expected_session_dir.join(companion).is_file(),
+                "missing Grok companion file {companion}"
+            );
+        }
+        let summary: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(expected_session_dir.join("summary.json")).expect("summary"),
+        )
+        .expect("summary json");
+        assert_eq!(summary["info"]["id"], resume_id);
+        assert_eq!(
+            summary["info"]["cwd"],
+            workspace_path.to_string_lossy().as_ref()
+        );
+
+        let args = forked.launch_config.to_cli_args();
+        let resume_pos = args.iter().position(|arg| arg == "--resume").expect("--resume arg");
+        assert_eq!(
+            args.get(resume_pos + 1).map(String::as_str),
+            Some(resume_id),
+            "Grok must resume by UUID, not by chat_history path"
+        );
+        assert!(
+            !args.contains(&forked.session_file_path.to_string_lossy().to_string()),
+            "Grok launch args must not pass the chat_history path to --resume"
+        );
+        let expected_grok_home = workspace_path.join(GROK_HOME_DIR).to_string_lossy().to_string();
+        assert!(
+            forked
+                .launch_config
+                .env_vars
+                .iter()
+                .any(|(key, value)| { key == "GROK_HOME" && value == &expected_grok_home })
+        );
+    }
+
     // ==========================================================================
     // Test: Proper error for unregistered agent types
     // ==========================================================================
@@ -1252,6 +1533,8 @@ mod tests {
         assert_eq!(config.agent_type, AgentType::ClaudeCode);
         assert!(config.resume_mode);
         assert!(config.extra_args.is_empty());
+        assert!(config.resume_identifier.is_none());
+        assert!(config.env_vars.is_empty());
 
         // Test CLI args generation
         let args = config.to_cli_args();
@@ -1491,5 +1774,38 @@ mod tests {
         );
         let args = config.to_cli_args();
         assert!(args.contains(&"--resume".to_string()));
+    }
+
+    #[test]
+    fn test_grok_launch_config_prefers_resume_identifier_over_path() {
+        let config = AgentLaunchConfig::new_for_fork(
+            AgentType::Grok,
+            PathBuf::from("/workspace"),
+            PathBuf::from("/workspace/.grok/sessions/%2Fworkspace/session-id/chat_history.jsonl"),
+        )
+        .with_resume_identifier("019f171f-0030-7b31-a0af-f54f704f7c2a")
+        .with_env_var("GROK_HOME", "/workspace/.grok");
+
+        let args = config.to_cli_args();
+        let resume_pos = args.iter().position(|arg| arg == "--resume").expect("--resume");
+        assert_eq!(
+            args.get(resume_pos + 1).map(String::as_str),
+            Some("019f171f-0030-7b31-a0af-f54f704f7c2a")
+        );
+        assert!(
+            !args.iter().any(|arg| arg.ends_with("chat_history.jsonl")),
+            "Grok --resume must use the UUID, not the session file path: {args:?}"
+        );
+
+        let missing_identifier_args = AgentLaunchConfig::new_for_fork(
+            AgentType::Grok,
+            PathBuf::from("/workspace"),
+            PathBuf::from("/workspace/.grok/sessions/%2Fworkspace/session-id/chat_history.jsonl"),
+        )
+        .to_cli_args();
+        assert!(
+            !missing_identifier_args.iter().any(|arg| arg.ends_with("chat_history.jsonl")),
+            "Grok launch args must never fall back to a chat_history path: {missing_identifier_args:?}"
+        );
     }
 }

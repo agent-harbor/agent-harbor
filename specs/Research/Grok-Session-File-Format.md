@@ -168,7 +168,11 @@ Telemetry only. Notable types: `turn_started`, `phase_changed`, `first_token`, `
 
 - Trim at JSONL line boundaries via `GrokSessionWriter::trim_session_file`.
 - Keep `assistant` + all matching `tool_result` lines paired (dangling tool synthesis on trim).
-- `updates.jsonl` / `rewind_points.jsonl` / `summary.json` trimming deferred (fork uses `chat_history.jsonl` only).
+- AHR-synthesized forks write `chat_history.jsonl` plus Grok companion files
+  (`summary.json`, `updates.jsonl`, `rewind_points.jsonl`) under the encoded
+  cwd / UUID session directory. Resume-home preparation preserves existing
+  companion files already in the target session directory; otherwise AH creates
+  empty update/rewind files rather than fabricating streaming update events.
 - Production writer: `crates/ah-agents/src/grok_session/session_writer.rs`.
 - Registered on `SessionForker` via `register_production_session_writers`.
 
