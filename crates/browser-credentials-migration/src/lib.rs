@@ -384,3 +384,63 @@ pub fn migrate_cookies(
         warnings: Vec::new(),
     })
 }
+
+/// Like [`migrate_cookies`], but **decrypts** each Chromium `v10`-encrypted
+/// cookie value (Linux basic/"peanuts" OSCrypt) and writes it back as
+/// **plaintext** (empty `encrypted_value`).
+///
+/// This bridges an OSCrypt **backend mismatch**: a standalone Chromium login
+/// writes `v10`-encrypted cookies, but an Electron automation profile launched
+/// with `--password-store=basic` runs OSCrypt in plaintext mode and cannot
+/// decrypt `v10` blobs (it drops them on load, presenting as a logged-out
+/// session). Re-encoding the values as plaintext makes them readable by the
+/// plaintext-mode target. Non-`v10` values (e.g. `v11` libsecret) are left
+/// unchanged and counted in the report's warnings.
+pub fn migrate_cookies_decrypted(
+    source: &dyn CookieReader,
+    target: &dyn CookieWriter,
+    domains: &[&str],
+) -> Result<MigrationReport, CookieError> {
+    let mut cookies = source.read_cookies(domains)?;
+
+    if cookies.is_empty() {
+        return Ok(MigrationReport {
+            warnings: vec!["No cookies found matching the given domains".to_string()],
+            ..Default::default()
+        });
+    }
+
+    let mut not_v10 = 0usize;
+    for cookie in &mut cookies {
+        if let CookieValue::ChromiumEncrypted { encrypted_blob, .. } = &cookie.value {
+            match crate::chromium::decrypt_v10_value(encrypted_blob) {
+                Some(plaintext) => {
+                    cookie.value =
+                        CookieValue::Plaintext(String::from_utf8_lossy(&plaintext).into_owned());
+                }
+                None => not_v10 += 1,
+            }
+        }
+    }
+
+    let mut domains_found: Vec<String> = cookies.iter().map(|c| c.domain.clone()).collect();
+    domains_found.sort();
+    domains_found.dedup();
+
+    let total = cookies.len();
+    let written = target.write_cookies(&cookies)?;
+
+    let mut warnings = Vec::new();
+    if not_v10 > 0 {
+        warnings.push(format!(
+            "{not_v10} cookie value(s) were not Linux v10/basic-encrypted and were copied unchanged"
+        ));
+    }
+
+    Ok(MigrationReport {
+        cookies_written: written,
+        cookies_skipped: total.saturating_sub(written),
+        domains_found,
+        warnings,
+    })
+}

@@ -176,6 +176,23 @@ function getProfilePathFromArgs(): string | null {
 // so that Chromium's DevToolsActivePort file is created in the profile directory.
 // This is needed for CDP self-connection via --remote-debugging-port=0.
 if (isAutomationMode) {
+  // Force the "basic" OSCrypt password store (Linux v10 / hardcoded "peanuts"
+  // key) instead of letting Chromium auto-detect gnome-libsecret / kwallet.
+  //
+  // Agent browser profiles are headless and portable: a profile may be created
+  // or logged into by one Chromium instance and driven by another (e.g. an
+  // interactive login then `ah ask`). Cookie values are encrypted by OSCrypt,
+  // and a libsecret (v11) backend cannot decrypt cookies written by a basic
+  // (v10) backend — Chromium silently drops the undecryptable cookies on load,
+  // which presents as a logged-out session. Auto-detection is also unstable on
+  // headless hosts (a dbus session may be present without a usable keyring).
+  // Pinning every automation Chromium to `basic` makes cookie stores decrypt
+  // consistently across instances. See the Agent Browser Profiles spec
+  // (“Cookie encryption / password store”). Must be set before app.whenReady().
+  if (process.platform === 'linux') {
+    app.commandLine.appendSwitch('password-store', 'basic');
+  }
+
   const profilePath = getProfilePathFromArgs();
   if (profilePath) {
     app.setPath('userData', profilePath);

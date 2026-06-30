@@ -11,7 +11,7 @@ use agent_browser_profiles_utils::cookie_check::{self, CookieVerification};
 use anyhow::{Context, Result};
 use browser_credentials_migration::{
     BrowserFamily, CookieReader, chromium::ChromiumCookieStore, discover_browsers,
-    firefox::FirefoxCookieStore, migrate_cookies,
+    firefox::FirefoxCookieStore, migrate_cookies, migrate_cookies_decrypted,
 };
 use chrono::Utc;
 use clap::{Args, Subcommand};
@@ -135,6 +135,13 @@ pub enum BrowserProfileCommands {
         #[arg(long, value_delimiter = ',')]
         services: Option<Vec<String>>,
 
+        /// Decrypt Chromium v10 (Linux basic/"peanuts") cookie values and write
+        /// them as plaintext. Needed when the target browser runs OSCrypt in
+        /// plaintext mode (e.g. Electron with `--password-store=basic`) and so
+        /// cannot decrypt the source's v10 blobs.
+        #[arg(long)]
+        decrypt: bool,
+
         /// Show what would be copied without writing
         #[arg(long)]
         dry_run: bool,
@@ -176,6 +183,7 @@ impl BrowserProfilesArgs {
                 from_path,
                 to_path,
                 services,
+                decrypt,
                 dry_run,
             } => cmd_copy_cookies(
                 from.as_deref(),
@@ -183,6 +191,7 @@ impl BrowserProfilesArgs {
                 from_path.as_deref(),
                 to_path.as_deref(),
                 services.as_deref(),
+                decrypt,
                 dry_run,
                 self.json,
             ),
@@ -902,6 +911,7 @@ fn cmd_copy_cookies(
     from_path: Option<&Path>,
     to_path: Option<&Path>,
     services: Option<&[String]>,
+    decrypt: bool,
     dry_run: bool,
     json_output: bool,
 ) -> Result<()> {
@@ -941,7 +951,11 @@ fn cmd_copy_cookies(
     }
 
     let target = ChromiumCookieStore::new(&to_chromium);
-    let report = migrate_cookies(&source, &target, &domain_refs)?;
+    let report = if decrypt {
+        migrate_cookies_decrypted(&source, &target, &domain_refs)?
+    } else {
+        migrate_cookies(&source, &target, &domain_refs)?
+    };
 
     if json_output {
         println!(

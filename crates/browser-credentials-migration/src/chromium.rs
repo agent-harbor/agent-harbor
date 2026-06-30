@@ -43,6 +43,67 @@ fn unix_seconds_to_chromium(unix_s: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Linux v10 cookie decryption ("basic" / "peanuts" OSCrypt)
+// ---------------------------------------------------------------------------
+
+/// Decrypt a Chromium `v10` cookie value as encrypted by the Linux **basic**
+/// OSCrypt backend (the hardcoded "peanuts" password).
+///
+/// Returns the plaintext value (with the 32-byte SHA-256 domain-binding prefix
+/// that modern Chromium prepends already stripped), or `None` if the blob is
+/// not `v10`-encrypted or cannot be decrypted.
+///
+/// This exists for the **decrypt-to-plaintext** migration path: when the target
+/// browser runs OSCrypt in plaintext mode (e.g. Electron launched with
+/// `--password-store=basic`, which on some builds stores cookie values
+/// unencrypted), it cannot decrypt `v10` blobs written by a standalone Chromium,
+/// and silently drops them on load. Re-encoding the values as plaintext lets the
+/// target read them. See `migrate_cookies_decrypted` and the Agent Browser
+/// Profiles spec ("Cookie encryption / OSCrypt password store").
+pub fn decrypt_v10_value(blob: &[u8]) -> Option<Vec<u8>> {
+    use aes::Aes128;
+    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+
+    // Only the Linux "v10" (basic/peanuts) scheme is handled here. "v11"
+    // (libsecret keyring) requires the live keyring secret and is out of scope.
+    if blob.len() < 3 || &blob[0..3] != b"v10" {
+        return None;
+    }
+    let ciphertext = &blob[3..];
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        return None;
+    }
+
+    // Key = PBKDF2-HMAC-SHA1("peanuts", "saltysalt", iterations=1, dkLen=16).
+    // With a single iteration this is simply HMAC-SHA1(password, salt || 0x00000001)
+    // truncated to 16 bytes.
+    let mut mac = Hmac::<Sha1>::new_from_slice(b"peanuts").ok()?;
+    mac.update(b"saltysalt");
+    mac.update(&[0, 0, 0, 1]);
+    let derived = mac.finalize().into_bytes();
+    let key: [u8; 16] = derived[..16].try_into().ok()?;
+
+    // IV is 16 space bytes; AES-128-CBC with PKCS7 padding.
+    let iv = [0x20u8; 16];
+    type Dec = cbc::Decryptor<Aes128>;
+    let plaintext = Dec::new(&key.into(), &iv.into())
+        .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+        .ok()?;
+
+    // Modern Chromium prepends a 32-byte SHA-256 of the cookie's domain to the
+    // plaintext before encryption (domain binding). Strip it to recover the
+    // actual value. Older cookies have no prefix; if the blob is shorter than
+    // 32 bytes there is nothing to strip.
+    if plaintext.len() >= 32 {
+        Some(plaintext[32..].to_vec())
+    } else {
+        Some(plaintext)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ChromiumCookieStore
 // ---------------------------------------------------------------------------
 

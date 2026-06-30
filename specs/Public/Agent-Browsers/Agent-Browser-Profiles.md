@@ -167,3 +167,65 @@ the migration is idempotent.
 
 - Profile contents may include cookies and tokens protected by OS keychains. Profiles generally do not port across different machines/OSes. Treat them as per‑user, per‑machine.
 - Never commit profile directories to source control.
+
+### Cookie Encryption and the OSCrypt Password Store (Linux)
+
+A profile may be **created or logged into** by one Chromium-family process and
+later **driven** by another — for example an interactive `ah browser-profiles
+login` (or `ah desktop login-session`) using a standalone Chromium, followed by
+`ah ask` driving the **Electron** automation browser. For this to work, both
+processes must agree on how cookie values are encrypted on disk.
+
+On Linux, Chromium encrypts cookie/password values via **OSCrypt**, which picks a
+backend by auto-detecting the desktop environment unless `--password-store` is
+passed:
+
+- **`basic`** — no keyring. Depending on the build this means either the
+  hardcoded "peanuts" key (`v10` prefix on `encrypted_value`) or storing values
+  **unencrypted** in the `value` column. Notably, on the same machine a
+  standalone Chromium under `--password-store=basic` may write **`v10`-encrypted**
+  cookies while Electron under `--password-store=basic` writes **plaintext** —
+  the same flag, different on-disk form.
+- **`gnome-libsecret` / `kwallet`** — a per-user key from the Secret Service /
+  keyring (`v11` prefix).
+
+A process whose OSCrypt backend differs from the one that wrote the cookies
+**cannot decrypt them and silently drops them on load**, which presents as a
+logged-out session even though the cookies are physically present in the DB.
+This is the root cause behind "I logged in but `ah ask` says I'm not
+authenticated." Auto-detection is also unreliable on headless hosts (a dbus
+session may be present without a usable keyring).
+
+**Rules for agent browser profiles:**
+
+1. **Pin the password store.** All automation Chromium/Electron processes launch
+   with `--password-store=basic` so cookie stores are written and read in a
+   single, consistent mode regardless of keyring availability. (Implemented for
+   the Electron automation app in `electron-app`'s main process when
+   `--automation-mode` is set.)
+2. **Prefer same-browser login.** Logging in with the *same* browser that drives
+   the automation avoids any cross-store transfer.
+3. **Cross-store transfer requires re-encoding, not byte-copying.** Cookie
+   blobs are encryption-mode-specific; copying them verbatim across mismatched
+   backends fails. To import a standalone-Chromium (`v10`) login into a
+   plaintext-mode Electron profile, **decrypt and re-store as plaintext**:
+
+   ```bash
+   ah browser-profiles copy-cookies \
+     --from-path <profile>/browsers/chromium/Default \
+     --to-path   <profile>/browsers/chromium \
+     --services chatgpt --decrypt
+   ```
+
+   `--decrypt` decrypts Linux `v10`/basic ("peanuts") values and writes them to
+   the `value` column with an empty `encrypted_value`, which a plaintext-mode
+   target reads directly. (`v11`/libsecret values are left unchanged, since they
+   require the live keyring secret.) Note the **store-location** detail: a full
+   Chromium browser keeps cookies under `…/chromium/Default/Cookies`, while an
+   Electron `session.fromPath(…/chromium)` reads `…/chromium/Cookies` — hence the
+   explicit `--from-path`/`--to-path`.
+
+**Security note:** plaintext cookie storage trades on-disk confidentiality for
+portability. It is acceptable only because agent browser profiles are already
+sensitive, per-user, per-machine artifacts (see above) — never commit them, and
+keep them under user-only permissions.
