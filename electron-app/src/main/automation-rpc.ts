@@ -1388,8 +1388,14 @@ export class AutomationRpcServer {
   ): Promise<Page> {
     const browser = await this.ensureCdpBrowser();
     const marker = `ah-browser-instance:${instance.id}`;
+    // NOTE: the trailing `undefined` is load-bearing. `Object.defineProperty`
+    // returns its target object (here `window`), and `executeJavaScript`
+    // structured-clones the script's completion value back to the main process.
+    // Returning `window` makes that clone throw "An object could not be cloned"
+    // (electron/electron#23722), which aborts every attach. Evaluate to a
+    // serializable value instead.
     await instance.window.webContents.executeJavaScript(
-      `Object.defineProperty(window, "__ahBrowserInstanceId", { value: ${JSON.stringify(marker)}, configurable: true });`,
+      `Object.defineProperty(window, "__ahBrowserInstanceId", { value: ${JSON.stringify(marker)}, configurable: true }); undefined;`,
       true,
     );
 
