@@ -193,6 +193,21 @@ if (isAutomationMode) {
     app.commandLine.appendSwitch('password-store', 'basic');
   }
 
+  // Anti-bot evasion for automated logins to real sites (e.g. chatgpt.com).
+  // Two tells must be removed or the site's edge returns 403 to every
+  // `/backend-api/*` request (the UI renders but no conversation can start):
+  //   1. `navigator.webdriver === true` — set because the window is driven over
+  //      CDP. `--disable-blink-features=AutomationControlled` removes it (a JS
+  //      override is shadowed by the non-configurable prototype property).
+  //   2. A User-Agent containing "Electron"/the app name — also fingerprint-binds
+  //      cookies like Cloudflare's `cf_clearance`, which were obtained by the
+  //      Chromium that performed the login. Present a plain Chrome UA instead.
+  app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
+  const chromeMajor = process.versions.chrome?.split('.')[0] ?? '131';
+  app.userAgentFallback =
+    `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ` +
+    `Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
+
   const profilePath = getProfilePathFromArgs();
   if (profilePath) {
     app.setPath('userData', profilePath);

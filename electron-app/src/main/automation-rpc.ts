@@ -1792,6 +1792,55 @@ export class AutomationRpcServer {
       const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
       session.page = page;
 
+      // The automation window is hidden / offscreen, so the page reports
+      // `document.visibilityState === 'hidden'`. ChatGPT (and many SPAs) pause
+      // or never start response streaming for a backgrounded tab — the assistant
+      // turn appears but no tokens arrive. Defeat that: stop Electron's
+      // background throttling and spoof the Page Visibility API to always report
+      // a visible, focused tab (applied to the current document and re-applied on
+      // every future navigation).
+      try {
+        instance.window.webContents.setBackgroundThrottling(false);
+      } catch {
+        /* best effort */
+      }
+      // Stealth + visibility init script, applied before any page script runs.
+      // - `navigator.webdriver === true` is the primary automation tell:
+      //   chatgpt.com's edge returns 403 to every /backend-api/* call when it is
+      //   set, so the UI renders but no conversation can start. Hide it.
+      // - Page Visibility is spoofed visible (the window is offscreen/hidden, and
+      //   ChatGPT pauses streaming for backgrounded tabs).
+      const stealthSpoof = () => {
+        try {
+          Object.defineProperty(navigator, 'webdriver', { configurable: true, get: () => false });
+        } catch {
+          /* ignore */
+        }
+        try {
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            get: () => 'visible',
+          });
+          Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (document as any).hasFocus = () => true;
+        } catch {
+          /* page may restrict redefinition */
+        }
+      };
+      await page.addInitScript(stealthSpoof);
+      // The initial navigation already happened (with webdriver=true → 403s), so
+      // reload once to re-fetch the app with the stealth script in place.
+      await page
+        .reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs })
+        .catch(() => undefined);
+      await page
+        .evaluate(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+          window.dispatchEvent(new Event('focus'));
+        })
+        .catch(() => undefined);
+
       await page
         .waitForLoadState('domcontentloaded', { timeout: timeoutMs })
         .catch(() => undefined);
@@ -1826,13 +1875,19 @@ export class AutomationRpcServer {
       // Update session state
       session.state = 'ready';
 
-      // Wait for the page to fully render before checking auth.
-      // domcontentloaded fires before React renders the UI elements
-      // that verifyLogin checks for.
-      await new Promise(resolve => setTimeout(resolve, 3000));
-
-      // Verify authentication
-      const loginStatus = await adapter.verifyLogin(frame);
+      // Verify authentication. domcontentloaded fires before React renders the
+      // UI elements verifyLogin checks for, and on slow / headless / GPU-less
+      // hosts that render can take many seconds — a single fixed-delay check
+      // races it and returns 'unknown' (neither logged-in nor logged-out
+      // matched), which is then misreported as "not authenticated". Poll
+      // instead: accept the first 'authenticated', otherwise keep checking up to
+      // a deadline before giving up.
+      let loginStatus = await adapter.verifyLogin(frame);
+      const authDeadline = Date.now() + 25000;
+      while (loginStatus.status !== 'authenticated' && Date.now() < authDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        loginStatus = await adapter.verifyLogin(frame);
+      }
 
       if (loginStatus.status !== 'authenticated') {
         const pageUrl = frame.url();

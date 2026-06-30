@@ -379,6 +379,16 @@ export class ChatGptAdapter extends ChatServiceAdapter {
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
+        // No assistant text has been extracted yet and the no-response window
+        // elapsed. Before giving up, check whether a response is actively
+        // generating — the assistant turn can sit in a `aria-busy`/
+        // `result-streaming` state (no extractable text yet) for longer than
+        // `maxWaitForResponseMs`, especially on slow/headless hosts. If it is
+        // still streaming, keep waiting (up to the overall `timeout`).
+        if (await this.isStreaming(frame)) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          continue;
+        }
         // For deep research, check if research is still in progress before
         // giving up. The stop button disappears early but the research
         // continues in the background (shown as a progress bar/plan).
@@ -505,22 +515,34 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @returns True if streaming is in progress (stop button visible)
    */
   async isStreaming(frame: Frame): Promise<boolean> {
+    // Primary signal: ChatGPT marks the in-progress assistant turn with
+    // `aria-busy="true"` while generating, `.result-streaming` while tokens
+    // stream, and `.result-thinking` while a reasoning ("Thinking") model works
+    // (which can pause between steps for many seconds with no visible text).
+    // These are more robust than the stop-button selector, which changes often.
+    const busy = await frame
+      .evaluate(
+        () =>
+          !!document.querySelector(
+            '[data-message-author-role="assistant"] [aria-busy="true"], .result-streaming, .result-thinking',
+          ),
+      )
+      .catch(() => false);
+    if (busy) {
+      return true;
+    }
+
+    // Fallback: the stop button (visible only during generation).
     const stopSelectorObj = this.stopSelector();
     if (!stopSelectorObj) {
       return false;
     }
-
-    // Cast to SelectorBuilder to access findOn method
     const builder = stopSelectorObj as import('../selector.js').SelectorBuilder;
     const stopButton = await builder.findOn(frame);
-
     if (!stopButton) {
       return false;
     }
-
-    // Check if the stop button is visible (not hidden via display:none or similar)
-    const isVisible = await stopButton.isVisible();
-    return isVisible;
+    return stopButton.isVisible();
   }
 
   /**
