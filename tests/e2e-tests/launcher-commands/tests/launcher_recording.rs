@@ -101,6 +101,47 @@ fn test_grok_wrappable_by_record() {
     );
 }
 
+/// Verify that `ah agy` exposes the flags needed for record wrapping.
+#[test]
+fn test_agy_wrappable_by_record() {
+    let ah_bin = resolve_ah_bin();
+
+    let output = Command::new(&ah_bin)
+        .args(["agy", "--help"])
+        .output()
+        .expect("Failed to run ah agy --help");
+
+    assert!(
+        output.status.success(),
+        "ah agy --help failed with exit code {:?}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        stdout.contains("--non-interactive"),
+        "Missing --non-interactive flag in help output:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("--no-sandbox"),
+        "Missing --no-sandbox flag in help output:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("--cwd"),
+        "Missing --cwd flag in help output:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("--llm-api"),
+        "Missing --llm-api flag in help output:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("PROMPT") || stdout.contains("prompt"),
+        "Missing PROMPT positional arg in help output:\n{stdout}"
+    );
+}
+
 /// Verify that all expected agent launcher subcommands exist and respond to --help.
 #[test]
 fn test_all_agent_launchers_exist() {
@@ -108,7 +149,7 @@ fn test_all_agent_launchers_exist() {
 
     let agents = [
         "codex", "claude", "copilot", "gemini", "goose", "grok", "amp", "cursor", "opencode",
-        "qwen",
+        "qwen", "agy",
     ];
 
     for agent in agents {
