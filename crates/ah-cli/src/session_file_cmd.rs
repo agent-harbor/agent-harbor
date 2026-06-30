@@ -677,7 +677,11 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::LlmRequest(_)
         | SessionEvent::ContextFiles(_)
         | SessionEvent::FleetFence(_)
-        | SessionEvent::FleetHost(_) => None,
+        | SessionEvent::FleetHost(_)
+        | SessionEvent::SessionStarted(_)
+        | SessionEvent::SessionAwaitingInput(_)
+        | SessionEvent::SessionResumed(_)
+        | SessionEvent::SessionEnded(_) => None,
     }
 }
 

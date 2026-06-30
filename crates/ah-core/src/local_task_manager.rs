@@ -2265,6 +2265,18 @@ impl GenericLocalTaskManager {
                                 String::from_utf8_lossy(&e.host)
                             )
                         }
+                        ah_rest_api_contract::types::SessionEvent::SessionStarted(_) => {
+                            "SessionStarted".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionAwaitingInput(_) => {
+                            "SessionAwaitingInput".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionResumed(_) => {
+                            "SessionResumed".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionEnded(_) => {
+                            "SessionEnded".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3547,6 +3559,14 @@ fn convert_api_session_event(
         // requiring downstream consumers to model multi-OS leader/follower
         // semantics.
         ApiSessionEvent::FleetFence(_) | ApiSessionEvent::FleetHost(_) => None,
+        // Session-lifecycle transition events are consumed by the REST SSE /
+        // analytics surfaces; the local task-manager has no domain-typed
+        // projection for them, so drop them here to keep the wire decoder
+        // exhaustive without requiring downstream consumers to model them.
+        ApiSessionEvent::SessionStarted(_)
+        | ApiSessionEvent::SessionAwaitingInput(_)
+        | ApiSessionEvent::SessionResumed(_)
+        | ApiSessionEvent::SessionEnded(_) => None,
     }
 }
 

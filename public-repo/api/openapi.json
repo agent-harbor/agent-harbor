@@ -5433,6 +5433,31 @@
           }
         }
       },
+      "SessionAwaitingInputEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the session requested input and parked, going\n`Dormant` waiting on a human/Manager reply.\n\nCarries the opening request (e.g. the feedback-request id) so consumers can\ncorrelate the wait with the request that opened it.",
+        "required": [
+          "request",
+          "timestamp"
+        ],
+        "properties": {
+          "request": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The request that opened the wait (e.g. a feedback-request id). UTF-8\nencoded for SSZ compatibility."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionBranchFromMomentRequest": {
         "type": "object",
         "description": "Request body for `POST /api/v1/sessions/{id}/session-branch`.",
@@ -5804,6 +5829,15 @@
           }
         }
       },
+      "SessionDeliverer": {
+        "type": "string",
+        "description": "Who delivered the message that resumed a dormant session.\n\nCarried by [`SessionEvent::SessionResumed`] so downstream consumers can\ndistinguish a human-resolved wait from a Manager-resolved or\nsystem-initiated one. The Prevented-Halts metric\n(`specs/Public/Prevented-Halts-Metric.md`) reads the `SessionResumed` event\nwith `deliverer = Manager` to count Manager-driven continuations.",
+        "enum": [
+          "human",
+          "manager",
+          "system"
+        ]
+      },
       "SessionDiffEvent": {
         "type": "object",
         "description": "Diff event emitted after automatic snapshotting",
@@ -5981,6 +6015,35 @@
           "to": {
             "$ref": "#/components/schemas/SnapshotReference",
             "description": "Session end/head snapshot."
+          }
+        }
+      },
+      "SessionEndOutcome": {
+        "type": "string",
+        "description": "Why a session terminated, carried by [`SessionEvent::SessionEnded`].",
+        "enum": [
+          "completed",
+          "failed",
+          "cancelled"
+        ]
+      },
+      "SessionEndedEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the session terminated.\n\nCarries the terminal [`SessionEndOutcome`] (completed / failed / cancelled).",
+        "required": [
+          "outcome",
+          "timestamp"
+        ],
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/SessionEndOutcome",
+            "description": "Why the session terminated."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
           }
         }
       },
@@ -6482,6 +6545,98 @@
               }
             ],
             "description": "Fleet per-host event (started/progress/complete/failed)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionStartedEvent",
+                "description": "Session-lifecycle: the session's first live process started."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_started"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the session's first live process started."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAwaitingInputEvent",
+                "description": "Session-lifecycle: the session parked awaiting input (became Dormant)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_awaiting_input"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the session parked awaiting input (became Dormant)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionResumedEvent",
+                "description": "Session-lifecycle: a delivered message resumed the session from Dormant."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_resumed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: a delivered message resumed the session from Dormant."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionEndedEvent",
+                "description": "Session-lifecycle: the session terminated (completed/failed/cancelled)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_ended"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the session terminated (completed/failed/cancelled)."
           }
         ]
       },
@@ -7647,6 +7802,26 @@
           }
         }
       },
+      "SessionResumedEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: a queued/delivered message caused the session to\nleave `Dormant`.\n\nCarries the [`SessionDeliverer`] (human / Manager / system) so analytics can\ndistinguish a human-resolved wait from a Manager-resolved one and so the\nPrevented-Halts metric can count Manager-driven continuations.",
+        "required": [
+          "deliverer",
+          "timestamp"
+        ],
+        "properties": {
+          "deliverer": {
+            "$ref": "#/components/schemas/SessionDeliverer",
+            "description": "Who delivered the resuming message."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionSeekRequest": {
         "type": "object",
         "description": "Request body for read-only session timeline seeking.",
@@ -7724,6 +7899,21 @@
           },
           "workspaceView": {
             "type": "string"
+          }
+        }
+      },
+      "SessionStartedEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the session's first live process started.\n\nPart of the canonical lifecycle transition events defined in\n`specs/Public/Session-Lifecycle.md`. Emitted by the `Session` abstraction\nwhen its first backing agent process starts.",
+        "required": [
+          "timestamp"
+        ],
+        "properties": {
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
           }
         }
       },

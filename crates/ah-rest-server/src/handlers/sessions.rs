@@ -223,6 +223,10 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextFiles(_) => "context_files",
         SessionEvent::FleetFence(_) => "fleet_fence",
         SessionEvent::FleetHost(_) => "fleet_host",
+        SessionEvent::SessionStarted(_) => "session_started",
+        SessionEvent::SessionAwaitingInput(_) => "session_awaiting_input",
+        SessionEvent::SessionResumed(_) => "session_resumed",
+        SessionEvent::SessionEnded(_) => "session_ended",
     }
 }
 
@@ -304,6 +308,17 @@ fn event_label(event: &SessionEvent) -> String {
             let kind = String::from_utf8_lossy(&event.kind);
             let host = String::from_utf8_lossy(&event.host);
             format!("Fleet host {host} {kind}")
+        }
+        SessionEvent::SessionStarted(_) => "Session started".to_string(),
+        SessionEvent::SessionAwaitingInput(event) => {
+            let request = String::from_utf8_lossy(&event.request);
+            format!("Session awaiting input: {request}")
+        }
+        SessionEvent::SessionResumed(event) => {
+            format!("Session resumed by {:?}", event.deliverer)
+        }
+        SessionEvent::SessionEnded(event) => {
+            format!("Session ended: {:?}", event.outcome)
         }
     }
 }

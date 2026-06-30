@@ -422,6 +422,23 @@ impl AgentStatusArgs {
                 let os = String::from_utf8_lossy(&e.os);
                 println!("[{}] FLEET_HOST {} {} ({})", timestamp, kind, host, os);
             }
+            SessionEvent::SessionStarted(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] SESSION_STARTED", timestamp);
+            }
+            SessionEvent::SessionAwaitingInput(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let request = String::from_utf8_lossy(&e.request);
+                println!("[{}] SESSION_AWAITING_INPUT: {}", timestamp, request);
+            }
+            SessionEvent::SessionResumed(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] SESSION_RESUMED: {:?}", timestamp, e.deliverer);
+            }
+            SessionEvent::SessionEnded(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] SESSION_ENDED: {:?}", timestamp, e.outcome);
+            }
         }
     }
 }

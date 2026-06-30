@@ -36,4 +36,5 @@ validator = { version = "0.18", features = ["derive"] }
 
 [dev-dependencies]
 jsonschema = "0.29"
+ssz = { package = "ethereum_ssz", version = "0.8" }
 tokio = { workspace = true }

@@ -30,9 +30,49 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::SessionLiveness;
+use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome, SessionEvent, SessionStatus};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::SharedRunningAgent;
+
+/// Sink that receives the canonical session-lifecycle transition events emitted
+/// by a [`Session`] as it changes state.
+///
+/// Per `specs/Public/Session-Lifecycle.md` the `Session` emits timestamped
+/// `SessionStarted` / `SessionAwaitingInput` / `SessionResumed` / `SessionEnded`
+/// events into the recorded session-event stream. This trait is the seam
+/// through which those events are persisted: `ah-running-agent` stays free of
+/// any storage dependency, while the daemon / REST layer supplies a sink that
+/// writes to the recorded [`SessionEvent`] stream.
+///
+/// # Liveness reconciliation
+///
+/// M0 left two derivations of liveness — the in-memory [`Session::liveness`]
+/// (which probes the backing process) and the REST projection from the
+/// persisted `status` column — which can diverge if a process exits without
+/// the persisted status being updated. To keep them in agreement on the
+/// transitions M3 owns, every emitting transition reports, via
+/// [`SessionLifecycleSink::persist_status`], the persisted [`SessionStatus`]
+/// whose [`SessionStatus::liveness`] matches the new in-memory liveness. In
+/// particular, [`Session::end`] persists a `Dormant`-mapped status alongside
+/// the `SessionEnded` event so a process-exit / park transition never leaves
+/// the REST projection reporting `Live`.
+pub trait SessionLifecycleSink: Send + Sync {
+    /// Record a lifecycle event into the durable recorded session-event stream.
+    fn record_event(&self, session_id: &str, event: SessionEvent);
+
+    /// Persist the session's execution status so the REST projection's
+    /// liveness derivation agrees with the in-memory runtime liveness. Called
+    /// by every emitting transition with a status whose
+    /// [`SessionStatus::liveness`] equals the new [`SessionLiveness`].
+    fn persist_status(&self, session_id: &str, status: SessionStatus);
+}
+
+/// Current wall-clock time in Unix milliseconds, the timestamp encoding used by
+/// the recorded [`SessionEvent`] stream.
+fn now_millis() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
 
 /// The durable identity of a session.
 ///
@@ -79,6 +119,11 @@ pub struct Session {
     /// This is the explicit transient marker for the `Resuming` state; it is
     /// cleared once a fresh handle is adopted via [`Session::adopt`].
     resuming: bool,
+    /// Optional sink that receives lifecycle transition events. When absent,
+    /// the emitting transition methods perform the state change only (no
+    /// events are recorded). The daemon / REST layer attaches a sink via
+    /// [`Session::set_lifecycle_sink`].
+    lifecycle: Option<Arc<dyn SessionLifecycleSink>>,
 }
 
 impl Session {
@@ -90,6 +135,7 @@ impl Session {
             identity: SessionIdentity::new(session_id),
             agent: None,
             resuming: false,
+            lifecycle: None,
         }
     }
 
@@ -99,6 +145,7 @@ impl Session {
             identity: SessionIdentity::new(session_id),
             agent: Some(agent),
             resuming: false,
+            lifecycle: None,
         }
     }
 
@@ -165,6 +212,84 @@ impl Session {
     pub fn mark_dormant(&mut self) {
         self.agent = None;
         self.resuming = false;
+    }
+
+    /// Attach the [`SessionLifecycleSink`] that receives this session's
+    /// lifecycle transition events. Replaces any previously attached sink.
+    pub fn set_lifecycle_sink(&mut self, sink: Arc<dyn SessionLifecycleSink>) {
+        self.lifecycle = Some(sink);
+    }
+
+    /// `true` if a lifecycle sink is attached.
+    pub fn has_lifecycle_sink(&self) -> bool {
+        self.lifecycle.is_some()
+    }
+
+    fn emit(&self, event: SessionEvent) {
+        if let Some(sink) = self.lifecycle.as_ref() {
+            sink.record_event(self.session_id(), event);
+        }
+    }
+
+    fn persist_status(&self, status: SessionStatus) {
+        if let Some(sink) = self.lifecycle.as_ref() {
+            sink.persist_status(self.session_id(), status);
+        }
+    }
+
+    /// Transition: the session's **first live process starts**. Adopts `agent`,
+    /// transitions to `Live`, and emits [`SessionEvent::SessionStarted`].
+    ///
+    /// This is the start-of-life transition; a process materialized while
+    /// *resuming* a dormant session is installed with [`Session::adopt`]
+    /// instead (the `SessionResumed` event having been emitted at
+    /// [`Session::resume`]), so `SessionStarted` is emitted exactly once.
+    pub fn start(&mut self, agent: SharedRunningAgent) {
+        self.adopt(agent);
+        self.persist_status(SessionStatus::Running);
+        self.emit(SessionEvent::session_started(now_millis()));
+    }
+
+    /// Transition: the session **requests input and parks**, going `Dormant`
+    /// waiting on a human/Manager reply. Drops the live handle and emits
+    /// [`SessionEvent::SessionAwaitingInput`] carrying the `request` that opened
+    /// the wait (e.g. a feedback-request id).
+    ///
+    /// Persists a `Dormant`-mapped status (`Paused`) so the REST projection
+    /// agrees with the in-memory liveness while the session is parked.
+    pub fn await_input(&mut self, request: impl Into<String>) {
+        self.mark_dormant();
+        self.persist_status(SessionStatus::Paused);
+        self.emit(SessionEvent::session_awaiting_input(request, now_millis()));
+    }
+
+    /// Transition: a queued/delivered message **resumes the session from
+    /// `Dormant`**. Marks the session `Resuming` and emits
+    /// [`SessionEvent::SessionResumed`] carrying the `deliverer` (human /
+    /// Manager / system) of the resuming message. The freshly materialized live
+    /// handle is installed afterwards with [`Session::adopt`].
+    ///
+    /// The `deliverer` is what lets the Prevented-Halts metric
+    /// (`specs/Public/Prevented-Halts-Metric.md`) count Manager-driven
+    /// continuations (`deliverer = Manager`).
+    pub fn resume(&mut self, deliverer: SessionDeliverer) {
+        self.mark_resuming();
+        self.persist_status(SessionStatus::Resuming);
+        self.emit(SessionEvent::session_resumed(deliverer, now_millis()));
+    }
+
+    /// Transition: the session **terminates** (completed / failed / cancelled).
+    /// Drops the backing process (returning to `Dormant`) and emits
+    /// [`SessionEvent::SessionEnded`] carrying the terminal `outcome`.
+    ///
+    /// Reconciliation: this also persists the `Dormant`-mapped status for the
+    /// outcome (via [`SessionEndOutcome::to_status`]) so the process-exit / park
+    /// transition can never leave the REST projection reporting `Live` while
+    /// the in-memory runtime liveness is `Dormant`.
+    pub fn end(&mut self, outcome: SessionEndOutcome) {
+        self.mark_dormant();
+        self.persist_status(outcome.to_status());
+        self.emit(SessionEvent::session_ended(outcome, now_millis()));
     }
 }
 

@@ -88,20 +88,50 @@
 
 ** M3: Session Lifecycle Events
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Add =SessionStarted=, =SessionAwaitingInput=, =SessionResumed=, =SessionEnded= variants to the recorded =SessionEvent= stream (none exist today)
-    - [ ] =SessionAwaitingInput= carries the opening request (e.g. feedback-request id); =SessionResumed= carries the deliverer (human | manager | system)
-    - [ ] Emit the events at the corresponding Session state transitions
+    - [X] Add =SessionStarted=, =SessionAwaitingInput=, =SessionResumed=, =SessionEnded= variants to the recorded =SessionEvent= stream (none exist today)
+    - [X] =SessionAwaitingInput= carries the opening request (e.g. feedback-request id); =SessionResumed= carries the deliverer (human | manager | system)
+    - [X] Emit the events at the corresponding Session state transitions
+
+    Implementation notes:
+    - Variants + payload structs (=SessionStartedEvent=, =SessionAwaitingInputEvent=,
+      =SessionResumedEvent=, =SessionEndedEvent=), the =SessionDeliverer= (human/manager/system)
+      and =SessionEndOutcome= (completed/failed/cancelled) enums, and their constructors live in
+      =crates/ah-rest-api-contract/src/types.rs= (appended to the SSZ union so existing
+      discriminants are undisturbed).
+    - The =Session= abstraction emits the events at its transitions via a =SessionLifecycleSink=
+      seam in =crates/ah-running-agent/src/session.rs=: =start= → =SessionStarted=, =await_input=
+      → =SessionAwaitingInput=, =resume(deliverer)= → =SessionResumed=, =end(outcome)= →
+      =SessionEnded=. The M0 state primitives (=mark_resuming=/=adopt=/=mark_dormant=) are
+      retained unchanged.
+    - Liveness reconciliation (M0-review carry-over): every emitting transition also persists,
+      through the sink, the =SessionStatus= whose =liveness()= matches the new in-memory liveness;
+      in particular =end= persists a Dormant-mapped status (=SessionEndOutcome::to_status=) so the
+      in-memory runtime liveness and the REST projection can never diverge on the transitions M3
+      owns. Wiring the registry+sink into the live request flow is M1/M2 delivery; this milestone
+      implements and tests the event-emission + reconciliation seam.
 
 *** Verification
     - test_name: test_lifecycle_events_emitted_on_transitions
       description: Started/AwaitingInput/Resumed/Ended events are emitted at the matching Session state transitions with their payloads
-      status: pending
+      status: passing
 
     - test_name: test_resumed_event_carries_deliverer
       description: SessionResumed records whether a human, the Manager, or the system delivered the resuming message
-      status: pending
+      status: passing
+
+    - test_name: test_session_ended_persists_dormant_mapped_status
+      description: The SessionEnded transition persists a Dormant-mapped status so in-memory liveness and the REST projection agree (M0-review reconciliation carry-over)
+      status: passing
+
+    - test_name: integration_rest_api_session_lifecycle_event_sse_stream
+      description: Higher-layer wire contract — the four lifecycle variants tag the SSE envelope with their canonical kinds and round-trip losslessly through both JSON and SSZ
+      status: passing
+
+    - test_name: session_resumed_event_carries_deliverer_for_metric
+      description: SessionResumed serializes the deliverer (incl. deliverer=manager that the Prevented-Halts metric reads) and round-trips
+      status: passing

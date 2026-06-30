@@ -227,6 +227,10 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::FleetFence(_) | SessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::SessionStarted(_)
+        | SessionEvent::SessionAwaitingInput(_)
+        | SessionEvent::SessionResumed(_)
+        | SessionEvent::SessionEnded(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

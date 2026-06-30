@@ -130,6 +130,17 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.host),
             bytes_to_string(&evt.kind)
         )),
+        ApiSessionEvent::SessionStarted(_) => agent_chunk("[session started]"),
+        ApiSessionEvent::SessionAwaitingInput(evt) => agent_chunk(&format!(
+            "[session awaiting input] {}",
+            bytes_to_string(&evt.request)
+        )),
+        ApiSessionEvent::SessionResumed(evt) => {
+            agent_chunk(&format!("[session resumed] {:?}", evt.deliverer))
+        }
+        ApiSessionEvent::SessionEnded(evt) => {
+            agent_chunk(&format!("[session ended] {:?}", evt.outcome))
+        }
     };
 
     SessionNotification {
@@ -1057,6 +1068,25 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "output": evt.output.as_ref().map(|o| bytes_to_string(o)),
             "stream": evt.stream.as_ref().map(|s| bytes_to_string(s)),
             "message": evt.message.as_ref().map(|m| bytes_to_string(m)),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionStarted(evt) => json!({
+            "type": "session_started",
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionAwaitingInput(evt) => json!({
+            "type": "session_awaiting_input",
+            "request": bytes_to_string(&evt.request),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionResumed(evt) => json!({
+            "type": "session_resumed",
+            "deliverer": evt.deliverer,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionEnded(evt) => json!({
+            "type": "session_ended",
+            "outcome": evt.outcome,
             "timestamp": evt.timestamp,
         }),
     }

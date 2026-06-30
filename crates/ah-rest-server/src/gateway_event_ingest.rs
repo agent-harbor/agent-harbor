@@ -54,7 +54,11 @@ pub fn classify(event: &SessionEvent) -> DataClass {
         | SessionEvent::Workspace(_)
         | SessionEvent::Delegation(_)
         | SessionEvent::SubAgent(_)
-        | SessionEvent::FleetFence(_) => DataClass::Lifecycle,
+        | SessionEvent::FleetFence(_)
+        | SessionEvent::SessionStarted(_)
+        | SessionEvent::SessionAwaitingInput(_)
+        | SessionEvent::SessionResumed(_)
+        | SessionEvent::SessionEnded(_) => DataClass::Lifecycle,
         // Command/tool outcomes + errors — never dropped (audit/command-outcome).
         SessionEvent::ToolResult(_) | SessionEvent::Error(_) | SessionEvent::TurnComplete(_) => {
             DataClass::CommandOutcome
@@ -331,5 +335,9 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextFiles(_) => "context_files",
         SessionEvent::FleetFence(_) => "fleet_fence",
         SessionEvent::FleetHost(_) => "fleet_host",
+        SessionEvent::SessionStarted(_) => "session_started",
+        SessionEvent::SessionAwaitingInput(_) => "session_awaiting_input",
+        SessionEvent::SessionResumed(_) => "session_resumed",
+        SessionEvent::SessionEnded(_) => "session_ended",
     }
 }

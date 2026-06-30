@@ -286,6 +286,75 @@ pub enum SessionToolStatus {
     Failed,
 }
 
+/// Who delivered the message that resumed a dormant session.
+///
+/// Carried by [`SessionEvent::SessionResumed`] so downstream consumers can
+/// distinguish a human-resolved wait from a Manager-resolved or
+/// system-initiated one. The Prevented-Halts metric
+/// (`specs/Public/Prevented-Halts-Metric.md`) reads the `SessionResumed` event
+/// with `deliverer = Manager` to count Manager-driven continuations.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+#[ssz(enum_behaviour = "tag")]
+pub enum SessionDeliverer {
+    /// A human delivered the resuming message (WebUI/TUI/chat).
+    Human,
+    /// The Manager Agent delivered the resuming message.
+    Manager,
+    /// The system delivered the resuming message (loop driver, automation).
+    System,
+}
+
+/// Why a session terminated, carried by [`SessionEvent::SessionEnded`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+#[ssz(enum_behaviour = "tag")]
+pub enum SessionEndOutcome {
+    /// The session finished its work successfully.
+    Completed,
+    /// The session terminated with a failure.
+    Failed,
+    /// The session was cancelled before completing.
+    Cancelled,
+}
+
+impl SessionEndOutcome {
+    /// Project the terminal outcome onto the persisted [`SessionStatus`]. Every
+    /// outcome maps to a status whose [`SessionStatus::liveness`] is
+    /// [`SessionLiveness::Dormant`], so persisting it on the process-exit / park
+    /// transition keeps the in-memory runtime liveness and the REST projection
+    /// in agreement (see `specs/Public/Session-Lifecycle.md`).
+    pub fn to_status(self) -> SessionStatus {
+        match self {
+            SessionEndOutcome::Completed => SessionStatus::Completed,
+            SessionEndOutcome::Failed => SessionStatus::Failed,
+            SessionEndOutcome::Cancelled => SessionStatus::Cancelled,
+        }
+    }
+}
+
 /// Repository mode for task creation
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -2355,6 +2424,72 @@ pub struct SessionFleetHostEvent {
     pub timestamp: u64,
 }
 
+/// Session-lifecycle event: the session's first live process started.
+///
+/// Part of the canonical lifecycle transition events defined in
+/// `specs/Public/Session-Lifecycle.md`. Emitted by the `Session` abstraction
+/// when its first backing agent process starts.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionStartedEvent {
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Session-lifecycle event: the session requested input and parked, going
+/// `Dormant` waiting on a human/Manager reply.
+///
+/// Carries the opening request (e.g. the feedback-request id) so consumers can
+/// correlate the wait with the request that opened it.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAwaitingInputEvent {
+    /// The request that opened the wait (e.g. a feedback-request id). UTF-8
+    /// encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Session-lifecycle event: a queued/delivered message caused the session to
+/// leave `Dormant`.
+///
+/// Carries the [`SessionDeliverer`] (human / Manager / system) so analytics can
+/// distinguish a human-resolved wait from a Manager-resolved one and so the
+/// Prevented-Halts metric can count Manager-driven continuations.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionResumedEvent {
+    /// Who delivered the resuming message.
+    pub deliverer: SessionDeliverer,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Session-lifecycle event: the session terminated.
+///
+/// Carries the terminal [`SessionEndOutcome`] (completed / failed / cancelled).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionEndedEvent {
+    /// Why the session terminated.
+    pub outcome: SessionEndOutcome,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -2402,6 +2537,14 @@ pub enum SessionEvent {
     FleetFence(SessionFleetFenceEvent),
     /// Fleet per-host event (started/progress/complete/failed).
     FleetHost(SessionFleetHostEvent),
+    /// Session-lifecycle: the session's first live process started.
+    SessionStarted(SessionStartedEvent),
+    /// Session-lifecycle: the session parked awaiting input (became Dormant).
+    SessionAwaitingInput(SessionAwaitingInputEvent),
+    /// Session-lifecycle: a delivered message resumed the session from Dormant.
+    SessionResumed(SessionResumedEvent),
+    /// Session-lifecycle: the session terminated (completed/failed/cancelled).
+    SessionEnded(SessionEndedEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -2442,6 +2585,10 @@ impl SessionEvent {
             SessionEvent::ContextFiles(event) => event.timestamp,
             SessionEvent::FleetFence(event) => event.timestamp,
             SessionEvent::FleetHost(event) => event.timestamp,
+            SessionEvent::SessionStarted(event) => event.timestamp,
+            SessionEvent::SessionAwaitingInput(event) => event.timestamp,
+            SessionEvent::SessionResumed(event) => event.timestamp,
+            SessionEvent::SessionEnded(event) => event.timestamp,
         }
     }
 
@@ -2830,6 +2977,36 @@ impl SessionEvent {
             message: message.map(String::into_bytes),
             timestamp,
         })
+    }
+
+    /// Create a `SessionStarted` lifecycle event (the session's first live
+    /// process started). See `specs/Public/Session-Lifecycle.md`.
+    pub fn session_started(timestamp: u64) -> Self {
+        Self::SessionStarted(SessionStartedEvent { timestamp })
+    }
+
+    /// Create a `SessionAwaitingInput` lifecycle event, carrying the opening
+    /// `request` (e.g. a feedback-request id) that the session parked on.
+    pub fn session_awaiting_input(request: impl Into<String>, timestamp: u64) -> Self {
+        Self::SessionAwaitingInput(SessionAwaitingInputEvent {
+            request: request.into().into_bytes(),
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionResumed` lifecycle event, carrying the `deliverer` of
+    /// the message that caused the session to leave `Dormant`.
+    pub fn session_resumed(deliverer: SessionDeliverer, timestamp: u64) -> Self {
+        Self::SessionResumed(SessionResumedEvent {
+            deliverer,
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionEnded` lifecycle event, carrying the terminal
+    /// `outcome` (completed / failed / cancelled).
+    pub fn session_ended(outcome: SessionEndOutcome, timestamp: u64) -> Self {
+        Self::SessionEnded(SessionEndedEvent { outcome, timestamp })
     }
 }
 

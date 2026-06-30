@@ -93,6 +93,10 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextFiles(_) => "context_files",
         SessionEvent::FleetFence(_) => "fleet_fence",
         SessionEvent::FleetHost(_) => "fleet_host",
+        SessionEvent::SessionStarted(_) => "session_started",
+        SessionEvent::SessionAwaitingInput(_) => "session_awaiting_input",
+        SessionEvent::SessionResumed(_) => "session_resumed",
+        SessionEvent::SessionEnded(_) => "session_ended",
     }
 }
 

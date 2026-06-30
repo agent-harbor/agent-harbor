@@ -32,10 +32,16 @@ pub mod mock;
 pub mod remote;
 pub mod session;
 
-pub use session::{Session, SessionIdentity, SessionRegistry};
+pub use session::{Session, SessionIdentity, SessionLifecycleSink, SessionRegistry};
 // Re-exported for convenience so callers of the Session abstraction get the
 // authoritative liveness state from this crate's surface.
 pub use ah_domain_types::SessionLiveness;
+// Re-export the lifecycle-event payload vocabulary so consumers of a `Session`
+// can build and inspect emitted lifecycle events. The recorded `SessionEvent`
+// and `SessionStatus` themselves are intentionally NOT re-exported here because
+// this crate already binds `SessionEvent` to `ah_core::SessionEvent` in the
+// `RunningAgent` trait; refer to them as `ah_rest_api_contract::SessionEvent`.
+pub use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome};
 
 use std::sync::Arc;
 

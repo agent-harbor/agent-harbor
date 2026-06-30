@@ -356,7 +356,11 @@ fn classify(event: &SessionEvent) -> (u64, bool) {
         | SessionEvent::Orchestration(_)
         | SessionEvent::ContextFiles(_)
         | SessionEvent::FleetFence(_)
-        | SessionEvent::FleetHost(_) => (0, true),
+        | SessionEvent::FleetHost(_)
+        | SessionEvent::SessionStarted(_)
+        | SessionEvent::SessionAwaitingInput(_)
+        | SessionEvent::SessionResumed(_)
+        | SessionEvent::SessionEnded(_) => (0, true),
     }
 }
 

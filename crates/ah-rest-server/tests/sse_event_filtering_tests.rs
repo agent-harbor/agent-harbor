@@ -507,6 +507,10 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextFiles(_) => "ContextFiles",
         SessionEvent::FleetFence(_) => "FleetFence",
         SessionEvent::FleetHost(_) => "FleetHost",
+        SessionEvent::SessionStarted(_) => "SessionStarted",
+        SessionEvent::SessionAwaitingInput(_) => "SessionAwaitingInput",
+        SessionEvent::SessionResumed(_) => "SessionResumed",
+        SessionEvent::SessionEnded(_) => "SessionEnded",
     }
 }
 

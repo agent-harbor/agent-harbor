@@ -16,6 +16,7 @@ default = []
 [dependencies]
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
@@ -27,4 +28,5 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+ah-rest-api-contract = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

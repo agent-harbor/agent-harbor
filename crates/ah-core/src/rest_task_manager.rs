@@ -475,6 +475,37 @@ where
                     ts: datetime_ts,
                 }
             }
+            // Session-lifecycle transition events have no dedicated core
+            // SessionEvent representation; surface them as info-level log lines
+            // so REST clients can still observe them in the standard event
+            // stream (mirroring the FleetFence/FleetHost handling above).
+            ah_rest_api_contract::SessionEvent::SessionStarted(_) => SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "session started".to_string(),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            },
+            ah_rest_api_contract::SessionEvent::SessionAwaitingInput(event) => {
+                let request = String::from_utf8_lossy(&event.request).to_string();
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!("session awaiting input: {request}"),
+                    tool_execution_id: None,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::SessionResumed(event) => SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!("session resumed by {:?}", event.deliverer),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            },
+            ah_rest_api_contract::SessionEvent::SessionEnded(event) => SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!("session ended: {:?}", event.outcome),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            },
         }
     }
 }
