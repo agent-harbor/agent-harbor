@@ -113,11 +113,25 @@
         ../ide-plugins/vscode/package.json
       ];
 
-      # Conditionally include webui CSR assets when they exist (built by CI before `nix build`).
-      # The assets must be `git add`-ed for Nix flakes to see them (flakes only see git-tracked files).
-      webuiAssets = if webuiCsrExists then [ ../webui/app/dist/client ] else [ ];
+      # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),
+      # used to make `nix build .#ah` / `.#ah-rest-server` self-contained. See
+      # nix/webui-csr.nix. It is overlaid into `rustWorkspaceSource` below.
+      webuiCsr = import ./webui-csr.nix { inherit pkgs lib inputs; };
 
-      rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths ++ webuiAssets);
+      # The directory rust-embed compiles into `ah`. Two sources, chosen at
+      # EVAL time so the (heavy) Nix webui build is NOT pulled into unrelated
+      # rust builds when a CSR bundle has already been provided:
+      #   - Fast path: when CI ran `build-webui-csr-embed` (git-adding
+      #     webui/app/dist/client), use that tree directly — no webui rebuild.
+      #   - Hermetic path: otherwise build the bundle in Nix so a from-source
+      #     `nix build` (including the infra production build of ah-rest-server)
+      #     still embeds the WebUI instead of the "not available" page.
+      webuiClientDir = if webuiCsrExists then ../webui/app/dist/client else webuiCsr.webui-csr;
+
+      # NOTE: the CSR bundle is overlaid into the workspace source by
+      # `rustWorkspaceSource` (below), NOT included via this fileset — the
+      # hermetic build output lives in the Nix store, outside the flake source.
+      rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths);
 
       rustWorkspaceFilesetSource = fs.toSource {
         root = ../.;
@@ -142,6 +156,14 @@
             echo "note: platform crate '$crate' absent from inputs.platform; skipping overlay" >&2
           fi
         done
+
+        # Overlay the WebUI CSR bundle at the exact path rust-embed reads
+        # (webui/app/dist/client). `webuiClientDir` is either the git-tracked
+        # tree (CI fast path) or the hermetic Nix build (from-source path), so
+        # every rust derivation that uses this source embeds the WebUI.
+        mkdir -p "$out/webui/app/dist/client"
+        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"
+        chmod -R u+w "$out/webui/app/dist/client"
       '';
 
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
@@ -1711,6 +1733,12 @@
       };
 
       packages = {
+        # Hermetic in-Nix WebUI CSR build (see nix/webui-csr.nix). Exposed for
+        # building/caching independently; overlaid into the rust source so
+        # `nix build .#ah` embeds the WebUI without an out-of-band CSR build.
+        webui-csr = webuiCsr.webui-csr;
+        webui-csr-deps = webuiCsr.webui-csr-deps;
+
         # Cross-platform binaries (available on Linux and macOS)
         ah = ah-binary;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
