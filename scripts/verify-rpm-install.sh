@@ -275,7 +275,12 @@ test_cli_package() {
         fi
 
         # Use timeout to prevent curl from hanging
-        HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+        # The WebUI MUST be served from the compile-time embedded CSR bundle. A
+        # binary built without it serves the 'WebUI not available' fallback (HTTP
+        # 404); that is a packaging failure, not an acceptable "responds anyway"
+        # state. Fetch the SPA root and assert the real client shell.
+        ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
+        ROOT_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
 
         # Force kill with SIGKILL after SIGTERM to ensure cleanup
         kill ${WEBUI_PID} 2>/dev/null || true
@@ -283,13 +288,16 @@ test_cli_package() {
         kill -9 ${WEBUI_PID} 2>/dev/null || true
         wait ${WEBUI_PID} 2>/dev/null || true
 
-        # Accept 200 (server running with assets) or server responding (process stayed up)
-        if [[ "${HTTP_CODE}" == "200" ]]; then
-          echo "      PASSED: ah webui serves content (HTTP 200)."
-        elif [[ "${HTTP_CODE}" != "000" ]]; then
-          echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
+        if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
+          echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
+          exit 1
+        elif [[ "${ROOT_CODE}" != "200" ]]; then
+          echo "ERROR: ah webui GET / returned HTTP ${ROOT_CODE} (expected 200)" >&2
+          exit 1
+        elif echo "${ROOT_BODY}" | grep -q 'id="app"' && echo "${ROOT_BODY}" | grep -q 'type="module"'; then
+          echo "      PASSED: ah webui serves the embedded WebUI (real CSR shell at /)."
         else
-          echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
+          echo "ERROR: ah webui GET / missing SPA markers (#app / module script) - embed incomplete" >&2
           exit 1
         fi
         echo ""
@@ -590,7 +598,12 @@ test_combined_package() {
         fi
 
         # Use timeout to prevent curl from hanging
-        HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+        # The WebUI MUST be served from the compile-time embedded CSR bundle. A
+        # binary built without it serves the 'WebUI not available' fallback (HTTP
+        # 404); that is a packaging failure, not an acceptable "responds anyway"
+        # state. Fetch the SPA root and assert the real client shell.
+        ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
+        ROOT_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
 
         # Force kill with SIGKILL after SIGTERM to ensure cleanup
         kill ${WEBUI_PID} 2>/dev/null || true
@@ -598,13 +611,16 @@ test_combined_package() {
         kill -9 ${WEBUI_PID} 2>/dev/null || true
         wait ${WEBUI_PID} 2>/dev/null || true
 
-        # Accept 200 (server running with assets) or server responding (process stayed up)
-        if [[ "${HTTP_CODE}" == "200" ]]; then
-          echo "      PASSED: ah webui serves content (HTTP 200)."
-        elif [[ "${HTTP_CODE}" != "000" ]]; then
-          echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
+        if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
+          echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
+          exit 1
+        elif [[ "${ROOT_CODE}" != "200" ]]; then
+          echo "ERROR: ah webui GET / returned HTTP ${ROOT_CODE} (expected 200)" >&2
+          exit 1
+        elif echo "${ROOT_BODY}" | grep -q 'id="app"' && echo "${ROOT_BODY}" | grep -q 'type="module"'; then
+          echo "      PASSED: ah webui serves the embedded WebUI (real CSR shell at /)."
         else
-          echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
+          echo "ERROR: ah webui GET / missing SPA markers (#app / module script) - embed incomplete" >&2
           exit 1
         fi
         echo ""
@@ -832,7 +848,12 @@ test_single_package() {
         fi
 
         # Try to fetch the health endpoint with timeout
-        HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+        # The WebUI MUST be served from the compile-time embedded CSR bundle. A
+        # binary built without it serves the 'WebUI not available' fallback (HTTP
+        # 404); that is a packaging failure, not an acceptable "responds anyway"
+        # state. Fetch the SPA root and assert the real client shell.
+        ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
+        ROOT_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
 
         # Force kill with SIGKILL after SIGTERM to ensure cleanup
         kill ${WEBUI_PID} 2>/dev/null || true
@@ -840,13 +861,16 @@ test_single_package() {
         kill -9 ${WEBUI_PID} 2>/dev/null || true
         wait ${WEBUI_PID} 2>/dev/null || true
 
-        # Accept 200 (server running with assets) or server responding (process stayed up)
-        if [[ "${HTTP_CODE}" == "200" ]]; then
-          echo "      PASSED: ah webui serves content (HTTP 200)."
-        elif [[ "${HTTP_CODE}" != "000" ]]; then
-          echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
+        if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
+          echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
+          exit 1
+        elif [[ "${ROOT_CODE}" != "200" ]]; then
+          echo "ERROR: ah webui GET / returned HTTP ${ROOT_CODE} (expected 200)" >&2
+          exit 1
+        elif echo "${ROOT_BODY}" | grep -q 'id="app"' && echo "${ROOT_BODY}" | grep -q 'type="module"'; then
+          echo "      PASSED: ah webui serves the embedded WebUI (real CSR shell at /)."
         else
-          echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
+          echo "ERROR: ah webui GET / missing SPA markers (#app / module script) - embed incomplete" >&2
           exit 1
         fi
         echo ""

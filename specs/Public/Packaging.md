@@ -51,6 +51,43 @@ Every distributable artifact is composed from these components:
 
 ---
 
+### WebUI embedding and verification (all `ah`-bearing channels)
+
+Every channel that ships the `ah`/`ah.exe` binary — Nix flake, nixpkgs fork
+(via downloaded release artifacts), lightweight nfpm `.deb/.rpm/.apk`/Arch, the
+Nix-bundler `.deb/.rpm/AppImage`, portable + musl-static tarballs, the Homebrew
+tarball, the macOS app bundle/CLI tarball, the Windows installer, and the Docker
+image — MUST ship the WebUI. It is embedded into `ah` at **compile time** by
+`rust-embed` (`crates/ah-rest-server/src/webui_assets.rs`, hardcoded folder
+`webui/app/dist/client/`). There is **no env-var override** for the embed; the
+former `AH_WEBUI_DIST`/`WEBUI_EMBED_DIR` variables were no-ops and were removed.
+
+Build contract:
+
+- The CSR bundle MUST be built (and, for Nix, `git add`-ed) **before** the `ah`
+  binary is compiled. The release pipeline runs `just build-webui-csr-embed`
+  before the Linux package/portable/musl builds and before the Docker build; the
+  macOS/Windows Electron builds run the CSR build before compiling `ah`.
+- `crates/ah-rest-server/build.rs` declares `rerun-if-changed` on
+  `webui/app/dist/client/`, so incremental builds re-embed a rebuilt bundle.
+- The embed is `#[allow_missing = true]` (a missing bundle does not fail
+  compilation); the guards below turn that silent gap into a hard failure.
+
+Verification contract (post-build/post-install, proves the bundle is *served*):
+
+- `scripts/verify-webui-embed.sh` — preflight: the source CSR bundle exists and
+  is usable (`just verify-webui-embed`).
+- `scripts/assert-ah-webui-embedded.sh` (+ `.ps1` for Windows) — starts
+  `ah webui`, fetches `/`, and FAILS if it is the "WebUI not available" fallback
+  rather than the real SPA. Wired into the release jobs: the Linux portable
+  binary, the macOS `ah`, and the Windows `ah.exe` each run it. `just
+  verify-webui-served <binary>`.
+- The distro install verifiers (`scripts/verify-{deb,rpm,alpine,arch}-install.sh`)
+  fetch `/` and reject the fallback page for any package that ships `ah`
+  (previously they accepted "responds but no assets" as a pass).
+
+---
+
 ## Dependency Model
 
 Agent Harbor distinguishes between **hard dependencies** and **soft dependencies**. This

@@ -88,8 +88,10 @@ cargo build --target <arch>-apple-darwin --package ah-cli --package ah-fs-snapsh
 For universal builds, both `aarch64-apple-darwin` and `x86_64-apple-darwin`
 targets are built, then combined using `lipo`.
 
-The `WEBUI_EMBED_DIR` environment variable tells the Rust build where to find
-the webui assets for embedding.
+The WebUI is embedded into `ah` at compile time by `rust-embed`, which reads the
+hardcoded path `webui/app/dist/client/` (see
+`crates/ah-rest-server/src/webui_assets.rs`). The CSR build step populates that
+path before the Rust build; there is no env-var override for the embed.
 
 ### Step 3: Build FSKit Extension
 
@@ -197,7 +199,7 @@ for the complete guide.
 | ------------------------ | ---------------------------------------- | ----------------------- |
 | `CODESIGN_IDENTITY`      | SHA-1 fingerprint of signing certificate | None (required)         |
 | `APPLE_DEVELOPMENT_TEAM` | Apple Developer Team ID                  | `22N368X833`            |
-| `WEBUI_EMBED_DIR`        | Override path for webui assets           | `webui/app/dist/client` |
+| _(webui embed)_          | Compile-time rust-embed; no env override | `webui/app/dist/client` |
 
 ## Script Options
 

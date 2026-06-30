@@ -138,6 +138,18 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
+      # Build + git-add the WebUI CSR bundle BEFORE any package build. Every `ah`
+      # that ships in a Linux package (lightweight nfpm cli/unified, the Nix
+      # bundler deb/rpm/AppImage, the portable + musl tarballs, and the Homebrew
+      # tarball that reuses the portable build) embeds webui/app/dist/client/ at
+      # compile time via rust-embed. The Nix flake only includes that directory
+      # when it exists and is git-tracked (nix/packages.nix webuiCsrExists), so
+      # without this step every Linux artifact ships an `ah` that serves the
+      # "WebUI not available" page. The step self-verifies the bundle, so a
+      # missing/partial CSR build fails here rather than shipping silently.
+      - name: Build WebUI CSR assets for embedding
+        run: just build-webui-csr-embed
+
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
       # These are smaller (~15-20MB) and use system dynamic linker.
@@ -258,6 +270,15 @@ jobs:
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
 
+      # Prove the shipped portable `ah` actually SERVES the WebUI from its
+      # embedded CSR bundle (not the "WebUI not available" fallback). This runs
+      # against the exact binary that goes into the portable tarball / Homebrew
+      # tarball, in the same job that built it, so a missing embed fails the
+      # release here. `agent-harbor-fs` (used by verify-linux-packages) has no
+      # `ah`, so this is the authoritative webui-serving check for Linux.
+      - name: Verify portable ah serves the embedded WebUI
+        run: ./scripts/assert-ah-webui-embedded.sh result-ah-portable/bin/ah
+
       # Build musl static binaries (M16) for maximum portability.
       # These work on ANY Linux distribution including Alpine (musl-based),
       # older glibc systems (Ubuntu 20.04), and modern systems alike.
@@ -359,6 +380,15 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
+
+      # Build + git-add the WebUI CSR bundle before the portable `ah` so it is
+      # embedded via rust-embed (same rationale as the x86_64 build-linux job).
+      # NOTE: this checkout uses `submodules: false`; when this job is re-enabled
+      # it must mint the CI submodule token and check out submodules recursively
+      # (mirroring build-linux), because the CSR build runs `yarn install` which
+      # needs the internal `platform` workspace.
+      - name: Build WebUI CSR assets for embedding
+        run: just build-webui-csr-embed
 
       - name: Build portable agentfs-fuse binary
         run: just build-portable-agentfs-fuse
@@ -1084,6 +1114,14 @@ jobs:
       - name: Verify CLI tarball portability
         run: just verify-macos-cli-tarball
 
+      # Prove the macOS `ah` (the binary the Electron app spawns as `ah webui`,
+      # and the one shipped in the CLI tarball / Homebrew) actually serves the
+      # embedded WebUI rather than the "WebUI not available" fallback. The
+      # Electron build above runs the CSR build before compiling `ah`, but
+      # nothing else asserted the embed reached the shipped binary.
+      - name: Verify macOS ah serves the embedded WebUI
+        run: ./scripts/assert-ah-webui-embedded.sh target/aarch64-apple-darwin/release/ah
+
       - name: Upload CLI tarball
         uses: actions/upload-artifact@v4
         with:
@@ -1290,6 +1328,15 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-electron-windows-x64"
 
+      # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
+      # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
+      # not available" fallback. `build-electron-windows-x64` builds the CSR
+      # bundle before compiling ah.exe, but nothing previously asserted the embed
+      # reached the shipped binary.
+      - name: Verify Windows ah.exe serves the embedded WebUI
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-embedded.ps1 -AhBin target\x86_64-pc-windows-msvc\release\ah.exe
+
       # Post-build Authenticode signing. `sign-windows-local.sh` auto-selects
       # Azure Artifact Signing mode when AZURE_CODE_SIGNING_ENDPOINT is set
       # (it signs the already-built .exe/.msi via signtool + the Azure dlib).
@@ -1353,6 +1400,12 @@ jobs:
           # Use agent-harbor-fs-* for .deb/.rpm: it is self-contained (no
           # inter-package dependencies) so it can be installed standalone.
           # The -cli package depends on -fs and would fail without it.
+          # NOTE: agent-harbor-fs has no `ah` binary, so the embedded-WebUI
+          # serving check is NOT exercised here. That proof runs in the
+          # build-linux job ("Verify portable ah serves the embedded WebUI")
+          # against the exact `ah` that ships in the cli/portable artifacts.
+          # If verify-{deb,rpm}-install.sh is ever pointed at an ah-bearing
+          # package, it now strictly fails on a missing embed.
           DEB_FILE=$(find dist/ -name 'agent-harbor-fs-*.deb' -type f | sort | head -1)
           RPM_FILE=$(find dist/ -name 'agent-harbor-fs-*.rpm' -type f | sort | head -1)
           APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | sort | head -1)

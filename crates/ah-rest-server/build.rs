@@ -15,6 +15,20 @@ fn main() {
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/index");
 
+    // Re-run if the embedded webui bundle changes. `rust_embed` (see
+    // `src/webui_assets.rs`, `#[folder = "../../webui/app/dist/client/"]`)
+    // embeds these files at compile time, but Cargo does not otherwise track
+    // them, so without this directive an incremental build can re-link `ah`
+    // against a stale (or empty) webui embed after the CSR bundle is rebuilt.
+    // The directory may be absent (`#[allow_missing = true]`); watching a
+    // not-yet-existent path is fine — Cargo re-runs the build script once it
+    // appears. Watch the directory and its Vite manifest so any rebuild shows.
+    println!("cargo:rerun-if-changed=../../webui/app/dist/client");
+    println!("cargo:rerun-if-changed=../../webui/app/dist/client/.vite/manifest.json");
+    // Escape hatch for CI/release tooling to force a re-embed (e.g. right after
+    // `build-webui-csr-embed`) without having to touch tracked source.
+    println!("cargo:rerun-if-env-changed=AH_WEBUI_EMBED_REBUILD");
+
     // Get git SHA (short hash)
     let git_sha = run_git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
     println!("cargo:rustc-env=GIT_SHA={}", git_sha);

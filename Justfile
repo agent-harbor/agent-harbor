@@ -4853,6 +4853,12 @@ build-webui-csr-embed:
 verify-webui-embed:
     ./scripts/verify-webui-embed.sh
 
+# Prove a built/installed `ah` binary actually SERVES the embedded WebUI (not the
+# "WebUI not available" fallback). This is the per-artifact post-build/post-install
+# proof used across packaging channels. Pass the path to the binary to check.
+verify-webui-served binary="result-ah-portable/bin/ah":
+    ./scripts/assert-ah-webui-embedded.sh "{{binary}}"
+
 # Build the release Docker image for a specific arch (x86_64 / aarch64).
 # Prefer `release-docker-image` for release prep: this target alone does NOT
 # build the embedded WebUI, so calling it directly on a tree without a prior

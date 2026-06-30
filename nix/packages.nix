@@ -1204,8 +1204,14 @@
           LIBSECCOMP_STATIC = "1";
           OPENSSL_NO_VENDOR = "1";
 
-          # Disable webui assets for smaller binary (can be re-enabled if needed)
-          AH_WEBUI_DIST = "";
+          # NOTE: the embedded WebUI is NOT controlled by any env var. rust-embed
+          # (crates/ah-rest-server/src/webui_assets.rs) embeds webui/app/dist/client/
+          # at compile time iff that directory is present in `src` — which here is
+          # `rustWorkspaceSource`, gated by `webuiCsrExists`/`webuiAssets` above.
+          # So this musl/portable `ah` ships the WebUI exactly when the release
+          # pipeline ran `build-webui-csr-embed` first (see the build-linux job).
+          # A previous `AH_WEBUI_DIST = ""` here was a no-op (read nowhere in the
+          # Rust sources) and was removed to avoid implying the webui is disabled.
 
           meta = with pkgs.lib; {
             description = "Agent Harbor CLI (musl static build)";

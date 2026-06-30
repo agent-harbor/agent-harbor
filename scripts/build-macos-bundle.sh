@@ -35,7 +35,8 @@
 #                               For local dev: Apple Development certificate SHA-1
 #                               For CI/prod: "Developer ID Application: Company (TEAMID)"
 #   APPLE_DEVELOPMENT_TEAM      Apple Developer Team ID (default: 22N368X833)
-#   WEBUI_EMBED_DIR             Override webui assets directory
+#   (WebUI embedding is by compile-time rust-embed of webui/app/dist/client/,
+#    not via an env var — see the [2/6] CLI build step below.)
 #   PROVISION_PROFILE_APP       Path to host app provisioning profile (.provisionprofile)
 #                               If set, embeds at Contents/embedded.provisionprofile
 #   PROVISION_PROFILE_EXTENSION Path to FSKit extension provisioning profile (.provisionprofile)
@@ -328,8 +329,12 @@ step_build_cli_binaries() {
 
   cd "$PROJECT_ROOT"
 
-  # Set environment for webui embedding
-  export WEBUI_EMBED_DIR="${WEBUI_EMBED_DIR:-$WEBUI_DIST}"
+  # NOTE: the WebUI embed is NOT controlled by an env var. rust-embed
+  # (crates/ah-rest-server/src/webui_assets.rs) embeds the hardcoded path
+  # webui/app/dist/client/ at compile time; the CSR build (run earlier in this
+  # script / via `just electron-build-webui`) populates that path. The former
+  # `export WEBUI_EMBED_DIR=...` here was a no-op (read nowhere in the Rust
+  # sources) and has been removed to avoid implying it controls embedding.
 
   local cargo_profile
   if [[ "$BUILD_CONFIG" == "release" ]]; then
