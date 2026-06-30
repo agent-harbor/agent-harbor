@@ -129,7 +129,7 @@ impl StatusFile {
                 !is_in_code_block(&lines, line.saturating_sub(1))
             })
             .map(|keyword| {
-                let (name, value) = split_property_keyword_value(&keyword_value(keyword));
+                let (name, value) = split_property_keyword_value(&keyword_value(&keyword));
                 InlineProperty {
                     name,
                     value,
@@ -380,7 +380,7 @@ fn strip_list_marker(line: &str) -> &str {
         .or_else(|| trimmed.strip_prefix("* "))
     {
         rest
-    } else if let Some(index) = trimmed.find(|c| c == '.' || c == ')') {
+    } else if let Some(index) = trimmed.find(['.', ')']) {
         let (candidate, rest) = trimmed.split_at(index + 1);
         if candidate[..candidate.len() - 1].chars().all(|c| c.is_ascii_digit())
             && rest.starts_with(' ')

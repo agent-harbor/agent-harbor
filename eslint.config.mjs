@@ -99,6 +99,7 @@ export default defineConfig(
             'apps/**/tsconfig*.json',
             'packages/**/tsconfig*.json',
             'js-libs/**/tsconfig*.json',
+            'ide-plugins/**/tsconfig*.json',
             'platform/**/tsconfig*.json',
           ],
         }),

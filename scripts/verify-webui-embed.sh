@@ -38,11 +38,11 @@ fail() {
 [ -f "${DIST_DIR}/index.html" ] || fail "index.html is missing (CSR build did not complete)"
 
 # index.html must reference a hashed module entry; an empty shell is not usable.
-grep -q 'type="module"' "${DIST_DIR}/index.html" \
-  || fail "index.html has no module entry script (CSR build produced an empty shell)"
+grep -q 'type="module"' "${DIST_DIR}/index.html" ||
+  fail "index.html has no module entry script (CSR build produced an empty shell)"
 
 file_count="$(find "${DIST_DIR}" -type f | wc -l | tr -d ' ')"
-[ "${file_count}" -ge "${MIN_FILES}" ] \
-  || fail "only ${file_count} file(s) present, expected at least ${MIN_FILES} (partial build)"
+[ "${file_count}" -ge "${MIN_FILES}" ] ||
+  fail "only ${file_count} file(s) present, expected at least ${MIN_FILES} (partial build)"
 
 echo "✅ WebUI embed present: ${file_count} files in ${DIST_DIR}"

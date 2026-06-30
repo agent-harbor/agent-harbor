@@ -451,7 +451,7 @@ fn parse_split_milestone_directory(dir: &Path) -> anyhow::Result<Vec<Milestone>>
     let root = dir.canonicalize()?;
     let mut pages = Vec::new();
     discover_split_milestone_pages(&root, &mut pages)?;
-    pages.sort_by(|left, right| left.path.cmp(&right.path));
+    pages.sort();
 
     let mut refs = Vec::new();
     for page in pages {
@@ -976,7 +976,7 @@ fn strip_list_marker(line: &str) -> &str {
         .or_else(|| trimmed.strip_prefix("* "))
     {
         rest
-    } else if let Some(index) = trimmed.find(|c| c == '.' || c == ')') {
+    } else if let Some(index) = trimmed.find(['.', ')']) {
         let (candidate, rest) = trimmed.split_at(index + 1);
         if candidate[..candidate.len() - 1].chars().all(|c| c.is_ascii_digit())
             && rest.starts_with(' ')

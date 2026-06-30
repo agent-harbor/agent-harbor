@@ -20,11 +20,11 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
 
 - **In-place (default, no sandbox).** File ops and commands act directly on the
   remote's real filesystem under `--workdir`. No overlay, no workspace
-  population — the remote's own working tree *is* the workspace. This is what
+  population — the remote's own working tree _is_ the workspace. This is what
   `ah ssh user@host` (and the `ah task --remote` alias) use unless a mode knob is
   given.
 - **`--agentfs`.** Run the remote daemon with the AgentFS overlay (copy-on-write
-  + snapshots) for isolation/snapshotting on the remote.
+  - snapshots) for isolation/snapshotting on the remote.
 - **`--sandbox <profile>`.** Select the sandboxed backend (overlay + a platform
   sandbox profile). NOTE: this currently enables the overlay and records the
   profile, but **applying the platform sandbox profile on the remote is not yet
@@ -51,7 +51,7 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
   I/O runs **remote-local** (against the daemon's loopback socket), so compilers
   and test runners do not round-trip every syscall over the network.
 - Recording (`.ahr`), the session socket, followers, and the dashboard are all
-  unchanged — only the *source* of the files and the PTY moves to the remote.
+  unchanged — only the _source_ of the files and the PTY moves to the remote.
 
 ## Prerequisites
 

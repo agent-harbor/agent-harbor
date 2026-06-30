@@ -28,9 +28,9 @@ remote machine is the source of truth for files and execution.
 The key design point is that **the server side is pluggable** (§1.1). By default
 the remote daemon runs in **in-place mode**: a custom server that carries the
 forwarded file operations and commands **directly onto the remote's real
-filesystem** — no overlay, no sandbox. The remote's own working tree *is* the
+filesystem** — no overlay, no sandbox. The remote's own working tree _is_ the
 workspace, so nothing needs to be synced or populated. The AgentFS-overlay and
-sandbox behaviours are opt-in knobs layered on top of the same transport.
+sandbox behaviors are opt-in knobs layered on top of the same transport.
 
 ### 1.1 Server modes (the pluggable backend)
 
@@ -38,11 +38,11 @@ The client-side interpose protocol (`agentfs-proto`'s handle-based `FsRequest`
 verbs + the command-exec service) is identical across modes; only the daemon's
 **backend** differs:
 
-| Mode | Default? | FS backend | Command backend | Use |
-| --- | --- | --- | --- | --- |
-| **in-place** | ✅ yes | forwarded `FsRequest` ops are performed **directly on the remote real filesystem** (real `open`/`read`/`write`/…) | commands run directly on the remote against its real FS | the common case: operate on a checkout that already lives on the remote |
-| **agentfs** | opt-in (`--agentfs`) | the embedded AgentFS overlay (`FsCore`) — copy-on-write, snapshots, branches | remote children interpose to the daemon's loopback FS socket so they share the overlay (§4.6) | isolation / snapshotting on the remote |
-| **sandbox** | opt-in (`--sandbox …`) | agentfs overlay + the platform sandbox profile | sandboxed exec | confined remote sessions |
+| Mode         | Default?               | FS backend                                                                                                        | Command backend                                                                               | Use                                                                     |
+| ------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **in-place** | ✅ yes                 | forwarded `FsRequest` ops are performed **directly on the remote real filesystem** (real `open`/`read`/`write`/…) | commands run directly on the remote against its real FS                                       | the common case: operate on a checkout that already lives on the remote |
+| **agentfs**  | opt-in (`--agentfs`)   | the embedded AgentFS overlay (`FsCore`) — copy-on-write, snapshots, branches                                      | remote children interpose to the daemon's loopback FS socket so they share the overlay (§4.6) | isolation / snapshotting on the remote                                  |
+| **sandbox**  | opt-in (`--sandbox …`) | agentfs overlay + the platform sandbox profile                                                                    | sandboxed exec                                                                                | confined remote sessions                                                |
 
 In-place mode is the simplest and the default: because both the agent's
 forwarded file ops and the remotely-executed commands hit the **same real remote

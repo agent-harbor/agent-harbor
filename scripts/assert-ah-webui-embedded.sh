@@ -84,8 +84,8 @@ base_url="http://${HOST}:${PORT}"
 up=0
 deadline=$((SECONDS + MAX_WAIT_SECS))
 while [ "${SECONDS}" -lt "${deadline}" ]; do
-  if curl --max-time 5 -s -o /dev/null "${base_url}/api/v1/healthz" 2>/dev/null \
-    || curl --max-time 5 -s -o /dev/null "${base_url}/health" 2>/dev/null; then
+  if curl --max-time 5 -s -o /dev/null "${base_url}/api/v1/healthz" 2>/dev/null ||
+    curl --max-time 5 -s -o /dev/null "${base_url}/health" 2>/dev/null; then
     up=1
     break
   fi

@@ -12,6 +12,10 @@
     "skipLibCheck": true,
     "types": ["node", "vscode", "vitest/globals"],
     "baseUrl": ".",
+    "paths": {
+      "@agent-harbor/webui-shared": ["../../webui/shared/src/index.ts"],
+      "@agent-harbor/webui-shared/*": ["../../webui/shared/src/*"]
+    },
     "outDir": "dist/types"
   },
   "include": [

@@ -73,7 +73,7 @@ Build contract:
 - The embed is `#[allow_missing = true]` (a missing bundle does not fail
   compilation); the guards below turn that silent gap into a hard failure.
 
-Verification contract (post-build/post-install, proves the bundle is *served*):
+Verification contract (post-build/post-install, proves the bundle is _served_):
 
 - `scripts/verify-webui-embed.sh` — preflight: the source CSR bundle exists and
   is usable (`just verify-webui-embed`).
@@ -81,7 +81,7 @@ Verification contract (post-build/post-install, proves the bundle is *served*):
   `ah webui`, fetches `/`, and FAILS if it is the "WebUI not available" fallback
   rather than the real SPA. Wired into the release jobs: the Linux portable
   binary, the macOS `ah`, and the Windows `ah.exe` each run it. `just
-  verify-webui-served <binary>`.
+verify-webui-served <binary>`.
 - The distro install verifiers (`scripts/verify-{deb,rpm,alpine,arch}-install.sh`)
   fetch `/` and reject the fallback page for any package that ships `ah`
   (previously they accepted "responds but no assets" as a pass).

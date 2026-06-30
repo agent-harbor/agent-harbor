@@ -344,16 +344,16 @@ in M6.
 the remote's real filesystem under `--workdir` (default: the remote login
 directory). No overlay, no workspace population.
 
-| Flag                       | Meaning                                                                                       |
-| -------------------------- | --------------------------------------------------------------------------------------------- |
-| `<user@host[:port]>`       | Remote target (positional). Port defaults to 22.                                              |
-| `--key <PATH>`             | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                   |
-| `--password`               | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).     |
-| `--agent-auth`             | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                       |
-| `--os <OS>`                | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                               |
-| `--workdir <PATH>`         | Remote working directory the session operates in (in-place root / overlay root).               |
-| `--agentfs`                | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place. |
-| `--sandbox <PROFILE>`      | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.    |
+| Flag                  | Meaning                                                                                        |
+| --------------------- | ---------------------------------------------------------------------------------------------- |
+| `<user@host[:port]>`  | Remote target (positional). Port defaults to 22.                                               |
+| `--key <PATH>`        | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                   |
+| `--password`          | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).     |
+| `--agent-auth`        | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                      |
+| `--os <OS>`           | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                               |
+| `--workdir <PATH>`    | Remote working directory the session operates in (in-place root / overlay root).               |
+| `--agentfs`           | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place. |
+| `--sandbox <PROFILE>` | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.    |
 
 **Mode knobs (off by default).** `--agentfs` runs the remote daemon with the
 AgentFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
@@ -378,14 +378,14 @@ ah task --remote <user@host[:port]> \
         --agent <AGENT> --prompt "<TASK>"
 ```
 
-| Flag                       | Meaning                                                                                       |
-| -------------------------- | --------------------------------------------------------------------------------------------- |
-| `--remote <user@host[:port]>` | Remote SSH target. Switches the session into remote mode. Port defaults to 22.            |
-| `--remote-key <PATH>`      | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                   |
-| `--remote-password`        | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).     |
-| `--remote-agent`           | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                       |
-| `--remote-os <OS>`         | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                               |
-| `--remote-workdir <PATH>`  | Remote working directory to root the session in.                                               |
+| Flag                          | Meaning                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------ |
+| `--remote <user@host[:port]>` | Remote SSH target. Switches the session into remote mode. Port defaults to 22.             |
+| `--remote-key <PATH>`         | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).               |
+| `--remote-password`           | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv). |
+| `--remote-agent`              | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                  |
+| `--remote-os <OS>`            | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                           |
+| `--remote-workdir <PATH>`     | Remote working directory to root the session in.                                           |
 
 Auth precedence (both `ah ssh` and `ah task --remote`): an explicit auth flag
 wins; otherwise the `[remote]` config default; otherwise a key file if one is
