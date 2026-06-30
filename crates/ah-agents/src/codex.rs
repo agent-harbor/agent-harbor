@@ -2686,9 +2686,14 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        assert!(
-            args.iter().any(|arg| arg == "openai_base_url=\"http://127.0.0.1:52795/v1\""),
-            "Codex launch should pass the OpenAI base URL config override: {args:?}"
+        let openai_base_url_arg = args
+            .windows(2)
+            .find(|w| w[0] == "-c" && w[1].starts_with("openai_base_url="))
+            .map(|w| &w[1])
+            .expect("openai_base_url config override should be present");
+        assert_eq!(
+            openai_base_url_arg,
+            "openai_base_url=\"http://127.0.0.1:52795/v1\""
         );
 
         let env_map: std::collections::HashMap<String, String> = cmd
@@ -3111,9 +3116,14 @@ exit 17
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        assert!(
-            args.iter().any(|arg| arg == "openai_base_url=\"http://127.0.0.1:53800/v1\""),
-            "Codex launch should translate inherited OPENAI_BASE_URL into a config override: {args:?}"
+        let openai_base_url_arg = args
+            .windows(2)
+            .find(|w| w[0] == "-c" && w[1].starts_with("openai_base_url="))
+            .map(|w| &w[1])
+            .expect("openai_base_url config override should be present");
+        assert_eq!(
+            openai_base_url_arg,
+            "openai_base_url=\"http://127.0.0.1:53800/v1\""
         );
     }
 

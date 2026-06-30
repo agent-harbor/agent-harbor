@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_agents::session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher,
-    GrokSessionWatcher, OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent,
-    SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
+    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
+    GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionWatcher,
+    QwenSessionWatcher, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
+    infer_agent_type_from_path,
 };
 use ah_agents::{
-    ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter, GooseSessionWriter,
-    GrokSessionWriter, OpenCodeSessionWriter, QwenSessionWriter,
+    AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
+    GooseSessionWriter, GrokSessionWriter, OpenCodeSessionWriter, QwenSessionWriter,
 };
 use ah_core::{
     AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
@@ -899,7 +900,7 @@ async fn create_watcher(
             SessionFileAgent::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::AntiGravity => {
-                bail!("AntiGravity session watcher is implemented in M8");
+                Box::new(AntiGravitySessionWatcher::new(path.to_path_buf()))
             }
         };
         return Ok((watcher, agent));
@@ -1071,53 +1072,7 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
     }
 }
 
-struct UnimplementedAntiGravitySessionWriter;
 
-impl AgentSessionWriter for UnimplementedAntiGravitySessionWriter {
-    fn agent_type(&self) -> AgentType {
-        AgentType::AntiGravity
-    }
-
-    fn generate_session_file(
-        &self,
-        _timeline: &ObservedEventTimeline,
-        _up_to_event_index: usize,
-        _session_metadata: &SessionMetadata,
-    ) -> AhCoreResult<SessionFileContent> {
-        Err(AhCoreError::generic(
-            "AntiGravity session writer is not yet implemented",
-        ))
-    }
-
-    fn trim_session_file(
-        &self,
-        _original_path: &Path,
-        _up_to_event_index: usize,
-        _timeline: &ObservedEventTimeline,
-    ) -> AhCoreResult<SessionFileContent> {
-        Err(AhCoreError::generic(
-            "AntiGravity session writer is not yet implemented",
-        ))
-    }
-
-    fn inject_message(
-        &self,
-        _session_content: &mut SessionFileContent,
-        _message: &str,
-    ) -> AhCoreResult<()> {
-        Err(AhCoreError::generic(
-            "AntiGravity session writer is not yet implemented",
-        ))
-    }
-
-    fn file_extension(&self) -> &'static str {
-        "jsonl"
-    }
-
-    fn storage_pattern(&self, project_path: &Path) -> PathBuf {
-        project_path.join(".antigravity").join("sessions")
-    }
-}
 fn writer_for_agent(
     agent: SessionFileAgent,
     target_version: Option<&str>,
@@ -1134,7 +1089,7 @@ fn writer_for_agent(
         SessionFileAgent::Grok => Box::new(GrokSessionWriter::new()),
         SessionFileAgent::Gemini => Box::new(GeminiSessionWriter::new()),
         SessionFileAgent::Qwen => Box::new(QwenSessionWriter::new()),
-        SessionFileAgent::AntiGravity => Box::new(UnimplementedAntiGravitySessionWriter),
+        SessionFileAgent::AntiGravity => Box::new(AntiGravitySessionWriter::new()),
     }
 }
 
@@ -1619,21 +1574,106 @@ mod tests {
         assert!(output_text.contains("Continue from this converted session."));
     }
 
+    #[tokio::test]
+    async fn converts_claude_session_file_to_antigravity_with_existing_infrastructure() {
+        let temp = TempDir::new().expect("temp dir");
+        let input = temp.path().join(".claude/projects/-tmp-session-file-cli-test/session.jsonl");
+        std::fs::create_dir_all(input.parent().unwrap()).expect("input parent");
+
+        let writer = ClaudeCodeSessionWriter::new("2.0.0".to_string());
+        let timeline = sample_timeline(AgentType::ClaudeCode);
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate claude fixture");
+        std::fs::write(&input, content.bytes).expect("write claude fixture");
+
+        let output = temp.path().join("transcript.jsonl");
+        let result = convert_native_session_file(
+            &input,
+            &output,
+            ConvertNativeSessionOptions {
+                source_agent: None,
+                target_agent: SessionFileAgent::AntiGravity,
+                up_to_event_index: None,
+                message: Some("Continue from this converted session."),
+                target_version: None,
+                overwrite: false,
+            },
+        )
+        .await
+        .expect("convert session to antigravity");
+
+        assert_eq!(result.from, SessionFileAgent::ClaudeCode);
+        assert_eq!(result.to, SessionFileAgent::AntiGravity);
+        assert!(
+            result.input_events >= 2,
+            "expected watcher to parse fixture events"
+        );
+        let output_text = std::fs::read_to_string(&output).expect("read output");
+        assert!(output_text.contains("\"type\":\"user\""));
+        assert!(output_text.contains("\"type\":\"assistant\""));
+        assert!(output_text.contains("\"type\":\"tool_result\""));
+    }
+
+    #[tokio::test]
+    async fn converts_antigravity_session_file_to_claude_with_existing_infrastructure() {
+        let temp = TempDir::new().expect("temp dir");
+        let input = temp.path().join(".antigravity/sessions/-tmp-session-file-cli-test/transcript.jsonl");
+        std::fs::create_dir_all(input.parent().unwrap()).expect("input parent");
+
+        let writer = AntiGravitySessionWriter::new();
+        let timeline = sample_timeline(AgentType::AntiGravity);
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate antigravity fixture");
+        std::fs::write(&input, content.bytes).expect("write antigravity fixture");
+
+        let output = temp.path().join("session.jsonl");
+        let result = convert_native_session_file(
+            &input,
+            &output,
+            ConvertNativeSessionOptions {
+                source_agent: None,
+                target_agent: SessionFileAgent::ClaudeCode,
+                up_to_event_index: None,
+                message: Some("Continue from this converted session."),
+                target_version: Some("2.0.0"),
+                overwrite: false,
+            },
+        )
+        .await
+        .expect("convert session from antigravity to claude");
+
+        assert_eq!(result.from, SessionFileAgent::AntiGravity);
+        assert_eq!(result.to, SessionFileAgent::ClaudeCode);
+        assert!(
+            result.input_events >= 2,
+            "expected watcher to parse fixture events"
+        );
+        let output_text = std::fs::read_to_string(&output).expect("read output");
+        assert!(output_text.contains("Please inspect this repository"));
+        assert!(output_text.contains("I will inspect the repository."));
+    }
+
     #[test]
     fn discovers_known_native_session_files_under_directory() {
         let temp = TempDir::new().expect("temp dir");
         let claude = temp.path().join(".claude/projects/proj/session.jsonl");
         let codex = temp.path().join(".codex/sessions/2026/06/17/session.rollout.jsonl");
+        let antigravity = temp.path().join(".antigravity/sessions/proj/transcript.jsonl");
         std::fs::create_dir_all(claude.parent().unwrap()).expect("claude parent");
         std::fs::create_dir_all(codex.parent().unwrap()).expect("codex parent");
+        std::fs::create_dir_all(antigravity.parent().unwrap()).expect("antigravity parent");
         std::fs::write(&claude, "{}\n").expect("claude file");
         std::fs::write(&codex, "{}\n").expect("codex file");
+        std::fs::write(&antigravity, "{}\n").expect("antigravity file");
 
         let files = discover_session_files(temp.path(), None).expect("discover");
         let agents = files.iter().map(|file| file.agent).collect::<Vec<_>>();
 
         assert!(agents.contains(&SessionFileAgent::ClaudeCode));
         assert!(agents.contains(&SessionFileAgent::Codex));
+        assert!(agents.contains(&SessionFileAgent::AntiGravity));
     }
 
     #[test]

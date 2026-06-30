@@ -129,6 +129,8 @@ pub mod grok_session;
 // Production SessionForker writer registration
 pub mod session_writer_registry;
 
+// AntiGravity session writer
+pub mod agy_session;
 // Public re-exports
 pub mod acp_pool;
 pub mod acp_running_agent;
@@ -265,6 +267,9 @@ pub use grok_session::{
 };
 
 pub use session_writer_registry::{production_session_forker, register_production_session_writers};
+
+// Re-export AntiGravity session writer
+pub use agy_session::{AntiGravityTranscriptEntry, AntiGravityToolCall, AntiGravitySessionWriter};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 
