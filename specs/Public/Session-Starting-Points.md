@@ -1,7 +1,7 @@
 ---
 title: Session Starting Points
 status: Draft, Partially Implemented
-last_updated: 2026-06-24
+last_updated: 2026-06-30
 ---
 
 # Session Starting Points
@@ -10,14 +10,24 @@ last_updated: 2026-06-24
 
 This specification defines the framework for managing **starting points** for agent sessions across all execution contexts. A starting point is a prepared workspace state from which an agent task begins execution, potentially including pre-built artifacts, cached dependencies, and a known filesystem state.
 
-The framework generalizes the snapshot-based workspace provisioning beyond the REST server's current implementation to cover:
+The framework generalizes starting-point provisioning beyond the REST server's
+original workspace cache to cover:
 
 - Local mode (single-machine, no server)
 - REST server (networked, multi-tenant)
 - Long-lived devcontainer sandboxes (filesystem snapshots inside container)
 - Long-lived VM sandboxes (filesystem snapshots inside VM)
+- Project-bound remote development sessions only when they explicitly use a
+  managed workspace backend; generic SSH/WinRM administration is out of scope
 
-In all cases, starting points are **filesystem snapshots** (ZFS, Btrfs, AgentFS, or Git-based) created inside the execution environment. This unified model means the same low-level `FsSnapshotProvider` trait (`crates/ah-fs-snapshots-traits/src/lib.rs`) handles the actual snapshot operations everywhere, while a new higher-level `StartingPointProvider` trait manages the build-caching, selection, and lifecycle logic that currently lives in the REST server's `SnapshotCache` and `TaskExecutor::provision_workspace()` (`crates/ah-rest-server/src/executor.rs`).
+In long-lived execution environments, starting points are **filesystem
+snapshots** (ZFS, Btrfs, AgentFS, or Git-based) created inside the execution
+environment. Image-backed starting points use the same semantic lifecycle but
+store the prepared state in reusable container, VM, or cloud image artifacts.
+The low-level `FsSnapshotProvider` trait
+(`crates/ah-fs-snapshots-traits/src/lib.rs`) handles filesystem snapshot
+operations, while the higher-level `StartingPointProvider` trait manages
+repository-aware build caching, selection, and lifecycle logic.
 
 ## Goals
 
@@ -175,6 +185,36 @@ In this model, starting points are **filesystem snapshots inside the environment
 
 **Tradeoffs**: Better resource utilization, faster task launch, but shared state between tasks.
 
+### Remote Development Sessions
+
+SSH/WinRM are transports and administration mechanisms, not starting-point
+backends. They become relevant to this spec only when AH uses them to run a
+software-development session against a particular project workspace. Generic
+remote administration commands are out of scope.
+
+Project-bound remote development sessions are specified separately in
+[SSH-Remote-Sessions.md](SSH-Remote-Sessions.md). They have different starting
+point semantics from managed VM/container execution:
+
+- **In-place mode** is the default for `ah ssh`/`ah task --remote`. The remote
+  host's existing working tree is the workspace, and AH forwards file and
+  command operations directly to that real filesystem. This is not a managed
+  starting point. It should not be treated as clean, dirty, restorable,
+  branchable, or eligible for automatic rollback.
+- **AgentFS mode** (`--agentfs`) runs the remote daemon with an AgentFS overlay.
+  This mode can support snapshot-backed starting points on the remote host once
+  the remote daemon exposes the same starting-point lifecycle or a compatible
+  provider bridge.
+- **Sandbox mode** (`--sandbox`) builds on the AgentFS mode with an additional
+  sandbox profile. Its starting-point semantics should match AgentFS mode after
+  remote sandbox-profile enforcement is implemented.
+
+Remote project sessions MUST NOT silently reinterpret an unsupported
+starting-point selector. If a selector cannot be honored in the selected remote
+mode, the launch command must fail with a clear message that names the
+unsupported mode and suggests the supported alternative. For generic remote
+administration, starting-point selectors are not applicable.
+
 ### Recommended Model: Long-Lived Environments
 
 Agent Harbor adopts the **long-lived environment model** as the default for devcontainers and VMs:
@@ -246,7 +286,113 @@ If per-task ephemeral environments are enabled, additional backends apply:
 | Per-task container | OCI image layers    | `docker commit` or buildkit |
 | Per-task VM        | QCOW2 backing files | VM disk snapshots           |
 
-These are not the default model but may be implemented for CI/CD isolation requirements.
+These are not the default model for long-lived local development
+environments, but they are the primary model for clouds and for highly
+isolated per-task execution.
+
+### Image-Backed Starting Point Layers
+
+Image-backed starting points use the same semantic lifecycle as filesystem
+snapshots, but the backing artifact is a reusable environment image rather
+than a local CoW filesystem snapshot. This model applies to per-task
+containers, local VM backends, and cloud VM providers.
+
+The image-backed model has three reusable layers above the upstream OS image:
+
+| Layer                                | Cadence                               | Contents                                                                                                                         | Examples                                                                     |
+| ------------------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Layer 2: AH base image               | AH release                            | `ah` binary, agent user, enrollment stack, agent CLIs, snapshot tooling, sudo policy needed by AH services                       | OCI base image, QCOW2 base image, cloud AMI/GCE image/ACG image              |
+| Layer 3: project dependency image    | Project recipe or dependency change   | Project checkout seed, Nix/devshell or language dependencies, package caches, toolchain caches, optional test harness setup      | `ah vm build` project image, devcontainer project image                      |
+| Layer 4: branch starting-point image | Tracked branch tip or explicit commit | Latest selected commit/ref materialized on top of Layer 3, configured build command already run, incremental build caches warmed | `ah vm starting-point`, OCI `startingpoint-*` tag, cloud reusable task image |
+
+Layer 4 is the artifact that per-task agents should normally start from when
+using ephemeral containers or VMs. For incremental build performance, the
+builder SHOULD advance from the nearest existing Layer 4 ancestor or from the
+Layer 3 project image, apply only source-level VCS changes, run the configured
+build command, and publish the resulting image atomically.
+
+### Portable Recipe Semantics
+
+The project recipe is the source of truth for Layer 3 and Layer 4 setup. The
+same semantic steps SHOULD be reusable across:
+
+- OCI/container builds, where stages are lowered to Dockerfile or BuildKit
+  steps when possible.
+- Local VM image builds, where stages execute inside a transient build VM and
+  the finalized disk becomes the reusable image.
+- Cloud VM image builds, where stages execute in a temporary cloud VM and the
+  provider's native image primitive captures the reusable result.
+
+Recipe stages MUST be written in an idempotent "check before install" style:
+re-running a stage against an already prepared image should verify or repair
+state rather than blindly reinstalling, duplicating configuration, or depending
+on hidden host state. The recipe driver may still decide to rebuild from an
+earlier layer when cache keys require it, but stage scripts must be safe when
+executed more than once during retries, partial rebuilds, or cloud recovery.
+
+The same recipe should separate:
+
+1. **Base-to-project steps**: install project dependencies and warm durable
+   dependency caches, producing Layer 3.
+2. **Project-to-ref steps**: materialize a target commit/ref, apply any
+   portable source delta, run the starting-point build/verify commands, and
+   produce Layer 4.
+
+### Cloud Image Adapters
+
+Cloud-backed starting points require a provider-neutral image artifact
+interface over each provider's native reusable image primitive. The adapter
+records a stable AH artifact identity plus the cloud-native image reference.
+
+Expected cloud mappings include:
+
+| Provider family    | Native reusable image primitive                      |
+| ------------------ | ---------------------------------------------------- |
+| AWS EC2            | AMI plus EBS snapshots                               |
+| GCP Compute Engine | Custom image / image family                          |
+| Azure              | Azure Compute Gallery image version or managed image |
+| Oracle Cloud       | Custom compute image                                 |
+| Hetzner            | Account-local snapshot/image                         |
+| DigitalOcean       | Custom image or snapshot                             |
+| OVH/OpenStack      | Glance image                                         |
+| KubeVirt           | ContainerDisk image or PVC snapshot-derived image    |
+| Nomad              | OCI/rootfs image consumed by the task driver         |
+
+Cloud image adapters MUST support at least: create or import image, resolve
+image by AH artifact identity, list, size/cost metadata when available, delete,
+and reconcile orphaned images after crashes. Provider-specific sharing,
+replication, and visibility rules are delegated to the cloud VM adapter layer,
+but starting-point metadata must retain enough information to drive cleanup and
+launch selection without provider-specific code in the scheduler.
+
+### Tracked Branch Maintenance
+
+Projects may configure a set of branches or refs whose Layer 4 starting points
+should be kept warm. A server or daemon maintenance loop is responsible for:
+
+1. Fetching the configured refs on a schedule or webhook trigger.
+2. Resolving the latest commit for each tracked ref.
+3. Checking whether a valid Layer 4 artifact already exists for the target
+   execution environment.
+4. Building or refreshing the missing artifact from the best available parent
+   layer.
+5. Recording image size, build duration, parent layer, recipe cache key,
+   source commit, and provider-specific artifact references.
+6. Applying retention and crash-recovery cleanup.
+
+Only one updater may own a `(project, execution-environment, ref)` at a time.
+Concurrent task launches may wait for the in-flight build, use a previous valid
+artifact according to policy, or fall back to on-demand materialization.
+
+### Image Artifact Cleanup
+
+Image-backed starting points participate in the same logical GC policy as
+filesystem-backed starting points, but cleanup must go through the relevant
+image adapter. Before creating a cloud image, AH MUST persist enough intent
+metadata to reconcile and destroy the image if the server, host, adapter, or
+agent process crashes. This follows the same safety principle as cloud VM
+lifecycle persistence: no reusable image, volume snapshot, or cloud VM created
+for an AH task may be left without a discoverable owner and retention policy.
 
 ## Cross-Environment Handling
 
@@ -465,7 +611,9 @@ The design separates concerns into two layers that must not be conflated:
 **Layer 2 — High-level starting point management** (`StartingPointProvider`):
 
 - **Target crate**: `crates/ah-starting-point/` (new, standalone-testable)
-- **Existing precursor code**: `SnapshotCache` and `TaskExecutor::provision_workspace()` in `crates/ah-rest-server/src/executor.rs` (lines 40-118 for cache, lines 1286-1416 for provisioning)
+- **Existing precursor code**: the former REST `SnapshotCache` and the current
+  `TaskExecutor::provision_workspace()` path in
+  `crates/ah-rest-server/src/executor.rs`
 - **Existing auto-snapshot logic**: `crates/ah-rest-server/src/auto_snapshot.rs`
 - **Scope**: Repository-aware build caching, LRU eviction, clean/dirty selection, cost-based selection, workspace provisioning orchestration. Delegates to `FsSnapshotProvider` for actual snapshot operations.
 - **Key operations**: List/find starting points by repo+commit, create clean clone (branch + VCS cleanup + snapshot) and clean build (build-command + snapshot) starting points, capture dirty starting points, select best starting point, prepare workspace for agent execution.
@@ -608,9 +756,14 @@ pub trait StartingPointProvider: Send + Sync {
 
 ### REST Server Integration
 
-The REST server's `TaskExecutor` (`crates/ah-rest-server/src/executor.rs`) currently manages workspace provisioning via `SnapshotCache` (LRU cache keyed by `(repo_url, commit)`, lines 40-118) and `provision_workspace()` (lines 1286-1416, which shells out to `ah agent workspace prepare`). The migration plan (Phase 1 milestones M8-M9) replaces `SnapshotCache` directly with `StartingPointProvider`. The existing test suite validates correct behavior after the switch.
+The REST server's `TaskExecutor` (`crates/ah-rest-server/src/executor.rs`) now
+owns a `StartingPointProvider`, but workspace provisioning is only partially
+migrated: `provision_workspace()` still shells out to `ah agent workspace
+prepare` for the actual prepared workspace. The remaining Phase 1 M8-M9 work is
+to make the selected starting point resolve and prepare directly through the
+provider-backed path, then prove task workspaces use that selected state.
 
-After migration, `TaskExecutor` will use `StartingPointProvider` for workspace provisioning:
+The intended completed migration shape is:
 
 ```rust
 impl TaskExecutor {
@@ -799,6 +952,24 @@ Current implementation notes:
   `target/debug/incremental` data for later task sessions. Recipes may set
   `AH_STARTING_POINT_CARGO_INCREMENTAL=0` when smaller images are more
   important than post-launch incremental build speed.
+- The fully automated tracked-branch maintenance loop is not yet implemented.
+  Current VM/devcontainer Layer 4 images are materialized on demand by
+  explicit CLI/session paths, not continuously refreshed by the server for a
+  project-configured branch set.
+- The cloud reusable-image adapter model is specified here as of 2026-06-30,
+  but implementation still needs to bridge the cloud VM adapters' native image
+  operations with starting-point artifact records, launch selection, size/cost
+  reporting, and crash-safe cleanup.
+- The recipe driver already supports local VM and devcontainer project images,
+  but the shared idempotent recipe IR described above has not yet been fully
+  lowered across Dockerfile/BuildKit, local VM builders, and cloud image
+  builders.
+- `ah ssh` / `ah task --remote` project-bound remote development sessions exist
+  in the current codebase. Their default in-place mode uses the remote real
+  filesystem directly and does not restore managed starting points.
+  AgentFS/sandbox remote modes need explicit starting-point semantics and
+  launch-time validation so unsupported selectors fail clearly. Generic
+  SSH/WinRM administration remains outside this spec.
 
 Validation expectations for VM/devcontainer review sessions:
 

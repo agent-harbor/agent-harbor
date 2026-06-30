@@ -2,35 +2,36 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review spec with stakeholders; begin M0 type extraction from ah-domain-types
-  :last_updated: 2026-02-20
-  :current_milestone: M0
-  :milestone_count: 56
+  :next_steps: Reconcile M0-M55 against current implementation; implement image-backed starting-point artifact model, branch maintenance loop, and remote project-session selector boundaries
+  :last_updated: 2026-06-30
+  :current_milestone: M57
+  :milestone_count: 68
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Generalize task starting point management across all execution contexts (local, REST server, devcontainer, VM)
-  :related_specs: [[file:Session-Starting-Points.md][Session-Starting-Points.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Sandboxing/Agent-Harbor-Sandboxing-Strategies.md][Sandboxing-Strategies.md]], [[file:VM-Orchestration/VM-Orchestration-Overview.md][VM-Orchestration-Overview.md]], [[file:Nix-Devcontainer/Devcontainer-Design.md][Devcontainer-Design.md]]
+  :related_specs: [[file:Session-Starting-Points.md][Session-Starting-Points.md]], [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]], [[file:Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]], [[file:Cloud-VM-Adapters.status.md][Cloud-VM-Adapters.status.md]], [[file:SSH-Remote-Sessions.md][SSH-Remote-Sessions.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Sandboxing/Agent-Harbor-Sandboxing-Strategies.md][Sandboxing-Strategies.md]], [[file:VM-Orchestration/VM-Orchestration-Overview.md][VM-Orchestration-Overview.md]], [[file:Nix-Devcontainer/Devcontainer-Design.md][Devcontainer-Design.md]]
   :END:
 
   This initiative generalizes the snapshot-based workspace provisioning currently
   implemented in the REST server to cover all execution contexts.
 
-  Strategy: Extract and generalize what already exists in the REST server's
-  SnapshotCache, then extend to new contexts. Each milestone is designed to
-  leave the system in a working state with all existing tests passing.
+  Strategy: keep extracting and generalizing the REST server's original
+  workspace-cache behavior into reusable starting-point components, then extend
+  to new contexts. Each milestone is designed to leave the system in a working
+  state with all existing tests passing.
 
   Two distinct layers (do not conflate):
   - Layer 1 (low-level FS snapshots): FsSnapshotProvider trait in
     crates/ah-fs-snapshots-traits/src/lib.rs with implementations in
     crates/ah-fs-snapshots/src/ (ZFS, Btrfs, Git, AgentFS). Pure filesystem
     operations, no knowledge of repos/commits/builds.
-  - Layer 2 (high-level starting points): Currently SnapshotCache +
-    TaskExecutor::provision_workspace() in crates/ah-rest-server/src/executor.rs
-    (lines 40-118 for cache, 1286-1416 for provisioning) and auto-snapshot
-    logic in crates/ah-rest-server/src/auto_snapshot.rs. This is the code
-    being generalized into the new StartingPointProvider trait.
+  - Layer 2 (high-level starting points): StartingPointProvider in
+    crates/ah-starting-point/ now owns the reusable abstraction. The REST
+    TaskExecutor still has partially migrated provisioning logic in
+    crates/ah-rest-server/src/executor.rs, and auto-snapshot logic remains in
+    crates/ah-rest-server/src/auto_snapshot.rs.
 
   Key insight: With the long-lived environment model (VMs and containers stay
   alive during development), every environment runs its own REST access point
@@ -39,6 +40,252 @@
   There is no RemoteStartingPointProvider — each environment is self-contained.
   Environment lifecycle (boot/pause/resume) is managed separately by VM
   orchestrators or container runtimes (CRIU for container checkpoint/restore).
+
+* Current Gap Taxonomy (2026-06-30)
+
+** Already in the starting-points spec, but not fully implemented
+
+   The following requirements already exist in
+   [[file:Session-Starting-Points.md][Session-Starting-Points.md]] and must be
+   tracked as implementation work rather than treated as new product scope:
+
+   - Clean clone and clean build starting points, including incremental
+     advancement from a previous clean build to a newer commit. The
+     host-filesystem provider and `ah vm starting-point` paths implement parts
+     of this, but the generic server/task execution path is not yet fully
+     driven by `StartingPointProvider`.
+   - Dirty starting points and cross-environment source-only delta
+     application. `ah-workspace-delta` and recipe-driven dirty materialization
+     exist, but long-lived VM/devcontainer REST application and full
+     cross-environment launch integration still need validation and hardening.
+   - Cost-based `auto` selection, usage statistics, config layering, and TUI
+     selection. The reusable selection helpers exist, but launch paths do not
+     yet consistently use the cost model for all execution modes.
+   - Long-lived devcontainer and VM environments running their own REST access
+     point with local `StartingPointProvider` + `FsSnapshotProvider`. The
+     current VM/devcontainer recipe path materializes images on demand and is
+     not yet the full self-contained long-lived-environment model.
+   - Starting-point DB persistence, tombstone reconciliation, `ah gc
+     starting-points`, and `ah health --starting-points`. These surfaces exist
+     in part, but the image-backed recipe path is not yet unified with the
+     DB-backed starting-point store.
+   - Future/opt-in ephemeral backends using OCI image layers and VM disk
+     images. The spec already allowed this direction, but did not previously
+     define the full layer/artifact/adapter model.
+
+** Implemented or specified nearby, but not fully integrated here
+
+   These pieces exist in adjacent specs or implementation code and need to be
+   integrated with the starting-points plan:
+
+   - Project VM recipes define a reusable Layer-3 project image build pipeline
+     for local VMs and devcontainers.
+   - `ah vm starting-point` materializes practical Layer-4 local VM and
+     devcontainer images from those recipes.
+   - Cloud VM adapters can create and launch cloud VMs, and the cloud base
+     image spec defines provider-native image naming, resolution, and the
+     `build_image` operation for AH base images.
+   - `ah ssh` / `ah task --remote` now provide project-bound remote development
+     sessions in addition to generic remote-administration affordances. Generic
+     SSH/WinRM administration is out of scope for starting points. For
+     project-bound sessions, the default in-place mode uses the remote real
+     filesystem directly and is not a managed starting point; AgentFS/sandbox
+     modes need explicit selector boundaries.
+
+** Newly specified by the 2026-06-30 update
+
+   These items were not sufficiently specified in the starting-points spec
+   before this update and are now tracked by M56-M67:
+
+   - A first-class image-backed artifact model for Layer 2 base images, Layer 3
+     project dependency images, and Layer 4 branch starting-point images.
+   - A tracked-branch maintenance loop that keeps selected project refs warm in
+     the configured execution environments.
+   - A provider-neutral image adapter layer over OCI images, local VM images,
+     and cloud reusable image primitives.
+   - A shared idempotent recipe IR that can be lowered to Dockerfile/BuildKit
+     steps, local VM build stages, and cloud image build stages.
+   - Unified artifact size/cost reporting, retention, and crash-safe cleanup for
+     local images and cloud images.
+   - Explicit selector boundaries for project-bound SSH/WinRM development
+     sessions, including clear rejection of unsupported selectors and no claim
+     that generic remote administration participates in starting points.
+
+* M56 Reconciliation Audit (2026-06-30)
+  :PROPERTIES:
+  :source_of_truth: current repository code and tests
+  :END:
+
+  M56 reconciled M0-M55 against the current repository. Runtime-skipped or
+  platform-conditional tests are not treated as complete live-platform proof;
+  those milestones remain partial unless the implementation surface itself is
+  complete and the only missing item is live-host availability.
+
+** Completed Milestones
+   - M0 completed: `crates/ah-domain-types/src/starting_point.rs` defines
+     `StartingPointId`, `StartingPointKind`, `StartingPoint`, `StartingPointRef`,
+     `StorageStats`, `BuildConfig`, and `StartingPointMode`; tests include
+     `test_starting_point_id_serialization`, `test_starting_point_kind_variants`,
+     `test_starting_point_mode_from_str`, and
+     `test_starting_point_ref_from_starting_point`.
+   - M1 completed: `crates/ah-starting-point/src/provider.rs` defines the
+     `StartingPointProvider` abstraction and `crates/ah-starting-point/src/lib.rs`
+     documents the Layer 1 / Layer 2 split; `trait_compiles.rs` proves the trait
+     compiles.
+   - M3 completed: `StartingPointProvider` includes create, capture, delete, and
+     prepare operations; `in_memory_provider.rs`, `agentfs_inmemory_provider.rs`,
+     and `host_fs_provider.rs` cover the mutating test-provider behavior.
+   - M4 completed: `crates/ah-starting-point/src/host_fs.rs` defines
+     `HostFsStartingPointProvider` over `FsSnapshotProvider`; `host_fs_provider.rs`
+     covers construction, dirty CRUD, prepare, delete, and storage backend mapping.
+   - M5 completed: `host_fs.rs` implements Git-backed clean clone, clean build,
+     incremental clean build, and prepare; `host_fs_git.rs` covers the Git provider
+     workflows.
+   - M10 completed: `crates/ah-cli/src/starting_points.rs` implements
+     `ah starting-points list`; `starting_points_list.rs` covers empty, JSON, repo
+     filter, and display behavior.
+   - M11 completed: `starting_points.rs` implements `show`; `starting_points_list.rs`
+     covers show and not-found behavior.
+   - M20 completed: `crates/ah-starting-point/src/cost.rs` implements pure cost
+     computation with tests for time-, space-, predictability-sensitive, and
+     normalized weight cases.
+   - M21 completed: `crates/ah-starting-point/src/auto_select.rs` implements reusable
+     auto-selection helpers with tests for existing clean, dirty, create-new, task
+     integration, and decision logging.
+   - M24 completed: `crates/ah-container-runtime/src/lifecycle.rs` defines the
+     container lifecycle interface and compile-time trait tests.
+   - M25 completed: `crates/ah-container-runtime/src/docker.rs` implements
+     Docker/Podman lifecycle, exec, pause/resume, and file transfer; live tests are
+     isolated under `docker_lifecycle.rs`.
+   - M26 completed: `crates/ah-devcontainer/src/manager.rs`,
+     `config.rs`, and `bootstrap.rs` implement devcontainer parsing, build/start,
+     exec, copy, health, and cleanup; tests live under `crates/ah-devcontainer/tests/`.
+   - M27 completed: `infra/devcontainer/reference/devcontainer.json` and its README
+     provide the reference devcontainer configuration; `reference_devcontainer.rs`
+     validates the reference surface.
+   - M31 completed: `crates/ah-vm/src/orchestrator.rs` defines `VmOrchestrator`,
+     VM identity/state/config, SSH endpoints, exec results, and errors.
+   - M32 completed: `crates/ah-vm/src/mock.rs` implements the in-memory
+     `MockVmOrchestrator` with lifecycle, exec responses, call tracking, and
+     snapshots.
+   - M33 completed: `docs/vm-provisioning.md` and `infra/vm/cloud-config/` document
+     and define standard VM provisioning; `vm_provisioning.rs` covers the expected
+     provisioned shape.
+   - M34 completed: `crates/ah-vm/src/backends/lima.rs` implements Lima lifecycle,
+     exec, copy, and SSH endpoint support; Lima live tests remain platform-conditional.
+   - M37 completed: `crates/ah-vm/src/backends/qemu_kvm.rs` implements the direct
+     QEMU/KVM backend; `qemu_kvm_integration.rs` provides platform-conditional
+     validation.
+   - M38 completed: `crates/ah-vm/src/backends/hyperv.rs` implements the Hyper-V
+     backend; `hyperv_integration.rs` provides platform-conditional validation.
+   - M39 completed: `crates/ah-cli/src/vm/mod.rs` implements VM list/lifecycle/image
+     commands with mock-backed CLI tests in `cli_vm.rs`.
+   - M43 completed: `crates/ah-workspace-delta/src/ancestor.rs` implements nearest
+     ancestor search and dirty-mode compatibility; ancestor and compatibility tests
+     cover linear, merge, no-match, and cross-environment rejection cases.
+   - M44 completed: `crates/ah-workspace-delta/src/compute.rs` implements committed,
+     staged, unstaged, and optional untracked delta computation with round-trip and
+     multi-commit tests.
+   - M45 completed: `crates/ah-workspace-delta/src/apply.rs` implements local delta
+     application with tests for clean application, conflicts, deletions, binaries,
+     permissions, and untracked bundles.
+   - M47 completed: `crates/ah-workspace-delta/src/build.rs` implements post-delta
+     build execution with success, failure, timeout, and environment tests.
+   - M50 completed: `docs/starting-points.md` provides the user guide,
+     configuration, troubleshooting, and architecture notes; `verify_docs_links.rs`
+     validates relative documentation links.
+
+** Partial Or Blocked Milestones
+   - M2 partial: `test_support.rs` exposes an AgentFS-backed in-memory provider and
+     `agentfs_inmemory_provider.rs` covers list, dirty create/find, and snapshot
+     round-trip; clean clone/build are proven through Git-backed tests in M5 rather
+     than the pure AgentFS in-memory path.
+   - M6 partial: ZFS, Btrfs, and AgentFS provider tests exist in
+     `host_fs_zfs.rs`, `host_fs_btrfs.rs`, and `host_fs_agentfs.rs`, but they
+     runtime-skip without host support and CI jobs for ZFS/Btrfs were not proven.
+   - M7 partial: `ah-local-db` migrations and `StartingPointStore` implement DB
+     persistence, tombstones, retention purge, and usage fields with tests, but
+     `HostFsStartingPointProvider` still owns an in-memory metadata index and read
+     paths are not fully DB-backed/self-healing.
+   - M8 partial: `TaskExecutor` owns an `ah_starting_point::StartingPointProvider`,
+     but `provision_workspace()` still shells through workspace preparation rather
+     than fully delegating to the provider.
+   - M9 partial: production `SnapshotCache` references are gone, but REST E2E tests
+     only prove endpoint and metadata plumbing; they do not prove provider-backed
+     task workspace provisioning.
+   - M12 partial: `starting_points.rs` implements create, commit selection, clone-only,
+     rebuild, build execution, JSON output, and persistence; default build-command
+     config and label persistence remain unclear.
+   - M13 partial: delete, force/JSON output, and reclaimed-space reporting exist in
+     `starting_points.rs` with tests in `starting_points_delete.rs`; active-session
+     in-use protection is not proven.
+   - M14 partial: capture includes dirty/uncommitted state and configured path
+     exclusions with tests in `starting_points_capture.rs`; label persistence and
+     full config integration remain incomplete.
+   - M15 partial: `crates/ah-cli/src/task.rs` accepts `--starting-point` and
+     `--from-snapshot` with unit tests, but the REST task launch path does not prove
+     actual workspace provisioning from the selected starting point.
+   - M16 partial: `crates/ah-cli/src/agent/start.rs` and
+     `agent/workspace.rs` resolve clean/dirty/specific selectors and prepare
+     workspaces; `auto` remains fallback-like and not consistently cost-model driven.
+   - M17 partial: TUI launch options carry a starting-point mode and render a selector
+     via `agents_selector_model.rs` and `launch_options_modal.rs`; available
+     starting-point listing and specific-ID selection are not complete.
+   - M18 partial: `ah starting-points status` exists with status/warning tests, but
+     persistent statistics such as most-used and complete storage health are not
+     unified with the DB/provider split.
+   - M19 partial: DB fields and `record_usage()` exist in `ah-local-db`, but all
+     runtime use paths have not been proven to update usage consistently.
+   - M22 partial: `ah-config-types/src/starting_point.rs` and CLI cost-weight parsing
+     cover config structures and tests, but end-to-end config/env/default-build
+     layering is not proven in launch paths.
+   - M23 partial: reusable auto-selection is integrated in `ah-starting-point`, but
+     task and agent launch paths do not consistently call the cost-based resolver.
+   - M28 partial: devcontainer bootstrap, diagnostics, and lifecycle support exist,
+     but the long-lived in-container REST access point with internal
+     `StartingPointProvider` is not fully validated.
+   - M29 partial: devcontainer launch and starting-point image materialization are
+     tested in `agent/start.rs`, but task creation through a container-local REST
+     provider remains missing.
+   - M30 partial: devcontainer cross-platform validation tests exist, but live
+     Docker/Podman/macOS/Linux/Windows proof remains platform-conditional.
+   - M35 blocked: `ah-vm/src/lib.rs` documents that the old VM REST bootstrap was
+     removed in favor of the current mint/enroll/QUIC or recipe-image path, so this
+     milestone is blocked until the long-lived VM REST-provider model is re-decided.
+   - M36 partial: VM sandbox flags and image materialization are wired through
+     `agent/start.rs` and VM launcher tests, but VM-internal REST task creation and
+     internal `StartingPointProvider` execution are not proven.
+   - M40 partial: `cross_platform_vm_validation.rs` and backend integration tests
+     exist, but live macOS/Linux/Windows validation is platform-conditional.
+   - M41 partial: `crates/ah-cli/src/executor/provision.rs` implements remote
+     provisioning flow and tests cover command construction, but WinRM and live
+     multi-OS provisioning are not fully proven.
+   - M42 partial: `infra/packer/` templates and `packer_image_validation.rs` exist,
+     but CI publishing/release rebuilds and artifact distribution were not proven.
+   - M46 partial: `crates/ah-workspace-delta/src/remote.rs` implements remote delta
+     packaging/application helpers, but live long-lived VM/devcontainer REST
+     application remains unproven.
+   - M48 partial: `crates/ah-cli/src/gc.rs` implements `ah gc starting-points` with
+     tombstone, orphan, stale, corrupted, LRU, quota, and in-use tests, but production
+     backing-snapshot verification is not yet unified with `FsSnapshotProvider`.
+   - M49 partial: `crates/ah-cli/src/health/starting_points.rs` reports DB/cache
+     health and tombstones with tests, but provider availability and cache-dir
+     writability checks are still shallow.
+   - M51 partial: `crates/ah-starting-point/tests/e2e_starting_points_local.rs`
+     covers local workflow pieces, but multi-agent sharing and concurrent access are
+     not proven as complete.
+   - M52 partial: REST starting-point CRUD E2E tests exist in
+     `e2e_starting_points_rest.rs`, but task creation treats starting-point metadata
+     as informational and does not prove workspace use.
+   - M53 partial: devcontainer starting-point E2E coverage exists under
+     `crates/ah-devcontainer/tests/e2e_starting_points_devcontainer.rs`, but it is
+     platform-conditional and the container-local REST provider model remains open.
+   - M54 partial: VM starting-point E2E coverage exists under
+     `crates/ah-vm/tests/e2e_starting_points_vm.rs`, but Lima/live VM execution is
+     platform-conditional and not proof of the internal REST-provider model.
+   - M55 partial: `crates/ah-workspace-delta/tests/e2e_starting_points_cross_env.rs`
+     covers cross-environment delta behavior, but live cross-architecture/container
+     or VM validation remains platform-conditional.
 
 * Milestones
 
@@ -51,7 +298,7 @@
 
 ** M0: Extract StartingPoint Data Types
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -104,7 +351,7 @@
 
 ** M1: Define StartingPointProvider Trait (Read-Only)
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -158,7 +405,7 @@
 
 ** M2: In-Memory Test Provider via AgentFS FsCore
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -204,10 +451,13 @@
      - crates/ah-starting-point/src/test_support.rs
 
 *** Outstanding Tasks
+     - [ ] Decide whether M2 still requires clean clone/build coverage through
+           real AgentFS in-memory mode, or explicitly scope M2 to dirty/list/
+           round-trip AgentFS coverage with clean paths owned by M5 Git tests.
 
 ** M3: Add Mutating Operations to Trait
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -261,7 +511,7 @@
 
 ** M4: Define HostFsStartingPointProvider Struct
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -310,7 +560,7 @@
 
 ** M5: HostFsStartingPointProvider with Git Provider
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -368,7 +618,7 @@
 
 ** M6: HostFsStartingPointProvider with ZFS/Btrfs/AgentFS
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -413,10 +663,12 @@
 *** Outstanding Tasks
      - [ ] Set up CI environment with ZFS test pool
      - [ ] Set up CI environment with Btrfs loopback device
+     - [ ] Add explicit CI/reporting that distinguishes runtime-skipped
+           provider tests from passed ZFS/Btrfs/AgentFS validation.
 
 ** M7: Add StartingPoint Persistence to Local DB
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -514,10 +766,14 @@
 *** Outstanding Tasks
      - [ ] Update specs/Public/State-Persistence.md with starting_points table and tombstone semantics
      - [ ] Update specs/Public/Proposed-Database-Schema.md with starting_points table
+     - [ ] Replace provider-local in-memory metadata indexing with the
+           DB-backed starting-point store where persistence is required.
+     - [ ] Verify backing snapshots through FsSnapshotProvider on read paths
+           and tombstone missing snapshots consistently.
 
 ** M8: Replace SnapshotCache with StartingPointProvider in REST Server
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -564,10 +820,12 @@
      - crates/ah-rest-server/Cargo.toml
 
 *** Outstanding Tasks
+     - [ ] Rewrite TaskExecutor workspace provisioning so selected starting
+           points are resolved and prepared directly through StartingPointProvider.
 
 ** M9: REST Server Migration Cleanup and E2E Validation
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -598,6 +856,8 @@
      - crates/ah-rest-server/src/executor.rs
 
 *** Outstanding Tasks
+     - [ ] Extend REST E2E coverage to assert task workspaces are actually
+           provisioned from the selected provider-backed starting point.
 
    ---- Phase 2: Local Mode CLI Support ----
 
@@ -607,7 +867,7 @@
 
 ** M10: CLI Command - ah starting-points list
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -649,7 +909,7 @@
 
 ** M11: CLI Command - ah starting-points show
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -684,7 +944,7 @@
 
 ** M12: CLI Command - ah starting-points create
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -759,10 +1019,13 @@
      - crates/ah-cli/src/starting_points/create.rs
 
 *** Outstanding Tasks
+     - [ ] Prove default build-command loading from config in the create flow.
+     - [ ] Persist and display human-readable labels created through
+           `ah starting-points create --label`.
 
 ** M13: CLI Command - ah starting-points delete
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -794,10 +1057,12 @@
      - crates/ah-cli/src/starting_points/delete.rs
 
 *** Outstanding Tasks
+     - [ ] Wire deletion safety to active session/task references instead of
+           relying only on provider deletion errors.
 
 ** M14: CLI Command - ah starting-points capture
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -835,10 +1100,13 @@
      - crates/ah-cli/src/starting_points/capture.rs
 
 *** Outstanding Tasks
+     - [ ] Persist and display labels supplied to `ah starting-points capture`.
+     - [ ] Prove exclude rules are loaded through the normal configuration
+           layering used by CLI commands.
 
 ** M15: Integrate --starting-point with ah task
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -882,10 +1150,12 @@
      - crates/ah-cli/src/task.rs
 
 *** Outstanding Tasks
+     - [ ] Add an end-to-end task test that proves clean, dirty, and specific
+           starting-point selectors change the provisioned workspace contents.
 
 ** M16: Integrate --starting-point with ah agent start
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -928,10 +1198,14 @@
      - crates/ah-cli/src/agent/start.rs
 
 *** Outstanding Tasks
+     - [ ] Route default/auto agent launches through the cost-based resolver
+           instead of fallback selector mapping.
+     - [ ] Add full local launch coverage proving prepared workspace contents
+           for clean, dirty, and specific starting-point selectors.
 
 ** M17: TUI Dashboard - Starting Point Option in Launch Options
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -970,10 +1244,13 @@
      - crates/ah-tui/src/view_model/dashboard_model.rs
 
 *** Outstanding Tasks
+     - [ ] Populate the TUI selector from available starting points for the
+           selected repo/branch.
+     - [ ] Add specific-ID selection and submission through the TUI launch flow.
 
 ** M18: CLI Command - ah starting-points status
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1005,6 +1282,8 @@
      - crates/ah-cli/src/starting_points/status.rs
 
 *** Outstanding Tasks
+     - [ ] Back status output with persistent usage/storage data so oldest,
+           most-used, and per-repository health are accurate across restarts.
 
    ---- Phase 3: Cost-Based Selection ----
 
@@ -1014,7 +1293,7 @@
 
 ** M19: Track Starting Point Usage Statistics
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1046,10 +1325,12 @@
      - crates/ah-state/src/starting_points.rs
 
 *** Outstanding Tasks
+     - [ ] Call `record_usage()` from every successful prepare/launch path that
+           consumes a starting point.
 
 ** M20: Implement Cost Function (Pure)
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1094,7 +1375,7 @@
 
 ** M21: Implement Auto Selection Algorithm
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1133,7 +1414,7 @@
 
 ** M22: Add Cost Weight Configuration
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1183,10 +1464,14 @@
      - crates/ah-starting-point/src/cost.rs
 
 *** Outstanding Tasks
+     - [ ] Prove the normal config loader applies file, environment, and CLI
+           cost-weight precedence at runtime.
+     - [ ] Implement or document repository initialization of default
+           starting-point build commands.
 
 ** M23: Integrate Auto Selection with Task Flow
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1218,6 +1503,10 @@
      - crates/ah-cli/src/agent/start.rs
 
 *** Outstanding Tasks
+     - [ ] Invoke the reusable auto-selection resolver from REST task creation
+           and local agent launch paths.
+     - [ ] Emit launch-path telemetry/logging for the selected starting point
+           and cost explanation.
 
    ---- Phase 4: Devcontainer Sandbox Foundation ----
 
@@ -1247,7 +1536,7 @@
 
 ** M24: Define Container Lifecycle Interface
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1282,7 +1571,7 @@
 
 ** M25: Implement DockerContainerManager (Baseline)
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1320,7 +1609,7 @@
 
 ** M26: Devcontainer Lifecycle Manager
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1386,7 +1675,7 @@
 
 ** M27: Reference Devcontainer Configuration
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1434,7 +1723,7 @@
 
 ** M28: Devcontainer REST Access Point Bootstrap
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1477,10 +1766,14 @@
      - infra/devcontainer/reference/devcontainer.json
 
 *** Outstanding Tasks
+     - [ ] Add a devcontainer entrypoint/bootstrap path that starts the REST
+           access point and exposes health/task endpoints to the host.
+     - [ ] Prove the container-internal StartingPointProvider can create,
+           list, and prepare starting points inside the container filesystem.
 
 ** M29: Integrate Devcontainer with ah agent start
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1518,10 +1811,14 @@
      - crates/ah-cli/src/agent/start.rs
 
 *** Outstanding Tasks
+     - [ ] Align the documented devcontainer sandbox flag with the current
+           `ah agent start` sandbox CLI surface.
+     - [ ] Create tasks through the container-local REST API once M28 provides
+           the long-lived in-container access point.
 
 ** M30: Cross-Platform Devcontainer Validation
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1558,6 +1855,10 @@
      - tests/integration/devcontainer_validation.rs
 
 *** Outstanding Tasks
+     - [ ] Record non-skipped validation results for macOS Docker Desktop,
+           Windows WSL2/Docker Desktop, and Linux Docker/Podman.
+     - [ ] Document platform-specific filesystem, mount, and port-forwarding
+           quirks observed during live validation.
 
    ---- Phase 5: VM Sandbox Foundation ----
 
@@ -1580,7 +1881,7 @@
 
 ** M31: Define VmOrchestrator Trait
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1619,7 +1920,7 @@
 
 ** M32: Implement MockVmOrchestrator (Test Helper)
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1654,7 +1955,7 @@
 
 ** M33: VM Provisioning via Standard Install
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1702,7 +2003,7 @@
 
 ** M34: Implement LimaOrchestrator
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: macOS
     :END:
 
@@ -1752,7 +2053,7 @@
 
 ** M35: VM REST Access Point Bootstrap
     :PROPERTIES:
-    :status: planned
+    :status: blocked
     :platforms: all
     :END:
 
@@ -1786,10 +2087,14 @@
      - crates/ah-vm/src/backends/lima.rs
 
 *** Outstanding Tasks
+     - [ ] Decide whether the older VM REST access-point model is still desired
+           or should be replaced by image-backed/QUIC execution milestones.
+     - [ ] If retained, implement VM REST bootstrap and provider health checks
+           for Lima, QEMU/KVM, and Hyper-V.
 
 ** M36: Integrate VM with ah agent start
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1829,12 +2134,15 @@
      - crates/ah-cli/src/agent/start.rs
 
 *** Outstanding Tasks
+     - [ ] Create tasks through the VM-local REST API if M35 is retained.
+     - [ ] Prove VM starting-point selectors change the workspace contents
+           inside the target VM, not only the selected launch image.
 
 *** QEMU/KVM Backend (Linux)
 
 ** M37: Implement QemuKvmOrchestrator
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: linux
     :END:
 
@@ -1878,7 +2186,7 @@
 
 ** M38: Implement HyperVOrchestrator
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: windows
     :END:
 
@@ -1922,7 +2230,7 @@
 
 ** M39: ah vm CLI Commands
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -1958,7 +2266,7 @@
 
 ** M40: Cross-Platform VM Validation
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -1996,12 +2304,16 @@
      - tests/vm-validation/
 
 *** Outstanding Tasks
+     - [ ] Collect non-skipped macOS Lima, Linux QEMU/KVM, and Windows Hyper-V
+           validation results.
+     - [ ] Document platform-specific VM health, networking, SSH, and image
+           quirks found during live validation.
 
 *** Remote Provisioning and Pre-built Images
 
 ** M41: Remote Provisioning Command
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2058,10 +2370,15 @@
      - crates/ah-cli/src/executor/provision.rs
 
 *** Outstanding Tasks
+     - [ ] Complete and validate WinRM provisioning for Windows targets.
+     - [ ] Run live SSH provisioning validation across Linux, macOS, and
+           Windows OpenSSH targets.
+     - [ ] Prove remote health checks and optional executor enrollment against
+           a real access point.
 
 ** M42: Pre-built ZFS Images with Packer
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2108,6 +2425,10 @@
      - .github/workflows/packer-images.yml
 
 *** Outstanding Tasks
+     - [ ] Add or verify release CI that builds Packer images and publishes
+           artifacts with SHA256SUMS.
+     - [ ] Prove built QCOW2, VHD, and VMDK images boot and pass AH health
+           checks on their target VM backends.
 
    ---- Phase 6: Cross-Environment Delta Application ----
 
@@ -2120,7 +2441,7 @@
 
 ** M43: Implement Ancestor Commit Search
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -2181,7 +2502,7 @@
 
 ** M44: Implement Working Copy Delta Computation
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -2270,7 +2591,7 @@
 
 ** M45: Implement Delta Application (Local)
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -2337,7 +2658,7 @@
 
 ** M46: Implement Delta Application (Remote)
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2377,10 +2698,14 @@
      - crates/ah-rest-server/src/delta.rs
 
 *** Outstanding Tasks
+     - [ ] Add REST endpoint coverage for receiving and applying remote deltas
+           inside a long-lived devcontainer or VM access point.
+     - [ ] Run non-skipped container/VM cross-environment remote-delta
+           validation, including conflict reporting and cleanup.
 
 ** M47: Run Build Command After Delta Application
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -2436,7 +2761,7 @@
 
 ** M48: CLI Command - ah gc --starting-points
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2514,10 +2839,14 @@
      - crates/ah-cli/src/gc.rs
 
 *** Outstanding Tasks
+     - [ ] Replace the production default snapshot verifier with a verifier
+           that checks backing snapshots through FsSnapshotProvider.
+     - [ ] Keep DB tombstone/purge behavior and filesystem snapshot cleanup
+           in sync when records or backing snapshots disappear.
 
 ** M49: Extend ah health with --starting-points
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2552,10 +2881,13 @@
      - crates/ah-cli/src/health/starting_points.rs
 
 *** Outstanding Tasks
+     - [ ] Check real cache directory accessibility and writability.
+     - [ ] Check actual provider availability instead of only DB-level
+           starting-point health.
 
 ** M50: Comprehensive Documentation
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -2581,7 +2913,7 @@
 
 ** M51: E2E Test - Local Mode Workflow
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2618,10 +2950,14 @@
      - tests/integration/starting_points_local.rs
 
 *** Outstanding Tasks
+     - [ ] Add multi-agent sharing and concurrent access E2E coverage that
+           proves shared starting-point snapshots remain immutable.
+     - [ ] Prove cleanup after local task completion removes only per-task
+           workspaces, not shared starting points.
 
 ** M52: E2E Test - REST Server Workflow
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2646,10 +2982,12 @@
      - tests/integration/starting_points_rest.rs
 
 *** Outstanding Tasks
+     - [ ] Extend REST E2E tests so task creation with a starting-point selector
+           verifies workspace contents, not only accepted metadata.
 
 ** M53: E2E Test - Devcontainer Workflow
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2674,10 +3012,14 @@
      - tests/integration/starting_points_devcontainer.rs
 
 *** Outstanding Tasks
+     - [ ] Run non-skipped Docker/Podman E2E validation for create/list/task
+           from a container-internal starting point.
+     - [ ] Verify devcontainer cleanup does not remove reusable starting-point
+           artifacts unexpectedly.
 
 ** M54: E2E Test - Lima VM Workflow
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: macOS
     :END:
 
@@ -2702,10 +3044,14 @@
      - tests/integration/starting_points_vm.rs
 
 *** Outstanding Tasks
+     - [ ] Run non-skipped Lima E2E validation for create/list/task from a
+           VM-internal starting point.
+     - [ ] Verify workspace isolation inside the VM, not only host-side launch
+           image selection.
 
 ** M55: E2E Test - Cross-Environment Workflow
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -2733,6 +3079,544 @@
 
 *** Outstanding Tasks
      - [ ] Set up CI environment for cross-environment testing
+     - [ ] Run non-skipped cross-OS or cross-architecture validation with dirty
+           mode rejection, source delta application, and post-delta build.
+
+   ---- Phase 8: Image-Backed Starting Points and Branch Maintenance ----
+
+
+   Goal: complete the image-backed starting-point model for local
+   devcontainers, local VMs, and cloud VMs. This phase turns the practical
+   recipe-driven Layer-4 work into a general artifact system with branch
+   tracking, launch integration, cloud adapters, and crash-safe cleanup.
+
+   The design preserves the long-lived-environment provider model from the
+   original spec, but adds a first-class path for per-task and cloud execution
+   where the fastest safe launch primitive is a reusable image.
+
+** M56: Reconcile Current Implementation Status
+    :PROPERTIES:
+    :status: completed
+    :platforms: all
+    :END:
+
+    Audit M0-M55 against the current repository. Update each stale milestone
+    status to reflect what is implemented, partially implemented, or still
+    missing. This milestone is documentation and planning work, but it must be
+    evidence-backed: each completed item should name the source file, test, or
+    commit that proves it is complete.
+
+*** Deliverables
+     - [X] Review M0-M55 and update `:status:` values where current code proves completion
+     - [X] Add implementation notes for partially completed milestones
+     - [X] Split any milestone that mixes already-shipped and missing behavior
+     - [X] Update [[file:Session-Starting-Points.md][Session-Starting-Points.md]] implementation status
+     - [X] Update [[file:../../docs/starting-points.md][docs/starting-points.md]] if user-facing CLI behavior changed
+     - [X] Ensure every remaining unchecked deliverable has an owner milestone
+
+*** Verification
+     - test_name: verify_starting_points_plan_has_no_unclassified_known_gaps
+       description: Manual review confirms known gaps from the 2026-06-30 taxonomy are represented by milestones
+       test_type: docs-review
+       mocks: none
+       status: completed
+
+*** Implementation Details
+     M56 is complete as a documentation/status reconciliation. The audit summary
+     above records evidence for every completed or partial M0-M55 milestone, and
+     the partial/blocked milestone sections now carry explicit Outstanding Tasks
+     for shipped/missing splits.
+
+     No user-facing CLI behavior changed during this milestone, so
+     [[file:../../docs/starting-points.md][docs/starting-points.md]] did not need
+     updates. [[file:Session-Starting-Points.md][Session-Starting-Points.md]]
+     already carries the 2026-06-30 "Draft, Partially Implemented" implementation
+     status and points readers to this plan for milestone progress; this file is
+     now the reconciled implementation tracker.
+
+*** Key Source Files
+     - specs/Public/Session-Starting-Points.plan.org
+     - specs/Public/Session-Starting-Points.md
+     - docs/starting-points.md
+
+*** Outstanding Tasks
+
+** M57: Define Image-Backed Starting Point Artifact Model
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Extend the starting-point data model so filesystem snapshots and reusable
+    images are both first-class artifacts. The scheduler should not need
+    provider-specific logic to decide whether a starting point is backed by a
+    ZFS snapshot, an OCI image, a QCOW2 file, a Tart/Lima image, or a cloud
+    image.
+
+*** Deliverables
+     - [ ] Define artifact kinds: filesystem snapshot, OCI image, local VM image, cloud VM image
+     - [ ] Store parent layer, recipe cache key, resolved source commit, source ref, execution environment, architecture, and provider-native artifact ref
+     - [ ] Store size, build duration, created_at, last_used_at, use_count, and retention class
+     - [ ] Add DB schema and migrations for image-backed starting-point artifacts
+     - [ ] Update REST representations and CLI JSON output
+     - [ ] Document artifact identity and immutability rules
+
+*** Verification
+     - test_name: test_starting_point_artifact_round_trip
+       description: Filesystem and image-backed artifacts serialize, persist, and load without losing provider-native metadata
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
+       status: pending
+
+     - test_name: test_artifact_identity_includes_layer_and_recipe_inputs
+       description: Artifact keys differ when source commit, recipe key, base image digest, architecture, or execution environment differ
+       test_type: unit
+       mocks: none
+       status: pending
+
+*** Key Source Files
+     - crates/ah-domain-types/src/starting_point.rs
+     - crates/ah-local-db/src/starting_points.rs
+     - crates/ah-state/migrations/
+
+*** Outstanding Tasks
+
+** M58: Shared Idempotent Recipe IR and Lowering
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Introduce a provider-neutral recipe IR that can be executed directly in a
+    VM, lowered to Dockerfile/BuildKit steps for containers, or used to drive a
+    temporary cloud VM image build. Recipe stages must be idempotent and
+    portable across retries.
+
+*** Deliverables
+     - [ ] Define explicit Layer-3 and Layer-4 stage groups in the recipe schema
+     - [ ] Add an idempotence contract for each stage: check, repair/install, verify
+     - [ ] Lower portable stages to Dockerfile/BuildKit when supported
+     - [ ] Execute the same stage graph inside local VM builders
+     - [ ] Provide a cloud-build execution plan for temporary cloud VMs
+     - [ ] Reject recipes that depend on direct writable host-source mounts for cross-OS execution
+     - [ ] Update [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]]
+
+*** Verification
+     - test_name: test_recipe_ir_separates_layer3_and_layer4_stages
+       description: Parser rejects ambiguous recipes and exposes separate project-image and starting-point stage graphs
+       test_type: unit
+       mocks: none
+       status: pending
+
+     - test_name: test_recipe_lowering_dockerfile_matches_vm_stage_order
+       description: Dockerfile/BuildKit lowering preserves the same semantic stage order and env as VM execution
+       test_type: unit
+       mocks: none
+       status: pending
+
+     - test_name: test_recipe_rejects_nonportable_in_place_cross_os_mount
+       description: Cross-OS VM/container recipes cannot use in-place writable host source mounts
+       test_type: unit
+       mocks: none
+       status: pending
+
+*** Key Source Files
+     - crates/ah-vm-recipe/src/
+     - specs/Public/Project-VM-Recipes.md
+
+*** Outstanding Tasks
+
+** M59: Unify Layer-3 Project Image Builders
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Make the Layer-3 project image builder use the shared recipe IR for local
+    VMs and devcontainers. The output should be semantically equivalent across
+    supported substrates: same project dependencies, same devshell/test
+    capabilities, same cache-key inputs, and same verification contract.
+
+*** Deliverables
+     - [ ] Route local VM Layer-3 builds through the shared recipe IR
+     - [ ] Route devcontainer Layer-3 builds through the shared recipe IR
+     - [ ] Record Layer-3 artifacts in the unified starting-point artifact store
+     - [ ] Report actual and logical image sizes where the backend exposes them
+     - [ ] Ensure the review/test devshell can run the full project test surface
+     - [ ] Keep existing `ah vm build`, `ah vm list`, and `ah vm gc` UX compatible
+
+*** Verification
+     - test_name: test_layer3_vm_and_devcontainer_share_cache_key_inputs
+       description: Equivalent VM and devcontainer recipes include the same project inputs in their semantic cache keys
+       test_type: unit
+       mocks: none
+       status: pending
+
+     - test_name: test_layer3_project_image_recorded_in_artifact_store
+       description: Successful Layer-3 build creates a durable artifact record with parent base image and recipe metadata
+       test_type: integration (mock image backend + SQLite)
+       mocks: mock image backend
+       status: pending
+
+*** Key Source Files
+     - crates/ah-vm-recipe/src/
+     - crates/ah-cli/src/vm/
+     - crates/ah-local-db/src/
+
+*** Outstanding Tasks
+
+** M60: Build Layer-4 Branch Starting Point Images
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Generalize `ah vm starting-point` into a Layer-4 builder that can target
+    local OCI images, local VM images, and cloud image adapters. The builder
+    should prefer incremental advancement from an existing Layer-4 ancestor and
+    fall back to the Layer-3 project image when needed.
+
+*** Deliverables
+     - [ ] Resolve target ref to an immutable commit before building
+     - [ ] Select best parent layer: existing Layer-4 ancestor or Layer-3 project image
+     - [ ] Materialize only VCS-tracked source changes for cross-environment builds
+     - [ ] Run configured starting-point build and verify commands inside the target environment
+     - [ ] Atomically publish the image-backed artifact record after successful finalization
+     - [ ] Provide `--rebuild` to force Layer-3 parent selection
+     - [ ] Preserve existing clean and dirty `ah vm starting-point` behavior
+
+*** Verification
+     - test_name: test_layer4_builder_uses_existing_ancestor_for_incremental_build
+       description: Builder advances from the nearest cached Layer-4 ancestor instead of rebuilding from Layer-3 when safe
+       test_type: integration (mock recipe executor)
+       mocks: mock image backend, mock repo history
+       status: pending
+
+     - test_name: test_layer4_builder_records_commit_and_parent_layer
+       description: Layer-4 artifact record includes resolved commit, source ref, parent artifact id, recipe key, and provider-native image ref
+       test_type: integration (SQLite + mock image backend)
+       mocks: mock image backend
+       status: pending
+
+*** Key Source Files
+     - crates/ah-cli/src/vm/recipe.rs
+     - crates/ah-vm-recipe/src/
+     - crates/ah-workspace-delta/src/
+
+*** Outstanding Tasks
+
+** M61: Tracked Branch Maintenance Loop
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Add a server/daemon maintenance loop that keeps configured branches warm.
+    This is the mechanism that turns Layer-4 starting points from an on-demand
+    CLI artifact into an ongoing project service.
+
+*** Deliverables
+     - [ ] Add project config for tracked refs, execution environments, refresh cadence, and retention policy
+     - [ ] Add daemon/server worker that fetches refs and resolves current commits
+     - [ ] Ensure at most one updater owns a `(project, environment, ref)` at a time
+     - [ ] Build missing or stale Layer-4 artifacts in the background
+     - [ ] Surface in-flight and last-result status through REST and CLI
+     - [ ] Support webhook-triggered refresh in addition to scheduled refresh
+     - [ ] Back off and report actionable errors when builds fail
+
+*** Verification
+     - test_name: test_branch_maintenance_builds_new_tip_once
+       description: Two concurrent refresh triggers for the same ref coalesce into one Layer-4 build
+       test_type: integration (mock repo + mock image backend + SQLite)
+       mocks: mock image backend
+       status: pending
+
+     - test_name: test_branch_maintenance_uses_previous_valid_artifact_on_failure
+       description: Failed refresh keeps the previous artifact available and reports the failed attempt
+       test_type: integration
+       mocks: mock image backend
+       status: pending
+
+*** Key Source Files
+     - crates/ah-rest-server/src/
+     - crates/ah-daemon/src/
+     - crates/ah-cli/src/starting_points.rs
+     - crates/ah-config-types/src/
+
+*** Outstanding Tasks
+
+** M62: Local Image Artifact Adapters
+    :PROPERTIES:
+    :status: planned
+    :platforms: linux, macOS, windows
+    :END:
+
+    Implement provider-neutral adapters for local image artifacts. These
+    adapters are the bridge between the starting-point artifact store and
+    concrete local substrates such as OCI images, QCOW2 files, Tart images, and
+    Lima images.
+
+*** Deliverables
+     - [ ] Define `StartingPointImageAdapter` trait for local image artifacts
+     - [ ] Implement OCI image adapter for Docker/Podman/nerdctl
+     - [ ] Implement QEMU/QCOW2 adapter
+     - [ ] Implement Tart adapter on macOS
+     - [ ] Implement Lima adapter where reusable image semantics are supported
+     - [ ] Expose list, resolve, create/finalize, delete, size, and retention operations
+     - [ ] Clean up stale local lock files and interrupted image finalizations
+
+*** Verification
+     - test_name: test_local_image_adapter_trait_contract
+       description: Mock adapter exercises list, resolve, create, delete, size, and idempotent retry semantics
+       test_type: unit
+       mocks: mock local image adapter
+       status: pending
+
+     - test_name: test_qcow2_adapter_reconciles_interrupted_finalize
+       description: Interrupted QEMU image finalization is detected and cleaned without deleting active images
+       test_type: integration (temp image directory)
+       mocks: none
+       status: pending
+
+*** Key Source Files
+     - crates/ah-starting-point/src/
+     - crates/ah-vm/src/backends/
+     - crates/ah-vm-recipe/src/
+
+*** Outstanding Tasks
+
+** M63: Cloud Image Artifact Adapters
+    :PROPERTIES:
+    :status: planned
+    :platforms: cloud
+    :END:
+
+    Extend cloud VM support so starting points can be captured as provider
+    native reusable images and later used to spawn task-specific VMs quickly.
+    This builds on the cloud VM adapters and cloud base image conventions.
+
+*** Deliverables
+     - [ ] Define cloud image adapter contract over `ah-cloud-vm` image operations
+     - [ ] Support AWS AMI creation/resolution/deletion
+     - [ ] Support GCP custom image or image family creation/resolution/deletion
+     - [ ] Support Azure Compute Gallery or managed image creation/resolution/deletion
+     - [ ] Support OCI custom image creation/resolution/deletion
+     - [ ] Support Hetzner, DigitalOcean, OVH/OpenStack account-local image flows
+     - [ ] Support KubeVirt and Nomad image/reference flows where applicable
+     - [ ] Record region, replica status, cloud cost metadata, and provider-native ids
+     - [ ] Respect provider-specific quotas, eventual consistency, and async operations
+
+*** Verification
+     - test_name: test_cloud_image_adapter_records_before_remote_create
+       description: Adapter persists creation intent before issuing the cloud image create call
+       test_type: integration (mock cloud API + SQLite)
+       mocks: mock cloud API
+       status: pending
+
+     - test_name: test_cloud_image_adapter_reconciles_orphan_after_crash
+       description: Reconciler deletes or adopts a cloud image whose create completed after AH crashed
+       test_type: integration (mock cloud API + SQLite)
+       mocks: mock cloud API
+       status: pending
+
+     - test_name: test_cloud_image_adapter_launch_uses_resolved_image
+       description: Task VM launch uses the concrete provider-native image produced by the starting-point artifact
+       test_type: integration (mock cloud API)
+       mocks: mock cloud API
+       status: pending
+
+*** Key Source Files
+     - crates/ah-cloud-vm/src/
+     - crates/ah-vm-lifecycle/src/
+     - crates/ah-starting-point/src/
+     - specs/Public/Cloud-VM-Base-Images.md
+
+*** Outstanding Tasks
+
+** M64: Launch Integration for Image-Backed Starting Points
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Wire image-backed starting points into task and agent launch flows. The
+    same CLI/REST/TUI controls should work whether the selected starting point
+    is a filesystem snapshot, local container image, local VM image, or cloud
+    image.
+
+*** Deliverables
+     - [ ] Make `--starting-point auto` consider image-backed artifacts
+     - [ ] Make `--starting-point clean` build or select the best clean Layer-4 artifact
+     - [ ] Make `--starting-point dirty` use source-only deltas when host and target environment differ
+     - [ ] Support specific image-backed starting-point IDs
+     - [ ] Wire `ah task`, `ah agent start`, and `ah review`
+     - [ ] Expose selected artifact id and fallback reason in logs, REST, and session metadata
+     - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
+
+*** Verification
+     - test_name: test_launch_auto_selects_tracked_branch_image
+       description: Launching a task on a tracked ref uses the warmed Layer-4 image instead of rebuilding
+       test_type: integration (mock image backend + task executor)
+       mocks: mock image backend
+       status: pending
+
+     - test_name: test_launch_specific_image_backed_starting_point
+       description: A specific image-backed starting-point ID launches a task from the expected provider-native image
+       test_type: integration
+       mocks: mock image backend
+       status: pending
+
+*** Key Source Files
+     - crates/ah-cli/src/task.rs
+     - crates/ah-cli/src/agent/start.rs
+     - crates/ah-cli/src/review/
+     - crates/ah-rest-server/src/executor.rs
+
+*** Outstanding Tasks
+
+** M65: Image GC, Safety Persistence, and Cost/Size Telemetry
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Prevent local and cloud image leaks. Image-backed starting points must have
+    the same crash-safety guarantees expected for cloud VM lifecycle: every
+    created resource has a persisted owner, retention policy, and reconciler.
+
+*** Deliverables
+     - [ ] Persist image creation intent before local or cloud image mutations
+     - [ ] Reconcile in-flight image builds after daemon/server restart
+     - [ ] Delete stale local images according to retention policy
+     - [ ] Delete stale cloud images and replicas according to retention policy
+     - [ ] Never delete images currently referenced by active or resumable sessions
+     - [ ] Report logical size, actual disk size, and cloud storage cost where available
+     - [ ] Add `ah starting-points status` and REST fields for image-backed artifact sizes
+     - [ ] Add cleanup for stale lock files and partial image finalization artifacts
+
+*** Verification
+     - test_name: test_image_gc_does_not_delete_active_session_artifact
+       description: GC skips image-backed artifacts referenced by active or resumable sessions
+       test_type: integration (SQLite + mock image backend)
+       mocks: mock image backend
+       status: pending
+
+     - test_name: test_image_gc_reclaims_stale_cloud_images
+       description: Reconciler deletes stale cloud images and records reclaimed cost/size metadata
+       test_type: integration (mock cloud API + SQLite)
+       mocks: mock cloud API
+       status: pending
+
+     - test_name: test_image_status_reports_actual_and_logical_sizes
+       description: Status command reports size fields returned by local image adapters without confusing sparse logical size and disk usage
+       test_type: integration (CLI + mock image backend)
+       mocks: mock image backend
+       status: pending
+
+*** Key Source Files
+     - crates/ah-cli/src/gc.rs
+     - crates/ah-cli/src/starting_points.rs
+     - crates/ah-rest-server/src/handlers/starting_points.rs
+     - crates/ah-vm-lifecycle/src/
+
+*** Outstanding Tasks
+
+** M66: E2E Validation Matrix for Image-Backed Starting Points
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Validate the complete user-visible behavior for the new image-backed
+    starting-point system. This milestone is the acceptance gate for Phase 8.
+
+*** Deliverables
+     - [ ] E2E test: local devcontainer Layer-3 and Layer-4 image build, launch, and cleanup
+     - [ ] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
+     - [ ] E2E test: cloud mock adapter Layer-4 image build, task launch, and cleanup
+     - [ ] E2E test: tracked branch updater refreshes after a new commit
+     - [ ] E2E test: repeated launch uses cached artifact and demonstrates shorter no-work path
+     - [ ] E2E test: crash during image build leaves no unreconciled local/cloud image
+     - [ ] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
+
+*** Verification
+     - test_name: e2e_image_backed_starting_points_devcontainer
+       description: Complete devcontainer image-backed starting-point workflow
+       test_type: platform-conditional e2e (Docker/Podman)
+       mocks: none
+       status: pending
+
+     - test_name: e2e_image_backed_starting_points_qemu
+       description: Complete QEMU image-backed starting-point workflow
+       test_type: platform-conditional e2e (Linux + QEMU/KVM)
+       mocks: none
+       status: pending
+
+     - test_name: e2e_image_backed_starting_points_cloud_mock
+       description: Complete cloud image-backed starting-point workflow against mock cloud APIs
+       test_type: e2e
+       mocks: mock cloud APIs
+       status: pending
+
+*** Key Source Files
+     - tests/integration/starting_points_devcontainer.rs
+     - tests/integration/starting_points_vm.rs
+     - tests/mock-cloud/
+     - webui/
+
+*** Outstanding Tasks
+
+** M67: Remote Project-Session Starting-Point Boundaries
+    :PROPERTIES:
+    :status: planned
+    :platforms: linux, macOS, windows
+    :END:
+
+    Align project-bound `ah ssh`, `ah winrm`, and `ah task --remote` development
+    sessions with the starting-point selector model without treating generic
+    SSH/WinRM administration as a starting-point workflow. Remote development
+    sessions have different semantics from managed VM/container sessions:
+    default in-place mode uses the remote real filesystem directly, while
+    `--agentfs` and `--sandbox` can support managed snapshots on the remote
+    host when explicitly wired.
+
+*** Deliverables
+     - [ ] Document that generic SSH/WinRM administration is out of scope
+     - [ ] Document that project-bound remote in-place mode is not a managed dirty starting point
+     - [ ] Reject unsupported `--starting-point` and `--from-snapshot` combinations in remote in-place mode with clear errors
+     - [ ] Define whether `--starting-point dirty` maps to remote AgentFS capture or requires an existing remote snapshot
+     - [ ] Wire remote AgentFS mode to a remote-compatible starting-point provider or explicitly defer with a typed error
+     - [ ] Ensure `ah ssh`, `ah winrm`, and `ah task --remote` share the same selector validation
+     - [ ] Record selected remote mode and starting-point behavior in AHR/session metadata
+     - [ ] Update [[file:SSH-Remote-Sessions.md][SSH-Remote-Sessions.md]] and CLI docs
+
+*** Verification
+     - test_name: test_remote_inplace_rejects_managed_starting_point_selector
+       description: `ah task --remote` / `ah ssh` in default in-place mode reject managed starting-point selectors instead of silently ignoring them
+       test_type: integration (CLI argument resolution)
+       mocks: none
+       status: pending
+
+     - test_name: test_remote_agentfs_starting_point_selector_is_explicit
+       description: Remote AgentFS mode either provisions from a supported starting point or returns a typed unsupported error with remediation
+       test_type: integration (remote session config + mock provider)
+       mocks: mock starting-point provider
+       status: pending
+
+     - test_name: test_remote_session_metadata_records_starting_point_mode
+       description: AHR/session metadata records in-place vs AgentFS/sandbox mode and the resolved starting-point behavior
+       test_type: integration
+       mocks: mock remote executor
+       status: pending
+
+*** Key Source Files
+     - crates/ah-cli/src/remote.rs
+     - crates/ah-cli/src/ssh.rs
+     - crates/ah-cli/src/task.rs
+     - crates/ah-remote-session/src/
+     - specs/Public/SSH-Remote-Sessions.md
+
+*** Outstanding Tasks
 
 * Test Strategy & Tooling
 
@@ -2747,6 +3631,8 @@
    - *platform-conditional*: Requires specific platform resources (Docker, Lima,
      ZFS, Hyper-V, etc.). Skipped gracefully when unavailable.
    - *meta*: Regression gates (e.g. "just test-rust") rather than functional tests.
+   - *docs-review*: Documentation/planning verification where the output is
+     reviewed against implementation evidence and related specs.
 
 ** Mock and Test Double Strategy
 
