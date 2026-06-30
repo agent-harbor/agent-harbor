@@ -157,6 +157,33 @@ async fn proxy_http(authority: String, path: String, query: Option<String>) -> R
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
+    let is_html = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("text/html"));
+
+    // The noVNC client page (`vnc.html`) is buffered so we can inject the
+    // clipboard bridge (see `CLIPBOARD_BRIDGE`) before serving it. Everything
+    // else (JS/CSS/asset chunks) is streamed straight through.
+    if is_html {
+        let bytes = match upstream.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                debug!(%url, %err, "novnc proxy: reading upstream HTML body failed");
+                return bad_gateway();
+            }
+        };
+        let html = String::from_utf8_lossy(&bytes);
+        let injected = inject_clipboard_bridge(&html);
+        let mut builder = Response::builder().status(status);
+        if let Some(ct) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, ct);
+        }
+        return builder.body(Body::from(injected)).unwrap_or_else(|err| {
+            warn!(%err, "novnc proxy: failed to build HTML response");
+            bad_gateway()
+        });
+    }
+
     // Stream the body back rather than buffering it whole.
     let stream = upstream.bytes_stream();
     let body = Body::from_stream(stream);
@@ -170,6 +197,72 @@ async fn proxy_http(authority: String, path: String, query: Option<String>) -> R
         bad_gateway()
     })
 }
+
+/// Insert the clipboard bridge `<script>` just before `</body>` in the noVNC
+/// client page. Falls back to appending it if no `</body>` is present.
+fn inject_clipboard_bridge(html: &str) -> String {
+    if let Some(idx) = html.rfind("</body>") {
+        let mut out = String::with_capacity(html.len() + CLIPBOARD_BRIDGE.len());
+        out.push_str(&html[..idx]);
+        out.push_str(CLIPBOARD_BRIDGE);
+        out.push_str(&html[idx..]);
+        out
+    } else {
+        format!("{html}{CLIPBOARD_BRIDGE}")
+    }
+}
+
+/// Client-side bridge that makes a local paste (Ctrl/Cmd+V) work inside the VNC
+/// session.
+///
+/// noVNC 1.6.0 only offers a *manual* clipboard side-panel, and forwarding a raw
+/// Ctrl+V to the session merely pastes the server-side Wayland selection — which
+/// is never synced with the viewer's local clipboard, so nothing useful appears.
+/// Instead we intercept Ctrl/Cmd+V before noVNC forwards it (a capture-phase
+/// `window` keydown listener runs ahead of noVNC's canvas listener), read the
+/// text directly off the `paste` event's `clipboardData` (synchronous, needs no
+/// clipboard permission prompt), and type it into the session via the public
+/// `RFB.sendKey` API. This is deterministic and avoids the clipboard round-trip
+/// race. `ui.js` exports `UI` as an ES-module singleton, so importing it here
+/// yields the same instance (and its live `UI.rfb`).
+const CLIPBOARD_BRIDGE: &str = r#"<script type="module">
+import UI from './app/ui.js';
+(function () {
+  function keysymFor(ch) {
+    if (ch === '\n' || ch === '\r') return 0xff0d; // XK_Return
+    if (ch === '\t') return 0xff09;                // XK_Tab
+    const cp = ch.codePointAt(0);
+    if (cp >= 0x20 && cp <= 0xff) return cp;        // Latin-1 maps 1:1 to keysyms
+    return 0x01000000 + cp;                         // X11 Unicode keysym range
+  }
+  function typeString(rfb, text) {
+    for (const ch of text) {
+      try { rfb.sendKey(keysymFor(ch), null); } catch (_) { /* ignore */ }
+    }
+  }
+  function whenReady(cb) {
+    if (UI && UI.rfb) { cb(UI.rfb); return; }
+    const t = setInterval(function () {
+      if (UI && UI.rfb) { clearInterval(t); cb(UI.rfb); }
+    }, 150);
+  }
+  whenReady(function (rfb) {
+    // Keep noVNC from forwarding Ctrl/Cmd+V (which would paste the unsynced
+    // server clipboard). Don't preventDefault, so the 'paste' event still fires.
+    window.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'v' || e.key === 'V')) {
+        e.stopImmediatePropagation();
+      }
+    }, true);
+    document.addEventListener('paste', function (e) {
+      const text = e.clipboardData && e.clipboardData.getData('text');
+      if (!text) { return; }
+      e.preventDefault();
+      typeString(rfb, text);
+    }, true);
+  });
+})();
+</script>"#;
 
 /// Upgrade the client WebSocket and proxy it bidirectionally to the upstream
 /// noVNC `ws://<authority>/<path>` endpoint.

@@ -349,7 +349,40 @@ impl DisplaySession {
         let socket_name = Self::detect_new_wayland_socket(runtime_dir, &existing_sockets)?;
 
         debug!(socket = %socket_name, "Detected sway socket");
+
+        // Disable server-side key auto-repeat. Over a remote VNC connection the
+        // key-up event can arrive later than the repeat delay, so the compositor
+        // synthesizes spurious repeats (one keypress → many characters). The VNC
+        // client already emits its own repeat events, and programmatic
+        // automation injects discrete key presses, so the nested compositor must
+        // never add repeats of its own. Best-effort; not fatal if it fails.
+        Self::disable_key_repeat(&format!("{runtime_dir}/{session_id}-ipc"));
+
         Ok((child, socket_name))
+    }
+
+    /// Turn off server-side keyboard auto-repeat on the nested sway compositor
+    /// via its IPC socket. See the call site in [`Self::try_launch_sway`].
+    #[cfg(target_os = "linux")]
+    fn disable_key_repeat(swaysock: &str) {
+        match Command::new("swaymsg")
+            .env("SWAYSOCK", swaysock)
+            .args(["input", "type:keyboard", "repeat_rate", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => {
+                debug!("Disabled server-side key auto-repeat on nested compositor");
+            }
+            Ok(status) => {
+                tracing::warn!(code = ?status.code(), "swaymsg repeat_rate 0 returned non-zero");
+            }
+            Err(err) => {
+                tracing::warn!(%err, "Failed to run swaymsg to disable key auto-repeat");
+            }
+        }
     }
 
     /// Find the sway headless config shipped in the project's nix/ directory.
