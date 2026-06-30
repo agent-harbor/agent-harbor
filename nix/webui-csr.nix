@@ -1,0 +1,164 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Hermetic, in-Nix build of the WebUI CSR client bundle (webui/app/dist/client).
+#
+# This is what makes `nix build .#ah` / `.#ah-rest-server` self-contained: the
+# CSR bundle that rust-embed bakes into `ah` (see
+# crates/ah-rest-server/src/webui_assets.rs) is produced by Nix here and overlaid
+# into the rust workspace source (see `rustWorkspaceSource` in packages.nix),
+# rather than depending on an out-of-band `just build-webui-csr-embed` step.
+#
+# Two derivations, the standard yarn-berry offline pattern:
+#   - `webui-csr-deps`: a fixed-output derivation (network allowed) that populates
+#     the yarn-berry cache deterministically. Its source is ONLY the dependency
+#     manifests (every workspace package.json + yarn.lock + .yarnrc.yml), so it is
+#     re-fetched only when dependencies change, not on every source edit.
+#   - `webui-csr`: the offline build. It restores the cached deps, runs the exact
+#     `webui/app/scripts/build-csr.sh` used everywhere else, and outputs
+#     `dist/client`.
+#
+# The `platform` git submodule is a yarn workspace member, so its package.json
+# (deps step) and source (build step) are overlaid from `inputs.platform`, the
+# same locked input the rust build uses.
+
+{
+  pkgs,
+  lib,
+  inputs,
+}:
+let
+  nodejs = pkgs.nodejs_22;
+  yarn = pkgs.yarn-berry_4;
+
+  rootPackageJson = builtins.fromJSON (builtins.readFile ../package.json);
+
+  # Yarn workspace members (root package.json `workspaces.packages`). `platform`
+  # is the git submodule and is overlaid separately from `inputs.platform`.
+  workspaceMembers = rootPackageJson.workspaces.packages;
+  localMembers = builtins.filter (m: m != "platform") workspaceMembers;
+
+  # cp commands that place each workspace member's package.json into a staging
+  # dir, used to build the deps-only source for the cache FOD.
+  copyMemberManifests = lib.concatMapStringsSep "\n" (m: ''
+    if [ -f ${../. + "/${m}/package.json"} ]; then
+      mkdir -p "$out/${m}"
+      cp ${../. + "/${m}/package.json"} "$out/${m}/package.json"
+    fi
+  '') localMembers;
+
+  # cp commands that place each workspace member's full source tree into the
+  # build source. node_modules/dist are gitignored so the flake source excludes
+  # them already.
+  copyMemberSources = lib.concatMapStringsSep "\n" (m: ''
+    if [ -e ${../. + "/${m}"} ]; then
+      mkdir -p "$out/$(dirname ${m})"
+      cp -a ${../. + "/${m}"} "$out/${m}"
+    fi
+  '') localMembers;
+
+  # ---- Dependency-resolution source (manifests + lock + yarnrc only) ---------
+  # Kept minimal so the expensive network fetch only re-runs when deps change.
+  webuiDepsSrc = pkgs.runCommandLocal "ah-webui-deps-src" { } ''
+    mkdir -p "$out"
+    cp ${../package.json} "$out/package.json"
+    cp ${../yarn.lock} "$out/yarn.lock"
+    cp ${../.yarnrc.yml} "$out/.yarnrc.yml"
+    ${copyMemberManifests}
+    # platform submodule workspace member manifest
+    mkdir -p "$out/platform"
+    cp ${inputs.platform}/package.json "$out/platform/package.json"
+    chmod -R u+w "$out"
+  '';
+
+  # ---- Full build source (all workspace sources + platform overlay) ----------
+  webuiBuildSrc = pkgs.runCommandLocal "ah-webui-build-src" { } ''
+    mkdir -p "$out"
+    cp ${../package.json} "$out/package.json"
+    cp ${../yarn.lock} "$out/yarn.lock"
+    cp ${../.yarnrc.yml} "$out/.yarnrc.yml"
+    # Root TS configs that workspace tsconfigs extend (the bare tsconfig.json is
+    # not git-tracked, so it is intentionally not referenced here).
+    cp ${../tsconfig.base.json} "$out/tsconfig.base.json"
+    cp ${../tsconfig.eslint.json} "$out/tsconfig.eslint.json"
+    cp -a ${../.yarn} "$out/.yarn"
+    ${copyMemberSources}
+    # platform submodule workspace member (full source)
+    cp -a ${inputs.platform} "$out/platform"
+    chmod -R u+w "$out"
+  '';
+
+  # ---- Offline yarn cache (fixed-output derivation; network allowed) ---------
+  webui-csr-deps = pkgs.stdenv.mkDerivation {
+    name = "ah-webui-csr-deps";
+    src = webuiDepsSrc;
+    nativeBuildInputs = [
+      yarn
+      nodejs
+      pkgs.cacert
+    ];
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      export HOME="$(mktemp -d)"
+      export YARN_ENABLE_TELEMETRY=0
+      export YARN_ENABLE_GLOBAL_CACHE=false
+      export YARN_CACHE_FOLDER="$out"
+      # Populate the cache for the entire workspace. skip-build avoids running
+      # package postinstall scripts (which is where network downloads such as
+      # Playwright browsers happen); platform-specific native binaries arrive as
+      # ordinary optional dependency packages, so the build step still works.
+      yarn install --immutable --mode=skip-build
+      runHook postBuild
+    '';
+    dontInstall = true;
+    dontFixup = true;
+    outputHashMode = "recursive";
+    outputHashAlgo = "sha256";
+    # Hash of the populated yarn-berry cache for the whole workspace. Recompute
+    # (set to lib.fakeHash, build, pin the reported value) whenever yarn.lock or
+    # any workspace dependency set changes.
+    outputHash = "sha256-xVB3BF0dDeyZUaxtRU7HXUYsBNCB6ZosDgVX12M2WfA=";
+  };
+
+  # ---- The CSR bundle (offline build) ----------------------------------------
+  webui-csr = pkgs.stdenv.mkDerivation {
+    name = "ah-webui-csr";
+    src = webuiBuildSrc;
+    nativeBuildInputs = [
+      yarn
+      nodejs
+    ];
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      export HOME="$(mktemp -d)"
+      export YARN_ENABLE_TELEMETRY=0
+      export YARN_ENABLE_GLOBAL_CACHE=false
+      # Copy the read-only cache to a writable location for yarn.
+      cp -r ${webui-csr-deps} ./.yarn-cache
+      chmod -R u+w ./.yarn-cache
+      export YARN_CACHE_FOLDER="$PWD/.yarn-cache"
+      export YARN_ENABLE_NETWORK=false
+      yarn install --immutable --mode=skip-build
+
+      # Run the exact CSR build used by every other channel.
+      ( cd webui/app && bash scripts/build-csr.sh )
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      if [ ! -f webui/app/dist/client/index.html ]; then
+        echo "ERROR: CSR build did not produce webui/app/dist/client/index.html" >&2
+        exit 1
+      fi
+      mkdir -p "$out"
+      cp -a webui/app/dist/client/. "$out/"
+      runHook postInstall
+    '';
+    dontFixup = true;
+  };
+in
+{
+  inherit webui-csr-deps webui-csr;
+}
