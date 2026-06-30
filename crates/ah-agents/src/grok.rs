@@ -83,8 +83,8 @@ impl GrokAgent {
         }
     }
 
-    fn grok_home(config: &AgentLaunchConfig) -> PathBuf {
-        config.home_dir.join(".grok")
+    pub(crate) fn session_grok_home(home_dir: &Path) -> PathBuf {
+        home_dir.join(".grok")
     }
 
     fn config_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
@@ -156,12 +156,20 @@ impl GrokAgent {
         Ok(None)
     }
 
-    fn proxy_base_url(config: &AgentLaunchConfig) -> Option<String> {
+    pub(crate) fn proxy_base_url(config: &AgentLaunchConfig) -> Option<String> {
         config
             .api_server
             .clone()
             .filter(|value| !value.trim().is_empty())
             .or_else(|| Self::config_or_process_env(config, "GROK_CLI_CHAT_PROXY_BASE_URL"))
+    }
+
+    pub(crate) fn xai_api_key(config: &AgentLaunchConfig) -> Option<String> {
+        config
+            .api_key
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Self::config_or_process_env(config, "XAI_API_KEY"))
     }
 
     async fn write_minimal_config(grok_home: &Path) -> AgentResult<()> {
@@ -179,8 +187,17 @@ impl GrokAgent {
         Ok(())
     }
 
-    async fn prepare_session_grok_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
-        let grok_home = Self::grok_home(config);
+    /// Prepare an isolated Grok state directory under a session HOME.
+    ///
+    /// Grok defaults to `~/.grok`; Agent Harbor instead uses
+    /// `session_home/.grok` and exports that path as `GROK_HOME`. The helper is
+    /// shared by native Grok launches and the generic ACP wrapper so both paths
+    /// get the same automation config and credential projection.
+    pub async fn prepare_session_grok_home(
+        session_home: &Path,
+        copy_credentials: bool,
+    ) -> AgentResult<PathBuf> {
+        let grok_home = Self::session_grok_home(session_home);
         tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
             AgentError::ConfigCreationFailed(format!(
                 "Failed to create Grok home {:?}: {e}",
@@ -190,23 +207,37 @@ impl GrokAgent {
 
         Self::write_minimal_config(&grok_home).await?;
 
-        if config.copy_credentials {
-            if let Some(system_home) = ah_core::resolve_real_user_home() {
-                if system_home != config.home_dir {
-                    if let Err(e) = crate::credentials::copy_files(
-                        &self.credential_paths(),
-                        &system_home,
-                        &config.home_dir,
-                    )
-                    .await
+        if copy_credentials {
+            if let Some(auth_src) = Self::grok_auth_path() {
+                let auth_dst = grok_home.join("auth.json");
+                if auth_src != auth_dst && auth_src.is_file() && !auth_dst.exists() {
+                    tokio::fs::copy(&auth_src, &auth_dst).await.map_err(|e| {
+                        AgentError::CredentialCopyFailed(format!(
+                            "Failed to copy Grok auth.json from {:?} to {:?}: {e}",
+                            auth_src, auth_dst
+                        ))
+                    })?;
+
+                    #[cfg(unix)]
                     {
-                        debug!("Failed to copy Grok credentials/config: {e}");
+                        use std::os::unix::fs::PermissionsExt;
+                        tokio::fs::set_permissions(
+                            &auth_dst,
+                            std::fs::Permissions::from_mode(0o600),
+                        )
+                        .await
+                        .map_err(|e| {
+                            AgentError::CredentialCopyFailed(format!(
+                                "Failed to set permissions on Grok auth.json {:?}: {e}",
+                                auth_dst
+                            ))
+                        })?;
                     }
                 }
             }
         }
 
-        Ok(())
+        Ok(grok_home)
     }
 
     fn uses_acp_stdio(config: &AgentLaunchConfig) -> bool {
@@ -228,12 +259,7 @@ impl GrokAgent {
             cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy);
         }
 
-        if let Some(api_key) = config
-            .api_key
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| Self::config_or_process_env(config, "XAI_API_KEY"))
-        {
+        if let Some(api_key) = Self::xai_api_key(config) {
             cmd.env("XAI_API_KEY", api_key);
         }
 
@@ -303,9 +329,8 @@ impl AgentExecutor for GrokAgent {
             config.prompt.as_ref().map(|p| p.chars().take(50).collect::<String>())
         );
 
-        self.prepare_session_grok_home(&config).await?;
-
-        let grok_home = Self::grok_home(&config);
+        let grok_home =
+            Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?;
         let non_interactive = config.output_config.non_interactive || !config.interactive;
         let acp_stdio = Self::uses_acp_stdio(&config);
 

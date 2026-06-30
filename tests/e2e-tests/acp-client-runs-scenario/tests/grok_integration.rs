@@ -16,7 +16,7 @@
 //! - Launch the real `grok` binary via `grok agent stdio` with synthetic GROK_HOME
 //! - Communicate with the agent via the ACP protocol over stdio
 //!
-//! Tests skip gracefully when the `grok` binary or seeded credentials are unavailable.
+//! Tests record explicit tracked skips when the `grok` binary or seeded credentials are unavailable.
 //!
 //! # References
 //!
@@ -30,7 +30,7 @@ use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::{TestConfig, TestContext, client::TestAcpClient};
 use agent_client_protocol::{self as acp, Agent};
-use ah_scenario_format::Scenario;
+use ah_scenario_format::{ResponseElement, Scenario, TimelineEvent};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,21 +72,58 @@ fn grok_available() -> bool {
 
 /// Returns true when OAuth credentials exist for non-interactive Grok launches.
 fn grok_auth_available() -> bool {
-    if std::env::var_os("XAI_API_KEY").is_some_and(|v| !v.is_empty()) {
-        return true;
-    }
-
-    let auth_path = std::env::var_os("GROK_HOME")
-        .map(PathBuf::from)
-        .or_else(|| ah_core::resolve_real_user_home().map(|home| home.join(".grok")))
-        .map(|home| home.join("auth.json"));
-
-    auth_path.is_some_and(|path| path.is_file())
+    acp_client_runs_scenario::agent_launcher::grok_credentials_available()
 }
 
 /// Skip message printed when Grok binary is unavailable.
 fn grok_skip_message() -> &'static str {
     "grok binary not available; install via nix develop or ensure `grok` is on PATH"
+}
+
+fn scenario_prompt(scenario: &Scenario) -> String {
+    scenario
+        .timeline
+        .iter()
+        .find_map(|tagged| {
+            let TimelineEvent::UserInputs { user_inputs } = &tagged.event else {
+                return None;
+            };
+            user_inputs.iter().find_map(|input| {
+                ah_scenario_format::extract_prompt_from_input_content(&input.input)
+                    .filter(|prompt| !prompt.trim().is_empty())
+            })
+        })
+        .expect("scenario should contain a text user input")
+}
+
+fn expected_assistant_text(scenario: &Scenario) -> String {
+    let mut expected = String::new();
+
+    for tagged in &scenario.timeline {
+        let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event else {
+            continue;
+        };
+
+        for element in llm_response {
+            let ResponseElement::Assistant { assistant } = element else {
+                continue;
+            };
+
+            for chunk in assistant {
+                if let Some(text) =
+                    ah_scenario_format::extract_text_from_content_block(&chunk.content)
+                {
+                    expected.push_str(&text);
+                }
+            }
+        }
+    }
+
+    expected
+}
+
+fn observed_assistant_text(ctx: &TestContext) -> String {
+    ctx.agent_message_chunks.iter().map(|chunk| chunk.content.as_str()).collect()
 }
 
 // ============================================================================
@@ -128,6 +165,16 @@ fn test_agent_capabilities_grok() {
     assert!(AgentType::Grok.supports_native_tui());
 }
 
+#[test]
+fn test_grok_prompt_response_fixture_expectations_are_strong() -> Result<()> {
+    let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
+    let scenario = Scenario::from_file(&scenario_file)?;
+
+    assert_eq!(scenario_prompt(&scenario), "What is 2+2?");
+    assert_eq!(expected_assistant_text(&scenario), "The answer is 4.");
+    Ok(())
+}
+
 // ============================================================================
 // E2E: e2e_grok_acp_handshake
 // ============================================================================
@@ -144,9 +191,13 @@ async fn e2e_grok_acp_handshake() -> Result<()> {
     init();
     tracing::info!("Test: e2e_grok_acp_handshake");
 
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+
     if !grok_available() {
-        tracing::warn!("{}", grok_skip_message());
-        return Ok(());
+        ci_skip_tracker::skip!(grok_skip_message());
     }
 
     let temp_dir = TempDir::new()?;
@@ -251,16 +302,22 @@ async fn e2e_grok_simple_prompt_response() -> Result<()> {
     init();
     tracing::info!("Test: e2e_grok_simple_prompt_response");
 
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+
     if !grok_available() {
-        tracing::warn!("{}", grok_skip_message());
-        return Ok(());
+        ci_skip_tracker::skip!(grok_skip_message());
     }
 
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
+
     if !grok_auth_available() {
-        tracing::warn!(
-            "Grok credentials not available; need ~/.grok/auth.json or XAI_API_KEY for prompt test"
-        );
-        return Ok(());
+        ci_skip_tracker::skip!("Grok credentials not available (~/.grok/auth.json or XAI_API_KEY)");
     }
 
     let temp_dir = TempDir::new()?;
@@ -280,15 +337,10 @@ async fn e2e_grok_simple_prompt_response() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(60))
         .with_health_check_timeout(Duration::from_secs(10));
 
-    // M1 PoC: Grok traffic is OpenAI-format; proxy `--agent-type codex` is the
-    // closest scenario profile until a dedicated Grok tool profile lands (M11).
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_file, port, AgentType::Codex, None)
+        .spawn_proxy_for_agent(&scenario_file, port, AgentType::Grok, None)
         .await?;
-    tracing::info!(
-        "Proxy spawned on port {} (codex agent-type for Grok traffic)",
-        proxy.port()
-    );
+    tracing::info!("Proxy spawned on port {} (grok agent-type)", proxy.port());
 
     let agent = orchestrator.spawn_agent_by_type(AgentType::Grok, port).await?;
     tracing::info!("Grok agent spawned (PID: {})", agent.pid());
@@ -297,6 +349,12 @@ async fn e2e_grok_simple_prompt_response() -> Result<()> {
     let stdout = agent.stdout().context("Failed to get agent stdout")?;
 
     let scenario = Scenario::from_file(&scenario_file)?;
+    let prompt_text = scenario_prompt(&scenario);
+    let expected_response_text = expected_assistant_text(&scenario);
+    assert!(
+        !expected_response_text.trim().is_empty(),
+        "Scenario must define non-empty assistant text for Grok prompt verification"
+    );
     let test_config = TestConfig::new(&scenario_file)
         .with_working_directory(temp_dir.path())
         .with_timeout(180);
@@ -348,7 +406,7 @@ async fn e2e_grok_simple_prompt_response() -> Result<()> {
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "Reply with exactly: four".to_string(),
+                        text: prompt_text.clone(),
                         annotations: None,
                         meta: None,
                     })],
@@ -361,13 +419,25 @@ async fn e2e_grok_simple_prompt_response() -> Result<()> {
                 prompt_response.stop_reason
             );
 
-            assert!(
-                matches!(
-                    prompt_response.stop_reason,
-                    acp::StopReason::EndTurn | acp::StopReason::Cancelled
-                ),
-                "Expected EndTurn or Cancelled, got {:?}",
+            assert_eq!(
+                prompt_response.stop_reason,
+                acp::StopReason::EndTurn,
+                "Expected EndTurn for completed Grok prompt, got {:?}",
                 prompt_response.stop_reason
+            );
+
+            let observed_response_text = {
+                let ctx = context.lock().await;
+                observed_assistant_text(&ctx)
+            };
+            assert!(
+                !observed_response_text.trim().is_empty(),
+                "Grok prompt completed without emitting assistant text chunks"
+            );
+            assert_eq!(
+                observed_response_text.trim(),
+                expected_response_text.trim(),
+                "Grok assistant text did not match LLM API Proxy scenario"
             );
 
             Ok::<(), anyhow::Error>(())

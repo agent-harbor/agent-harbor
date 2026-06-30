@@ -831,6 +831,25 @@ impl AgentLauncher {
 /// claude-agent-acp 0.26.0+'s prompt loop to return.
 const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 119);
 
+/// Returns true when OAuth credentials exist for non-interactive Grok ACP launches.
+///
+/// Grok matrix cells require either `XAI_API_KEY` or a readable `auth.json`
+/// under `GROK_HOME` / `~/.grok/`. The launcher copies `auth.json` into the
+/// synthetic `GROK_HOME` before spawn; without a source credential the ACP
+/// session cannot proceed past `initialize`.
+pub fn grok_credentials_available() -> bool {
+    if std::env::var_os("XAI_API_KEY").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+
+    let auth_path = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .or_else(|| ah_core::resolve_real_user_home().map(|home| home.join(".grok")))
+        .map(|home| home.join("auth.json"));
+
+    auth_path.is_some_and(|path| path.is_file())
+}
+
 /// Map an agent type to the runner-script env var that signals that the
 /// host can't actually run the agent's binary (e.g. CPU instruction-set
 /// mismatch detected at suite startup). Returns `None` for agents that

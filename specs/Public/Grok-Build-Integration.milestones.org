@@ -348,7 +348,7 @@
     - [X] Implement spawn logic in =agent_launcher.rs= (proxy URL, synthetic HOME, auth copy)
     - [X] Add =From<AgentSoftware> for AgentType= mapping for =AgentSoftware::Grok=
     - [X] Create =tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs= with handshake + simple prompt tests
-    - [ ] Add Grok agent-requests directory under =agent-requests/grok/= if needed for proxy
+    - [X] Add Grok agent-requests directory under =agent-requests/grok/= if needed for proxy
 
 *** Verification
     - test_name: e2e_grok_acp_handshake
@@ -357,7 +357,8 @@
 
     - test_name: e2e_grok_simple_prompt_response
       description: Basic prompt/response flow against LLM API Proxy scenario
-      status: pending
+      status: done
+      notes: Strengthened 2026-06-30 to require EndTurn and exact assistant text from the Grok LLM API Proxy scenario; verified live with real grok binary/auth.
 
     - test_name: test_agent_capabilities_grok
       description: AgentCapabilities correctly reports Grok feature flags

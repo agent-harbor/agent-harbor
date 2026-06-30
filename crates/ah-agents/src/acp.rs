@@ -122,6 +122,73 @@ impl AcpAgent {
         Ok(self.default_command.clone())
     }
 
+    #[cfg(feature = "grok-build")]
+    fn is_grok_acp_command(launch: &AcpLaunchCommand) -> bool {
+        let binary_name = launch.binary.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let is_grok_binary = matches!(binary_name, "grok" | "grok.exe");
+        is_grok_binary
+            && launch.args.first().is_some_and(|arg| arg == "agent")
+            && launch.args.iter().any(|arg| arg == "stdio")
+    }
+
+    #[cfg(feature = "grok-build")]
+    fn grok_stdio_arg_index(args: &[String]) -> usize {
+        args.iter().position(|arg| arg == "stdio").unwrap_or(args.len())
+    }
+
+    #[cfg(feature = "grok-build")]
+    fn ensure_grok_arg_before_stdio(launch: &mut AcpLaunchCommand, arg: &str) {
+        if launch.args.iter().any(|existing| existing == arg) {
+            return;
+        }
+
+        let insert_at = Self::grok_stdio_arg_index(&launch.args);
+        launch.args.insert(insert_at, arg.to_string());
+    }
+
+    #[cfg(feature = "grok-build")]
+    fn ensure_grok_proxy_arg(launch: &mut AcpLaunchCommand, proxy_base_url: &str) {
+        if launch.args.iter().any(|existing| existing == "--cli-chat-proxy-base-url") {
+            return;
+        }
+
+        let insert_at = Self::grok_stdio_arg_index(&launch.args);
+        launch.args.insert(insert_at, "--cli-chat-proxy-base-url".to_string());
+        launch.args.insert(insert_at + 1, proxy_base_url.to_string());
+    }
+
+    #[cfg(feature = "grok-build")]
+    async fn prepare_grok_acp_launch(
+        launch: &mut AcpLaunchCommand,
+        config: &AgentLaunchConfig,
+        cmd: &mut Command,
+    ) -> AgentResult<()> {
+        if !Self::is_grok_acp_command(launch) {
+            return Ok(());
+        }
+
+        let grok_home = crate::grok::GrokAgent::prepare_session_grok_home(
+            &config.home_dir,
+            config.copy_credentials,
+        )
+        .await?;
+        cmd.env("GROK_HOME", &grok_home);
+
+        Self::ensure_grok_arg_before_stdio(launch, "--no-leader");
+        Self::ensure_grok_arg_before_stdio(launch, "--always-approve");
+
+        if let Some(proxy) = crate::grok::GrokAgent::proxy_base_url(config) {
+            cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy);
+            Self::ensure_grok_proxy_arg(launch, &proxy);
+        }
+
+        if let Some(api_key) = crate::grok::GrokAgent::xai_api_key(config) {
+            cmd.env("XAI_API_KEY", api_key);
+        }
+
+        Ok(())
+    }
+
     fn resolve_binary_path(&self, binary: &Path) -> AgentResult<PathBuf> {
         // If the caller supplied a path (absolute or containing separators), verify it directly.
         if binary.is_absolute() || binary.components().count() > 1 {
@@ -270,14 +337,13 @@ impl AgentExecutor for AcpAgent {
     }
 
     async fn prepare_launch(&self, config: AgentLaunchConfig) -> AgentResult<Command> {
-        let launch = self.resolve_command(&config)?;
+        let mut launch = self.resolve_command(&config)?;
 
         // We exec the Harbor-owned entrypoint (`ah tui acp-client`) so sandboxing
         // can wrap the ACP session while keeping Harbor in control of IO.
         let current_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("ah"));
         let mut cmd = Command::new(current_exe);
         cmd.arg("tui").arg("acp-client");
-        cmd.arg("--acp-agent-cmd").arg(launch.to_command_string());
         if let Some(prompt) = &config.prompt {
             cmd.arg("--prompt").arg(prompt);
         }
@@ -300,7 +366,13 @@ impl AgentExecutor for AcpAgent {
         // Set up agent-specific home directories for ACP wrappers.
         // These env vars are passed through to `ah tui acp-client` which forwards
         // them to the actual ACP agent binary.
-        let binary_name = launch.binary.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let binary_name =
+            launch.binary.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+
+        #[cfg(feature = "grok-build")]
+        Self::prepare_grok_acp_launch(&mut launch, &config, &mut cmd).await?;
+
+        cmd.arg("--acp-agent-cmd").arg(launch.to_command_string());
 
         // codex-acp: Set up CODEX_HOME
         if binary_name.contains("codex-acp") {
@@ -685,6 +757,7 @@ mod tests {
         ExtResponse,
     };
     use serde_json::value::RawValue;
+    use std::collections::HashMap;
     use std::future;
     use tempfile::TempDir;
     use tokio::io::{duplex, split};
@@ -731,6 +804,22 @@ mod tests {
         }
     }
 
+    fn command_args(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn command_envs(cmd: &Command) -> HashMap<String, String> {
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
     /// Verifies ACP client initializes with custom binary and detects version.
     #[tokio::test(flavor = "current_thread")]
     async fn acp_client_initialization() {
@@ -749,6 +838,75 @@ mod tests {
 
         let version = agent.detect_version().await.expect("detect_version");
         assert_eq!(version.version, "0.1.0");
+    }
+
+    /// Verifies the production `ah grok --acp` path prepares Grok-specific
+    /// state before delegating to `ah tui acp-client`.
+    #[cfg(feature = "grok-build")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn acp_prepare_launch_sets_up_grok_home_and_proxy() {
+        let home = TempDir::new().expect("home tempdir");
+        let work = TempDir::new().expect("work tempdir");
+        let proxy_url = "http://127.0.0.1:43827/v1";
+
+        let agent = AcpAgent::new();
+        let config = AgentLaunchConfig::new(home.path())
+            .working_dir(work.path())
+            .copy_credentials(false)
+            .api_server(proxy_url)
+            .api_key("xai-test-key")
+            .acp_stdio_command_with_args("grok", ["agent", "stdio"]);
+
+        let cmd = agent.prepare_launch(config).await.expect("prepare_launch");
+        let args = command_args(&cmd);
+        let envs = command_envs(&cmd);
+
+        assert!(
+            args.windows(2).any(|w| w == ["--session-home", home.path().to_str().unwrap()]),
+            "expected --session-home for ACP agent, got args={args:?}"
+        );
+
+        let delegated = args
+            .windows(2)
+            .find_map(|w| (w[0] == "--acp-agent-cmd").then(|| w[1].clone()))
+            .expect("delegated ACP command");
+        let delegated =
+            AcpLaunchCommand::from_command_string(&delegated).expect("parse delegated command");
+
+        assert_eq!(delegated.binary, PathBuf::from("grok"));
+        assert_eq!(delegated.args.first().map(String::as_str), Some("agent"));
+        assert!(delegated.args.iter().any(|arg| arg == "--no-leader"));
+        assert!(delegated.args.iter().any(|arg| arg == "--always-approve"));
+        assert!(
+            delegated.args.windows(2).any(|w| w == ["--cli-chat-proxy-base-url", proxy_url]),
+            "expected Grok proxy CLI flag in delegated args, got {:?}",
+            delegated.args
+        );
+        assert_eq!(delegated.args.last().map(String::as_str), Some("stdio"));
+
+        let grok_home = home.path().join(".grok");
+        assert_eq!(
+            envs.get("GROK_HOME").map(String::as_str),
+            Some(grok_home.to_str().unwrap())
+        );
+        assert_eq!(
+            envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
+        assert!(
+            !envs.contains_key("HOME"),
+            "ah tui acp-client wrapper must keep the user's HOME; got envs={envs:?}"
+        );
+
+        let grok_config = grok_home.join("config.toml");
+        let config_content =
+            tokio::fs::read_to_string(&grok_config).await.expect("read Grok config");
+        assert!(config_content.contains("permission_mode = \"always-approve\""));
+        assert!(config_content.contains("project_picker_disabled = true"));
     }
 
     /// Verifies prepare_launch forwards model selection to `ah tui acp-client`.

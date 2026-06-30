@@ -578,23 +578,68 @@ fn normalize_model_id(model_id: &str) -> &str {
     normalized
 }
 
+const ACP_AGENT_ENV_PASSTHROUGH_KEYS: &[&str] = &[
+    "ACP_LLM_API",
+    "ACP_LLM_API_KEY",
+    "ACP_SNAPSHOT_CMD",
+    "GROK_HOME",
+    "GROK_CLI_CHAT_PROXY_BASE_URL",
+    "XAI_API_KEY",
+];
+
+fn process_agent_env_passthrough() -> Vec<(String, String)> {
+    ACP_AGENT_ENV_PASSTHROUGH_KEYS
+        .iter()
+        .filter_map(|key| {
+            std::env::var(key)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| ((*key).to_string(), value))
+        })
+        .collect()
+}
+
+fn push_or_replace_env(env_vars: &mut Vec<(String, String)>, key: &str, value: String) {
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        return;
+    }
+
+    env_vars.retain(|(existing, _)| existing != key);
+    env_vars.push((key.to_string(), value));
+}
+
 fn agent_env_vars_with_session_home(
-    mut env_vars: Vec<(String, String)>,
+    env_vars: Vec<(String, String)>,
     session_home: Option<&Path>,
 ) -> Vec<(String, String)> {
+    agent_env_vars_with_session_home_and_passthrough(
+        env_vars,
+        session_home,
+        process_agent_env_passthrough(),
+    )
+}
+
+fn agent_env_vars_with_session_home_and_passthrough(
+    mut env_vars: Vec<(String, String)>,
+    session_home: Option<&Path>,
+    passthrough_env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    for (key, value) in passthrough_env {
+        push_or_replace_env(&mut env_vars, &key, value);
+    }
+
     let Some(session_home) = session_home else {
         return env_vars;
     };
 
     let home_value = session_home.to_string_lossy().to_string();
 
-    env_vars.retain(|(key, _)| key != "HOME");
-    env_vars.push(("HOME".to_string(), home_value.clone()));
+    push_or_replace_env(&mut env_vars, "HOME", home_value.clone());
 
     #[cfg(windows)]
     {
-        env_vars.retain(|(key, _)| key != "USERPROFILE");
-        env_vars.push(("USERPROFILE".to_string(), home_value));
+        push_or_replace_env(&mut env_vars, "USERPROFILE", home_value);
     }
 
     env_vars
@@ -3452,6 +3497,60 @@ mod tests {
         assert!(
             env_vars.iter().any(|(key, value)| key == "FOO" && value == "bar"),
             "expected FOO to be preserved, got env_vars={env_vars:?}"
+        );
+    }
+
+    #[test]
+    fn agent_env_vars_forward_grok_wrapper_env_to_agent() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let home_value = dir.path().to_string_lossy().to_string();
+        let grok_home = dir.path().join(".grok").to_string_lossy().to_string();
+
+        let env_vars = agent_env_vars_with_session_home_and_passthrough(
+            vec![
+                ("HOME".to_string(), "/old-home".to_string()),
+                ("GROK_HOME".to_string(), "/old-grok".to_string()),
+            ],
+            Some(dir.path()),
+            vec![
+                ("GROK_HOME".to_string(), grok_home.clone()),
+                (
+                    "GROK_CLI_CHAT_PROXY_BASE_URL".to_string(),
+                    "http://127.0.0.1:43827/v1".to_string(),
+                ),
+                ("XAI_API_KEY".to_string(), "xai-test-key".to_string()),
+            ],
+        );
+
+        assert_eq!(
+            env_vars.iter().filter(|(key, _)| key == "HOME").count(),
+            1,
+            "expected HOME to be set once, got env_vars={env_vars:?}"
+        );
+        assert!(
+            env_vars.iter().any(|(key, value)| key == "HOME" && value == &home_value),
+            "expected HOME={home_value}, got env_vars={env_vars:?}"
+        );
+        assert_eq!(
+            env_vars.iter().filter(|(key, _)| key == "GROK_HOME").count(),
+            1,
+            "expected GROK_HOME to be replaced once, got env_vars={env_vars:?}"
+        );
+        assert!(
+            env_vars.iter().any(|(key, value)| key == "GROK_HOME" && value == &grok_home),
+            "expected GROK_HOME={grok_home}, got env_vars={env_vars:?}"
+        );
+        assert!(
+            env_vars.iter().any(|(key, value)| {
+                key == "GROK_CLI_CHAT_PROXY_BASE_URL" && value == "http://127.0.0.1:43827/v1"
+            }),
+            "expected Grok proxy env to be forwarded, got env_vars={env_vars:?}"
+        );
+        assert!(
+            env_vars
+                .iter()
+                .any(|(key, value)| key == "XAI_API_KEY" && value == "xai-test-key"),
+            "expected XAI_API_KEY to be forwarded, got env_vars={env_vars:?}"
         );
     }
 
