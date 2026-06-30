@@ -165,9 +165,9 @@ fn check_required_sections(file: &StatusFile, result: &mut LintResult) {
         }
     }
 
-    if !has_any_section(file, &["Milestones", "Milestone Index"]) {
+    if !has_any_section(file, &["Milestones", "Milestone Index", "Milestone Groups"]) {
         result.error(
-            "Missing required section: * Milestones or * Milestone Index",
+            "Missing required section: * Milestones, * Milestone Index, or * Milestone Groups",
             None,
         );
     }
@@ -790,6 +790,37 @@ mod tests {
   | Milestone | Title | Status | Depends on | Page |
   |---|---|---|---|---|
   | M0 | Bootstrap | planned | None | [[./milestones/M000-bootstrap.milestones.org][M0]] |
+"#;
+        let result = lint_content(content);
+        assert!(
+            result.errors.is_empty(),
+            "Expected no errors, got: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn test_valid_wiki_root_with_milestone_groups() {
+        let content = r#"#+TITLE: Test Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0
+  :last_updated: 2026-06-29
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Test goals
+  :related_specs: None
+  :END:
+
+* Milestone Groups
+** Foundation
+  | Milestone | Status | Depends on | Page |
+  |---|---|---|---|
+  | M0 | planned | None | [[./milestones/M000-bootstrap.milestones.org][M0: Bootstrap]] |
 "#;
         let result = lint_content(content);
         assert!(

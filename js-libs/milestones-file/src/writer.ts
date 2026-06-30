@@ -137,7 +137,8 @@ async function writeMilestoneWikiStatusFile(
       'current_milestone',
       statusFile.document.currentMilestone,
     );
-    rootContent = updateMilestoneIndexStatuses(rootContent, milestoneById);
+    rootContent = updateMilestoneTableStatuses(rootContent, 'Milestone Index', milestoneById);
+    rootContent = updateMilestoneTableStatuses(rootContent, 'Milestone Groups', milestoneById);
     rootContent = updateMilestoneStubStatuses(rootContent, milestoneById);
     await fs.writeFile(rootPath, rootContent, 'utf-8');
   }
@@ -166,12 +167,13 @@ function updateTopLevelSectionProperty(
   return lines.join('\n');
 }
 
-function updateMilestoneIndexStatuses(
+function updateMilestoneTableStatuses(
   content: string,
+  sectionTitle: string,
   milestoneById: Map<string, Milestone>,
 ): string {
   const lines = content.split('\n');
-  const range = findSectionLineRange(lines, 1, 'Milestone Index');
+  const range = findSectionLineRange(lines, 1, sectionTitle);
   if (!range) return content;
 
   let milestoneColumn: number | undefined;
@@ -179,15 +181,29 @@ function updateMilestoneIndexStatuses(
 
   for (let index = range.start + 1; index < range.end; index += 1) {
     const line = lines[index] ?? '';
-    if (!isOrgTableLine(line) || isOrgTableSeparator(line)) continue;
+    if (!isOrgTableLine(line)) {
+      milestoneColumn = undefined;
+      statusColumn = undefined;
+      continue;
+    }
+    if (isOrgTableSeparator(line)) continue;
+
     const cells = parseOrgTableLine(line);
     if (!cells) continue;
 
-    if (milestoneColumn === undefined || statusColumn === undefined) {
-      milestoneColumn = cells.values.findIndex(cell => normalizeTableHeader(cell) === 'milestone');
-      statusColumn = cells.values.findIndex(cell => normalizeTableHeader(cell) === 'status');
+    const headerMilestoneColumn = cells.values.findIndex(
+      cell => normalizeTableHeader(cell) === 'milestone',
+    );
+    const headerStatusColumn = cells.values.findIndex(
+      cell => normalizeTableHeader(cell) === 'status',
+    );
+    if (headerMilestoneColumn !== -1) {
+      milestoneColumn = headerMilestoneColumn;
+      statusColumn = headerStatusColumn === -1 ? undefined : headerStatusColumn;
       continue;
     }
+
+    if (milestoneColumn === undefined || statusColumn === undefined) continue;
 
     const milestoneId = cells.values[milestoneColumn]?.trim() ?? '';
     const milestone = milestoneById.get(milestoneId);

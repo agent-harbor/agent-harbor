@@ -288,6 +288,7 @@ describe('writeStatusFileToPath', () => {
 ** M1: Second
    :PROPERTIES:
    :status: planned
+   :depends_on: M0
    :END:
 
 *** Deliverables
@@ -328,6 +329,11 @@ describe('writeStatusFileToPath', () => {
 
 * Milestone Groups
   This context section must survive write-back.
+
+  | Milestone | Status      | Page                             |
+  |-----------+-------------+----------------------------------|
+  | M0        | in_progress | [[file:milestones/M0.milestones.org][M0]] |
+  | M1        | planned     | [[file:milestones/M1.milestones.org][M1]] |
 `,
       'utf-8',
     );
@@ -345,6 +351,7 @@ describe('writeStatusFileToPath', () => {
     expect(rootContent).toContain('* Milestone Index');
     expect(rootContent).toContain('* Milestone Groups');
     expect(rootContent).toMatch(/\|\s*M0\s*\|\s*First\s*\|\s*completed\s*\|/);
+    expect(rootContent).toMatch(/\|\s*M0\s*\|\s*completed\s*\|/);
     expect(m0Content).toContain(':status: completed');
     expect(m1Content).toContain(':status: planned');
   });

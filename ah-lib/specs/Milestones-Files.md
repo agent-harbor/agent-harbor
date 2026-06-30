@@ -163,8 +163,9 @@ index in one of these forms:
       :END:
    ```
 
-2. A `* Milestone Index` section with a table whose header includes at least
-   `Milestone`, `Title`, `Status`, `Depends on`, and `Page` columns:
+2. A `* Milestone Index` section with one table whose header includes at least
+   `Milestone` and `Page` columns. `Title`, `Status`, and `Depends on` are
+   allowed but optional:
 
    ```org
    * Milestone Index
@@ -173,19 +174,63 @@ index in one of these forms:
      | M0 | Linux Nix Bootstrap | in_progress |            | [[./milestones/implementation/M000-linux-nix-bootstrap.milestones.org][M0]] |
    ```
 
-The `* Milestones` stub form is preferred for new files because it reuses the
-same property drawer and dependency vocabulary as inline plans. The table form
-is supported for generated wiki indexes where a compact sortable overview is
-more useful.
+3. A `* Milestone Groups` section with one or more milestone tables under the
+   section itself or under group subheadings. This is the preferred shape for
+   large human-authored wiki plans because it lets the same grouped overview be
+   both readable and executable:
 
-If both forms are present, `* Milestones` is authoritative and `* Milestone
-Index` is treated as a derived navigation table. Generators MUST keep duplicate
-representations synchronized.
+   ```org
+   * Milestone Groups
+
+   ** Foundation And Reusable Infrastructure
+      Human-readable group context is allowed here.
+
+      | Milestone | Status | Depends on | Page |
+      |---+---+---+---|
+      | M0 | in_progress | None | [[./milestones/implementation/M000-linux-nix-bootstrap.milestones.org][M0: Linux Nix Bootstrap]] |
+
+   ** Compiler Identity
+      | Milestone | Page |
+      |---+---|
+      | M1 | [[./milestones/implementation/M001-compiler-identity.milestones.org][M1: Compiler Identity]] |
+   ```
+
+   A table under `* Milestone Groups` is a milestone table when its header has
+   `Milestone` and `Page` columns. Other tables in the same presentation
+   section are ignored by execution tools. Tools walk milestone tables in org
+   document order and rows in table order. The nearest enclosing group heading
+   is presentation metadata; it is not required to be duplicated in a `Group`
+   column.
+
+The `* Milestones` stub form is useful when authors want every root entry to
+look like a normal milestone heading. The compact `* Milestone Index` form is
+useful for generated sortable overviews. The grouped-table form is preferred
+when the root file is a wiki landing page intended for humans.
+
+If more than one index form is present, precedence is:
+
+1. `* Milestones` stubs with `:milestone_file:`
+2. `* Milestone Index`
+3. `* Milestone Groups`
+
+Lower-precedence forms are treated as derived navigation. Generators MUST keep
+duplicate representations synchronized, but hand-authored wiki roots SHOULD
+avoid duplicate consolidated tables when grouped milestone tables already serve
+as the execution index.
 
 The root MAY contain additional top-level sections such as `* Milestone Wiki
-Layout`, `* Milestone Groups`, and `* References`. Headings inside those
-sections are explanatory or navigational. They MUST NOT be considered executable
-milestones by `ah implement`, `ah milestone list`, or milestone lint.
+Layout` and `* References`. Headings inside those sections are explanatory or
+navigational. They MUST NOT be considered executable milestones by
+`ah implement`, `ah milestone list`, or milestone lint. `* Milestone Groups`
+headings are executable only through milestone-table rows, never by treating
+the group headings themselves as milestones.
+
+Root index metadata SHOULD be minimal to avoid drift. The only duplicated data
+allowed between a root index row and a detail page is scheduling metadata:
+milestone ID, optional title, optional status, optional dependency expression,
+and page path. Milestone bodies, deliverables, verification entries,
+implementation details, key source files, and outstanding tasks MUST live only
+on the detail page.
 
 ### Split-Only Directory
 
@@ -216,8 +261,8 @@ algorithm:
 3. If the path is a file, choose the authoritative execution index:
    - Prefer `* Milestones` when it contains at least one milestone heading with
      a `:milestone_file:` property.
-   - Otherwise use `* Milestone Index` when it contains a table with the
-     required columns.
+   - Otherwise use `* Milestone Index` when it contains a milestone table.
+   - Otherwise use all milestone tables under `* Milestone Groups`.
    - Otherwise treat the file as an inline milestone plan and parse only the
      `** <ID>: <Title>` headings directly under `* Milestones`.
 4. Preserve source order exactly for file-backed indexes, or numeric
@@ -225,9 +270,12 @@ algorithm:
    execution position 1, the second is position 2, and so on.
 5. For each entry, build a normalized record:
    - `id`: milestone ID, such as `M0`, `M17B`, or `IP-M1`.
-   - `title`: human-readable milestone title.
-   - `status`: one of the milestone status values.
-   - `depends_on`: zero or more milestone IDs or approved dependency expressions.
+   - `title`: optional human-readable milestone title. If omitted, tools MAY
+     derive it from the `Page` link label or from the detail page heading.
+   - `status`: optional milestone status. If omitted, the detail page status is
+     authoritative.
+   - `depends_on`: optional dependency expression. If omitted, the detail page
+     dependency property is authoritative.
    - `page`: path to the detail page, relative to the root index file or split
      directory.
 6. Reject the plan before launching agents if:
@@ -236,8 +284,8 @@ algorithm:
    - a `page` path is missing, escapes the wiki root, or does not exist;
    - the detail page does not contain exactly one executable milestone body with
      the same ID;
-   - an indexed root and detail page disagree on `title`, `status`, or
-     `depends_on`;
+   - an indexed root and detail page disagree on a `title`, `status`, or
+     `depends_on` value that is explicitly present in the root index;
    - `:current_milestone:` names an ID absent from the extracted list.
 
 Milestone selectors operate on the extracted ordered list:
@@ -266,10 +314,12 @@ body MAY be represented as either:
    containing exactly one `** <ID>: <Name>` heading.
 
 For indexed wiki roots, the executable milestone heading in a detail page MUST
-match the root index row or stub:
+match the explicitly duplicated metadata in the root index row or stub:
 
-- ID and title match the root.
-- `:status:` and `:depends_on:` match the root before work starts.
+- ID matches the root.
+- Title matches the root when the root entry includes a title.
+- `:status:` and `:depends_on:` match the root before work starts when the root
+  entry includes those columns or stub properties.
 - `*** Deliverables` and `*** Verification` are present on the detail page.
 - `*** Required Test Roots` MAY be present to give a richer implementation
   handoff checklist; it supplements but does not replace `*** Verification`.

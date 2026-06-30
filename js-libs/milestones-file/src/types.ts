@@ -121,14 +121,14 @@ export interface MilestoneWikiEntry {
   /** Milestone ID from the root execution index. */
   id: string;
 
-  /** Title from the root execution index. */
-  title: string;
+  /** Title from the root execution index, when the index carries one. */
+  title?: string;
 
-  /** Status from the root execution index. */
-  status: MilestoneStatus;
+  /** Status from the root execution index, when the index carries one. */
+  status?: MilestoneStatus;
 
-  /** Dependency expression from the root execution index. */
-  dependsOn: string;
+  /** Dependency expression from the root execution index, when present. */
+  dependsOn?: string;
 
   /** Page target as written in the root execution index. */
   page: string;

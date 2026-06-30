@@ -347,20 +347,35 @@ function sectionRawContent(content: string, section: OrgaSection): string {
   return content.slice(start, end);
 }
 
-function parseOrgTableRows(rawSection: string): string[][] {
-  const rows: string[][] = [];
+function parseOrgTables(rawSection: string): string[][][] {
+  const tables: string[][][] = [];
+  let current: string[][] = [];
+
   for (const line of rawSection.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) continue;
+    if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) {
+      if (current.length > 0) {
+        tables.push(current);
+        current = [];
+      }
+      continue;
+    }
+
     if (/^\|[-+|\s]+\|$/.test(trimmed)) continue;
-    rows.push(
+
+    current.push(
       trimmed
         .slice(1, -1)
         .split('|')
         .map(cell => cell.trim()),
     );
   }
-  return rows;
+
+  if (current.length > 0) {
+    tables.push(current);
+  }
+
+  return tables;
 }
 
 function normalizeHeader(header: string): string {
@@ -368,6 +383,10 @@ function normalizeHeader(header: string): string {
     .trim()
     .toLowerCase()
     .replace(/[\s_-]+/g, ' ');
+}
+
+function optionalColumn(headers: Map<string, number>, name: string): number | undefined {
+  return headers.get(normalizeHeader(name));
 }
 
 function extractPageTarget(rawPage: string): string {
@@ -400,6 +419,32 @@ function resolveWikiPagePath(rootPath: string, rawPage: string): string {
   return resolved;
 }
 
+function extractOrgLinkLabel(text: string): string | undefined {
+  return text.match(/\[\[[^\]]+\]\[([^\]]+)\]\]/)?.[1]?.trim();
+}
+
+function titleFromPageCell(id: string, rawPage: string): string {
+  const label = extractOrgLinkLabel(rawPage);
+  if (!label || label === id) return '';
+
+  const parsed = parseMilestoneHeading(label);
+  if (parsed?.id === id) {
+    return parsed.name;
+  }
+
+  return label;
+}
+
+function normalizedDependencyList(value: string | undefined): string[] {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed || /^none\.?$/i.test(trimmed)) return [];
+
+  return trimmed
+    .split(/[,\s]+/)
+    .map(part => part.trim().replace(/\.$/, ''))
+    .filter(part => part && !/^none$/i.test(part));
+}
+
 function parseMilestoneStubEntries(
   milestonesSection: OrgaSection | undefined,
   rootPath: string,
@@ -421,11 +466,59 @@ function parseMilestoneStubEntries(
     entries.push({
       id: parsed.id,
       title: parsed.name,
-      status: asMilestoneStatus(props['status']),
-      dependsOn: props['depends_on'] ?? '',
       page,
       pagePath: resolveWikiPagePath(rootPath, page),
+      ...(props['status'] ? { status: asMilestoneStatus(props['status']) } : {}),
+      ...(props['depends_on'] !== undefined ? { dependsOn: props['depends_on'] } : {}),
     });
+  }
+
+  return entries;
+}
+
+function parseMilestoneTableEntries(
+  rows: string[][],
+  rootPath: string | undefined,
+  context: string,
+  required: boolean,
+): MilestoneWikiEntry[] {
+  if (rows.length === 0) return [];
+
+  const headers = rows[0] ?? [];
+  const headerIndex = new Map(headers.map((header, index) => [normalizeHeader(header), index]));
+  const idIndex = optionalColumn(headerIndex, 'milestone');
+  const pageIndex = optionalColumn(headerIndex, 'page');
+
+  if (idIndex === undefined || pageIndex === undefined) {
+    if (!required) return [];
+    throw new StatusFileParseError(
+      `${context} milestone tables must contain Milestone and Page columns`,
+    );
+  }
+
+  const titleIndex = optionalColumn(headerIndex, 'title');
+  const statusIndex = optionalColumn(headerIndex, 'status');
+  const dependsIndex = optionalColumn(headerIndex, 'depends on');
+
+  const entries: MilestoneWikiEntry[] = [];
+  for (const row of rows.slice(1)) {
+    const id = row[idIndex]?.trim() ?? '';
+    if (!id) continue;
+
+    const page = row[pageIndex]?.trim() ?? '';
+    const title =
+      titleIndex !== undefined ? (row[titleIndex]?.trim() ?? '') : titleFromPageCell(id, page);
+    const status = statusIndex !== undefined ? row[statusIndex]?.trim() : undefined;
+    const dependsOn = dependsIndex !== undefined ? row[dependsIndex]?.trim() : undefined;
+    const entry: MilestoneWikiEntry = {
+      id,
+      page,
+      pagePath: rootPath ? resolveWikiPagePath(rootPath, page) : '',
+    };
+    if (title) entry.title = title;
+    if (status) entry.status = asMilestoneStatus(status);
+    if (dependsOn !== undefined) entry.dependsOn = dependsOn;
+    entries.push(entry);
   }
 
   return entries;
@@ -438,81 +531,56 @@ function parseMilestoneIndexEntries(
 ): MilestoneWikiEntry[] {
   if (!indexSection) return [];
 
-  const rows = parseOrgTableRows(sectionRawContent(content, indexSection));
-  if (rows.length === 0) return [];
+  const tables = parseOrgTables(sectionRawContent(content, indexSection));
+  if (tables.length === 0) return [];
 
-  const headers = rows[0] ?? [];
-  const headerIndex = new Map(headers.map((header, index) => [normalizeHeader(header), index]));
-  const idIndex = headerIndex.get('milestone');
-  const titleIndex = headerIndex.get('title');
-  const statusIndex = headerIndex.get('status');
-  const dependsIndex = headerIndex.get('depends on');
-  const pageIndex = headerIndex.get('page');
+  return parseMilestoneTableEntries(tables[0] ?? [], rootPath, '* Milestone Index', true);
+}
 
-  if (
-    idIndex === undefined ||
-    titleIndex === undefined ||
-    statusIndex === undefined ||
-    dependsIndex === undefined ||
-    pageIndex === undefined
-  ) {
-    throw new StatusFileParseError(
-      '* Milestone Index must contain Milestone, Title, Status, Depends on, and Page columns',
-      indexSection.position?.start.line,
-    );
-  }
+function parseMilestoneGroupEntries(
+  groupsSection: OrgaSection | undefined,
+  content: string,
+  rootPath: string,
+): MilestoneWikiEntry[] {
+  if (!groupsSection) return [];
 
-  const entries: MilestoneWikiEntry[] = [];
-  for (const row of rows.slice(1)) {
-    const id = row[idIndex]?.trim() ?? '';
-    if (!id) continue;
-
-    const page = row[pageIndex]?.trim() ?? '';
-    entries.push({
-      id,
-      title: row[titleIndex]?.trim() ?? '',
-      status: asMilestoneStatus(row[statusIndex]),
-      dependsOn: row[dependsIndex]?.trim() ?? '',
-      page,
-      pagePath: resolveWikiPagePath(rootPath, page),
-    });
-  }
-
-  return entries;
+  return parseOrgTables(sectionRawContent(content, groupsSection)).flatMap(rows =>
+    parseMilestoneTableEntries(rows, rootPath, '* Milestone Groups', false),
+  );
 }
 
 function parseMilestoneIndexAsStubs(indexSection: OrgaSection, content: string): Milestone[] {
-  const rows = parseOrgTableRows(sectionRawContent(content, indexSection));
-  if (rows.length === 0) return [];
+  const tables = parseOrgTables(sectionRawContent(content, indexSection));
+  if (tables.length === 0) return [];
+  return milestoneEntriesAsStubs(
+    parseMilestoneTableEntries(tables[0] ?? [], undefined, '* Milestone Index', true),
+  );
+}
 
-  const headers = rows[0] ?? [];
-  const headerIndex = new Map(headers.map((header, index) => [normalizeHeader(header), index]));
-  const idIndex = headerIndex.get('milestone');
-  const titleIndex = headerIndex.get('title');
-  const statusIndex = headerIndex.get('status');
-  const dependsIndex = headerIndex.get('depends on');
+function parseMilestoneGroupsAsStubs(groupsSection: OrgaSection, content: string): Milestone[] {
+  return milestoneEntriesAsStubs(
+    parseOrgTables(sectionRawContent(content, groupsSection)).flatMap(rows =>
+      parseMilestoneTableEntries(rows, undefined, '* Milestone Groups', false),
+    ),
+  );
+}
 
-  if (idIndex === undefined || titleIndex === undefined || statusIndex === undefined) {
-    return [];
-  }
-
-  return rows.slice(1).flatMap(row => {
-    const id = row[idIndex]?.trim() ?? '';
-    if (!id) return [];
+function milestoneEntriesAsStubs(entries: MilestoneWikiEntry[]): Milestone[] {
+  return entries.map(entry => {
     const milestone: Milestone = {
-      id,
-      name: row[titleIndex]?.trim() ?? '',
-      status: asMilestoneStatus(row[statusIndex]),
+      id: entry.id,
+      name: entry.title ?? '',
+      status: entry.status ?? 'planned',
       deliverables: [],
       verification: [],
       implementationDetails: '',
       keySourceFiles: [],
       outstandingTasks: [],
     };
-    if (dependsIndex !== undefined && row[dependsIndex]) {
-      milestone.dependsOn = row[dependsIndex].trim();
+    if (entry.dependsOn !== undefined) {
+      milestone.dependsOn = entry.dependsOn;
     }
-    return [milestone];
+    return milestone;
   });
 }
 
@@ -560,12 +628,14 @@ export function parseStatusFile(content: string): StatusFile {
   const milestoneContentSection = findSectionByHeadline(topLevelSections, 'Milestone Content');
   const milestonesSection = findSectionByHeadline(topLevelSections, 'Milestones');
   const milestoneIndexSection = findSectionByHeadline(topLevelSections, 'Milestone Index');
+  const milestoneGroupsSection = findSectionByHeadline(topLevelSections, 'Milestone Groups');
 
   const milestones = parseMilestonesForDocument(
     content,
     milestonesSection,
     milestoneContentSection,
     milestoneIndexSection,
+    milestoneGroupsSection,
   );
 
   if (!documentSection && !milestoneContentSection) {
@@ -632,7 +702,8 @@ function parseDocument(content: string): {
 
 function sanitizeOrgForParser(content: string): string {
   let relevantListSectionLevel: number | undefined;
-  const preserveLineNumbers = /^\*+\s+Milestone Index\s*$/m.test(content);
+  const preserveLineNumbers =
+    /^\*+\s+Milestone Index\s*$/m.test(content) || /^\*+\s+Milestone Groups\s*$/m.test(content);
   const listContentSections = new Set([
     'deliverables',
     'verification',
@@ -680,6 +751,7 @@ function parseMilestonesForDocument(
   milestonesSection: OrgaSection | undefined,
   milestoneContentSection: OrgaSection | undefined,
   milestoneIndexSection: OrgaSection | undefined,
+  milestoneGroupsSection: OrgaSection | undefined,
 ): Milestone[] {
   if (milestonesSection) {
     const inlineMilestones = parseMilestonesSection(milestonesSection);
@@ -694,6 +766,10 @@ function parseMilestonesForDocument(
 
   if (milestoneIndexSection) {
     return parseMilestoneIndexAsStubs(milestoneIndexSection, content);
+  }
+
+  if (milestoneGroupsSection) {
+    return parseMilestoneGroupsAsStubs(milestoneGroupsSection, content);
   }
 
   throw new StatusFileParseError('Missing * Milestones section');
@@ -1014,15 +1090,18 @@ export async function parseStatusFileFromPath(filePath: string): Promise<StatusF
   const rootPath = path.resolve(filePath);
   const { topLevelSections } = parseDocument(content);
   const milestonesSection = findSectionByHeadline(topLevelSections, 'Milestones');
+  const milestoneIndexSection = findSectionByHeadline(topLevelSections, 'Milestone Index');
+  const milestoneGroupsSection = findSectionByHeadline(topLevelSections, 'Milestone Groups');
   const stubEntries = parseMilestoneStubEntries(milestonesSection, rootPath);
   const wikiEntries =
     stubEntries.length > 0
       ? stubEntries
-      : parseMilestoneIndexEntries(
-          findSectionByHeadline(topLevelSections, 'Milestone Index'),
-          content,
-          rootPath,
-        );
+      : (() => {
+          const indexEntries = parseMilestoneIndexEntries(milestoneIndexSection, content, rootPath);
+          return indexEntries.length > 0
+            ? indexEntries
+            : parseMilestoneGroupEntries(milestoneGroupsSection, content, rootPath);
+        })();
 
   if (wikiEntries.length === 0) {
     return statusFile;
@@ -1144,9 +1223,6 @@ async function parseSplitMilestoneDirectoryEntry(
   const relativePage = path.relative(rootPath, pagePath);
   return {
     id,
-    title: '',
-    status: 'planned',
-    dependsOn: '',
     page: relativePage,
     pagePath,
     order,
@@ -1205,9 +1281,30 @@ async function parseMilestoneDetailPage(entry: MilestoneWikiEntry): Promise<Mile
     throw new StatusFileParseError(`Missing detail milestone ${entry.id} in ${entry.pagePath}`);
   }
 
-  if (!milestone.dependsOn && entry.dependsOn) {
-    return { ...milestone, dependsOn: entry.dependsOn };
+  if (entry.title && entry.title !== milestone.name) {
+    throw new StatusFileParseError(
+      `Milestone ${entry.id} title mismatch: root has ${entry.title}, detail page has ${milestone.name}`,
+    );
   }
+
+  if (entry.status && milestone.status && entry.status !== milestone.status) {
+    throw new StatusFileParseError(
+      `Milestone ${entry.id} status mismatch: root has ${entry.status}, detail page has ${milestone.status}`,
+    );
+  }
+
+  if (
+    entry.dependsOn !== undefined &&
+    normalizedDependencyList(entry.dependsOn).join('\0') !==
+      normalizedDependencyList(milestone.dependsOn).join('\0')
+  ) {
+    throw new StatusFileParseError(
+      `Milestone ${entry.id} depends_on mismatch: root has ${entry.dependsOn}, detail page has ${
+        milestone.dependsOn ?? ''
+      }`,
+    );
+  }
+
   return milestone;
 }
 

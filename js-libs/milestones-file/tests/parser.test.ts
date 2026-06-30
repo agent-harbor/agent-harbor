@@ -341,6 +341,107 @@ describe('parseStatusFile', () => {
     expect(result.milestones[1]?.deliverables[0]?.description).toBe('Bridge deliverable');
   });
 
+  it('resolves milestone wiki roots through grouped milestone tables', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'milestones-file-groups-'));
+    const detailDir = path.join(tempDir, 'milestones');
+    await fs.mkdir(detailDir);
+
+    await fs.writeFile(
+      path.join(detailDir, 'M0.milestones.org'),
+      `#+TITLE: M0
+
+* Split Milestone Page
+
+* Milestone Content
+
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Bootstrap deliverable
+
+*** Verification
+    - test_name: bootstrap_test
+      description: Bootstrap test
+      status: pending
+`,
+      'utf-8',
+    );
+    await fs.writeFile(
+      path.join(detailDir, 'M1.milestones.org'),
+      `#+TITLE: M1
+
+* Split Milestone Page
+
+* Milestone Content
+
+** M1: Compiler Identity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Identity deliverable
+
+*** Verification
+    - test_name: identity_test
+      description: Identity test
+      status: pending
+`,
+      'utf-8',
+    );
+
+    const rootPath = path.join(tempDir, 'GRIP-Implementation.milestones.org');
+    await fs.writeFile(
+      rootPath,
+      `#+TITLE: Wiki Root
+
+* Document
+  :PROPERTIES:
+  :next_steps: Continue
+  :last_updated: 2026-06-30
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Test grouped wiki root
+  :related_specs:
+  :END:
+
+* Milestone Groups
+** Foundation
+   | Milestone | Status | Depends on | Page |
+   |-----------+--------+------------+------|
+   | M0 | in_progress | None | [[file:milestones/M0.milestones.org][M0: Bootstrap]] |
+
+** Compiler
+   | Notes | Owner |
+   |-------+-------|
+   | prose | docs  |
+
+   | Milestone | Page |
+   |-----------+------|
+   | M1 | [[file:milestones/M1.milestones.org][M1: Compiler Identity]] |
+`,
+      'utf-8',
+    );
+
+    const result = await parseStatusFileFromPath(rootPath);
+
+    expect(result.wiki?.rootKind).toBe('file');
+    expect(result.wiki?.entries.map(entry => entry.id)).toEqual(['M0', 'M1']);
+    expect(result.milestones.map(milestone => milestone.id)).toEqual(['M0', 'M1']);
+    expect(result.milestones[0]?.name).toBe('Bootstrap');
+    expect(result.milestones[1]?.name).toBe('Compiler Identity');
+    expect(result.milestones[1]?.dependsOn).toBe('M0');
+    expect(result.milestones[1]?.deliverables[0]?.description).toBe('Identity deliverable');
+  });
+
   it('parses split-only milestone directories by page order metadata', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'milestones-file-directory-'));
     const detailDir = path.join(tempDir, 'implementation');

@@ -438,6 +438,9 @@ pub fn parse_milestones_from_file(path: &Path) -> anyhow::Result<Vec<Milestone>>
     if let Some(milestones) = parse_milestone_index_from_file(path, &org)? {
         return Ok(milestones);
     }
+    if let Some(milestones) = parse_milestone_groups_from_file(path, &org)? {
+        return Ok(milestones);
+    }
 
     Ok(parse_milestones_from_org(&org))
 }
@@ -581,9 +584,9 @@ fn parse_milestone_stubs_from_file(
             let page = headline_property(&headline, "milestone_file")?;
             Some(WikiMilestoneRef {
                 id,
-                title,
-                status: headline_property(&headline, "status").unwrap_or_default(),
-                depends_on: headline_property(&headline, "depends_on").unwrap_or_default(),
+                title: Some(title),
+                status: headline_property(&headline, "status"),
+                depends_on: headline_property(&headline, "depends_on"),
                 page,
             })
         })
@@ -607,19 +610,60 @@ fn parse_milestone_index_from_file(
         return Ok(None);
     };
 
-    let rows: Vec<Vec<String>> =
-        table_rows(&table).into_iter().filter(|row| !row.is_empty()).collect();
-    if rows.len() < 2 {
+    let refs = parse_milestone_table_refs(&table, true)?;
+    if refs.is_empty() {
         return Ok(None);
     }
 
-    let headers = normalized_header_map(&rows[0]);
-    let id_col = required_column(&headers, "milestone")?;
-    let title_col = required_column(&headers, "title")?;
-    let status_col = required_column(&headers, "status")?;
-    let depends_on_col = required_column(&headers, "depends on")?;
-    let page_col = required_column(&headers, "page")?;
+    Ok(Some(resolve_wiki_milestones(root_path, refs)?))
+}
 
+fn parse_milestone_groups_from_file(
+    root_path: &Path,
+    org: &Org,
+) -> anyhow::Result<Option<Vec<Milestone>>> {
+    let Some(groups) = top_level_headline(org, "Milestone Groups") else {
+        return Ok(None);
+    };
+
+    let mut refs = Vec::new();
+    for table in milestone_group_tables(&groups) {
+        refs.extend(parse_milestone_table_refs(&table, false)?);
+    }
+
+    if refs.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(resolve_wiki_milestones(root_path, refs)?))
+}
+
+fn parse_milestone_table_refs(
+    table: &OrgTable,
+    require_schema: bool,
+) -> anyhow::Result<Vec<WikiMilestoneRef>> {
+    let rows: Vec<Vec<String>> =
+        table_rows(table).into_iter().filter(|row| !row.is_empty()).collect();
+    if rows.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    let headers = normalized_header_map(&rows[0]);
+    let Some(id_col) = optional_column(&headers, "milestone") else {
+        if require_schema {
+            anyhow::bail!("Milestone table is missing required column \"Milestone\"");
+        }
+        return Ok(Vec::new());
+    };
+    let Some(page_col) = optional_column(&headers, "page") else {
+        if require_schema {
+            anyhow::bail!("Milestone table is missing required column \"Page\"");
+        }
+        return Ok(Vec::new());
+    };
+    let title_col = optional_column(&headers, "title");
+    let status_col = optional_column(&headers, "status");
+    let depends_on_col = optional_column(&headers, "depends on");
     let mut refs = Vec::new();
     for row in rows.into_iter().skip(1) {
         let Some(id) = row.get(id_col).map(|value| value.trim()).filter(|value| !value.is_empty())
@@ -630,40 +674,43 @@ fn parse_milestone_index_from_file(
             continue;
         }
 
-        let title = row.get(title_col).map_or("", String::as_str).trim();
-        let status = row.get(status_col).map_or("", String::as_str).trim();
-        let depends_on = row.get(depends_on_col).map_or("", String::as_str).trim();
         let page_cell = row.get(page_col).map_or("", String::as_str).trim();
         let page = extract_org_link_target(page_cell).unwrap_or_else(|| page_cell.to_string());
         if page.is_empty() {
-            anyhow::bail!(
-                "Milestone {id} in {} has no Page target",
-                root_path.display()
-            );
+            anyhow::bail!("Milestone {id} has no Page target");
         }
+
+        let title = title_col
+            .and_then(|column| row.get(column))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| title_from_page_cell(id, page_cell));
+        let status = status_col
+            .and_then(|column| row.get(column))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let depends_on = depends_on_col
+            .and_then(|column| row.get(column))
+            .map(|value| value.trim().to_string());
 
         refs.push(WikiMilestoneRef {
             id: id.to_string(),
-            title: title.to_string(),
-            status: status.to_string(),
-            depends_on: depends_on.to_string(),
+            title,
+            status,
+            depends_on,
             page,
         });
     }
 
-    if refs.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(resolve_wiki_milestones(root_path, refs)?))
+    Ok(refs)
 }
 
 #[derive(Debug)]
 struct WikiMilestoneRef {
     id: String,
-    title: String,
-    status: String,
-    depends_on: String,
+    title: Option<String>,
+    status: Option<String>,
+    depends_on: Option<String>,
     page: String,
 }
 
@@ -679,44 +726,49 @@ fn resolve_wiki_milestones(
         let page_path = resolve_wiki_page(&root_dir, &reference.page)?;
         let mut milestone = parse_detail_milestone(&page_path, &reference.id)?;
 
-        if !reference.title.is_empty() && reference.title != milestone.title {
-            anyhow::bail!(
-                "Milestone {} title mismatch: root has {:?}, detail page {} has {:?}",
-                reference.id,
-                reference.title,
-                page_path.display(),
-                milestone.title
-            );
+        if let Some(title) = &reference.title {
+            if title != &milestone.title {
+                anyhow::bail!(
+                    "Milestone {} title mismatch: root has {:?}, detail page {} has {:?}",
+                    reference.id,
+                    title,
+                    page_path.display(),
+                    milestone.title
+                );
+            }
         }
 
-        if !reference.status.is_empty()
-            && reference.status != "unspecified"
-            && !milestone.status.is_empty()
-            && reference.status != milestone.status
-        {
-            anyhow::bail!(
-                "Milestone {} status mismatch: root has {:?}, detail page {} has {:?}",
-                reference.id,
-                reference.status,
-                page_path.display(),
-                milestone.status
-            );
+        if let Some(status) = &reference.status {
+            if status != "unspecified"
+                && !milestone.status.is_empty()
+                && status != &milestone.status
+            {
+                anyhow::bail!(
+                    "Milestone {} status mismatch: root has {:?}, detail page {} has {:?}",
+                    reference.id,
+                    status,
+                    page_path.display(),
+                    milestone.status
+                );
+            }
         }
 
-        if normalized_dependency_list(&reference.depends_on)
-            != normalized_dependency_list(&milestone.depends_on)
-        {
-            anyhow::bail!(
-                "Milestone {} depends_on mismatch: root has {:?}, detail page {} has {:?}",
-                reference.id,
-                reference.depends_on,
-                page_path.display(),
-                milestone.depends_on
-            );
+        if let Some(depends_on) = &reference.depends_on {
+            if normalized_dependency_list(depends_on)
+                != normalized_dependency_list(&milestone.depends_on)
+            {
+                anyhow::bail!(
+                    "Milestone {} depends_on mismatch: root has {:?}, detail page {} has {:?}",
+                    reference.id,
+                    depends_on,
+                    page_path.display(),
+                    milestone.depends_on
+                );
+            }
         }
 
         if milestone.status.is_empty() {
-            milestone.status = reference.status;
+            milestone.status = reference.status.unwrap_or_default();
         }
         milestones.push(milestone);
     }
@@ -904,6 +956,14 @@ fn headline_tables(headline: &Headline) -> Vec<OrgTable> {
         .collect()
 }
 
+fn milestone_group_tables(groups: &Headline) -> Vec<OrgTable> {
+    let mut tables = headline_tables(groups);
+    for group in groups.headlines() {
+        tables.extend(headline_tables(&group));
+    }
+    tables
+}
+
 fn table_rows(table: &OrgTable) -> Vec<Vec<String>> {
     table
         .syntax()
@@ -933,6 +993,10 @@ fn normalized_header_map(headers: &[String]) -> HashMap<String, usize> {
         .collect()
 }
 
+fn optional_column(headers: &HashMap<String, usize>, name: &str) -> Option<usize> {
+    headers.get(&normalize_header(name)).copied()
+}
+
 fn normalize_header(header: &str) -> String {
     header
         .chars()
@@ -941,18 +1005,33 @@ fn normalize_header(header: &str) -> String {
         .collect()
 }
 
-fn required_column(headers: &HashMap<String, usize>, name: &str) -> anyhow::Result<usize> {
-    headers
-        .get(&normalize_header(name))
-        .copied()
-        .ok_or_else(|| anyhow::anyhow!("Milestone Index table is missing required column {name:?}"))
-}
-
 fn extract_org_link_target(value: &str) -> Option<String> {
     let start = value.find("[[")?;
     let rest = &value[start + 2..];
     let end = rest.find(']')?;
     Some(rest[..end].trim().strip_prefix("file:").unwrap_or(&rest[..end]).to_string())
+}
+
+fn extract_org_link_label(value: &str) -> Option<String> {
+    let start = value.find("[[")?;
+    let rest = &value[start + 2..];
+    let target_end = rest.find(']')?;
+    let label_rest = rest[target_end..].strip_prefix("][")?;
+    let label_end = label_rest.find("]]")?;
+    Some(label_rest[..label_end].trim().to_string())
+}
+
+fn title_from_page_cell(id: &str, page_cell: &str) -> Option<String> {
+    let label = extract_org_link_label(page_cell)?;
+    if label == id {
+        return None;
+    }
+    if let Some((label_id, title)) = split_milestone_heading(&label) {
+        if label_id == id {
+            return Some(title);
+        }
+    }
+    Some(label)
 }
 
 fn list_item_text(item: &orgize::ast::ListItem) -> String {
@@ -1170,6 +1249,99 @@ mod tests {
         assert_eq!(milestones[0].id, "M0");
         assert_eq!(milestones[1].id, "M8B");
         assert_eq!(milestones[1].deliverables[0].text, "Store data");
+    }
+
+    #[test]
+    fn parser_resolves_wiki_group_tables_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Implementation.milestones.org");
+        let pages = tmp.path().join("milestones/implementation");
+        std::fs::create_dir_all(&pages).unwrap();
+
+        std::fs::write(
+            pages.join("M000-bootstrap.milestones.org"),
+            r#"#+TITLE: M0: Bootstrap
+
+* Split Milestone Page
+** Navigation
+
+* Milestone Content
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Bootstrap
+
+*** Verification
+    - test_name: test_bootstrap
+      status: pending
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            pages.join("M001-identity.milestones.org"),
+            r#"#+TITLE: M1: Identity
+
+* Split Milestone Page
+** Navigation
+
+* Milestone Content
+** M1: Identity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Build identity
+
+*** Verification
+    - test_name: test_identity
+      status: pending
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &root,
+            r#"#+TITLE: Implementation
+
+* Document
+  :PROPERTIES:
+  :current_milestone: M0
+  :END:
+
+* Introduction
+
+* Milestone Groups
+** Foundation
+  | Milestone | Status | Depends on | Page |
+  |---|---|---|---|
+  | M0 | in_progress | None | [[./milestones/implementation/M000-bootstrap.milestones.org][M0: Bootstrap]] |
+
+** Compiler
+  | Notes | Owner |
+  |---|---|
+  | prose | docs |
+
+  | Milestone | Page |
+  |---|---|
+  | M1 | [[./milestones/implementation/M001-identity.milestones.org][M1: Identity]] |
+"#,
+        )
+        .unwrap();
+
+        let milestones = parse_milestones_from_file(&root).unwrap();
+        assert_eq!(milestones.len(), 2);
+        assert_eq!(milestones[0].id, "M0");
+        assert_eq!(milestones[0].status, "in_progress");
+        assert_eq!(milestones[1].id, "M1");
+        assert_eq!(milestones[1].depends_on, "M0");
+        assert_eq!(milestones[1].deliverables[0].text, "Build identity");
     }
 
     #[test]
