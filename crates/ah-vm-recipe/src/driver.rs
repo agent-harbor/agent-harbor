@@ -30,7 +30,7 @@ use crate::docker::{
     DockerBuildOptions, build_devcontainer_image, materialize_stage_share_context,
 };
 use crate::expr::{Context as ExprContext, Expr};
-use crate::schema::{BaseFlavor, BaseKind, Recipe, StageShare};
+use crate::schema::{BaseFlavor, BaseKind, Recipe, Stage, StageShare};
 
 /// Build-time options.
 #[derive(Clone, Debug, Default)]
@@ -144,7 +144,7 @@ pub struct BuildOutcome {
     /// Per-stage outcomes.
     pub stages: Vec<StageOutcome>,
     /// SC22 C1e: the chain of per-stage cache keys, in the same order
-    /// as `recipe.stages` after `only_if` filtering. `key[N]` =
+    /// as `recipe.execution_stages()` after `only_if` filtering. `key[N]` =
     /// `sha256(recipe-meta || base-image-digest || hash(stages 0..=N))`.
     /// Surfaced so a future per-stage cache (and the
     /// `--from-stage X` selective-invalidation reporting) can pin
@@ -222,6 +222,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         ah_self_digest: &str,
     ) -> anyhow::Result<BuildOutcome> {
         recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+        if recipe_crosses_host_os(&self.platform, &recipe.base.family) {
+            recipe
+                .validate_cross_os_portability()
+                .map_err(|e| anyhow::anyhow!("invalid cross-OS recipe: {e}"))?;
+        }
 
         // 1. Resolve base image alias → digest.  For devcontainer
         // recipes we historically used the image string verbatim
@@ -375,7 +380,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let mut mounts: Vec<OwnedMount> = Vec::new();
         let mut seen_shares: std::collections::BTreeMap<String, (String, VmMountMode)> =
             std::collections::BTreeMap::new();
-        for stage in &recipe.stages {
+        let execution_stages = recipe.execution_stages();
+        for stage in &execution_stages {
             for share in &stage.shares {
                 let mode = vm_mount_mode_for_stage_share(&stage.name, share)?;
                 if let Some((existing_host, existing_mode)) = seen_shares.get(&share.tag) {
@@ -465,10 +471,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let from_stage_idx = opts
             .from_stage
             .as_ref()
-            .and_then(|n| recipe.stages.iter().position(|s| &s.name == n));
+            .and_then(|n| execution_stages.iter().position(|s| &s.name == n));
 
         let mut build_failed = false;
-        for (idx, stage) in recipe.stages.iter().enumerate() {
+        for (idx, stage) in execution_stages.iter().enumerate() {
             // only_if gate
             let survives = match stage.only_if.as_deref() {
                 None => true,
@@ -601,17 +607,17 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 }
             }
 
-            // Scp the script + execute.
-            let script_path = recipe_root.join(&stage.script);
-            let dest_script = format!("{tempdir}/script.sh");
-            self.orch
-                .copy_to_vm(&vm_id, &script_path, &dest_script)
-                .map_err(|e| anyhow::anyhow!("stage '{}': scp script: {e}", stage.name))?;
-            let _ = self.orch.exec(
+            // Scp the stage action scripts + execute the effective
+            // idempotence contract. Legacy stages keep the historical
+            // `/tmp/.../script.sh` path so existing diagnostics and tests
+            // remain stable.
+            let stage_scripts = materialize_stage_action_scripts(
+                self.orch.as_ref(),
                 &vm_id,
-                &["chmod", "+x", dest_script.as_str()],
-                &ExecOptions::default(),
-            );
+                &recipe_root,
+                stage,
+                &tempdir,
+            )?;
 
             let user = stage
                 .user
@@ -657,10 +663,14 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
 
             let started = Instant::now();
-            let outcome = self
-                .orch
-                .exec(&vm_id, &[dest_script.as_str()], &exec_opts)
-                .map_err(|e| anyhow::anyhow!("stage '{}': exec: {e}", stage.name))?;
+            let outcome = run_stage_idempotence_contract(
+                self.orch.as_ref(),
+                &vm_id,
+                stage,
+                &stage_scripts,
+                &exec_opts,
+            )
+            .map_err(|e| anyhow::anyhow!("stage '{}': exec: {e}", stage.name))?;
             let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
             // Surface stage stdout/stderr — both on failure (always
@@ -722,7 +732,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                         .shutdown
                         .finalize_user
                         .clone()
-                        .or_else(|| recipe.stages.iter().rev().find_map(|s| s.user.clone()))
+                        .or_else(|| execution_stages.iter().rev().find_map(|s| s.user.clone()))
                         .unwrap_or_else(|| platform_default_user(&self.platform).to_string());
                     let env_map: std::collections::HashMap<&str, &str> =
                         std::collections::HashMap::new();
@@ -1186,6 +1196,123 @@ fn run_image_capture_hygiene<O: VmOrchestrator + ?Sized>(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct MaterializedStageScripts {
+    check: Option<String>,
+    repair: String,
+    verify: Option<String>,
+}
+
+fn materialize_stage_action_scripts<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    recipe_root: &Path,
+    stage: &Stage,
+    tempdir: &str,
+) -> anyhow::Result<MaterializedStageScripts> {
+    if !stage.has_explicit_idempotence() {
+        let dest_script = format!("{tempdir}/script.sh");
+        copy_stage_action_script(orch, vm_id, recipe_root, &stage.script, &dest_script)
+            .map_err(|e| anyhow::anyhow!("stage '{}': scp script: {e}", stage.name))?;
+        return Ok(MaterializedStageScripts {
+            check: None,
+            repair: dest_script,
+            verify: None,
+        });
+    }
+
+    let check = stage.check_script().map(|script| {
+        let dest = format!("{tempdir}/check.sh");
+        copy_stage_action_script(orch, vm_id, recipe_root, script, &dest)
+            .map(|()| dest)
+            .map_err(|e| anyhow::anyhow!("stage '{}': scp check script: {e}", stage.name))
+    });
+    let repair = {
+        let dest = format!("{tempdir}/repair.sh");
+        copy_stage_action_script(orch, vm_id, recipe_root, stage.repair_script(), &dest)
+            .map(|()| dest)
+            .map_err(|e| anyhow::anyhow!("stage '{}': scp repair script: {e}", stage.name))?
+    };
+    let verify = stage.verify_script().map(|script| {
+        let dest = format!("{tempdir}/verify.sh");
+        copy_stage_action_script(orch, vm_id, recipe_root, script, &dest)
+            .map(|()| dest)
+            .map_err(|e| anyhow::anyhow!("stage '{}': scp verify script: {e}", stage.name))
+    });
+
+    Ok(MaterializedStageScripts {
+        check: check.transpose()?,
+        repair,
+        verify: verify.transpose()?,
+    })
+}
+
+fn copy_stage_action_script<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    recipe_root: &Path,
+    script: &str,
+    dest_script: &str,
+) -> anyhow::Result<()> {
+    let script_path = recipe_root.join(script);
+    orch.copy_to_vm(vm_id, &script_path, dest_script)?;
+    let _ = orch.exec(
+        vm_id,
+        &["chmod", "+x", dest_script],
+        &ExecOptions::default(),
+    );
+    Ok(())
+}
+
+fn run_stage_idempotence_contract<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    stage: &Stage,
+    scripts: &MaterializedStageScripts,
+    exec_opts: &ExecOptions<'_>,
+) -> Result<ExecResult, VmError> {
+    if !stage.has_explicit_idempotence() {
+        return orch.exec(vm_id, &[scripts.repair.as_str()], exec_opts);
+    }
+
+    let mut combined = ExecResult {
+        exit_code: 0,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+
+    let mut needs_repair = true;
+    if let Some(check) = &scripts.check {
+        let check_result = orch.exec(vm_id, &[check.as_str()], exec_opts)?;
+        needs_repair = check_result.exit_code != 0;
+        append_exec_result(&mut combined, check_result);
+    }
+
+    if needs_repair {
+        let repair_result = orch.exec(vm_id, &[scripts.repair.as_str()], exec_opts)?;
+        let repair_exit = repair_result.exit_code;
+        append_exec_result(&mut combined, repair_result);
+        if repair_exit != 0 {
+            combined.exit_code = repair_exit;
+            return Ok(combined);
+        }
+    }
+
+    if let Some(verify) = &scripts.verify {
+        let verify_result = orch.exec(vm_id, &[verify.as_str()], exec_opts)?;
+        let verify_exit = verify_result.exit_code;
+        append_exec_result(&mut combined, verify_result);
+        combined.exit_code = verify_exit;
+    }
+
+    Ok(combined)
+}
+
+fn append_exec_result(combined: &mut ExecResult, result: ExecResult) {
+    combined.stdout.extend(result.stdout);
+    combined.stderr.extend(result.stderr);
+}
+
 fn vm_mount_mode_for_stage_share(
     stage_name: &str,
     share: &StageShare,
@@ -1219,6 +1346,19 @@ fn host_platform() -> &'static str {
     } else {
         "unknown"
     }
+}
+
+fn recipe_crosses_host_os(host_platform: &str, base_family: &str) -> bool {
+    let guest_platform = if base_family.starts_with("macos-") {
+        Some("macos")
+    } else if base_family.starts_with("linux-") {
+        Some("linux")
+    } else if base_family.starts_with("windows-") {
+        Some("windows")
+    } else {
+        None
+    };
+    guest_platform.is_some_and(|guest| guest != host_platform)
 }
 
 fn resolve_env_path(src: &str) -> Option<PathBuf> {
@@ -1676,6 +1816,211 @@ tags = ["latest"]
         assert!(
             delete_calls[0].args.iter().any(|arg| arg == "force=true"),
             "successful build VM cleanup should be forced because the image was already finalized: {delete_calls:?}"
+        );
+    }
+
+    #[test]
+    fn driver_executes_explicit_layer_stage_graph_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for script in [
+            "l3-check.sh",
+            "l3-repair.sh",
+            "l3-verify.sh",
+            "l4-check.sh",
+            "l4-repair.sh",
+            "l4-verify.sh",
+        ] {
+            write(&root.join("stages").join(script), "#!/bin/sh\nexit 0\n");
+        }
+
+        let recipe_toml = r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "project-image"
+script = "stages/l3-repair.sh"
+user = "agent"
+
+[layer3.stage.idempotence.check]
+script = "stages/l3-check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "stages/l3-repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "stages/l3-verify.sh"
+
+[[layer4.stage]]
+name = "starting-point"
+script = "stages/l4-repair.sh"
+user = "agent"
+
+[layer4.stage.idempotence.check]
+script = "stages/l4-check.sh"
+
+[layer4.stage.idempotence.repair]
+script = "stages/l4-repair.sh"
+
+[layer4.stage.idempotence.verify]
+script = "stages/l4-verify.sh"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(recipe_toml).unwrap();
+        let mock = Arc::new(MockOrchestrator::new());
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+
+        let outcome = driver
+            .build(
+                &recipe,
+                recipe_toml.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build");
+        assert_eq!(
+            outcome.stages.iter().map(|stage| stage.name.as_str()).collect::<Vec<_>>(),
+            vec!["project-image", "starting-point"]
+        );
+
+        let stage_execs = mock
+            .inner
+            .calls_for("exec")
+            .into_iter()
+            .filter_map(|call| call.args.get(1).cloned())
+            .filter(|arg| {
+                arg.ends_with("/check.sh")
+                    || arg.ends_with("/repair.sh")
+                    || arg.ends_with("/verify.sh")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stage_execs,
+            vec![
+                "/tmp/ah-vm-build-project-image/check.sh",
+                "/tmp/ah-vm-build-project-image/verify.sh",
+                "/tmp/ah-vm-build-starting-point/check.sh",
+                "/tmp/ah-vm-build-starting-point/verify.sh",
+            ],
+            "successful check should skip repair while preserving Layer-3 then Layer-4 order"
+        );
+    }
+
+    #[test]
+    fn idempotence_contract_repairs_after_failed_check_and_then_verifies() {
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "project-image"
+script = "stages/repair.sh"
+user = "agent"
+
+[layer3.stage.idempotence.check]
+script = "stages/check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "stages/repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "stages/verify.sh"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .expect("recipe parses");
+        let stage = recipe.layer3_stages().first().expect("stage").clone();
+
+        let mock = MockOrchestrator::new();
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("idempotence-test"),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create vm");
+        mock.start_vm(&vm_id).expect("start vm");
+        mock.inner.clear_calls();
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 1,
+            stdout: b"check\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: b"repair\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: b"verify\n".to_vec(),
+            stderr: Vec::new(),
+        });
+
+        let scripts = MaterializedStageScripts {
+            check: Some("/tmp/ah-vm-build-project-image/check.sh".to_string()),
+            repair: "/tmp/ah-vm-build-project-image/repair.sh".to_string(),
+            verify: Some("/tmp/ah-vm-build-project-image/verify.sh".to_string()),
+        };
+
+        let result = run_stage_idempotence_contract(
+            &mock,
+            &vm_id,
+            &stage,
+            &scripts,
+            &ExecOptions::default(),
+        )
+        .expect("run idempotence contract");
+
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap(),
+            "check\nrepair\nverify\n"
+        );
+        let stage_execs = mock
+            .inner
+            .calls_for("exec")
+            .into_iter()
+            .map(|call| call.args[1].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stage_execs,
+            vec![
+                "/tmp/ah-vm-build-project-image/check.sh",
+                "/tmp/ah-vm-build-project-image/repair.sh",
+                "/tmp/ah-vm-build-project-image/verify.sh",
+            ],
+            "failed check must run repair before verify"
         );
     }
 

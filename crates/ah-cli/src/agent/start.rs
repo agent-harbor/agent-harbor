@@ -1530,8 +1530,10 @@ impl AgentStartArgs {
             .with_context(|| format!("read recipe {}", recipe_path.display()))?;
         let recipe = ah_vm_recipe::Recipe::from_str(&text)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
-        let stage_build_root =
-            recipe.stages.iter().find_map(|stage| stage.env.0.get("AH_PROJECT_BUILD_ROOT"));
+        let stage_build_root = recipe
+            .execution_stages()
+            .into_iter()
+            .find_map(|stage| stage.env.0.get("AH_PROJECT_BUILD_ROOT"));
         let output_build_root = recipe.output.env.0.get("AH_PROJECT_BUILD_ROOT");
         Ok(stage_build_root
             .or(output_build_root)

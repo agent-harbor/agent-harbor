@@ -3197,7 +3197,7 @@
 
 ** M58: Shared Idempotent Recipe IR and Lowering
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -3207,38 +3207,77 @@
     portable across retries.
 
 *** Deliverables
-     - [ ] Define explicit Layer-3 and Layer-4 stage groups in the recipe schema
-     - [ ] Add an idempotence contract for each stage: check, repair/install, verify
-     - [ ] Lower portable stages to Dockerfile/BuildKit when supported
-     - [ ] Execute the same stage graph inside local VM builders
-     - [ ] Provide a cloud-build execution plan for temporary cloud VMs
-     - [ ] Reject recipes that depend on direct writable host-source mounts for cross-OS execution
-     - [ ] Update [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]]
+     - [X] Define explicit Layer-3 and Layer-4 stage groups in the recipe schema
+     - [X] Add an idempotence contract for each stage: check, repair/install, verify
+     - [X] Lower portable stages to Dockerfile/BuildKit when supported
+     - [X] Execute the same stage graph inside local VM builders
+     - [X] Provide a cloud-build execution plan for temporary cloud VMs
+     - [X] Reject recipes that depend on direct writable host-source mounts for cross-OS execution
+     - [X] Update [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]]
 
 *** Verification
      - test_name: test_recipe_ir_separates_layer3_and_layer4_stages
        description: Parser rejects ambiguous recipes and exposes separate project-image and starting-point stage graphs
        test_type: unit
        mocks: none
-       status: pending
+       status: completed
 
      - test_name: test_recipe_lowering_dockerfile_matches_vm_stage_order
        description: Dockerfile/BuildKit lowering preserves the same semantic stage order and env as VM execution
        test_type: unit
        mocks: none
-       status: pending
+       status: completed
 
      - test_name: test_recipe_rejects_nonportable_in_place_cross_os_mount
        description: Cross-OS VM/container recipes cannot use in-place writable host source mounts
        test_type: unit
        mocks: none
-       status: pending
+       status: completed
+
+*** Implementation Details
+     - Added a provider-neutral recipe IR in `ah-vm-recipe` with explicit
+       `layer3` and `layer4` groups. Legacy top-level `[[stage]]` entries
+       remain valid and are normalized as Layer 3.
+     - Added a testable idempotence contract: explicit Layer stages require
+       `check`, `repair`/`install`, and `verify`; VM execution and Dockerfile
+       lowering use the same check -> optional repair -> verify semantics.
+     - Local VM builders, cache-key computation, devcontainer Dockerfile
+       lowering, and CLI recipe helpers now consume `recipe.execution_stages()`
+       so Layer 3 runs before Layer 4 across providers.
+     - Added a structured temporary cloud VM execution plan in
+       `ah_vm_recipe::cloud`; it validates cross-OS portability before
+       returning a stage graph for future cloud adapters.
+     - Cross-OS portability validation rejects writable `[[stage.share]]`
+       host-source mounts while preserving read-only source carriers,
+       host-file inputs, and delta-style inputs.
+     - Verification evidence on 2026-06-30: `cargo fmt --all`,
+       `just fmt-rust-check`, `git diff --check`, `just lint-rust`, and
+       `just test-rust-package ah-vm-recipe` passed; the recipe crate run
+       executed 132/132 tests with no skips, including the parser, Dockerfile
+       lowering, cross-OS mount rejection, local VM stage-order, idempotence
+       repair/verify, and cloud-plan regression tests. Targeted CLI tests for
+       the touched `ah-cli` recipe paths also passed:
+       `derived_starting_point_stage_env_propagates_project_build_command`
+       and `vm_recipe_guest_workdir_uses_project_build_root_without_host_path`.
+       A full `just test-rust-package ah-cli` run was attempted and failed
+       broadly with 24 failed tests, 1 timeout, and 11 skips; the failures were
+       classified as unrelated daemon, browser/Electron, Nix packaging,
+       hot-upgrade documentation, remote sandbox, shared credentials, and
+       AgentFS/snapshot integration issues. The only failure in a touched file
+       was an existing orchestrator-selection assumption in
+       `agent::start::tests::test_create_vm_orchestrator_auto_prefers_lima_for_linux_guest_on_macos`:
+       it expected auto-selection to fail off macOS, but this host can create a
+       QEMU orchestrator. The M58 hunk in that file only changes recipe env
+       lookup to use `execution_stages()`.
 
 *** Key Source Files
      - crates/ah-vm-recipe/src/
      - specs/Public/Project-VM-Recipes.md
 
 *** Outstanding Tasks
+     - Future milestones consume the structured cloud execution plan to create
+       provider-specific cloud image builds; M58 intentionally stops at the
+       shared plan data type.
 
 ** M59: Unify Layer-3 Project Image Builders
     :PROPERTIES:

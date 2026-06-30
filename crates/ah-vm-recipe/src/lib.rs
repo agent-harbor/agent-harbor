@@ -21,12 +21,17 @@
 #![deny(missing_docs)]
 
 pub mod cache;
+pub mod cloud;
 pub mod docker;
 pub mod driver;
 pub mod expr;
 pub mod schema;
 
 pub use cache::{CacheInputs, CacheKey, ImageCache, compute_cache_key};
+pub use cloud::{
+    CloudBuildExecutionPlan, CloudBuildResources, PlannedRecipeStage, PlannedStageHostFile,
+    PlannedStageSecret, PlannedStageShare, RecipeLayer, plan_cloud_vm_build,
+};
 pub use docker::{DockerBuildOptions, DockerBuildOutcome, build_devcontainer_image};
 pub use driver::{
     BuildOptions, BuildOutcome, BuildVmCleanupWatchdogCommand, MockOrchestrator, RecipeDriver,
@@ -35,5 +40,6 @@ pub use driver::{
 pub use expr::{Context as ExprContext, Expr};
 pub use schema::{
     BaseKind, BaseRef, HostFileCacheKeyMode, Output, Recipe, RecipeError, RecipeMeta, Retention,
-    Shutdown, Stage, StageEnv, StageHostFile, StageSecret, StageShare,
+    Shutdown, Stage, StageAction, StageEnv, StageGroup, StageHostFile, StageIdempotence,
+    StageSecret, StageShare,
 };

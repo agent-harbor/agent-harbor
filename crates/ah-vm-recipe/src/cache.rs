@@ -80,7 +80,7 @@ pub struct CacheInputs<'a> {
 /// self-digest, arch, backend) so a change in any of those still
 /// invalidates every stage.
 ///
-/// `keys` is in the same order as `recipe.stages` AFTER `only_if`
+/// `keys` is in the same order as `recipe.execution_stages()` AFTER `only_if`
 /// filtering — stages that don't survive are absent. Callers (the
 /// driver) zip the returned `(stage_idx, key)` pairs with the recipe
 /// stages and look the key up in the per-stage cache to decide
@@ -123,7 +123,8 @@ pub fn compute_per_stage_cache_keys(
 
     let mut running = prefix()?;
     let mut keys: Vec<(usize, CacheKey)> = Vec::new();
-    for (idx, stage) in inputs.recipe.stages.iter().enumerate() {
+    let stages = inputs.recipe.execution_stages();
+    for (idx, stage) in stages.iter().enumerate() {
         if !stage_survives_only_if(stage, inputs.expr_context)? {
             continue;
         }
@@ -157,7 +158,7 @@ pub fn compute_cache_key(inputs: &CacheInputs<'_>) -> anyhow::Result<CacheKey> {
     hasher.update(b"\n");
 
     // (3) per-stage
-    for stage in &inputs.recipe.stages {
+    for stage in inputs.recipe.execution_stages() {
         if !stage_survives_only_if(stage, inputs.expr_context)? {
             continue;
         }
@@ -207,21 +208,27 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
     hasher.update(stage.user.as_deref().unwrap_or("").as_bytes());
     hasher.update(b"\n");
 
-    // stage script bytes
-    hasher.update(b"script:");
-    let script_path = recipe_root.join(&stage.script);
-    match fs::read(&script_path) {
-        Ok(bytes) => {
-            let blob = sha256_hex(&bytes);
-            hasher.update(blob.as_bytes());
-            hasher.update(b"\n");
-        }
-        Err(_) => {
-            // Missing scripts are hashed as a sentinel rather than failing —
-            // unit tests construct recipes whose scripts don't exist on disk,
-            // and the driver itself surfaces a clearer error before getting
-            // this far.
-            hasher.update(b"<missing>\n");
+    // stage script bytes. Legacy stages hash only `stage.script`. Stages with
+    // an explicit idempotence contract hash each action script in execution
+    // order, so check/repair/verify edits invalidate the right layer.
+    hasher.update(b"scripts:\n");
+    for script in stage.idempotence_script_paths() {
+        hasher.update(script.as_bytes());
+        hasher.update(b"=");
+        let script_path = recipe_root.join(script);
+        match fs::read(&script_path) {
+            Ok(bytes) => {
+                let blob = sha256_hex(&bytes);
+                hasher.update(blob.as_bytes());
+                hasher.update(b"\n");
+            }
+            Err(_) => {
+                // Missing scripts are hashed as a sentinel rather than failing —
+                // unit tests construct recipes whose scripts don't exist on disk,
+                // and the driver itself surfaces a clearer error before getting
+                // this far.
+                hasher.update(b"<missing>\n");
+            }
         }
     }
 

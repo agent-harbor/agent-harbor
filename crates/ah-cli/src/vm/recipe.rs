@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use ah_vm::VmOrchestrator;
 use ah_vm_recipe::{
     BaseKind, BuildOptions, BuildVmCleanupWatchdogCommand, HostFileCacheKeyMode, Recipe,
-    RecipeDriver, Retention, Stage, StageEnv, StageHostFile,
+    RecipeDriver, Retention, Stage, StageEnv, StageGroup, StageHostFile, StageIdempotence,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -1608,6 +1608,8 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     }
     sp_recipe.output.tags = vec![tag_suffix.clone()];
     sp_recipe.output.produce_running_variant = false;
+    sp_recipe.layer3 = StageGroup::default();
+    sp_recipe.layer4 = StageGroup::default();
     sp_recipe.stages = vec![derived_starting_point_stage_with_host_files(
         &recipe,
         mode,
@@ -2322,6 +2324,7 @@ fn derived_starting_point_stage_with_host_files(
         name: "agent-harbor-starting-point".to_string(),
         script: AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT.to_string(),
         user: Some("agent".to_string()),
+        idempotence: StageIdempotence::default(),
         only_if: None,
         timeout_secs: 3600,
         cache_key_inputs: vec![
@@ -2338,7 +2341,11 @@ fn derived_starting_point_stage_with_host_files(
 }
 
 fn recipe_stage_env_value(recipe: &Recipe, key: &str) -> Option<String> {
-    recipe.stages.iter().find_map(|stage| stage.env.0.get(key)).cloned()
+    recipe
+        .execution_stages()
+        .into_iter()
+        .find_map(|stage| stage.env.0.get(key))
+        .cloned()
 }
 
 fn derived_starting_point_stage_env(

@@ -1,7 +1,7 @@
 ---
-title: Project VM Recipes — Layer-3 build pipeline driven by `ah vm build`
-status: Draft, Needs-Implementation
-last_updated: 2026-06-29
+title: Project VM Recipes — shared Layer-3 / Layer-4 recipe pipeline
+status: Draft, M58 Implemented
+last_updated: 2026-06-30
 ---
 
 <!--
@@ -19,6 +19,12 @@ Revision 3 (2026-06-29) — clarified runtime devshell selection:
   * Review-capable project images SHOULD persist a runtime shell selector
     that can run the complete project test suite, because review agents are
     expected to create automated regression tests for confirmed issues.
+
+Revision 4 (2026-06-30) — M58 shared idempotent recipe IR:
+  * Added explicit `[[layer3.stage]]` and `[[layer4.stage]]` groups.
+  * Added the per-stage `check` / `repair` / `verify` idempotence contract.
+  * Documented the shared VM, Dockerfile/BuildKit, and temporary cloud VM
+    execution graph, plus the cross-OS writable host-source mount rejection.
 -->
 
 ## Summary
@@ -29,7 +35,9 @@ the SPIFFE / enrollment stack, the agentic toolchain, and the FSKit
 extension on macOS. Everything project-specific — language runtimes,
 Nix devshell warm caches, deployed plugins, pre-built test binaries —
 belongs to **Layer 3**, the _project image_ (e.g. `ah-macos-agent-harbor`,
-`ah-linux-blocksense`, `ah-macos-codetracer`).
+`ah-linux-blocksense`, `ah-macos-codetracer`). Branch/session-specific source
+materialization belongs to **Layer 4**, the _starting-point image_, layered on
+top of the Layer-3 project image.
 
 Today the project-layer build for agent-harbor itself is a hand-rolled
 shell pipeline (`scripts/dev-vm/{prepare,stage1-toolchain,stage2-project,
@@ -41,7 +49,8 @@ build`, `ah vm list`, `ah vm gc`, `ah vm promote`, `ah vm inspect`,
 `ah vm push`) so that:
 
 - Any project drops a `vm-recipe.toml` into its repo and AH knows how
-  to build, cache, refresh, and publish a Layer-3 image for it.
+  to build, cache, refresh, and publish a Layer-3 image for it, with
+  optional recipe-driven Layer-4 starting-point stages layered above it.
 - The recipe is **executed by AH itself** against any of the
   supported VM backends (Tart on macOS, Lima on macOS/Linux, QEMU on
   Linux, KubeVirt on Kubernetes) using the same orchestrator code path
@@ -53,7 +62,9 @@ build`, `ah vm list`, `ah vm gc`, `ah vm promote`, `ah vm inspect`,
 For the layered model and the rationale behind splitting builds into
 four cadences see
 [ah-vm-image-templates/docs/layered-image-architecture.md](https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md).
-This spec covers Layer 3 only.
+This spec covers the recipe IR for Layer 3 and recipe-driven Layer 4 stage
+groups. Artifact selection, warming cadence, and launch integration for Layer
+4 remain owned by [Session-Starting-Points.md](Session-Starting-Points.md).
 
 ## Goals
 
@@ -67,9 +78,9 @@ This spec covers Layer 3 only.
   `ah vm build` on the developer's laptop, from `ah onboard`, or from
   the auto-build-on-launch path described in §8.
 - **Reproducible artifact names and cache keys.** Two builds of the
-  same recipe + same base image + same stage scripts + same captured
-  inputs produce the same image tag and the same content-addressed
-  cache key. Re-runs hit the cache instead of rebuilding.
+  same recipe + same base image + same effective stage action scripts +
+  same captured inputs produce the same image tag and the same
+  content-addressed cache key. Re-runs hit the cache instead of rebuilding.
 - **Same shape for AH's own image and external projects.**
   agent-harbor's recipe is no more privileged than codetracer's or
   blocksense's; the dogfood loop and the third-party experience are
@@ -94,10 +105,10 @@ onboard` can offer "build a VM for this project now" as a single-
   AH release by the Packer pipeline shipped in
   `ah-vm-image-templates`; recipes consume it as input via the
   `[base]` block.
-- **Per-commit Starting-Point materialization (Layer 4).** That is a
-  separate, hotter cadence covered by
-  [Session-Starting-Points.md](Session-Starting-Points.md) — Layer 4
-  builds on top of a Layer-3 image but is not part of the recipe.
+- **Layer-4 artifact policy.** Recipes may declare Layer-4 stages, but
+  deciding which branch/ref to materialize, when to warm it, how long to retain
+  it, and how to launch tasks from it is covered by
+  [Session-Starting-Points.md](Session-Starting-Points.md).
 - **Cross-cloud image distribution.** Publishing a Layer-3 image to a
   cloud registry is a thin wrapper around the
   [Cloud-VM-Base-Images.md §5](Cloud-VM-Base-Images.md#5-the-build_image-op-contract)
@@ -107,11 +118,12 @@ onboard` can offer "build a VM for this project now" as a single-
 ## Recipe file format
 
 A project recipe lives at `<repo-root>/.ah/vm-recipe.toml`. The file
-declares everything the build driver needs in four blocks: `[recipe]`
-identification, `[base]` parent-image reference, `[[stage]]` ordered
-build steps, `[output]` tagging and retention, `[shutdown]` finalize
-behaviour. A complete schema follows; a full worked example for the
-agent-harbor repo appears at the end of the section.
+declares everything the build driver needs in these blocks: `[recipe]`
+identification, `[base]` parent-image reference, either legacy `[[stage]]`
+entries or explicit `[[layer3.stage]]` / `[[layer4.stage]]` groups, `[output]`
+tagging and retention, and `[shutdown]` finalize behaviour. A complete schema
+follows; a full worked example for the agent-harbor repo appears at the end of
+the section.
 
 ### `[recipe]` — identification
 
@@ -243,12 +255,18 @@ disk_gb = 160
 min_ah_version = "1.6.0"
 ```
 
-### `[[stage]]` — ordered build steps
+### Stage groups and legacy `[[stage]]` entries
 
-A recipe contains one or more `[[stage]]` entries, executed in source
-order. Each stage runs in a _new_ SSH session against the in-build VM
-so that PATH or env changes made by one stage don't silently leak into
-the next.
+A recipe contains one or more stages. New recipes SHOULD use explicit
+`[[layer3.stage]]` and `[[layer4.stage]]` groups so the project-image graph and
+the starting-point graph are visible in the IR. Existing recipes that declare
+top-level `[[stage]]` entries remain valid for backward compatibility; those
+legacy stages are interpreted as Layer 3 and cannot be mixed with explicit
+Layer groups.
+
+The execution graph is always Layer 3 in source order, followed by Layer 4 in
+source order. Each stage runs in a _new_ SSH session against the in-build VM so
+that PATH or env changes made by one stage don't silently leak into the next.
 
 ```toml
 [[stage]]
@@ -407,12 +425,57 @@ mode = "ro"       # ro | rw
 
 ```
 
-A recipe MAY declare any number of stages. Stages run **serially** by
-default (the driver provides no parallel-stage primitive at this
-release; ordering is the recipe author's responsibility). Each stage
-sees the cumulative side effects of every prior stage that ran on this
-VM clone, because each stage runs against the same boot of the same
-VM that the prior stages mutated.
+The explicit form uses the same stage fields, plus a required idempotence
+contract:
+
+```toml
+[[layer3.stage]]
+name = "project-image"
+script = "stages/layer3-repair.sh" # legacy anchor; repair is authoritative below
+
+[layer3.stage.idempotence.check]
+script = "stages/layer3-check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "stages/layer3-repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "stages/layer3-verify.sh"
+
+[[layer4.stage]]
+name = "branch-starting-point"
+script = "stages/layer4-repair.sh"
+
+[layer4.stage.idempotence.check]
+script = "stages/layer4-check.sh"
+
+[layer4.stage.idempotence.repair]
+script = "stages/layer4-repair.sh"
+
+[layer4.stage.idempotence.verify]
+script = "stages/layer4-verify.sh"
+```
+
+For explicit Layer-3 and Layer-4 groups, every stage MUST declare
+`check`, `repair` (or the TOML alias `install`), and `verify` actions under
+`[stage.idempotence]`. Lowering implementations execute the contract as:
+
+1. Run `check`.
+2. If `check` exits non-zero, run `repair`.
+3. Run `verify`.
+
+This makes retries portable: a stage can prove that its post-condition is
+already satisfied, repair drift, and verify the result without depending on
+which provider or attempt ran before it. Legacy stages that omit
+`[stage.idempotence]` still run `stage.script` once and rely on the script's
+exit status; they are preserved for existing recipes but are not considered the
+preferred cross-provider IR.
+
+A recipe MAY declare any number of stages. Stages run **serially** by default
+(the driver provides no parallel-stage primitive at this release; ordering is
+the recipe author's responsibility). Each stage sees the cumulative side
+effects of every prior stage that ran on this VM clone, because each stage runs
+against the same boot of the same VM that the prior stages mutated.
 
 ### Project components vs substrate wrappers
 
@@ -472,6 +535,11 @@ MUST be opt-in and MUST NOT be the default for devcontainers. In
 particular, AH devcontainer recipes must avoid writing Linux build
 artifacts into macOS or Windows host filesystems; use a guest-local
 `AH_PROJECT_BUILD_ROOT` instead.
+
+For cross-OS execution, the recipe validator rejects writable host-source
+shares (`[[stage.share]].mode = "rw"`). Read-only source carriers, copied
+host-file inputs, and serialized workspace deltas remain allowed because they
+do not depend on direct write-through semantics into the host checkout.
 
 ### Secret + host-file hygiene
 
@@ -721,7 +789,8 @@ executes a build as a strict sequence:
 1. **Parse + validate recipe.** Schema errors abort with line/column
    pointing into the TOML.
 2. **Compute cache key.** sha256 over: base image digest, recipe
-   TOML content, every stage script's file contents, every
+   TOML content, every effective stage action script's file contents
+   (`check`, `repair`, `verify`, or legacy `script`), every
    `cache_key_inputs` glob expansion (sorted), AH binary version,
    host architecture. The result is the driver's primary cache key.
 3. **Cache lookup.** If a local image already exists with this cache
@@ -737,14 +806,17 @@ executes a build as a strict sequence:
 6. **Wait for SSH.** Identical to `scripts/dev-vm/lib/vm-exec.sh`'s
    `wait_for_ssh`; the driver provides a single SSH key it generated
    for this build and tears it down at finalization.
-7. **Run stages serially.** Each stage:
+7. **Run the shared stage graph serially.** The normalized graph is
+   legacy Layer-3 `[[stage]]` entries or explicit `[[layer3.stage]]`
+   entries, followed by explicit `[[layer4.stage]]` entries. Each stage:
    1. Evaluates `only_if` against the resolved context (platform,
       family, arch, backend). If the expression is false the stage
       is SKIPPED — no SSH session opens, no cache_key_inputs are
       hashed, and the stage contributes nothing to the cache key.
       The driver logs `stage <name>: skipped (only_if=false)`.
    2. Opens a fresh SSH session as the user named by `user` (default
-      per the platform-aware rule in §_`[[stage]]`_).
+      per the platform-aware rule in §"Stage groups and legacy `[[stage]]`
+      entries").
    3. Resolves every `[[stage.secret]]` on the host (reads the env
       var or file blob; aborts the build with a descriptive error
       if a required source is missing).
@@ -755,15 +827,18 @@ executes a build as a strict sequence:
    5. Exports driver-managed env (`AH_VM_BUILD_VM=<name>`,
       `AH_VM_BUILD_IP=<addr>`, the user-declared `[stage.env]`,
       the resolved `[[stage.secret]]` values keyed by `expose_as`).
-   6. `scp`s the `script` file into the per-stage tempdir as
-      `/tmp/ah-vm-build-<stage>/script.sh`, marks it executable,
-      runs it.
-   7. Streams stdout/stderr to the driver's progress log with the
+   6. Materializes the effective action scripts into the per-stage tempdir.
+      Legacy stages get `/tmp/ah-vm-build-<stage>/script.sh`; explicit
+      idempotent stages get `check.sh`, `repair.sh`, and `verify.sh`.
+   7. Runs the effective stage action. Legacy stages execute `script.sh` once.
+      Explicit idempotent stages execute `check`; run `repair` only when
+      `check` exits non-zero; then execute `verify`.
+   8. Streams stdout/stderr to the driver's progress log with the
       stage name as a prefix.
-   8. On completion (success or failure) deletes the per-stage
+   9. On completion (success or failure) deletes the per-stage
       tempdir, unsets the resolved secrets from the next stage's
       env carrier.
-   9. Aborts on non-zero exit (see failure handling below).
+   10. Aborts on non-zero exit (see failure handling below).
 8. **Run `[shutdown].finalize_script`** if present, then issue a
    graceful shutdown (ACPI on Linux, `shutdown -h now` over SSH on
    macOS) with a `graceful_timeout_secs` budget; force-kill on
@@ -784,6 +859,34 @@ executes a build as a strict sequence:
     `ah agent start --sandbox vm --project-image …-running` skip the
     ~30-second cold boot for interactive sessions. The variant is
     opt-in via `[output].produce_running_variant = true`.
+
+### Dockerfile / BuildKit lowering
+
+For `base.kind = "devcontainer"` recipes without a sibling hand-authored
+Dockerfile, the devcontainer path lowers the same normalized stage graph into a
+generated Dockerfile. Legacy stages render as one copied script plus one `RUN`
+step, preserving existing devcontainer behavior. Explicit idempotent stages
+render all three action scripts and a `RUN sh -eu -c 'if ! check; then repair;
+fi; verify'` command with the same stage environment that VM execution would
+provide. The generated order is always Layer 3 first, then Layer 4.
+
+Only portable stage metadata is represented in Dockerfile/BuildKit lowering.
+Stages that require runtime-only inputs such as host shares or secrets remain on
+the existing Docker/container execution path rather than being silently
+flattened into a static image build.
+
+### Temporary cloud VM execution plan
+
+The recipe crate also exposes a provider-neutral cloud build plan. The plan is
+not a provider-specific image builder yet; it records the parent image, family,
+Linux flavor, requested worker resources, output tags, and the ordered
+Layer-3/Layer-4 stage graph with each stage's idempotence action scripts, user,
+`only_if`, timeout, env, secret references, host-file carriers, and shares.
+Cloud adapters consume this structured plan to create a temporary VM, execute
+the same check/repair/verify graph inside it, snapshot the resulting image, and
+tear the worker down. Plan construction runs cross-OS portability validation up
+front, so writable host-source mounts are rejected before any temporary cloud
+resource is created.
 
 ### Failure handling
 
@@ -1012,7 +1115,7 @@ inline.
 
 Backend-specific caveats the recipe author must keep in mind:
 
-- **Lima** can run a recipe whose `[[stage]]` blocks only declare
+- **Lima** can run a recipe whose stage graph only declares
   mounts known at recipe-resolution time. If two stages need
   DIFFERENT host shares, the driver declares the UNION of all
   `[[stage.share]]` entries up front in `lima.yaml` and lets each
