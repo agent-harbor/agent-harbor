@@ -25,10 +25,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ah_domain_types::starting_point::{
+    StartingPointArchitecture, StartingPointArtifactKind, StartingPointExecutionEnvironment,
+    StartingPointExecutionEnvironmentKind,
+};
+use ah_local_db::{
+    Database, RecordLayer3ProjectImageArtifactParams, StartingPointStore, TenantContext,
+};
 use ah_vm::VmOrchestrator;
 use ah_vm_recipe::{
-    BaseKind, BuildOptions, BuildVmCleanupWatchdogCommand, HostFileCacheKeyMode, Recipe,
-    RecipeDriver, Retention, Stage, StageEnv, StageGroup, StageHostFile, StageIdempotence,
+    BaseKind, BuildOptions, BuildOutcome, BuildTarget, BuildVmCleanupWatchdogCommand,
+    HostFileCacheKeyMode, Recipe, RecipeDriver, Retention, Stage, StageEnv, StageGroup,
+    StageHostFile, StageIdempotence,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -422,11 +430,32 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         tag_override: args.tag.clone(),
         verbose: false,
         cleanup_watchdog,
+        target: BuildTarget::Layer3ProjectImage,
     };
 
     let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
 
-    let outcome = driver.build(&recipe, &recipe_bytes, recipe_root, opts, &ah_digest)?;
+    let build_started = Instant::now();
+    let outcome = driver.build(
+        &recipe,
+        &recipe_bytes,
+        recipe_root.clone(),
+        opts,
+        &ah_digest,
+    )?;
+    let build_duration = build_started.elapsed();
+    if let Err(error) = record_layer3_project_image_artifact_from_build(
+        &recipe,
+        &recipe_root,
+        &outcome,
+        build_duration,
+    ) {
+        tracing::warn!(
+            image = %outcome.image_name,
+            error = %error,
+            "failed to record Layer-3 project image artifact"
+        );
+    }
 
     if json {
         let stages: Vec<_> = outcome
@@ -445,6 +474,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
             "image": outcome.image_name,
             "cache_key": outcome.cache_key,
             "cache_hit": outcome.cache_hit,
+            "image_size": image_size_json(&outcome),
             "status": if outcome.cache_hit { "cache-hit" } else { "built" },
             "stages": stages,
         }))? + "\n");
@@ -456,11 +486,17 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
             "cache hit: image {} (key {})\n",
             outcome.image_name, outcome.cache_key
         ));
+        if let Some(size_line) = image_size_line(&outcome) {
+            out.push_str(&format!("  image size: {size_line}\n"));
+        }
     } else {
         out.push_str(&format!(
             "built image: {} (key {})\n",
             outcome.image_name, outcome.cache_key
         ));
+        if let Some(size_line) = image_size_line(&outcome) {
+            out.push_str(&format!("  image size: {size_line}\n"));
+        }
         for stage in &outcome.stages {
             if stage.skipped {
                 out.push_str(&format!(
@@ -476,6 +512,170 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         }
     }
     Ok(out)
+}
+
+fn image_size_json(outcome: &BuildOutcome) -> serde_json::Value {
+    match outcome.image_size {
+        Some(size) => serde_json::json!({
+            "actual_bytes": size.actual_bytes,
+            "logical_bytes": size.logical_bytes,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn image_size_line(outcome: &BuildOutcome) -> Option<String> {
+    let size = outcome.image_size?;
+    match (size.actual_bytes, size.logical_bytes) {
+        (Some(actual), Some(logical)) => Some(format!(
+            "actual={} logical={}",
+            human_bytes(actual),
+            human_bytes(logical)
+        )),
+        (Some(actual), None) => Some(format!("actual={}", human_bytes(actual))),
+        (None, Some(logical)) => Some(format!("logical={}", human_bytes(logical))),
+        (None, None) => None,
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn record_layer3_project_image_artifact_from_build(
+    recipe: &Recipe,
+    recipe_root: &Path,
+    outcome: &BuildOutcome,
+    build_duration: Duration,
+) -> Result<()> {
+    if !layer3_artifact_recording_enabled() {
+        return Ok(());
+    }
+
+    let size_bytes = outcome
+        .image_size
+        .and_then(|size| size.logical_bytes.or(size.actual_bytes))
+        .unwrap_or(0);
+    let artifact_kind = match recipe.base.kind {
+        BaseKind::Devcontainer => StartingPointArtifactKind::OciImage,
+        BaseKind::Vm => StartingPointArtifactKind::LocalVmImage,
+    };
+    let provider = match recipe.base.kind {
+        BaseKind::Devcontainer => "oci".to_string(),
+        BaseKind::Vm => outcome.backend.clone(),
+    };
+    let environment_kind = match recipe.base.kind {
+        BaseKind::Devcontainer => StartingPointExecutionEnvironmentKind::Devcontainer,
+        BaseKind::Vm => StartingPointExecutionEnvironmentKind::LocalVm,
+    };
+    let resolved_source_commit =
+        resolve_git_commit(recipe_root, "HEAD").unwrap_or_else(|| "unknown".to_string());
+    let source_ref = resolve_git_source_ref(recipe_root);
+    let repo_url = git_stdout(recipe_root, &["config", "--get", "remote.origin.url"])
+        .unwrap_or_else(|| recipe_root.display().to_string());
+    let params = RecordLayer3ProjectImageArtifactParams {
+        repo_url,
+        resolved_source_commit,
+        source_ref,
+        recipe_cache_key: outcome.cache_key.clone(),
+        recipe_name: recipe.recipe.name.clone(),
+        parent_base_image: outcome.base_image.clone(),
+        parent_base_image_digest: outcome.base_image_digest.clone(),
+        artifact_kind,
+        provider,
+        provider_reference: outcome.image_name.clone(),
+        execution_environment: StartingPointExecutionEnvironment {
+            kind: environment_kind,
+            name: outcome.backend.clone(),
+        },
+        architecture: StartingPointArchitecture {
+            os: os_from_recipe_family(&recipe.base.family).to_string(),
+            arch: outcome.arch.clone(),
+            variant: None,
+        },
+        size_bytes,
+        actual_size_bytes: outcome.image_size.and_then(|size| size.actual_bytes),
+        logical_size_bytes: outcome.image_size.and_then(|size| size.logical_bytes),
+        build_duration,
+        created_at: chrono::Utc::now(),
+    };
+
+    record_layer3_project_image_artifact_blocking(params)
+}
+
+fn layer3_artifact_recording_enabled() -> bool {
+    if std::env::var("AH_LAYER3_ARTIFACT_RECORDING")
+        .map(|value| matches!(value.as_str(), "0" | "false" | "off"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+
+    #[cfg(test)]
+    {
+        std::env::var_os("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING").is_some()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+fn record_layer3_project_image_artifact_blocking(
+    params: RecordLayer3ProjectImageArtifactParams,
+) -> Result<()> {
+    let handle = std::thread::Builder::new()
+        .name("ah-layer3-artifact-recorder".to_string())
+        .spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build Layer-3 artifact recorder runtime")?;
+            runtime.block_on(async move {
+                let db = Database::open_default().await.context("open local state database")?;
+                let tenant = TenantContext::default();
+                let store = StartingPointStore::new(db.pool(), &tenant);
+                store
+                    .record_layer3_project_image_artifact(&params)
+                    .await
+                    .context("record Layer-3 project image artifact")?;
+                Ok(())
+            })
+        })
+        .context("spawn Layer-3 artifact recorder thread")?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Layer-3 artifact recorder thread panicked"))?
+}
+
+fn resolve_git_source_ref(workdir: &Path) -> Option<String> {
+    git_stdout(workdir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .map(|branch| format!("refs/heads/{branch}"))
+        .or_else(|| git_stdout(workdir, &["rev-parse", "--symbolic-full-name", "HEAD"]))
+        .filter(|value| value != "HEAD")
+}
+
+fn os_from_recipe_family(family: &str) -> &'static str {
+    if family.starts_with("linux-") {
+        "linux"
+    } else if family.starts_with("macos-") {
+        "macos"
+    } else if family.starts_with("windows-") {
+        "windows"
+    } else {
+        std::env::consts::OS
+    }
 }
 
 fn vm_recipe_cleanup_watchdog_command(
@@ -1635,6 +1835,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             tag_override: Some(tag_suffix.clone()),
             verbose: false,
             cleanup_watchdog,
+            target: BuildTarget::FullGraph,
         },
         &ah_digest,
     )?;
@@ -2466,6 +2667,12 @@ tags = ["latest"]
     }
 
     impl EnvVarGuard {
+        fn set_str(key: &'static str, value: &str) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+
         fn set_path(key: &'static str, value: &Path) -> Self {
             let old = std::env::var_os(key);
             std::env::set_var(key, value);
@@ -2569,8 +2776,84 @@ tags = ["latest"]
         assert_eq!(parsed["cache_hit"], false);
         assert!(parsed["image"].as_str().unwrap().contains("demo"));
         assert!(parsed["cache_key"].as_str().unwrap().len() >= 32);
+        assert_eq!(parsed["image_size"]["actual_bytes"], 4096);
+        assert_eq!(parsed["image_size"]["logical_bytes"], 8192);
         assert_eq!(parsed["stages"][0]["name"], "first");
         assert_eq!(parsed["stages"][0]["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_build_records_layer3_artifact_in_starting_point_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let log_path =
+            root.join("run_vm_build_records_layer3_artifact_in_starting_point_store.log");
+        write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
+        write_file(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        write_file(
+            &log_path,
+            &format!("ah_home={}\n", ah_home.path().display()),
+        );
+
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _recording = EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let args = VmBuildArgs {
+            recipe: Some(root.join(".ah").join("vm-recipe.toml")),
+            backend: None,
+            tag: None,
+            cache_from: None,
+            from_stage: None,
+            no_cache: true,
+            rebuild: false,
+            keep_on_failure: false,
+            auto: true,
+        };
+        let out = run_vm_build(mock, &args, Some(root), false).expect("build");
+        assert!(
+            out.contains("built image:"),
+            "got: {out}; log={}",
+            log_path.display()
+        );
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let records = store
+            .find_by_commit(
+                &root.display().to_string(),
+                "unknown",
+                &ah_local_db::StartingPointFilter {
+                    kind: Some("clean-build".to_string()),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .expect("find recorded Layer-3 artifact");
+
+        assert_eq!(records.len(), 1, "log={}", log_path.display());
+        let record = &records[0];
+        assert_eq!(record.artifact_kind.as_deref(), Some("local-vm-image"));
+        assert!(
+            record.recipe_cache_key.as_deref().is_some_and(|key| key.len() >= 32),
+            "recorded artifact must carry the recipe cache key; log={}",
+            log_path.display()
+        );
+        assert_eq!(record.artifact_size_bytes, Some(8192));
+        let artifact_json: serde_json::Value =
+            serde_json::from_str(record.artifact_json.as_deref().expect("artifact JSON"))
+                .expect("artifact JSON parses");
+        let expected_recipe = Recipe::from_str(SIMPLE_RECIPE).expect("recipe fixture parses");
+        assert_eq!(artifact_json["actual_size_bytes"], 4096);
+        assert_eq!(artifact_json["logical_size_bytes"], 8192);
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image"],
+            expected_recipe.base.image.as_str()
+        );
     }
 
     #[test]

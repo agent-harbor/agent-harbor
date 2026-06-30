@@ -18,13 +18,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_vm::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmMount,
-    VmMountMode, VmOrchestrator,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
+    VmMount, VmMountMode, VmOrchestrator,
 };
 use anyhow::Context as _;
 
 use crate::cache::{
-    CacheInputs, CacheKey, ImageCache, compute_cache_key, compute_per_stage_cache_keys,
+    CacheInputs, CacheKey, CacheStageScope, ImageCache, compute_cache_key_for_scope,
+    compute_per_stage_cache_keys_for_scope,
 };
 use crate::docker::{
     DockerBuildOptions, build_devcontainer_image, materialize_stage_share_context,
@@ -58,6 +59,22 @@ pub struct BuildOptions {
     /// exists. The VM id is inserted between `args_before_vm_id` and
     /// `args_after_vm_id`.
     pub cleanup_watchdog: Option<BuildVmCleanupWatchdogCommand>,
+
+    /// Which part of the recipe IR this build materializes.
+    pub target: BuildTarget,
+}
+
+/// Recipe IR target materialized by a build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuildTarget {
+    /// Materialize only Layer 3 project-image stages. Legacy `[[stage]]`
+    /// recipes are treated as Layer 3 by the schema.
+    #[default]
+    Layer3ProjectImage,
+
+    /// Materialize the full stage graph. This remains available for tests and
+    /// transitional callers that already derive a one-stage Layer-4 recipe.
+    FullGraph,
 }
 
 /// Command template for a build-VM crash cleanup watchdog.
@@ -139,6 +156,16 @@ pub struct BuildOutcome {
     pub image_name: String,
     /// The recipe's cache key.
     pub cache_key: CacheKey,
+    /// Backend identifier that produced or supplied the image.
+    pub backend: String,
+    /// Host CPU architecture used by the cache key.
+    pub arch: String,
+    /// Parent base image reference.
+    pub base_image: String,
+    /// Parent base image digest or alias fallback used by the cache key.
+    pub base_image_digest: String,
+    /// Provider-reported image size metadata, when available.
+    pub image_size: Option<VmImageSize>,
     /// `true` when the cache contained an image for this key.
     pub cache_hit: bool,
     /// Per-stage outcomes.
@@ -163,6 +190,8 @@ struct BuildReport {
     arch: String,
     base_image: String,
     base_image_digest: String,
+    image_actual_size_bytes: Option<u64>,
+    image_logical_size_bytes: Option<u64>,
     failure: Option<String>,
     stages: Vec<StageReport>,
 }
@@ -276,12 +305,13 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             backend: &self.backend_id,
             expr_context: &expr_context,
         };
-        let cache_key = compute_cache_key(&cache_inputs)?;
+        let cache_scope = cache_scope_for_build_target(opts.target);
+        let cache_key = compute_cache_key_for_scope(&cache_inputs, cache_scope)?;
         // SC22 C1e: per-stage cache key chain. Cheap (sha256 of the
         // recipe metadata + cumulative per-stage hash); always
         // computed so it can flow through `BuildOutcome` even on
         // cache-hit fast paths.
-        let stage_cache_keys = compute_per_stage_cache_keys(&cache_inputs)?;
+        let stage_cache_keys = compute_per_stage_cache_keys_for_scope(&cache_inputs, cache_scope)?;
 
         let cache_key_lock = if !opts.no_cache && opts.from_stage.is_none() {
             self.cache.as_ref().map(|cache| cache.lock_key(&cache_key)).transpose()?
@@ -300,6 +330,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         if !opts.no_cache && opts.from_stage.is_none() {
             if let Some(cache) = &self.cache {
                 if let Some(image_name) = cache.get(&cache_key)? {
+                    let image_size = self.image_size_for(&image_name);
                     self.write_cache_hit_report(
                         &cache_key,
                         &BuildReport {
@@ -312,6 +343,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                             arch: self.arch.clone(),
                             base_image: recipe.base.image.clone(),
                             base_image_digest: base_digest.clone(),
+                            image_actual_size_bytes: image_size.and_then(|size| size.actual_bytes),
+                            image_logical_size_bytes: image_size
+                                .and_then(|size| size.logical_bytes),
                             failure: None,
                             stages: Vec::new(),
                         },
@@ -319,6 +353,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     return Ok(BuildOutcome {
                         image_name,
                         cache_key,
+                        backend: self.backend_id.clone(),
+                        arch: self.arch.clone(),
+                        base_image: recipe.base.image.clone(),
+                        base_image_digest: base_digest,
+                        image_size,
                         cache_hit: true,
                         stages: Vec::new(),
                         stage_cache_keys,
@@ -341,6 +380,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 &opts,
                 cache_key,
                 stage_cache_keys,
+                base_digest,
             );
         }
 
@@ -380,7 +420,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let mut mounts: Vec<OwnedMount> = Vec::new();
         let mut seen_shares: std::collections::BTreeMap<String, (String, VmMountMode)> =
             std::collections::BTreeMap::new();
-        let execution_stages = recipe.execution_stages();
+        let execution_stages = selected_stages_for_build_target(recipe, opts.target);
         for stage in &execution_stages {
             for share in &stage.shares {
                 let mode = vm_mount_mode_for_stage_share(&stage.name, share)?;
@@ -780,6 +820,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     arch: self.arch.clone(),
                     base_image: recipe.base.image.clone(),
                     base_image_digest: base_digest.clone(),
+                    image_actual_size_bytes: None,
+                    image_logical_size_bytes: None,
                     failure: Some(failure.clone()),
                     stages: stage_reports.clone(),
                 },
@@ -807,6 +849,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     arch: self.arch.clone(),
                     base_image: recipe.base.image.clone(),
                     base_image_digest: base_digest.clone(),
+                    image_actual_size_bytes: None,
+                    image_logical_size_bytes: None,
                     failure: Some(
                         "build failed: see stage outcomes (last stage exit code != 0)".to_string(),
                     ),
@@ -847,6 +891,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             let _ = cache.put(&cache_key, &image_name);
         }
 
+        let image_size = self.image_size_for(&image_name);
         self.write_build_report(
             &cache_key,
             &BuildReport {
@@ -858,7 +903,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 backend: self.backend_id.clone(),
                 arch: self.arch.clone(),
                 base_image: recipe.base.image.clone(),
-                base_image_digest: base_digest,
+                base_image_digest: base_digest.clone(),
+                image_actual_size_bytes: image_size.and_then(|size| size.actual_bytes),
+                image_logical_size_bytes: image_size.and_then(|size| size.logical_bytes),
                 failure: None,
                 stages: stage_reports,
             },
@@ -866,6 +913,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         Ok(BuildOutcome {
             image_name,
             cache_key,
+            backend: self.backend_id.clone(),
+            arch: self.arch.clone(),
+            base_image: recipe.base.image.clone(),
+            base_image_digest: base_digest,
+            image_size,
             cache_hit: false,
             stages: stage_outcomes,
             stage_cache_keys,
@@ -959,6 +1011,21 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let latest_path = self.work_dir.join("build-report.json");
         let _ = write_report_file(&latest_path, &bytes);
     }
+
+    fn image_size_for(&self, image_name: &str) -> Option<VmImageSize> {
+        match self.orch.image_size(image_name) {
+            Ok(size) if !size.is_empty() => Some(size),
+            Ok(_) | Err(VmError::NotAvailable(_)) | Err(VmError::NotFound(_)) => None,
+            Err(error) => {
+                tracing::debug!(
+                    image = image_name,
+                    error = %error,
+                    "image size lookup failed"
+                );
+                None
+            }
+        }
+    }
 }
 
 fn write_report_file(path: &Path, bytes: &[u8]) -> bool {
@@ -995,6 +1062,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         opts: &BuildOptions,
         cache_key: CacheKey,
         stage_cache_keys: Vec<(usize, CacheKey)>,
+        base_image_digest: String,
     ) -> anyhow::Result<BuildOutcome> {
         let tag = opts
             .tag_override
@@ -1019,8 +1087,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             no_cache: opts.no_cache,
         };
 
+        let scoped_recipe = recipe_for_build_target(recipe, opts.target);
         let started = Instant::now();
-        let outcome = build_devcontainer_image(recipe, &recipe_root, &full_tag, &dc_opts)
+        let outcome = build_devcontainer_image(&scoped_recipe, &recipe_root, &full_tag, &dc_opts)
             .map_err(|e| anyhow::anyhow!("devcontainer build: {e}"))?;
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
@@ -1072,13 +1141,57 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
         }
 
+        let image_size = if outcome.build_skipped {
+            None
+        } else {
+            devcontainer_image_size(&full_tag)
+        };
         Ok(BuildOutcome {
             image_name: full_tag,
             cache_key,
+            backend: "docker".to_string(),
+            arch: self.arch.clone(),
+            base_image: recipe.base.image.clone(),
+            base_image_digest,
+            image_size,
             cache_hit: false,
             stages,
             stage_cache_keys,
         })
+    }
+}
+
+fn cache_scope_for_build_target(target: BuildTarget) -> CacheStageScope {
+    match target {
+        BuildTarget::Layer3ProjectImage => CacheStageScope::Layer3,
+        BuildTarget::FullGraph => CacheStageScope::FullGraph,
+    }
+}
+
+fn selected_stages_for_build_target(recipe: &Recipe, target: BuildTarget) -> Vec<&Stage> {
+    match target {
+        BuildTarget::Layer3ProjectImage => recipe.layer3_stages().iter().collect(),
+        BuildTarget::FullGraph => recipe.execution_stages(),
+    }
+}
+
+fn recipe_for_build_target(recipe: &Recipe, target: BuildTarget) -> Recipe {
+    match target {
+        BuildTarget::FullGraph => recipe.clone(),
+        BuildTarget::Layer3ProjectImage if !recipe.has_explicit_stage_groups() => recipe.clone(),
+        BuildTarget::Layer3ProjectImage => {
+            let mut scoped = recipe.clone();
+            scoped.layer4 = Default::default();
+            scoped
+        }
+    }
+}
+
+fn devcontainer_image_size(image_name: &str) -> Option<VmImageSize> {
+    let docker = ah_vm::backends::docker::DockerOrchestrator::detect()?;
+    match docker.image_size(image_name) {
+        Ok(size) if !size.is_empty() => Some(size),
+        _ => None,
     }
 }
 
@@ -1656,6 +1769,13 @@ impl VmOrchestrator for MockOrchestrator {
     fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
         self.inner.image_created_at(image)
     }
+    fn image_size(&self, image: &str) -> Result<VmImageSize, VmError> {
+        self.extra_calls.lock().unwrap().push(format!("image_size:{image}"));
+        Ok(VmImageSize {
+            actual_bytes: Some(4096),
+            logical_bytes: Some(8192),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1890,7 +2010,10 @@ tags = ["latest"]
                 &recipe,
                 recipe_toml.as_bytes(),
                 root.to_path_buf(),
-                BuildOptions::default(),
+                BuildOptions {
+                    target: BuildTarget::FullGraph,
+                    ..BuildOptions::default()
+                },
                 "sha256:test-ah",
             )
             .expect("build");
@@ -2125,19 +2248,22 @@ tags = ["latest"]
             args_after_vm_id: Vec::new(),
         };
         let vm_id = "temporary-build-vm".to_string();
-        command.spawn_for_vm(&vm_id).expect("watchdog should spawn");
+        let watchdog_pid = command.spawn_for_vm(&vm_id).expect("watchdog should spawn");
 
         let mut child_pgid = String::new();
         for _ in 0..50 {
             if let Ok(contents) = std::fs::read_to_string(&pgid_file) {
-                child_pgid = contents;
-                break;
+                if !contents.trim().is_empty() {
+                    child_pgid = contents;
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
             !child_pgid.trim().is_empty(),
-            "watchdog did not record its process group"
+            "watchdog pid {watchdog_pid} did not record its process group in {}",
+            pgid_file.display()
         );
         let parent_pgid_output = Command::new("ps")
             .args(["-o", "pgid=", "-p", &std::process::id().to_string()])

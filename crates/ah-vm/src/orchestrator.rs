@@ -55,6 +55,28 @@ pub struct VmInfo {
     pub ssh_endpoint: Option<SshEndpoint>,
 }
 
+/// Provider-reported image size metadata.
+///
+/// Backends do not all expose the same accounting model. `actual_bytes` is the
+/// bytes consumed by the stored artifact where the backend can report that
+/// value. `logical_bytes` is the virtual/uncompressed guest-visible size where
+/// available.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmImageSize {
+    /// Actual bytes consumed by the backend artifact.
+    pub actual_bytes: Option<u64>,
+
+    /// Logical or virtual image size in bytes.
+    pub logical_bytes: Option<u64>,
+}
+
+impl VmImageSize {
+    /// Return `true` when the backend did not expose either size.
+    pub fn is_empty(self) -> bool {
+        self.actual_bytes.is_none() && self.logical_bytes.is_none()
+    }
+}
+
 /// Lifecycle state of a virtual machine.
 ///
 /// The valid state transitions depend on the backend, but the general flow is:
@@ -755,6 +777,15 @@ pub trait VmOrchestrator: Send + Sync {
     /// `--keep <N>` behavior and notes that `--older-than` was a
     /// no-op for those backends.
     fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        let _ = image;
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    /// Return provider-reported image size metadata.
+    ///
+    /// Backends that can cheaply expose only one accounting model should fill
+    /// the corresponding optional field and leave the other as `None`.
+    fn image_size(&self, image: &str) -> Result<VmImageSize, VmError> {
         let _ = image;
         Err(VmError::NotAvailable(self.id()))
     }

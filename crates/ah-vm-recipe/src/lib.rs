@@ -27,15 +27,19 @@ pub mod driver;
 pub mod expr;
 pub mod schema;
 
-pub use cache::{CacheInputs, CacheKey, ImageCache, compute_cache_key};
+pub use cache::{
+    CacheInputs, CacheKey, CacheStageScope, ImageCache, compute_cache_key,
+    compute_cache_key_for_scope, compute_layer3_project_input_key,
+    compute_per_stage_cache_keys_for_scope,
+};
 pub use cloud::{
     CloudBuildExecutionPlan, CloudBuildResources, PlannedRecipeStage, PlannedStageHostFile,
     PlannedStageSecret, PlannedStageShare, RecipeLayer, plan_cloud_vm_build,
 };
 pub use docker::{DockerBuildOptions, DockerBuildOutcome, build_devcontainer_image};
 pub use driver::{
-    BuildOptions, BuildOutcome, BuildVmCleanupWatchdogCommand, MockOrchestrator, RecipeDriver,
-    StageOutcome,
+    BuildOptions, BuildOutcome, BuildTarget, BuildVmCleanupWatchdogCommand, MockOrchestrator,
+    RecipeDriver, StageOutcome,
 };
 pub use expr::{Context as ExprContext, Expr};
 pub use schema::{

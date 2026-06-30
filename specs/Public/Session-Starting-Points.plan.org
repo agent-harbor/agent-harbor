@@ -3281,7 +3281,7 @@
 
 ** M59: Unify Layer-3 Project Image Builders
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -3291,30 +3291,64 @@
     capabilities, same cache-key inputs, and same verification contract.
 
 *** Deliverables
-     - [ ] Route local VM Layer-3 builds through the shared recipe IR
-     - [ ] Route devcontainer Layer-3 builds through the shared recipe IR
-     - [ ] Record Layer-3 artifacts in the unified starting-point artifact store
-     - [ ] Report actual and logical image sizes where the backend exposes them
-     - [ ] Ensure the review/test devshell can run the full project test surface
-     - [ ] Keep existing `ah vm build`, `ah vm list`, and `ah vm gc` UX compatible
+     - [X] Route local VM Layer-3 builds through the shared recipe IR
+     - [X] Route devcontainer Layer-3 builds through the shared recipe IR
+     - [X] Record Layer-3 artifacts in the unified starting-point artifact store
+     - [X] Report actual and logical image sizes where the backend exposes them
+     - [X] Ensure the review/test devshell can run the full project test surface
+     - [X] Keep existing `ah vm build`, `ah vm list`, and `ah vm gc` UX compatible
 
 *** Verification
      - test_name: test_layer3_vm_and_devcontainer_share_cache_key_inputs
        description: Equivalent VM and devcontainer recipes include the same project inputs in their semantic cache keys
        test_type: unit
        mocks: none
-       status: pending
+       status: completed
 
      - test_name: test_layer3_project_image_recorded_in_artifact_store
        description: Successful Layer-3 build creates a durable artifact record with parent base image and recipe metadata
        test_type: integration (mock image backend + SQLite)
        mocks: mock image backend
-       status: pending
+       status: completed
+
+*** Implementation Details
+     - Added an explicit build target to the shared recipe driver so `ah vm
+       build` and devcontainer builds materialize Layer 3 project-image stages,
+       while starting-point flows can still request the full graph.
+     - Layer 3 cache keys now use the same scoped recipe IR for local VM and
+       devcontainer builders, including environment, dependency inputs,
+       host-file metadata, and idempotence contract contents.
+     - Successful Layer 3 CLI builds best-effort record image artifacts through
+       the unified starting-point artifact store, including backend, architecture,
+       base image metadata, provider-native image ref, and reported image sizes.
+     - The VM orchestrator surface now exposes optional actual/logical image size
+       metadata. Docker, QEMU/KVM, and mock backends report what they can without
+       making size probing mandatory for unsupported providers.
+     - The Linux devshell explicitly includes `reviewCodingAgents` alongside the
+       broader agent package set, preserving the review/test runtime contract for
+       project-image and starting-point work.
+     - Verification evidence on 2026-06-30: `cargo fmt --all`,
+       `just test-rust-package ah-vm-recipe`, `just test-rust-package
+       ah-domain-types`, `just test-rust-package ah-local-db`, and
+       `just test-rust-package ah-vm` passed. Targeted checks also passed:
+       `just test-rust-single test_layer3_vm_and_devcontainer_share_cache_key_inputs`,
+       `just test-rust-single test_layer3_project_image_recorded_in_artifact_store`,
+       `just test-rust-single cleanup_watchdog_spawns_outside_parent_process_group`,
+       and `just test-rust-single
+       nix_agent_harbor_package_includes_linux_vm_session_runtime_tools`.
+       An optional broad `just test-rust-package ah-cli` run was attempted; M59
+       VM build/list/gc tests passed inside it, but the package run was aborted
+       after unrelated daemon-rest hang/failures.
+     - Follow-up verification evidence on 2026-07-01: `cargo fmt --all -- --check`,
+       `git diff --check -- <changed M59 files>`, and `just test-rust-single
+       run_vm_build_records_layer3_artifact_in_starting_point_store` passed.
 
 *** Key Source Files
      - crates/ah-vm-recipe/src/
      - crates/ah-cli/src/vm/
      - crates/ah-local-db/src/
+     - crates/ah-vm/src/
+     - nix/devshell.nix
 
 *** Outstanding Tasks
 

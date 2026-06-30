@@ -301,6 +301,7 @@ pub use models::{
     FsSnapshotRecord,
     FsSnapshotStore,
     KvStore,
+    RecordLayer3ProjectImageArtifactParams,
     // Recordings index (Dev-VM-Sessions M3 AHR streaming HWM + finalize state)
     RecordingsIndexRecord,
     RecordingsIndexStore,
@@ -841,6 +842,98 @@ mod integration_tests {
                 .as_deref()
                 .unwrap()
                 .contains("registry.example.com")
+        );
+    }
+
+    /// Test: Successful Layer-3 image builds are durable artifact records.
+    #[tokio::test]
+    async fn test_layer3_project_image_recorded_in_artifact_store() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("test_layer3_project_image_recorded_in_artifact_store.log");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let params = RecordLayer3ProjectImageArtifactParams {
+            repo_url: "https://github.com/agent-harbor/agent-harbor.git".to_string(),
+            resolved_source_commit: "feedfacecafebeef".to_string(),
+            source_ref: Some("refs/heads/dev".to_string()),
+            recipe_cache_key: "recipe-cache-key-layer3".to_string(),
+            recipe_name: "agent-harbor".to_string(),
+            parent_base_image: "agent-harbor-agents-base-nixos:latest".to_string(),
+            parent_base_image_digest: "sha256:parent-base".to_string(),
+            artifact_kind: StartingPointArtifactKind::OciImage,
+            provider: "oci".to_string(),
+            provider_reference: "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                name: "default-devcontainer".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 20_000,
+            actual_size_bytes: Some(12_000),
+            logical_size_bytes: Some(20_000),
+            build_duration: std::time::Duration::from_millis(1500),
+            created_at,
+        };
+
+        let record = store.record_layer3_project_image_artifact(&params).await.unwrap();
+        std::fs::write(
+            &log_path,
+            format!(
+                "record_id={}\nartifact_identity={:?}\n",
+                record.id, record.artifact_identity
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(record.kind, "clean-build");
+        assert_eq!(record.repo_url, params.repo_url);
+        assert_eq!(record.base_commit, params.resolved_source_commit);
+        assert_eq!(
+            record.recipe_cache_key.as_deref(),
+            Some(params.recipe_cache_key.as_str())
+        );
+        assert_eq!(
+            record
+                .parent_artifact_identity
+                .as_deref()
+                .map(|value| value.starts_with("sp-artifact-sha256-")),
+            Some(true)
+        );
+        let artifact_json: serde_json::Value =
+            serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+        assert_eq!(artifact_json["kind"], "oci-image");
+        assert_eq!(artifact_json["actual_size_bytes"], 12_000);
+        assert_eq!(artifact_json["logical_size_bytes"], 20_000);
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image"],
+            "agent-harbor-agents-base-nixos:latest"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image_digest"],
+            "sha256:parent-base"
+        );
+        assert_eq!(record.artifact_size_bytes, Some(20_000));
+
+        let repeated = store.record_layer3_project_image_artifact(&params).await.unwrap();
+        assert_eq!(
+            repeated.id,
+            record.id,
+            "recording the same immutable artifact twice must be idempotent; log={}",
+            log_path.display()
         );
     }
 

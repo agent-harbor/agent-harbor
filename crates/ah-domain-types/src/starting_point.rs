@@ -306,6 +306,14 @@ pub struct StartingPointArtifact {
     /// Logical or provider-reported artifact size in bytes.
     pub size_bytes: u64,
 
+    /// Actual bytes consumed by the backend artifact, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_size_bytes: Option<u64>,
+
+    /// Logical or virtual artifact size in bytes, when reported separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_size_bytes: Option<u64>,
+
     /// Wall-clock build/capture duration.
     #[serde(with = "serde_duration_millis")]
     pub build_duration: Duration,
@@ -358,6 +366,8 @@ impl StartingPointArtifact {
             architecture: StartingPointArchitecture::current(),
             provider_native_artifact_ref,
             size_bytes,
+            actual_size_bytes: None,
+            logical_size_bytes: None,
             build_duration,
             created_at,
             last_used_at: None,
@@ -390,6 +400,8 @@ impl StartingPointArtifact {
             architecture: init.architecture,
             provider_native_artifact_ref: init.provider_native_artifact_ref,
             size_bytes: init.size_bytes,
+            actual_size_bytes: init.actual_size_bytes,
+            logical_size_bytes: init.logical_size_bytes,
             build_duration: init.build_duration,
             created_at: init.created_at,
             last_used_at: init.last_used_at,
@@ -452,6 +464,8 @@ pub struct StartingPointArtifactInit {
     pub architecture: StartingPointArchitecture,
     pub provider_native_artifact_ref: ProviderNativeArtifactRef,
     pub size_bytes: u64,
+    pub actual_size_bytes: Option<u64>,
+    pub logical_size_bytes: Option<u64>,
     pub build_duration: Duration,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1167,6 +1181,8 @@ mod tests {
                 metadata: BTreeMap::from([("digest".to_string(), "sha256:abcdef".to_string())]),
             },
             size_bytes: 123_456,
+            actual_size_bytes: Some(98_765),
+            logical_size_bytes: Some(123_456),
             build_duration: Duration::from_millis(9_876),
             created_at,
             last_used_at: Some(created_at),
@@ -1210,6 +1226,8 @@ mod tests {
                 metadata: BTreeMap::from([("region".to_string(), "us-east-1".to_string())]),
             },
             size_bytes: 10,
+            actual_size_bytes: Some(8),
+            logical_size_bytes: Some(10),
             build_duration: Duration::from_secs(1),
             created_at,
             last_used_at: None,
@@ -1248,6 +1266,8 @@ mod tests {
 
         let mut changed_lifecycle = base.clone();
         changed_lifecycle.size_bytes += 1;
+        changed_lifecycle.actual_size_bytes = Some(9);
+        changed_lifecycle.logical_size_bytes = Some(11);
         changed_lifecycle.build_duration += Duration::from_secs(1);
         changed_lifecycle.created_at += chrono::Duration::seconds(1);
         changed_lifecycle.last_used_at = Some(created_at);
