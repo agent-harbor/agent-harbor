@@ -1633,10 +1633,13 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        let config_flag_idx =
-            args.iter().position(|arg| arg == "-c").expect("-c should be present");
+        let openai_base_url_arg = args
+            .windows(2)
+            .find(|w| w[0] == "-c" && w[1].starts_with("openai_base_url="))
+            .map(|w| &w[1])
+            .expect("openai_base_url config override should be present");
         assert_eq!(
-            args[config_flag_idx + 1],
+            openai_base_url_arg,
             "openai_base_url=\"http://127.0.0.1:52795/v1\""
         );
 
@@ -1912,10 +1915,13 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        let config_flag_idx =
-            args.iter().position(|arg| arg == "-c").expect("-c should be present");
+        let openai_base_url_arg = args
+            .windows(2)
+            .find(|w| w[0] == "-c" && w[1].starts_with("openai_base_url="))
+            .map(|w| &w[1])
+            .expect("openai_base_url config override should be present");
         assert_eq!(
-            args[config_flag_idx + 1],
+            openai_base_url_arg,
             "openai_base_url=\"http://127.0.0.1:53800/v1\""
         );
     }

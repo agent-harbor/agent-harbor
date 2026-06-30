@@ -652,6 +652,18 @@ impl ClaudeCodeSessionWriter {
                     entries.push(entry);
                 }
 
+                ObservedEventKind::UserMessage { content } => {
+                    let entry = ClaudeSessionEntry::user_message(
+                        content.clone(),
+                        session_id,
+                        cwd,
+                        version,
+                        git_branch,
+                        parent_uuid,
+                    );
+                    entries.push(entry);
+                }
+
                 ObservedEventKind::ToolExecution {
                     tool_name,
                     args,
@@ -690,7 +702,6 @@ impl ClaudeCodeSessionWriter {
 
                 ObservedEventKind::FileModification { .. }
                 | ObservedEventKind::TerminalCommand { .. }
-                | ObservedEventKind::UserMessage { .. }
                 | ObservedEventKind::SessionInfo { .. }
                 | ObservedEventKind::SubAgentStart { .. }
                 | ObservedEventKind::SubAgentEnd { .. }
@@ -784,10 +795,10 @@ impl ClaudeCodeSessionWriter {
                         1
                     }
                 }
+                ObservedEventKind::UserMessage { .. } => 1,
                 ObservedEventKind::ToolExecution { .. } => 2,
                 ObservedEventKind::FileModification { .. }
                 | ObservedEventKind::TerminalCommand { .. }
-                | ObservedEventKind::UserMessage { .. }
                 | ObservedEventKind::SessionInfo { .. }
                 | ObservedEventKind::SubAgentStart { .. }
                 | ObservedEventKind::SubAgentEnd { .. }

@@ -71,7 +71,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::output_matchers::{
-    AgentOutputMatcher, ClaudeCodeOutputMatcher, CodexOutputMatcher, GooseOutputMatcher,
+    AgentOutputMatcher, AntiGravityOutputMatcher, ClaudeCodeOutputMatcher, CodexOutputMatcher, GooseOutputMatcher,
     GrokOutputMatcher, MessageBuffer, strip_ansi_codes,
 };
 
@@ -243,6 +243,7 @@ impl AgentMessageDetector {
             AgentType::Codex => Box::new(CodexOutputMatcher::new()),
             AgentType::Goose => Box::new(GooseOutputMatcher::new()),
             AgentType::Grok => Box::new(GrokOutputMatcher::new()),
+            AgentType::AntiGravity => Box::new(AntiGravityOutputMatcher::new()),
             _ => {
                 // For unknown agent types, use a generic matcher that doesn't
                 // detect any messages (safe fallback).
@@ -747,6 +748,20 @@ mod tests {
         let messages = detector.process_data(data);
 
         // The developer__ prefix should act as a boundary
+        assert!(!messages.is_empty(), "Should detect message before tool");
+        assert_eq!(messages[0].content, "I'll read the file for you.");
+    }
+
+    /// Test detection of AntiGravity messages.
+    #[test]
+    fn test_detect_antigravity_message() {
+        let mut detector = AgentMessageDetector::new(AgentType::AntiGravity);
+
+        // AntiGravity-style conversational message followed by tool
+        let data = b"I'll read the file for you.\nExecuting tool: read_file\n";
+        let messages = detector.process_data(data);
+
+        // The tool start should act as a boundary
         assert!(!messages.is_empty(), "Should detect message before tool");
         assert_eq!(messages[0].content, "I'll read the file for you.");
     }

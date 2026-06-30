@@ -117,6 +117,9 @@ pub mod goose;
 // OpenCode session writer
 pub mod opencode_session;
 
+// AntiGravity session writer
+pub mod agy_session;
+
 // Public re-exports
 pub mod acp_pool;
 pub mod acp_running_agent;
@@ -221,6 +224,9 @@ pub use opencode_session::{
     OpenCodeFunction, OpenCodeMessage, OpenCodeMetadata, OpenCodeSession, OpenCodeSessionWriter,
     OpenCodeToolCall,
 };
+
+// Re-export AntiGravity session writer
+pub use agy_session::{AntiGravityTranscriptEntry, AntiGravityToolCall, AntiGravitySessionWriter};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 

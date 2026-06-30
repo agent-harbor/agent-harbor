@@ -72,6 +72,7 @@
 //! }
 //! ```
 
+pub mod agy;
 pub mod claude_code;
 pub mod codex;
 pub mod goose;
@@ -88,6 +89,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 // Re-exports for convenience
+pub use agy::AntiGravitySessionWatcher;
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::CodexSessionWatcher;
 pub use goose::GooseSessionWatcher;
@@ -442,6 +444,11 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Grok;
     }
 
+    // AntiGravity: ~/.antigravity/sessions/<session-id>/transcript.jsonl
+    if path_str.contains(".antigravity/sessions/") && path_str.ends_with("transcript.jsonl") {
+        return AgentType::AntiGravity;
+    }
+
     AgentType::Unknown("unknown".to_string())
 }
 
@@ -469,6 +476,7 @@ pub async fn create_watcher_for_path(
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
         AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
+        AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }

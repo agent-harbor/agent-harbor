@@ -67,6 +67,7 @@
 //! - **Codex**: Messages appear between `shell>` prompts
 //! - **Goose**: Messages appear between `developer__*` tool blocks
 
+pub mod agy;
 pub mod claude_code;
 pub mod codex;
 pub mod goose;
@@ -75,6 +76,7 @@ pub mod opencode;
 
 mod text_utils;
 
+pub use agy::AntiGravityOutputMatcher;
 pub use claude_code::ClaudeCodeOutputMatcher;
 pub use codex::CodexOutputMatcher;
 pub use goose::GooseOutputMatcher;
@@ -288,6 +290,7 @@ pub fn get_matcher_for_agent(agent_type: &AgentType) -> Option<Box<dyn AgentOutp
         AgentType::Goose => Some(Box::new(GooseOutputMatcher::new())),
         AgentType::OpenCode => Some(Box::new(OpenCodeOutputMatcher::new())),
         AgentType::Grok => Some(Box::new(GrokOutputMatcher::new())),
+        AgentType::AntiGravity => Some(Box::new(AntiGravityOutputMatcher::new())),
         _ => None,
     }
 }
@@ -365,6 +368,11 @@ mod tests {
         let matcher = get_matcher_for_agent(&AgentType::Grok);
         assert!(matcher.is_some());
         assert_eq!(matcher.unwrap().agent_type(), AgentType::Grok);
+
+        // Test AntiGravity matcher
+        let matcher = get_matcher_for_agent(&AgentType::AntiGravity);
+        assert!(matcher.is_some());
+        assert_eq!(matcher.unwrap().agent_type(), AgentType::AntiGravity);
 
         // Test unknown agent type
         let matcher = get_matcher_for_agent(&AgentType::MockAgent);
