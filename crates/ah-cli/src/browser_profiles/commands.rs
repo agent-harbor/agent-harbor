@@ -17,7 +17,7 @@ use chrono::Utc;
 use clap::{Args, Subcommand};
 use crossterm::style::Stylize;
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// AI service domains used for cookie discovery and migration.
 const AI_SERVICE_DOMAINS: &[(&str, &[&str])] = &[
@@ -108,16 +108,28 @@ pub enum BrowserProfileCommands {
         dry_run: bool,
     },
 
-    /// Copy cookies between two agent profiles
+    /// Copy cookies between two agent profiles (or explicit Chromium
+    /// cookie-store directories)
     #[command(name = "copy-cookies")]
     CopyCookies {
-        /// Source agent profile name
-        #[arg(long)]
-        from: String,
+        /// Source agent profile name (mutually exclusive with --from-path)
+        #[arg(long, conflicts_with = "from_path")]
+        from: Option<String>,
 
-        /// Target agent profile name
-        #[arg(long)]
-        to: String,
+        /// Target agent profile name (mutually exclusive with --to-path)
+        #[arg(long, conflicts_with = "to_path")]
+        to: Option<String>,
+
+        /// Explicit source Chromium cookie-store directory (the directory that
+        /// contains `Cookies` / `Network/Cookies`). Bypasses profile-name
+        /// resolution — useful for migrating a standalone-chromium login into an
+        /// Electron automation session, and for integration tests.
+        #[arg(long = "from-path")]
+        from_path: Option<PathBuf>,
+
+        /// Explicit target Chromium cookie-store directory.
+        #[arg(long = "to-path")]
+        to_path: Option<PathBuf>,
 
         /// Only copy cookies for specific services (comma-separated)
         #[arg(long, value_delimiter = ',')]
@@ -161,9 +173,19 @@ impl BrowserProfilesArgs {
             BrowserProfileCommands::CopyCookies {
                 from,
                 to,
+                from_path,
+                to_path,
                 services,
                 dry_run,
-            } => cmd_copy_cookies(&from, &to, services.as_deref(), dry_run, self.json),
+            } => cmd_copy_cookies(
+                from.as_deref(),
+                to.as_deref(),
+                from_path.as_deref(),
+                to_path.as_deref(),
+                services.as_deref(),
+                dry_run,
+                self.json,
+            ),
             BrowserProfileCommands::Discover => cmd_discover(self.json),
         }
     }
@@ -873,26 +895,22 @@ fn perform_import(params: &ImportParams<'_>) -> Result<()> {
 // copy-cookies
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_copy_cookies(
-    from: &str,
-    to: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    from_path: Option<&Path>,
+    to_path: Option<&Path>,
     services: Option<&[String]>,
     dry_run: bool,
     json_output: bool,
 ) -> Result<()> {
-    let from_dir = resolve_profile_dir(Some(from))?;
-    let to_dir = resolve_profile_dir(Some(to))?;
-
-    if !from_dir.exists() {
-        anyhow::bail!("Source profile '{}' not found", from);
-    }
-    if !to_dir.exists() {
-        anyhow::bail!("Target profile '{}' not found", to);
-    }
-
-    let from_chromium = from_dir.join("browsers").join("chromium").join("Default");
-    let to_chromium = to_dir.join("browsers").join("chromium").join("Default");
+    let from_chromium = resolve_cookie_store_dir(from, from_path, "Source", "--from")?;
+    let to_chromium = resolve_cookie_store_dir(to, to_path, "Target", "--to")?;
     std::fs::create_dir_all(&to_chromium)?;
+
+    let from_label = from.map(str::to_owned).unwrap_or_else(|| from_chromium.display().to_string());
+    let to_label = to.map(str::to_owned).unwrap_or_else(|| to_chromium.display().to_string());
 
     let domains = build_domain_filter(services);
     let domain_refs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
@@ -906,8 +924,8 @@ fn cmd_copy_cookies(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "dry_run": true,
-                    "from": from,
-                    "to": to,
+                    "from": from_label,
+                    "to": to_label,
                     "cookies_found": cookies.len(),
                 }))?
             );
@@ -915,8 +933,8 @@ fn cmd_copy_cookies(
             println!(
                 "Dry run: would copy {} cookies from \"{}\" → \"{}\"",
                 cookies.len(),
-                from,
-                to
+                from_label,
+                to_label
             );
         }
         return Ok(());
@@ -930,8 +948,8 @@ fn cmd_copy_cookies(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "action": "copied",
-                "from": from,
-                "to": to,
+                "from": from_label,
+                "to": to_label,
                 "cookies_written": report.cookies_written,
                 "cookies_skipped": report.cookies_skipped,
             }))?
@@ -941,12 +959,36 @@ fn cmd_copy_cookies(
             "Copied {} cookies ({} skipped) from \"{}\" → \"{}\".",
             report.cookies_written,
             report.cookies_skipped,
-            from,
-            to.green()
+            from_label,
+            to_label.green()
         );
     }
 
     Ok(())
+}
+
+/// Resolve a Chromium cookie-store directory from either an explicit
+/// `--from-path`/`--to-path` (used verbatim — it already points at the store
+/// dir, e.g. `<profile>/browsers/chromium/Default`) or an agent profile name
+/// (resolved to `<profile-dir>/browsers/chromium/Default`). Exactly one must be
+/// supplied.
+fn resolve_cookie_store_dir(
+    profile: Option<&str>,
+    explicit_path: Option<&Path>,
+    role: &str,
+    name_flag: &str,
+) -> Result<PathBuf> {
+    if let Some(path) = explicit_path {
+        return Ok(path.to_path_buf());
+    }
+    let Some(name) = profile else {
+        anyhow::bail!("{role} requires either {name_flag} <profile> or {name_flag}-path <dir>");
+    };
+    let dir = resolve_profile_dir(Some(name))?;
+    if !dir.exists() {
+        anyhow::bail!("{role} profile '{name}' not found");
+    }
+    Ok(dir.join("browsers").join("chromium").join("Default"))
 }
 
 // ---------------------------------------------------------------------------
