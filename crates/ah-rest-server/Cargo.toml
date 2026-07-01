@@ -64,6 +64,10 @@ ah-sudo-broker = { workspace = true }
 ah-auth = { path = "../../platform/crates/ah-auth" }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# Manager-Decision-Making M1: the delivery layer that carries out a Manager
+# decision (from `ah-manager-agent::decision`) through the unified
+# `Session::deliver` seam with `deliverer = Manager`.
+ah-manager-agent = { workspace = true }
 # Notification routing (Milestone A.1: schema + CRUD REST for
 # notification_routes; wired into the API router and migrated on boot).
 ah-notification-routing = { workspace = true }
@@ -249,6 +253,9 @@ ah-domain-types = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }
 ah-followerd = { workspace = true }
+# Manager-Decision-Making M1 delivery tests drive the real M0 decision
+# framework, whose prompt assembler loads templates through ah-lib-loader.
+ah-lib-loader = { workspace = true }
 # Notification-Routing A.1 integration test reaches into the store
 # directly to exercise tenant scoping at the same code path the REST
 # handlers run (the rest-server can't impersonate a second tenant via

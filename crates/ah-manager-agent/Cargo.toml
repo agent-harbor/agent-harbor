@@ -16,8 +16,10 @@ ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-notification-routing = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+ah-running-agent = { workspace = true }
 
 async-trait = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = [
@@ -34,6 +36,7 @@ tracing = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+ah-running-agent = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = [

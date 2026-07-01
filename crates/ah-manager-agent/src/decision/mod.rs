@@ -61,6 +61,6 @@ pub use authoritative::{AuthoritativeRequirements, AuthoritativeRequirementsErro
 pub use boundary::{ConsentBoundary, ConsentDecision};
 pub use context::{DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest};
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};
-pub use llm::{ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
+pub use llm::{HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
 pub use prompt::{AssembledPrompt, PromptAssembler, PromptError};
 pub use situation::ManagerSituation;

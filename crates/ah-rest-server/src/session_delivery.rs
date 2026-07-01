@@ -42,10 +42,16 @@ use std::sync::{Arc, Mutex};
 
 use crate::resume_machinery::{ProductionResumeMachinery, ResumeContext};
 
+use ah_local_db::{FeedbackRequestId, FeedbackRequestStore, TenantContext};
+use ah_manager_agent::decision::{DecisionOutcome, DecisionPoint};
+use ah_manager_agent::delivery::{
+    DeliveredDecision, DeliveryError, FeedbackAnswerError, FeedbackAnswerSink, ManagerDelivery,
+};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_running_agent::{
     AgentCapabilities, AgentInput, RunningAgent, RunningAgentError, RunningAgentResult, Session,
-    SessionDeliverer, SessionDeliveryOutcome, SessionInbox, SessionResumer, SharedRunningAgent,
+    SessionDeliverer, SessionDeliveryOutcome, SessionInbox, SessionLifecycleSink, SessionResumer,
+    SharedRunningAgent,
 };
 use async_trait::async_trait;
 use tokio::sync::broadcast;
@@ -495,4 +501,198 @@ pub async fn resume_session_continuation(
         .await
         .map_err(|e| ServerError::Internal(format!("failed to resume session: {e}")))?;
     Ok(true)
+}
+
+/// A [`SessionLifecycleSink`] that captures every emitted lifecycle event into
+/// an in-memory buffer synchronously (the trait is sync), so the async dispatch
+/// helper can flush them to the durable recorded history afterwards.
+///
+/// This is what makes a Manager-driven `SessionResumed{deliverer=Manager}`
+/// observable in the recorded session-event stream — the signal the
+/// Prevented-Halts metric (`specs/Public/Prevented-Halts-Metric.md`) reads.
+#[derive(Clone, Default)]
+pub struct RecordingLifecycleSink {
+    events: Arc<Mutex<Vec<SessionEvent>>>,
+}
+
+impl RecordingLifecycleSink {
+    /// Construct an empty capture buffer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Snapshot of every lifecycle event captured so far, in emit order.
+    pub fn captured(&self) -> Vec<SessionEvent> {
+        self.events.lock().expect("lifecycle sink mutex poisoned").clone()
+    }
+}
+
+impl SessionLifecycleSink for RecordingLifecycleSink {
+    fn record_event(&self, _session_id: &str, event: SessionEvent) {
+        self.events.lock().expect("lifecycle sink mutex poisoned").push(event);
+    }
+
+    fn persist_status(&self, _session_id: &str, _status: SessionStatus) {
+        // The dispatch helper below owns status persistence via the resumer /
+        // the session store; the recording sink only mirrors events.
+    }
+}
+
+/// The REST-backed [`FeedbackAnswerSink`]: advances the originating feedback
+/// request's lifecycle to `Answered` via the feedback-request store's `respond`
+/// (which sets the row to [`ah_local_db::FeedbackStatus::Answered`]).
+///
+/// This is the concrete seam the Manager's answer-a-blocking-question path uses
+/// to resolve the request it is unblocking — the analogue of a human posting to
+/// `POST /feedback/{fid}/respond`, but attributed to the Manager.
+pub struct RestFeedbackAnswerSink {
+    db: sqlx::AnyPool,
+    tenant: TenantContext,
+}
+
+impl RestFeedbackAnswerSink {
+    /// Build the sink over the shared pool and the acting tenant context.
+    pub fn new(db: sqlx::AnyPool, tenant: TenantContext) -> Self {
+        Self { db, tenant }
+    }
+}
+
+#[async_trait]
+impl FeedbackAnswerSink for RestFeedbackAnswerSink {
+    async fn mark_answered(
+        &self,
+        _session_id: &str,
+        request_id: &str,
+        answer: &str,
+    ) -> Result<(), FeedbackAnswerError> {
+        let fid = request_id.parse::<i64>().map(FeedbackRequestId).map_err(|e| {
+            FeedbackAnswerError::Store(format!("invalid feedback id {request_id:?}: {e}"))
+        })?;
+        let store = FeedbackRequestStore::new(&self.db, &self.tenant);
+        store
+            .respond(fid, serde_json::Value::String(answer.to_string()), None)
+            .await
+            .map(|_| ())
+            .map_err(|e| FeedbackAnswerError::Store(e.to_string()))
+    }
+}
+
+/// Carry out a Manager decision (from the M0
+/// [`DecisionFramework`](ah_manager_agent::decision::DecisionFramework)) through
+/// the unified [`Session::deliver`] seam with `deliverer = Manager` — the
+/// Manager-Decision-Making **M1** delivery path.
+///
+/// This is the production wiring of the manager harness `sendPrompt` seam and
+/// the Manager feedback-response path:
+///
+/// - It builds the same transient [`Session`] (durable inbox + resume machinery
+///   plus a recording lifecycle sink) the human-delivery path
+///   ([`deliver_to_session`]) builds, so routing (push-to-live vs. resume-dormant)
+///   is identical.
+/// - It hands the decision to [`ManagerDelivery::carry_out`], which distinguishes
+///   the parked answer path (advance the originating feedback request to
+///   `Answered` via [`RestFeedbackAnswerSink`], then deliver the answer as the
+///   Manager) from the turn-end continue/steer path (deliver the continuation as
+///   the Manager, touching no feedback request).
+/// - It then flushes the captured lifecycle events (including
+///   `SessionResumed{deliverer=Manager}` on the dormant path) and the durable
+///   inbox to the recorded session-event stream so the prevented halt is
+///   observable.
+///
+/// `liveness_status` is the session's authoritative persisted status; it decides
+/// whether the delivery pushes or resumes.
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_manager_decision(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    db: sqlx::AnyPool,
+    tenant: TenantContext,
+    session_id: &str,
+    liveness_status: SessionStatus,
+    decision_point: &DecisionPoint,
+    outcome: &DecisionOutcome,
+) -> ServerResult<DeliveredDecision> {
+    let controller = controller
+        .ok_or_else(|| ServerError::NotImplemented("manager delivery unavailable".into()))?;
+    let machinery = ProductionResumeMachinery::for_controller(controller.clone());
+
+    let inbox = RestSessionInbox::new();
+    let lifecycle = RecordingLifecycleSink::new();
+    let liveness = liveness_status.liveness();
+
+    let mut session = match liveness {
+        ah_rest_api_contract::SessionLiveness::Live => {
+            let bridge: SharedRunningAgent =
+                Arc::new(LiveAgentBridge::new(session_id, controller.clone(), true));
+            Session::live(session_id, bridge)
+        }
+        _ => Session::dormant(session_id),
+    };
+    if matches!(liveness, ah_rest_api_contract::SessionLiveness::Resuming) {
+        session.mark_resuming();
+    }
+
+    session.set_inbox(Arc::new(inbox.clone()));
+    session.set_resumer(Arc::new(
+        RestSessionResumer::new(session_store.clone(), controller.clone(), inbox.clone())
+            .with_machinery(Arc::new(machinery)),
+    ));
+    session.set_lifecycle_sink(Arc::new(lifecycle.clone()));
+
+    let delivery = ManagerDelivery::new(Arc::new(RestFeedbackAnswerSink::new(db, tenant)));
+    let delivered = delivery
+        .carry_out(&mut session, decision_point, outcome)
+        .await
+        .map_err(map_delivery_error)?;
+
+    // Flush the captured lifecycle events (SessionStarted / SessionResumed /
+    // SessionAwaitingInput …) to the recorded history so the Manager-driven
+    // continuation is observable to the metric and the timeline.
+    for event in lifecycle.captured() {
+        session_store
+            .add_session_event(session_id, event)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to record lifecycle event: {e}")))?;
+    }
+
+    // On the Live / Resuming paths the durable inbox has not yet been flushed to
+    // history (the resume path flushes itself). Flush now so the delivered
+    // message survives process death even on the live path.
+    if !matches!(
+        delivered.outcome,
+        SessionDeliveryOutcome::ResumedAndConsumed
+    ) {
+        for captured in inbox.captured() {
+            session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("manager: {captured}"),
+                        None,
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await
+                .map_err(|e| {
+                    ServerError::Internal(format!("failed to persist manager message: {e}"))
+                })?;
+        }
+    }
+
+    Ok(delivered)
+}
+
+/// Map a [`DeliveryError`] onto the REST server error surface.
+fn map_delivery_error(err: DeliveryError) -> ServerError {
+    match err {
+        DeliveryError::DeferredToHuman => {
+            // Not an error condition per se: the boundary deferred the action.
+            // Surface it as a bad-request so the caller leaves the request open
+            // for the human Input-Required flow rather than treating it as a
+            // server fault.
+            ServerError::BadRequest("manager decision was deferred to the human".into())
+        }
+        other => ServerError::Internal(format!("failed to deliver manager decision: {other}")),
+    }
 }

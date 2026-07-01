@@ -287,7 +287,13 @@ ah-core = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
+# Manager-Decision-Making M1: the decision framework (driven by a production
+# HTTP LLM against the proxy) and the delivery layer under test.
+ah-lib-loader = { workspace = true }
+ah-local-db = { workspace = true }
+ah-manager-agent = { workspace = true }
 ah-mux-core = { workspace = true }
+ah-running-agent = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
 
 # REST API support (for RestTaskManager)

@@ -1,0 +1,18 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Manager-Decision-Making M1 — scripted answer-a-blocking-question decision.
+# Served by the LLM API Proxy in test-server mode; the Manager's production
+# HttpManagerLlm posts the assembled prompt (which embeds MDM-MARKER-PARKED) and
+# receives this typed JSON action back.
+name: Manager Answer Decision M1
+description: Scripted Manager answer-a-blocking-question decision via the LLM API Proxy
+tags: [manager, manager-decision, m1]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'MDM-MARKER-PARKED'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: '{"action":"answer_blocking_question","answer":"Use SQLite for the store."}'

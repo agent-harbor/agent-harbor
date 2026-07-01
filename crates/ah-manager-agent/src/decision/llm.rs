@@ -95,6 +95,115 @@ impl ManagerLlm for ScriptedManagerLlm {
     }
 }
 
+/// A production [`ManagerLlm`] that speaks the OpenAI-style
+/// `POST {base_url}/chat/completions` chat API and returns the assistant
+/// message text.
+///
+/// This is the real invocation seam the Manager uses in production and in the
+/// higher-layer end-to-end harnesses: pointed at a live provider it talks to
+/// that provider; pointed at the **LLM API Proxy** (`crates/llm-api-proxy`,
+/// `specs/Public/Scenario-Format.md`) it is driven by scripted `llmResponse`
+/// events, which is how the deterministic end-to-end test drives the Manager
+/// through a proxied LLM without contacting any live provider.
+///
+/// The framework only needs the raw assistant text back (it does its own
+/// [`ManagerAction`](crate::decision::ManagerAction) parsing), so the request
+/// is a single-user-message, non-streaming completion — the smallest surface
+/// the proxy scenario mechanism recognises.
+pub struct HttpManagerLlm {
+    client: reqwest::Client,
+    /// The base URL the `chat/completions` path is joined onto (e.g. the proxy
+    /// base URL, or `https://api.openai.com/v1`).
+    base_url: String,
+    api_key: String,
+    model: String,
+}
+
+impl HttpManagerLlm {
+    /// Build an HTTP Manager LLM against `base_url` (trailing slash optional),
+    /// authenticating with `api_key` and requesting `model`.
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            model: model.into(),
+        }
+    }
+
+    /// The fully-qualified chat-completions endpoint.
+    fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
+    }
+}
+
+#[async_trait]
+impl ManagerLlm for HttpManagerLlm {
+    async fn respond(
+        &self,
+        _situation: ManagerSituation,
+        prompt: &str,
+    ) -> Result<String, ManagerLlmError> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "stream": false,
+            "messages": [
+                { "role": "user", "content": prompt }
+            ],
+        });
+
+        let resp = self
+            .client
+            .post(self.endpoint())
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ManagerLlmError::Provider(format!("request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ManagerLlmError::Provider(format!(
+                "provider returned {status}: {text}"
+            )));
+        }
+
+        let value: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ManagerLlmError::Provider(format!("decode failed: {e}")))?;
+
+        extract_openai_message_text(&value).ok_or_else(|| {
+            ManagerLlmError::Provider(format!("no assistant text in response: {value}"))
+        })
+    }
+}
+
+/// Extract the assistant message text from an OpenAI-style chat-completions
+/// response body. Tolerates the `content` being either a plain string or the
+/// array-of-parts form some providers/proxies emit.
+fn extract_openai_message_text(value: &serde_json::Value) -> Option<String> {
+    let content = value.get("choices")?.as_array()?.first()?.get("message")?.get("content")?;
+
+    match content {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(parts) => {
+            let joined = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("");
+            (!joined.is_empty()).then_some(joined)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +227,39 @@ mod tests {
         let llm = ScriptedManagerLlm::new();
         let err = llm.respond(ManagerSituation::HeartbeatDecision, "p").await.unwrap_err();
         assert!(matches!(err, ManagerLlmError::NoScriptedResponse(_)));
+    }
+
+    #[test]
+    fn extracts_string_content() {
+        let v = serde_json::json!({
+            "choices": [ { "message": { "role": "assistant", "content": "hello" } } ]
+        });
+        assert_eq!(extract_openai_message_text(&v).as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn extracts_array_content_parts() {
+        let v = serde_json::json!({
+            "choices": [ { "message": { "content": [
+                { "type": "text", "text": "part-a " },
+                { "type": "text", "text": "part-b" }
+            ] } } ]
+        });
+        assert_eq!(
+            extract_openai_message_text(&v).as_deref(),
+            Some("part-a part-b")
+        );
+    }
+
+    #[test]
+    fn missing_content_yields_none() {
+        let v = serde_json::json!({ "choices": [] });
+        assert!(extract_openai_message_text(&v).is_none());
+    }
+
+    #[test]
+    fn http_endpoint_trims_trailing_slash() {
+        let llm = HttpManagerLlm::new("http://127.0.0.1:9/v1/", "k", "m");
+        assert_eq!(llm.endpoint(), "http://127.0.0.1:9/v1/chat/completions");
     }
 }

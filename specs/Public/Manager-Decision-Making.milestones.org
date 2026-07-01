@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — the Manager decision-framework prompts (review the implementer's messages and choose continue / continue-while-asking-async / answer-a-blocking-question / make-a-product-decision) and the auto-assembled context that drives them.
-  :last_updated: 2026-06-30
-  :current_milestone: M0
+  :next_steps: Implement M2 — the autonomy-bias curve: anchor the effective bias to the developer's authoritative requirements, vary it with elapsed time since a feedback request, compute it per outstanding decision, and inject it into the Manager prompt.
+  :last_updated: 2026-07-01
+  :current_milestone: M2
   :executive_summary: Planned: prompt-driven Manager decision-making — on each heartbeat the Manager reviews the implementer and decides how to keep the campaign moving, governed by a time-varying autonomy bias and optional research-backed recommendations; relatively stateless, with minimal per-request state.
   :END:
 
@@ -52,25 +52,25 @@
 
 ** M1: Decision Delivery via the Session Abstraction
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :external_prereqs: Session-Lifecycle.milestones.org#M1 Session-Lifecycle.milestones.org#M2
    :END:
 
 *** Deliverables
-    - [ ] Wire the manager harness =sendPrompt(sessionId, text)= seam and the feedback-response path through =Session::deliver= (instead of the human-only REST poll path)
-    - [ ] Delivery resumes the session if it has gone Dormant while parked; pushes if Live
-    - [ ] For the answer-a-blocking-question case, record the reply against the originating feedback request (lifecycle → =Answered=) and emit =SessionResumed= with deliverer = Manager
-    - [ ] Continue/steer messages (turn-end "please continue") are delivered the same way without being mislabeled as unblocking a parked session
+    - [X] Wire the manager harness =sendPrompt(sessionId, text)= seam and the feedback-response path through =Session::deliver= (instead of the human-only REST poll path) — =ah-manager-agent::delivery::ManagerDelivery= carries out a M0 =DecisionOutcome= exclusively via =Session::deliver(.., SessionDeliverer::Manager)=; wired in production by =ah-rest-server::session_delivery::deliver_manager_decision=
+    - [X] Delivery resumes the session if it has gone Dormant while parked; pushes if Live — routing is =Session::deliver='s existing push-vs-resume logic (SL M1/M2), reused, not reimplemented; =DeliveredDecision::resumed_dormant= reports which path ran
+    - [X] For the answer-a-blocking-question case, record the reply against the originating feedback request (lifecycle → =Answered=) and emit =SessionResumed= with deliverer = Manager — the parked path advances the request via the =FeedbackAnswerSink= seam (=RestFeedbackAnswerSink= → store =respond=, sets =FeedbackStatus::Answered=) before delivering, and the recorded =SessionResumed= carries =deliverer = Manager=
+    - [X] Continue/steer messages (turn-end "please continue") are delivered the same way without being mislabeled as unblocking a parked session — the answer-vs-continue path is chosen from the originating =DecisionPoint= (parked vs turn-end), so a turn-end continuation never touches a feedback request; both still emit =SessionResumed{deliverer=Manager}= when they resume a dormant session
 
 *** Verification
     - test_name: e2e_manager_decision_delivered_live_and_dormant
       description: A Manager decision is pushed to a live session and resumes a dormant one; the agent continues with the message
-      status: pending
+      status: passing
 
     - test_name: test_manager_answer_marks_feedback_answered
       description: When answering a blocking question, the originating feedback request reaches Answered and SessionResumed records deliverer = Manager
-      status: pending
+      status: passing
 
 ** M2: Autonomy Bias & Time-Curve
    :PROPERTIES:

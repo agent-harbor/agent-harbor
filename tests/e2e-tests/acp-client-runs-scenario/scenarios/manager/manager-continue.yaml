@@ -1,0 +1,18 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Manager-Decision-Making M1 — scripted turn-end continue decision.
+# Served by the LLM API Proxy in test-server mode; the Manager's production
+# HttpManagerLlm posts the assembled prompt (which embeds MDM-MARKER-TURNEND) and
+# receives this typed JSON action back.
+name: Manager Continue Decision M1
+description: Scripted Manager turn-end continue decision via the LLM API Proxy
+tags: [manager, manager-decision, m1]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'MDM-MARKER-TURNEND'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: '{"action":"continue","message":"Great progress — please continue with the next step."}'
