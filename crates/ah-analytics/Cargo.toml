@@ -1,0 +1,20 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-analytics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Session-analytics foundation: typed metric store, generic event-stream metric processor, session activity model, and session/project/global rollups"
+
+[dependencies]
+ah-hang-diag = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]

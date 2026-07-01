@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Implement M0 — the analytics foundation: the metric store + generic event-stream metric processor + session schema (role, project_id) + lifecycle-event consumption. The prevented-halts metric is then built on it in M1, like any other derived metric.
-  :last_updated: 2026-06-24
-  :current_milestone: M0
+  :last_updated: 2026-07-01
+  :current_milestone: M1
   :executive_summary: Planned: prevented-halts metric + open-source session/project/global analytics, replacing the raw snapshot count with a prevented-halts indicator and adding snapshot/disk reclamation and an Analytics screen.
   :END:
 
@@ -26,52 +26,59 @@
 
 ** M0: Analytics Foundation & Metric Collection
    :PROPERTIES:
-   :status: planned
-   :depends_on:
+   :status: completed
    :external_prereqs: Session-Lifecycle.milestones.org#M3
    :END:
 
 *** Deliverables
-    - [ ] FOUNDATION (greenfield): a typed analytics store — sample/counter tables fed from the existing recorder/=TurnComplete=/event pipeline — with project/global tiers as =GROUP BY=/replay rollups (no analytics store exists today; mirror the =delegated_agent_*counters= precedent)
-    - [ ] FOUNDATION (processor): a generic event-stream metric processor that derives counters/series from recorded events (the prevented-halts metric in M1 is one such derivation, not a special case)
-    - [ ] FOUNDATION (schema): persist agent =role= on session records (today a TS-only loop-driver tag) and promote =project_id= from the =runtime_config= JSON blob to an indexed column
-    - [ ] FOUNDATION (events): consume the canonical session lifecycle events (=SessionStarted=/=SessionAwaitingInput=/=SessionResumed=/=SessionEnded=) built by the [[file:Session-Lifecycle.milestones.org][Session Lifecycle]] initiative (M3); derive the human-input idle/turn boundaries from them (=TurnComplete= is an LLM turn, not the human-input turn)
-    - [ ] Per-session counters and series for the generic metrics in [[file:Session-Analytics.md][Session Analytics]] (agent wait time, context occupancy, models used, tokens) — prevented halts is built on this foundation in M1
-    - [ ] Agent wait time capture: record LLM request START/latency in the proxy/MITM (today only a response-receipt timestamp exists) and surface the proxy's already-measured credential/rate-limit wait durations as structured data, so model-wait vs proxy-wait is derivable
-    - [ ] CPU/IO metric: ship CPU-time vs I/O-BYTES first (both already sampled); I/O-WAIT-seconds requires adding =delayacct_blkio_ticks= sampling (Linux) — not collected today
-    - [ ] Historize context occupancy from =TurnComplete= (live-only today), tagged by the persisted role and project
-    - [ ] Session Activity Model on the new lifecycle events: a Manager-resolved question keeps the session non-idle and does not close a turn — only an unanswered request for human input counts as idle
-    - [ ] Average session non-idle time, average turn time, and average idle time, with per-project and global rollups
-    - [ ] Average human response time to feedback requests from the =feedback_requests= table (=created_at=/=updated_at=/=status= — feasible now; excludes Manager-resolved; reported with response rate), per-project and global
+    - [X] FOUNDATION (greenfield): a typed analytics store — sample/counter tables fed from the existing recorder/=TurnComplete=/event pipeline — with project/global tiers as =GROUP BY=/replay rollups (no analytics store exists today; mirror the =delegated_agent_*counters= precedent) — =crates/ah-analytics/src/store.rs= (=AnalyticsStore=, =Counter=, =SamplePoint=) + the =analytics_counters=/=analytics_samples= SQL projection in =crates/ah-local-db/migrations/20260624000001_add_analytics_store.up.sql= (mirrors the =delegated_agent_outbound_counters= precedent); fed via =crates/ah-analytics/src/pipeline.rs=
+    - [X] FOUNDATION (processor): a generic event-stream metric processor that derives counters/series from recorded events (the prevented-halts metric in M1 is one such derivation, not a special case) — =crates/ah-analytics/src/processor.rs= (=MetricProcessor=, =Derivation= trait; M1 plugs in by registration, proven by =extra_derivation_registers_without_touching_processor=)
+    - [X] FOUNDATION (schema): persist agent =role= on session records (today a TS-only loop-driver tag) and promote =project_id= from the =runtime_config= JSON blob to an indexed column — =crates/ah-local-db/migrations/20260624000002_add_session_role_project.up.sql= (indexed =role= + =project_id= columns)
+    - [X] FOUNDATION (events): consume the canonical session lifecycle events (=SessionStarted=/=SessionAwaitingInput=/=SessionResumed=/=SessionEnded=) built by the [[file:Session-Lifecycle.milestones.org][Session Lifecycle]] initiative (M3); derive the human-input idle/turn boundaries from them (=TurnComplete= is an LLM turn, not the human-input turn) — =crates/ah-analytics/src/activity.rs= (=reconstruct=) + =crates/ah-analytics/src/pipeline.rs= (decodes durable =session_events= log rows, replays them)
+    - [X] Per-session counters and series for the generic metrics in [[file:Session-Analytics.md][Session Analytics]] (agent wait time, context occupancy, models used, tokens) — prevented halts is built on this foundation in M1 — =crates/ah-analytics/src/processor.rs= (=TokenAndModelDerivation=, =ContextOccupancyDerivation=) + =crates/ah-analytics/src/wait_time.rs=
+    - [X] Agent wait time capture: record LLM request START/latency in the proxy/MITM (previously only a response-receipt timestamp existed) and surface the proxy's already-measured credential/rate-limit wait durations as structured data, so model-wait vs proxy-wait is derivable — =crates/llm-api-proxy/src/notification_socket.rs= (=LlmApiCallData= gains =request_started_at_ns=/=latency_ms=/=credential_wait_ms=/=rate_limit_wait_ms= + =model_wait_ms()=/=proxy_wait_ms()=) + =crates/llm-api-proxy/src/proxy.rs= (=RequestWaitTiming= accumulated in the credential-switch/overload loop) + =crates/llm-api-proxy/src/metrics/mod.rs= (=record_request_wait=); the LIVE MITM emit path now carries the real measured timing rather than hardcoded zeros — =crates/llm-api-proxy/src/mitm.rs= (=MitmCapture.timing= / =RequestTiming= measured around the upstream forward in the HTTP/1.1 and h2 handlers, read into =LlmApiCallData= at the emit site); analytics projection in =crates/ah-analytics/src/wait_time.rs=
+    - [X] CPU/IO metric: ship CPU-time vs I/O-BYTES first (both already sampled); I/O-WAIT-seconds requires adding =delayacct_blkio_ticks= sampling (Linux) — not collected today — =crates/ah-analytics/src/cpu_io.rs= (bytes basis default, wait-seconds basis when available) + =crates/ah-hang-diag/src/progress/linux/iowait.rs= (=delayacct_blkio_ticks= sampler, wired into =LinuxProgressSampler=)
+    - [X] Historize context occupancy from =TurnComplete= (live-only today), tagged by the persisted role and project — =crates/ah-analytics/src/processor.rs= (=ContextOccupancyDerivation= emits one persisted sample per turn, bucketed =role=…;project=…=)
+    - [X] Session Activity Model on the new lifecycle events: a Manager-resolved question keeps the session non-idle and does not close a turn — only an unanswered request for human input counts as idle — =crates/ah-analytics/src/activity.rs= (Manager/System resume folds the await span into the enclosing turn; unresolved await is a non-response, not idle)
+    - [X] Average session non-idle time, average turn time, and average idle time, with per-project and global rollups — =crates/ah-analytics/src/rollup.rs= (=average_activity=, =roll_up_activity=)
+    - [X] Average human response time to feedback requests from the =feedback_requests= table (=created_at=/=updated_at=/=status= — feasible now; excludes Manager-resolved; reported with response rate), per-project and global — =crates/ah-analytics/src/feedback.rs= (=summarize=; Manager-resolved fully excluded, non-responses in denominator only, response rate reported)
 
 *** Verification
     - test_name: test_metric_rollup_session_to_project_to_global
       description: Counters sum and series re-bucket correctly across session, project, and global tiers
-      status: pending
+      status: passing
 
     - test_name: test_cpu_io_ratio_from_resource_sampler
       description: CPU-time vs I/O-bytes ratio is derived per process from existing samples; if delayacct is added, CPU-time vs I/O-wait-seconds is verified instead
-      status: pending
+      status: passing
 
     - test_name: test_context_heatmap_bucketed_by_role
       description: Historized context occupancy series are bucketed by project and by the persisted agent role
-      status: pending
+      status: passing
 
     - test_name: test_activity_model_idle_nonidle_turn_intervals
       description: Idle/non-idle/turn intervals are reconstructed from lifecycle events; a Manager-resolved question keeps the session non-idle and does not close a turn, while an unanswered request for human input counts as idle
-      status: pending
+      status: passing
 
     - test_name: test_average_nonidle_turn_idle_rollups
       description: Average session non-idle time, average turn time, and average idle time roll up correctly per project and globally
-      status: pending
+      status: passing
 
     - test_name: test_average_human_response_time_to_feedback
       description: Average human response time is measured per feedback request, excludes Manager-resolved questions and non-responses (cancel/expiry/termination), reports response rate, and rolls up per project and globally
-      status: pending
+      status: passing
 
     - test_name: test_agent_wait_time_from_request_timing
       description: Model-wait and proxy-wait are derived from captured request start/latency and structured proxy wait durations, not from a response-receipt timestamp alone
-      status: pending
+      status: passing
+
+    - test_name: raw_tls_mitm_emits_live_request_timing
+      description: A request driven end-to-end through the raw TLS MITM listener (mocked, delayed upstream) yields an emitted LlmApiCallData with real non-zero request_started_at_ns and latency_ms (>= injected delay), proving the live emit path carries measured timing rather than hardcoded zeros; proxy_wait_ms is 0 and model_wait_ms equals latency for a single-send forward
+      status: passing
+
+    - test_name: llm_api_call_data_carries_capture_request_timing
+      description: The MITM emit reads per-request timing off MitmCapture; a capture with a simulated credential+rate-limit wait surfaces proxy_wait_ms > 0 on the record with model_wait_ms = latency - proxy_wait
+      status: passing
 
 ** M1: Prevented-Halts Metric & Source Events
    :PROPERTIES:

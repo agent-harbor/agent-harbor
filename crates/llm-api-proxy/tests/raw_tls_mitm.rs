@@ -141,6 +141,159 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
     mitm_task.abort();
 }
 
+/// Session-Analytics M0 (deliverable 6, agent-wait-time capture), LIVE path.
+///
+/// Drives a real request through the raw TLS MITM listener with a mocked
+/// upstream that delays its response by a fixed amount, then asserts the
+/// emitted `LlmApiCallData` carries REAL non-zero timing (not the hardcoded
+/// zeros the emit site used before this fix): a plausible
+/// `request_started_at_ns`, a `latency_ms` at least as large as the injected
+/// upstream delay, and — since the raw forward absorbs no credential/rate-limit
+/// recovery — `proxy_wait_ms == 0` with `model_wait_ms == latency_ms`. This is
+/// what makes `ah_analytics::wait_time::decompose` meaningful end-to-end rather
+/// than only on a hand-built `RequestTiming`.
+///
+/// @tag analytics
+/// @spec specs/Public/Session-Analytics.milestones.org#M0
+#[tokio::test]
+async fn raw_tls_mitm_emits_live_request_timing() {
+    let temp = tempdir().expect("tempdir");
+
+    let mitm_ca = generate_ca("agent-harbor-mitm-timing-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    let upstream_ca = generate_ca("agent-harbor-upstream-timing-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    // Upstream stalls for 120ms before answering; the MITM latency measurement
+    // must be at least this large.
+    const UPSTREAM_DELAY: Duration = Duration::from_millis(120);
+    let (upstream_addr, mut upstream_rx) = start_upstream_https_with_response(
+        upstream_ca,
+        upstream_leaf,
+        UpstreamResponse::DelayedJson(br#"{"ok":true,"source":"upstream"}"#, UPSTREAM_DELAY),
+    )
+    .await;
+
+    // Window around the whole exchange, so we can bound request_started_at_ns.
+    let before_ns = unix_nanos_now();
+
+    let (capture_tx, mut capture_rx) = broadcast::channel(8);
+    let (event_tx, mut event_rx) = broadcast::channel(8);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            "api.test.local".to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        capture_tx: Some(capture_tx),
+        event_tx: Some(event_tx),
+        request_shield_runtime: None,
+        response_rehydrator: None,
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        plaintext_dir: None,
+        task_tracker: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes()).expect("mitm root cert"),
+        )
+        .resolve("api.test.local", mitm_addr)
+        .build()
+        .expect("build client");
+
+    let response = client
+        .post("https://api.test.local/v1/messages")
+        .json(&serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .expect("send through mitm");
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let _ = response.text().await.expect("response text");
+
+    let _ = upstream_rx.recv().await.expect("upstream observed request");
+    let after_ns = unix_nanos_now();
+
+    // The capture-side metadata carries the same timing.
+    let capture = capture_rx.recv().await.expect("mitm capture metadata");
+    assert!(
+        capture.timing.request_started_at_ns >= before_ns
+            && capture.timing.request_started_at_ns <= after_ns,
+        "capture start {} out of window [{before_ns}, {after_ns}]",
+        capture.timing.request_started_at_ns
+    );
+    assert!(
+        capture.timing.latency_ms >= UPSTREAM_DELAY.as_millis() as u64,
+        "capture latency {} < injected delay {}ms",
+        capture.timing.latency_ms,
+        UPSTREAM_DELAY.as_millis()
+    );
+
+    // The emitted per-call record — what analytics consumes — carries real,
+    // non-zero timing rather than the old hardcoded zeros.
+    let event = event_rx.recv().await.expect("llm api call event");
+    let data = match event {
+        ExpectedEventRequest::LlmApiCall(data) => data,
+        other => panic!("expected LlmApiCall event, got {other:?}"),
+    };
+    assert_ne!(
+        data.request_started_at_ns, 0,
+        "live emit must carry a real request start"
+    );
+    assert!(
+        data.request_started_at_ns >= before_ns && data.request_started_at_ns <= after_ns,
+        "emit start {} out of window [{before_ns}, {after_ns}]",
+        data.request_started_at_ns
+    );
+    assert!(
+        data.latency_ms >= UPSTREAM_DELAY.as_millis() as u64,
+        "emit latency {} < injected delay {}ms",
+        data.latency_ms,
+        UPSTREAM_DELAY.as_millis()
+    );
+    // Raw forward performs a single send with no transparent recovery, so the
+    // whole latency is model-wait and none is proxy-wait.
+    assert_eq!(data.proxy_wait_ms(), 0);
+    assert_eq!(data.model_wait_ms(), data.latency_ms);
+
+    mitm_task.abort();
+}
+
+/// Wall-clock now as nanoseconds since the Unix epoch, matching how the proxy
+/// stamps `request_started_at_ns`.
+fn unix_nanos_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
 #[tokio::test]
 async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
     let temp = tempdir().expect("tempdir");
@@ -542,6 +695,9 @@ async fn start_upstream_https(
 
 enum UpstreamResponse {
     FixedJson(&'static [u8]),
+    /// Fixed JSON body served after a fixed delay, so the MITM-measured
+    /// request latency is reliably non-zero (agent-wait-time capture test).
+    DelayedJson(&'static [u8], Duration),
     Sse(Vec<&'static str>),
 }
 
@@ -588,6 +744,20 @@ async fn start_upstream_https_with_response(
                     .await
                     .expect("write response head");
                 stream.write_all(body).await.expect("write response body");
+            }
+            UpstreamResponse::DelayedJson(body, delay) => {
+                tokio::time::sleep(delay).await;
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("write delayed response head");
+                stream.write_all(body).await.expect("write delayed response body");
             }
             UpstreamResponse::Sse(chunks) => {
                 stream

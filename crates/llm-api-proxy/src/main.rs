@@ -5255,6 +5255,11 @@ fn broadcast_llm_api_call_openai(
         raw_usage_json: usage.and_then(|u| serde_json::to_vec(u).ok()).unwrap_or_default(),
         response_summary: response_summary.as_bytes().to_vec(),
         received_at_ns: now_ns,
+        // Event-extraction path: no per-request timing/wait context here.
+        request_started_at_ns: 0,
+        latency_ms: 0,
+        credential_wait_ms: 0,
+        rate_limit_wait_ms: 0,
     };
 
     tracing::debug!(
@@ -5342,6 +5347,11 @@ fn broadcast_llm_api_call_anthropic(
         raw_usage_json: usage.and_then(|u| serde_json::to_vec(u).ok()).unwrap_or_default(),
         response_summary: response_summary.as_bytes().to_vec(),
         received_at_ns: now_ns,
+        // Event-extraction path: no per-request timing/wait context here.
+        request_started_at_ns: 0,
+        latency_ms: 0,
+        credential_wait_ms: 0,
+        rate_limit_wait_ms: 0,
     };
 
     tracing::debug!(

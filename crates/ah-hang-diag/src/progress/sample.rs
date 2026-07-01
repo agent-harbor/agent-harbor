@@ -85,6 +85,19 @@ pub struct ProgressSample {
     /// equivalent APIs on other platforms.
     pub io_bytes: u64,
 
+    /// Cumulative block-I/O *wait* time in microseconds, if available.
+    ///
+    /// Sourced from `delayacct_blkio_ticks` (field 42 of `/proc/[pid]/stat`) on
+    /// Linux kernels built with `CONFIG_TASK_DELAY_ACCT` and with delay
+    /// accounting enabled. Unlike [`io_bytes`](Self::io_bytes) (throughput),
+    /// this is the time the task was *blocked* on synchronous block I/O — the
+    /// component the Session-Analytics CPU-vs-I/O-wait ratio wants. `None` when
+    /// delay accounting is unavailable (older kernels, non-Linux, or the
+    /// counter reads as unsupported), in which case analytics fall back to the
+    /// CPU-time-vs-I/O-**bytes** ratio (see
+    /// `specs/Public/Session-Analytics.md` §"CPU-time vs. I/O-wait ratio").
+    pub io_wait_us: Option<u64>,
+
     /// Cumulative bytes sent and received over network.
     ///
     /// This tracks network I/O separately from file I/O since network
@@ -119,6 +132,7 @@ impl ProgressSample {
             syscall_count: None,
             file_changes_count: 0,
             io_bytes: 0,
+            io_wait_us: None,
             network_bytes: 0,
             output_bytes: 0,
             stack_hash: None,
@@ -153,6 +167,10 @@ impl ProgressSample {
             },
             file_changes_count: self.file_changes_count.saturating_sub(previous.file_changes_count),
             io_bytes: self.io_bytes.saturating_sub(previous.io_bytes),
+            io_wait_us: match (self.io_wait_us, previous.io_wait_us) {
+                (Some(curr), Some(prev)) => Some(curr.saturating_sub(prev)),
+                _ => None,
+            },
             network_bytes: self.network_bytes.saturating_sub(previous.network_bytes),
             output_bytes: self.output_bytes.saturating_sub(previous.output_bytes),
             // Stack hash is not a cumulative counter, so delta doesn't apply
@@ -268,6 +286,12 @@ impl ProgressSampleBuilder {
     /// Sets the I/O bytes (read + write).
     pub fn io_bytes(mut self, value: u64) -> Self {
         self.sample.io_bytes = value;
+        self
+    }
+
+    /// Sets the block-I/O wait time in microseconds (`delayacct_blkio_ticks`).
+    pub fn io_wait_us(mut self, value: Option<u64>) -> Self {
+        self.sample.io_wait_us = value;
         self
     }
 

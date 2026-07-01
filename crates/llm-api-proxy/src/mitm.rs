@@ -130,6 +130,30 @@ pub struct TlsMitmConfig {
     pub task_tracker: Option<TaskTracker>,
 }
 
+/// Per-request wall-clock + proxy-wait timing measured around a live MITM
+/// forward, so the emitted [`LlmApiCallData`] carries real timing rather than
+/// zeros (Session-Analytics M0 agent-wait-time capture).
+///
+/// `request_started_at_ns` / `latency_ms` are measured on the live request path
+/// (around the upstream forward). `credential_wait_ms` / `rate_limit_wait_ms`
+/// carry any proxy-attributable wait the forward absorbed transparently
+/// (credential rotation / 429-529 throttle). The raw TLS MITM forward performs
+/// a single upstream send with no such recovery, so those two are `0` there;
+/// the fields are plumbed so a path that DOES recover can surface it, and so
+/// `ah_analytics::wait_time::decompose` can split model-wait vs proxy-wait
+/// end-to-end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestTiming {
+    /// Wall-clock at request start (ns since Unix epoch); `0` if uncaptured.
+    pub request_started_at_ns: u64,
+    /// Total wall-clock the request was outstanding (start → response), ms.
+    pub latency_ms: u64,
+    /// Proxy-attributable credential-rotation wait absorbed inside the request, ms.
+    pub credential_wait_ms: u64,
+    /// Proxy-attributable rate-limit-absorb wait absorbed inside the request, ms.
+    pub rate_limit_wait_ms: u64,
+}
+
 /// Metadata captured for a completed MITM exchange.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MitmCapture {
@@ -140,6 +164,10 @@ pub struct MitmCapture {
     pub status: u16,
     pub request_body_bytes: usize,
     pub response_body_bytes: usize,
+    /// Per-request timing measured on the live forward (M0 agent-wait-time
+    /// capture). See [`RequestTiming`]. Defaults to all-zero for construction
+    /// sites without a live request context (e.g. WebSocket summaries).
+    pub timing: RequestTiming,
 }
 
 /// Generated local CA material.
@@ -468,6 +496,11 @@ where
         None => None,
     };
 
+    // Session-Analytics M0 agent-wait-time capture: measure the live request
+    // window (wall-clock start + total latency) around the upstream forward so
+    // the emitted `LlmApiCallData` carries real timing, not zeros.
+    let request_started_at_ns = now_unix_nanos();
+    let request_started = std::time::Instant::now();
     let response = builder.send().await.context("forward upstream request")?;
     let status = response.status();
     let headers = response.headers().clone();
@@ -491,6 +524,7 @@ where
         &origin_host,
     )
     .await?;
+    let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
         origin_host,
@@ -500,6 +534,14 @@ where
         status: status.as_u16(),
         request_body_bytes: request_body.len(),
         response_body_bytes,
+        timing: RequestTiming {
+            request_started_at_ns,
+            latency_ms,
+            // The raw TLS forward performs a single send with no transparent
+            // credential/rate-limit recovery, so no proxy-wait is attributable.
+            credential_wait_ms: 0,
+            rate_limit_wait_ms: 0,
+        },
     };
     if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
@@ -638,6 +680,9 @@ async fn handle_h2_request(
         None => None,
     };
 
+    // Session-Analytics M0 agent-wait-time capture (see the HTTP/1.1 path).
+    let request_started_at_ns = now_unix_nanos();
+    let request_started = std::time::Instant::now();
     let response = builder.send().await.context("forward upstream h2 request")?;
     let status = response.status();
     let headers = response.headers().clone();
@@ -668,6 +713,7 @@ async fn handle_h2_request(
         &origin_host,
     )
     .await?;
+    let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
         origin_host,
@@ -677,6 +723,12 @@ async fn handle_h2_request(
         status: status.as_u16(),
         request_body_bytes: request_body.len(),
         response_body_bytes,
+        timing: RequestTiming {
+            request_started_at_ns,
+            latency_ms,
+            credential_wait_ms: 0,
+            rate_limit_wait_ms: 0,
+        },
     };
     if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
@@ -882,6 +934,9 @@ where
         status: reqwest::StatusCode::SWITCHING_PROTOCOLS.as_u16(),
         request_body_bytes,
         response_body_bytes,
+        // Long-lived WebSocket tunnel: no discrete request/response latency
+        // window, so timing defaults to zero.
+        timing: RequestTiming::default(),
     };
     if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
@@ -1128,6 +1183,9 @@ fn emit_websocket_llm_api_call(
         status: reqwest::StatusCode::SWITCHING_PROTOCOLS.as_u16(),
         request_body_bytes,
         response_body_bytes,
+        // WebSocket summary emit: no discrete live-forward timing window here
+        // (the exchange is a long-lived stream), so timing defaults to zero.
+        timing: RequestTiming::default(),
     };
     let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
         &capture,
@@ -1825,6 +1883,12 @@ fn first_pem_cert_der(pem: &str) -> Result<Vec<u8>> {
     Ok(cert.to_vec())
 }
 
+/// Wall-clock now as nanoseconds since the Unix epoch (`0` if unrepresentable),
+/// consistent with how [`LlmApiCallData::received_at_ns`] is stamped.
+fn now_unix_nanos() -> u64 {
+    Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
+}
+
 fn llm_api_call_data(
     capture: &MitmCapture,
     request_body: &[u8],
@@ -1914,6 +1978,16 @@ fn llm_api_call_data(
         raw_usage_json: usage.and_then(|usage| serde_json::to_vec(usage).ok()).unwrap_or_default(),
         response_summary: response_summary.into_bytes(),
         received_at_ns: Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+        // Session-Analytics M0 agent-wait-time capture: carry the per-request
+        // timing measured around the live upstream forward. `request_started_at_ns`
+        // and `latency_ms` are real on the live MITM path; the credential /
+        // rate-limit waits are non-zero only when a path absorbed such recovery
+        // (the raw TLS forward does a single send, so those stay zero there).
+        // A consumer decomposes model-wait vs proxy-wait from these fields.
+        request_started_at_ns: capture.timing.request_started_at_ns,
+        latency_ms: capture.timing.latency_ms,
+        credential_wait_ms: capture.timing.credential_wait_ms,
+        rate_limit_wait_ms: capture.timing.rate_limit_wait_ms,
     }
 }
 
@@ -2864,7 +2938,51 @@ mod tests {
             status: 200,
             request_body_bytes: 0,
             response_body_bytes: 0,
+            timing: RequestTiming::default(),
         }
+    }
+
+    #[test]
+    fn llm_api_call_data_carries_capture_request_timing() {
+        // Session-Analytics M0 (agent-wait-time capture): the emit reads the
+        // per-request timing off the `MitmCapture` rather than hardcoding zeros.
+        // A capture carrying a measured start/latency + simulated proxy waits
+        // must surface on the record, and the proxy/model split must follow.
+        let mut capture = test_capture();
+        capture.timing = RequestTiming {
+            request_started_at_ns: 1_700_000_000_000_000_000,
+            latency_ms: 2_000,
+            credential_wait_ms: 300,
+            rate_limit_wait_ms: 700,
+        };
+        let request = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+        let response = br#"{"usage":{"prompt_tokens":1,"completion_tokens":1},"choices":[]}"#;
+
+        let data = llm_api_call_data(&capture, request, response);
+
+        assert_eq!(data.request_started_at_ns, 1_700_000_000_000_000_000);
+        assert_eq!(data.latency_ms, 2_000);
+        assert_eq!(data.credential_wait_ms, 300);
+        assert_eq!(data.rate_limit_wait_ms, 700);
+        // The derivations Session-Analytics consumes.
+        assert_eq!(data.proxy_wait_ms(), 1_000);
+        assert_eq!(data.model_wait_ms(), 1_000);
+    }
+
+    #[test]
+    fn llm_api_call_data_defaults_timing_to_zero_without_context() {
+        // Construction sites without a live-forward window (WebSocket summary,
+        // offline extraction) keep zeros — decompose then treats it as pure
+        // (unknown) model-wait, never a spurious proxy-wait.
+        let data = llm_api_call_data(
+            &test_capture(),
+            br#"{"model":"m","messages":[]}"#,
+            br#"{"choices":[]}"#,
+        );
+        assert_eq!(data.request_started_at_ns, 0);
+        assert_eq!(data.latency_ms, 0);
+        assert_eq!(data.proxy_wait_ms(), 0);
+        assert_eq!(data.model_wait_ms(), 0);
     }
 
     #[test]

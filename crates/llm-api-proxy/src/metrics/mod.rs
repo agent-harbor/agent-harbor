@@ -24,6 +24,12 @@ pub struct MetricsCollector {
     total_prompt_tokens: AtomicU64,
     total_completion_tokens: AtomicU64,
     active_requests: AtomicUsize,
+    // Session-Analytics M0 agent-wait-time capture: the proxy-attributable wait
+    // durations the proxy absorbs transparently (credential rotation + capacity
+    // throttle). Previously discarded to `warn!` logs; kept here as structured
+    // data so model-wait vs proxy-wait is derivable.
+    total_credential_wait_ms: AtomicU64,
+    total_rate_limit_wait_ms: AtomicU64,
 }
 
 impl MetricsCollector {
@@ -40,7 +46,35 @@ impl MetricsCollector {
             total_prompt_tokens: AtomicU64::new(0),
             total_completion_tokens: AtomicU64::new(0),
             active_requests: AtomicUsize::new(0),
+            total_credential_wait_ms: AtomicU64::new(0),
+            total_rate_limit_wait_ms: AtomicU64::new(0),
         })
+    }
+
+    /// Record the proxy-attributable wait (credential rotation + capacity
+    /// throttle) a request incurred while the proxy recovered transparently.
+    ///
+    /// Session-Analytics M0: this is the structured surfacing of the proxy's
+    /// already-measured wait durations (previously only `warn!`-logged), so a
+    /// consumer can decompose agent wait time into model-wait vs proxy-wait.
+    pub async fn record_request_wait(
+        &self,
+        request: &crate::proxy::ProxyRequest,
+        timing: &crate::proxy::RequestWaitTiming,
+    ) {
+        if timing.credential_wait_ms == 0 && timing.rate_limit_wait_ms == 0 {
+            return;
+        }
+        self.total_credential_wait_ms
+            .fetch_add(timing.credential_wait_ms, Ordering::Relaxed);
+        self.total_rate_limit_wait_ms
+            .fetch_add(timing.rate_limit_wait_ms, Ordering::Relaxed);
+        tracing::debug!(
+            request_id = %request.request_id,
+            credential_wait_ms = timing.credential_wait_ms,
+            rate_limit_wait_ms = timing.rate_limit_wait_ms,
+            "Captured structured proxy-wait for request"
+        );
     }
 
     /// Record the start of a request
@@ -131,6 +165,8 @@ impl MetricsCollector {
             total_prompt_tokens: self.total_prompt_tokens.load(Ordering::Relaxed),
             total_completion_tokens: self.total_completion_tokens.load(Ordering::Relaxed),
             active_requests: self.active_requests.load(Ordering::Relaxed),
+            total_credential_wait_ms: self.total_credential_wait_ms.load(Ordering::Relaxed),
+            total_rate_limit_wait_ms: self.total_rate_limit_wait_ms.load(Ordering::Relaxed),
         })
     }
 
@@ -158,6 +194,11 @@ pub struct MetricsSnapshot {
     pub total_completion_tokens: u64,
     /// Number of currently active requests
     pub active_requests: usize,
+    /// Total proxy-attributable credential-rotation wait across all requests, ms
+    /// (Session-Analytics M0 agent-wait-time capture).
+    pub total_credential_wait_ms: u64,
+    /// Total proxy-attributable rate-limit-absorb wait across all requests, ms.
+    pub total_rate_limit_wait_ms: u64,
 }
 
 /// Request metrics

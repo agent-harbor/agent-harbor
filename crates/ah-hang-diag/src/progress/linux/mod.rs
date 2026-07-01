@@ -49,6 +49,7 @@
 pub mod cpu;
 pub mod files;
 pub mod io;
+pub mod iowait;
 pub mod network;
 pub mod syscall;
 
@@ -60,6 +61,7 @@ use std::sync::Mutex;
 pub use cpu::{CpuSampleError, CpuSampler, CpuTimeSample};
 pub use files::FileChangeStats;
 pub use io::{IoBytesSample, IoSampleError, IoSampler};
+pub use iowait::IoWaitSampler;
 pub use network::{NetworkBytesSample, NetworkSampleError, NetworkSampler};
 pub use syscall::{SyscallSample, SyscallSampleError, SyscallSampler, SyscallState};
 
@@ -167,6 +169,8 @@ pub struct LinuxProgressSampler {
     cpu_sampler: CpuSampler,
     /// I/O bytes sampler.
     io_sampler: IoSampler,
+    /// Block-I/O wait-time sampler (`delayacct_blkio_ticks`).
+    io_wait_sampler: IoWaitSampler,
     /// Syscall activity sampler.
     syscall_sampler: SyscallSampler,
     /// Network bytes sampler.
@@ -211,6 +215,7 @@ impl LinuxProgressSampler {
         Self {
             cpu_sampler: CpuSampler::new(),
             io_sampler: IoSampler::new(),
+            io_wait_sampler: IoWaitSampler::new(),
             syscall_sampler: SyscallSampler::new(),
             network_sampler: NetworkSampler::new(),
             file_watcher: Mutex::new(file_watcher),
@@ -329,6 +334,10 @@ impl ProgressSampler for LinuxProgressSampler {
                     // Graceful degradation
                 }
             }
+            // Block-I/O wait time from delayacct (advisory: None when the
+            // counter is unavailable, so analytics fall back to the I/O-bytes
+            // ratio — see iowait.rs).
+            builder = builder.io_wait_us(self.io_wait_sampler.sample_us(pid));
         }
 
         // Sample syscall activity

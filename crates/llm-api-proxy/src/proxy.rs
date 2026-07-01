@@ -1893,17 +1893,27 @@ impl LlmApiProxy {
         let converted_request = self.convert_request_for_provider(request, &provider).await?;
 
         // Send request to provider, switching stored credentials on account
-        // or quota faults when this session provided alternates.
+        // or quota faults when this session provided alternates. The
+        // credential/rate-limit wait durations the proxy absorbs transparently
+        // are accumulated here so model-wait vs proxy-wait is derivable
+        // downstream (Session-Analytics M0 agent-wait-time capture).
+        let mut wait_timing = RequestWaitTiming::default();
         let response = if session_config.as_ref().is_some_and(|config| config.auto_switch_enabled) {
             self.send_provider_request_with_credential_switching(
                 api_key.as_deref(),
                 &provider,
                 converted_request,
+                &mut wait_timing,
             )
             .await?
         } else {
             self.send_provider_request(&provider, converted_request).await?
         };
+
+        // Surface the structured proxy-wait so it is captured (not discarded to
+        // logs, the prior behavior). The metrics collector is the proxy-side
+        // sink; the emitted `LlmApiCallData` carries the same fields.
+        self.metrics.record_request_wait(request, &wait_timing).await;
 
         // Convert response back to client's expected format
         let final_response = self.convert_response_for_client(response, request).await?;
@@ -2292,6 +2302,7 @@ impl LlmApiProxy {
         api_key: Option<&str>,
         provider: &ProviderInfo,
         request: serde_json::Value,
+        timing: &mut RequestWaitTiming,
     ) -> Result<ProviderResponse> {
         let Some(api_key) = api_key else {
             return self.send_provider_request(provider, request).await;
@@ -2362,6 +2373,9 @@ impl LlmApiProxy {
                     cumulative_wait_ms = total_overload_wait.as_millis(),
                     "Honoring upstream capacity throttle; holding request open"
                 );
+                // Structured proxy-wait capture: this held-open interval is
+                // rate-limit-absorb time the agent waited (Session-Analytics M0).
+                timing.add_rate_limit_wait(wait);
                 tokio::time::sleep(wait).await;
                 continue;
             }
@@ -2396,6 +2410,11 @@ impl LlmApiProxy {
                 }
             }
 
+            // Time the transparent credential rotation (refresh + switch): this
+            // is proxy-wait the agent incurred, captured as structured data so
+            // model-wait vs proxy-wait is derivable (Session-Analytics M0).
+            let credential_switch_started = Instant::now();
+
             if let Err(error) = self
                 .session_manager
                 .refresh_dynamic_credentials_for_provider(api_key, &active_provider.name)
@@ -2408,11 +2427,13 @@ impl LlmApiProxy {
                 );
             }
 
-            let Some((credential, switch_count)) = self
+            let switch_result = self
                 .session_manager
                 .switch_to_next_credential(api_key, &active_provider.name)
-                .await
-            else {
+                .await;
+            timing.add_credential_wait(credential_switch_started.elapsed());
+
+            let Some((credential, switch_count)) = switch_result else {
                 return Err(Error::CredentialsExhausted {
                     provider: active_provider.name,
                     message: format!(
@@ -2990,6 +3011,33 @@ pub struct ProviderResponse {
     pub headers: std::collections::HashMap<String, String>,
     /// SSE data for streaming responses (browser backend only)
     pub sse_data: Option<String>,
+}
+
+/// The proxy-attributable wait a single request incurred while the proxy
+/// transparently recovered inside it (Session-Analytics M0 agent-wait-time
+/// capture). Both durations are time the AGENT waited that was the proxy's
+/// doing, not the model's; surfacing them as structured data is what lets
+/// `ah_analytics::wait_time` decompose model-wait vs proxy-wait rather than
+/// inferring from a response-receipt timestamp alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestWaitTiming {
+    /// Cumulative time spent rotating/refreshing credentials transparently, ms.
+    pub credential_wait_ms: u64,
+    /// Cumulative time spent absorbing 429/529 capacity throttles (holding +
+    /// retrying) transparently, ms.
+    pub rate_limit_wait_ms: u64,
+}
+
+impl RequestWaitTiming {
+    /// Record additional credential-rotation wait.
+    pub fn add_credential_wait(&mut self, d: Duration) {
+        self.credential_wait_ms = self.credential_wait_ms.saturating_add(d.as_millis() as u64);
+    }
+
+    /// Record additional rate-limit-absorb wait.
+    pub fn add_rate_limit_wait(&mut self, d: Duration) {
+        self.rate_limit_wait_ms = self.rate_limit_wait_ms.saturating_add(d.as_millis() as u64);
+    }
 }
 
 // ============================================================================

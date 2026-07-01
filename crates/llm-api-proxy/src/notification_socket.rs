@@ -211,6 +211,24 @@ pub struct LlmApiCallData {
     pub response_summary: Vec<u8>,
     /// Timestamp when the response was received (ns since epoch)
     pub received_at_ns: u64,
+    /// Wall-clock timestamp when the request STARTED (ns since epoch).
+    ///
+    /// Session-Analytics M0 (agent-wait-time capture): a response-receipt
+    /// timestamp (`received_at_ns`) alone does not let a consumer distinguish
+    /// model-wait from proxy-wait. Capturing the request start (and
+    /// [`latency_ms`](Self::latency_ms)) makes the in-flight window explicit so
+    /// `ah_analytics::wait_time` can decompose it. `0` when the start was not
+    /// captured (legacy/MITM paths without timing context).
+    pub request_started_at_ns: u64,
+    /// Total wall-clock the request was outstanding (start → response), ms.
+    pub latency_ms: u64,
+    /// Time the proxy spent rotating/refreshing credentials transparently
+    /// inside this request, ms (the credential portion of proxy-wait).
+    pub credential_wait_ms: u64,
+    /// Time the proxy spent absorbing 429/529 capacity throttles (holding +
+    /// retrying) transparently inside this request, ms (the rate-limit portion
+    /// of proxy-wait).
+    pub rate_limit_wait_ms: u64,
 }
 
 /// Data for a sub-agent boundary notification.
@@ -405,6 +423,22 @@ impl LlmApiCallData {
     /// Get the response summary as a string.
     pub fn response_summary_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.response_summary)
+    }
+
+    /// The proxy-attributable wait for this request, ms: the sum of the
+    /// structured credential-rotation and rate-limit-absorb durations the proxy
+    /// spent transparently recovering inside the request.
+    pub fn proxy_wait_ms(&self) -> u64 {
+        self.credential_wait_ms.saturating_add(self.rate_limit_wait_ms)
+    }
+
+    /// The model-attributable wait for this request, ms: the total latency minus
+    /// the proxy-attributable portion (saturating, so a mis-measured overlap
+    /// never underflows). This is the split Session-Analytics wants; it is
+    /// derivable only because request start/latency + the structured proxy waits
+    /// are captured, not from a response-receipt timestamp alone.
+    pub fn model_wait_ms(&self) -> u64 {
+        self.latency_ms.saturating_sub(self.proxy_wait_ms())
     }
 }
 
@@ -1119,6 +1153,10 @@ mod tests {
             raw_usage_json: br#"{"input_tokens":1500,"output_tokens":350}"#.to_vec(),
             response_summary: b"I'll analyze the code structure...".to_vec(),
             received_at_ns: 1_706_300_000_000_000_000,
+            request_started_at_ns: 1_706_299_998_000_000_000,
+            latency_ms: 2_000,
+            credential_wait_ms: 300,
+            rate_limit_wait_ms: 500,
         };
 
         // Encode
@@ -1140,6 +1178,14 @@ mod tests {
             std::str::from_utf8(&decoded.raw_usage_json).unwrap(),
             r#"{"input_tokens":1500,"output_tokens":350}"#
         );
+        // Timing fields survive the SSZ round-trip and the model/proxy split is
+        // derivable (Session-Analytics M0 agent-wait-time capture).
+        assert_eq!(decoded.request_started_at_ns, 1_706_299_998_000_000_000);
+        assert_eq!(decoded.latency_ms, 2_000);
+        assert_eq!(decoded.credential_wait_ms, 300);
+        assert_eq!(decoded.rate_limit_wait_ms, 500);
+        assert_eq!(decoded.proxy_wait_ms(), 800);
+        assert_eq!(decoded.model_wait_ms(), 1_200);
         assert_eq!(
             decoded.response_summary_str().unwrap(),
             "I'll analyze the code structure..."
@@ -1159,6 +1205,10 @@ mod tests {
             raw_usage_json: br#"{"prompt_tokens":500,"completion_tokens":200}"#.to_vec(),
             response_summary: b"Let me read that file.".to_vec(),
             received_at_ns: 1_706_400_000_000_000_000,
+            request_started_at_ns: 1_706_399_999_000_000_000,
+            latency_ms: 1_000,
+            credential_wait_ms: 0,
+            rate_limit_wait_ms: 0,
         };
 
         let request = ExpectedEventRequest::LlmApiCall(llm_call.clone());
