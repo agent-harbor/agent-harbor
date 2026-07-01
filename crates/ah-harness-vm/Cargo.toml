@@ -38,6 +38,12 @@ path = "src/bin/ah-harness-vm-test.rs"
 
 [dev-dependencies]
 ah-domain-types.workspace = true
+# M13 (SSH-Remote-Sessions Test B): drive a real in-place `ah ssh` remote
+# session against a genuine Ubuntu guest VM.
+ah-recorder.workspace = true
+ah-remote-exec.workspace = true
+ah-remote-session.workspace = true
+assert_cmd = "2.0"
 regex = "1"
 serde_yaml.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

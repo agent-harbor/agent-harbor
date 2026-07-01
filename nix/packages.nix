@@ -1560,6 +1560,47 @@
           };
         };
 
+      # Musl-based static ah-remote-session-daemon binary
+      # Fully static binary with no external dependencies. This is the portable
+      # daemon SCP-uploaded and exec'd on a non-Nix remote host by `ah ssh`
+      # (SSH-Remote-Sessions.md). The default (glibc) build is dynamically linked
+      # against the Nix store's ld-linux, which does not exist on a stock Ubuntu
+      # remote, so this static variant is required for real remote sessions.
+      ah-remote-session-daemon-musl =
+        let
+          staticPkgs = pkgs.pkgsStatic;
+        in
+        staticPkgs.rustPlatform.buildRustPackage rec {
+          pname = "ah-remote-session-daemon-musl";
+          version = "0.1.0";
+          src = rustWorkspaceSource;
+          cargoLock = {
+            lockFile = ../Cargo.lock;
+            outputHashes = gitDepHashes;
+          };
+          cargoBuildFlags = [
+            "-p"
+            "ah-remote-session-daemon"
+          ];
+          doCheck = false;
+
+          # Force static linking
+          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+
+          nativeBuildInputs = with staticPkgs; [
+            pkg-config
+          ];
+
+          PKG_CONFIG_ALL_STATIC = "1";
+
+          meta = with pkgs.lib; {
+            description = "Agent Harbor remote-session daemon (musl static build)";
+            license = licenses.agpl3Only;
+            platforms = [ "x86_64-linux" ];
+          };
+        };
+
       # Musl-based static llm-api-proxy binary
       # Fully static binary with no external dependencies.
       llm-api-proxy-musl =
@@ -1813,6 +1854,7 @@
         # Platform M16: hosted-cell adversarial penetration-test harness
         ah-m16-redteam-check = ah-m16-redteam-check-binary;
         ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
+        ah-remote-session-daemon-musl = ah-remote-session-daemon-musl;
         llm-api-proxy-musl = llm-api-proxy-musl;
         llm-api-proxy-portable = llm-api-proxy-portable;
       }
