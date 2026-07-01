@@ -37,6 +37,15 @@ use tracing::debug;
     # Enable extended thinking
     ah ask --think "Prove that sqrt(2) is irrational"
 
+    # Maximum reasoning (ChatGPT "Pro Extended" / Gemini "Deep Think")
+    ah ask --deep-think --timeout 1200 "Design a consensus protocol"
+
+    # Clean answer straight to a file (ask is quiet by default — no logs)
+    ah ask "What is Rust?" > answer.md
+
+    # Long reasoning with progress logs visible, answer to a file
+    ah ask --deep-think -v -o review.md --prompt-file brief.md
+
     # Read question from a file
     ah ask --prompt-file question.md
 
@@ -49,11 +58,17 @@ use tracing::debug;
     # JSON output
     ah ask --json "What is 2+2?"
 
-    # Deep research mode (longer timeout, deep thinking)
+    # Deep Research feature (multi-step; NOT the same as --deep-think)
     ah ask --deep-research "What are the latest advances in quantum error correction?"
 
     # Deep research with file output
     ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
+
+REASONING MODES:
+    --think / --xthink / --deep-think select the service's native reasoning level
+    (deep-think ≈ ChatGPT "Pro Extended", Gemini "Deep Think"; needs an eligible
+    subscription). --deep-research is a *different* feature: the service's multi-step
+    research mode. `ah ask` prints only the answer to stdout; pass -v for logs.
 
 CONFIGURATION:
     Settings in ~/.config/agent-harbor/config.toml:
@@ -126,29 +141,44 @@ pub struct AskArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Verbose output: show framework/browser-automation logs on stderr.
+    ///
+    /// By default `ah ask` is quiet — only the answer is printed (to stdout),
+    /// so `ah ask "…" > answer.md` yields a clean file. Pass `-v` to see the
+    /// underlying progress/diagnostics (equivalent to `--log-level debug`); an
+    /// explicit `--log-level` always takes precedence over this flag.
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
+
     /// Deprecated and ignored. Browser automation always uses the Electron app browser.
     #[arg(long, value_name = "PATH", hide = true)]
     pub browser_executable: Option<std::path::PathBuf>,
 
-    // Thinking level flags (mutually exclusive)
+    // Thinking level flags (mutually exclusive). These select the chat service's
+    // native reasoning mode on every query; the exact mode is provider-specific.
     /// Fast response, no extended thinking (default).
     #[arg(long, group = "thinking")]
     pub instant: bool,
 
-    /// Enable thinking / reasoning mode.
+    /// Enable thinking / reasoning mode (e.g. ChatGPT "Thinking", Gemini "Extended").
     #[arg(long, group = "thinking")]
     pub think: bool,
 
-    /// Extra thinking: higher reasoning budget.
+    /// Extra thinking: higher reasoning budget (e.g. ChatGPT "Extra High").
     #[arg(long, group = "thinking")]
     pub xthink: bool,
 
-    /// Maximum reasoning depth (slowest but most capable).
+    /// Maximum reasoning depth — maps to ChatGPT "Pro Extended" / Gemini "Deep Think"
+    /// (slowest, most capable; requires an eligible subscription). This selects the
+    /// reasoning *level* only; it is NOT the same as `--deep-research` (which turns on
+    /// the service's separate multi-step Deep Research feature).
     #[arg(long, group = "thinking")]
     pub deep_think: bool,
 
     // Deep research mode
-    /// Enable deep research mode (default thinking: deep-think, timeout: 600s).
+    /// Enable the service's multi-step Deep Research feature (longer, browses/plans;
+    /// defaults thinking to deep-think and timeout to 600s). Distinct from
+    /// `--deep-think`, which only raises the reasoning level of a normal query.
     #[arg(long)]
     pub deep_research: bool,
 

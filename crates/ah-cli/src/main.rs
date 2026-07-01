@@ -146,6 +146,15 @@ async fn main() -> Result<()> {
     } else {
         CliLogLevel::Info
     };
+    // Interactive answer commands (`ah ask`) are quiet by default so the answer is
+    // the only thing on stdout/stderr — even in debug builds, where the global default
+    // is Debug. `-v/--verbose` opts back into the full log stream; an explicit
+    // `--log-level` still wins (see `init_with_default_level`).
+    let default_level = match cli.command {
+        Some(Commands::Ask(ref args)) if !args.verbose => CliLogLevel::Warn,
+        Some(Commands::Research(ref args)) if !args.verbose => CliLogLevel::Warn,
+        _ => default_level,
+    };
     let mut logging_args = config_result.config.logging().to_cli_logging_args();
     if is_access_point && logging_args.log_file.is_none() && logging_args.log_dir.is_none() {
         let log_path = get_standard_log_path_for_component("acp-access-point");

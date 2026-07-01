@@ -122,6 +122,11 @@ pub struct ResearchArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Verbose output: show framework/browser-automation logs on stderr
+    /// (quiet by default; an explicit `--log-level` takes precedence).
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
+
     /// Deprecated and ignored. Browser automation always uses the Electron app browser.
     #[arg(long, value_name = "PATH", hide = true)]
     pub browser_executable: Option<std::path::PathBuf>,
@@ -218,6 +223,7 @@ impl ResearchArgs {
             stream: self.stream,
             no_stream: self.no_stream,
             json: self.json,
+            verbose: self.verbose,
             browser_executable: self.browser_executable,
             instant: self.instant,
             think: self.think,
