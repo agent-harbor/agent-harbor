@@ -203,7 +203,7 @@ session may be present without a usable keyring).
    single, consistent mode regardless of keyring availability. (Implemented for
    the Electron automation app in `electron-app`'s main process when
    `--automation-mode` is set.)
-2. **Prefer same-browser login.** Logging in with the *same* browser that drives
+2. **Prefer same-browser login.** Logging in with the _same_ browser that drives
    the automation avoids any cross-store transfer.
 3. **Cross-store transfer requires re-encoding, not byte-copying.** Cookie
    blobs are encryption-mode-specific; copying them verbatim across mismatched

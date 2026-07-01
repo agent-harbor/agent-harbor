@@ -119,7 +119,10 @@ export function RemoteViewPanel(props: RemoteViewPanelProps): JSX.Element {
             <span
               class={`h-2 w-2 rounded-full ${statusDotClass(statusColor())} ${active() ? 'animate-pulse' : ''}`}
             />
-            <span class={`text-xs ${statusTextClass(statusColor())}`} data-testid="remote-view-status">
+            <span
+              class={`text-xs ${statusTextClass(statusColor())}`}
+              data-testid="remote-view-status"
+            >
               {statusLabel()}
             </span>
           </div>

@@ -1304,6 +1304,7 @@ impl ElectronRpcClient {
     /// completed the login (`verifyLogin` → authenticated) or the timeout elapses.
     /// The login persists to the same `browsers/chromium` profile the automation
     /// drives, so no cookie transfer is needed.
+    #[allow(clippy::disallowed_methods)] // Interactive login status output to stderr
     pub(crate) fn call_await_login(
         &mut self,
         provider: &str,
@@ -1333,7 +1334,11 @@ impl ElectronRpcClient {
             if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
                 if response.id == Some(id) {
                     if let Some(error) = response.error {
-                        return Err(anyhow!("RPC error (code {}): {}", error.code, error.message));
+                        return Err(anyhow!(
+                            "RPC error (code {}): {}",
+                            error.code,
+                            error.message
+                        ));
                     }
                     if let Some(result) = response.result {
                         return serde_json::from_value(result)
@@ -1881,7 +1886,6 @@ pub(crate) struct ProviderResult {
 /// A `DisplaySession` must be provided to ensure a display is available
 /// (on headless Linux, this launches a nested Wayland compositor).
 #[allow(clippy::disallowed_methods, clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_chat_service(
     question: &str,
     service: ChatService,

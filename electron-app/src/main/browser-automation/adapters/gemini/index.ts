@@ -407,18 +407,29 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     const openedSub = await frame.evaluate(
       ({ sel, text }) => {
         const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
-        const row = items.find(el => (el.textContent || '').replace(/\s+/g, ' ').trim().startsWith(text));
+        const row = items.find(el =>
+          (el.textContent || '').replace(/\s+/g, ' ').trim().startsWith(text),
+        );
         if (!row) return false;
         (row.closest('[role="menuitem"],button') ?? row).dispatchEvent(
           new MouseEvent('click', { bubbles: true }),
         );
         return true;
       },
-      { sel: geminiModeSelectors.menuItemRole, text: geminiModeSelectors.thinkingLevelMenuItemText },
+      {
+        sel: geminiModeSelectors.menuItemRole,
+        text: geminiModeSelectors.thinkingLevelMenuItemText,
+      },
     );
     if (!openedSub) {
-      await frame.page().keyboard.press('Escape').catch(() => undefined);
-      throw ChatError.elementNotFound('Gemini "Thinking level" menu item', 'menuitem text="Thinking level"');
+      await frame
+        .page()
+        .keyboard.press('Escape')
+        .catch(() => undefined);
+      throw ChatError.elementNotFound(
+        'Gemini "Thinking level" menu item',
+        'menuitem text="Thinking level"',
+      );
     }
 
     // 3. Click the target level option (Standard / Extended / Deep Think). The
@@ -470,7 +481,10 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
           };
         }, geminiModeSelectors.menuItemRole)
         .catch(() => ({ submenuOpen: false, limited: false }));
-      await frame.page().keyboard.press('Escape').catch(() => undefined);
+      await frame
+        .page()
+        .keyboard.press('Escape')
+        .catch(() => undefined);
       if (diag.submenuOpen && (diag.limited || /deep think/i.test(target))) {
         throw new ChatError(
           'ServiceError',
@@ -486,7 +500,10 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       );
     }
     // Close the menu so it doesn't overlap the composer.
-    await frame.page().keyboard.press('Escape').catch(() => undefined);
+    await frame
+      .page()
+      .keyboard.press('Escape')
+      .catch(() => undefined);
     await new Promise(r => setTimeout(r, 400));
   }
 

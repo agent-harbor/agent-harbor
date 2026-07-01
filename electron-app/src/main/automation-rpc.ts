@@ -794,7 +794,9 @@ export class AutomationRpcServer {
 
     try {
       const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
-      await page.waitForLoadState('domcontentloaded', { timeout: timeoutMs }).catch(() => undefined);
+      await page
+        .waitForLoadState('domcontentloaded', { timeout: timeoutMs })
+        .catch(() => undefined);
 
       // Google consent interstitial (Gemini) — accept so the user reaches login.
       if (page.url().includes('consent.google.com')) {
@@ -820,10 +822,15 @@ export class AutomationRpcServer {
       // Poll verifyLogin until authenticated or timeout. The window stays visible
       // the whole time so the user can complete any login/2FA steps.
       while (Date.now() < deadline) {
-        const status = await adapter.verifyLogin(frame).catch(() => ({ status: 'unknown' as const }));
+        const status = await adapter
+          .verifyLogin(frame)
+          .catch(() => ({ status: 'unknown' as const }));
         if (status.status !== last) {
           last = status.status;
-          this.sendNotification('awaitLoginStatus', { provider: req.provider, status: status.status });
+          this.sendNotification('awaitLoginStatus', {
+            provider: req.provider,
+            status: status.status,
+          });
         }
         if (status.status === 'authenticated') {
           const username = 'username' in status ? status.username : undefined;

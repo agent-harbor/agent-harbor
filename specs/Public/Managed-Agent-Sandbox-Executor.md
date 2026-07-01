@@ -179,7 +179,7 @@ provider's "environment setup" / "Dev environment" /
    attach token is what the user copied from the AH WebUI's
    "Managed Sandbox" page.
 3. **Generates a fresh, unique MITM CA keypair locally inside the
-   sandbox** and installs *that* cert into the system trust store,
+   sandbox** and installs _that_ cert into the system trust store,
    so the agent's HTTPS clients accept the proxy's intercept cert
    at runtime. The CA private key never leaves this sandbox, and
    the AH server never issues, holds, or distributes it (see the

@@ -1,4 +1,4 @@
-2722
+2740
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -818,6 +818,7 @@ bitmask
 bitness
 bitvector
 blkdev
+blkio
 blockmap
 blocksize
 bmap
@@ -1011,6 +1012,7 @@ datname
 daytona
 dbghelp
 dbname
+dbus
 deallocates
 deamon
 dearmor
@@ -1033,7 +1035,9 @@ defscrollback
 defstruct
 defstructs
 defun
+delayacct
 delaycompress
+deletability
 dentry
 descheduled
 deserialize
@@ -1062,6 +1066,7 @@ discardable
 diskarbitrationd
 diskimage
 diskutil
+dispatchable
 dispay
 distributables
 distro
@@ -1168,6 +1173,7 @@ exfiltrating
 exfiltration
 exitstatus
 expectrl
+explorable
 extensionless
 extmark
 extmarks
@@ -1337,6 +1343,7 @@ greppable
 groq
 groupadd
 gsettings
+gsudo
 gsutil
 gtema
 guestfwd
@@ -1359,6 +1366,8 @@ hexdump
 hgignore
 hgrc
 hidepid
+historize
+historized
 homeserver
 homeserver's
 homeservers
@@ -1493,6 +1502,7 @@ kupk
 kvjqba
 kvkk
 kvmtool
+kwallet
 kwargs
 kworker
 kybf
@@ -1534,6 +1544,7 @@ libprotobuf
 librust
 libsandbox
 libseccomp
+libsecret
 libstdc
 libsystem
 libudev
@@ -1701,6 +1712,7 @@ narinfo
 nchanges
 ndjson
 ndrwxr
+negotiables
 neighbour
 neighbouring
 neogit
@@ -1759,6 +1771,7 @@ nologin
 nologo
 nomount
 nonblocking
+nonidle
 noninteractive
 noout
 norestart
@@ -1948,6 +1961,7 @@ preboot
 precmd
 preconcurrency
 preconfigured
+preconfirm
 preemptible
 preexec
 prefs
@@ -2143,6 +2157,7 @@ rockylinux
 rocm
 rollouts
 rollup
+rollups
 rolname
 rootfs
 rpath
@@ -2317,6 +2332,7 @@ stdlib
 stdout
 stdouts
 stdpath
+stime
 storysource
 strace
 strdup
@@ -2522,6 +2538,7 @@ unshelve
 unsynchronized
 untrusted
 unvalidated
+unwired
 unzoom
 unzoomed
 updateable
@@ -2571,6 +2588,7 @@ vfork
 vhdx
 vhostqemu
 viewmodel
+viewmodels
 viewports
 vimhelp
 vimrc

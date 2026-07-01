@@ -1153,7 +1153,10 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }, candidates);
 
     if (!clicked) {
-      await frame.page().keyboard.press('Escape').catch(() => {});
+      await frame
+        .page()
+        .keyboard.press('Escape')
+        .catch(() => {});
       throw ChatError.elementNotFound(
         `Intelligence mode option for "${level}"`,
         `menuitemradio matching ${candidates.join(' | ')}`,

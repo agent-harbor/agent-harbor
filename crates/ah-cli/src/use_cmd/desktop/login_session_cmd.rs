@@ -180,12 +180,8 @@ impl LoginSessionArgs {
         );
         println!();
         println!("Open the WebUI → /remote-view to view and complete the login.");
-        println!(
-            "The Agent Harbor automation browser is shown; log in there — it uses the"
-        );
-        println!(
-            "same profile the agent drives, so no cookie transfer is needed. This exits"
-        );
+        println!("The Agent Harbor automation browser is shown; log in there — it uses the");
+        println!("same profile the agent drives, so no cookie transfer is needed. This exits");
         println!("automatically once login is detected (Ctrl-C to abort).");
 
         // (f) Interactive login through the **Electron automation browser** itself:

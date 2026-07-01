@@ -333,10 +333,10 @@ session:
 > **Native "Sudo for Windows" (Win11 24H2) — why the broker intercepts rather
 > than delegates.** As of Windows 11 24H2 Microsoft ships a native, open-source
 > `sudo` ([microsoft/sudo](https://github.com/microsoft/sudo)), off by default,
-> enabled via *Settings → System → Advanced* or `sudo config --enable <mode>`.
+> enabled via _Settings → System → Advanced_ or `sudo config --enable <mode>`.
 > It elevates **only via UAC** and has **no policy/authorization layer** (no
 > `sudoers`, no per-command rules) — so it cannot replace this broker's policy
-> engine; it is just one more elevation *front-end* the broker must intercept.
+> engine; it is just one more elevation _front-end_ the broker must intercept.
 > Its in-session `normal`/`disableInput` modes are, by Microsoft's own
 > documentation, "a potential escalation-of-privilege vector" (an unelevated
 > process can drive the elevated one over the sudo.exe↔sudo.exe channel), which
