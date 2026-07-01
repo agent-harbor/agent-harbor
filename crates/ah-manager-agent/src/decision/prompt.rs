@@ -1,0 +1,342 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The prompt assembler (deliverable 1): load the shared Manager prefix + the
+//! per-situation body from `ah-lib` and fill the injected `{{VARS}}`.
+//!
+//! # Cache-efficient layout
+//!
+//! Per `specs/Public/Manager-Agent-Invocations.md` §"Prompt Templates as
+//! Textual Functions" and `Long-Horizon-Task-Execution.md` §Start-Up Agent
+//! Prompt, the assembled prompt puts **static instruction content first**
+//! (identical across invocations of a situation → prompt-cache hits) and the
+//! **injected, situation-specific context last** (only those tokens are charged
+//! at full price). The assembler preserves that order:
+//!
+//! 1. the shared prefix (`ah-lib/agents/Manager-Agent.md`, static),
+//! 2. the situation body (`ah-lib/agents/manager/<Situation>.md`, static
+//!    instructions with the `{{VARS}}` living in a trailing "Injected Context"
+//!    section), then
+//! 3. variable substitution — which only rewrites the trailing placeholders,
+//!    leaving the static prefix/body bytes untouched.
+//!
+//! The templates are authored prefix-stable (they do not interpolate variables
+//! into the middle of the instruction body), so substituting the trailing
+//! `{{VARS}}` does not disturb the cache-stable prefix.
+
+use ah_lib_loader::{AhLib, AhLibError};
+
+use crate::decision::boundary::ConsentBoundary;
+use crate::decision::context::{DecisionContext, DecisionPoint, ImplementerState};
+use crate::decision::situation::ManagerSituation;
+
+/// The shared system-prompt prefix asset name (loaded via
+/// [`AhLib::agent_prompt`]).
+const SHARED_PREFIX_STEM: &str = "Manager-Agent";
+
+/// Errors from prompt assembly.
+#[derive(Debug, thiserror::Error)]
+pub enum PromptError {
+    /// A template asset could not be loaded from `ah-lib`.
+    #[error("failed to load ah-lib asset: {0}")]
+    AhLib(#[from] AhLibError),
+    /// After substitution the prompt still contains an unfilled `{{VAR}}`.
+    #[error("prompt still contains unfilled placeholder(s): {0}")]
+    UnfilledPlaceholder(String),
+}
+
+/// An assembled Manager prompt, split so callers/tests can inspect the
+/// cache-stable prefix separately from the fully-substituted whole.
+#[derive(Debug, Clone)]
+pub struct AssembledPrompt {
+    /// The cache-stable prefix: the shared prefix + the static situation body,
+    /// **before** variable substitution. Byte-identical across invocations of
+    /// the same situation → what a prompt cache keys on.
+    pub cache_prefix: String,
+    /// The full prompt with the trailing `{{VARS}}` substituted.
+    pub full: String,
+}
+
+/// Loads the manager templates from `ah-lib` and assembles per-situation
+/// prompts. Cheap to clone (holds an [`AhLib`] handle).
+#[derive(Clone)]
+pub struct PromptAssembler {
+    ah_lib: AhLib,
+}
+
+impl PromptAssembler {
+    /// Build an assembler over the given `ah-lib` resolver (embedded, or with a
+    /// `--ah-lib` base / `--ah-lib-overlay`).
+    pub fn new(ah_lib: AhLib) -> Self {
+        Self { ah_lib }
+    }
+
+    /// Load the raw (unsubstituted) template for a situation: the shared prefix
+    /// concatenated with the situation body.
+    fn raw_template(&self, situation: ManagerSituation) -> Result<String, PromptError> {
+        let prefix = self.ah_lib.agent_prompt(SHARED_PREFIX_STEM)?;
+        let body = self.ah_lib.manager_template(situation.template_stem())?;
+        Ok(format!("{prefix}\n\n{body}"))
+    }
+
+    /// Assemble the prompt for `decision_point` using the injected `context`
+    /// and `consent`.
+    ///
+    /// The situation is selected from the decision point
+    /// ([`DecisionPoint::situation`]); the injected context fills the trailing
+    /// `{{VARS}}` in cache-efficient order.
+    pub fn assemble(
+        &self,
+        decision_point: &DecisionPoint,
+        context: &DecisionContext,
+        consent: &ConsentBoundary,
+    ) -> Result<AssembledPrompt, PromptError> {
+        let situation = decision_point.situation();
+        let cache_prefix = self.raw_template(situation)?;
+        let full = self.substitute(&cache_prefix, decision_point, context, consent)?;
+        Ok(AssembledPrompt { cache_prefix, full })
+    }
+
+    /// Substitute the `{{VARS}}` in `template` from the assembled context.
+    ///
+    /// Only placeholders present in the template are touched; the static
+    /// instruction bytes are left byte-for-byte intact.
+    fn substitute(
+        &self,
+        template: &str,
+        decision_point: &DecisionPoint,
+        context: &DecisionContext,
+        consent: &ConsentBoundary,
+    ) -> Result<String, PromptError> {
+        let empty = "(none provided)".to_string();
+
+        // Implementer-state-derived variables.
+        let (impl_state_tag, question, report) = match &decision_point.implementer_state {
+            ImplementerState::ParkedOnQuestion { question, .. } => {
+                ("parked-on-question", question.clone(), String::new())
+            }
+            ImplementerState::EndedTurn { report } => ("ended-turn", String::new(), report.clone()),
+        };
+        let recent = if decision_point.recent_messages.is_empty() {
+            empty.clone()
+        } else {
+            decision_point
+                .recent_messages
+                .iter()
+                .map(|m| format!("- {m}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // The `{{QUESTION}}` variable: the parked question, else the turn-end
+        // report (so `Answer-Implementer-Question`'s question slot and the
+        // general review both have a sensible value).
+        let question_var = if question.is_empty() {
+            report.clone()
+        } else {
+            question
+        };
+
+        let asking_agent_messages = if decision_point.recent_messages.is_empty() {
+            empty.clone()
+        } else {
+            decision_point.recent_messages.join("\n")
+        };
+
+        let subs: &[(&str, String)] = &[
+            ("IMPLEMENTER_RECENT_MESSAGES", recent),
+            ("IMPLEMENTER_STATE", impl_state_tag.to_string()),
+            ("QUESTION", question_var),
+            ("ASKING_AGENT_MESSAGES", asking_agent_messages),
+            (
+                "CURRENT_PLAN",
+                context.plan.clone().unwrap_or_else(|| empty.clone()),
+            ),
+            ("OUTSTANDING_REQUESTS", context.render_outstanding()),
+            ("AUTONOMY_BIAS", format!("{:.2}", context.autonomy_bias)),
+            (
+                "ELAPSED_SINCE_REQUEST",
+                context
+                    .outstanding_requests
+                    .first()
+                    .map(|r| format!("{} ms", r.elapsed_ms))
+                    .unwrap_or_else(|| empty.clone()),
+            ),
+            (
+                "RECOMMENDATION",
+                if context.outstanding_requests.iter().any(|r| r.has_recommendation) {
+                    "(a recommendation exists — follow it)".to_string()
+                } else {
+                    "(none)".to_string()
+                },
+            ),
+            (
+                "SPEC_ROOT",
+                context.spec_root.clone().unwrap_or_else(|| empty.clone()),
+            ),
+            (
+                "PROJECT_SUMMARY",
+                context.project_summary.clone().unwrap_or_else(|| empty.clone()),
+            ),
+            (
+                "USER_PREFERENCES",
+                context.user_preferences.clone().unwrap_or_else(|| empty.clone()),
+            ),
+            (
+                "INSTRUCTIONS_INBOX",
+                context.instructions_inbox.clone().unwrap_or_else(|| empty.clone()),
+            ),
+            ("AVAILABLE_CLI_TOOLS", context.render_tools()),
+            ("CONSENT_BOUNDARY", consent.render()),
+            // New-task-triage / channel variables not modelled at M0 render as
+            // explicit empty markers so no placeholder is left dangling.
+            ("TASK_DESCRIPTION", empty.clone()),
+            ("RELEVANT_CONTEXT", empty.clone()),
+            ("MODE_PROMPT", empty.clone()),
+            ("RESEARCH_TOOLS", empty.clone()),
+        ];
+
+        let mut out = template.to_string();
+        for (name, value) in subs {
+            let placeholder = format!("{{{{{name}}}}}");
+            out = out.replace(&placeholder, value);
+        }
+
+        // Guard: no known placeholder should survive for the situations M0
+        // owns (Heartbeat-Decision, Answer-Implementer-Question). Channel /
+        // personal-assistant templates carry variables wired by M5; those are
+        // not asserted here. We only fail on the two M0 situations.
+        if matches!(
+            decision_point.situation(),
+            ManagerSituation::HeartbeatDecision | ManagerSituation::AnswerImplementerQuestion
+        ) {
+            if let Some(leftover) = find_unfilled_placeholder(&out) {
+                return Err(PromptError::UnfilledPlaceholder(leftover));
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+/// If `text` still contains a `{{UPPER_SNAKE}}` placeholder, return the first
+/// one (for diagnostics).
+fn find_unfilled_placeholder(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(open) = rest.find("{{") {
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find("}}") {
+            let name = &after[..close];
+            // Only treat UPPER_SNAKE identifiers as template variables; ignore
+            // any other `{{ ... }}` that may legitimately appear in prose.
+            if !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
+            {
+                return Some(format!("{{{{{name}}}}}"));
+            }
+            rest = &after[close + 2..];
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assembler() -> PromptAssembler {
+        PromptAssembler::new(AhLib::embedded())
+    }
+
+    #[test]
+    fn heartbeat_prompt_injects_context_after_static_prefix() {
+        let dp = DecisionPoint::turn_end(
+            "Implemented the parser; tests pass.",
+            vec!["Starting M0".into(), "Wrote the parser".into()],
+        );
+        let mut ctx = DecisionContext::neutral("/repo/specs/Public");
+        ctx.plan = Some("M0: decision framework".into());
+        ctx.available_cli_tools = vec!["session.deliver".into(), "feedback.open".into()];
+
+        let assembled = assembler()
+            .assemble(&dp, &ctx, &ConsentBoundary::conservative())
+            .expect("assemble");
+
+        // Cache-stable prefix is the static prefix+body, still holding the
+        // placeholders (charged once, cached).
+        assert!(assembled.cache_prefix.contains("You are the Manager Agent"));
+        assert!(assembled.cache_prefix.contains("{{AUTONOMY_BIAS}}"));
+
+        // The full prompt has the injected context substituted and appended
+        // after the static instruction body.
+        assert!(assembled.full.contains("/repo/specs/Public"));
+        assert!(assembled.full.contains("M0: decision framework"));
+        assert!(assembled.full.contains("session.deliver"));
+        assert!(assembled.full.contains("ended-turn"));
+        // No dangling placeholder for the M0 situations.
+        assert!(find_unfilled_placeholder(&assembled.full).is_none());
+        // The static prefix must appear before the injected context (cache
+        // layout: static first, injected last).
+        let prefix_pos = assembled.full.find("You are the Manager Agent").unwrap();
+        let ctx_pos = assembled.full.find("/repo/specs/Public").unwrap();
+        assert!(prefix_pos < ctx_pos);
+    }
+
+    #[test]
+    fn answer_question_prompt_injects_question_and_boundary() {
+        let dp = DecisionPoint::parked(
+            "fr-7",
+            "Should we support offline mode?",
+            vec!["I hit an open product question".into()],
+        );
+        let ctx = DecisionContext::neutral("/repo/specs/Public");
+        let assembled = assembler()
+            .assemble(&dp, &ctx, &ConsentBoundary::permissive())
+            .expect("assemble");
+        assert!(assembled.full.contains("Should we support offline mode?"));
+        assert!(assembled.full.contains("answer_blocking=true"));
+        assert!(find_unfilled_placeholder(&assembled.full).is_none());
+    }
+
+    #[test]
+    fn cache_prefix_is_stable_across_differing_contexts() {
+        // The static prefix+body must be byte-identical across two invocations
+        // of the SAME situation with DIFFERENT injected context, so the prompt
+        // cache keys on it (static-first / injected-last layout). This is what
+        // the template edits guaranteed by moving the inline bias/boundary
+        // references out of the instruction body.
+        let a = assembler();
+        let dp = DecisionPoint::parked("fr-1", "Q1?", vec!["m".into()]);
+
+        let mut ctx1 = DecisionContext::neutral("/root/a");
+        ctx1.autonomy_bias = 0.1;
+        let mut ctx2 = DecisionContext::neutral("/root/b");
+        ctx2.autonomy_bias = 0.9;
+
+        let p1 = a.assemble(&dp, &ctx1, &ConsentBoundary::conservative()).unwrap();
+        let p2 = a.assemble(&dp, &ctx2, &ConsentBoundary::permissive()).unwrap();
+
+        assert_eq!(
+            p1.cache_prefix, p2.cache_prefix,
+            "cache prefix must not vary with injected context"
+        );
+        // But the fully-substituted prompts differ (different context).
+        assert_ne!(p1.full, p2.full);
+        // And the cache prefix must not contain a substituted bias value.
+        assert!(!p1.cache_prefix.contains("0.10"));
+        assert!(!p1.cache_prefix.contains("0.90"));
+    }
+
+    #[test]
+    fn detects_unfilled_placeholder() {
+        assert_eq!(
+            find_unfilled_placeholder("body {{AUTONOMY_BIAS}} tail").as_deref(),
+            Some("{{AUTONOMY_BIAS}}")
+        );
+        assert!(find_unfilled_placeholder("no vars here").is_none());
+        // Non-UPPER_SNAKE braces in prose are ignored.
+        assert!(find_unfilled_placeholder("use {{lower}} text").is_none());
+    }
+}

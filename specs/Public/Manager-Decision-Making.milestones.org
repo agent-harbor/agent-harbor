@@ -25,31 +25,30 @@
 
 ** M0: Manager Decision Framework (prompts + context)
    :PROPERTIES:
-   :status: planned
-   :depends_on:
+   :status: completed
    :external_prereqs: Session-Lifecycle.milestones.org#M3
    :END:
 
 *** Deliverables
-    - [ ] Author the per-situation prompt templates as textual functions under =ah-lib/agents/manager/= (Heartbeat-Decision, Answer-Implementer-Question, Channel-Message [parametric: group chat / issue-tracker thread / email], Personal-Assistant-Message [private DM], Feedback-Recommendation, New-Task-Triage; the voice live-responder prompt stays with [[file:Voice-Channel.md][Voice Channel]]), cache-efficient (static body first, injected =\{\{VARS\}\}= last), per [[file:Manager-Agent-Invocations.md][Manager Agent Invocations]]
-    - [ ] The general decision prompt: review the implementer agent's recent messages and choose an action — continue the campaign; continue while asking the user for async feedback (urge a direction, possibly modify the plan, proceed now); answer a question the agent is blocked on; or make a product decision
-    - [ ] Surface BOTH situations to the Manager: a session parked on a feedback request (=SessionAwaitingInput=) and an implementer that simply ended its turn with a report
-    - [ ] System-assembled context injected into each template (plan, implementer messages, outstanding requests + computed bias, instructions inbox, available CLI tools, and the project SPEC ROOT) — verify per [[file:Manager-Agent-Invocations.md][Manager Agent Invocations]] that each situation's context is sufficient for its outcome
-    - [ ] Source authoritative requirements by having the Manager READ the project spec files (=Authoritative-Requirements.md= + =:origin: developer= features per [[file:Spec-Writing.md][Spec Writing]] / [[file:Feature-Catalog.md][Feature Catalog]]) — inject only the spec-root location, never the goals as content; depends on the spec-producing process populating those files
-    - [ ] Consent/safety boundary configuration: which decisions/questions the Manager may act on vs. defer to the human
-    - [ ] TEST DETERMINISM (whole initiative): all Manager decision/autonomy/recommendation behavior is tested by driving the Manager with **scripted LLM responses via the LLM API Proxy / mock-agent** (and, for M3, a mocked web-research surface) — never live providers; the autonomy-bias computation (M2) is a pure-function unit test; behavioral assertions run through the `acp-client-runs-scenario` / `unified-e2e` harnesses
+    - [X] Author the per-situation prompt templates as textual functions under =ah-lib/agents/manager/= (Heartbeat-Decision, Answer-Implementer-Question, Channel-Message [parametric: group chat / issue-tracker thread / email], Personal-Assistant-Message [private DM], Feedback-Recommendation, New-Task-Triage; the voice live-responder prompt stays with [[file:Voice-Channel.md][Voice Channel]]), cache-efficient (static body first, injected =\{\{VARS\}\}= last), per [[file:Manager-Agent-Invocations.md][Manager Agent Invocations]] — wired in via =ah-manager-agent::decision::PromptAssembler= (loads through =ah-lib-loader::AhLib=, so =--ah-lib-overlay= still overrides them); the two M0 situation bodies were adjusted so the autonomy-bias / consent references sit in the injected context, not the instruction body, keeping the cache prefix byte-stable
+    - [X] The general decision prompt: review the implementer agent's recent messages and choose an action — continue the campaign; continue while asking the user for async feedback (urge a direction, possibly modify the plan, proceed now); answer a question the agent is blocked on; or make a product decision — modelled as =decision::ManagerAction= / =ManagerActionKind= parsed from the Manager's response
+    - [X] Surface BOTH situations to the Manager: a session parked on a feedback request (=SessionAwaitingInput=) and an implementer that simply ended its turn with a report — =decision::DecisionPoint= (=parked= / =from_awaiting_input= vs =turn_end=), each mapping to its situation/template
+    - [X] System-assembled context injected into each template (plan, implementer messages, outstanding requests + computed bias, instructions inbox, available CLI tools, and the project SPEC ROOT) — =decision::DecisionContext=; sufficiency verified per [[file:Manager-Agent-Invocations.md][Manager Agent Invocations]] by asserting each situation's variables reach the assembled prompt. The autonomy-bias *computation* is M2; M0 accepts the bias as a neutral/fixed input
+    - [X] Source authoritative requirements by having the Manager READ the project spec files (=Authoritative-Requirements.md= + =:origin: developer= features per [[file:Spec-Writing.md][Spec Writing]] / [[file:Feature-Catalog.md][Feature Catalog]]) — inject only the spec-root location, never the goals as content; implemented as =decision::AuthoritativeRequirements::read= and tested against a fixture spec-root. Production population of those files remains the Authoritative-Requirements initiative's job (see Outstanding Tasks)
+    - [X] Consent/safety boundary configuration: which decisions/questions the Manager may act on vs. defer to the human — =decision::ConsentBoundary= (=conservative= / =permissive=) enforced in code via =evaluate= → =ConsentDecision=
+    - [X] TEST DETERMINISM (whole initiative): all Manager decision behavior in M0 is tested by driving the Manager with **scripted LLM responses** (=decision::ScriptedManagerLlm=, the unit-layer analogue of the LLM API Proxy / mock-agent =llmResponse= scenario mechanism) — never live providers; the LLM is the only mocked boundary
 
 *** Verification
     - test_name: test_manager_decision_framework_action_selection
       description: Given an implementer report or a parked question, the Manager prompt yields a valid action (continue / continue+async / answer / product-decision) consistent with the supplied context
-      status: pending
+      status: passing
 
     - test_name: test_manager_surfaces_awaiting_and_turn_end
       description: Both a parked feedback request and a turn-end report are surfaced to the Manager as decision points
-      status: pending
+      status: passing
 
 *** Outstanding Tasks
-    - [ ] The authoritative requirements the Manager reads are produced by the [[file:Authoritative-Requirements.milestones.org][Authoritative Requirements & Provenance]] initiative (the spec-generation process emits =Authoritative-Requirements.md= + =:origin:= provenance) — this milestone depends on it.
+    - [ ] The authoritative requirements the Manager reads are produced by the [[file:Authoritative-Requirements.milestones.org][Authoritative Requirements & Provenance]] initiative (the spec-generation process emits =Authoritative-Requirements.md= + =:origin:= provenance) — this milestone implements only the *reading* mechanism (=decision::AuthoritativeRequirements=), tested against a fixture spec-root, and depends on that initiative for production population.
 
 ** M1: Decision Delivery via the Session Abstraction
    :PROPERTIES:

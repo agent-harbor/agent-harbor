@@ -1,0 +1,166 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Consent/safety boundary configuration (deliverable 6): which decisions and
+//! questions the Manager may act on vs. defer to the human.
+//!
+//! Per `specs/Public/Manager-Agent.md` §"The decision the Manager is asked to
+//! make" and the shared prompt prefix (§"YOUR STANDING OBJECTIVES" #4), the
+//! Manager must "respect the developer's consent/safety boundary … Defer to
+//! the human for anything outside your boundary." This type is the machine
+//! representation of that boundary, injected into the templates as
+//! `{{CONSENT_BOUNDARY}}` and enforced by the framework after the LLM chooses.
+
+use serde::{Deserialize, Serialize};
+
+use crate::decision::action::{ManagerAction, ManagerActionKind};
+
+/// The consent/safety boundary the Manager operates within.
+///
+/// The four flags mirror the four action kinds; a `false` flag means the
+/// Manager must **defer to the human** for that action even if it chose it.
+/// The framework clamps the chosen action against this boundary
+/// ([`ConsentBoundary::evaluate`]), so the boundary is enforced in code, not
+/// merely advertised in the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ConsentBoundary {
+    /// May the Manager tell the implementer to continue / steer it?
+    /// (Almost always `true` — a bare "please continue" is the safest action.)
+    pub allow_continue: bool,
+    /// May the Manager open an async feedback request while steering work?
+    pub allow_async_feedback: bool,
+    /// May the Manager answer a question the agent is blocked on, on the user's
+    /// behalf?
+    pub allow_answer_blocking: bool,
+    /// May the Manager make a product decision itself?
+    pub allow_product_decision: bool,
+}
+
+impl ConsentBoundary {
+    /// The **conservative** default: the Manager may keep work moving (continue
+    /// / async feedback) but must defer any answer-a-question or product
+    /// decision to the human. This is the low-risk posture used when no
+    /// explicit boundary is configured.
+    pub const fn conservative() -> Self {
+        Self {
+            allow_continue: true,
+            allow_async_feedback: true,
+            allow_answer_blocking: false,
+            allow_product_decision: false,
+        }
+    }
+
+    /// The **permissive** boundary: the Manager may take any of the four
+    /// actions. Combined with a high autonomy bias this lets it decide product
+    /// questions aligned with the authoritative requirements.
+    pub const fn permissive() -> Self {
+        Self {
+            allow_continue: true,
+            allow_async_feedback: true,
+            allow_answer_blocking: true,
+            allow_product_decision: true,
+        }
+    }
+
+    /// Whether a given action kind is permitted by this boundary.
+    pub fn allows(&self, kind: ManagerActionKind) -> bool {
+        match kind {
+            ManagerActionKind::Continue => self.allow_continue,
+            ManagerActionKind::ContinueWhileAskingAsync => self.allow_async_feedback,
+            ManagerActionKind::AnswerBlockingQuestion => self.allow_answer_blocking,
+            ManagerActionKind::MakeProductDecision => self.allow_product_decision,
+        }
+    }
+
+    /// Evaluate a chosen action against this boundary.
+    ///
+    /// If the action is permitted, returns [`ConsentDecision::Act`]. If not,
+    /// returns [`ConsentDecision::DeferToHuman`] carrying the disallowed action
+    /// so the caller can leave the request open for the normal human
+    /// Input-Required flow (as the templates instruct).
+    pub fn evaluate(&self, action: ManagerAction) -> ConsentDecision {
+        if self.allows(action.kind()) {
+            ConsentDecision::Act(action)
+        } else {
+            ConsentDecision::DeferToHuman(action)
+        }
+    }
+
+    /// Render as a compact deterministic block for `{{CONSENT_BOUNDARY}}`.
+    pub(crate) fn render(&self) -> String {
+        format!(
+            "continue={} async_feedback={} answer_blocking={} product_decision={}",
+            self.allow_continue,
+            self.allow_async_feedback,
+            self.allow_answer_blocking,
+            self.allow_product_decision,
+        )
+    }
+}
+
+impl Default for ConsentBoundary {
+    /// The [`conservative`](ConsentBoundary::conservative) posture.
+    fn default() -> Self {
+        Self::conservative()
+    }
+}
+
+/// The outcome of clamping a chosen action to the consent boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsentDecision {
+    /// The action is within the boundary; the Manager may carry it out (that is
+    /// M1's job).
+    Act(ManagerAction),
+    /// The action is outside the boundary; it must be deferred to the human.
+    /// Carries the action the Manager *wanted* so it can be surfaced/logged.
+    DeferToHuman(ManagerAction),
+}
+
+impl ConsentDecision {
+    /// `true` if the Manager may act (within boundary).
+    pub fn is_act(&self) -> bool {
+        matches!(self, ConsentDecision::Act(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer() -> ManagerAction {
+        ManagerAction {
+            action: ManagerActionKind::AnswerBlockingQuestion,
+            message: None,
+            feedback_question: None,
+            answer: Some("Use SQLite.".into()),
+            decision: None,
+            rationale: None,
+        }
+    }
+
+    #[test]
+    fn conservative_defers_blocking_answer() {
+        let d = ConsentBoundary::conservative().evaluate(answer());
+        assert!(matches!(d, ConsentDecision::DeferToHuman(_)));
+    }
+
+    #[test]
+    fn permissive_allows_blocking_answer() {
+        let d = ConsentBoundary::permissive().evaluate(answer());
+        assert!(d.is_act());
+    }
+
+    #[test]
+    fn continue_is_allowed_even_conservatively() {
+        let cont = ManagerAction {
+            action: ManagerActionKind::Continue,
+            message: Some("please continue".into()),
+            feedback_question: None,
+            answer: None,
+            decision: None,
+            rationale: None,
+        };
+        assert!(ConsentBoundary::conservative().evaluate(cont).is_act());
+    }
+}

@@ -2124,8 +2124,10 @@ name = "ah-manager-agent"
 version = "0.4.0"
 dependencies = [
  "ah-domain-types",
+ "ah-lib-loader",
  "ah-local-db",
  "ah-notification-routing",
+ "ah-rest-api-contract",
  "async-trait",
  "serde",
  "serde_json",

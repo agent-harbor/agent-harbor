@@ -146,6 +146,30 @@ impl AhLib {
         self.load("workflows", name)
     }
 
+    /// Load a Manager Agent per-situation prompt template by name.
+    ///
+    /// The name should match the filename stem (e.g. `"Heartbeat-Decision"`
+    /// loads `agents/manager/Heartbeat-Decision.md`). These are the overridable
+    /// "textual function" templates specified by
+    /// `specs/Public/Manager-Agent-Invocations.md`.
+    pub fn manager_template(&self, name: &str) -> Result<String, AhLibError> {
+        self.load("agents/manager", &format!("{name}.md"))
+    }
+
+    /// Load an arbitrary asset from `{category}/{filename}` through the same
+    /// overlay → base → embedded resolution as the typed helpers above.
+    ///
+    /// Prefer a typed helper (e.g. [`Self::manager_template`]) where one
+    /// exists; this escape hatch exists for callers that compute the category
+    /// dynamically.
+    pub fn load_category_asset(
+        &self,
+        category: &str,
+        filename: &str,
+    ) -> Result<String, AhLibError> {
+        self.load(category, filename)
+    }
+
     /// List all available assets in a category.
     ///
     /// Returns filename stems (without extensions) for categories that use

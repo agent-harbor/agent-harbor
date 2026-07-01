@@ -12,8 +12,10 @@ repository.workspace = true
 
 [dependencies]
 ah-domain-types = { workspace = true }
+ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-notification-routing = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -29,7 +31,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = [

@@ -23,8 +23,9 @@ Choose exactly one action and carry it out using the provided CLI tools:
 4. **Make a product decision** — only at sufficient autonomy bias, and only when the decision
    is clearly aligned with the authoritative requirements.
 
-Interpret your **autonomy bias** (`{{AUTONOMY_BIAS}}`, a value the system computed from the
-configured curve and the time elapsed since each open request):
+Interpret your **autonomy bias** (the `AUTONOMY_BIAS` value in the Injected Context below — a
+value the system computed from the configured curve and the time elapsed since each open
+request):
 
 - **High bias** → you may make product decisions that align with the authoritative requirements, and
   you should keep moving.

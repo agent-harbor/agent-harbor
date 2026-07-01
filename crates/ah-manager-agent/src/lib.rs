@@ -48,6 +48,8 @@
 
 #![deny(missing_docs)]
 
+pub mod decision;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

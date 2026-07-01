@@ -14,8 +14,8 @@ Procedure:
 
 1. Read the question and its options against the authoritative requirements, the plan, and the
    asking agent's surrounding work.
-2. Check whether answering is within the **consent/safety boundary** (`{{CONSENT_BOUNDARY}}`)
-   and your **autonomy bias** (`{{AUTONOMY_BIAS}}`):
+2. Check whether answering is within the **consent/safety boundary** and your **autonomy
+   bias** (the `CONSENT_BOUNDARY` and `AUTONOMY_BIAS` values in the Injected Context below):
    - If outside the boundary, **defer to the human** — leave the request open for the normal
      Input-Required flow (optionally produce a recommendation; see below).
    - If within the boundary, decide the answer.
