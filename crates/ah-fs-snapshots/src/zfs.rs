@@ -1424,6 +1424,19 @@ impl FsSnapshotProvider for ZfsProvider {
         }
     }
 
+    fn delete_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
+        // Route the reclaim through the privileged daemon's `zfs destroy`
+        // (Session-Analytics M2). The snapshot id is the fully-qualified
+        // ZFS snapshot name (`dataset@snap`), the same identifier
+        // `snapshot_usage` queries via `zfs list`.
+        self.daemon_client.delete_zfs(&snap.id).map_err(|err| {
+            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                "failed to destroy ZFS snapshot {}: {err}",
+                snap.id
+            ))
+        })
+    }
+
     fn cleanup(&self, token: &str) -> Result<()> {
         if token.starts_with("zfs:inplace:") {
             // Nothing to cleanup for in-place mode

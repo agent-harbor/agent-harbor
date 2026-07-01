@@ -101,6 +101,217 @@ pub struct SnapshotUsage {
     pub notes: Option<String>,
 }
 
+/// How trustworthy a snapshot's disk-usage figures are for the
+/// reclamation UI (Session-Analytics M2).
+///
+/// The reclamation modal must never show a *wrong* reclaimable figure.
+/// Providers that model copy-on-write sharing (ZFS, btrfs-with-quotas)
+/// can attribute the exclusive bytes that would actually be freed on
+/// delete; providers that only know a logical size (git, content-hashed
+/// AgentFS snapshots) report nominal only; providers whose snapshots do
+/// not carry content at all (AgentFS interpose) are not reportable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotReportability {
+    /// The provider distinguishes exclusive (reclaimable) from shared
+    /// bytes. `reclaimable_bytes` is what is actually freed on delete;
+    /// `nominal_bytes` is the total content visible through the snapshot.
+    /// Invariant: `reclaimable_bytes <= nominal_bytes`.
+    Reclaimable {
+        /// Bytes uniquely held by this snapshot (freed on delete).
+        reclaimable_bytes: u64,
+        /// Total content bytes visible through the snapshot.
+        nominal_bytes: u64,
+    },
+    /// Only a logical/nominal size is known; the fraction that is shared
+    /// with parents (and therefore *not* reclaimable) cannot be computed.
+    NominalOnly {
+        /// Total logical content bytes visible through the snapshot.
+        nominal_bytes: u64,
+    },
+    /// The provider cannot attribute per-snapshot bytes at all — e.g. an
+    /// AgentFS interpose snapshot whose content lives on the host fs
+    /// outside the daemon's view. Showing any byte count would mislead.
+    NotReportable,
+}
+
+impl SnapshotReportability {
+    /// Nominal (logical) bytes when known.
+    pub fn nominal_bytes(&self) -> Option<u64> {
+        match self {
+            SnapshotReportability::Reclaimable { nominal_bytes, .. }
+            | SnapshotReportability::NominalOnly { nominal_bytes } => Some(*nominal_bytes),
+            SnapshotReportability::NotReportable => None,
+        }
+    }
+
+    /// Reclaimable (exclusive) bytes, only when the provider can attribute them.
+    pub fn reclaimable_bytes(&self) -> Option<u64> {
+        match self {
+            SnapshotReportability::Reclaimable {
+                reclaimable_bytes, ..
+            } => Some(*reclaimable_bytes),
+            SnapshotReportability::NominalOnly { .. } | SnapshotReportability::NotReportable => {
+                None
+            }
+        }
+    }
+
+    /// Stable machine-readable label for REST/UI consumers.
+    pub fn label(&self) -> &'static str {
+        match self {
+            SnapshotReportability::Reclaimable { .. } => "reclaimable",
+            SnapshotReportability::NominalOnly { .. } => "nominalOnly",
+            SnapshotReportability::NotReportable => "notReportable",
+        }
+    }
+}
+
+impl SnapshotUsage {
+    /// Classify this snapshot's disk-usage figures for the reclamation UI.
+    ///
+    /// `logical_fallback` is a best-effort nominal size (e.g. the
+    /// content-hash size of a persisted AgentFS snapshot, or a `du -sb`
+    /// of a git worktree) used when the provider itself does not report
+    /// `referenced_bytes`.
+    ///
+    /// Semantics:
+    /// - `captures_content == false` ⇒ [`SnapshotReportability::NotReportable`]
+    ///   (interpose AgentFS holds no content), regardless of any bytes.
+    /// - both `used_bytes` and `referenced_bytes` present ⇒
+    ///   [`SnapshotReportability::Reclaimable`] with `reclaimable` clamped
+    ///   to be `<= nominal` (CoW sharing means exclusive never exceeds total).
+    /// - otherwise, if a nominal figure is known (from `referenced_bytes`
+    ///   or `logical_fallback`) ⇒ [`SnapshotReportability::NominalOnly`].
+    /// - otherwise ⇒ [`SnapshotReportability::NotReportable`].
+    pub fn reportability(&self, logical_fallback: Option<u64>) -> SnapshotReportability {
+        if !self.captures_content {
+            return SnapshotReportability::NotReportable;
+        }
+        match (self.used_bytes, self.referenced_bytes) {
+            (Some(used), Some(referenced)) => SnapshotReportability::Reclaimable {
+                reclaimable_bytes: used.min(referenced),
+                nominal_bytes: referenced,
+            },
+            _ => match self.referenced_bytes.or(logical_fallback) {
+                Some(nominal) => SnapshotReportability::NominalOnly {
+                    nominal_bytes: nominal,
+                },
+                None => SnapshotReportability::NotReportable,
+            },
+        }
+    }
+}
+
+/// Aggregated snapshot disk footprint for a session (Session-Analytics M2).
+///
+/// Summed to the project and global tiers by the analytics rollup. The
+/// reclaim operation recomputes this after deleting a selection so the
+/// indicator can update live.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionSnapshotFootprint {
+    /// Number of snapshots counted.
+    pub snapshot_count: u64,
+    /// Sum of nominal (logical) bytes across all snapshots with a known size.
+    pub total_nominal_bytes: u64,
+    /// Sum of reclaimable (exclusive) bytes across snapshots that can
+    /// attribute them. Only meaningful when `reclaimable_reportable`.
+    pub total_reclaimable_bytes: u64,
+    /// `true` only when *every* counted snapshot could attribute
+    /// reclaimable bytes; if any snapshot is nominal-only or not
+    /// reportable, the aggregate reclaimable total is a lower bound and
+    /// consumers must label it accordingly.
+    pub reclaimable_reportable: bool,
+}
+
+impl SessionSnapshotFootprint {
+    /// Build a footprint from a set of per-snapshot reportabilities.
+    pub fn from_reportabilities<'a, I>(reports: I) -> Self
+    where
+        I: IntoIterator<Item = &'a SnapshotReportability>,
+    {
+        let mut footprint = SessionSnapshotFootprint {
+            reclaimable_reportable: true,
+            ..SessionSnapshotFootprint::default()
+        };
+        let mut any = false;
+        for report in reports {
+            any = true;
+            footprint.snapshot_count += 1;
+            if let Some(nominal) = report.nominal_bytes() {
+                footprint.total_nominal_bytes =
+                    footprint.total_nominal_bytes.saturating_add(nominal);
+            }
+            match report.reclaimable_bytes() {
+                Some(reclaimable) => {
+                    footprint.total_reclaimable_bytes =
+                        footprint.total_reclaimable_bytes.saturating_add(reclaimable);
+                }
+                None => footprint.reclaimable_reportable = false,
+            }
+        }
+        // An empty set has nothing to reclaim; keep the flag honest.
+        if !any {
+            footprint.reclaimable_reportable = false;
+        }
+        footprint
+    }
+}
+
+/// Why a snapshot is pinned (non-deletable) by the reclaim guard.
+///
+/// The active snapshot and any branch point with live descendants must
+/// survive so time-travel / branch flows are not broken
+/// (`specs/Public/Session-Analytics.md` §"Deletability").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotPinReason {
+    /// The session's current/active (head) snapshot.
+    ActiveSnapshot,
+    /// A branch point with at least one live descendant session/branch.
+    LiveBranchPoint,
+}
+
+impl SnapshotPinReason {
+    /// Stable machine-readable label for REST/UI consumers.
+    pub fn label(&self) -> &'static str {
+        match self {
+            SnapshotPinReason::ActiveSnapshot => "activeSnapshot",
+            SnapshotPinReason::LiveBranchPoint => "liveBranchPoint",
+        }
+    }
+
+    /// Human-readable reason surfaced to operators.
+    pub fn message(&self) -> &'static str {
+        match self {
+            SnapshotPinReason::ActiveSnapshot => {
+                "the session's active snapshot cannot be reclaimed"
+            }
+            SnapshotPinReason::LiveBranchPoint => {
+                "this snapshot is a branch point with live descendants and cannot be reclaimed"
+            }
+        }
+    }
+}
+
+/// Determine whether a snapshot may be reclaimed.
+///
+/// Returns `Some(reason)` when the snapshot is pinned (must not be
+/// deleted) and `None` when it is safe to reclaim. `is_active` is true
+/// for the session's current/head snapshot; `has_live_descendants` is
+/// true when the snapshot is used as a fork point by at least one live
+/// branch (`used_in_branches` in the REST timeline).
+pub fn snapshot_pin_reason(
+    is_active: bool,
+    has_live_descendants: bool,
+) -> Option<SnapshotPinReason> {
+    if is_active {
+        Some(SnapshotPinReason::ActiveSnapshot)
+    } else if has_live_descendants {
+        Some(SnapshotPinReason::LiveBranchPoint)
+    } else {
+        None
+    }
+}
+
 /// Generate a unique identifier for resources.
 /// This function provides thread-safe, globally unique identifiers across all snapshot providers.
 pub fn generate_unique_id() -> String {
@@ -205,6 +416,28 @@ pub trait FsSnapshotProvider: Send + Sync {
                 self.kind()
             )),
         })
+    }
+
+    /// Reclaim (destroy) a single snapshot, freeing its exclusive bytes.
+    ///
+    /// This is the trait-level delete verb that generalizes reclamation
+    /// beyond AgentFS (Session-Analytics M2). ZFS routes through
+    /// `zfs destroy` and btrfs through `btrfs subvolume delete` (both via
+    /// the privileged daemon); AgentFS destroys the persisted snapshot.
+    ///
+    /// Callers are responsible for enforcing the pinning guard (see
+    /// [`snapshot_pin_reason`]) *before* calling this — the provider only
+    /// performs the physical delete.
+    ///
+    /// The default implementation returns an error for providers that do
+    /// not support individual snapshot deletion (e.g. the git provider,
+    /// whose "snapshots" are commits and free nothing when dropped).
+    fn delete_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
+        let _ = snap;
+        Err(Error::provider(format!(
+            "{:?} provider does not support individual snapshot deletion",
+            self.kind()
+        )))
     }
 
     /// Cleanup/destroy any resources created by this provider (workspaces, mounts).

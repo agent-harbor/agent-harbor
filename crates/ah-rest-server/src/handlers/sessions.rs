@@ -26,6 +26,9 @@ use crate::models::InternalSession;
 use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
+use ah_fs_snapshots::{
+    SnapshotPinReason, SnapshotReportability, SnapshotUsage, snapshot_pin_reason,
+};
 use ah_local_db::{
     FsSnapshotRecord, FsSnapshotStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
     TaskStore, TenantContext,
@@ -74,6 +77,63 @@ fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
         kind: "snapshot".to_string(),
         id: snapshot.id.clone(),
         content_id: snapshot.content_id.clone(),
+    }
+}
+
+/// Normalize a session's configured workspace provider into the storage
+/// provider that actually owns its timeline snapshots (Session-Analytics M2).
+///
+/// Session timeline snapshots are persisted through the AgentFS
+/// content-addressed store, so unknown / `in_place` / `none` providers
+/// resolve to `agentfs`. Interpose is surfaced distinctly because its
+/// snapshots are metadata-only and therefore not byte-reportable.
+fn session_snapshot_provider_label(workspace_provider: &str) -> String {
+    let provider = workspace_provider.trim().to_ascii_lowercase();
+    if provider.contains("interpose") {
+        "agentfs-interpose".to_string()
+    } else if provider.starts_with("zfs") {
+        "zfs".to_string()
+    } else if provider.starts_with("btrfs") {
+        "btrfs".to_string()
+    } else if provider.starts_with("git") {
+        "git".to_string()
+    } else {
+        "agentfs".to_string()
+    }
+}
+
+/// Classify a session timeline snapshot's disk figures for the reclamation
+/// UI (Session-Analytics M2).
+///
+/// Timeline snapshots are content-addressed: the nominal (hashed) size is
+/// known but not the exclusive/CoW-shared split, so recognized providers
+/// report nominal-only. The interpose provider captures no content and is
+/// therefore not reportable regardless of the nominal figure.
+fn session_snapshot_reportability(provider: &str, nominal_bytes: u64) -> SnapshotReportability {
+    let usage = SnapshotUsage {
+        used_bytes: None,
+        referenced_bytes: Some(nominal_bytes),
+        captures_content: !provider.contains("interpose"),
+        notes: None,
+    };
+    usage.reportability(Some(nominal_bytes))
+}
+
+/// Recompute the aggregated disk footprint for a set of timeline snapshots.
+///
+/// Reuses the trait-level accumulator so the REST tier and the provider
+/// tier agree on the semantics of nominal vs reclaimable totals.
+fn footprint_for_snapshots(snapshots: &[SessionFsSnapshot]) -> SessionSnapshotFootprint {
+    let reports: Vec<SnapshotReportability> = snapshots
+        .iter()
+        .map(|snapshot| session_snapshot_reportability(&snapshot.provider, snapshot.nominal_bytes))
+        .collect();
+    let footprint = ah_fs_snapshots::SessionSnapshotFootprint::from_reportabilities(reports.iter());
+    SessionSnapshotFootprint {
+        snapshot_count: footprint.snapshot_count,
+        total_nominal_bytes: footprint.total_nominal_bytes,
+        total_reclaimable_bytes: footprint.total_reclaimable_bytes,
+        reclaimable_reportable: footprint.reclaimable_reportable,
     }
 }
 
@@ -991,6 +1051,17 @@ async fn build_timeline_data(
         }
     }
 
+    let provider_label =
+        session_snapshot_provider_label(&internal_session.session.workspace.snapshot_provider);
+    // The session's current/active snapshot is the most recent one on the
+    // timeline; it is pinned so time-travel/branch flows are not broken.
+    let active_snapshot_id = snapshots
+        .iter()
+        .max_by(|left, right| {
+            left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id))
+        })
+        .map(|snapshot| snapshot.id.clone());
+
     let mut fs_snapshots = Vec::new();
     for snapshot in &snapshots {
         let metadata = metadata_by_ref
@@ -1004,11 +1075,16 @@ async fn build_timeline_data(
             .or_else(|| snapshot.name.clone())
             .unwrap_or_else(|| snapshot.id.clone());
         let moment_id = metadata.moment_id.clone().or_else(|| snapshot.name.clone());
+        let used_in_branches = branches_by_snapshot.get(&snapshot.id).cloned().unwrap_or_default();
+        let nominal_bytes = snapshot.size_bytes;
+        let reportability = session_snapshot_reportability(&provider_label, nominal_bytes);
+        let is_active = active_snapshot_id.as_deref() == Some(snapshot.id.as_str());
+        let pin_reason = snapshot_pin_reason(is_active, !used_in_branches.is_empty());
         fs_snapshots.push(SessionFsSnapshot {
             id: snapshot.id.clone(),
             ts: relative_seconds(base_time, snapshot.created_at),
             label,
-            provider: "agentfs".to_string(),
+            provider: provider_label.clone(),
             snapshot: SessionFsSnapshotRef {
                 id: snapshot.id.clone(),
                 content_id: snapshot.content_id.clone(),
@@ -1016,8 +1092,13 @@ async fn build_timeline_data(
                 size_bytes: snapshot.size_bytes,
                 created_at: snapshot.created_at,
             },
+            nominal_bytes,
+            reclaimable_bytes: reportability.reclaimable_bytes(),
+            reportability: reportability.label().to_string(),
+            pinned: pin_reason.is_some(),
+            pinned_reason: pin_reason.map(|reason| reason.label().to_string()),
             branchable: true,
-            used_in_branches: branches_by_snapshot.get(&snapshot.id).cloned().unwrap_or_default(),
+            used_in_branches,
             description: metadata.description.clone(),
             kind: metadata.kind.clone().or_else(|| Some("snapshot".to_string())),
             moment_id,
@@ -2018,10 +2099,87 @@ pub async fn list_session_fs_snapshots(
         .filter(|snapshot| query.branchable != Some(true) || snapshot.branchable)
         .collect();
     let total = snapshots.len();
+    // Footprint reflects the full (unpaginated) snapshot set for the session.
+    let footprint = footprint_for_snapshots(&snapshots);
     if let Some(limit) = query.limit {
         snapshots.truncate(limit.min(200));
     }
-    Ok(Json(ListSessionFsSnapshotsResponse { snapshots, total }))
+    Ok(Json(ListSessionFsSnapshotsResponse {
+        snapshots,
+        total,
+        footprint,
+    }))
+}
+
+/// Reclaim (delete) a selection of session timeline snapshots, enforcing
+/// the pinning guard, then recompute the footprint (Session-Analytics M2).
+///
+/// The active snapshot and any branch point with live descendants
+/// (`usedInBranches`) are rejected rather than deleted.
+pub async fn reclaim_session_fs_snapshots(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<ReclaimSessionFsSnapshotsRequest>,
+) -> ServerResult<Json<ReclaimSessionFsSnapshotsResponse>> {
+    // Authorize the session up-front.
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    let before = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let snapshots_by_id: HashMap<String, SessionFsSnapshot> = before
+        .fs_snapshots
+        .into_iter()
+        .map(|snapshot| (snapshot.id.clone(), snapshot))
+        .collect();
+
+    let mut deleted = Vec::new();
+    let mut rejected = Vec::new();
+    for id in &request.snapshot_ids {
+        let Some(snapshot) = snapshots_by_id.get(id) else {
+            rejected.push(ReclaimSnapshotRejection {
+                id: id.clone(),
+                reason: "notFound".to_string(),
+                message: "snapshot is not part of this session's timeline".to_string(),
+            });
+            continue;
+        };
+
+        let pin_reason = snapshot_pin_reason(
+            is_active_pin(snapshot),
+            !snapshot.used_in_branches.is_empty(),
+        );
+        if let Some(reason) = pin_reason {
+            rejected.push(ReclaimSnapshotRejection {
+                id: id.clone(),
+                reason: reason.label().to_string(),
+                message: reason.message().to_string(),
+            });
+            continue;
+        }
+
+        // Guard passed — perform the physical delete through the AgentFS
+        // snapshot service (the wired reclaim backend for session
+        // timeline snapshots; ZFS/btrfs route through the provider's
+        // trait-level delete verb).
+        state.agentfs_snapshots.delete_snapshot(id)?;
+        deleted.push(id.clone());
+    }
+
+    // Recompute the footprint from the surviving snapshots so the
+    // indicator updates live.
+    let after = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let footprint = footprint_for_snapshots(&after.fs_snapshots);
+
+    Ok(Json(ReclaimSessionFsSnapshotsResponse {
+        deleted,
+        rejected,
+        footprint,
+    }))
+}
+
+/// A snapshot is pinned as "active" when the timeline flagged it so.
+fn is_active_pin(snapshot: &SessionFsSnapshot) -> bool {
+    snapshot.pinned_reason.as_deref() == Some(SnapshotPinReason::ActiveSnapshot.label())
 }
 
 /// Create a named filesystem snapshot for a session timeline.

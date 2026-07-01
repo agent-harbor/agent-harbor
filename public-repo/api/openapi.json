@@ -3638,6 +3638,10 @@
           "total"
         ],
         "properties": {
+          "footprint": {
+            "$ref": "#/components/schemas/SessionSnapshotFootprint",
+            "description": "Aggregated disk footprint across the returned snapshots."
+          },
           "snapshots": {
             "type": "array",
             "items": {
@@ -4491,6 +4495,69 @@
               "null"
             ],
             "format": "date-time"
+          }
+        }
+      },
+      "ReclaimSessionFsSnapshotsRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/sessions/{id}/fs-snapshots/reclaim`.",
+        "properties": {
+          "snapshotIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Snapshot IDs selected for reclamation."
+          }
+        }
+      },
+      "ReclaimSessionFsSnapshotsResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v1/sessions/{id}/fs-snapshots/reclaim`.",
+        "required": [
+          "footprint"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Snapshot IDs that were successfully reclaimed."
+          },
+          "footprint": {
+            "$ref": "#/components/schemas/SessionSnapshotFootprint",
+            "description": "Recomputed footprint after the reclaim, for a live indicator update."
+          },
+          "rejected": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReclaimSnapshotRejection"
+            },
+            "description": "Snapshots that were rejected by the pinning guard or not found."
+          }
+        }
+      },
+      "ReclaimSnapshotRejection": {
+        "type": "object",
+        "description": "A snapshot the reclaim operation refused to delete.",
+        "required": [
+          "id",
+          "reason",
+          "message"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Snapshot ID that was rejected."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable explanation."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Machine-readable reason (`activeSnapshot`, `liveBranchPoint`,\nor `notFound`)."
           }
         }
       },
@@ -7266,6 +7333,8 @@
           "label",
           "provider",
           "snapshot",
+          "nominalBytes",
+          "reportability",
           "branchable"
         ],
         "properties": {
@@ -7319,9 +7388,39 @@
             ],
             "description": "User moment associated with this snapshot, when present."
           },
+          "nominalBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total nominal (logical) bytes visible through this snapshot.",
+            "minimum": 0
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Whether this snapshot is pinned (non-reclaimable): the session's\nactive snapshot or a branch point with live descendants."
+          },
+          "pinnedReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Machine-readable pin reason (`activeSnapshot` or `liveBranchPoint`)\nwhen `pinned` is true."
+          },
           "provider": {
             "type": "string",
-            "description": "Snapshot provider, currently `agentfs`."
+            "description": "Snapshot provider that owns this snapshot's storage: one of\n`zfs`, `btrfs`, `agentfs`, `agentfs-interpose`, `git`, or the\nsession's configured provider string."
+          },
+          "reclaimableBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes actually freed if this snapshot is reclaimed. Present only\nwhen the provider can attribute exclusive/CoW-shared bytes (ZFS,\nbtrfs-with-quotas); `null` for nominal-only or not-reportable\nproviders (git, AgentFS interpose).",
+            "minimum": 0
+          },
+          "reportability": {
+            "type": "string",
+            "description": "Reportability of the disk figures: `reclaimable`, `nominalOnly`,\nor `notReportable`. Consumers must not show a reclaimable figure\nunless this is `reclaimable`."
           },
           "snapshot": {
             "$ref": "#/components/schemas/SessionFsSnapshotRef",
@@ -8149,6 +8248,40 @@
           },
           "workspaceView": {
             "type": "string"
+          }
+        }
+      },
+      "SessionSnapshotFootprint": {
+        "type": "object",
+        "description": "Aggregated snapshot disk footprint for a session (Session-Analytics M2).\n\nThe reclaim operation recomputes this after deleting a selection so\nthe snapshots + disk-footprint indicator updates live.",
+        "required": [
+          "snapshotCount",
+          "totalNominalBytes",
+          "totalReclaimableBytes",
+          "reclaimableReportable"
+        ],
+        "properties": {
+          "reclaimableReportable": {
+            "type": "boolean",
+            "description": "`true` only when every counted snapshot could attribute\nreclaimable bytes; otherwise the reclaimable total is a lower\nbound (some snapshots are nominal-only or not reportable)."
+          },
+          "snapshotCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of snapshots counted.",
+            "minimum": 0
+          },
+          "totalNominalBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sum of nominal (logical) bytes across all counted snapshots.",
+            "minimum": 0
+          },
+          "totalReclaimableBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sum of reclaimable (exclusive) bytes across snapshots that can\nattribute them. A lower bound unless `reclaimableReportable`.",
+            "minimum": 0
           }
         }
       },

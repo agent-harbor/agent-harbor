@@ -5691,10 +5691,32 @@ pub struct SessionFsSnapshot {
     pub ts: f64,
     /// Human-readable label.
     pub label: String,
-    /// Snapshot provider, currently `agentfs`.
+    /// Snapshot provider that owns this snapshot's storage: one of
+    /// `zfs`, `btrfs`, `agentfs`, `agentfs-interpose`, `git`, or the
+    /// session's configured provider string.
     pub provider: String,
     /// Snapshot reference and content metadata.
     pub snapshot: SessionFsSnapshotRef,
+    /// Total nominal (logical) bytes visible through this snapshot.
+    pub nominal_bytes: u64,
+    /// Bytes actually freed if this snapshot is reclaimed. Present only
+    /// when the provider can attribute exclusive/CoW-shared bytes (ZFS,
+    /// btrfs-with-quotas); `null` for nominal-only or not-reportable
+    /// providers (git, AgentFS interpose).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimable_bytes: Option<u64>,
+    /// Reportability of the disk figures: `reclaimable`, `nominalOnly`,
+    /// or `notReportable`. Consumers must not show a reclaimable figure
+    /// unless this is `reclaimable`.
+    pub reportability: String,
+    /// Whether this snapshot is pinned (non-reclaimable): the session's
+    /// active snapshot or a branch point with live descendants.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Machine-readable pin reason (`activeSnapshot` or `liveBranchPoint`)
+    /// when `pinned` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_reason: Option<String>,
     /// Whether the snapshot can be used as a branch point.
     pub branchable: bool,
     /// Session branch IDs that used this snapshot as a fork point.
@@ -5788,6 +5810,27 @@ pub struct ListSessionFsSnapshotsQuery {
     pub limit: Option<usize>,
 }
 
+/// Aggregated snapshot disk footprint for a session (Session-Analytics M2).
+///
+/// The reclaim operation recomputes this after deleting a selection so
+/// the snapshots + disk-footprint indicator updates live.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshotFootprint {
+    /// Number of snapshots counted.
+    pub snapshot_count: u64,
+    /// Sum of nominal (logical) bytes across all counted snapshots.
+    pub total_nominal_bytes: u64,
+    /// Sum of reclaimable (exclusive) bytes across snapshots that can
+    /// attribute them. A lower bound unless `reclaimableReportable`.
+    pub total_reclaimable_bytes: u64,
+    /// `true` only when every counted snapshot could attribute
+    /// reclaimable bytes; otherwise the reclaimable total is a lower
+    /// bound (some snapshots are nominal-only or not reportable).
+    pub reclaimable_reportable: bool,
+}
+
 /// Response for `GET /api/v1/sessions/{id}/fs-snapshots`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -5796,6 +5839,48 @@ pub struct ListSessionFsSnapshotsResponse {
     #[serde(default)]
     pub snapshots: Vec<SessionFsSnapshot>,
     pub total: usize,
+    /// Aggregated disk footprint across the returned snapshots.
+    #[serde(default)]
+    pub footprint: SessionSnapshotFootprint,
+}
+
+/// Request body for `POST /api/v1/sessions/{id}/fs-snapshots/reclaim`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimSessionFsSnapshotsRequest {
+    /// Snapshot IDs selected for reclamation.
+    #[serde(default)]
+    pub snapshot_ids: Vec<String>,
+}
+
+/// A snapshot the reclaim operation refused to delete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimSnapshotRejection {
+    /// Snapshot ID that was rejected.
+    pub id: String,
+    /// Machine-readable reason (`activeSnapshot`, `liveBranchPoint`,
+    /// or `notFound`).
+    pub reason: String,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+/// Response for `POST /api/v1/sessions/{id}/fs-snapshots/reclaim`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimSessionFsSnapshotsResponse {
+    /// Snapshot IDs that were successfully reclaimed.
+    #[serde(default)]
+    pub deleted: Vec<String>,
+    /// Snapshots that were rejected by the pinning guard or not found.
+    #[serde(default)]
+    pub rejected: Vec<ReclaimSnapshotRejection>,
+    /// Recomputed footprint after the reclaim, for a live indicator update.
+    pub footprint: SessionSnapshotFootprint,
 }
 
 /// Request body for `POST /api/v1/sessions/{id}/moments`.

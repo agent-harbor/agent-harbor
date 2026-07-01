@@ -691,6 +691,18 @@ impl RestClient {
         self.post(&url, request).await
     }
 
+    /// Reclaim (delete) a selection of session timeline snapshots and
+    /// receive the recomputed disk footprint. Pinned snapshots (active or
+    /// live branch points) are reported as rejected rather than deleted.
+    pub async fn reclaim_session_fs_snapshots(
+        &self,
+        session_id: &str,
+        request: &ReclaimSessionFsSnapshotsRequest,
+    ) -> RestClientResult<ReclaimSessionFsSnapshotsResponse> {
+        let url = format!("/api/v1/sessions/{}/fs-snapshots/reclaim", session_id);
+        self.post(&url, request).await
+    }
+
     /// Create a user moment and its associated branchable filesystem snapshot.
     pub async fn create_session_moment(
         &self,

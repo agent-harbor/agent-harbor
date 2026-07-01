@@ -592,6 +592,24 @@ impl FsSnapshotProvider for BtrfsProvider {
         }
     }
 
+    fn delete_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
+        // Route the reclaim through the privileged daemon's
+        // `btrfs subvolume delete` (Session-Analytics M2). The subvolume
+        // path lives in the snapshot's `snapshot_path` metadata, the same
+        // handle `snapshot_usage` queries via `qgroup show`.
+        let snapshot_path = snap.meta.get("snapshot_path").ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                "btrfs snapshot {} lacks snapshot_path metadata; cannot delete subvolume",
+                snap.id
+            ))
+        })?;
+        self.daemon_client.delete_btrfs(snapshot_path).map_err(|err| {
+            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                "failed to delete btrfs subvolume {snapshot_path}: {err}"
+            ))
+        })
+    }
+
     fn cleanup(&self, token: &str) -> Result<()> {
         if token.starts_with("btrfs:inplace:") {
             // Nothing to cleanup for in-place mode

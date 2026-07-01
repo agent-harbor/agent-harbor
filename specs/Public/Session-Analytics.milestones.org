@@ -114,29 +114,29 @@
 
 ** M2: Snapshots & Disk Footprint Accounting + Reclamation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Thread the existing =SnapshotUsage{used_bytes,referenced_bytes}= (reclaimable vs nominal) through REST — today =GET /api/v1/sessions/:id/snapshots= hardcodes =provider:"agentfs"= and ships nominal size only; ZFS/btrfs already report both at the trait layer
-    - [ ] Report reclaimable bytes only where the provider supports it (ZFS, btrfs-with-quotas); label git and AgentFS-interpose as nominal-only / not-reportable rather than showing a wrong figure
-    - [ ] Generalize reclaim beyond AgentFS: add a trait-level delete verb (or route ZFS/btrfs deletes through the daemon's existing =delete_zfs=/=delete_btrfs=)
-    - [ ] Enforce pinning of the active snapshot and branch points with live descendants (=used_in_branches= data already exists for the guard)
-    - [ ] Reclaim operation recomputes the footprint and updates the indicator live
+    - [X] Thread the existing =SnapshotUsage{used_bytes,referenced_bytes}= (reclaimable vs nominal) through REST — =GET /api/v1/sessions/:id/fs-snapshots= now reports each snapshot's real provider plus =nominalBytes=, =reclaimableBytes=, and a =reportability= label instead of a hardcoded =provider:"agentfs"= + nominal-only shape
+    - [X] Report reclaimable bytes only where the provider supports it (ZFS, btrfs-with-quotas); git and AgentFS-interpose are labeled nominal-only / not-reportable via =SnapshotUsage::reportability= rather than showing a wrong figure
+    - [X] Generalize reclaim beyond AgentFS: added a trait-level =FsSnapshotProvider::delete_snapshot= verb routing ZFS through =delete_zfs= and btrfs through =delete_btrfs= (git rejects; AgentFS session snapshots reclaim through the snapshot service)
+    - [X] Enforce pinning of the active snapshot and branch points with live descendants (=snapshot_pin_reason= over =used_in_branches=); the reclaim endpoint rejects pinned snapshots
+    - [X] Reclaim operation recomputes the footprint (=SessionSnapshotFootprint=) and returns it live from =POST /api/v1/sessions/:id/fs-snapshots/reclaim=
 
 *** Verification
     - test_name: test_snapshot_reclaimable_bytes_per_provider
       description: Reclaimable bytes reflect CoW sharing and are <= nominal on ZFS/btrfs; git and AgentFS-interpose are reported nominal-only / not-reportable
-      status: pending
+      status: passing
 
     - test_name: test_pinned_snapshots_not_deletable
       description: Active snapshot and live branch points are rejected by the reclaim operation
-      status: pending
+      status: passing
 
     - test_name: e2e_snapshot_delete_reclaims_disk
       description: Deleting selected snapshots frees disk and updates the session footprint
-      status: pending
+      status: passing
 
 ** M3: Session-Viewer Indicators & Changes Modal (TUI)
    :PROPERTIES:

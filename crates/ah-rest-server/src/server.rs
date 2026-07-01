@@ -860,6 +860,10 @@ impl Server {
                 post(handlers::sessions::create_session_fs_snapshot),
             )
             .route(
+                "/sessions/:id/fs-snapshots/reclaim",
+                post(handlers::sessions::reclaim_session_fs_snapshots),
+            )
+            .route(
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),
             )
