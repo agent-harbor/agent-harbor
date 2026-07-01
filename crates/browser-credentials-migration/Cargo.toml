@@ -18,7 +18,9 @@ tracing = { workspace = true }
 # Chromium v10 cookie decryption (Linux "peanuts"/basic OSCrypt) for the
 # decrypt-to-plaintext re-encode path. See chromium::decrypt_v10_value.
 aes = "0.8"
-cbc = "0.1"
+# `alloc` enables `decrypt_padded_vec_mut` (default features already provide
+# `block-padding`; the method is gated on both). See chromium::decrypt_v10_value.
+cbc = { version = "0.1", features = ["alloc"] }
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = { workspace = true }
