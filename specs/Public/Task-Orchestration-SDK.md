@@ -390,6 +390,21 @@ into an unrelated tenant's partition**, silently leaking and corrupting
 cross-tenant data. RLS mandated by `Platform-Threat-Model.md` only holds
 if the SDK token's tenant claim is the one bound into the transaction.
 
+Tenant isolation is **not** task isolation: org-scoped RLS still exposes
+**every task in the org**, so an `AhSdkToken` alone must not be able to
+read or mutate a *different* task's session/milestones/memory/loop-state.
+The SDK endpoints operate on path ids (`/sessions/{id}/branch`,
+`/tasks/{tid}/loop-state`, `memory.*`), so a prompt-injected Manager Agent
+could otherwise perform an **IDOR** against a sibling task in the same
+tenant. Therefore every SDK handler MUST **explicitly authorize the target
+against the token's `taskId` claim** — verifying `path.tid == token.taskId`
+(and, for session ids, that `session.task_id == token.taskId`) before
+processing — **and** the middleware MUST additionally `SET LOCAL
+ah.task_id` to the token's claim, with the SDK-accessible tables' RLS
+policies keyed on `ah.task_id` so the database itself drops any
+cross-task row. Task-scoping is enforced at both the handler and the RLS
+layer, not left to org-level RLS.
+
 ## Loop driver patterns the SDK supports
 
 Every long-horizon strategy from [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)

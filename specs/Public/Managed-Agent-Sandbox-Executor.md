@@ -198,14 +198,25 @@ amortized.
 with the AH preamble (template-supplied or user-pasted):
 
 > **AH instrumentation required.** Before doing any other work,
-> run `ah agent inject-into-parent --task "$AH_TASK_ID"`. If the
-> command exits non-zero, STOP and report `"AH attach failed:
-<stderr>"` instead of attempting the task.
+> run `eval "$(ah agent inject-into-parent --task "$AH_TASK_ID")"`.
+> If the command exits non-zero, STOP and report `"AH attach
+failed: <stderr>"` instead of attempting the task.
 
 The agent obeys, `ah agent inject-into-parent`:
 
 1. Reads `~/.config/agent-harbor/managed-sandbox.toml`.
-2. Looks up its parent process (`getppid()`) — the agent process.
+2. Locates the real agent process. It does **not** blindly trust
+   `getppid()`: if the agent invoked the command through an
+   intermediate launcher (`sh -c "…"`, a language `os.system()`
+   wrapper, etc.), `getppid()` is the short-lived subshell, which
+   exits right after — leaving the interpose layer attached to a
+   dead process and the agent running un-instrumented. Instead it
+   **walks up the process tree** (`/proc/<pid>/stat` → `ppid`),
+   skipping known transient launchers (`sh`, `bash`, `dash`,
+   `env`, `cmd.exe` running `-c`), to find the persistent agent
+   process, and attaches the interpose layer to that process's
+   **process group** (`setpgid`/`getpgrp`) so the agent and all its
+   future children are covered even if the immediate parent exits.
 3. Posts `POST /api/v1/executors/sandbox-attach` with the
    attach token, the task id, the parent process's argv0,
    the sandbox's host fingerprint, and a fresh per-task ephemeral
@@ -247,17 +258,20 @@ ah agent inject-into-parent --task <task-id>
 ```
 
 **Effect**: attaches AH's command-trace + LLM-MITM-proxy
-instrumentation to the **calling process's parent** (the running
-agent process; `getppid()`) and arranges for that instrumentation
-to outlive `inject-into-parent`'s own exit. The command itself is
-oneshot and short-lived (the persistent state lives in the
-attached parent, not in this CLI).
+instrumentation to the **persistent agent process** (found by
+walking the process tree, not by trusting `getppid()` — see §Stage
+B step 2) and its process group, and arranges for that
+instrumentation to outlive `inject-into-parent`'s own exit. The
+command itself is oneshot and short-lived (the persistent state
+lives in the attached agent, not in this CLI).
 
 **Why "into parent" and not "into self":** the agent's CLI is what
 the provider already started; AH needs to instrument _that_, not
 spawn a new process tree. The agent invokes `inject-into-parent`
-as one of its shell commands, so the agent is `getppid()` from the
-CLI's perspective.
+as one of its shell commands, so the agent is (transitively) the
+ancestor — but because it may be reached through a subshell, the
+CLI resolves the true agent by walking up past transient
+launchers rather than assuming it is exactly `getppid()`.
 
 ### 4.1 Injection mechanism (with portability fallback chain)
 
@@ -269,29 +283,38 @@ falls back. Implementation order:
    `CAP_SYS_PTRACE` or `kernel.yama.ptrace_scope=0`). Strongest:
    sees every syscall the agent makes, can capture command exec,
    file writes, network connects. Used when available.
-2. **`LD_PRELOAD` re-exec** (Linux): if the agent process is
-   shell-spawned and the AH CLI can locate the shell's environment
-   block via `/proc/<ppid>/environ`, it can write a marker that
-   _subsequent_ shell-invoked tools inherit `LD_PRELOAD=ah-shim.so`.
-   This catches child commands but not the agent itself.
-3. **PATH-wrap interpose** (universal POSIX fallback): the
-   interpose layer prepends a `~/.ah/shims/` directory to `PATH`
-   in the agent's environment block (via `/proc/<ppid>/environ`
-   write on Linux, or via `BASH_ENV` if the agent is bash-rooted).
-   Future shell-invoked commands resolve through the shim
-   directory, which logs the invocation and `execvp`s the real
-   binary. Misses anything the agent does in-process (LLM API
-   calls, in-process file I/O), but captures shell exec faithfully.
+2. **`LD_PRELOAD` via shell-evaluated exports** (Linux): a child
+   process **cannot** write its parent's environment — the Linux
+   kernel exposes `/proc/<pid>/environ` as **read-only** (no
+   `.write` handler; a write fails `-EACCES`/`-EIO`), so the parent
+   env can only be changed by the parent evaluating new exports
+   **itself**. Accordingly, when `ptrace` is unavailable
+   `inject-into-parent` **prints `export …` lines to stdout** and
+   the preamble invokes it as `eval "$(ah agent inject-into-parent
+   --task "$AH_TASK_ID")"`, so the agent's own shell applies
+   `LD_PRELOAD=ah-shim.so` (and the `PATH` shim below) to itself for
+   all subsequent commands. This catches child commands the agent
+   spawns; it still cannot instrument work the already-running agent
+   does purely in-process.
+3. **PATH-wrap interpose** (universal POSIX fallback): the same
+   `eval "$(…)"` mechanism prepends a `~/.ah/shims/` directory to
+   `PATH` in the agent shell's **own** environment (or via
+   `BASH_ENV` if the agent is bash-rooted) — again never by writing
+   the read-only `/proc/<ppid>/environ`. Future shell-invoked
+   commands resolve through the shim directory, which logs the
+   invocation and `execvp`s the real binary. Misses anything the
+   agent does in-process (LLM API calls, in-process file I/O), but
+   captures shell exec faithfully.
 4. **macOS interpose**: SIP-permitted dylib injection is
    intentionally restricted; AH ships only the PATH-wrap fallback
    for macOS managed sandboxes. Providers running Linux containers
    (the common case for Codex Cloud / Jules / Coding Agent) get
    ptrace + `LD_PRELOAD`.
-5. **Container/sandbox with no writable `/proc/<ppid>/environ`,
-   no `ptrace`, no shell shim opportunity** → `inject-into-parent`
-   exits with the `injection_blocked` error code. The agent's
-   preamble policy MUST tell it to STOP rather than proceed with
-   no recording.
+5. **Container/sandbox with no `ptrace` and no shell the agent can
+   `eval` exports into** (so neither `LD_PRELOAD` nor the `PATH`
+   shim can be applied to the parent) → `inject-into-parent` exits
+   with the `injection_blocked` error code. The agent's preamble
+   policy MUST tell it to STOP rather than proceed with no recording.
 
 The portability per known provider (from public docs +
 experimentation; subject to change):
@@ -500,9 +523,9 @@ A small text block the user prepends to the task prompt (the AH
 WebUI provides a one-click "copy preamble" button):
 
 > **AH instrumentation required.** Before doing any other work,
-> run `ah agent inject-into-parent --task "$AH_TASK_ID"`. If the
-> command exits non-zero, STOP and report `"AH attach failed:
-<stderr>"` instead of attempting the task.
+> run `eval "$(ah agent inject-into-parent --task "$AH_TASK_ID")"`.
+> If the command exits non-zero, STOP and report `"AH attach
+failed: <stderr>"` instead of attempting the task.
 
 `AH_TASK_ID` is provided by the user (or by the WebUI's task
 template) so multiple tasks in the same sandbox session are

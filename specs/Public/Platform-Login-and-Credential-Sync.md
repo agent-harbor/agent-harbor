@@ -297,10 +297,18 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   unlocks the vault. **Never the only path** (a lost passkey would be
   unrecoverable) — always co-enrolled with passphrase or a recovery key. Support
   is uneven across platforms, so it is an enhancement, not a hard dependency.
-  **The vault credential MUST use a dedicated RP ID (`vault.agent-harbor.com`) and the
-  PRF unlock ceremony MUST run only in a non-replaceable client root** — a native/local
-  app or an IWA gated by an independent externally-pinned reference monitor — **never in
-  server-delivered AH-origin web code.** A WebAuthn relying-party script controls the
+  **PRF output alone MUST never unlock the vault, because the vault RP ID
+  (`vault.agent-harbor.com`) is itself an AH-served origin** — a compromised AH could
+  serve JS from that very origin and legitimately request the PRF (RP-ID separation only
+  blocks *sibling* origins). The root unlock key is therefore a **two-factor
+  combiner** `RUK = HKDF(PRF_output ‖ local_device_secret, …)` where `local_device_secret`
+  is non-exportable and released **only by the pinned native verifier / externally-pinned
+  IWA reference monitor / OS-bound measured client**, never requestable by any HTTPS web
+  origin (including the vault RP). Where no such second factor is available on a
+  platform, passkey-PRF unlock is disabled for operator-private BYOS there. In addition,
+  the vault credential uses a **dedicated RP ID** and the unlock/post-unlock code runs
+  only in a **non-replaceable client root** — a native/local app or a reference-monitor-
+  gated IWA — **never in server-delivered AH-origin web code.** A WebAuthn relying-party script controls the
   `get()` extensions, so malicious/compromised AH-served JS could otherwise request the
   vault PRF (even during an unrelated ceremony such as a third-party authorization),
   read the derived key, exfiltrate it, and strip `prf` from the returned

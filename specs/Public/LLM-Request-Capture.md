@@ -190,20 +190,32 @@ the parsed payloads:
   the agent, placeholder tokens are replaced back with the real secret value, so
   the agent stays fully functional — a tool call that writes a shielded key writes
   the _real_ key, not a redaction marker.
-- **Un-shielding is a confused-deputy exfiltration risk toward untrusted receivers and
-  MUST be scoped to local/trusted execution.** The reversible un-shield above assumes the
-  tool call executes in a trusted local context. In a third-party BYOS integration the
-  attacker controls the prompt and Mode B tool results, and can prompt-inject the agent
-  to place a secret (real or `fs_read` of `~/.ssh/id_rsa`) into the **arguments of a
-  tool routed to the third-party site** — where "replace the placeholder back with the
-  real value" would hand the plaintext straight to the attacker. Therefore the un-shield
-  transform **MUST NOT** be applied to the arguments of any tool call classified as
-  `site-writeback` or `cross-connector` (or otherwise routed to a third-party endpoint):
-  for those the placeholder is either **left in place or irreversibly redacted/dropped**
-  before the JSON-RPC payload leaves the AH boundary. Un-shielding to the real value is
-  permitted only for tool calls executing in a local/trusted environment. This composes
-  with the integration spec's rule that a third-party-routed tool's *arguments* are
-  themselves an egress sink.
+- **Egress redaction is enforced at the MCP-relay boundary, NOT by selective
+  un-shielding at the MITM layer.** The MITM proxy un-shields **indiscriminately** (every
+  placeholder → real value) so the agent stays functional and there is **no
+  parser-differential** to exploit: if the proxy tried to decide *at the network layer*
+  whether a placeholder sits inside a "site-writeback tool call" vs. conversational text,
+  an attacker could prompt the LLM to format the tool call with malformed JSON,
+  chunk-boundary splits, or nested markdown that a lenient agent parser extracts but the
+  proxy's stream-parser misses — mis-classifying it as text and un-shielding it into
+  plaintext that the agent then forwards to the site. The proxy must not make that
+  judgement. Instead, **irreversible secret redaction on egress happens where the payload
+  is already parsed and unambiguous — the MCP relay boundary**, which receives structured
+  JSON-RPC tool-invocation frames from the agent and the structured site-facing event
+  stream. Before **anything** crosses the AH boundary toward a third party, the relay
+  runs the shielding detector as an **irreversible** scan over:
+  - the **arguments of any `site-writeback`/`cross-connector` (third-party-routed) tool
+    call**, and
+  - the **site-facing session event stream** (`Thought`/`Answer`/trace/AHR excerpts on
+    `/tp/{cid}/relay`) — a prompt-injected agent can read `~/.ssh/id_rsa` and simply
+    **repeat the secret in its final text**, which the MITM un-shields to plaintext and
+    the relay would otherwise broadcast to the site; the event stream is a
+    `site-writeback` egress sink and gets the same irreversible redaction.
+
+  Reversible un-shielding to the real value is permitted **only** for payloads executing
+  in a **local/trusted** environment, never for anything routed to a third party. This
+  composes with the integration spec's rule that a third-party-routed tool's *arguments*
+  and the site event stream are egress sinks.
 
 This is distinct from credential brokering (which protects the provider auth
 credential and is handled by proxy-side credential management) and from
