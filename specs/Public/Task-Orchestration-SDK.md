@@ -358,6 +358,8 @@ When the server launches a Manager Agent it issues a **task-scoped
 credential** that:
 
 - Carries the `taskId` as a claim.
+- **Carries the owning `org_id` (tenant) as a claim** (see the multi-tenant note
+  below) — the API middleware `SET LOCAL ah.org_id` to this claim before any query.
 - Is accepted only on the SDK endpoints listed above.
 - Expires when the task reaches a terminal status.
 - Cannot be used to read other tasks or to call any endpoint outside
@@ -376,9 +378,17 @@ implementation/reviewer/etc. sessions are future work; those tokens
 will allow reading milestone/context state without granting session
 spawn, notifications, or loop-driver privileges.
 
-M19 limitation: SDK tokens are task-scoped but not tenant-claim-scoped.
-In multi-tenant mode, `AhSdkToken` requests are resolved through the
-default tenant context until tenant-bound SDK issuance lands.
+Multi-tenant isolation is mandatory (round-14 Gemini-DeepThink CRITICAL):
+`AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint
+time, and the API authorization middleware MUST `SET LOCAL ah.org_id`
+to **that** claim before executing any TaskOrchestrationSDK query. The
+"default tenant context" fallback MUST NOT be used for SDK tokens: for a
+task in a non-default organization it evaluates PostgreSQL RLS under the
+wrong tenant, which either 404s reads (RLS hides the real org's rows) or
+— worse — **writes the task's sub-sessions, milestones, and loop state
+into an unrelated tenant's partition**, silently leaking and corrupting
+cross-tenant data. RLS mandated by `Platform-Threat-Model.md` only holds
+if the SDK token's tenant claim is the one bound into the transaction.
 
 ## Loop driver patterns the SDK supports
 
