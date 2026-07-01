@@ -178,30 +178,27 @@ async fn test_native_tui_harness_rejects_mock_agent() -> Result<()> {
         scenario_path.display()
     );
 
-    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+    let result = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(AgentType::MockAgent)
         .working_dir(temp_dir.path().to_path_buf())
         .timeout(Duration::from_secs(10))
         .build()
-        .await?;
-
-    // Attempting to send a prompt should fail because MockAgent
-    // doesn't support native TUI mode
-    let result = harness.send_prompt("Say hello").await;
+        .await;
 
     assert!(
         result.is_err(),
         "MockAgent should not support native TUI mode"
     );
 
-    let err_msg = result.unwrap_err().to_string();
+    let err_msg = match result {
+        Ok(_) => unreachable!("result was asserted to be Err"),
+        Err(error) => error.to_string(),
+    };
     assert!(
         err_msg.contains("MockAgent") || err_msg.contains("native TUI"),
         "Error should mention MockAgent: {}",
         err_msg
     );
-
-    harness.cleanup().await?;
 
     info!("Test completed successfully");
     Ok(())

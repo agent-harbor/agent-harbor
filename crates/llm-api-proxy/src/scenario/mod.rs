@@ -4016,7 +4016,19 @@ impl ScenarioSession {
                 // And: vendor/codex/codex-rs/core/tests/cli_responses_fixture.sse
 
                 let response_id = format!("resp-{}", uuid::Uuid::new_v4());
+                let created_at = chrono::Utc::now().timestamp();
                 let mut completed_output_items = Vec::new();
+                let mut sequence_number = 0u64;
+                let mut push_event =
+                    |sse_events: &mut Vec<String>,
+                     event_name: &str,
+                     mut event: serde_json::Value| {
+                        if let Some(object) = event.as_object_mut() {
+                            object.insert("sequence_number".to_string(), json!(sequence_number));
+                        }
+                        sse_events.push(format!("event: {event_name}\ndata: {event}\n\n"));
+                        sequence_number += 1;
+                    };
 
                 // 1. response.created - Initial response creation event
                 let created_event = serde_json::json!({
@@ -4024,16 +4036,13 @@ impl ScenarioSession {
                     "response": {
                         "id": &response_id,
                         "object": "response",
-                        "created_at": chrono::Utc::now().timestamp(),
+                        "created_at": created_at,
                         "model": "gpt-4o",
                         "status": "in_progress",
                         "output": []
                     }
                 });
-                sse_events.push(format!(
-                    "event: response.created\ndata: {}\n\n",
-                    created_event
-                ));
+                push_event(&mut sse_events, "response.created", created_event);
 
                 // 2. Stream text deltas if there's assistant text.
                 // The Responses API streaming protocol requires the following
@@ -4059,10 +4068,7 @@ impl ScenarioSession {
                             "phase": message_phase
                         }
                     });
-                    sse_events.push(format!(
-                        "event: response.output_item.added\ndata: {}\n\n",
-                        item_added
-                    ));
+                    push_event(&mut sse_events, "response.output_item.added", item_added);
 
                     // 2b. content_part.added
                     let part_added = serde_json::json!({
@@ -4072,13 +4078,11 @@ impl ScenarioSession {
                         "content_index": 0,
                         "part": {
                             "type": "output_text",
-                            "text": ""
+                            "text": "",
+                            "annotations": []
                         }
                     });
-                    sse_events.push(format!(
-                        "event: response.content_part.added\ndata: {}\n\n",
-                        part_added
-                    ));
+                    push_event(&mut sse_events, "response.content_part.added", part_added);
 
                     // 2c. Text deltas
                     let chunks = self.chunk_text(&assistant_text, client_format);
@@ -4090,10 +4094,7 @@ impl ScenarioSession {
                             "content_index": 0,
                             "delta": chunk_text
                         });
-                        sse_events.push(format!(
-                            "event: response.output_text.delta\ndata: {}\n\n",
-                            delta_event
-                        ));
+                        push_event(&mut sse_events, "response.output_text.delta", delta_event);
                     }
 
                     // 2d. response.output_text.done
@@ -4104,10 +4105,7 @@ impl ScenarioSession {
                         "content_index": 0,
                         "text": assistant_text
                     });
-                    sse_events.push(format!(
-                        "event: response.output_text.done\ndata: {}\n\n",
-                        text_done
-                    ));
+                    push_event(&mut sse_events, "response.output_text.done", text_done);
 
                     // 2e. content_part.done
                     let part_done = serde_json::json!({
@@ -4117,13 +4115,11 @@ impl ScenarioSession {
                         "content_index": 0,
                         "part": {
                             "type": "output_text",
-                            "text": assistant_text
+                            "text": assistant_text,
+                            "annotations": []
                         }
                     });
-                    sse_events.push(format!(
-                        "event: response.content_part.done\ndata: {}\n\n",
-                        part_done
-                    ));
+                    push_event(&mut sse_events, "response.content_part.done", part_done);
                 }
 
                 // 3. response.output_item.done - Emit completed message item
@@ -4138,7 +4134,8 @@ impl ScenarioSession {
                         "status": "completed",
                         "content": [{
                             "type": "output_text",
-                            "text": assistant_text
+                            "text": assistant_text,
+                            "annotations": []
                         }],
                         "phase": message_phase
                     });
@@ -4148,10 +4145,7 @@ impl ScenarioSession {
                         "item": item
                     });
                     completed_output_items.push(item);
-                    sse_events.push(format!(
-                        "event: response.output_item.done\ndata: {}\n\n",
-                        message_item
-                    ));
+                    push_event(&mut sse_events, "response.output_item.done", message_item);
                 }
 
                 // Known freeform tools: these use `custom_tool_call` item
@@ -4201,20 +4195,14 @@ impl ScenarioSession {
                                 "input": ""
                             }
                         });
-                        sse_events.push(format!(
-                            "event: response.output_item.added\ndata: {}\n\n",
-                            added
-                        ));
+                        push_event(&mut sse_events, "response.output_item.added", added);
                         let done = serde_json::json!({
                             "type": "response.output_item.done",
                             "output_index": output_index,
                             "item": item
                         });
                         completed_output_items.push(item);
-                        sse_events.push(format!(
-                            "event: response.output_item.done\ndata: {}\n\n",
-                            done
-                        ));
+                        push_event(&mut sse_events, "response.output_item.done", done);
                     } else {
                         // Regular function call
                         let args_str = serde_json::to_string(&tool_call.args).unwrap_or_default();
@@ -4226,32 +4214,35 @@ impl ScenarioSession {
                             "status": "in_progress",
                             "arguments": ""
                         });
-                        sse_events.push(format!(
-                            "event: response.output_item.added\ndata: {}\n\n",
+                        push_event(
+                            &mut sse_events,
+                            "response.output_item.added",
                             serde_json::json!({
                                 "type": "response.output_item.added",
                                 "output_index": output_index,
                                 "item": call_item
-                            })
-                        ));
-                        sse_events.push(format!(
-                            "event: response.function_call_arguments.delta\ndata: {}\n\n",
+                            }),
+                        );
+                        push_event(
+                            &mut sse_events,
+                            "response.function_call_arguments.delta",
                             serde_json::json!({
                                 "type": "response.function_call_arguments.delta",
                                 "item_id": tool_call.id,
                                 "output_index": output_index,
                                 "delta": args_str
-                            })
-                        ));
-                        sse_events.push(format!(
-                            "event: response.function_call_arguments.done\ndata: {}\n\n",
+                            }),
+                        );
+                        push_event(
+                            &mut sse_events,
+                            "response.function_call_arguments.done",
                             serde_json::json!({
                                 "type": "response.function_call_arguments.done",
                                 "item_id": tool_call.id,
                                 "output_index": output_index,
                                 "arguments": args_str
-                            })
-                        ));
+                            }),
+                        );
                         let item = serde_json::json!({
                             "type": "function_call",
                             "id": tool_call.id,
@@ -4266,10 +4257,7 @@ impl ScenarioSession {
                             "item": item
                         });
                         completed_output_items.push(item);
-                        sse_events.push(format!(
-                            "event: response.output_item.done\ndata: {}\n\n",
-                            done
-                        ));
+                        push_event(&mut sse_events, "response.output_item.done", done);
                     }
                 }
 
@@ -4279,6 +4267,8 @@ impl ScenarioSession {
                     "response": {
                         "id": &response_id,
                         "object": "response",
+                        "created_at": created_at,
+                        "model": "gpt-4o",
                         "status": "completed",
                         "output": completed_output_items,
                         "usage": {
@@ -4294,10 +4284,7 @@ impl ScenarioSession {
                         }
                     }
                 });
-                sse_events.push(format!(
-                    "event: response.completed\ndata: {}\n\n",
-                    completed_event
-                ));
+                push_event(&mut sse_events, "response.completed", completed_event);
             }
         }
 
@@ -4703,6 +4690,70 @@ timeline:
             .filter_map(|line| line.strip_prefix("data: "))
             .map(|line| serde_json::from_str(line).expect("SSE data line should be JSON"))
             .collect()
+    }
+
+    fn assert_openai_responses_sse_sequence_numbers(events: &[serde_json::Value]) {
+        assert!(
+            !events.is_empty(),
+            "Responses SSE stream should not be empty"
+        );
+        for (expected_sequence, event) in events.iter().enumerate() {
+            assert_eq!(
+                event.get("sequence_number").and_then(|value| value.as_u64()),
+                Some(expected_sequence as u64),
+                "Responses SSE event must include contiguous sequence_number: {event:#?}"
+            );
+        }
+    }
+
+    fn assert_openai_responses_sse_grok_required_fields(events: &[serde_json::Value]) {
+        for event in events {
+            match event.get("type").and_then(|value| value.as_str()) {
+                Some("response.content_part.added" | "response.content_part.done") => {
+                    let part = event.get("part").expect("content_part event should include part");
+                    if part.get("type").and_then(|value| value.as_str()) == Some("output_text") {
+                        assert!(
+                            part.get("annotations").and_then(|value| value.as_array()).is_some(),
+                            "Grok requires output_text content parts to include annotations: {event:#?}"
+                        );
+                    }
+                }
+                Some("response.output_item.done") => {
+                    if let Some(content) = event["item"]["content"].as_array() {
+                        for part in content {
+                            if part.get("type").and_then(|value| value.as_str())
+                                == Some("output_text")
+                            {
+                                assert!(
+                                    part.get("annotations")
+                                        .and_then(|value| value.as_array())
+                                        .is_some(),
+                                    "Grok requires completed output_text items to include annotations: {event:#?}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Some("response.completed") => {
+                    let response =
+                        event.get("response").expect("completed event should include response");
+                    assert!(
+                        response.get("created_at").and_then(|value| value.as_i64()).is_some(),
+                        "Grok requires response.completed.response.created_at: {event:#?}"
+                    );
+                    assert_eq!(
+                        response.get("object").and_then(|value| value.as_str()),
+                        Some("response"),
+                        "Grok requires response.completed.response.object: {event:#?}"
+                    );
+                    assert!(
+                        response.get("output").and_then(|value| value.as_array()).is_some(),
+                        "Grok requires response.completed.response.output: {event:#?}"
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 
     fn collect_anthropic_sse_text(sse: &str) -> String {
@@ -5905,11 +5956,11 @@ timeline:
             .expect("OpenAI Responses stream should be generated");
 
         let sse_data = response.sse_data.expect("streaming response should include SSE data");
-        let created_event: serde_json::Value = sse_data
-            .lines()
-            .find_map(|line| line.strip_prefix("data: "))
-            .map(|line| serde_json::from_str(line).expect("SSE data line should be JSON"))
-            .expect("Responses stream should start with a created event");
+        let events = collect_openai_responses_sse_events(&sse_data);
+        assert_openai_responses_sse_sequence_numbers(&events);
+        assert_openai_responses_sse_grok_required_fields(&events);
+        let created_event =
+            events.first().expect("Responses stream should start with a created event");
         assert_eq!(
             created_event.get("type").and_then(|value| value.as_str()),
             Some("response.created")
@@ -5993,6 +6044,8 @@ timeline:
 
         let sse_data = response.sse_data.expect("streaming response should include SSE data");
         let events = collect_openai_responses_sse_events(&sse_data);
+        assert_openai_responses_sse_sequence_numbers(&events);
+        assert_openai_responses_sse_grok_required_fields(&events);
         let mut saw_output_item_added = false;
         for event in &events {
             match event.get("type").and_then(|value| value.as_str()) {
@@ -6989,6 +7042,8 @@ timeline:
         let sse = title_response.sse_data.expect("title response should stream SSE");
         let _ = writeln!(log.file, "title_sse={sse}");
         let events = collect_openai_responses_sse_events(&sse);
+        assert_openai_responses_sse_sequence_numbers(&events);
+        assert_openai_responses_sse_grok_required_fields(&events);
         let created = events
             .iter()
             .find(|event| {

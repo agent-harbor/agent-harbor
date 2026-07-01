@@ -191,6 +191,11 @@ path = "tests/native_tui_parity.rs"
 harness = true
 
 [[test]]
+name = "matrix_native_tui"
+path = "tests/matrix_native_tui.rs"
+harness = true
+
+[[test]]
 name = "rest_workspace_modes"
 path = "tests/rest_workspace_modes.rs"
 harness = true

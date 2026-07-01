@@ -23,6 +23,7 @@
 use ah_agents::claude_code::ClaudeCodeSessionWriter;
 use ah_agents::codex_session::CodexSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
+use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
 use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::AgentSessionWriter;
 use ah_core::observed_events::{
@@ -284,7 +285,7 @@ fn create_claude_style_timeline() -> ObservedEventTimeline {
 /// Verify that all session writers handle timelines containing every
 /// ObservedEventKind variant without panicking or producing invalid output.
 ///
-/// For each writer (Claude Code, Codex, OpenCode, Goose):
+/// For each writer (Claude Code, Codex, OpenCode, Goose, Grok):
 /// 1. Call generate_session_file with the full taxonomy timeline
 /// 2. Assert it succeeds (no panic/error)
 /// 3. Assert the generated content is non-empty (or at least valid)
@@ -431,7 +432,32 @@ fn session_writer_handles_new_event_types() {
         assert!(content.verify_checksum());
     }
 
-    tracing::info!("All four session writers handled the full event taxonomy successfully");
+    // ---- Grok ----
+    {
+        let writer = GrokSessionWriter::new();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("GrokSessionWriter should handle all event types");
+
+        let content_str = content.as_str().expect("Should be valid UTF-8");
+        tracing::info!(
+            "Grok: {} bytes, {} lines",
+            content.len(),
+            content_str.lines().count()
+        );
+
+        let entries =
+            GrokSessionWriter::parse_jsonl(&content.bytes).expect("Grok output should be JSONL");
+        validate_grok_session_structure(&entries)
+            .expect("Grok output should be structurally valid");
+        assert!(
+            entries.iter().any(|entry| entry.entry_type == "reasoning"),
+            "Grok should preserve thinking events as reasoning entries"
+        );
+        assert!(content.verify_checksum());
+    }
+
+    tracing::info!("All five session writers handled the full event taxonomy successfully");
 }
 
 // ============================================================================
@@ -571,6 +597,40 @@ fn cross_client_session_conversion() {
         codex_content.len(),
         opencode_content.len(),
         goose_content.len()
+    );
+
+    // ---- Generate as Grok ----
+    let grok_writer = GrokSessionWriter::new();
+    let grok_content = grok_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Grok writer should succeed");
+
+    let grok_str = grok_content.as_str().expect("Grok content should be UTF-8");
+    assert!(!grok_content.is_empty(), "Grok output should not be empty");
+
+    let grok_entries =
+        GrokSessionWriter::parse_jsonl(&grok_content.bytes).expect("Grok JSONL should parse");
+    validate_grok_session_structure(&grok_entries).expect("Grok JSONL should be valid");
+    assert!(
+        grok_str.contains("Read"),
+        "Grok output should contain Read tool name"
+    );
+    assert!(
+        grok_str.contains("Write"),
+        "Grok output should contain Write tool name"
+    );
+    assert!(
+        grok_str.contains("Bash"),
+        "Grok output should preserve Bash tool name from cross-client timeline"
+    );
+    assert!(
+        grok_str.contains("I fixed the bug"),
+        "Grok output should contain final agent message"
+    );
+
+    tracing::info!(
+        "Grok cross-client conversion complete: {} bytes",
+        grok_content.len()
     );
 }
 
@@ -939,6 +999,23 @@ fn new_event_types_only_produce_valid_output() {
     assert!(
         goose_result.is_ok(),
         "Goose writer should not error on new-only events"
+    );
+
+    // Grok: should succeed and preserve user messages while skipping metadata-only variants
+    let grok_writer = GrokSessionWriter::new();
+    let grok_result =
+        grok_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
+    assert!(
+        grok_result.is_ok(),
+        "Grok writer should not error on new-only events"
+    );
+    let grok_content = grok_result.unwrap();
+    let grok_entries =
+        GrokSessionWriter::parse_jsonl(&grok_content.bytes).expect("Grok new-only JSONL parses");
+    validate_grok_session_structure(&grok_entries).expect("Grok new-only JSONL is valid");
+    assert!(
+        grok_entries.iter().any(|entry| entry.entry_type == "user"),
+        "Grok should preserve UserMessage entries"
     );
 
     tracing::info!("All writers handle new-event-types-only timelines gracefully");

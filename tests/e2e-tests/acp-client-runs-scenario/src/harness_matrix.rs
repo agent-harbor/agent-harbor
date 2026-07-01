@@ -51,6 +51,7 @@ use std::path::Path;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+use crate::agent_launcher::AgentLauncher;
 use crate::agent_types::AgentType;
 use crate::local_task_harness::LocalTaskHarnessBuilder;
 use crate::native_tui_harness::NativeTuiHarnessBuilder;
@@ -125,6 +126,25 @@ impl std::fmt::Display for HarnessType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.name())
     }
+}
+
+fn native_tui_unavailable_reason(
+    agent_type: AgentType,
+    launcher: &AgentLauncher,
+) -> Option<String> {
+    if !agent_type.supports_native_tui() {
+        return Some(format!("{agent_type:?} does not support NativeTuiHarness"));
+    }
+
+    if !launcher.is_agent_available(agent_type) {
+        return Some(format!(
+            "Agent binary '{}' not available for {:?}",
+            agent_type.binary_name(),
+            agent_type
+        ));
+    }
+
+    None
 }
 
 /// Result of running a scenario through multiple harness types.
@@ -709,26 +729,10 @@ async fn run_scenario_with_harness(
                 scenario_path.display()
             );
 
-            // MockAgent is not compatible with NativeTuiHarness because:
-            // - NativeTuiHarness is designed for real agents with native TUI modes
-            // - MockAgent is a test-only agent that operates in ACP mode
-            if agent_type == AgentType::MockAgent {
-                anyhow::bail!(
-                    "MockAgent not available for NativeTuiHarness - use LocalTask or RestTask instead"
-                );
-            }
-
-            // Check if agent binary is available before attempting to spawn
-            use crate::agent_launcher::AgentLauncher;
             let temp_check_dir = tempfile::TempDir::new()?;
             let launcher = AgentLauncher::new(temp_check_dir.path());
-
-            if !launcher.is_agent_available(agent_type) {
-                anyhow::bail!(
-                    "Agent binary '{}' not available for {:?}",
-                    agent_type.binary_name(),
-                    agent_type
-                );
+            if let Some(reason) = native_tui_unavailable_reason(agent_type, &launcher) {
+                anyhow::bail!(reason);
             }
 
             // Load scenario to extract first user message
@@ -832,6 +836,34 @@ mod tests {
         // NativeTui is available on all platforms:
         // Unix uses direct PTY, Windows uses recorder wrapper
         assert!(HarnessType::NativeTui.is_available());
+    }
+
+    #[test]
+    fn test_native_tui_availability_rejects_mock_agent() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let launcher = AgentLauncher::new(temp_dir.path());
+
+        let reason = native_tui_unavailable_reason(AgentType::MockAgent, &launcher)
+            .expect("MockAgent must not be available for NativeTuiHarness");
+        assert!(reason.contains("MockAgent"));
+        assert!(reason.contains("NativeTuiHarness"));
+    }
+
+    #[test]
+    fn test_native_tui_availability_accepts_grok_when_binary_available() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let launcher = AgentLauncher::new(temp_dir.path());
+
+        if launcher.is_agent_available(AgentType::Grok) {
+            assert_eq!(
+                native_tui_unavailable_reason(AgentType::Grok, &launcher),
+                None
+            );
+        } else {
+            let reason = native_tui_unavailable_reason(AgentType::Grok, &launcher)
+                .expect("missing Grok binary should have an explicit reason");
+            assert!(reason.contains("grok"));
+        }
     }
 
     /// Verifies new HarnessMatrixResults initializes with zero counts.

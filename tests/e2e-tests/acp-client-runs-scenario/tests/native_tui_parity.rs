@@ -37,6 +37,7 @@
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::TestEvent;
+use ah_agents::output_matchers::get_matcher_for_agent;
 use anyhow::Result;
 use std::fmt;
 use std::path::PathBuf;
@@ -747,6 +748,74 @@ fn test_categories_match_with_mapping() {
 
     // With mapping
     assert!(categories_match(&cat_bash, &cat_shell, true));
+}
+
+/// M12: Grok output matcher categories stay aligned with the session watcher
+/// event categories the NativeTuiHarness emits from `chat_history.jsonl`.
+#[test]
+fn test_grok_session_watcher_output_matcher_parity() {
+    let matcher = get_matcher_for_agent(&AgentType::Grok.to_ah_core_type())
+        .expect("Grok output matcher must be registered");
+    assert_eq!(
+        matcher.agent_type(),
+        ah_core::observed_events::AgentType::Grok
+    );
+
+    let ts = chrono::Utc::now();
+    let session_events = vec![
+        TestEvent::Text {
+            content: "I'll inspect the workspace.".to_string(),
+            ts,
+        },
+        TestEvent::ToolUse {
+            name: "Shell".to_string(),
+            args: serde_json::json!({"command": "ls -la"}),
+            execution_id: "call-shell".to_string(),
+            ts,
+        },
+        TestEvent::Text {
+            content: "The answer is 4.".to_string(),
+            ts,
+        },
+    ];
+
+    let mut output_events = Vec::new();
+    for line in [
+        "#1 What is 2+2?",
+        "I'll inspect the workspace.",
+        "◆ Run ls -la",
+        "┃ total 0",
+        "The answer is 4.",
+    ] {
+        if let Some(tool_name) = matcher.is_tool_start(line) {
+            output_events.push(TestEvent::ToolUse {
+                name: tool_name,
+                args: serde_json::Value::Null,
+                execution_id: format!("output-{}", output_events.len()),
+                ts,
+            });
+        } else if matcher.is_agent_message(line) {
+            if let Some(content) = matcher.extract_message_content(line) {
+                output_events.push(TestEvent::Text { content, ts });
+            }
+        }
+    }
+
+    let report = assert_event_source_parity(
+        session_events,
+        output_events,
+        &ParityConfig {
+            allow_count_mismatch: false,
+            ignore_content: false,
+            ..Default::default()
+        },
+    );
+
+    assert!(
+        report.passed(),
+        "Grok session watcher/output matcher parity failed:\n{}",
+        report.detailed_report()
+    );
 }
 
 #[cfg(test)]

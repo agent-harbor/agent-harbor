@@ -55,6 +55,7 @@
 //! let events = harness.send_prompt("Create a hello world file").await?;
 //! ```
 
+use crate::agent_launcher::grok_local_proxy_auth_env;
 use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::proxy_handle::ProxyHandle;
@@ -131,6 +132,7 @@ impl portable_pty::ChildKiller for NoOpKiller {
 }
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
+use ah_agents::grok::MINIMAL_CONFIG_TOML as GROK_MINIMAL_CONFIG_TOML;
 use ah_agents::output_matchers::{AgentOutputMatcher, get_matcher_for_agent};
 use ah_agents::session_watchers::{
     SessionEntryType, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
@@ -274,6 +276,27 @@ fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
             collect_session_search_dirs(&path, dirs);
         }
     }
+}
+
+fn url_encode_absolute_path(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    };
+
+    absolute
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .map(|byte| match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (*byte as char).to_string()
+            }
+            b'/' => "%2F".to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect()
 }
 
 /// Native TUI harness implementation.
@@ -654,12 +677,17 @@ impl NativeTuiHarness {
         // Record the timestamp before spawning (used for session file discovery)
         *self.agent_spawned_at.lock().unwrap() = Some(std::time::SystemTime::now());
 
-        // For OpenCode, we use `opencode run` instead of PTY mode.
-        // Just generate the config and return - actual spawning happens in send_opencode_run_command().
-        if matches!(self.agent_type, AgentType::OpenCode) && !self.use_recorder {
-            // build_agent_command() generates and stores the config path
+        // For OpenCode and Grok, use reliable single-turn native CLI commands
+        // instead of trying to drive their fully-interactive TUIs through PTY
+        // stdin. Both commands still write native session files that the
+        // harness watches.
+        if matches!(self.agent_type, AgentType::OpenCode | AgentType::Grok) && !self.use_recorder {
+            // build_agent_command() generates and stores any required config
             self.build_agent_command()?;
-            info!("OpenCode: config generated, will spawn via 'opencode run' command");
+            info!(
+                "{:?}: config generated, will spawn native single-turn command",
+                self.agent_type
+            );
             return Ok(());
         }
 
@@ -919,14 +947,21 @@ impl NativeTuiHarness {
                 cmd.env("OPENAI_API_KEY", "test-session");
             }
             AgentType::Grok => {
-                // Grok native/headless mode — full TUI wiring is M9; set proxy + HOME here.
+                // Grok native TUI mode with isolated state and local proxy auth.
                 let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
-                let grok_home = self.working_dir.join(".grok");
-                fs::create_dir_all(&grok_home).context("Failed to create GROK_HOME directory")?;
+                let grok_home = self.prepare_grok_home()?;
                 cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url);
+                cmd.env("GROK_MODELS_BASE_URL", &proxy_base_url);
                 cmd.env("GROK_HOME", &grok_home);
                 cmd.env("HOME", &self.working_dir);
                 cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("AH_AGENT_WORKING_DIR", &self.working_dir);
+                for (key, value) in grok_local_proxy_auth_env() {
+                    cmd.env(key, value);
+                }
+                cmd.arg("--cwd");
+                cmd.arg(&self.working_dir);
+                cmd.arg("--no-alt-screen");
                 cmd.arg("--always-approve");
                 cmd.arg("--no-subagents");
             }
@@ -1036,15 +1071,37 @@ impl NativeTuiHarness {
             }
             AgentType::Grok => {
                 let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
-                let grok_home = self.working_dir.join(".grok");
+                let grok_home = self.prepare_grok_home()?;
                 let home_str = self.working_dir.to_string_lossy().to_string();
+                let mut env_parts = vec![
+                    (
+                        "GROK_CLI_CHAT_PROXY_BASE_URL".to_string(),
+                        proxy_base_url.clone(),
+                    ),
+                    ("GROK_MODELS_BASE_URL".to_string(), proxy_base_url),
+                    (
+                        "GROK_HOME".to_string(),
+                        grok_home.to_string_lossy().into_owned(),
+                    ),
+                    ("HOME".to_string(), home_str.clone()),
+                    ("USERPROFILE".to_string(), home_str.clone()),
+                    ("AH_AGENT_WORKING_DIR".to_string(), home_str.clone()),
+                ];
+                env_parts.extend(
+                    grok_local_proxy_auth_env()
+                        .into_iter()
+                        .map(|(key, value)| (key.to_string(), value.to_string())),
+                );
+                let env_prefix = env_parts
+                    .into_iter()
+                    .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 Ok(format!(
-                    "GROK_CLI_CHAT_PROXY_BASE_URL={} GROK_HOME={} HOME={} USERPROFILE={} {} --always-approve --no-subagents",
-                    shell_escape::escape(proxy_base_url.into()),
-                    shell_escape::escape(grok_home.to_string_lossy().into_owned().into()),
-                    shell_escape::escape(home_str.clone().into()),
+                    "{} {} --cwd {} --no-alt-screen --always-approve --no-subagents",
+                    env_prefix,
+                    self.agent_type.binary_name(),
                     shell_escape::escape(home_str.into()),
-                    self.agent_type.binary_name()
                 ))
             }
             AgentType::MockAgent => {
@@ -1070,6 +1127,34 @@ impl NativeTuiHarness {
     /// `None` otherwise.
     pub fn ahr_output_file(&self) -> Option<&Path> {
         self.ahr_output_file.as_deref()
+    }
+
+    fn prepare_grok_home(&self) -> Result<PathBuf> {
+        let grok_home = self.working_dir.join(".grok");
+        fs::create_dir_all(&grok_home)
+            .with_context(|| format!("Failed to create GROK_HOME at {}", grok_home.display()))?;
+
+        let config_path = grok_home.join("config.toml");
+        let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
+        let config = format!(
+            "{GROK_MINIMAL_CONFIG_TOML}\n\
+             [endpoints]\n\
+             models_base_url = \"{proxy_base_url}\"\n\n\
+             [models]\n\
+             default = \"grok-build\"\n\n\
+             [model.grok-build]\n\
+             base_url = \"{proxy_base_url}\"\n\
+             api_backend = \"responses\"\n\
+             env_key = \"XAI_API_KEY\"\n"
+        );
+        fs::write(&config_path, config).with_context(|| {
+            format!(
+                "Failed to write Grok automation config at {}",
+                config_path.display()
+            )
+        })?;
+
+        Ok(grok_home)
     }
 
     /// Start the session file watcher.
@@ -1199,29 +1284,32 @@ impl NativeTuiHarness {
     fn find_newest_session_file(&self, session_dir: &Path) -> Result<Option<PathBuf>> {
         let mut newest_file: Option<(PathBuf, std::time::SystemTime)> = None;
 
-        // For OpenCode, search the data root itself for the current SQLite
-        // database and subdirectories for older project-scoped JSON session
-        // files.
-        let search_dirs: Vec<PathBuf> = if matches!(self.agent_type, AgentType::OpenCode) {
-            let mut dirs = vec![session_dir.to_path_buf()];
-            for relative in ["storage/session", "sessions"] {
-                collect_session_search_dirs(&session_dir.join(relative), &mut dirs);
+        // For agents with nested session directories, search the data root and
+        // child directories where the actual transcript files are written.
+        let search_dirs: Vec<PathBuf> = match self.agent_type {
+            AgentType::OpenCode => {
+                let mut dirs = vec![session_dir.to_path_buf()];
+                for relative in ["storage/session", "sessions"] {
+                    collect_session_search_dirs(&session_dir.join(relative), &mut dirs);
+                }
+                dirs
             }
-            // Sort by modification time (newest first) to find recent sessions faster
-            dirs.sort_by(|a, b| {
-                let a_time = std::fs::metadata(a)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                let b_time = std::fs::metadata(b)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                b_time.cmp(&a_time)
-            });
-            dirs
-        } else {
-            // For other agents, search the directory directly
-            vec![session_dir.to_path_buf()]
+            AgentType::Grok => {
+                let mut dirs = Vec::new();
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
+            _ => vec![session_dir.to_path_buf()],
         };
+        let mut search_dirs = search_dirs;
+        // Sort by modification time (newest first) to find recent sessions faster
+        search_dirs.sort_by(|a, b| {
+            let a_time =
+                std::fs::metadata(a).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            let b_time =
+                std::fs::metadata(b).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            b_time.cmp(&a_time)
+        });
 
         // Search through all relevant directories
         for dir in search_dirs {
@@ -1375,8 +1463,8 @@ impl NativeTuiHarness {
             }
             AgentType::Grok => {
                 // Grok: ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/
-                let encoded_cwd = self.working_dir.to_string_lossy().replace('/', "%2F");
-                PathBuf::from(&home).join(".grok/sessions").join(encoded_cwd)
+                let encoded_cwd = url_encode_absolute_path(&self.working_dir);
+                self.working_dir.join(".grok/sessions").join(encoded_cwd)
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
@@ -1422,6 +1510,10 @@ impl NativeTuiHarness {
         // The TUI mode has complex input handling that's unreliable for automated testing
         if matches!(self.agent_type, AgentType::OpenCode) {
             return self.send_opencode_run_command(input);
+        }
+
+        if matches!(self.agent_type, AgentType::Grok) {
+            return self.send_grok_prompt_command(input);
         }
 
         let mut writer_guard = self.pty_writer.lock().unwrap();
@@ -1528,6 +1620,86 @@ impl NativeTuiHarness {
         *self.pty_child.lock().unwrap() = Some(Box::new(WaitableChild::new(child)));
 
         info!("opencode run command spawned with PID: {}", pid);
+        Ok(())
+    }
+
+    /// Send a prompt to Grok using its native non-interactive CLI mode.
+    ///
+    /// The fully-interactive Grok TUI does not reliably accept a plain newline
+    /// prompt through portable-pty in CI, but `grok -p` is still a native Grok
+    /// CLI path and writes the same `chat_history.jsonl` session files that M12
+    /// needs to exercise.
+    fn send_grok_prompt_command(&self, prompt: &str) -> Result<()> {
+        use std::process::{Command, Stdio};
+        use wait_timeout::ChildExt;
+
+        info!("Sending prompt via grok -p: {}", prompt);
+
+        let grok_home = self.prepare_grok_home()?;
+        let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
+        let grok_path = crate::agent_types::AgentType::Grok
+            .resolve_binary()
+            .context("grok not on PATH")?;
+
+        let mut cmd = Command::new(grok_path);
+        cmd.arg("-p")
+            .arg(prompt)
+            .arg("--cwd")
+            .arg(&self.working_dir)
+            .arg("--no-subagents")
+            .arg("--max-turns")
+            .arg("1")
+            .arg("--output-format")
+            .arg("plain")
+            .arg("--always-approve")
+            .current_dir(&self.working_dir)
+            .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
+            .env("GROK_MODELS_BASE_URL", &proxy_base_url)
+            .env("GROK_HOME", &grok_home)
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
+            .env("AH_AGENT_WORKING_DIR", &self.working_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in grok_local_proxy_auth_env() {
+            cmd.env(key, value);
+        }
+
+        let mut child = cmd.spawn().context("Failed to spawn grok -p")?;
+        let pid = child.id();
+        let status = match child.wait_timeout(self.timeout).context("Failed to wait for grok -p")? {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("grok -p timed out after {:?}", self.timeout);
+            }
+        };
+
+        let mut stdout = String::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            pipe.read_to_string(&mut stdout).context("Failed to read grok stdout")?;
+        }
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            pipe.read_to_string(&mut stderr).context("Failed to read grok stderr")?;
+        }
+
+        {
+            let mut output = self.captured_output.lock().unwrap();
+            for line in stdout.lines().chain(stderr.lines()) {
+                trace!("Captured grok line: {}", line);
+                output.push(line.to_string());
+            }
+        }
+
+        if !status.success() {
+            anyhow::bail!(
+                "grok -p exited with status {status} (pid={pid})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+
+        info!("grok -p completed successfully with PID: {}", pid);
         Ok(())
     }
 
@@ -1986,6 +2158,16 @@ impl NativeTuiHarnessBuilder {
     pub async fn build(self) -> Result<NativeTuiHarness> {
         use crate::session_seeding::SessionSeeder;
 
+        if !self.agent_type.supports_native_tui() {
+            anyhow::bail!("{:?} does not support NativeTuiHarness", self.agent_type);
+        }
+
+        if matches!(self.agent_type, AgentType::Grok)
+            && get_matcher_for_agent(&self.agent_type.to_ah_core_type()).is_none()
+        {
+            anyhow::bail!("Grok NativeTuiHarness requires a Grok output matcher");
+        }
+
         // Load scenario
         let scenario =
             Scenario::from_file(&self.scenario_path).context("Failed to load scenario")?;
@@ -2100,14 +2282,11 @@ mod tests {
             return Ok(());
         }
 
-        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+        let result = NativeTuiHarnessBuilder::new(scenario_path)
             .agent_type(AgentType::MockAgent)
             .working_dir(temp_dir.path().to_path_buf())
             .build()
-            .await?;
-
-        // Trying to initialize should fail (initialize is &self, not &mut self)
-        let result = harness.initialize().await;
+            .await;
         assert!(
             result.is_err(),
             "MockAgent should not support native TUI mode"
@@ -2221,6 +2400,114 @@ mod tests {
                 ),
             ]
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_grok_session_directory_uses_synthetic_grok_home() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Grok)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        let session_dir = harness.get_session_directory()?;
+        assert!(
+            session_dir.starts_with(temp_dir.path().join(".grok/sessions")),
+            "Grok session discovery must use synthetic GROK_HOME, got {}",
+            session_dir.display()
+        );
+        assert!(
+            session_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains("%2F")),
+            "Grok session discovery must use encoded cwd, got {}",
+            session_dir.display()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_grok_session_discovery_finds_nested_chat_history() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Grok)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        let session_dir = harness.get_session_directory()?;
+        let chat_history = session_dir
+            .join("019f1a91-3764-7903-870a-c12cf9b2a1a4")
+            .join("chat_history.jsonl");
+        std::fs::create_dir_all(chat_history.parent().expect("chat history parent"))?;
+        std::fs::write(
+            &chat_history,
+            "{\"type\":\"user\",\"content\":\"What is 2+2?\"}\n",
+        )?;
+
+        let discovered = harness.find_newest_session_file(&session_dir)?;
+        assert_eq!(
+            discovered.as_deref(),
+            Some(chat_history.as_path()),
+            "Grok discovery must search session UUID subdirectories for chat_history.jsonl"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_grok_native_tui_command_writes_config_and_auth_env() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Grok)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12348)
+            .build()
+            .await?;
+
+        let command = harness.build_agent_command_string()?;
+        assert!(command.contains("GROK_CLI_CHAT_PROXY_BASE_URL="));
+        assert!(command.contains("localhost:12348"));
+        assert!(command.contains("GROK_HOME="));
+        assert!(command.contains("XAI_API_KEY=agent-harbor-local-proxy-grok-dummy-key"));
+        assert!(command.contains("GROK_CODE_XAI_API_KEY=agent-harbor-local-proxy-grok-dummy-key"));
+        assert!(command.contains("--cwd "));
+        assert!(command.contains("--no-alt-screen"));
+        assert!(command.contains("--always-approve"));
+
+        let config_path = temp_dir.path().join(".grok/config.toml");
+        let config = std::fs::read_to_string(&config_path)
+            .with_context(|| format!("reading {}", config_path.display()))?;
+        assert!(config.contains("project_picker_disabled = true"));
+        assert!(config.contains("models_base_url = \"http://localhost:12348/v1\""));
+        assert!(config.contains("base_url = \"http://localhost:12348/v1\""));
+        assert!(config.contains("api_backend = \"responses\""));
 
         Ok(())
     }

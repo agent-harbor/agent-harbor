@@ -552,7 +552,8 @@
 
 ** M12: Native TUI Harness Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-30
    :depends_on: M8 M9 M10
    :END:
 
@@ -560,21 +561,25 @@
    capture is tested alongside ACP mode.
 
 *** Deliverables
-    - [ ] Add Grok availability checks to =NativeTuiHarness= factory
-    - [ ] Add Grok to =matrix_native_tui.rs= agent vectors
-    - [ ] Verify session watcher + output matcher event parity for Grok scenarios
-    - [ ] Add Grok-specific native TUI test file if matrix skips are too broad
-    - [ ] Add Grok to =native_tui_parity.rs=, =session_format_roundtrip.rs=, =session_format_scenarios.rs=
-    - [ ] Update =harness_matrix.rs= platform/availability checks
+    - [X] Add Grok availability checks to =NativeTuiHarness= factory
+    - [X] Add Grok to =matrix_native_tui.rs= agent vectors
+    - [X] Verify session watcher + output matcher event parity for Grok scenarios
+    - [X] Add Grok-specific native TUI test file if matrix skips are too broad (not needed — explicit Grok matrix tests run directly and passed)
+    - [X] Add Grok to =native_tui_parity.rs=, =session_format_roundtrip.rs=, =session_format_scenarios.rs=
+    - [X] Update =harness_matrix.rs= platform/availability checks
 
 *** Verification
     - test_name: matrix_native_tui_simple_text
       description: Native TUI harness captures Grok session events for simple_text scenario
-      status: pending
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+      notes: Verified 2026-06-30 with =just test-rust-single matrix_native_tui_simple_text=. Grok executed through the Native TUI harness, captured =The answer is 4.= from both the Grok session watcher and output matcher, and reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory. Supporting Responses stream regression =openai_responses_streaming_text_before_tool_call_is_commentary= also passed with no skipped-tests directory.
 
     - test_name: test_native_tui_harness_grok_creation
       description: NativeTuiHarness instantiates for Grok when binary and watcher available
-      status: pending
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_native_tui_harness_grok_creation=. The Grok NativeTuiHarness builder instantiated when the binary was available and =.grok/sessions/.../chat_history.jsonl= selected the Grok watcher; reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory. Supporting harness checks =test_grok_native_tui_command_writes_config_and_auth_env=, =test_grok_session_directory_uses_synthetic_grok_home=, and =test_grok_session_discovery_finds_nested_chat_history= also passed with no skipped-tests directory.
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
