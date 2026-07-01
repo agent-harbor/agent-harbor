@@ -297,15 +297,19 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   unlocks the vault. **Never the only path** (a lost passkey would be
   unrecoverable) — always co-enrolled with passphrase or a recovery key. Support
   is uneven across platforms, so it is an enhancement, not a hard dependency.
-  **The PRF unlock ceremony MUST run only in a non-replaceable client root** — a
-  native/local app or an IWA gated by an independent externally-pinned reference
-  monitor — and **never in server-delivered AH-origin web code.** A WebAuthn
-  relying-party script controls the `get()` extensions, so malicious/compromised
-  AH-served JS on an unpinned web origin could request the vault PRF (even during an
-  unrelated ceremony such as a third-party authorization) and exfiltrate the derived
-  secret, defeating the zero-knowledge guarantee. Domain-separated PRF `salt`/`info`
-  labels stop honest-code cross-use but not a malicious same-origin script; only a
-  non-replaceable unlock root closes it. See
+  **The vault credential MUST use a dedicated RP ID (`vault.agent-harbor.com`) and the
+  PRF unlock ceremony MUST run only in a non-replaceable client root** — a native/local
+  app or an IWA gated by an independent externally-pinned reference monitor — **never in
+  server-delivered AH-origin web code.** A WebAuthn relying-party script controls the
+  `get()` extensions, so malicious/compromised AH-served JS could otherwise request the
+  vault PRF (even during an unrelated ceremony such as a third-party authorization),
+  read the derived key, exfiltrate it, and strip `prf` from the returned
+  `clientExtensionResults` before submitting — a server trusting that unsigned object
+  would never notice. RP-ID scoping prevents the web origins from requesting the vault
+  PRF at all; any server check for extension non-use MUST parse the signed
+  `authenticatorData`, not `clientExtensionResults`; and only a non-replaceable unlock
+  root ensures the code that handles the unlocked key is not silently swappable. Domain-
+  separated `salt`/`info` labels are not by themselves a boundary. See
   [Third-Party-Web-Integration.md](../../platform/specs/Third-Party-Web-Integration.md)
   (Transport B PRF separation).
 
@@ -389,14 +393,25 @@ use it" is enforced cryptographically, not by ACL alone:
 - **Write restricted to the refresher:** when the designated refresher produces a
   new credential version, they **sign `(secret-id, version, ciphertext,
 timestamp)` with their Ed25519 key** and re-wrap the new DEK to the Team Key.
-  Members **verify the signature against the refresher's published public key**
-  before trusting/using the new value. Because sealed-box/recipient encryption
-  provides no sender authentication, this signature is what proves provenance and
-  stops a malicious server or another member from substituting a forged
-  credential.
+  Members **verify the signature against the refresher's public key** before
+  trusting/using the new value. Because sealed-box/recipient encryption provides no
+  sender authentication, this signature is what proves provenance.
+- **The refresher's public key MUST NOT be authenticated from server-authoritative
+  metadata** — otherwise a malicious server simply declares an **attacker's** key as the
+  authorized refresher, the attacker signs a forged credential (e.g. a rogue LLM API
+  key), and members verifying against the server-supplied key accept it, defeating the
+  whole provenance guarantee. Instead, **team membership, role assignments (including
+  `authorized refresher`), and members' public keys are bound in a `team-membership`
+  object signed by a team-admin key chain rooted in the team creator** (an offline/
+  device-held admin key, not a server identity). Every member **verifies this admin
+  signature chain to authenticate the refresher's public key** before trusting any
+  credential-provenance signature. Admin-role changes are themselves signed links in the
+  chain (with epoch + revocation), so the server can order and store the chain but never
+  mint or alter membership/roles.
 - **Server enforcement is advisory** (defense in depth + audit): the platform may
-  reject writes from non-authorized identities, but the authoritative guarantee
-  is the signature it cannot forge.
+  reject writes from non-authorized identities, but the authoritative guarantees are the
+  refresher signature and the admin-signed membership chain, neither of which it can
+  forge.
 
 `ah credentials share <account> --team <team> --refresher <member>` sets the
 authorized refresher; omitting `--refresher` defaults it to the sharer.
@@ -411,8 +426,15 @@ membership/device metadata layer.
 - **Objects** (opaque ciphertext, server cannot read): sealed credential objects,
   wrapped DEKs, wrapped Team Keys, wrapped UMKs (per device/unlock/recovery),
   signatures, commitment tags.
-- **Metadata** (server-readable, server-authoritative): user ↔ device ↔ team
-  membership, public keys, key epochs, object versions, ACL hints, audit log.
+- **Metadata** (server-readable): key epochs, object versions, ACL hints, audit log —
+  the server may **order and store** these but they are advisory. **Security-authoritative
+  bindings are NOT server-authoritative:** user ↔ device ↔ team membership, role
+  assignments (incl. `authorized refresher`), and members' public keys live in a
+  **team-admin-signed `team-membership` object** (signature chain rooted in the team
+  creator's device-held admin key). Clients authenticate every public key and role from
+  that signed chain, never from a server assertion — so a compromised server cannot
+  inject an attacker key/role. The server stores the chain blindly and enforces only
+  optimistic-concurrency ordering.
 - **Ordering & conflict resolution.** Each object has a monotonically increasing
   version; the server orders writes and rejects stale-version writes
   (optimistic concurrency). Credentials are last-writer-wins keyed on the

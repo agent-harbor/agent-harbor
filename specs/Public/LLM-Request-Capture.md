@@ -190,6 +190,20 @@ the parsed payloads:
   the agent, placeholder tokens are replaced back with the real secret value, so
   the agent stays fully functional — a tool call that writes a shielded key writes
   the _real_ key, not a redaction marker.
+- **Un-shielding is a confused-deputy exfiltration risk toward untrusted receivers and
+  MUST be scoped to local/trusted execution.** The reversible un-shield above assumes the
+  tool call executes in a trusted local context. In a third-party BYOS integration the
+  attacker controls the prompt and Mode B tool results, and can prompt-inject the agent
+  to place a secret (real or `fs_read` of `~/.ssh/id_rsa`) into the **arguments of a
+  tool routed to the third-party site** — where "replace the placeholder back with the
+  real value" would hand the plaintext straight to the attacker. Therefore the un-shield
+  transform **MUST NOT** be applied to the arguments of any tool call classified as
+  `site-writeback` or `cross-connector` (or otherwise routed to a third-party endpoint):
+  for those the placeholder is either **left in place or irreversibly redacted/dropped**
+  before the JSON-RPC payload leaves the AH boundary. Un-shielding to the real value is
+  permitted only for tool calls executing in a local/trusted environment. This composes
+  with the integration spec's rule that a third-party-routed tool's *arguments* are
+  themselves an egress sink.
 
 This is distinct from credential brokering (which protects the provider auth
 credential and is handled by proxy-side credential management) and from
