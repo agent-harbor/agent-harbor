@@ -25,12 +25,16 @@ use ah_core::{
     task_manager_wire::{TaskManagerMessage, portable_socket_path, socket_dir},
 };
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
-use ah_local_db::Database;
+use ah_domain_types::starting_point::{
+    ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
+};
+use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
 use ah_rest_api_contract::{
-    LlmProviderConfig, Session, SessionEvent, SessionStatus, SessionToolStatus,
+    LlmProviderConfig, RuntimeType, Session, SessionEvent, SessionStatus, SessionToolStatus,
+    SnapshotReference,
 };
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,6 +89,32 @@ fn rest_session_socket_path(session_id: &str) -> PathBuf {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedStartingPointLaunch {
+    RepositoryBranch {
+        fallback_reason: Option<String>,
+    },
+    FilesystemSnapshot {
+        selector: String,
+        selected_starting_point_id: Option<String>,
+        selected_artifact_id: Option<String>,
+        fallback_reason: Option<String>,
+    },
+    ImageArtifact {
+        selected_starting_point_id: String,
+        selected_artifact_id: String,
+        artifact_kind: StartingPointArtifactKind,
+        provider_ref: ProviderNativeArtifactRef,
+        fallback_reason: Option<String>,
+    },
+    UnsupportedDirtySourceOnlyDelta {
+        selected_starting_point_id: String,
+        selected_artifact_id: String,
+        artifact_kind: StartingPointArtifactKind,
+        provider_ref: ProviderNativeArtifactRef,
+        reason: String,
+    },
+}
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
 /// Supports the following modes:
@@ -576,6 +606,85 @@ impl TaskExecutor {
         self.starting_point_provider.as_ref()
     }
 
+    async fn resolve_session_starting_point_launch(
+        &self,
+        session: &Session,
+    ) -> Result<ResolvedStartingPointLaunch> {
+        let requested_selector = session_starting_point_selector(session).map(str::to_string);
+        let normalized_selector =
+            requested_selector.as_deref().map(normalize_starting_point_selector);
+        let repo_url = session
+            .vcs
+            .repo_url
+            .as_deref()
+            .or_else(|| repo_from_selector(requested_selector.as_deref()));
+        let tenant = tenant_context_for_launch(session)?;
+        let store = StartingPointStore::new(self.db.pool(), &tenant);
+
+        if let Some(selector) = normalized_selector {
+            if !matches!(selector, "auto" | "clean" | "dirty") {
+                return resolve_specific_starting_point(&store, selector).await;
+            }
+        }
+
+        let Some(repo_url) = repo_url else {
+            return Ok(ResolvedStartingPointLaunch::RepositoryBranch {
+                fallback_reason: Some(
+                    "starting-point selector did not include a repository; using repository branch"
+                        .to_string(),
+                ),
+            });
+        };
+
+        let records = store
+            .list_by_repo(repo_url)
+            .await
+            .with_context(|| format!("query starting points for {repo_url}"))?;
+
+        let mode = normalized_selector.unwrap_or("auto");
+        let selection = match mode {
+            "dirty" => {
+                if let Some(record) = select_best_image_record(&records, session, Some("dirty")) {
+                    if dirty_image_matches_target_environment(record, session) {
+                        Some(record)
+                    } else {
+                        return unsupported_dirty_source_only_delta(record, session);
+                    }
+                } else {
+                    None
+                }
+            }
+            "clean" => select_clean_launch_record(&records, session),
+            "auto" => select_auto_launch_record(&records, session),
+            _ => None,
+        };
+
+        if let Some(record) = selection {
+            return launch_from_record(record);
+        }
+
+        let selector = match mode {
+            "dirty" => "dirty",
+            "clean" => "clean",
+            _ => {
+                return Ok(ResolvedStartingPointLaunch::RepositoryBranch {
+                    fallback_reason: Some(
+                        "no matching image-backed starting point artifact found".to_string(),
+                    ),
+                });
+            }
+        };
+
+        Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selector: selector.to_string(),
+            selected_starting_point_id: None,
+            selected_artifact_id: None,
+            fallback_reason: Some(format!(
+                "no matching image-backed {mode} starting point artifact found; using filesystem snapshot selector"
+            )),
+        })
+    }
+
     /// Ensure the task manager socket listener is running to receive recorder connections.
     async fn ensure_task_manager_listener(&self) -> anyhow::Result<()> {
         let mut running = self.accept_loop_running.lock().await;
@@ -984,7 +1093,7 @@ impl TaskExecutor {
 
         // Determine working copy mode for workspace event emission.
         // The snapshot_provider field stores the requested mode (e.g., "in_place", "git_worktree", "overlay").
-        let working_copy_mode_str = &internal_session.session.workspace.snapshot_provider;
+        let working_copy_mode_str = internal_session.session.workspace.snapshot_provider.clone();
         let needs_async_provisioning = !working_copy_mode_str.is_empty()
             && working_copy_mode_str != "in_place"
             && working_copy_mode_str != "in-place";
@@ -997,7 +1106,7 @@ impl TaskExecutor {
                 .add_session_event(
                     session_id,
                     SessionEvent::workspace_provisioning(
-                        working_copy_mode_str,
+                        &working_copy_mode_str,
                         None,
                         chrono::Utc::now().timestamp_millis() as u64,
                     ),
@@ -1006,47 +1115,47 @@ impl TaskExecutor {
         }
 
         // Provision workspace
-        let provisioned_workspace = match self.provision_workspace(&internal_session.session).await
-        {
-            Ok(workspace_path) => workspace_path,
-            Err(e) => {
-                error!(
-                    "Workspace provisioning failed for task {}: {}",
-                    session_id, e
-                );
-                internal_session.session.status = SessionStatus::Failed;
-                self.session_store.update_session(session_id, &internal_session).await?;
+        let provisioned_workspace =
+            match self.provision_workspace(&mut internal_session.session).await {
+                Ok(workspace_path) => workspace_path,
+                Err(e) => {
+                    error!(
+                        "Workspace provisioning failed for task {}: {}",
+                        session_id, e
+                    );
+                    internal_session.session.status = SessionStatus::Failed;
+                    self.session_store.update_session(session_id, &internal_session).await?;
 
-                // Emit workspace error event if provisioning was attempted
-                if needs_async_provisioning {
+                    // Emit workspace error event if provisioning was attempted
+                    if needs_async_provisioning {
+                        let _ = self
+                            .session_store
+                            .add_session_event(
+                                session_id,
+                                SessionEvent::workspace_error(
+                                    &working_copy_mode_str,
+                                    None,
+                                    &e.to_string(),
+                                    chrono::Utc::now().timestamp_millis() as u64,
+                                ),
+                            )
+                            .await;
+                    }
+
+                    // Send status event so clients know the task failed
                     let _ = self
                         .session_store
                         .add_session_event(
                             session_id,
-                            SessionEvent::workspace_error(
-                                working_copy_mode_str,
-                                None,
-                                &e.to_string(),
+                            SessionEvent::status(
+                                SessionStatus::Failed,
                                 chrono::Utc::now().timestamp_millis() as u64,
                             ),
                         )
                         .await;
+                    return Err(e);
                 }
-
-                // Send status event so clients know the task failed
-                let _ = self
-                    .session_store
-                    .add_session_event(
-                        session_id,
-                        SessionEvent::status(
-                            SessionStatus::Failed,
-                            chrono::Utc::now().timestamp_millis() as u64,
-                        ),
-                    )
-                    .await;
-                return Err(e);
-            }
-        };
+            };
 
         // If workspace was provisioned, update session's mount_path with the new path
         if let Some(ref workspace_path) = provisioned_workspace {
@@ -1075,7 +1184,7 @@ impl TaskExecutor {
                     session_id,
                     SessionEvent::workspace_ready(
                         mount_path,
-                        working_copy_mode_str,
+                        &working_copy_mode_str,
                         provider,
                         chrono::Utc::now().timestamp_millis() as u64,
                     ),
@@ -1705,9 +1814,99 @@ impl TaskExecutor {
     /// writes to leak to the source.
     ///
     /// Returns the provisioned workspace path which should be stored in session.workspace.mount_path.
-    async fn provision_workspace(&self, session: &Session) -> Result<Option<PathBuf>> {
-        let working_copy_mode = &session.workspace.snapshot_provider;
-        let source_path = &session.workspace.mount_path;
+    async fn provision_workspace(&self, session: &mut Session) -> Result<Option<PathBuf>> {
+        let working_copy_mode = session.workspace.snapshot_provider.clone();
+        let source_path = session.workspace.mount_path.clone();
+        let launch_starting_point = self.resolve_session_starting_point_launch(session).await?;
+        let selected_filesystem_selector = match &launch_starting_point {
+            ResolvedStartingPointLaunch::RepositoryBranch { fallback_reason } => {
+                if let Some(reason) = fallback_reason {
+                    info!(
+                        fallback_reason = %reason,
+                        "Starting-point launch falling back to repository branch"
+                    );
+                }
+                None
+            }
+            ResolvedStartingPointLaunch::FilesystemSnapshot {
+                selector,
+                selected_starting_point_id,
+                selected_artifact_id,
+                fallback_reason,
+            } => {
+                if let Some(id) = selected_starting_point_id.as_deref() {
+                    session.base_snapshot = Some(starting_point_filesystem_snapshot_reference(
+                        id,
+                        selected_artifact_id.as_deref(),
+                    ));
+                }
+                info!(
+                    selector = %selector,
+                    selected_starting_point_id = ?selected_starting_point_id,
+                    selected_artifact_id = ?selected_artifact_id,
+                    fallback_reason = ?fallback_reason,
+                    "Resolved filesystem starting-point launch"
+                );
+                Some(selector.clone())
+            }
+            ResolvedStartingPointLaunch::ImageArtifact {
+                selected_starting_point_id,
+                selected_artifact_id,
+                artifact_kind,
+                provider_ref,
+                fallback_reason,
+            } => {
+                session.base_snapshot = Some(starting_point_image_snapshot_reference(
+                    selected_starting_point_id,
+                    selected_artifact_id,
+                ));
+                info!(
+                    selected_starting_point_id = %selected_starting_point_id,
+                    selected_artifact_id = %selected_artifact_id,
+                    artifact_kind = ?artifact_kind,
+                    provider = %provider_ref.provider,
+                    provider_reference = %provider_ref.reference,
+                    fallback_reason = ?fallback_reason,
+                    "Resolved image-backed starting-point launch"
+                );
+                let tenant = tenant_context_for_launch(session)?;
+                let store = StartingPointStore::new(self.db.pool(), &tenant);
+                store.record_usage(selected_starting_point_id).await.with_context(|| {
+                    format!("record starting point usage for {selected_starting_point_id}")
+                })?;
+                anyhow::bail!(
+                    "image-backed starting point '{}' selected artifact '{}' ({}:{}), but this \
+                     REST executor has no provider-native image launcher wired for runtime {:?}",
+                    selected_starting_point_id,
+                    selected_artifact_id,
+                    provider_ref.provider,
+                    provider_ref.reference,
+                    session.runtime.runtime_type
+                );
+            }
+            ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
+                selected_starting_point_id,
+                selected_artifact_id,
+                artifact_kind,
+                provider_ref,
+                reason,
+            } => {
+                session.base_snapshot = Some(starting_point_image_snapshot_reference(
+                    selected_starting_point_id,
+                    selected_artifact_id,
+                ));
+                error!(
+                    selected_starting_point_id = %selected_starting_point_id,
+                    selected_artifact_id = %selected_artifact_id,
+                    artifact_kind = ?artifact_kind,
+                    provider = %provider_ref.provider,
+                    provider_reference = %provider_ref.reference,
+                    reason = %reason,
+                    "Dirty image-backed starting point requires source-only delta launch support"
+                );
+                anyhow::bail!("{reason}");
+            }
+        };
 
         // For in_place mode, no provisioning needed - use source directory directly.
         // All other modes are provisioned by calling `ah agent workspace prepare`,
@@ -1732,7 +1931,7 @@ impl TaskExecutor {
                 if working_copy_mode.is_empty() {
                     "in_place"
                 } else {
-                    working_copy_mode
+                    &working_copy_mode
                 }
             );
             return Ok(None);
@@ -1747,7 +1946,7 @@ impl TaskExecutor {
             ));
         }
 
-        let source = PathBuf::from(source_path);
+        let source = PathBuf::from(&source_path);
         if !source.exists() {
             return Err(anyhow::anyhow!(
                 "Source path {} does not exist",
@@ -1815,7 +2014,7 @@ impl TaskExecutor {
         if let Some(provider) = fs_snapshots {
             cmd.arg("--fs-snapshots").arg(provider);
         }
-        if let Some(starting_point) = session_starting_point_selector(session) {
+        if let Some(starting_point) = selected_filesystem_selector.as_deref() {
             cmd.arg("--from-snapshot").arg(starting_point);
         }
 
@@ -3890,19 +4089,255 @@ fn session_starting_point_selector(session: &Session) -> Option<&str> {
         .map(|snapshot| snapshot.id.as_str())
 }
 
+fn normalize_starting_point_selector(selector: &str) -> &str {
+    selector
+        .split_once(':')
+        .filter(|(mode, _)| matches!(*mode, "auto" | "clean" | "dirty"))
+        .map(|(mode, _)| mode)
+        .unwrap_or(selector)
+}
+
+fn repo_from_selector(selector: Option<&str>) -> Option<&str> {
+    selector
+        .and_then(|selector| selector.split_once(':'))
+        .filter(|(mode, repo)| matches!(*mode, "auto" | "clean" | "dirty") && !repo.is_empty())
+        .map(|(_, repo)| repo)
+}
+
+fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
+    match session.tenant_id.as_deref() {
+        Some(tenant_id) => Ok(TenantContext::new(
+            TenantId::new(tenant_id)
+                .map_err(|err| anyhow::anyhow!("invalid session tenant id: {err}"))?,
+        )),
+        None => Ok(TenantContext::default()),
+    }
+}
+
+async fn resolve_specific_starting_point(
+    store: &StartingPointStore<'_>,
+    selector: &str,
+) -> Result<ResolvedStartingPointLaunch> {
+    let Some(record) = store
+        .get(selector)
+        .await
+        .with_context(|| format!("query starting point '{selector}'"))?
+    else {
+        return Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selector: selector.to_string(),
+            selected_starting_point_id: None,
+            selected_artifact_id: None,
+            fallback_reason: Some(
+                "specific starting point ID was not found in artifact store; using legacy filesystem snapshot selector"
+                    .to_string(),
+            ),
+        });
+    };
+
+    launch_from_record(&record)
+}
+
+fn launch_from_record(record: &StartingPointRecord) -> Result<ResolvedStartingPointLaunch> {
+    if let Some(artifact) = starting_point_record_artifact(record)? {
+        if artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
+            return Ok(ResolvedStartingPointLaunch::ImageArtifact {
+                selected_starting_point_id: record.id.clone(),
+                selected_artifact_id: artifact.id.as_str().to_string(),
+                artifact_kind: artifact.kind,
+                provider_ref: artifact.provider_native_artifact_ref,
+                fallback_reason: None,
+            });
+        }
+        return Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selector: record.id.clone(),
+            selected_starting_point_id: Some(record.id.clone()),
+            selected_artifact_id: Some(artifact.id.as_str().to_string()),
+            fallback_reason: None,
+        });
+    }
+
+    Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+        selector: record.id.clone(),
+        selected_starting_point_id: Some(record.id.clone()),
+        selected_artifact_id: record.artifact_identity.clone(),
+        fallback_reason: None,
+    })
+}
+
+fn select_auto_launch_record<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+) -> Option<&'a StartingPointRecord> {
+    select_best_image_record(records, session, Some("clean-build")).or_else(|| {
+        records
+            .iter()
+            .find(|record| record.kind == "clean-build" && matches_session_source(record, session))
+    })
+}
+
+fn select_clean_launch_record<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+) -> Option<&'a StartingPointRecord> {
+    select_best_image_record(records, session, Some("clean-build")).or_else(|| {
+        records
+            .iter()
+            .find(|record| record.kind == "clean-build" && matches_session_source(record, session))
+    })
+}
+
+fn select_best_image_record<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+    kind: Option<&str>,
+) -> Option<&'a StartingPointRecord> {
+    records
+        .iter()
+        .filter(|record| kind.is_none_or(|kind| record.kind == kind))
+        .filter(|record| is_image_backed_layer4_record(record))
+        .filter(|record| matches_session_source(record, session))
+        .max_by(|left, right| {
+            record_created_sort_key(left)
+                .cmp(record_created_sort_key(right))
+                .then_with(|| left.id.cmp(&right.id))
+        })
+}
+
+fn is_image_backed_layer4_record(record: &StartingPointRecord) -> bool {
+    if matches!(
+        record.artifact_kind.as_deref(),
+        Some("filesystem-snapshot") | None
+    ) {
+        return false;
+    }
+    let Ok(storage) = serde_json::from_str::<serde_json::Value>(&record.storage_json) else {
+        return false;
+    };
+    storage.get("type").and_then(|value| value.as_str()) == Some("image-artifact")
+        && storage.get("layer").and_then(|value| value.as_u64()) == Some(4)
+}
+
+fn matches_session_source(record: &StartingPointRecord, session: &Session) -> bool {
+    if let Some(commit) = session.vcs.commit.as_deref() {
+        return record.base_commit == commit
+            || record.resolved_source_commit.as_deref() == Some(commit);
+    }
+    if let Some(branch) = session.vcs.branch.as_deref() {
+        return record.source_ref.as_deref().is_none_or(|source_ref| {
+            source_ref == branch
+                || source_ref.strip_prefix("refs/heads/").is_some_and(|short| short == branch)
+        });
+    }
+    true
+}
+
+fn record_created_sort_key(record: &StartingPointRecord) -> &str {
+    record.artifact_created_at.as_deref().unwrap_or(record.created_at.as_str())
+}
+
+fn dirty_image_matches_target_environment(record: &StartingPointRecord, session: &Session) -> bool {
+    let Some(execution_environment_json) = record.execution_environment_json.as_deref() else {
+        return false;
+    };
+    let record_environment = serde_json::from_str::<serde_json::Value>(execution_environment_json)
+        .ok()
+        .and_then(|value| value.get("kind").and_then(|kind| kind.as_str()).map(str::to_string));
+    matches!(
+        (&session.runtime.runtime_type, record_environment.as_deref()),
+        (RuntimeType::Local, Some("local-host"))
+    )
+}
+
+fn unsupported_dirty_source_only_delta(
+    record: &StartingPointRecord,
+    session: &Session,
+) -> Result<ResolvedStartingPointLaunch> {
+    let Some(artifact) = starting_point_record_artifact(record)? else {
+        return Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selector: "dirty".to_string(),
+            selected_starting_point_id: Some(record.id.clone()),
+            selected_artifact_id: record.artifact_identity.clone(),
+            fallback_reason: Some(
+                "dirty starting point record has no artifact metadata; using filesystem snapshot selector"
+                    .to_string(),
+            ),
+        });
+    };
+
+    Ok(
+        ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
+            selected_starting_point_id: record.id.clone(),
+            selected_artifact_id: artifact.id.as_str().to_string(),
+            artifact_kind: artifact.kind,
+            provider_ref: artifact.provider_native_artifact_ref,
+            reason: format!(
+                "dirty image-backed starting point '{}' selected artifact '{}' for {:?}, but \
+             source-only delta launch for cross-environment dirty starting points is not wired",
+                record.id,
+                artifact.id.as_str(),
+                session.runtime.runtime_type
+            ),
+        },
+    )
+}
+
+fn starting_point_record_artifact(
+    record: &StartingPointRecord,
+) -> Result<Option<StartingPointArtifact>> {
+    record
+        .artifact_json
+        .as_deref()
+        .map(|artifact_json| {
+            serde_json::from_str::<StartingPointArtifact>(artifact_json).with_context(|| {
+                format!(
+                    "starting point '{}' has invalid artifact metadata",
+                    record.id
+                )
+            })
+        })
+        .transpose()
+}
+
+fn starting_point_image_snapshot_reference(
+    selected_starting_point_id: &str,
+    selected_artifact_id: &str,
+) -> SnapshotReference {
+    SnapshotReference {
+        kind: "starting-point-image".to_string(),
+        id: selected_starting_point_id.to_string(),
+        content_id: selected_artifact_id.to_string(),
+    }
+}
+
+fn starting_point_filesystem_snapshot_reference(
+    selected_starting_point_id: &str,
+    selected_artifact_id: Option<&str>,
+) -> SnapshotReference {
+    SnapshotReference {
+        kind: "starting-point".to_string(),
+        id: selected_starting_point_id.to_string(),
+        content_id: selected_artifact_id.unwrap_or_default().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{DatabaseSessionStore, InMemorySessionStore};
     use ah_core::task_manager_ipc::connect as ipc_connect;
+    use ah_domain_types::starting_point::{
+        StartingPointArchitecture, StartingPointArtifactKind, StartingPointExecutionEnvironment,
+        StartingPointExecutionEnvironmentKind,
+    };
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-    use ah_local_db::Database;
+    use ah_local_db::{Database, RecordLayer4BranchStartingPointArtifactParams};
     use ah_rest_api_contract::{
         CreateTaskRequest, LlmApiStyle, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
         SandboxConfig, SandboxLimits,
     };
     use clap::Parser;
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::time::Duration;
     use tempfile;
     use tokio::io::AsyncWriteExt;
@@ -6651,5 +7086,350 @@ mod tests {
             found.is_none(),
             "stub provider should return None for any find query"
         );
+    }
+
+    fn layer4_params(
+        repo_url: &str,
+        commit: &str,
+        source_ref: Option<&str>,
+        mode: &str,
+        provider_reference: &str,
+    ) -> RecordLayer4BranchStartingPointArtifactParams {
+        layer4_params_created_at(
+            repo_url,
+            commit,
+            source_ref,
+            mode,
+            provider_reference,
+            chrono::Utc::now(),
+        )
+    }
+
+    fn layer4_params_created_at(
+        repo_url: &str,
+        commit: &str,
+        source_ref: Option<&str>,
+        mode: &str,
+        provider_reference: &str,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> RecordLayer4BranchStartingPointArtifactParams {
+        RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: repo_url.to_string(),
+            resolved_source_commit: commit.to_string(),
+            source_ref: source_ref.map(str::to_string),
+            recipe_cache_key: format!("recipe-{mode}-{provider_reference}"),
+            recipe_name: "m64-test-recipe".to_string(),
+            mode: mode.to_string(),
+            parent_artifact_identity: format!("sp-artifact-parent-{mode}"),
+            artifact_kind: StartingPointArtifactKind::OciImage,
+            provider: "mock-image".to_string(),
+            provider_reference: provider_reference.to_string(),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalHost,
+                name: "host".to_string(),
+            },
+            architecture: StartingPointArchitecture::current(),
+            size_bytes: 4096,
+            actual_size_bytes: Some(2048),
+            logical_size_bytes: Some(4096),
+            build_duration: Duration::from_millis(250),
+            created_at,
+        }
+    }
+
+    fn m64_request(
+        repo_url: &str,
+        branch: &str,
+        commit: &str,
+        from_snapshot: Option<String>,
+    ) -> CreateTaskRequest {
+        m64_request_with_runtime(repo_url, branch, commit, from_snapshot, RuntimeType::Local)
+    }
+
+    fn m64_request_with_runtime(
+        repo_url: &str,
+        branch: &str,
+        commit: &str,
+        from_snapshot: Option<String>,
+        runtime_type: RuntimeType,
+    ) -> CreateTaskRequest {
+        CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "m64 image-backed starting point launch".into(),
+            repo: RepoConfig {
+                mode: RepoMode::Git,
+                url: Some(url::Url::parse(repo_url).expect("valid repo url")),
+                branch: Some(branch.to_string()),
+                commit: Some(commit.to_string()),
+            },
+            runtime: RuntimeConfig {
+                runtime_type,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some("/tmp/workspace".to_string()),
+            working_copy_mode: Some("in_place".to_string()),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            from_snapshot,
+            context_files: None,
+            task_context_files: None,
+            fleet: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        }
+    }
+
+    fn m64_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
+        let log_dir = PathBuf::from("target")
+            .join("test-logs")
+            .join("ah-rest-server")
+            .join("executor");
+        std::fs::create_dir_all(&log_dir)?;
+        Ok(log_dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4())))
+    }
+
+    #[tokio::test]
+    async fn test_launch_auto_selects_tracked_branch_image() -> anyhow::Result<()> {
+        let log_path = m64_log_path("test_launch_auto_selects_tracked_branch_image")?;
+        std::fs::write(&log_path, b"starting M64 auto image launch test\n")?;
+
+        let repo_url = "https://example.test/m64-auto.git";
+        let commit = "abc123m64auto";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let older_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params_created_at(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:auto-old",
+                chrono::Utc::now() - chrono::Duration::seconds(60),
+            ))
+            .await?;
+        let image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:auto-main",
+            ))
+            .await?;
+        assert_ne!(older_image.id, image.id);
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("auto".to_string()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("local runtime must fail closed after selecting image artifact");
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, image.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert!(
+            err.to_string().contains("no provider-native image launcher"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\nselected_artifact_id={}\nlog_path={}\n",
+                base_snapshot.id,
+                base_snapshot.content_id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_specific_image_backed_starting_point() -> anyhow::Result<()> {
+        let log_path = m64_log_path("test_launch_specific_image_backed_starting_point")?;
+        std::fs::write(&log_path, b"starting M64 specific image launch test\n")?;
+
+        let repo_url = "https://example.test/m64-specific.git";
+        let commit = "def456m64specific";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let other = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:other",
+            ))
+            .await?;
+        let expected = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:specific",
+            ))
+            .await?;
+        assert_ne!(other.id, expected.id);
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some(expected.id.clone()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("local runtime must fail closed after selecting specific image artifact");
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, expected.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            expected.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert!(
+            err.to_string().contains("mock-image:mock/layer4:specific"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\nselected_artifact_id={}\nlog_path={}\n",
+                base_snapshot.id,
+                base_snapshot.content_id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_dirty_cross_environment_source_only_delta_fails_closed")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty cross-environment source-only delta fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env.git";
+        let commit = "abc123m64dirty";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host",
+            ))
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_ids = session_store
+            .create_session(&m64_request_with_runtime(
+                repo_url,
+                "main",
+                commit,
+                Some("dirty".to_string()),
+                RuntimeType::Devcontainer,
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+            "cross-environment dirty images must fail closed until delta launch is wired",
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected dirty image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, dirty_image.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            dirty_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert!(
+            err.to_string().contains("source-only delta launch"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\nselected_artifact_id={}\nerror={}\nlog_path={}\n",
+                base_snapshot.id,
+                base_snapshot.content_id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
     }
 }

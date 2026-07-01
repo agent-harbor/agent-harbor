@@ -783,7 +783,8 @@ struct AgentSelection {
 /// The resolution priority is:
 /// 1. `--from-snapshot <id>` maps to [`StartingPoint::FilesystemSnapshot`].
 /// 2. `--starting-point <mode|id>` maps according to the [`StartingPointMode`] value:
-///    - `Auto` falls through to the default `RepositoryBranch` path.
+///    - `Auto` maps to the well-known `auto:<repo>` selector so downstream
+///      launch code can consider warmed image-backed artifacts.
 ///    - `Clean` / `Dirty` encode the mode as a `FilesystemSnapshot` with a
 ///      well-known prefix (`clean:` / `dirty:`) so that the downstream
 ///      provisioning layer can recognise it.
@@ -810,7 +811,9 @@ pub(crate) fn resolve_starting_point_from_args(
     if let Some(mode) = starting_point_mode {
         match mode {
             StartingPointMode::Auto => {
-                // Auto falls through to the default RepositoryBranch path.
+                return StartingPoint::FilesystemSnapshot {
+                    snapshot_id: format!("auto:{repository}"),
+                };
             }
             StartingPointMode::Clean => {
                 return StartingPoint::FilesystemSnapshot {
@@ -7063,10 +7066,23 @@ exit {}
         }
     }
 
-    /// Verify `--starting-point auto` falls back to the default
-    /// `RepositoryBranch` starting point.
+    /// Verify `--starting-point auto` is preserved as an explicit selector
+    /// so launch code can consider image-backed artifacts.
     #[test]
-    fn test_cli_task_starting_point_auto_falls_back_to_repo_branch() {
+    fn test_cli_task_starting_point_auto_preserves_selector() {
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "test_cli_task_starting_point_auto_preserves_selector-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(&log_path, b"starting-point auto selector preservation\n")
+            .expect("write task test log");
+
         let sp = resolve_starting_point_from_args(
             &None,
             &Some(StartingPointMode::Auto),
@@ -7074,15 +7090,22 @@ exit {}
             "main",
         );
         match sp {
-            StartingPoint::RepositoryBranch { repository, branch } => {
-                assert_eq!(repository, "/repos/my-project");
-                assert_eq!(branch, "main");
+            StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                assert_eq!(
+                    snapshot_id,
+                    "auto:/repos/my-project",
+                    "log={}",
+                    log_path.display()
+                );
             }
             other => panic!(
-                "Expected RepositoryBranch for --starting-point auto, got: {:?}",
-                other
+                "Expected FilesystemSnapshot selector for --starting-point auto, got: {:?}; log={}",
+                other,
+                log_path.display()
             ),
         }
+        fs::write(&log_path, b"resolved_snapshot_id=auto:/repos/my-project\n")
+            .expect("write task test result log");
     }
 
     /// Verify the default (no flags) produces `RepositoryBranch`.

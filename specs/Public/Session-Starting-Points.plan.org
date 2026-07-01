@@ -3636,7 +3636,7 @@
 
 ** M64: Launch Integration for Image-Backed Starting Points
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -3646,34 +3646,97 @@
     image.
 
 *** Deliverables
-     - [ ] Make `--starting-point auto` consider image-backed artifacts
+     - [X] Make `--starting-point auto` consider existing image-backed artifacts in REST task launch
      - [ ] Make `--starting-point clean` build or select the best clean Layer-4 artifact
+       - Partial: REST launch selects the best existing clean Layer-4 image-backed artifact.
+       - Missing: build-on-miss is not wired because the executor has no Layer-4 builder dependency.
      - [ ] Make `--starting-point dirty` use source-only deltas when host and target environment differ
+       - Partial: same-environment dirty image artifacts can be selected; cross-environment dirty image selection now fails closed with an explicit source-only-delta unsupported error instead of silently using the wrong artifact.
+       - Missing: compute/transfer/apply source-only delta during provider-native image launch.
      - [ ] Support specific image-backed starting-point IDs
+       - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; runtime launch fails closed until a provider-native launcher is available.
      - [ ] Wire `ah task`, `ah agent start`, and `ah review`
+       - Partial: `ah task` preserves `auto`/`clean`/`dirty`/specific selectors through REST task creation; `ah review` continues to forward starting-point selectors to child launcher commands.
+       - Missing: legacy `ah agent start` is not unified with the REST artifact resolver/artifact store.
      - [ ] Expose selected artifact id and fallback reason in logs, REST, and session metadata
+       - Partial: selected artifact ids are exposed as `baseSnapshot.contentId` for image-backed selections and in structured logs/errors.
+       - Missing: fallback reason has no first-class REST/session metadata field.
      - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
+       - Partial: multiple sessions querying the same existing artifact will select the same artifact id.
+       - Missing: shared build-on-miss coordination and provider-native isolated writable workspace launch are not implemented.
 
 *** Verification
      - test_name: test_launch_auto_selects_tracked_branch_image
        description: Launching a task on a tracked ref uses the warmed Layer-4 image instead of rebuilding
        test_type: integration (mock image backend + task executor)
        mocks: mock image backend
-       status: pending
+       status: passed
+       verification: `just test-rust-single test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
 
      - test_name: test_launch_specific_image_backed_starting_point
        description: A specific image-backed starting-point ID launches a task from the expected provider-native image
        test_type: integration
        mocks: mock image backend
-       status: pending
+       status: passed
+       verification: `just test-rust-single test_launch_specific_image_backed_starting_point` passed 1 test, 0 ignored.
+
+     - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed
+       description: A dirty image-backed starting point built for the host fails closed for a devcontainer target until source-only delta launch support exists
+       test_type: integration
+       mocks: mock image backend
+       status: passed
+       verification: `just test-rust-single test_launch_dirty_cross_environment_source_only_delta_fails_closed` passed 1 test, 0 ignored.
+
+     - test_name: rest_task_manager_preserves_starting_point_selectors_for_rest
+       description: REST task creation preserves auto/specific starting-point selectors so the server-side resolver can inspect image-backed artifacts
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-single rest_task_manager_preserves_starting_point_selectors_for_rest` passed 1 test, 0 ignored after preserving full `auto:<repo>` selectors.
+
+     - test_name: rest_task_manager_maps_local_auto_selector_to_workspace_path
+       description: Local-path `ah task --starting-point auto` REST requests keep the full selector and populate workspace_path rather than dropping repository context
+       test_type: unit
+       mocks: recording REST client
+       status: passed
+       verification: `just test-rust-single rest_task_manager_maps_local_auto_selector_to_workspace_path` passed 1 test, 0 ignored.
+
+     - test_name: test_cli_task_starting_point_auto_preserves_selector
+       description: `ah task --starting-point auto` preserves the explicit auto selector instead of dropping to the repository-branch default before REST launch
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-single test_cli_task_starting_point_auto_preserves_selector` passed 1 test, 0 ignored.
+
+     Evidence run on 2026-07-01:
+      - Parent verification reported `just lint-rust` passed.
+      - Parent verification reported `just test-rust-single rest_task_manager_preserves_starting_point_selectors_for_rest` passed 1 test, 0 ignored.
+      - Parent verification reported `just test-rust-single rest_task_manager_maps_local_auto_selector_to_workspace_path` passed 1 test, 0 ignored.
+      - Parent verification reported `just test-rust-single test_cli_task_starting_point_auto_preserves_selector` passed 1 test, 0 ignored.
+      - Parent verification reported `just test-rust-single test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
+      - Parent verification reported `just test-rust-single test_launch_specific_image_backed_starting_point` passed 1 test, 0 ignored.
+      - Parent verification reported `just test-rust-single test_launch_dirty_cross_environment_source_only_delta_fails_closed` passed 1 test, 0 ignored.
+      - Parent verification reported `just fmt-rust-check` passed.
+      - Parent verification reported `git diff --check -- . ':!platform'` passed.
+      - Final local verification reran `just fmt-rust-check` and it passed.
+      - Final local verification reran `git diff --check -- . ':!platform'` and it passed.
+      - Final local verification reran `just test-rust-single rest_task_manager_maps_local_auto_selector_to_workspace_path` and it passed 1 test, 0 ignored.
+      - Final local verification reran `just test-rust-single test_launch_dirty_cross_environment_source_only_delta_fails_closed` and it passed 1 test, 0 ignored.
 
 *** Key Source Files
      - crates/ah-cli/src/task.rs
+     - crates/ah-core/src/rest_task_manager.rs
      - crates/ah-cli/src/agent/start.rs
      - crates/ah-cli/src/review/
      - crates/ah-rest-server/src/executor.rs
 
 *** Outstanding Tasks
+    - Add a launch-time Layer-4 builder dependency or service call so `--starting-point clean` can build on miss and multi-agent launches can coordinate one shared build.
+    - Add a provider-native image launcher abstraction to materialize OCI/local VM/cloud VM artifacts into isolated writable workspaces; keep the current typed fail-closed behavior until then.
+    - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
+    - Implement source-only dirty delta launch for cross-environment targets using `ah-workspace-delta` compute plus the remote `/delta/apply` endpoint.
+    - Extend the REST/session schema with first-class starting-point selection metadata, including fallback reason, instead of relying only on `baseSnapshot.contentId` and logs.
+    - Add an end-to-end multi-agent verification that proves one build is shared and each agent receives an isolated writable workspace.
 
 ** M65: Image GC, Safety Persistence, and Cost/Size Telemetry
     :PROPERTIES:
