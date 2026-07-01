@@ -2998,6 +2998,7 @@ dependencies = [
  "ci-skip-tracker",
  "fs-snapshots-test-harness",
  "serde",
+ "serde_json",
  "serial_test",
  "tempfile",
  "thiserror 1.0.69",

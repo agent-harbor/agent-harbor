@@ -37,6 +37,7 @@ pub mod auto_select;
 pub mod branch_maintenance;
 pub mod cost;
 pub mod host_fs;
+pub mod local_image_adapter;
 pub mod provider;
 pub mod stub_provider;
 pub mod vm_provider;
@@ -45,6 +46,13 @@ pub mod vm_provider;
 pub mod test_support;
 
 pub use host_fs::HostFsStartingPointProvider;
+pub use local_image_adapter::{
+    CommandBackedImageAdapter, ImageAdapterReconcileOptions, ImageAdapterReconcileReport,
+    ImageArtifactSize, ImageCommandOutput, ImageCommandRunner, ImageCreateRequest,
+    ImageDeleteOutcome, ImageFinalizeRequest, LimaImageAdapter, LocalImageArtifact,
+    OciImageAdapter, PendingLocalImage, Qcow2ImageAdapter, StartingPointImageAdapter,
+    SystemImageCommandRunner, TartImageAdapter,
+};
 pub use provider::StartingPointProvider;
 pub use stub_provider::StubFsSnapshotProvider;
 pub use vm_provider::{

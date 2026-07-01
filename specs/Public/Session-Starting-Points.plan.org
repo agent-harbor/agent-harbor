@@ -3512,7 +3512,7 @@
 
 ** M62: Local Image Artifact Adapters
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: linux, macOS, windows
     :END:
 
@@ -3522,33 +3522,48 @@
     Lima images.
 
 *** Deliverables
-     - [ ] Define `StartingPointImageAdapter` trait for local image artifacts
-     - [ ] Implement OCI image adapter for Docker/Podman/nerdctl
-     - [ ] Implement QEMU/QCOW2 adapter
-     - [ ] Implement Tart adapter on macOS
-     - [ ] Implement Lima adapter where reusable image semantics are supported
-     - [ ] Expose list, resolve, create/finalize, delete, size, and retention operations
-     - [ ] Clean up stale local lock files and interrupted image finalizations
+     - [X] Define `StartingPointImageAdapter` trait for local image artifacts
+     - [X] Implement OCI image adapter for Docker/Podman/nerdctl
+     - [X] Implement QEMU/QCOW2 adapter
+     - [X] Implement Tart adapter on macOS
+     - [X] Implement Lima adapter where reusable image semantics are supported
+     - [X] Expose list, resolve, create/finalize, delete, size, and retention operations
+     - [X] Clean up stale local lock files and interrupted image finalizations
 
 *** Verification
      - test_name: test_local_image_adapter_trait_contract
        description: Mock adapter exercises list, resolve, create, delete, size, and idempotent retry semantics
        test_type: unit
        mocks: mock local image adapter
-       status: pending
+       status: passed
 
      - test_name: test_qcow2_adapter_reconciles_interrupted_finalize
        description: Interrupted QEMU image finalization is detected and cleaned without deleting active images
        test_type: integration (temp image directory)
        mocks: none
-       status: pending
+       status: passed
 
 *** Key Source Files
-     - crates/ah-starting-point/src/
-     - crates/ah-vm/src/backends/
-     - crates/ah-vm-recipe/src/
+     - crates/ah-starting-point/src/local_image_adapter.rs
+     - crates/ah-starting-point/src/lib.rs
+     - crates/ah-starting-point/Cargo.toml
 
 *** Outstanding Tasks
+    None for M62. Final implementation completed in
+    [[file:../../crates/ah-starting-point/src/local_image_adapter.rs][crates/ah-starting-point/src/local_image_adapter.rs]]:
+    it defines the provider-neutral `StartingPointImageAdapter` contract, a
+    filesystem-backed QCOW2 adapter with crash-reconcile cleanup for stale locks
+    and interrupted finalization temps, and command-backed OCI, Tart, and Lima
+    adapters using an injected command runner. Later milestones wire these
+    substrate adapters into task launch selection, image GC status, and cloud
+    adapters.
+
+    Evidence run on 2026-07-01:
+     - `just test-rust-single test_local_image_adapter_trait_contract` passed.
+     - `just test-rust-single test_qcow2_adapter_reconciles_interrupted_finalize` passed.
+     - `just test-rust-package ah-starting-point` passed 50 tests.
+     - `just fmt-rust-check` passed.
+     - `git diff --check -- . ':!platform'` passed.
 
 ** M63: Cloud Image Artifact Adapters
     :PROPERTIES:
