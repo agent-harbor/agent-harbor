@@ -495,8 +495,10 @@ impl RestTaskHarness {
                     ]);
                 }
 
+                let mock_agent = crate::workspace_binaries::resolve_or_build_binary("mock-agent")
+                    .context("resolve workspace mock-agent binary")?;
                 let cmd = AcpLaunchCommand {
-                    binary: PathBuf::from("mock-agent"),
+                    binary: mock_agent,
                     args,
                 };
                 info!("Simulation mode agent command: {}", cmd.to_command_string());

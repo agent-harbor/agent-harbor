@@ -199,6 +199,32 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn explicit_binary_env_vars(name: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    match name {
+        "ah" => vars.push("AH_BIN".to_string()),
+        "llm-api-proxy" => vars.push("LLM_API_PROXY_BIN".to_string()),
+        _ => {}
+    }
+    vars.push(format!("CARGO_BIN_EXE_{name}"));
+    vars
+}
+
+fn explicit_binary_path(name: &str) -> anyhow::Result<Option<PathBuf>> {
+    for env_var in explicit_binary_env_vars(name) {
+        let Some(path) = std::env::var_os(&env_var).map(PathBuf::from) else {
+            continue;
+        };
+        anyhow::ensure!(
+            is_executable_file(&path),
+            "{env_var} points to a missing or non-executable binary: {}",
+            path.display()
+        );
+        return Ok(Some(path));
+    }
+    Ok(None)
+}
+
 fn target_binary_path(name: &str) -> PathBuf {
     target_dir().join("debug").join(executable_file_name(name))
 }
@@ -341,6 +367,7 @@ fn update_newest_mtime(path: &Path, newest: &mut Option<SystemTime>) -> anyhow::
     Ok(())
 }
 
+#[allow(dead_code)]
 fn workspace_binary_needs_build(spec: WorkspaceBinary) -> anyhow::Result<bool> {
     let binary_mtime = find_target_binary(spec.bin)
         .map(|path| {
@@ -433,12 +460,18 @@ fn require_command_trace_shim_path() -> anyhow::Result<PathBuf> {
 }
 
 fn require_binary_path(name: &str) -> anyhow::Result<PathBuf> {
+    if let Some(path) = explicit_binary_path(name)? {
+        return Ok(path);
+    }
+
     if let Some(spec) = workspace_binary_spec(name) {
-        // Build workspace-owned binaries after clean-target runs, and rebuild
-        // stale binaries when workspace sources changed. Avoid rebuilding on
-        // every snapshot test; the real-agent matrix is long enough that
-        // repeated no-op Cargo invocations can trip the nextest profile timeout.
-        if workspace_binary_needs_build(spec)? {
+        // `just test-rust` builds these workspace binaries before nextest and
+        // exposes them via `scripts/rust-test-binary-env.sh`. During nextest,
+        // each snapshot test is a separate process; treating source mtimes as a
+        // rebuild trigger makes many tests launch nested `cargo build` at once
+        // and then time out on Cargo's artifact lock. Only build as a fallback
+        // for focused runs where the binary is genuinely absent.
+        if find_target_binary(spec.bin).is_none() {
             build_workspace_binary(spec)?;
         }
         return find_target_binary(name).with_context(|| {

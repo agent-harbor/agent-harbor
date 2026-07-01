@@ -3550,8 +3550,9 @@ run-mock-agent-session scenario="tests/scenarios/realistic/acp_realistic_session
 
 # Quick ACP client+agent smoke (non-interactive; feeds EOF to stdin)
 run-mock-agent-acp-smoke:
-    printf '' | cargo run -p mock-agent --example acp_client -- --scenario tests/scenarios/basic/acp_echo.yaml --prompt "smoke echo"
-    printf '' | cargo run -p mock-agent --example acp_client -- --scenario tests/scenarios/session/acp_loadsession_meta.yaml --session-id ls-meta --prompt "load session smoke"
+    if [ ! -x target/debug/examples/acp_client ]; then CARGO_PROFILE_DEV_DEBUG=0 cargo build -p mock-agent --example acp_client; fi
+    printf '' | ./target/debug/examples/acp_client --scenario tests/scenarios/basic/acp_echo.yaml --prompt "smoke echo"
+    printf '' | ./target/debug/examples/acp_client --scenario tests/scenarios/session/acp_loadsession_meta.yaml --session-id ls-meta --prompt "load session smoke"
 
 # Run network tests with E2E enforcement verification
 test-networks:

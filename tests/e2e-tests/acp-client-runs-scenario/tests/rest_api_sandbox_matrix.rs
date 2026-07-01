@@ -2267,11 +2267,17 @@ async fn test_real_agents_via_rest_api_inner() -> Result<()> {
     // This tests the full flow: REST API → TaskExecutor → ACP bridge → agent.
     // The key is that run_scenario_via_rest_api now configures llm_provider
     // which sets the correct environment variables for each agent type.
+    // The matrix runner executes cells sequentially. Keep the per-agent budget
+    // below one minute so a host with all four real agents remains comfortably
+    // under nextest's slow-test timeout while still allowing individual real
+    // agents to fail without failing the whole test.
+    const REAL_AGENT_REST_CELL_TIMEOUT: Duration = Duration::from_secs(60);
+
     let config = SandboxedMatrixConfig {
         agents: agents_to_test.clone(),
         working_copy_modes: vec!["in_place".to_string()], // Focus on REST API path, not FS modes
         sandbox_profiles: vec![SandboxProfile::Disabled], // Focus on agent connectivity
-        timeout: Duration::from_secs(120),                // Real agents need more time
+        timeout: REAL_AGENT_REST_CELL_TIMEOUT,
         execution_modes: vec![ExecutionMode::RestApi],
         log_dir: None, // Enable if debugging: Some(PathBuf::from("/tmp/rest-api-real-agents"))
     };

@@ -30,6 +30,7 @@ const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     "test_sandboxed_terminal_with_network_enabled",
     ")$/)"
 );
+const AH_AGENTS_ACP_SESSION_TERMINAL_TESTS_FILTER: &str = "test(/acp_session::tests::terminal_/)";
 
 const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(ah-mux)",
@@ -53,6 +54,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(ah-agents)",
     "test(/terminal_executor::tests::/)",
     "test(/terminal_interceptor::tests::/)",
+    AH_AGENTS_ACP_SESSION_TERMINAL_TESTS_FILTER,
     AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER,
     "package(mock-agent) & binary(acp_integration)",
     "package(acp-client-runs-scenario)",
@@ -348,6 +350,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &[
             "package(ah-agents)",
             "test(/terminal_interceptor::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-agents/src/acp_session.rs",
+        filter_fragments: &[
+            "package(ah-agents)",
+            AH_AGENTS_ACP_SESSION_TERMINAL_TESTS_FILTER,
         ],
     },
     CoveredPtySource {

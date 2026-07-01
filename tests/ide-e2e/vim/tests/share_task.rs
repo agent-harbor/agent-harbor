@@ -18,6 +18,7 @@ use tokio::process::Command;
 
 const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
 const JSON_END: &str = "\nAH_JSON_END";
+const JSON_END_TOKEN: &str = "AH_JSON_END";
 const NEOVIM_HARNESS_TIMEOUT: Duration = Duration::from_secs(60);
 const SHARED_CONTENT: &str = "neovim share import ok\nsource=sidebar-row\n";
 
@@ -414,8 +415,12 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
     let normalized = stdout.replace("\r\n", "\n").replace('\r', "\n");
     let start =
         normalized.find(JSON_BEGIN).context("missing AH_JSON_BEGIN marker")? + JSON_BEGIN.len();
-    let end = normalized[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
-    serde_json::from_str(&normalized[start..end]).context("parsing Neovim JSON payload")
+    let payload_and_tail = &normalized[start..];
+    let end = payload_and_tail
+        .find(JSON_END)
+        .or_else(|| payload_and_tail.rfind(JSON_END_TOKEN))
+        .context("missing AH_JSON_END marker")?;
+    serde_json::from_str(payload_and_tail[..end].trim()).context("parsing Neovim JSON payload")
 }
 
 fn configure_short_socket_dir() -> Result<()> {
@@ -463,4 +468,18 @@ fn repo_root() -> Result<PathBuf> {
 
 fn url_escape(value: &str) -> String {
     urlencoding::encode(value).into_owned()
+}
+
+#[test]
+fn extract_marked_json_accepts_adjacent_end_marker() {
+    let value = extract_marked_json("AH_JSON_BEGIN\n{\"ok\":true}AH_JSON_END\n").unwrap();
+    assert_eq!(value, json!({ "ok": true }));
+}
+
+#[test]
+fn extract_marked_json_uses_last_end_marker() {
+    let value =
+        extract_marked_json("AH_JSON_BEGIN\n{\"message\":\"AH_JSON_END is content\"}AH_JSON_END\n")
+            .unwrap();
+    assert_eq!(value, json!({ "message": "AH_JSON_END is content" }));
 }

@@ -455,6 +455,7 @@ package(ah-mux) & (
 | package(ah-agents) & (
   test(/terminal_executor::tests::/)
   | test(/terminal_interceptor::tests::/)
+  | test(/acp_session::tests::terminal_/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
 )
 | package(mock-agent) & binary(acp_integration)
@@ -689,6 +690,7 @@ package(ah-mux) & (
 | package(ah-agents) & (
   test(/terminal_executor::tests::/)
   | test(/terminal_interceptor::tests::/)
+  | test(/acp_session::tests::terminal_/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
 )
 | package(mock-agent) & binary(acp_integration)

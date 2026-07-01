@@ -73,6 +73,18 @@ fn executable_file_name(name: &str) -> String {
     }
 }
 
+fn explicit_binary_env_vars(name: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    match name {
+        "ah" => vars.push("AH_BIN".to_string()),
+        "llm-api-proxy" => vars.push("LLM_API_PROXY_BIN".to_string()),
+        "mock-agent" => vars.push("MOCK_AGENT_BIN".to_string()),
+        _ => {}
+    }
+    vars.push(format!("CARGO_BIN_EXE_{name}"));
+    vars
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -99,6 +111,21 @@ pub fn target_binary_path(name: &str) -> PathBuf {
 
 fn release_binary_path(name: &str) -> PathBuf {
     target_dir().join("release").join(executable_file_name(name))
+}
+
+fn explicit_binary_path(name: &str) -> Result<Option<PathBuf>> {
+    for env_var in explicit_binary_env_vars(name) {
+        let Some(path) = std::env::var_os(&env_var).map(PathBuf::from) else {
+            continue;
+        };
+        anyhow::ensure!(
+            is_executable_file(&path),
+            "{env_var} points to a missing or non-executable binary: {}",
+            path.display()
+        );
+        return Ok(Some(path));
+    }
+    Ok(None)
 }
 
 pub fn find_target_binary(name: &str) -> Option<PathBuf> {
@@ -129,6 +156,10 @@ where
 }
 
 pub fn find_binary(name: &str) -> Option<PathBuf> {
+    if let Ok(Some(path)) = explicit_binary_path(name) {
+        return Some(path);
+    }
+
     match resolution_plan(name, find_target_binary, which::which(name).ok()) {
         BinaryResolutionPlan::UsePath(path) => Some(path),
         BinaryResolutionPlan::BuildWorkspace(_) | BinaryResolutionPlan::MissingExternal => None,
@@ -136,6 +167,10 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
 }
 
 pub fn resolve_or_build_binary(name: &str) -> Result<PathBuf> {
+    if let Some(path) = explicit_binary_path(name)? {
+        return Ok(path);
+    }
+
     match resolution_plan(name, find_target_binary, which::which(name).ok()) {
         BinaryResolutionPlan::UsePath(path) => Ok(path),
         BinaryResolutionPlan::BuildWorkspace(spec) => {
