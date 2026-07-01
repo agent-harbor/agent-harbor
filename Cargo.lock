@@ -2988,10 +2988,12 @@ name = "ah-starting-point"
 version = "0.4.0"
 dependencies = [
  "agentfs-core",
+ "ah-cloud-vm",
  "ah-config-types",
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
+ "ah-local-db",
  "anyhow",
  "async-trait",
  "chrono",
@@ -3000,6 +3002,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sqlx",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

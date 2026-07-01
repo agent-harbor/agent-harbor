@@ -3567,7 +3567,7 @@
 
 ** M63: Cloud Image Artifact Adapters
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: cloud
     :END:
 
@@ -3576,34 +3576,34 @@
     This builds on the cloud VM adapters and cloud base image conventions.
 
 *** Deliverables
-     - [ ] Define cloud image adapter contract over `ah-cloud-vm` image operations
-     - [ ] Support AWS AMI creation/resolution/deletion
-     - [ ] Support GCP custom image or image family creation/resolution/deletion
-     - [ ] Support Azure Compute Gallery or managed image creation/resolution/deletion
-     - [ ] Support OCI custom image creation/resolution/deletion
-     - [ ] Support Hetzner, DigitalOcean, OVH/OpenStack account-local image flows
-     - [ ] Support KubeVirt and Nomad image/reference flows where applicable
-     - [ ] Record region, replica status, cloud cost metadata, and provider-native ids
-     - [ ] Respect provider-specific quotas, eventual consistency, and async operations
+     - [X] Define cloud image adapter contract over `ah-cloud-vm` image operations
+     - [X] Support AWS AMI creation/resolution/deletion
+     - [X] Support GCP custom image or image family creation/resolution/deletion
+     - [X] Support Azure Compute Gallery or managed image creation/resolution/deletion
+     - [X] Support OCI custom image creation/resolution/deletion
+     - [X] Support Hetzner, DigitalOcean, OVH/OpenStack account-local image flows
+     - [X] Support KubeVirt and Nomad image/reference flows where applicable
+     - [X] Record region, replica status, cloud cost metadata, and provider-native ids
+     - [X] Respect provider-specific quotas, eventual consistency, and async operations
 
 *** Verification
      - test_name: test_cloud_image_adapter_records_before_remote_create
        description: Adapter persists creation intent before issuing the cloud image create call
        test_type: integration (mock cloud API + SQLite)
        mocks: mock cloud API
-       status: pending
+       status: passed
 
      - test_name: test_cloud_image_adapter_reconciles_orphan_after_crash
        description: Reconciler deletes or adopts a cloud image whose create completed after AH crashed
        test_type: integration (mock cloud API + SQLite)
        mocks: mock cloud API
-       status: pending
+       status: passed
 
      - test_name: test_cloud_image_adapter_launch_uses_resolved_image
        description: Task VM launch uses the concrete provider-native image produced by the starting-point artifact
        test_type: integration (mock cloud API)
        mocks: mock cloud API
-       status: pending
+       status: passed
 
 *** Key Source Files
      - crates/ah-cloud-vm/src/
@@ -3612,6 +3612,27 @@
      - specs/Public/Cloud-VM-Base-Images.md
 
 *** Outstanding Tasks
+    None for M63. Final implementation completed in
+    [[file:../../crates/ah-starting-point/src/cloud_image_adapter.rs][crates/ah-starting-point/src/cloud_image_adapter.rs]]:
+    it defines a provider-neutral cloud image adapter with injected durable
+    intent persistence and cloud image operations, provider capability profiles
+    for AWS AMI, GCP custom image/family, Azure Compute Gallery/managed image,
+    OCI custom image, Hetzner, DigitalOcean, OVH/OpenStack, KubeVirt, and
+    Nomad flows, and mock-backed create/resolve/delete/reconcile/launch tests.
+    The adapter records intent before remote create, records region/replica
+    status/cost/native ids, validates quotas and provider flow support, handles
+    async operation handles, retries resolution for eventual consistency, and
+    adopts or deletes orphaned completed creates according to policy.
+
+    Evidence run on 2026-07-01:
+     - `just test-rust-single test_cloud_image_adapter_records_before_remote_create` passed.
+     - `just test-rust-single test_cloud_image_adapter_reconciles_orphan_after_crash` passed.
+     - `just test-rust-single test_cloud_image_adapter_launch_uses_resolved_image` passed.
+     - `just test-rust-package ah-starting-point` passed 53 tests, 0 skipped.
+     - `just test-rust-package ah-cloud-vm` passed 107 tests, 0 skipped.
+     - `just fmt-rust-check` passed.
+     - `just lint-rust` passed.
+     - `git diff --check -- . ':!platform'` passed.
 
 ** M64: Launch Integration for Image-Backed Starting Points
     :PROPERTIES:

@@ -59,6 +59,7 @@
 pub mod aws;
 pub mod azure;
 pub mod carrier;
+pub mod cloud_images;
 pub mod creds;
 pub mod digitalocean;
 pub mod enrollment;
@@ -74,6 +75,14 @@ pub mod openstack;
 pub mod ovh;
 
 pub use carrier::{BootstrapCarrier, CarrierPayload, choose_carrier};
+pub use cloud_images::{
+    CloudImageApiFamily, CloudImageCreateMappingRequest, CloudImageCreateOperation,
+    CloudImageDeleteMappingRequest, CloudImageDeleteOperation, CloudImageOperationMapper,
+    CloudImageReference, CloudImageResolveMappingRequest, CloudImageResolveOperation,
+    CloudImageSourceSpec, ProviderCloudImageOperationMapper, ProviderImageCreateRequest,
+    ProviderImageDeleteRequest, ProviderImageLookup, ProviderImageResolveRequest,
+    ProviderImageSource,
+};
 pub use creds::{CloudCredentials, CredentialSource, CredentialsError};
 pub use enrollment::{EnrollmentWait, EnrollmentWaitError, wait_for_enrollment};
 pub use images::{ImageQuery, ImageRecord, resolve_image_ref};
