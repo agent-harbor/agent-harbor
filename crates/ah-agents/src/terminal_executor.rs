@@ -78,7 +78,7 @@
 
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_manager::OutputStats;
-use ah_recorder::passthrough_recorder::ExitStatus;
+use ah_recorder::passthrough_recorder::{ExitStatus, PassthroughRecorderShutdown};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -167,6 +167,13 @@ pub struct TerminalHandle {
     /// Captured output content from the terminal execution.
     /// This buffer is populated in real-time as the command runs.
     output_buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+
+    /// Shutdown handle for the underlying `PassthroughRecorder`, populated once
+    /// the recorder has started inside its dedicated thread. Used by
+    /// `terminal/kill` (ACP) to terminate the running child WITHOUT releasing
+    /// the terminal, so `terminal/output` / `terminal/wait_for_exit` can still
+    /// return the recorded exit status afterwards.
+    shutdown_handle: Arc<Mutex<Option<PassthroughRecorderShutdown>>>,
 }
 
 impl TerminalHandle {
@@ -518,6 +525,13 @@ impl TerminalCommandExecutor {
         let output_stats = Arc::new(Mutex::new(None));
         let output_stats_thread = output_stats.clone();
 
+        // Shared slot for the recorder shutdown handle. Populated inside the
+        // spawned thread once the recorder is created so `terminal/kill` can
+        // request termination of the child without releasing the terminal.
+        let shutdown_handle: Arc<Mutex<Option<PassthroughRecorderShutdown>>> =
+            Arc::new(Mutex::new(None));
+        let shutdown_handle_thread = shutdown_handle.clone();
+
         // Clone values for the spawned thread
         let exec_id_clone = execution_id.clone();
         let full_cmd_clone = full_command.clone();
@@ -598,6 +612,11 @@ impl TerminalCommandExecutor {
                 };
                 match recorder_start {
                     Ok(mut recorder) => {
+                        // Publish the shutdown handle so `terminal/kill` can
+                        // terminate this child without releasing the terminal.
+                        *shutdown_handle_thread.lock().await =
+                            Some(recorder.shutdown_handle());
+
                         // Verify the session socket is ready.
                         // On Unix, IpcListener creates a socket file on disk, so
                         // we verify it exists. On Windows, IpcListener creates a
@@ -721,6 +740,7 @@ impl TerminalCommandExecutor {
             exit_status,
             output_stats,
             output_buffer,
+            shutdown_handle,
         };
 
         // Store in active terminals
@@ -761,6 +781,44 @@ impl TerminalCommandExecutor {
                 "Released terminal execution"
             );
         }
+    }
+
+    /// Kill a terminal command WITHOUT releasing the terminal (ACP
+    /// `terminal/kill`).
+    ///
+    /// This terminates the running child (via the recorder's shutdown handle,
+    /// which sends SIGTERM / `kill_child`) but intentionally keeps the terminal
+    /// in `active_terminals` so the Agent can still call `terminal/output` and
+    /// `terminal/wait_for_exit` afterwards, matching the ACP semantics:
+    ///
+    /// > Kills the terminal command without releasing the terminal. While
+    /// > `terminal/release` will also kill the command, this method will keep
+    /// > the `TerminalId` valid so it can be used with other methods.
+    ///
+    /// When the child dies, the recorder's `run()` loop breaks and the executor
+    /// thread records the (signal-terminated) exit status into the retained
+    /// handle, so a subsequent `wait_for_exit` observes `running == false` and
+    /// returns the recorded status.
+    ///
+    /// Returns `true` if a terminal with `execution_id` existed (whether or not
+    /// a shutdown handle was available yet), `false` otherwise.
+    pub async fn kill(&self, execution_id: &str) -> bool {
+        let handle = match self.get_terminal(execution_id).await {
+            Some(handle) => handle,
+            None => return false,
+        };
+        // Request child termination if the recorder has started. The terminal is
+        // NOT removed from the map — that is what distinguishes kill from release.
+        if let Some(shutdown) = handle.shutdown_handle.lock().await.as_ref() {
+            shutdown.shutdown();
+            debug!(execution_id = %execution_id, "Killed terminal child (kept terminal)");
+        } else {
+            debug!(
+                execution_id = %execution_id,
+                "terminal/kill before recorder start; terminal retained"
+            );
+        }
+        true
     }
 
     /// Get the number of active terminal executions.
@@ -869,6 +927,7 @@ mod tests {
             exit_status: Arc::new(Mutex::new(None)),
             output_stats: Arc::new(Mutex::new(None)),
             output_buffer: Arc::new(std::sync::Mutex::new(Vec::new())),
+            shutdown_handle: Arc::new(Mutex::new(None)),
         };
 
         assert!(handle.is_running().await);

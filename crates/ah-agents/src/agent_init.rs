@@ -91,7 +91,19 @@ impl AgentInitConfig {
             client_capabilities: serde_json::json!({
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
                 "mcpCapabilities": {"http": false, "sse": false},
-                "loadSession": false
+                "loadSession": false,
+                // Advertise terminal + fs capabilities so ACP agents (codex-acp,
+                // claude-agent-acp, …) DELEGATE command execution and file writes
+                // to us via `terminal/create` / `fs/{read,write}_text_file` rather
+                // than self-exec'ing. Our client serves these methods
+                // (crates/ah-agents/src/acp_session.rs) and — when
+                // AH_REMOTE_COMMAND_EXEC_SOCKET is set — forwards them to the
+                // remote command-exec service. Schema keys per
+                // vendor/agent-client-protocol-schema/rust/client.rs:502-530
+                // (ClientCapabilities: `fs.readTextFile`, `fs.writeTextFile`,
+                // `terminal`).
+                "fs": {"readTextFile": true, "writeTextFile": true},
+                "terminal": true
             }),
             request_id: None,
             env_vars: Vec::new(),

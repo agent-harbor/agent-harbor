@@ -610,7 +610,14 @@ impl AcpAgentSession {
             .client_capabilities(serde_json::json!({
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
                 "mcpCapabilities": {"http": false, "sse": false},
-                "loadSession": false
+                "loadSession": false,
+                // Advertise terminal + fs capabilities so the agent DELEGATES
+                // command exec and file writes to us via `terminal/create` /
+                // `fs/{read,write}_text_file` (served below) instead of
+                // self-exec'ing. Schema keys: ClientCapabilities in
+                // vendor/agent-client-protocol-schema/rust/client.rs:502-530.
+                "fs": {"readTextFile": true, "writeTextFile": true},
+                "terminal": true
             }))
             .request_id(1)
             .env_vars(self.config.agent_env_vars.clone());
@@ -2087,11 +2094,19 @@ impl AcpAgentSession {
                 }
             }
 
-            // Handle terminal/waitForExit requests - wait for terminal to complete and return status.
-            if method == "terminal/waitForExit" {
+            // Handle terminal/wait_for_exit requests - wait for terminal to
+            // complete and return its exit status.
+            //
+            // The method name is snake_case per the ACP schema
+            // (`TERMINAL_WAIT_FOR_EXIT_METHOD_NAME = "terminal/wait_for_exit"`,
+            // vendor/agent-client-protocol-schema/rust/client.rs:587). The
+            // previous camelCase `"terminal/waitForExit"` never matched, so real
+            // delegating agents (claude-agent-acp, goose) that call
+            // `terminal/wait_for_exit` blocked forever waiting for a reply.
+            if method == "terminal/wait_for_exit" {
                 debug!(
                     session_id = %session_id,
-                    "Handling terminal/waitForExit request"
+                    "Handling terminal/wait_for_exit request"
                 );
                 if let Some(request_id) = &original_request_id {
                     let terminal_id = val
@@ -2125,13 +2140,23 @@ impl AcpAgentSession {
 
                         let exit_code = exit_status.as_ref().and_then(|s| s.code);
 
+                        // WaitForTerminalExitResponse flattens `TerminalExitStatus`
+                        // via `#[serde(flatten)]`, so `exitCode` and `signal` are
+                        // TOP-LEVEL result fields — NOT nested under `exitStatus`.
+                        // Verified against acp-specs schema.json
+                        // `WaitForTerminalExitResponse` (top-level `exitCode` +
+                        // `signal` properties) and
+                        // vendor/agent-client-protocol-schema/rust/client.rs:470
+                        // (`#[serde(flatten)] pub exit_status: TerminalExitStatus`),
+                        // which is the exact type the acp-rust-sdk client
+                        // deserializes. Our `ExitStatus` has no signal, so `signal`
+                        // is always null.
                         let response = serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": request_id_clone,
                             "result": {
-                                "exitStatus": {
-                                    "exitCode": exit_code
-                                }
+                                "exitCode": exit_code,
+                                "signal": serde_json::Value::Null
                             }
                         });
 
@@ -2143,10 +2168,136 @@ impl AcpAgentSession {
                                 session_id = %session_id_clone,
                                 terminal_id = %terminal_id,
                                 exit_code = ?exit_code,
-                                "Sent terminal/waitForExit response"
+                                "Sent terminal/wait_for_exit response"
                             );
                         }
                     });
+                }
+            }
+
+            // Handle terminal/release requests. Per the ACP schema the response
+            // is an empty object (`ReleaseTerminalResponse` has only an optional
+            // `_meta`; vendor/agent-client-protocol-schema/rust/client.rs:422).
+            // Releasing frees terminal state so the id can no longer be used.
+            if method == "terminal/release" {
+                if let Some(request_id) = &original_request_id {
+                    let terminal_id = val
+                        .get("params")
+                        .and_then(|p| p.get("terminalId"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    let mut executor = terminal_executor.lock().await;
+                    executor.release(&terminal_id).await;
+                    drop(executor);
+
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {}
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        let _ = process.stdin_writer.send(response.to_string()).await;
+                        debug!(
+                            session_id = %session_id,
+                            terminal_id = %terminal_id,
+                            "Sent terminal/release response"
+                        );
+                    }
+                    drop(process_guard);
+                }
+            }
+
+            // Handle terminal/kill requests. Per the ACP schema the response is
+            // an empty object (`KillTerminalCommandResponse`;
+            // vendor/agent-client-protocol-schema/rust/client.rs:446). Unlike
+            // release, kill terminates the child but KEEPS the terminal so a
+            // later terminal/output / terminal/wait_for_exit still returns the
+            // recorded exit status.
+            if method == "terminal/kill" {
+                if let Some(request_id) = &original_request_id {
+                    let terminal_id = val
+                        .get("params")
+                        .and_then(|p| p.get("terminalId"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    let executor = terminal_executor.lock().await;
+                    let killed = executor.kill(&terminal_id).await;
+                    drop(executor);
+
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {}
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        let _ = process.stdin_writer.send(response.to_string()).await;
+                        debug!(
+                            session_id = %session_id,
+                            terminal_id = %terminal_id,
+                            killed = killed,
+                            "Sent terminal/kill response"
+                        );
+                    }
+                    drop(process_guard);
+                }
+            }
+
+            // JSON-RPC method-not-found fallback (Gap C). If this message is a
+            // REQUEST (has both an `id` and a `method`) whose method matched none
+            // of the handlers above, reply with error -32601 so a genuinely
+            // delegating agent never hangs waiting for a response to a method we
+            // don't implement.
+            //
+            // We must NOT error on:
+            //   * responses  — they carry `result`/`error` and no `method` (so
+            //     they never enter this `if let Some(method)` block at all), and
+            //   * notifications — requests without an `id`; `original_request_id`
+            //     is `None` for those, so the guard below skips them.
+            //
+            // `terminal/create` is handled and returned earlier via
+            // `intercept_terminal_create`, so it never reaches here.
+            const HANDLED_METHODS: &[&str] = &[
+                "fs/write_text_file",
+                "fs/read_text_file",
+                "session/request_permission",
+                "terminal/create",
+                "terminal/output",
+                "terminal/wait_for_exit",
+                "terminal/release",
+                "terminal/kill",
+            ];
+            if let Some(request_id) = &original_request_id {
+                if !HANDLED_METHODS.contains(&method) {
+                    warn!(
+                        session_id = %session_id,
+                        method = %method,
+                        "Unhandled ACP request method; replying with -32601 method-not-found"
+                    );
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method not found: {method}")
+                        }
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        let _ = process.stdin_writer.send(response.to_string()).await;
+                    }
+                    drop(process_guard);
                 }
             }
         }
@@ -2856,5 +3007,406 @@ mod tests {
             }),
             "must not emit Running status from nested content stopReason. Events: {events:?}"
         );
+    }
+
+    // ----------------------------------------------------------------------
+    // ACP terminal/fs request-handler dispatch tests (Gaps A/B/C).
+    //
+    // These drive `process_agent_line_static` with a real `AgentProcessHandle`
+    // backed by a `cat` child: any JSON-RPC reply the dispatcher writes to the
+    // agent's stdin is echoed straight back on the child's stdout, where the
+    // test reads and asserts on it. This lets us prove — deterministically,
+    // with no real agent — that each handler REPLIES (so a delegating agent
+    // never hangs) and that the reply matches the ACP schema wire shape.
+    //
+    // @tag ah-agents ssh-remote-sessions m12 acp terminal
+    // @spec specs/Public/SSH-Remote-Sessions.md
+    // ----------------------------------------------------------------------
+
+    use tokio::io::AsyncReadExt;
+
+    /// Spawn a `cat` child and wrap it in an `AgentProcessHandle`. Replies the
+    /// dispatcher writes to the child's stdin are echoed back on its stdout,
+    /// which we return a reader for.
+    async fn spawn_echo_agent_process() -> (
+        Arc<Mutex<Option<AgentProcessHandle>>>,
+        tokio::process::ChildStdout,
+    ) {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cat echo agent");
+        let stdin = child.stdin.take().expect("child stdin");
+        let stdout = child.stdout.take().expect("child stdout");
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let handle = AgentProcessHandle {
+            child,
+            stdin_writer,
+        };
+        (Arc::new(Mutex::new(Some(handle))), stdout)
+    }
+
+    /// Read whatever bytes the echo agent produced within a short window and
+    /// parse the first JSON-RPC message line. Returns `None` on timeout (i.e.
+    /// no reply was produced — which is what we assert for notifications).
+    async fn read_reply_json(stdout: &mut tokio::process::ChildStdout) -> Option<Value> {
+        let mut buf = vec![0u8; 8192];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_millis(500), stdout.read(&mut buf))
+                .await;
+        match read {
+            Ok(Ok(n)) if n > 0 => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let line = text.lines().next()?;
+                serde_json::from_str(line).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Build the full argument set `process_agent_line_static` needs, sharing a
+    /// real per-test `TerminalCommandExecutor` (via the session entry) so
+    /// terminal handlers act on genuine state.
+    fn dispatch_test_entry(session_id: &str) -> UnifiedSessionEntry {
+        UnifiedSessionEntry::builder(session_id)
+            .workspace_dir(None)
+            .session_socket_dir(std::env::temp_dir().join("ah-acp-dispatch-tests"))
+            .sandbox_config(None)
+            .max_backlog(0)
+            .max_events(0)
+            .pty_cols(120)
+            .pty_rows(40)
+            .initial_state(SessionState::Active)
+            .build()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_line(
+        session_id: &str,
+        line: &str,
+        entry: &UnifiedSessionEntry,
+        terminal_executor: &Arc<Mutex<TerminalCommandExecutor>>,
+        agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
+    ) {
+        let state = entry.state_handle();
+        let message_rewriter = entry.rewriter();
+        let workspace_dir = None;
+        let event_buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let sinks: SinkList = Arc::new(Mutex::new(Vec::new()));
+        let event_notify = Arc::new(Notify::new());
+        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let end_turn_flag = Arc::new(AtomicBool::new(false));
+        AcpAgentSession::process_agent_line_static(
+            session_id,
+            line,
+            &state,
+            &message_rewriter,
+            terminal_executor,
+            &workspace_dir,
+            &event_buffer,
+            &sinks,
+            &event_notify,
+            &pending,
+            entry,
+            agent_process,
+            &end_turn_flag,
+        )
+        .await;
+    }
+
+    /// terminal/release replies with an empty-object result `{}` (ACP
+    /// `ReleaseTerminalResponse`) and frees the terminal from the executor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_release_replies_empty_and_frees_state() {
+        let session_id = "disp-release";
+        let entry = dispatch_test_entry(session_id);
+        let executor = entry.executor();
+        let (agent_process, mut stdout) = spawn_echo_agent_process().await;
+
+        // Create a real terminal so release has something to free.
+        let (term_id, _sock) = executor
+            .lock()
+            .await
+            .create_terminal("sleep", &["2".to_string()], None, &[])
+            .await
+            .expect("create terminal");
+        assert_eq!(executor.lock().await.active_count().await, 1);
+
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "terminal/release",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &line, &entry, &executor, &agent_process).await;
+
+        let reply = read_reply_json(&mut stdout).await.expect("release reply");
+        assert_eq!(reply["id"], json!(7));
+        assert_eq!(
+            reply["result"],
+            json!({}),
+            "release result must be empty object"
+        );
+        assert_eq!(
+            executor.lock().await.active_count().await,
+            0,
+            "release must free the terminal"
+        );
+    }
+
+    /// terminal/kill replies with `{}` and kills-but-keeps: the terminal stays
+    /// in the executor so a later wait/output can still read its exit status.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_kill_replies_empty_and_keeps_terminal() {
+        let session_id = "disp-kill";
+        let entry = dispatch_test_entry(session_id);
+        let executor = entry.executor();
+        let (agent_process, mut stdout) = spawn_echo_agent_process().await;
+
+        let (term_id, _sock) = executor
+            .lock()
+            .await
+            .create_terminal("sleep", &["30".to_string()], None, &[])
+            .await
+            .expect("create terminal");
+
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": "k1",
+            "method": "terminal/kill",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &line, &entry, &executor, &agent_process).await;
+
+        let reply = read_reply_json(&mut stdout).await.expect("kill reply");
+        assert_eq!(reply["id"], json!("k1"));
+        assert_eq!(
+            reply["result"],
+            json!({}),
+            "kill result must be empty object"
+        );
+        // Kill-but-KEEP: the terminal must remain registered.
+        assert_eq!(
+            executor.lock().await.active_count().await,
+            1,
+            "kill must NOT release the terminal"
+        );
+
+        // The child should terminate; wait until it is no longer running so the
+        // exit status is retrievable (proving output/wait still work post-kill).
+        let mut running = true;
+        for _ in 0..100 {
+            if !executor.lock().await.is_running(&term_id).await {
+                running = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!running, "killed terminal's child must stop running");
+
+        executor.lock().await.release(&term_id).await;
+    }
+
+    /// terminal/wait_for_exit (correct snake_case) replies with a FLATTENED
+    /// `{ exitCode, signal }` result (ACP `WaitForTerminalExitResponse` with
+    /// `#[serde(flatten)]`) — NOT nested under `exitStatus`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_wait_for_exit_replies_flattened_exit_status() {
+        let session_id = "disp-wait";
+        let entry = dispatch_test_entry(session_id);
+        let executor = entry.executor();
+        let (agent_process, mut stdout) = spawn_echo_agent_process().await;
+
+        // A command that exits quickly with code 0.
+        let (term_id, _sock) = executor
+            .lock()
+            .await
+            .create_terminal("true", &[], None, &[])
+            .await
+            .expect("create terminal");
+
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "terminal/wait_for_exit",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &line, &entry, &executor, &agent_process).await;
+
+        // The handler spawns a task that replies once the terminal exits; give
+        // it a slightly larger read window via retry.
+        let mut reply = None;
+        for _ in 0..20 {
+            if let Some(r) = read_reply_json(&mut stdout).await {
+                reply = Some(r);
+                break;
+            }
+        }
+        let reply = reply.expect("wait_for_exit reply");
+        assert_eq!(reply["id"], json!(99));
+        let result = &reply["result"];
+        assert!(
+            result.get("exitStatus").is_none(),
+            "wait_for_exit result must be FLATTENED, not nested under exitStatus: {result}"
+        );
+        assert!(
+            result.get("exitCode").is_some(),
+            "wait_for_exit result must carry top-level exitCode: {result}"
+        );
+        assert!(
+            result.get("signal").is_some(),
+            "wait_for_exit result must carry a top-level signal field: {result}"
+        );
+
+        executor.lock().await.release(&term_id).await;
+    }
+
+    /// An unknown REQUEST method (has an `id`) gets a JSON-RPC -32601
+    /// method-not-found error so a delegating agent never hangs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unknown_request_method_gets_method_not_found_error() {
+        let session_id = "disp-unknown-req";
+        let entry = dispatch_test_entry(session_id);
+        let executor = entry.executor();
+        let (agent_process, mut stdout) = spawn_echo_agent_process().await;
+
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "totally/unknown_method",
+            "params": {}
+        })
+        .to_string();
+        drive_line(session_id, &line, &entry, &executor, &agent_process).await;
+
+        let reply = read_reply_json(&mut stdout).await.expect("error reply");
+        assert_eq!(reply["id"], json!(55));
+        assert_eq!(reply["error"]["code"], json!(-32601));
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("totally/unknown_method"),
+            "error message must name the method: {reply}"
+        );
+    }
+
+    /// An unknown NOTIFICATION (no `id`) must produce NO reply — the
+    /// method-not-found fallback must never fire for notifications.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unknown_notification_gets_no_reply() {
+        let session_id = "disp-unknown-notif";
+        let entry = dispatch_test_entry(session_id);
+        let executor = entry.executor();
+        let (agent_process, mut stdout) = spawn_echo_agent_process().await;
+
+        let line = json!({
+            "jsonrpc": "2.0",
+            "method": "some/notification",
+            "params": { "foo": "bar" }
+        })
+        .to_string();
+        drive_line(session_id, &line, &entry, &executor, &agent_process).await;
+
+        let reply = read_reply_json(&mut stdout).await;
+        assert!(
+            reply.is_none(),
+            "an unknown notification (no id) must NOT be answered, got: {reply:?}"
+        );
+    }
+
+    /// Higher-layer round-trip: an agent that issues the full delegating
+    /// terminal sequence `terminal/create` -> `terminal/output` ->
+    /// `terminal/wait_for_exit` -> `terminal/release` must get a reply to EACH
+    /// request (no hang) and observe the correct exit status. This mirrors what
+    /// a genuinely-delegating ACP agent (claude-agent-acp / goose) does after a
+    /// tool call. Because `terminal/create` runs a real command in a real
+    /// `TerminalCommandExecutor`, this proves the round-trip end-to-end at the
+    /// ah-agents dispatch layer.
+    ///
+    /// @tag ah-agents ssh-remote-sessions m12 acp terminal
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn terminal_create_output_wait_release_round_trips_without_hanging() {
+        let session_id = "disp-roundtrip";
+        let entry = dispatch_test_entry(session_id);
+        let executor = entry.executor();
+        let (agent_process, mut stdout) = spawn_echo_agent_process().await;
+
+        // 1) terminal/create — intercepted, runs the command, replies terminalId.
+        let create = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "terminal/create",
+            "params": {
+                "sessionId": session_id,
+                "command": "sh",
+                "args": ["-c", "printf hello; sleep 0.4; exit 3"],
+                "env": []
+            }
+        })
+        .to_string();
+        drive_line(session_id, &create, &entry, &executor, &agent_process).await;
+        let create_reply = read_reply_json(&mut stdout).await.expect("create reply");
+        assert_eq!(create_reply["id"], json!(1));
+        let term_id = create_reply["result"]["terminalId"]
+            .as_str()
+            .expect("terminalId in create reply")
+            .to_string();
+
+        // 2) terminal/output — must reply (output + optional exit status).
+        let output = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "terminal/output",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &output, &entry, &executor, &agent_process).await;
+        let output_reply = read_reply_json(&mut stdout).await.expect("output reply");
+        assert_eq!(output_reply["id"], json!(2));
+        assert!(output_reply["result"].get("output").is_some());
+
+        // 3) terminal/wait_for_exit — must reply with flattened exit status.
+        let wait = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "terminal/wait_for_exit",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &wait, &entry, &executor, &agent_process).await;
+        let mut wait_reply = None;
+        for _ in 0..40 {
+            if let Some(r) = read_reply_json(&mut stdout).await {
+                wait_reply = Some(r);
+                break;
+            }
+        }
+        let wait_reply = wait_reply.expect("wait_for_exit reply (no hang)");
+        assert_eq!(wait_reply["id"], json!(3));
+        assert_eq!(
+            wait_reply["result"]["exitCode"],
+            json!(3),
+            "exit code from `exit 3` must round-trip: {wait_reply}"
+        );
+
+        // 4) terminal/release — must reply {} and free the terminal.
+        let release = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "terminal/release",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &release, &entry, &executor, &agent_process).await;
+        let release_reply = read_reply_json(&mut stdout).await.expect("release reply");
+        assert_eq!(release_reply["id"], json!(4));
+        assert_eq!(release_reply["result"], json!({}));
+        assert_eq!(executor.lock().await.active_count().await, 0);
     }
 }

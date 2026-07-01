@@ -302,12 +302,22 @@ impl MessageRewriter {
 
         let cwd = params.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from);
 
+        // ACP schema: `env` is an ARRAY of `EnvVariable` objects
+        // `[{ "name": "K", "value": "V" }, ...]` (see acp-specs schema.json
+        // `EnvVariable` and `CreateTerminalRequest.env`, and
+        // vendor/agent-client-protocol-schema/rust/client.rs). It is NOT a
+        // `{ "K": "V" }` object map; parsing it as an object silently dropped
+        // every variable that real agents (claude-agent-acp, goose) send.
         let env = params
             .get("env")
-            .and_then(|e| e.as_object())
-            .map(|obj| {
-                obj.iter()
-                    .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+            .and_then(|e| e.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let name = item.get("name").and_then(|n| n.as_str())?;
+                        let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                        Some((name.to_string(), value.to_string()))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -487,6 +497,11 @@ mod tests {
     }
 
     /// Verifies terminal/create param extraction with all fields.
+    /// Verifies terminal/create param extraction using the ACP-schema `env`
+    /// wire form: an ARRAY of `{ name, value }` objects (`EnvVariable[]`), which
+    /// is what claude-agent-acp and goose actually send. See acp-specs
+    /// schema.json `EnvVariable` / `CreateTerminalRequest.env` and
+    /// vendor/agent-client-protocol-schema/rust/client.rs.
     #[test]
     fn test_extract_terminal_create_params() {
         let message = json!({
@@ -496,6 +511,37 @@ mod tests {
                 "command": "ls",
                 "args": ["-la", "/tmp"],
                 "cwd": "/home/user",
+                "env": [
+                    { "name": "PATH", "value": "/usr/bin" },
+                    { "name": "HOME", "value": "/home/user" }
+                ]
+            }
+        });
+
+        let params = MessageRewriter::extract_terminal_create_params(&message).unwrap();
+        assert_eq!(params.command, "ls");
+        assert_eq!(params.args, vec!["-la", "/tmp"]);
+        assert_eq!(params.cwd, Some(PathBuf::from("/home/user")));
+        // The array form must be parsed into ordered (name, value) pairs.
+        assert_eq!(
+            params.env,
+            vec![
+                ("PATH".to_string(), "/usr/bin".to_string()),
+                ("HOME".to_string(), "/home/user".to_string()),
+            ]
+        );
+    }
+
+    /// Regression guard: the legacy `{ "K": "V" }` OBJECT form for `env` is NOT
+    /// the ACP schema and must NOT silently "work". After the fix it parses to
+    /// an empty env (rather than swallowing the wrong shape as valid vars).
+    #[test]
+    fn test_extract_terminal_create_params_object_env_is_not_schema() {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": "terminal/create",
+            "params": {
+                "command": "ls",
                 "env": {
                     "PATH": "/usr/bin",
                     "HOME": "/home/user"
@@ -504,10 +550,10 @@ mod tests {
         });
 
         let params = MessageRewriter::extract_terminal_create_params(&message).unwrap();
-        assert_eq!(params.command, "ls");
-        assert_eq!(params.args, vec!["-la", "/tmp"]);
-        assert_eq!(params.cwd, Some(PathBuf::from("/home/user")));
-        assert_eq!(params.env.len(), 2);
+        assert!(
+            params.env.is_empty(),
+            "the non-schema object env form must not parse as populated vars"
+        );
     }
 
     /// Verifies terminal/create param extraction with minimal fields.
