@@ -194,7 +194,19 @@ impl DisplaySession {
         {
             let mut flags = Vec::new();
             if self.is_nested() || !has_usable_gpu() {
-                flags.push("--disable-gpu".to_string());
+                // Use SwiftShader software GL rather than `--disable-gpu`. Fully
+                // disabling the GPU makes `canvas.getContext('webgl')` return null —
+                // a real desktop Chrome always has WebGL, so an absent context is a
+                // strong automation/headless tell that sites (notably Google's OAuth
+                // "secure browsers" check) reject. SwiftShader provides a *working*
+                // WebGL context purely in software, so it neither needs a real GPU
+                // nor hangs on hardware-GPU probing (the reason `--disable-gpu` was
+                // used); the adapter then spoofs the renderer string to a plausible
+                // hardware GPU (see STEALTH_INIT_SCRIPT). `--no-zygote` remains the
+                // critical headless-startup flag.
+                flags.push("--use-gl=angle".to_string());
+                flags.push("--use-angle=swiftshader".to_string());
+                flags.push("--enable-unsafe-swiftshader".to_string());
                 flags.push("--disable-dev-shm-usage".to_string());
                 flags.push("--no-zygote".to_string());
                 flags.push("--no-sandbox".to_string());

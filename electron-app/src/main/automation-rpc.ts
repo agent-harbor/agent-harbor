@@ -143,6 +143,83 @@ const DEFAULT_BROWSER_VIEWPORT_HEIGHT = 900;
 const MAX_BROWSER_VIEWPORT_DIMENSION = 8192;
 
 /**
+ * Stealth / "look like an ordinary browser" init script, applied before any page
+ * script runs (Playwright `addInitScript`). The automation browser is a real
+ * Chromium, but a few residual tells make sites (notably Google's OAuth
+ * "secure browsers" check, and chatgpt.com's edge) treat it as automation:
+ *
+ * - `navigator.webdriver === true` — set because the window is driven over CDP.
+ * - **Broken/absent WebGL** — on headless/no-GPU hosts the browser previously ran
+ *   with `--disable-gpu`, so `canvas.getContext('webgl')` returned `null`; a real
+ *   desktop Chrome always has WebGL. The browser now runs software WebGL
+ *   (SwiftShader), whose `UNMASKED_RENDERER` string ("SwiftShader"/"llvmpipe") is
+ *   itself a software-rendering tell, so we present a plausible hardware GPU.
+ * - Missing `window.chrome.runtime`, a duplicated `navigator.languages` entry, and
+ *   backgrounded Page Visibility (the window is offscreen) are lesser tells.
+ *
+ * Kept as a single self-contained function so it serializes cleanly for
+ * `addInitScript` (no external references).
+ */
+const STEALTH_INIT_SCRIPT = () => {
+  try {
+    Object.defineProperty(navigator, 'webdriver', { configurable: true, get: () => false });
+  } catch {
+    /* ignore */
+  }
+  // A plausible desktop GPU so WebGL fingerprinting doesn't see SwiftShader/llvmpipe.
+  try {
+    const VENDOR = 0x9245; // UNMASKED_VENDOR_WEBGL
+    const RENDERER = 0x9246; // UNMASKED_RENDERER_WEBGL
+    const spoofVendor = 'Google Inc. (Intel)';
+    const spoofRenderer =
+      'ANGLE (Intel, Mesa Intel(R) UHD Graphics (CML GT2), OpenGL 4.6 (Core Profile))';
+    const patch = (proto: { prototype: { getParameter: (p: number) => unknown } } | undefined) => {
+      if (!proto || !proto.prototype || !proto.prototype.getParameter) return;
+      const orig = proto.prototype.getParameter;
+      proto.prototype.getParameter = function (param: number) {
+        if (param === VENDOR) return spoofVendor;
+        if (param === RENDERER) return spoofRenderer;
+        return orig.call(this, param);
+      };
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    patch((globalThis as any).WebGLRenderingContext);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    patch((globalThis as any).WebGL2RenderingContext);
+  } catch {
+    /* ignore */
+  }
+  // Real Chrome exposes window.chrome.runtime; automation builds often lack it.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const w = window as any;
+    w.chrome = w.chrome || {};
+    if (!w.chrome.runtime) w.chrome.runtime = {};
+  } catch {
+    /* ignore */
+  }
+  // De-duplicate navigator.languages (["en-US","en","en"] → ["en-US","en"]).
+  try {
+    Object.defineProperty(navigator, 'languages', {
+      configurable: true,
+      get: () => ['en-US', 'en'],
+    });
+  } catch {
+    /* ignore */
+  }
+  // Page Visibility spoofed visible — the window is offscreen/hidden and some sites
+  // pause work for backgrounded tabs.
+  try {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (document as any).hasFocus = () => true;
+  } catch {
+    /* page may restrict redefinition */
+  }
+};
+
+/**
  * Request parameters for starting a new automation session.
  */
 export interface StartSessionRequest {
@@ -801,6 +878,11 @@ export class AutomationRpcServer {
 
     try {
       const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      // Present as an ordinary browser BEFORE the login page's anti-automation
+      // checks run (Google's OAuth "secure browsers" check especially), then reload
+      // so the initial navigation is re-fetched with the stealth script in place.
+      await page.addInitScript(STEALTH_INIT_SCRIPT);
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => undefined);
       await page
         .waitForLoadState('domcontentloaded', { timeout: timeoutMs })
         .catch(() => undefined);
@@ -1929,31 +2011,11 @@ export class AutomationRpcServer {
       } catch {
         /* best effort */
       }
-      // Stealth + visibility init script, applied before any page script runs.
-      // - `navigator.webdriver === true` is the primary automation tell:
-      //   chatgpt.com's edge returns 403 to every /backend-api/* call when it is
-      //   set, so the UI renders but no conversation can start. Hide it.
-      // - Page Visibility is spoofed visible (the window is offscreen/hidden, and
-      //   ChatGPT pauses streaming for backgrounded tabs).
-      const stealthSpoof = () => {
-        try {
-          Object.defineProperty(navigator, 'webdriver', { configurable: true, get: () => false });
-        } catch {
-          /* ignore */
-        }
-        try {
-          Object.defineProperty(document, 'visibilityState', {
-            configurable: true,
-            get: () => 'visible',
-          });
-          Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (document as any).hasFocus = () => true;
-        } catch {
-          /* page may restrict redefinition */
-        }
-      };
-      await page.addInitScript(stealthSpoof);
+      // Stealth + visibility init script, applied before any page script runs
+      // (see STEALTH_INIT_SCRIPT). chatgpt.com's edge returns 403 to every
+      // /backend-api/* call when `navigator.webdriver` is set, so the UI renders but
+      // no conversation can start.
+      await page.addInitScript(STEALTH_INIT_SCRIPT);
       // The initial navigation already happened (with webdriver=true → 403s), so
       // reload once to re-fetch the app with the stealth script in place.
       await page
