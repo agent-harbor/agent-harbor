@@ -653,25 +653,27 @@
 
 ** M13: Cross-OS VM test matrix (Test B)
    :PROPERTIES:
-   :status: planned
+   :status: in-progress
    :END:
 
    The cross-OS guest-VM matrix (Test B) built on the existing VM infrastructure:
-   a real guest VM per OS as the SSH/WinRM server, fast-launched where possible.
+   a real guest VM per OS as the SSH/WinRM server. The LINUX guest cell is DONE
+   and decisive; macOS/Windows guest cells remain gated on those host types.
 
 *** Deliverables
-    - [ ] Linux guest cell (runnable now): launch a real Ubuntu guest via ~crates/ah-harness-vm~ (~VMInstance~, key auth @2224) -- or the faster ~ah-vm~ qcow2-backing-overlay / Incus snapshot->copy clone path -- and run a remote ~ah ssh~ in-place session (edit + command) against it, asserting parity with the local-sshd cell.
-    - [ ] Fast-launch: prefer a clone/snapshot path (qcow2 overlay or ~incus copy~ from a snapshot; ~-running~/managed-save where available) over cold boot; document boot vs clone timings.
+    - [X] Linux guest cell (DONE): ~crates/ah-harness-vm/tests/m13_ssh_inplace_real_guest.rs~ cold-boots a real Ubuntu guest via ~crates/ah-harness-vm~ (~VMInstance~, key auth), opens an ~ah ssh~ in-place ~RemoteSession~ against it, runs the canonical mock-agent scenario (edit + command), and PROBES THE GUEST via ~vm.exec("cat marker")~ asserting the marker + the daemon-injected ~AH_REMOTE_EXEC_NONCE~ landed on the guest real FS with no local leak. Triple-decisive (separate machine + nonce + no-leak). Verified end-to-end (37-53s).
+    - [X] Portable daemon (production gap FOUND + FIXED): the default ~ah-remote-session-daemon~ is dynamically linked against the Nix store's ld-linux, so ~ah ssh~ to ANY non-Nix remote fails to exec the uploaded daemon. Added ~nix/packages.nix~ ~ah-remote-session-daemon-musl~ (fully static x86_64-unknown-linux-musl); M13 uploads it and it execs on stock Ubuntu. FOLLOW-UP: wire the static daemon into ~RemoteSession~ provisioning (bundle/Download) so production ~ah ssh~ to non-Nix remotes works by default.
+    - [X] Fast-launch investigated: NO ready-made running-VM snapshot / fast-resume path exists in ~ah-harness-vm~ or ~ah-vm~ (both cold-boot via cloud-init; ~ah-vm~ qcow2 "snapshots" are offline ~qemu-img~, not live ~savevm~/~-incoming~). M13 uses cold-boot (~image build ~165s cold / <5s cached; boot+SSH ~60-120s).
     - [ ] macOS guest cell (gated): via ~ah ssh~ against a ~DarwinVMInstance~ (needs a prebuilt ~DARWIN_VM_DIR~ image / Apple-Silicon for Tart) -- gated on image availability.
     - [ ] Windows guest cell (gated): via ~ah winrm~ (M6) against a ~WindowsVMInstance~ -- gated on M6 + a prebuilt ~WINDOWS_VM_DIR~ image.
-    - [ ] New suite ~tests/e2e-tests/remote-ssh-vm-e2e/~ gated like other VM suites (env/label, ~just~ target), runs the available guests.
 
 *** Verification
-    - test_name: remote_ssh_vm_linux_guest_inplace_session
-      description: A real Ubuntu guest VM is launched and an ah ssh in-place session edits a file + runs a command on it; the edit persists on the guest real FS
-      status: pending
+    - test_name: m13_ssh_inplace_agent_command_lands_on_real_guest_fs
+      description: A real Ubuntu guest VM is cold-booted and an ah ssh in-place session runs a command that writes a marker; an independent vm.exec probe on the GUEST confirms the marker + daemon nonce landed on the guest real FS with no local leak
+      status: passed
+      file: crates/ah-harness-vm/tests/m13_ssh_inplace_real_guest.rs
     - test_name: remote_ssh_vm_matrix_available_guests
-      description: The VM matrix runs an ah ssh in-place session against each AVAILABLE guest OS and passes the parity assertions; unavailable guests skip with a clear reason
+      description: The VM matrix runs an ah ssh in-place session against each AVAILABLE guest OS (macOS/Windows) and passes the parity assertions; unavailable guests skip with a clear reason
       status: pending
 
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)
