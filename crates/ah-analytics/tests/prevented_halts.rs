@@ -257,3 +257,90 @@ fn e2e_prevented_halts_counted_per_source() {
     // Five sources, one episode each, deduped: exactly five prevented halts.
     assert_eq!(total_prevented_halts(&store, session_id), 5);
 }
+
+// ===========================================================================
+// test_manager_continuation_counted_once  (Manager-Decision-Making M4)
+// ===========================================================================
+
+/// The prevented-halts processor counts ONE prevented halt per Manager-driven
+/// continuation — whether the Manager answered a blocked question OR steered a
+/// session at turn-end — from `SessionResumed{deliverer=Manager}`, deduped by
+/// `(session_id, resume_seq)` where `resume_seq` is the per-session ordinal of
+/// the Manager resume in the recorded event stream.
+///
+/// The event stream mirrors exactly what the MDM-M1/M4 delivery path emits
+/// (proved by the `ah-manager-agent` delivery unit tests): a
+/// `SessionAwaitingInput` (the session parks / ends its turn awaiting
+/// direction) followed by a Manager `SessionResumed` when the Manager resolves
+/// it. Two distinct continuations ⇒ two counts; a redundant re-record of one of
+/// them folds back to the same `resume_seq` bucket and does not double-count.
+#[test]
+fn test_manager_continuation_counted_once() {
+    let processor = prevented_halts_processor();
+    let ctx = SessionContext::new("sess-mgr-cont");
+    let mut store = AnalyticsStore::new();
+
+    // Continuation #1: an answer to a blocked question (resume_seq 0).
+    // Continuation #2: a turn-end steer of the now-live session (resume_seq 1).
+    let events = vec![
+        SessionEvent::session_started(1),
+        SessionEvent::session_awaiting_input("fr-1", 10),
+        SessionEvent::session_resumed(SessionDeliverer::Manager, 12), // answer
+        SessionEvent::session_awaiting_input("turn-end", 20),
+        SessionEvent::session_resumed(SessionDeliverer::Manager, 22), // steer
+    ];
+    processor.process(&ctx, &events, &mut store);
+
+    // Two distinct Manager continuations ⇒ two prevented halts.
+    assert_eq!(count(&store, "sess-mgr-cont", kind::MANAGER_RESUME), 2);
+    assert_eq!(total_prevented_halts(&store, "sess-mgr-cont"), 2);
+
+    // Re-processing the SAME stream on the same derivation must NOT double count
+    // — each `(session_id, resume_seq)` episode is counted exactly once.
+    processor.process(&ctx, &events, &mut store);
+    assert_eq!(
+        count(&store, "sess-mgr-cont", kind::MANAGER_RESUME),
+        2,
+        "replaying the same Manager continuations must not re-count them"
+    );
+    assert_eq!(total_prevented_halts(&store, "sess-mgr-cont"), 2);
+}
+
+// ===========================================================================
+// test_turn_end_steer_counted_as_prevented_halt  (Manager-Decision-Making M4)
+// ===========================================================================
+
+/// A turn-end "please continue"/steer that keeps an otherwise-awaiting-user
+/// session going is counted as a prevented halt (the Manager `SessionResumed`
+/// emitted on the live push path — the M4 crux). An automatic loop-driver
+/// continuation that needed no user action is NOT counted as a Manager
+/// continuation: it is a `System` deliverer (folded into `dispatcher_restart`
+/// when applicable, not `manager_resume`).
+#[test]
+fn test_turn_end_steer_counted_as_prevented_halt() {
+    let processor = prevented_halts_processor();
+    let ctx = SessionContext::new("sess-steer");
+    let mut store = AnalyticsStore::new();
+
+    let events = vec![
+        SessionEvent::session_started(1),
+        // The implementer ended its turn awaiting direction while its process is
+        // still live. The MDM-M4 delivery path marks the session awaiting and
+        // emits SessionResumed{Manager} on the live push when the Manager steers.
+        SessionEvent::session_awaiting_input("turn-end", 10),
+        SessionEvent::session_resumed(SessionDeliverer::Manager, 12),
+        // A separate, automatic loop-driver continuation that needed no user
+        // action: a System deliverer. This must NOT count as a Manager-driven
+        // prevented halt (it is the dispatcher_restart row when applicable).
+        SessionEvent::session_awaiting_input("loop", 20),
+        SessionEvent::session_resumed(SessionDeliverer::System, 22),
+    ];
+    processor.process(&ctx, &events, &mut store);
+
+    // The Manager turn-end steer counted exactly once …
+    assert_eq!(count(&store, "sess-steer", kind::MANAGER_RESUME), 1);
+    // … and the automatic System continuation did NOT count (no manager_resume,
+    // no dispatcher_restart event was produced for it here).
+    assert_eq!(count(&store, "sess-steer", kind::DISPATCHER_RESTART), 0);
+    assert_eq!(total_prevented_halts(&store, "sess-steer"), 1);
+}

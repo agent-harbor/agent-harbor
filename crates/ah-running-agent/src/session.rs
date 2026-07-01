@@ -178,6 +178,15 @@ pub struct Session {
     /// Optional resume recipe. When attached, delivering to a `Dormant` session
     /// materializes a fresh live handle (which drains the inbox) and adopts it.
     resumer: Option<Arc<dyn SessionResumer>>,
+    /// `true` while the session is **awaiting user action to continue** — either
+    /// it parked on a feedback request ([`Session::await_input`], which also goes
+    /// `Dormant`) or it ended its turn with a report while its process is still
+    /// alive ([`Session::set_awaiting_input`]). A delivery that resolves this
+    /// wait is a *continuation* the Prevented-Halts metric counts, so
+    /// [`Session::deliver`] emits `SessionResumed{deliverer}` even on the live
+    /// push path when this flag is set. Cleared by every resume/deliver that
+    /// resolves it.
+    awaiting_input: bool,
 }
 
 impl Session {
@@ -192,6 +201,7 @@ impl Session {
             lifecycle: None,
             inbox: None,
             resumer: None,
+            awaiting_input: false,
         }
     }
 
@@ -204,6 +214,7 @@ impl Session {
             lifecycle: None,
             inbox: None,
             resumer: None,
+            awaiting_input: false,
         }
     }
 
@@ -296,6 +307,25 @@ impl Session {
         self.resumer = Some(resumer);
     }
 
+    /// Mark whether the session is **awaiting user action to continue**.
+    ///
+    /// [`Session::await_input`] already sets this when a session parks on a
+    /// feedback request (and goes `Dormant`). This explicit setter is for the
+    /// other awaiting form the Prevented-Halts metric counts: an implementer
+    /// that **ended its turn** with a report while its process is still *live*
+    /// (a turn-end steer target). The delivery wiring sets it from the
+    /// originating decision point so a live-but-awaiting continuation still emits
+    /// `SessionResumed{deliverer}` — see [`Session::deliver`].
+    pub fn set_awaiting_input(&mut self, awaiting: bool) {
+        self.awaiting_input = awaiting;
+    }
+
+    /// `true` while the session is awaiting user action to continue (parked on a
+    /// feedback request or having ended its turn awaiting direction).
+    pub fn is_awaiting_input(&self) -> bool {
+        self.awaiting_input
+    }
+
     /// `true` if a durable inbox is attached.
     pub fn has_inbox(&self) -> bool {
         self.inbox.is_some()
@@ -346,6 +376,7 @@ impl Session {
     /// agrees with the in-memory liveness while the session is parked.
     pub fn await_input(&mut self, request: impl Into<String>) {
         self.mark_dormant();
+        self.awaiting_input = true;
         self.persist_status(SessionStatus::Paused);
         self.emit(SessionEvent::session_awaiting_input(request, now_millis()));
     }
@@ -361,6 +392,7 @@ impl Session {
     /// continuations (`deliverer = Manager`).
     pub fn resume(&mut self, deliverer: SessionDeliverer) {
         self.mark_resuming();
+        self.awaiting_input = false;
         self.persist_status(SessionStatus::Resuming);
         self.emit(SessionEvent::session_resumed(deliverer, now_millis()));
     }
@@ -391,7 +423,13 @@ impl Session {
     /// - **`Live`** — pushed to the running agent via
     ///   [`RunningAgent::send_input`](crate::RunningAgent::send_input)
     ///   (`AgentInput::Prompt`), *and* the message stays persisted in the inbox
-    ///   so it is not lost if the process dies before consuming it.
+    ///   so it is not lost if the process dies before consuming it. If the live
+    ///   session was **awaiting user action to continue** (parked on a feedback
+    ///   request or having ended its turn awaiting direction — see
+    ///   [`Session::set_awaiting_input`]), a `SessionResumed{deliverer}` event is
+    ///   emitted *before* the push so a continuation that keeps an
+    ///   otherwise-halted live session going is still counted by the
+    ///   Prevented-Halts metric.
     /// - **`Dormant`** — the inbox now holds the message; the session
     ///   transitions to `Resuming` (emitting [`SessionEvent::SessionResumed`]
     ///   with `deliverer`), the attached [`SessionResumer`] materializes a fresh
@@ -418,6 +456,19 @@ impl Session {
 
         match self.liveness().await {
             SessionLiveness::Live => {
+                // A live session that ended its turn awaiting direction (a
+                // turn-end steer target) or that parked-then-was-kept-live is
+                // *awaiting user action to continue*. Delivering into it is a
+                // continuation the Prevented-Halts metric counts, so emit
+                // `SessionResumed{deliverer}` even though the process never went
+                // Dormant — this is the M4 crux: a Manager steer of a
+                // live-awaiting session must still be counted. A routine message
+                // to a live session that was NOT awaiting (mid-turn) emits
+                // nothing, so it is correctly not counted.
+                if self.awaiting_input {
+                    self.emit(SessionEvent::session_resumed(deliverer, now_millis()));
+                    self.awaiting_input = false;
+                }
                 let agent = self.agent.as_ref().expect("Live implies a backing handle");
                 agent.send_input(AgentInput::Prompt(message.to_string())).await?;
                 Ok(SessionDeliveryOutcome::PushedToLive)

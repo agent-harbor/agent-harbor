@@ -120,23 +120,23 @@
 
 ** M4: Manager Continuation Counted as a Prevented Halt
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :external_prereqs: Session-Analytics.milestones.org#M1
    :END:
 
 *** Deliverables
-    - [ ] Every Manager continuation that keeps a session progressing when it would otherwise require user action — answering a blocked question OR a turn-end "continue"/steer — is counted as a prevented halt via the existing =SessionResumed= event with deliverer = Manager (no separate event), per [[file:Prevented-Halts-Metric.md][Prevented Halts Metric]]
-    - [ ] Manager continuation keeps the session non-idle and does not accrue idle time in the analytics Session Activity Model (via the deliverer field); only an automatic loop-driver continuation (no user action needed) is excluded — that is =dispatcher_restart=, not Manager-driven
+    - [X] Every Manager continuation that keeps a session progressing when it would otherwise require user action — answering a blocked question OR a turn-end "continue"/steer — is counted as a prevented halt via the existing =SessionResumed= event with deliverer = Manager (no separate event), per [[file:Prevented-Halts-Metric.md][Prevented Halts Metric]]. The crux was the *live-awaiting* case: a session that ended its turn awaiting direction but whose process is still alive was previously steered via a =PushedToLive= that emitted **no** =SessionResumed=, so it was not counted. =Session::deliver= now tracks an awaiting-input flag (=Session::set_awaiting_input=, also set by =Session::await_input=) and emits =SessionResumed{deliverer}= on the live-push path when the session was awaiting; =ManagerDelivery::carry_out= marks the session awaiting for BOTH decision points (parked question and turn-end report) before delivering, so both forms of Manager continuation emit the event on both the dormant-resume and the live-push path. The SA-M1 dedup =(session_id, resume_seq)= counts each continuation once — =resume_seq= is the resume event's timestamp (a stable per-continuation identity: distinct per continuation, identical across a redundant re-record, stable under replay)
+    - [X] Manager continuation keeps the session non-idle and does not accrue idle time in the analytics Session Activity Model (via the deliverer field); only an automatic loop-driver continuation (no user action needed) is excluded — that is =dispatcher_restart=, not Manager-driven. Verified in =ah-analytics::activity=: a =SessionResumed{deliverer=Manager}= (with or without a preceding =SessionAwaitingInput=) folds the span into non-idle and never opens an idle interval or closes the turn, so the turn-end-steer case is treated identically to a Manager-answered question
 
 *** Verification
     - test_name: test_manager_continuation_counted_once
       description: The prevented-halts processor counts one prevented halt per Manager-driven continuation (answer or turn-end steer) from SessionResumed(deliverer=Manager), deduped by (session_id, resume_seq)
-      status: pending
+      status: passing
 
     - test_name: test_turn_end_steer_counted_as_prevented_halt
       description: A turn-end "please continue"/steer that keeps an otherwise-awaiting-user session going is counted as a prevented halt; an automatic loop continuation is not
-      status: pending
+      status: passing
 
 ** M5: Channel Prompt Wiring & Personal-Assistant Role (code + tests)
    :PROPERTIES:

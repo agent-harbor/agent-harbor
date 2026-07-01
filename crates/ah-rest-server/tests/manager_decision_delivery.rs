@@ -325,6 +325,30 @@ async fn test_manager_continue_pushed_to_live_session() {
     assert_eq!(injected[0].0, session_id);
     assert_eq!(injected[0].1, "please continue");
 
+    // MDM M4: a turn-end steer of a session that had ended its turn awaiting
+    // direction is a prevented halt even though the process was still live and
+    // the delivery pushed (did not resume a dormant process). The live push must
+    // still record a `SessionResumed{deliverer=Manager}` so the Prevented-Halts
+    // metric counts the continuation.
+    assert!(
+        delivered.counted_as_prevented_halt(),
+        "a live turn-end steer is counted as a prevented halt"
+    );
+    let events = store.get_session_events(&session_id).await.unwrap();
+    let manager_resumes = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                SessionEvent::SessionResumed(r) if r.deliverer == SessionDeliverer::Manager
+            )
+        })
+        .count();
+    assert_eq!(
+        manager_resumes, 1,
+        "the live-awaiting turn-end steer recorded exactly one Manager SessionResumed"
+    );
+
     // No pending feedback existed, so none was mutated.
     let tenant = TenantContext::default();
     let fstore = FeedbackRequestStore::new(db.pool(), &tenant);

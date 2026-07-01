@@ -22,8 +22,22 @@
 //! `deliverer = Manager` and the Session decides whether to push to the live
 //! process or resume the dormant one. Because the same seam is used for both the
 //! answer-a-blocking-question form and the turn-end continue/steer form, both
-//! forms emit `SessionResumed{deliverer=Manager}` when they resume a dormant
-//! session — exactly the two forms the metric counts.
+//! forms emit `SessionResumed{deliverer=Manager}` — exactly the two forms the
+//! metric counts.
+//!
+//! # Counting a live-awaiting continuation (M4)
+//!
+//! A session that ended its turn awaiting direction may still have a *live*
+//! process (it never went `Dormant`). A Manager continuation of such a session
+//! is a push, not a resume — yet it is exactly as much a prevented halt as
+//! resuming a dormant one (the session would otherwise sit awaiting user
+//! action). [`ManagerDelivery::carry_out`] therefore marks the session awaiting
+//! ([`Session::set_awaiting_input`]) before delivering, which makes
+//! `Session::deliver` emit `SessionResumed{deliverer=Manager}` on the live-push
+//! path too. The Prevented-Halts derivation (SA-M1) then counts it, deduped by
+//! `(session_id, resume_seq)` where `resume_seq` is the per-session ordinal of
+//! the Manager resume in the recorded event stream — so each distinct
+//! continuation counts exactly once.
 //!
 //! # Answer-a-question vs. turn-end-continue stay distinct
 //!
@@ -144,17 +158,37 @@ pub struct DeliveredDecision {
     /// the [`DecisionKind::Answer`] path.
     pub answered_request_id: Option<String>,
     /// What [`Session::deliver`] did (pushed to a live session vs. resumed a
-    /// dormant one). A `ResumedAndConsumed` value is exactly the case the
-    /// Prevented-Halts metric counts (it corresponds to an emitted
-    /// `SessionResumed{deliverer=Manager}`).
+    /// dormant one). Because [`ManagerDelivery::carry_out`] marks the session
+    /// awaiting before delivering, BOTH a `ResumedAndConsumed` (dormant resume)
+    /// and a `PushedToLive` (live-awaiting steer) correspond to an emitted
+    /// `SessionResumed{deliverer=Manager}` the Prevented-Halts metric counts.
     pub outcome: SessionDeliveryOutcome,
 }
 
 impl DeliveredDecision {
     /// `true` if delivery resumed a dormant session (and therefore emitted a
     /// `SessionResumed{deliverer=Manager}` event the metric counts).
+    ///
+    /// Note this is NOT the only counted case: a live session that had ended its
+    /// turn awaiting direction is steered via a `PushedToLive` outcome that also
+    /// emits `SessionResumed{deliverer=Manager}` (see [`DeliveredDecision::counted_as_prevented_halt`]).
     pub fn resumed_dormant(&self) -> bool {
         matches!(self.outcome, SessionDeliveryOutcome::ResumedAndConsumed)
+    }
+
+    /// `true` if this Manager continuation emitted a
+    /// `SessionResumed{deliverer=Manager}` the Prevented-Halts metric counts.
+    ///
+    /// Every Manager continuation of a session that was awaiting user action —
+    /// whether the process was dormant (`ResumedAndConsumed`) or still live
+    /// (`PushedToLive`, the turn-end-steer case) — is counted. A message
+    /// `Queued` for an in-flight resume defers to that resume's own event, so it
+    /// is not double-counted here.
+    pub fn counted_as_prevented_halt(&self) -> bool {
+        matches!(
+            self.outcome,
+            SessionDeliveryOutcome::ResumedAndConsumed | SessionDeliveryOutcome::PushedToLive
+        )
     }
 }
 
@@ -189,6 +223,16 @@ impl ManagerDelivery {
             ConsentDecision::Act(action) => action,
             ConsentDecision::DeferToHuman(_) => return Err(DeliveryError::DeferredToHuman),
         };
+
+        // Both decision points are *awaiting user action to continue*: a parked
+        // question and a turn-end report each leave the session sitting until the
+        // user acts, which is a halt (`specs/Public/Prevented-Halts-Metric.md`).
+        // Marking the session awaiting makes `Session::deliver` emit
+        // `SessionResumed{deliverer=Manager}` on BOTH the dormant-resume path and
+        // the live-push path (the M4 crux: a turn-end steer of a still-live
+        // session must be counted). A resume/push that resolves the wait clears
+        // the flag inside `Session::deliver`, so the continuation counts once.
+        session.set_awaiting_input(true);
 
         // The parked-vs-turn-end distinction is driven by *what woke the
         // Manager*, not by the action kind — so a continuation is never
@@ -480,6 +524,76 @@ mod tests {
             e,
             SessionEvent::SessionResumed(r) if r.deliverer == SessionDeliverer::Manager
         )));
+    }
+
+    /// M4 crux: a turn-end "please continue"/steer of a session whose process is
+    /// still **live** (it ended its turn awaiting direction but never went
+    /// Dormant) must ALSO emit `SessionResumed{deliverer=Manager}` — on the live
+    /// push path — so the continuation is counted as a prevented halt. Before
+    /// M4 the live push emitted nothing and the steer was not counted.
+    #[tokio::test]
+    async fn turn_end_steer_of_live_session_emits_session_resumed_manager() {
+        let feedback = Arc::new(RecordingFeedback::default());
+        let delivery = ManagerDelivery::new(feedback.clone());
+        let sink = Arc::new(RecordingSink::default());
+        // A LIVE session (process still alive) that ended its turn awaiting
+        // direction — the steer target of interest.
+        let mut session = live_session("s-live-steer", sink.clone());
+
+        let dp = DecisionPoint::turn_end("Implemented parser; what next?", vec![]);
+        let outcome = act_outcome(continue_action("please continue with tests"), &dp);
+
+        let delivered = delivery.carry_out(&mut session, &dp, &outcome).await.expect("deliver");
+
+        // Pushed to the live process (not a dormant resume) …
+        assert_eq!(delivered.kind, DecisionKind::Continue);
+        assert_eq!(delivered.outcome, SessionDeliveryOutcome::PushedToLive);
+        assert!(!delivered.resumed_dormant());
+        // … yet it is counted as a prevented halt.
+        assert!(delivered.counted_as_prevented_halt());
+        // Turn-end continuation is NOT a feedback answer.
+        assert!(feedback.calls.lock().unwrap().is_empty());
+
+        // The push emitted a SessionResumed with deliverer = Manager — the event
+        // the Prevented-Halts metric counts.
+        let events = sink.events.lock().unwrap();
+        let manager_resumes = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    SessionEvent::SessionResumed(r) if r.deliverer == SessionDeliverer::Manager
+                )
+            })
+            .count();
+        assert_eq!(
+            manager_resumes, 1,
+            "a live-awaiting turn-end steer emits exactly one Manager SessionResumed"
+        );
+    }
+
+    /// A routine Manager message to a live session that was NOT awaiting user
+    /// action (mid-turn, no parked question, no turn-end) is a plain push and
+    /// emits NO `SessionResumed` — it is correctly not counted as a prevented
+    /// halt. (The delivery path always marks awaiting from a decision point, so
+    /// this exercises `Session::deliver` directly.)
+    #[tokio::test]
+    async fn live_delivery_not_awaiting_emits_no_session_resumed() {
+        let sink = Arc::new(RecordingSink::default());
+        let mut session = live_session("s-mid-turn", sink.clone());
+        assert!(!session.is_awaiting_input());
+
+        let outcome = session
+            .deliver("mid-turn nudge", SessionDeliverer::Manager)
+            .await
+            .expect("deliver");
+        assert_eq!(outcome, SessionDeliveryOutcome::PushedToLive);
+
+        let events = sink.events.lock().unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(e, SessionEvent::SessionResumed(_))),
+            "a non-awaiting live push must not emit SessionResumed"
+        );
     }
 
     #[tokio::test]

@@ -143,24 +143,27 @@ impl Derivation for PreventedHaltsDerivation {
                 self.count_episode(ctx, kind::ANTI_HALTING, &key, store);
             }
             // Session continued by the Manager — the existing lifecycle event
-            // with `deliverer = Manager`. A non-Manager deliverer (human/system)
-            // is NOT a prevented halt: a human-answered question is a real halt
-            // that required user action, and a system/loop-driver continuation is
-            // the `dispatcher_restart` row when applicable. Dedup
-            // `(session_id, resume_seq)`: each Manager resume is a distinct
-            // continuation, so the natural episode identity is a monotonically
-            // increasing sequence number derived from the count of Manager
-            // resumes already seen for the session.
+            // with `deliverer = Manager`. This covers BOTH forms the metric
+            // counts (`specs/Public/Prevented-Halts-Metric.md`): answering a
+            // blocked question AND a turn-end continue/steer of a session that
+            // ended its turn awaiting direction (MDM M4). The turn-end steer is
+            // recorded as a `SessionResumed{deliverer=Manager}` even when the
+            // process was still live (MDM M4 emits it on the live push path), so
+            // it flows through here identically to a dormant-resume answer.
+            //
+            // A non-Manager deliverer (human/system) is NOT a prevented halt: a
+            // human-answered question is a real halt that required user action,
+            // and a system/loop-driver continuation is the `dispatcher_restart`
+            // row when applicable.
+            //
+            // Dedup `(session_id, resume_seq)`: `resume_seq` is the resume
+            // event's own timestamp — a per-episode identity that is *stable*
+            // (a redundant re-record of the same continuation carries the same
+            // timestamp and folds to one count) yet *distinct* per continuation
+            // (each Manager continuation is emitted at a distinct instant). This
+            // is stable under replay, unlike a running count of prior resumes.
             SessionEvent::SessionResumed(e) if e.deliverer == SessionDeliverer::Manager => {
-                let resume_seq = {
-                    let seen = match self.seen.lock() {
-                        Ok(guard) => guard,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    let prefix = format!("{}\u{1f}{}\u{1f}", kind::MANAGER_RESUME, ctx.session_id);
-                    seen.iter().filter(|k| k.starts_with(&prefix)).count()
-                };
-                self.count_episode(ctx, kind::MANAGER_RESUME, &resume_seq.to_string(), store);
+                self.count_episode(ctx, kind::MANAGER_RESUME, &e.timestamp.to_string(), store);
             }
             _ => {}
         }
