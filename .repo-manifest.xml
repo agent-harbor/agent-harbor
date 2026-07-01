@@ -35,7 +35,7 @@
 
   <project name="zed-industries/codex-acp"
            path="vendor/codex-acp"
-           revision="e77edf64a40dbff1544f94fa442ec30f708382db" />
+           revision="bb590500e8646f6daf879b8b3c6a659fbd29017d" />
 
   <!--
     Vendored TUI libraries (Blocksense forks)
