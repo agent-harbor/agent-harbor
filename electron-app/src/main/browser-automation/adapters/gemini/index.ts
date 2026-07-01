@@ -641,7 +641,8 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
         const builder = this.inputSelector() as SelectorBuilder;
         const input = await builder.waitOn(frame);
         await input.evaluate((el, payload) => {
-          const target = (el.closest('[data-node-type], form, main') as HTMLElement) || el;
+          const elem = el as Element;
+          const target = (elem.closest('[data-node-type], form, main') as HTMLElement) || elem;
           const dt = new DataTransfer();
           const file = new File([payload as string], 'review.md', { type: 'text/markdown' });
           dt.items.add(file);

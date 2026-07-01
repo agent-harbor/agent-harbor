@@ -189,6 +189,22 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
   async verifyLogin(frame: Frame): Promise<LoginStatus> {
+    // Check for logged-OUT indicators FIRST — a "Log in" / "Sign up" wall is a strong
+    // negative signal, and the anonymous chatgpt.com page also renders profile-ish
+    // controls (e.g. `[data-testid="accounts-profile-button"]`) that would otherwise
+    // false-positive the logged-in heuristics below.
+    for (const selector of chatGptAuthSelectors.loggedOut) {
+      try {
+        const element = await frame.$(selector);
+        if (element) {
+          return { status: 'not_authenticated' };
+        }
+      } catch {
+        // Selector might fail, continue checking
+        continue;
+      }
+    }
+
     // Check for logged-in indicators
     for (const selector of chatGptAuthSelectors.loggedIn) {
       try {
@@ -197,19 +213,6 @@ export class ChatGptAdapter extends ChatServiceAdapter {
           // Try to extract username from profile area
           const username = await this.extractUsername(frame);
           return { status: 'authenticated', username };
-        }
-      } catch {
-        // Selector might fail, continue checking
-        continue;
-      }
-    }
-
-    // Check for logged-out indicators
-    for (const selector of chatGptAuthSelectors.loggedOut) {
-      try {
-        const element = await frame.$(selector);
-        if (element) {
-          return { status: 'not_authenticated' };
         }
       } catch {
         // Selector might fail, continue checking
@@ -1072,10 +1075,27 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    *
    * ChatGPT persists the last-used mode across sessions, so a query that needs a
    * specific mode (e.g. `--deep-think` → Pro Extended) must set it every time or
-   * it silently inherits whatever was last active. The mode control lives on the
-   * composer as a `button[aria-haspopup="menu"]` whose text is the current mode;
-   * opening it reveals a `role="menu"` of `role="menuitemradio"` options, one per
-   * level, with `aria-checked="true"` on the active one.
+   * it silently inherits whatever was last active.
+   *
+   * ChatGPT A/B-tests its composer heavily, so this must tolerate multiple UI
+   * incarnations. Observed variants (add new ones here with the date first seen;
+   * when an old variant hasn't been seen for a long time it can be retired):
+   *
+   * - **Variant A — standalone intelligence-mode button.** Observed working through
+   *   2026-07-01. The mode control is a `button[aria-haspopup="menu"]` on the composer
+   *   whose text is the current mode (Instant/Medium/High/Extra High/Pro Extended);
+   *   opening it reveals a `role="menu"` of `role="menuitemradio"` options with
+   *   `aria-checked="true"` on the active one. This is the path implemented below.
+   * - **2026-07-02 note:** on this date the automation profile was served a page with
+   *   NO intelligence-mode button, only a `[data-testid="model-switcher-dropdown-button"]`
+   *   and "Log in"/"Sign up" links — this turned out to be the **logged-out anonymous
+   *   page**, not a new signed-in variant, so no variant-B selector was added. If a
+   *   genuinely new *signed-in* reasoning UI appears, add it as Variant B here with the
+   *   observation date; if Variant A is later confirmed gone for good, retire it.
+   *
+   * When no known variant's control is present, this first checks login state and
+   * raises a clear "not authenticated" error (a logged-out page is the most common
+   * cause) before falling back to a generic element-not-found.
    *
    * @param frame - the Playwright frame hosting the ChatGPT UI
    * @param level - the `ah ask` thinking level (`instant`|`think`|`xthink`|`deep-think`)
@@ -1112,6 +1132,19 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }
     const buttonEl = modeButton?.asElement();
     if (!buttonEl) {
+      // Before reporting a missing control, distinguish "logged out" from "UI changed":
+      // a logged-out chatgpt.com shows the anonymous composer (no intelligence-mode
+      // button, a "Log in" wall / model-switcher only), which otherwise surfaces as a
+      // confusing "mode button not found". Give an actionable error instead.
+      const login = await this.verifyLogin(frame).catch(() => ({ status: 'unknown' as const }));
+      if (login.status === 'not_authenticated') {
+        throw new ChatError(
+          'ServiceError',
+          'ChatGPT session is not authenticated (the page shows a login wall). ' +
+            'Re-login with: ah desktop login-session --profile <profile> --service chatgpt',
+          { level },
+        );
+      }
       throw ChatError.elementNotFound(
         'Composer intelligence-mode button',
         'button[aria-haspopup="menu"] with a mode label',
