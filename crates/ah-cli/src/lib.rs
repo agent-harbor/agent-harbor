@@ -61,6 +61,7 @@ pub mod session_file_cmd;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;
+pub mod spec_authoritative;
 pub mod ssh;
 pub mod starting_points;
 pub mod system;

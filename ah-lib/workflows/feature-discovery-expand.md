@@ -61,6 +61,17 @@ dependency links.
 
 After all changes, regenerate `{{OUTPUT_DIR}}/Feature-Index.org`.
 
+## Provenance
+
+Preserve each feature's `:origin:` marker. New features you discover are
+`:origin: agent` (revisable). Never change an existing `:origin: developer`
+feature to `agent`, and never promote a discovered feature to
+`:origin: developer` — the developer's authoritative set only grows by explicit
+developer confirmation. If you believe a discovered feature belongs in the
+authoritative set, mark it `:authoritative_proposal: true` (keeping
+`:origin: agent`). See
+[Spec-Writing.md](../../specs/Public/Spec-Writing.md) §Provenance.
+
 ## Guidelines
 
 - Do NOT duplicate existing features — check the catalog above first

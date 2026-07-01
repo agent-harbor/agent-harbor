@@ -34,9 +34,19 @@ Each file must contain:
 1. `#+TITLE:` — Feature name (max 50 characters)
 2. `* Feature` section with PROPERTIES drawer:
    - `:status: proposed`
+   - `:origin:` — **provenance**: `developer` if the developer explicitly
+     stated or mandated this feature in their description (a differentiator —
+     authoritative), or `agent` if you discovered/inferred it (table-stakes or
+     infrastructure — revisable). Default to `agent`. Only mark `developer`
+     when the feature clearly traces to the developer's own words. Never
+     silently elevate a discovered feature to `developer`.
    - `:priority:` — P1 (MVP must-have) through P5 (nice-to-have)
    - `:complexity:` — `trivial` | `low` | `medium` | `high` | `very_high`
    - `:depends_on:` — space-separated feature IDs from your own list
+   - `:authoritative_proposal: true` — OPTIONAL, only on an `:origin: agent`
+     feature you believe belongs in the developer's authoritative set. This
+     records a **proposal**; it is NOT authoritative until the developer
+     confirms it (do not set `:origin: developer` yourself).
 3. Short description (max 280 chars) — what this feature does and why
 4. `* Acceptance Criteria` — 5–10 testable checklist items (max 120 chars each)
 5. `* Technical Description` — detailed design, architecture, trade-offs.
@@ -50,6 +60,16 @@ Each file must contain:
 6. `* Notes` (optional, max 500 chars)
 
 After all features, generate `{{OUTPUT_DIR}}/Feature-Index.org`.
+
+The spec process also emits a Tier-1 `Authoritative-Requirements.md` at the
+project spec root, populated from the developer's description and the
+`:origin: developer` features (not from agent inference). Agent proposals are
+listed there separately, as unconfirmed. See
+[Spec-Writing.md](../../specs/Public/Spec-Writing.md) §Provenance.
+
+If your response is machine-parsed as JSON, each feature object should carry an
+`"origin": "developer" | "agent"` field and an optional
+`"authoritative_proposal": true` for agent proposals to the authoritative set.
 
 ## Research Strategy
 

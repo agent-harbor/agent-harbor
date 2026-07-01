@@ -176,6 +176,41 @@ impl SpecArgs {
             String::new()
         };
 
+        // Emit the Tier-1 Authoritative-Requirements.md at the project spec
+        // root, populated from the developer's description and (when a feature
+        // catalog is provided) the developer-origin features. Agent proposals
+        // are listed separately as unconfirmed. This is the file the Manager
+        // Agent reads (deliverables 1, 3, 4).
+        let (developer_features, proposals) = if let Some(ref features_dir) = self.from_features {
+            crate::spec_authoritative::read_catalog_provenance(features_dir).with_context(|| {
+                format!(
+                    "Failed to read feature provenance from {}",
+                    features_dir.display()
+                )
+            })?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        std::fs::create_dir_all(&project_dir).with_context(|| {
+            format!(
+                "Failed to create output directory: {}",
+                project_dir.display()
+            )
+        })?;
+        let ar_path = crate::spec_authoritative::write_authoritative_requirements(
+            &project_dir,
+            description,
+            &developer_features,
+            &proposals,
+        )
+        .with_context(|| "Failed to write Authoritative-Requirements.md")?;
+        eprintln!(
+            "Wrote {} ({} developer-authoritative feature(s), {} agent proposal(s))",
+            ar_path.display(),
+            developer_features.len(),
+            proposals.len()
+        );
+
         // Determine selection mode
         let mode = if self.only_agents {
             SelectionMode::OnlyAgents

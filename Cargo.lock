@@ -1084,6 +1084,7 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-macos-launcher",
+ "ah-manager-agent",
  "ah-mux",
  "ah-mux-core",
  "ah-passthrough-protocol",

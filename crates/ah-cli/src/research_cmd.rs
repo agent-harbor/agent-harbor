@@ -15,6 +15,7 @@ use crate::cloud_coding::ChatService;
 use crate::config::Config;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
+use crate::spec_authoritative::{AuthoritativeProposal, DeveloperFeatureRef, FeatureOrigin};
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::Args;
@@ -524,6 +525,29 @@ impl ResearchArgs {
                 .with_context(|| format!("Failed to write {}", index_path.display()))?;
         }
 
+        // Emit the Tier-1 Authoritative-Requirements.md at the spec root,
+        // populated from the developer's description and the developer-origin
+        // features — NOT from agent inference. Agent proposals are listed
+        // separately as unconfirmed (deliverables 1, 3, 4).
+        let spec_root = crate::spec_authoritative::spec_root_for_features_dir(&output_dir);
+        std::fs::create_dir_all(&spec_root)
+            .with_context(|| format!("Failed to create spec root: {}", spec_root.display()))?;
+        let developer_features = developer_feature_refs(&all_features);
+        let proposals = authoritative_proposals(&all_features);
+        let ar_path = crate::spec_authoritative::write_authoritative_requirements(
+            &spec_root,
+            description,
+            &developer_features,
+            &proposals,
+        )
+        .with_context(|| "Failed to write Authoritative-Requirements.md")?;
+        eprintln!(
+            "  Wrote {} ({} developer-authoritative feature(s), {} agent proposal(s))",
+            ar_path.display(),
+            developer_features.len(),
+            proposals.len()
+        );
+
         eprintln!(
             "\nFeature discovery complete: {} features in {}",
             all_features.len(),
@@ -638,18 +662,36 @@ fn extract_org_description(content: &str) -> Option<String> {
 
 /// A parsed feature extracted from AI response.
 #[derive(Debug, Clone)]
-struct Feature {
+pub struct Feature {
     name: String,
     description: String,
     priority: String,
     complexity: String,
     depends_on: Vec<String>,
     acceptance_criteria: Vec<String>,
+    /// Provenance: `developer` (authoritative, developer-stated) vs `agent`
+    /// (discovered/inferred, revisable). See `ah-lib/specs/Feature-Catalog.md`
+    /// `:origin:`.
+    origin: FeatureOrigin,
+    /// When `true`, the agents believe this (agent-origin) feature belongs in
+    /// the developer's authoritative set. It is recorded as a *proposal* and is
+    /// NOT elevated to `developer` origin until the developer confirms it.
+    authoritative_proposal: bool,
 }
 
 impl Feature {
+    /// The feature's provenance.
+    pub fn origin(&self) -> FeatureOrigin {
+        self.origin
+    }
+
+    /// Whether this is an unconfirmed agent proposal for the authoritative set.
+    pub fn is_authoritative_proposal(&self) -> bool {
+        self.authoritative_proposal
+    }
+
     /// Convert the feature name to a kebab-case filename.
-    fn filename(&self) -> String {
+    pub fn filename(&self) -> String {
         let kebab = self
             .name
             .to_lowercase()
@@ -675,13 +717,20 @@ impl Feature {
     }
 
     /// Convert the feature name to a kebab-case basename (no extension).
-    fn basename(&self) -> String {
+    pub fn basename(&self) -> String {
         let filename = self.filename();
         filename.strip_suffix(".org").unwrap_or(&filename).to_string()
     }
 
     /// Render this feature as an org-mode file.
-    fn to_org(&self) -> String {
+    ///
+    /// Emits the `:origin:` provenance property exactly as
+    /// `ah_manager_agent::decision::AuthoritativeRequirements::read` parses it
+    /// (`:origin: developer` / `:origin: agent`). Agent proposals for the
+    /// authoritative set keep `:origin: agent` and carry an explicit
+    /// `:authoritative_proposal: true` marker so they are never silently
+    /// elevated (deliverable 3).
+    pub fn to_org(&self) -> String {
         let depends_str = if self.depends_on.is_empty() {
             String::new()
         } else {
@@ -695,13 +744,20 @@ impl Feature {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let proposal_line = if self.authoritative_proposal {
+            "  :authoritative_proposal: true\n"
+        } else {
+            ""
+        };
+
         format!(
             r#"#+TITLE: {name}
 
 * Feature
   :PROPERTIES:
   :status: proposed
-  :priority: {priority}
+  :origin: {origin}
+{proposal_line}  :priority: {priority}
   :complexity: {complexity}
   :depends_on: {depends}
   :END:
@@ -713,6 +769,8 @@ impl Feature {
 {criteria}
 "#,
             name = self.name,
+            origin = self.origin.as_org_value(),
+            proposal_line = proposal_line,
             priority = self.priority,
             complexity = self.complexity,
             depends = depends_str,
@@ -720,6 +778,63 @@ impl Feature {
             criteria = criteria,
         )
     }
+
+    /// A developer-authoritative reference for the Authoritative-Requirements
+    /// document, or `None` if this feature is not developer-origin.
+    pub fn as_developer_ref(&self) -> Option<DeveloperFeatureRef> {
+        if self.origin == FeatureOrigin::Developer {
+            Some(DeveloperFeatureRef {
+                basename: self.basename(),
+                title: self.name.clone(),
+                description: self.description.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// An authoritative-set proposal for the Authoritative-Requirements
+    /// document, or `None` if this feature is not an (unconfirmed) proposal.
+    pub fn as_authoritative_proposal(&self) -> Option<AuthoritativeProposal> {
+        if self.authoritative_proposal && self.origin == FeatureOrigin::Agent {
+            Some(AuthoritativeProposal {
+                basename: self.basename(),
+                title: self.name.clone(),
+                description: self.description.clone(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Confirm agent-proposed authoritative additions, elevating the named features
+/// to `developer` origin.
+///
+/// Models the developer confirming an agent's proposal. Only features that are
+/// currently unconfirmed agent proposals AND whose basename appears in
+/// `confirmed_basenames` are elevated; nothing else is touched, so agent
+/// content is never silently promoted (deliverable 3).
+pub fn confirm_authoritative_proposals(features: &mut [Feature], confirmed_basenames: &[String]) {
+    for feature in features.iter_mut() {
+        if feature.authoritative_proposal
+            && feature.origin == FeatureOrigin::Agent
+            && confirmed_basenames.contains(&feature.basename())
+        {
+            feature.origin = FeatureOrigin::Developer;
+            feature.authoritative_proposal = false;
+        }
+    }
+}
+
+/// Collect the developer-authoritative feature references from a catalog.
+pub fn developer_feature_refs(features: &[Feature]) -> Vec<DeveloperFeatureRef> {
+    features.iter().filter_map(Feature::as_developer_ref).collect()
+}
+
+/// Collect the (unconfirmed) agent proposals for the authoritative set.
+pub fn authoritative_proposals(features: &[Feature]) -> Vec<AuthoritativeProposal> {
+    features.iter().filter_map(Feature::as_authoritative_proposal).collect()
 }
 
 /// Convert a feature name to kebab-case (for depends_on references).
@@ -749,7 +864,12 @@ fn to_kebab_case(name: &str) -> String {
 ///
 /// Tries to find a JSON array in the response. The AI may wrap it in markdown
 /// code fences, so we strip those first.
-fn parse_features(content: &str) -> Result<Vec<Feature>> {
+///
+/// Each feature object may carry an `origin` field (`developer` | `agent`) and
+/// an `authoritative_proposal` boolean. `origin` defaults to `agent`
+/// (revisable) when absent — provenance is only ever raised to `developer` by
+/// an explicit developer statement, never by default.
+pub fn parse_features(content: &str) -> Result<Vec<Feature>> {
     // Try to extract JSON from the response
     let json_str = extract_json_array(content)
         .ok_or_else(|| anyhow::anyhow!("Could not find a JSON array in the AI response"))?;
@@ -785,6 +905,21 @@ fn parse_features(content: &str) -> Result<Vec<Feature>> {
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
 
+        // Provenance: default to `agent` (revisable) unless the developer
+        // explicitly stated this feature. Never silently authoritative.
+        let origin = value
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .map(FeatureOrigin::parse)
+            .unwrap_or_default();
+
+        let authoritative_proposal =
+            value.get("authoritative_proposal").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        // A developer-origin feature is authoritative outright, so a proposal
+        // marker on it is meaningless — an agent may only *propose* additions.
+        let authoritative_proposal = authoritative_proposal && origin == FeatureOrigin::Agent;
+
         features.push(Feature {
             name,
             description,
@@ -792,6 +927,8 @@ fn parse_features(content: &str) -> Result<Vec<Feature>> {
             complexity,
             depends_on,
             acceptance_criteria,
+            origin,
+            authoritative_proposal,
         });
     }
 
@@ -987,6 +1124,8 @@ mod tests {
             complexity: "high".to_string(),
             depends_on: vec![],
             acceptance_criteria: vec![],
+            origin: FeatureOrigin::Agent,
+            authoritative_proposal: false,
         };
         assert_eq!(f.filename(), "canvas-rendering-engine.org");
     }
@@ -1039,6 +1178,48 @@ That's it!"#;
         assert_eq!(features.len(), 2);
         assert_eq!(features[0].name, "User Authentication");
         assert_eq!(features[1].depends_on, vec!["User Authentication"]);
+        // Origin defaults to agent when the response omits it.
+        assert_eq!(features[0].origin(), FeatureOrigin::Agent);
+    }
+
+    #[test]
+    fn test_parse_features_reads_origin_and_proposal() {
+        let content = r#"```json
+[
+  {
+    "name": "Offline First Sync",
+    "description": "Developer-stated differentiator.",
+    "origin": "developer"
+  },
+  {
+    "name": "Search",
+    "description": "Table-stakes, agent-discovered.",
+    "origin": "agent"
+  },
+  {
+    "name": "Audit Log",
+    "description": "Agent thinks this should be authoritative.",
+    "origin": "agent",
+    "authoritative_proposal": true
+  },
+  {
+    "name": "Sneaky",
+    "description": "An agent must not self-elevate to developer via a proposal flag.",
+    "origin": "developer",
+    "authoritative_proposal": true
+  }
+]
+```"#;
+        let features = parse_features(content).unwrap();
+        assert_eq!(features[0].origin(), FeatureOrigin::Developer);
+        assert!(!features[0].is_authoritative_proposal());
+        assert_eq!(features[1].origin(), FeatureOrigin::Agent);
+        assert!(!features[1].is_authoritative_proposal());
+        assert_eq!(features[2].origin(), FeatureOrigin::Agent);
+        assert!(features[2].is_authoritative_proposal());
+        // Developer-origin already authoritative → proposal flag is a no-op.
+        assert_eq!(features[3].origin(), FeatureOrigin::Developer);
+        assert!(!features[3].is_authoritative_proposal());
     }
 
     #[test]
@@ -1053,12 +1234,82 @@ That's it!"#;
                 "Users can register with email".to_string(),
                 "Users can log in with Google OAuth".to_string(),
             ],
+            origin: FeatureOrigin::Agent,
+            authoritative_proposal: false,
         };
         let org = f.to_org();
         assert!(org.contains("#+TITLE: User Authentication"));
         assert!(org.contains(":status: proposed"));
+        assert!(org.contains(":origin: agent"));
         assert!(org.contains(":priority: P1"));
         assert!(org.contains("- [ ] Users can register with email"));
+    }
+
+    #[test]
+    fn test_developer_origin_emitted_and_proposal_marked() {
+        // Developer-stated feature → :origin: developer, no proposal marker.
+        let dev = Feature {
+            name: "Offline First Sync".to_string(),
+            description: "Edits must sync on reconnect.".to_string(),
+            priority: "P1".to_string(),
+            complexity: "high".to_string(),
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            origin: FeatureOrigin::Developer,
+            authoritative_proposal: false,
+        };
+        let org = dev.to_org();
+        assert!(org.contains(":origin: developer"));
+        assert!(!org.contains(":authoritative_proposal:"));
+
+        // Agent proposal for the authoritative set → stays :origin: agent, but
+        // is explicitly marked as a proposal (never silently elevated).
+        let proposal = Feature {
+            name: "Audit Log".to_string(),
+            description: "Track who changed what.".to_string(),
+            priority: "P2".to_string(),
+            complexity: "medium".to_string(),
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            origin: FeatureOrigin::Agent,
+            authoritative_proposal: true,
+        };
+        let org = proposal.to_org();
+        assert!(org.contains(":origin: agent"));
+        assert!(org.contains(":authoritative_proposal: true"));
+    }
+
+    #[test]
+    fn test_confirm_elevates_only_named_proposals() {
+        let mut features = vec![
+            Feature {
+                name: "Audit Log".to_string(),
+                description: "Track who changed what.".to_string(),
+                priority: "P2".to_string(),
+                complexity: "medium".to_string(),
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                origin: FeatureOrigin::Agent,
+                authoritative_proposal: true,
+            },
+            Feature {
+                name: "Rate Limiting".to_string(),
+                description: "Throttle abusive clients.".to_string(),
+                priority: "P3".to_string(),
+                complexity: "low".to_string(),
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                origin: FeatureOrigin::Agent,
+                authoritative_proposal: true,
+            },
+        ];
+        confirm_authoritative_proposals(&mut features, &["audit-log".to_string()]);
+        // Confirmed proposal is elevated to developer origin.
+        assert_eq!(features[0].origin(), FeatureOrigin::Developer);
+        assert!(!features[0].is_authoritative_proposal());
+        // Unconfirmed proposal is untouched (still agent, still a proposal).
+        assert_eq!(features[1].origin(), FeatureOrigin::Agent);
+        assert!(features[1].is_authoritative_proposal());
     }
 
     #[test]
@@ -1071,6 +1322,8 @@ That's it!"#;
                 complexity: "medium".to_string(),
                 depends_on: vec![],
                 acceptance_criteria: vec![],
+                origin: FeatureOrigin::Agent,
+                authoritative_proposal: false,
             },
             Feature {
                 name: "Dashboard".to_string(),
@@ -1079,6 +1332,8 @@ That's it!"#;
                 complexity: "low".to_string(),
                 depends_on: vec!["Auth".to_string()],
                 acceptance_criteria: vec![],
+                origin: FeatureOrigin::Agent,
+                authoritative_proposal: false,
             },
         ];
         let index = generate_feature_index("Test project", &features);

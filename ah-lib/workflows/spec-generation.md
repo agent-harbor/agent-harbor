@@ -14,6 +14,21 @@ document for a software project.
 
 Generate a comprehensive specification document including:
 
+### 0. Authoritative Requirements (Tier 1, always emitted)
+
+Before the agent-decided content, capture the developer's **authoritative,
+certain intent** in `Authoritative-Requirements.md` at the project spec root.
+Populate it from the developer's description — verbatim or explicitly
+confirmed — NOT from your own inference: the project's purpose, mandated
+features, hard constraints, and non-negotiables. Mark the developer-stated
+features with `:origin: developer` provenance and record agent-discovered
+features as `:origin: agent` (revisable). You may _propose_ additions to the
+authoritative set, but list them separately as unconfirmed — do not silently
+elevate agent-decided content to authoritative. This file (and the
+`:origin: developer` features) is what the Manager Agent reads and treats as
+binding; the rest of the suite below is agent-decided and revisable. See
+[Spec-Writing.md](../../specs/Public/Spec-Writing.md) §Provenance.
+
 ### 1. Product Requirements
 
 - **Overview**: Project vision and goals

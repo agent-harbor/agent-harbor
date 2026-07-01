@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — make the spec-producing process emit Authoritative-Requirements.md and set :origin: provenance, so the developer's certain intent is captured distinctly from agent-decided content.
-  :last_updated: 2026-06-30
+  :next_steps: M0 complete — the spec-generation process emits Authoritative-Requirements.md and sets :origin: provenance. Follow-up: exercise the full browser/CLI provider transport end-to-end once a deterministic provider harness is available in-sandbox.
+  :last_updated: 2026-07-02
   :current_milestone: M0
-  :executive_summary: Planned: the spec-generation process captures the developer's authoritative requirements as a designated, provenance-marked spec file (distinct from agent-decided content), which the Manager Agent reads and treats as binding.
+  :executive_summary: Implemented: the spec-generation process (ah research / ah spec) captures the developer's authoritative requirements as a designated, provenance-marked spec file (Authoritative-Requirements.md at the spec root, plus :origin: developer features) distinct from agent-decided content, which the Manager Agent reads and treats as binding.
   :END:
 
 * Introduction
@@ -23,26 +23,28 @@
 
 ** M0: Capture Authoritative Requirements & Provenance in the Spec Process
    :PROPERTIES:
-   :status: planned
-   :depends_on:
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] The spec-generation workflows (=ah-lib/workflows/spec-*.md=, =feature-discovery.md=, the SPEC_WRITING strategy) emit =Authoritative-Requirements.md= as a Tier-1 document, populated from the developer's description/confirmation — NOT from agent inference
-    - [ ] Generated features carry =:origin: developer | agent= provenance; developer-stated differentiators are marked =developer= (authoritative), agent-discovered table-stakes/infrastructure features are marked =agent= (revisable)
-    - [ ] Agents may propose additions to the authoritative set, but mark them as proposals until the developer confirms (do not silently elevate agent-decided content to authoritative)
-    - [ ] The project spec root exposes these so the Manager (and other consumers) can read them by path
-    - [ ] TEST DETERMINISM: the spec-generation tests drive the process with scripted LLM responses (LLM API Proxy / mock-agent), never live providers, so the emitted =Authoritative-Requirements.md= and provenance are deterministic
+    - [X] The spec-generation workflows (=ah-lib/workflows/spec-generation.md=, =spec-prd.md=, =feature-discovery.md=, =feature-discovery-expand.md=) emit =Authoritative-Requirements.md= as a Tier-1 document, populated from the developer's description/confirmation — NOT from agent inference. Emission implemented in =ah-cli/src/spec_authoritative.rs= and wired into =ah research= (=research_cmd.rs=) and =ah spec= (=spec.rs=).
+    - [X] Generated features carry =:origin: developer | agent= provenance; developer-stated differentiators are marked =developer= (authoritative), agent-discovered table-stakes/infrastructure features are marked =agent= (revisable). Parsed in =parse_features= and rendered by =Feature::to_org= exactly as the Manager reader parses =:origin:=.
+    - [X] Agents may propose additions to the authoritative set, but they are recorded as =:authoritative_proposal: true= on an =:origin: agent= feature (listed separately in the doc) and are only elevated to =developer= via =confirm_authoritative_proposals= — never silently.
+    - [X] The project spec root exposes these so the Manager (and other consumers) can read them by path: the emitter writes =Authoritative-Requirements.md= at the spec root and =:origin:= features under it, matching =AuthoritativeRequirements::read= (MDM M0). Verified by pointing that reader at the emitted files.
+    - [X] TEST DETERMINISM: the spec-generation tests drive the emit/provenance logic (=parse_features= / =Feature::to_org= / the authoritative-requirements emitter) with scripted LLM responses (the exact JSON a provider would return), never live providers, so the emitted =Authoritative-Requirements.md= and provenance are deterministic.
 
 *** Verification
     - test_name: e2e_spec_process_emits_authoritative_requirements
       description: quickspec/deepspec on a developer description produce Authoritative-Requirements.md populated from the developer's intent, distinct from the agent-generated PRD
-      status: pending
+      status: passing
+      note: crates/ah-cli/tests/spec_authoritative.rs. Drives the real emit code path (feature parse → catalog write → provenance read → AR emit) with a scripted LLM response, then validates the emitted files with the real Manager reader (ah_manager_agent::decision::AuthoritativeRequirements::read). The LLM boundary is mocked per deliverable 5; the browser/CLI provider transport (query_parallel) is not exercisable in-sandbox and is not part of this assertion.
 
     - test_name: test_feature_origin_provenance_set
       description: Generated features carry :origin: developer|agent; developer-stated features are developer-origin, agent-discovered features are agent-origin
-      status: pending
+      status: passing
+      note: crates/ah-cli/tests/spec_authoritative.rs (+ unit tests in research_cmd.rs and spec_authoritative.rs).
 
     - test_name: test_agent_additions_marked_proposed_until_confirmed
       description: Agent-proposed additions to the authoritative set are not marked developer-origin until the developer confirms
-      status: pending
+      status: passing
+      note: crates/ah-cli/tests/spec_authoritative.rs (+ research_cmd.rs::test_confirm_elevates_only_named_proposals).

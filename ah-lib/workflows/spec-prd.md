@@ -12,7 +12,15 @@ software project.
 
 ## Your Task
 
-Generate a Product Requirements Document (PRD) covering:
+Generate a Product Requirements Document (PRD) covering the sections below.
+
+Note on provenance: this PRD is **agent-decided** content (revisable). It is
+distinct from `Authoritative-Requirements.md` (the developer's authoritative,
+certain intent, emitted separately at the spec root). Do not restate the
+authoritative requirements as if the agent decided them; where a requirement
+comes directly from the developer's description, keep it traceable to the
+developer's intent. See
+[Spec-Writing.md](../../specs/Public/Spec-Writing.md) §Provenance.
 
 ### 1. Overview
 
