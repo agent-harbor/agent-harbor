@@ -397,6 +397,60 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     }
     await modeButton.click();
 
+    // 1b. Deep Think is only offered when the outer MODEL is Pro — if the model is on
+    // a Flash tier (e.g. after a Pro rate-limit forced a downgrade), the Thinking-level
+    // submenu drops Deep Think. So when targeting Deep Think, select the Pro model
+    // first (unless it is already current), then re-open the menu.
+    if (/deep think/i.test(target)) {
+      await frame
+        .waitForSelector(geminiModeSelectors.menuItemRole, {
+          state: 'visible',
+          timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS,
+        })
+        .catch(() => undefined);
+      const currentText = ((await modeButton.textContent().catch(() => '')) || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!/\bpro\b/i.test(currentText)) {
+        const pickedPro = await frame.evaluate(sel => {
+          const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
+          const norm = (e: Element) => (e.textContent || '').replace(/\s+/g, ' ').trim();
+          // The Pro model row contains "Pro" but is not a Flash row, the "Thinking
+          // level" trigger, or a thinking-level option.
+          const pro = items.find(e => {
+            const t = norm(e);
+            return (
+              /\bpro\b/i.test(t) &&
+              !/flash|thinking level|deep think|standard|extended/i.test(t)
+            );
+          });
+          if (!pro) return false;
+          if (pro.getAttribute('aria-disabled') === 'true' || pro.hasAttribute('disabled')) {
+            return 'disabled';
+          }
+          (pro.closest('[role="menuitem"],button') ?? pro).dispatchEvent(
+            new MouseEvent('click', { bubbles: true }),
+          );
+          return true;
+        }, geminiModeSelectors.menuItemRole);
+        if (pickedPro === 'disabled') {
+          await frame.page().keyboard.press('Escape').catch(() => undefined);
+          throw new ChatError(
+            'ServiceError',
+            'Gemini Deep Think requires the Pro model, which is currently rate-limited ' +
+              '(the mode menu shows "Limit resets …"). Retry after the limit resets.',
+            { level, target },
+          );
+        }
+        // Re-open the mode menu after the model switch (the click may close it).
+        await new Promise(r => setTimeout(r, 500));
+        const reopen =
+          (await frame.$(geminiModeSelectors.modeButton)) ??
+          (await frame.$(geminiModeSelectors.modeButtonFallback));
+        await reopen?.click().catch(() => undefined);
+      }
+    }
+
     // 2. Click the "Thinking level" row to open the submenu.
     await frame
       .waitForSelector(geminiModeSelectors.menuItemRole, {
