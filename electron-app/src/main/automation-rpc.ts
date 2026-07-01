@@ -779,7 +779,14 @@ export class AutomationRpcServer {
         `Invalid provider: ${req.provider}. Valid providers: ${Object.keys(PROVIDER_URLS).join(', ')}`,
       );
     }
-    const timeoutMs = (req.options?.timeout ?? 600) * 1000;
+    // `timeout: 0` means "no expiry" — the login window lives until the user
+    // completes login or the session is torn down (the caller closes the RPC /
+    // kills the process). This makes the GUI session's lifetime bound to the
+    // requesting session rather than an arbitrary clock. Any positive value is a
+    // hard cap in seconds. A generous 1h cap is used for window/attach operations
+    // that still need *some* bound even in the unbounded-login case.
+    const noExpiry = req.options?.timeout === 0;
+    const timeoutMs = noExpiry ? 3_600_000 : (req.options?.timeout ?? 600) * 1000;
     const adapter = this.createAdapter(req.provider);
     const startUrl = PROVIDER_URLS[req.provider];
 
@@ -817,7 +824,9 @@ export class AutomationRpcServer {
       }
 
       const frame = page.mainFrame();
-      const deadline = Date.now() + timeoutMs;
+      // With no-expiry, poll until authenticated (or the window/process is torn
+      // down); otherwise bound the poll by the deadline.
+      const deadline = noExpiry ? Number.POSITIVE_INFINITY : Date.now() + timeoutMs;
       let last = 'unknown';
       // Poll verifyLogin until authenticated or timeout. The window stays visible
       // the whole time so the user can complete any login/2FA steps.
