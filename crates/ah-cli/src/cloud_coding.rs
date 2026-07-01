@@ -1322,8 +1322,16 @@ impl ElectronRpcClient {
         writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
         stdin.flush()?;
 
-        // The RPC enforces its own login timeout; allow a little extra for teardown.
-        let deadline = Instant::now() + timeout + Duration::from_secs(30);
+        // `timeout == 0` means "no expiry": wait until the user completes login or
+        // the session is torn down (the login window/process ends), rather than an
+        // arbitrary clock. Otherwise bound by the RPC timeout plus teardown slack.
+        let deadline = if timeout.is_zero() {
+            // Effectively unbounded; the natural end is login-detected or the
+            // Electron process exiting (which recv_electron_stdout_line reports).
+            Instant::now() + Duration::from_secs(365 * 24 * 60 * 60)
+        } else {
+            Instant::now() + timeout + Duration::from_secs(30)
+        };
         let timeout_message = "Timed out waiting for the login RPC response".to_string();
         loop {
             let Some(line) =

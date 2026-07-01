@@ -192,6 +192,17 @@ impl LoginSessionArgs {
         // resume" flow, done with the real automation browser.
         let provider_str = self.service.provider_str().to_string();
         let profile_root = profile_dir.clone();
+        // The login GUI session's lifetime is bound to THIS command, not an arbitrary
+        // clock: by default it stays up until the user completes login or the command
+        // is cancelled (Ctrl-C / the surrounding session ending). Set
+        // AH_LOGIN_TIMEOUT_SECS to impose a hard cap (e.g. for CI); 0 or unset = no
+        // expiry.
+        let login_timeout = Duration::from_secs(
+            std::env::var("AH_LOGIN_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        );
         let login = tokio::task::spawn_blocking(move || -> Result<String> {
             let electron_config = ah_core::find_electron_for_automation()
                 .map_err(|e| anyhow::anyhow!("Could not find Electron for automation: {e}"))?;
@@ -201,8 +212,7 @@ impl LoginSessionArgs {
                 &display_session,
             )?;
             client.wait_for_ready(std::time::Duration::from_secs(120))?;
-            let result =
-                client.call_await_login(&provider_str, &profile_root, Duration::from_secs(600));
+            let result = client.call_await_login(&provider_str, &profile_root, login_timeout);
             let _ = client.shutdown();
             let resp = result?;
             Ok(match resp.username {
