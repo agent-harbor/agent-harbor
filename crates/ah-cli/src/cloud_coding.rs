@@ -4158,6 +4158,7 @@ mod ask_expert_tests {
                 timeout: 300,
                 stream: true,
                 deep_research: None,
+                thinking_level: None,
             }),
         };
 
@@ -4190,6 +4191,7 @@ mod ask_expert_tests {
                 timeout: 600,
                 stream: false,
                 deep_research: None,
+                thinking_level: None,
             }),
         };
 
@@ -4216,6 +4218,7 @@ mod ask_expert_tests {
                 timeout: 900,
                 stream: true,
                 deep_research: Some(true),
+                thinking_level: None,
             }),
         };
 
@@ -4244,6 +4247,7 @@ mod ask_expert_tests {
                 timeout: 300,
                 stream: false,
                 deep_research: None, // Not set, should be omitted
+                thinking_level: None,
             }),
         };
 
