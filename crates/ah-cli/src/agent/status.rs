@@ -439,6 +439,38 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] SESSION_ENDED: {:?}", timestamp, e.outcome);
             }
+            SessionEvent::ProxyCredentialRotated(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let account = String::from_utf8_lossy(&e.account_rotated_to);
+                println!(
+                    "[{}] PROXY_CREDENTIAL_ROTATED -> {} (trigger {})",
+                    timestamp, account, e.trigger_status
+                );
+            }
+            SessionEvent::ProxyRateLimitAbsorbed(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PROXY_RATE_LIMIT_ABSORBED ({} attempts, {} ms)",
+                    timestamp, e.attempts, e.cumulative_wait_ms
+                );
+            }
+            SessionEvent::DispatcherRestarted(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let campaign = String::from_utf8_lossy(&e.campaign_id);
+                println!(
+                    "[{}] DISPATCHER_RESTARTED (campaign {}, seq {})",
+                    timestamp, campaign, e.restart_seq
+                );
+            }
+            SessionEvent::AntiHaltingResumeConfirmed(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let intervention = String::from_utf8_lossy(&e.intervention_id);
+                let stall = String::from_utf8_lossy(&e.stall_type);
+                println!(
+                    "[{}] ANTI_HALTING_RESUME_CONFIRMED (intervention {}, stall {})",
+                    timestamp, intervention, stall
+                );
+            }
         }
     }
 }

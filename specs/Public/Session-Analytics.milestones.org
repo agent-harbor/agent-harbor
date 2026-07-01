@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Implement M0 — the analytics foundation: the metric store + generic event-stream metric processor + session schema (role, project_id) + lifecycle-event consumption. The prevented-halts metric is then built on it in M1, like any other derived metric.
   :last_updated: 2026-07-01
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Planned: prevented-halts metric + open-source session/project/global analytics, replacing the raw snapshot count with a prevented-halts indicator and adding snapshot/disk reclamation and an Analytics screen.
   :END:
 
@@ -82,35 +82,35 @@
 
 ** M1: Prevented-Halts Metric & Source Events
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :external_prereqs: Manager-Decision-Making.milestones.org#M1
    :END:
 
 *** Deliverables
-    - [ ] Define the prevented-halts counting rule — which objective events qualify + the per-source dedup keys — as a derivation on the M0 metric processor (like any other metric), NOT a new event type, per [[file:Prevented-Halts-Metric.md][Prevented Halts Metric]]
-    - [ ] Promote the proxy's existing =CredentialSwitchEvent= and absorbed-throttle handling from =warn!= logs to typed objective events (rotation-succeeded, rate-limit-absorbed) the processor reads (data already computed; emit through the notification socket / AHR writer)
-    - [ ] Record a =dispatcher_restart= objective event at the loop-driver outer-restart site (observable today as =phase_change=); mint a =campaign_id= and use the restart counter as =restart_seq=
-    - [ ] Introduce an incident/intervention identity in the anti-halting subsystem (no =session_id=/=intervention_id= today) and record a *resume-confirmed* event (current events are detections, not recoveries) for the processor to count
-    - [ ] Count the Manager-resolved resume via the existing =SessionResumed= event with deliverer = Manager (produced by the [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making]] initiative, M1) — no separate event
-    - [ ] Per-source dedup keys so one episode counts once across internal retries
+    - [X] Define the prevented-halts counting rule — which objective events qualify + the per-source dedup keys — as a derivation on the M0 metric processor (like any other metric), NOT a new event type, per [[file:Prevented-Halts-Metric.md][Prevented Halts Metric]] — =crates/ah-analytics/src/prevented_halts.rs= (=PreventedHaltsDerivation=; registered via =MetricProcessor::register=, not a processor change) writing =Metric::PreventedHalt= counters bucketed by source =kind=
+    - [X] Promote the proxy's existing =CredentialSwitchEvent= and absorbed-throttle handling from =warn!= logs to typed objective events (rotation-succeeded, rate-limit-absorbed) the processor reads (data already computed; emit through the notification socket / AHR writer) — =crates/llm-api-proxy/src/proxy.rs= (=PreventedHaltEvidence= accumulated in the credential-switch/overload loop; =RequestWaitTiming::add_rotation=/=add_rate_limit_absorb_attempt=; =PreventedHaltEvidence::to_session_events= materializes =SessionEvent::ProxyCredentialRotated=/=ProxyRateLimitAbsorbed=) + new event variants in =crates/ah-rest-api-contract/src/types.rs=
+    - [X] Record a =dispatcher_restart= objective event at the loop-driver outer-restart site (observable today as =phase_change=); mint a =campaign_id= and use the restart counter as =restart_seq= — =crates/loop-driver-poc/src/loop_driver.rs= (=LoopDriver.campaign_id=/=restart_seq=; =record_dispatcher_restart= emits =SessionEvent::DispatcherRestarted=)
+    - [X] Introduce an incident/intervention identity in the anti-halting subsystem (no =session_id=/=intervention_id= today) and record a *resume-confirmed* event (current events are detections, not recoveries) for the processor to count — =crates/ah-command-trace-server/src/anti_halting/events.rs= (=StallIncident= opens an incident with =session_id= + minted =intervention_id=; =AntiHaltingEvent::ResumeConfirmed= + =to_session_event= projecting onto =SessionEvent::AntiHaltingResumeConfirmed=; detections return =None=)
+    - [X] Count the Manager-resolved resume via the existing =SessionResumed= event with deliverer = Manager (produced by the [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making]] initiative, M1) — no separate event — =crates/ah-analytics/src/prevented_halts.rs= (the =SessionResumed{deliverer=Manager}= arm counts, non-Manager deliverers do not)
+    - [X] Per-source dedup keys so one episode counts once across internal retries — =crates/ah-analytics/src/prevented_halts.rs= (=count_episode= folds by =(session_id, upstream_request_id, account_rotated_to)= / =(session_id, upstream_request_id)= / =(session_id, campaign_id, restart_seq)= / =(session_id, intervention_id)= / =(session_id, resume_seq)=)
 
 *** Verification
     - test_name: test_prevented_halts_counting_rule
       description: The processor selects qualifying objective events and excludes non-qualifying ones (e.g. # Stop halts, routine Manager instructions the agent was not blocked on)
-      status: pending
+      status: passing
 
     - test_name: test_prevented_halts_idempotent_episode
       description: Repeated retries of one logical recovery fold into a single count via the per-source dedup key
-      status: pending
+      status: passing
 
     - test_name: e2e_prevented_halts_counted_per_source
-      description: Each implemented source (anti-halting resume-confirmed, proxy rotation, proxy rate-limit absorb, dispatcher restart) contributes exactly one count for one episode; the SessionResumed(deliverer=Manager) source is covered once that behavior exists
-      status: pending
+      description: Each implemented source (anti-halting resume-confirmed, proxy rotation, proxy rate-limit absorb, dispatcher restart, and the Manager SessionResumed{deliverer=Manager}) contributes exactly one count for one episode, driven through each real source subsystem's emission code and counted through the real M0 processor + dedup
+      status: passing
 
 *** Outstanding Tasks
-    - [ ] =manager_reply= is built by the [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making]] initiative (which itself depends on [[file:Session-Lifecycle.milestones.org][Session Lifecycle]]); this milestone consumes its event
-    - [ ] =anti_halting= requires adding incident/intervention identity and a resume-confirmed event to the anti-halting subsystem (today it emits detections only, with no session/incident id) — scoped as a deliverable in this milestone
+    - [X] =manager_reply= is built by the [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making]] initiative (which itself depends on [[file:Session-Lifecycle.milestones.org][Session Lifecycle]]); this milestone consumes its event — the metric reads the existing =SessionResumed{deliverer=Manager}= event (MDM M1 emits it); attribution/wiring from the Manager side is asserted by MDM M4
+    - [X] =anti_halting= requires adding incident/intervention identity and a resume-confirmed event to the anti-halting subsystem (today it emits detections only, with no session/incident id) — scoped as a deliverable in this milestone — done: =StallIncident= + =AntiHaltingEvent::ResumeConfirmed= in =crates/ah-command-trace-server/src/anti_halting/events.rs=
 
 ** M2: Snapshots & Disk Footprint Accounting + Reclamation
    :PROPERTIES:

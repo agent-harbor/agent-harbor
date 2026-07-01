@@ -46,6 +46,7 @@ pub mod activity;
 pub mod cpu_io;
 pub mod feedback;
 pub mod pipeline;
+pub mod prevented_halts;
 pub mod processor;
 pub mod rollup;
 pub mod store;
@@ -63,6 +64,7 @@ pub use activity::{Interval, SessionActivity, reconstruct};
 pub use cpu_io::{CpuIoRatio, IoBasis, ratio_between, ratio_from_delta};
 pub use feedback::{FeedbackRecord, FeedbackStatus, HumanResponseSummary, summarize};
 pub use pipeline::{RecordedEvent, decode_events, ingest_recorded, ingest_session};
+pub use prevented_halts::PreventedHaltsDerivation;
 pub use processor::{Derivation, MetricProcessor, SessionContext};
 pub use rollup::{
     ActivityAverages, ActivityRollup, ProjectMembership, average_activity, roll_up,

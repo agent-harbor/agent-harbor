@@ -141,6 +141,25 @@ pub fn session_event_to_notification(
         ApiSessionEvent::SessionEnded(evt) => {
             agent_chunk(&format!("[session ended] {:?}", evt.outcome))
         }
+        ApiSessionEvent::ProxyCredentialRotated(evt) => agent_chunk(&format!(
+            "[proxy credential rotated] -> {} (trigger {})",
+            bytes_to_string(&evt.account_rotated_to),
+            evt.trigger_status
+        )),
+        ApiSessionEvent::ProxyRateLimitAbsorbed(evt) => agent_chunk(&format!(
+            "[proxy rate-limit absorbed] {} attempts, {} ms",
+            evt.attempts, evt.cumulative_wait_ms
+        )),
+        ApiSessionEvent::DispatcherRestarted(evt) => agent_chunk(&format!(
+            "[dispatcher restarted] campaign {} seq {}",
+            bytes_to_string(&evt.campaign_id),
+            evt.restart_seq
+        )),
+        ApiSessionEvent::AntiHaltingResumeConfirmed(evt) => agent_chunk(&format!(
+            "[anti-halting resume confirmed] intervention {} stall {}",
+            bytes_to_string(&evt.intervention_id),
+            bytes_to_string(&evt.stall_type)
+        )),
     };
 
     SessionNotification {
@@ -1087,6 +1106,33 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::SessionEnded(evt) => json!({
             "type": "session_ended",
             "outcome": evt.outcome,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ProxyCredentialRotated(evt) => json!({
+            "type": "proxy_credential_rotated",
+            "upstreamRequestId": bytes_to_string(&evt.upstream_request_id),
+            "provider": bytes_to_string(&evt.provider),
+            "accountRotatedTo": bytes_to_string(&evt.account_rotated_to),
+            "triggerStatus": evt.trigger_status,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ProxyRateLimitAbsorbed(evt) => json!({
+            "type": "proxy_rate_limit_absorbed",
+            "upstreamRequestId": bytes_to_string(&evt.upstream_request_id),
+            "attempts": evt.attempts,
+            "cumulativeWaitMs": evt.cumulative_wait_ms,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::DispatcherRestarted(evt) => json!({
+            "type": "dispatcher_restarted",
+            "campaignId": bytes_to_string(&evt.campaign_id),
+            "restartSeq": evt.restart_seq,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::AntiHaltingResumeConfirmed(evt) => json!({
+            "type": "anti_halting_resume_confirmed",
+            "interventionId": bytes_to_string(&evt.intervention_id),
+            "stallType": bytes_to_string(&evt.stall_type),
             "timestamp": evt.timestamp,
         }),
     }

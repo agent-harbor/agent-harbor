@@ -227,6 +227,10 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionAwaitingInput(_) => "session_awaiting_input",
         SessionEvent::SessionResumed(_) => "session_resumed",
         SessionEvent::SessionEnded(_) => "session_ended",
+        SessionEvent::ProxyCredentialRotated(_) => "proxy_credential_rotated",
+        SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
+        SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
+        SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
     }
 }
 
@@ -319,6 +323,20 @@ fn event_label(event: &SessionEvent) -> String {
         }
         SessionEvent::SessionEnded(event) => {
             format!("Session ended: {:?}", event.outcome)
+        }
+        SessionEvent::ProxyCredentialRotated(event) => {
+            let account = String::from_utf8_lossy(&event.account_rotated_to);
+            format!("Proxy rotated credentials to {account}")
+        }
+        SessionEvent::ProxyRateLimitAbsorbed(event) => {
+            format!("Proxy absorbed rate limit ({} attempts)", event.attempts)
+        }
+        SessionEvent::DispatcherRestarted(event) => {
+            format!("Dispatcher restarted (seq {})", event.restart_seq)
+        }
+        SessionEvent::AntiHaltingResumeConfirmed(event) => {
+            let stall = String::from_utf8_lossy(&event.stall_type);
+            format!("Anti-halting resume confirmed ({stall})")
         }
     }
 }

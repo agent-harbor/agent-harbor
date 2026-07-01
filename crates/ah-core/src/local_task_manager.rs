@@ -2277,6 +2277,18 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionEnded(_) => {
                             "SessionEnded".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxyCredentialRotated(_) => {
+                            "ProxyCredentialRotated".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbed(_) => {
+                            "ProxyRateLimitAbsorbed".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::DispatcherRestarted(_) => {
+                            "DispatcherRestarted".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::AntiHaltingResumeConfirmed(
+                            _,
+                        ) => "AntiHaltingResumeConfirmed".to_string(),
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3566,7 +3578,11 @@ fn convert_api_session_event(
         ApiSessionEvent::SessionStarted(_)
         | ApiSessionEvent::SessionAwaitingInput(_)
         | ApiSessionEvent::SessionResumed(_)
-        | ApiSessionEvent::SessionEnded(_) => None,
+        | ApiSessionEvent::SessionEnded(_)
+        | ApiSessionEvent::ProxyCredentialRotated(_)
+        | ApiSessionEvent::ProxyRateLimitAbsorbed(_)
+        | ApiSessionEvent::DispatcherRestarted(_)
+        | ApiSessionEvent::AntiHaltingResumeConfirmed(_) => None,
     }
 }
 

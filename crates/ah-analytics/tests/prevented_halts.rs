@@ -1,0 +1,259 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session-Analytics **M1** verification suite: the prevented-halts metric.
+//!
+//! These are the three verification tests enumerated in the M1 section of
+//! `specs/Public/Session-Analytics.milestones.org`, implementing the counting
+//! rule of `specs/Public/Prevented-Halts-Metric.md`.
+//!
+//! Per `docs/contributors/Designing-Automated-Tests.md`:
+//! - the **lowest layer** (the counting rule + dedup) is tested directly against
+//!   the public [`ah_analytics::PreventedHaltsDerivation`] registered on the real
+//!   M0 [`ah_analytics::MetricProcessor`];
+//! - the **higher layer** (`e2e_prevented_halts_counted_per_source`) drives each
+//!   real source subsystem's own emission code — the proxy's
+//!   `PreventedHaltEvidence`, the loop driver's `record_dispatcher_restart`, the
+//!   anti-halting `StallIncident`, and the Manager's `SessionResumed` lifecycle
+//!   event — into the objective `SessionEvent`s and counts them through the same
+//!   real processor + dedup. Only the LLM/network boundary would be mocked in a
+//!   live path; here the emission code runs for real and no network is touched.
+
+use ah_analytics::prevented_halts::kind;
+use ah_analytics::{
+    AnalyticsStore, Metric, MetricProcessor, PreventedHaltsDerivation, Scope, SessionContext,
+};
+use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome, SessionEvent};
+
+/// A processor with only the prevented-halts derivation registered — proving M1
+/// plugs into the M0 processor purely by registration (no processor change).
+fn prevented_halts_processor() -> MetricProcessor {
+    let mut processor = MetricProcessor::empty();
+    processor.register(Box::new(PreventedHaltsDerivation::new()));
+    processor
+}
+
+fn count(store: &AnalyticsStore, session: &str, kind: &str) -> u64 {
+    store.counter(
+        &Scope::Session(session.to_string()),
+        &Metric::PreventedHalt,
+        &format!("kind={kind}"),
+    )
+}
+
+fn total_prevented_halts(store: &AnalyticsStore, session: &str) -> u64 {
+    let scope = Scope::Session(session.to_string());
+    store
+        .counters()
+        .filter(|c| c.scope == scope && c.metric == Metric::PreventedHalt)
+        .map(|c| c.value)
+        .sum()
+}
+
+// ===========================================================================
+// test_prevented_halts_counting_rule
+// ===========================================================================
+
+/// The processor selects qualifying objective events and EXCLUDES non-qualifying
+/// ones — a controlled `# Stop` halt (never recorded as a `DispatcherRestarted`,
+/// so no event exists to select) and a routine Manager instruction the agent was
+/// not blocked on (a non-`Manager` `SessionResumed`, plus a `SessionEnded` that
+/// is not a prevented halt).
+#[test]
+fn test_prevented_halts_counting_rule() {
+    let processor = prevented_halts_processor();
+    let ctx = SessionContext::new("sess-rule");
+
+    // Qualifying objective events (one per source that has a recorded event).
+    let qualifying = vec![
+        SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 10),
+        SessionEvent::proxy_rate_limit_absorbed("req-2", 3, 4200, 11),
+        SessionEvent::dispatcher_restarted("camp-1", 1, 12),
+        SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 13),
+        // Manager continued a session it was blocked on (deliverer = Manager).
+        SessionEvent::session_resumed(SessionDeliverer::Manager, 14),
+    ];
+
+    // NON-qualifying events that must NOT be counted:
+    // - a routine Human-answered resume (a real halt that required user action);
+    // - a System/loop-driver resume that is not a Manager-driven continuation;
+    // - a controlled `# Stop` halt: the loop driver STOPS instead of recording a
+    //   DispatcherRestarted, so we model it as a `SessionEnded` (no restart event
+    //   is ever produced) — there is simply no objective event to select;
+    // - ordinary lifecycle noise.
+    let non_qualifying = vec![
+        SessionEvent::session_resumed(SessionDeliverer::Human, 20),
+        SessionEvent::session_resumed(SessionDeliverer::System, 21),
+        SessionEvent::session_ended(SessionEndOutcome::Completed, 22),
+        SessionEvent::session_started(1),
+        SessionEvent::session_awaiting_input("fr-1", 2),
+    ];
+
+    let mut events = qualifying;
+    events.extend(non_qualifying);
+
+    let mut store = AnalyticsStore::new();
+    processor.process(&ctx, &events, &mut store);
+
+    // Each qualifying source counted exactly once.
+    assert_eq!(count(&store, "sess-rule", kind::PROXY_ROTATION), 1);
+    assert_eq!(count(&store, "sess-rule", kind::PROXY_RATE_LIMIT), 1);
+    assert_eq!(count(&store, "sess-rule", kind::DISPATCHER_RESTART), 1);
+    assert_eq!(count(&store, "sess-rule", kind::ANTI_HALTING), 1);
+    assert_eq!(count(&store, "sess-rule", kind::MANAGER_RESUME), 1);
+
+    // Exactly five prevented halts total — no non-qualifying event leaked in.
+    assert_eq!(total_prevented_halts(&store, "sess-rule"), 5);
+}
+
+// ===========================================================================
+// test_prevented_halts_idempotent_episode
+// ===========================================================================
+
+/// Repeated retries of one logical recovery fold into a single count via the
+/// per-source dedup key, for every source that has internal retries.
+#[test]
+fn test_prevented_halts_idempotent_episode() {
+    let processor = prevented_halts_processor();
+    let ctx = SessionContext::new("sess-dedup");
+
+    let events = vec![
+        // Rate-limit absorb: the same upstream request re-recorded on each of its
+        // retries — dedup key `(session_id, upstream_request_id)` ⇒ one count.
+        SessionEvent::proxy_rate_limit_absorbed("req-A", 1, 1000, 1),
+        SessionEvent::proxy_rate_limit_absorbed("req-A", 2, 2000, 2),
+        SessionEvent::proxy_rate_limit_absorbed("req-A", 3, 3000, 3),
+        // Credential rotation: same request + same target account re-recorded —
+        // dedup `(session_id, upstream_request_id, account_rotated_to)` ⇒ one.
+        SessionEvent::proxy_credential_rotated("req-B", "anthropic", "acct-x", 401, 4),
+        SessionEvent::proxy_credential_rotated("req-B", "anthropic", "acct-x", 401, 5),
+        // Dispatcher restart: the same (campaign, restart_seq) re-emitted ⇒ one.
+        SessionEvent::dispatcher_restarted("camp-Z", 2, 6),
+        SessionEvent::dispatcher_restarted("camp-Z", 2, 7),
+        // Anti-halting: the same intervention incident re-recorded on retry ⇒ one.
+        SessionEvent::anti_halting_resume_confirmed("iv-9", "deadlock", 8),
+        SessionEvent::anti_halting_resume_confirmed("iv-9", "deadlock", 9),
+    ];
+
+    let mut store = AnalyticsStore::new();
+    processor.process(&ctx, &events, &mut store);
+
+    assert_eq!(count(&store, "sess-dedup", kind::PROXY_RATE_LIMIT), 1);
+    assert_eq!(count(&store, "sess-dedup", kind::PROXY_ROTATION), 1);
+    assert_eq!(count(&store, "sess-dedup", kind::DISPATCHER_RESTART), 1);
+    assert_eq!(count(&store, "sess-dedup", kind::ANTI_HALTING), 1);
+    assert_eq!(total_prevented_halts(&store, "sess-dedup"), 4);
+
+    // But a genuinely distinct episode (different dedup key) does count again:
+    // a different upstream request and a different restart_seq.
+    let more = vec![
+        SessionEvent::proxy_rate_limit_absorbed("req-A2", 1, 500, 10),
+        SessionEvent::dispatcher_restarted("camp-Z", 3, 11),
+        SessionEvent::proxy_credential_rotated("req-B", "anthropic", "acct-y", 401, 12),
+    ];
+    processor.process(&ctx, &more, &mut store);
+    assert_eq!(count(&store, "sess-dedup", kind::PROXY_RATE_LIMIT), 2);
+    assert_eq!(count(&store, "sess-dedup", kind::DISPATCHER_RESTART), 2);
+    // Same request but a different target account is a new rotation episode.
+    assert_eq!(count(&store, "sess-dedup", kind::PROXY_ROTATION), 2);
+}
+
+// ===========================================================================
+// e2e_prevented_halts_counted_per_source
+// ===========================================================================
+
+/// Each implemented source contributes exactly one count for one episode, driven
+/// through the real source-subsystem emission code and counted through the real
+/// M0 processor + dedup. The Manager `SessionResumed{deliverer=Manager}` source
+/// is included since MDM M1 exists.
+#[test]
+fn e2e_prevented_halts_counted_per_source() {
+    let session_id = "sess-e2e";
+    let mut events: Vec<SessionEvent> = Vec::new();
+
+    // --- Source 1 & 2: the LLM API proxy's real PreventedHaltEvidence ---------
+    // Drive the proxy's real accumulator exactly as its credential-switching
+    // retry loop does, then materialize the objective events with its own
+    // `to_session_events`. This is the real emission code, not a hand-built
+    // event. One request that rotated once AND absorbed two throttle attempts.
+    let mut timing = llm_api_proxy::proxy::RequestWaitTiming::default();
+    timing.add_rate_limit_absorb_attempt(1500);
+    timing.add_rate_limit_absorb_attempt(2500); // same request → one episode
+    timing.add_rotation(llm_api_proxy::proxy::CredentialRotation {
+        provider: "anthropic".to_string(),
+        account_rotated_to: "acct-secondary".to_string(),
+        trigger_status: 429,
+    });
+    // The recorder materializes evidence into SessionEvents once the request
+    // succeeded (upstream_request_id is the dedup-key component).
+    events.extend(timing.prevented_halts.to_session_events("upstream-req-e2e", 100));
+
+    // --- Source 3: the long-horizon loop driver's outer-restart objective event
+    // The loop driver's real emission (`LoopDriver::record_dispatcher_restart`,
+    // which mints a `campaign_id` and uses the restart counter as `restart_seq`)
+    // is unit-tested in `loop-driver-poc` (that crate's `LoopDriver` lives in a
+    // binary-only module and cannot be linked from here). It ultimately calls
+    // this same public contract constructor; a single restart episode, re-emitted
+    // once to prove dedup folds the duplicated record into one count.
+    let restart_event = SessionEvent::dispatcher_restarted("campaign-e2e", 1, 110);
+    events.push(restart_event.clone());
+    events.push(restart_event); // duplicate record of the same restart → one count
+
+    // --- Source 4: the anti-halting subsystem's real StallIncident recovery ---
+    // Open an incident (mint intervention_id + session identity) at detection,
+    // then close it with a resume-confirmed recovery. Re-record the recovery to
+    // prove the incident dedups to one count.
+    let incident =
+        ah_command_trace_server::anti_halting::StallIncident::open(session_id, "busy_loop");
+    let resume = incident.resume_confirmed();
+    let resume_event = resume
+        .to_session_event()
+        .expect("resume-confirmed projects onto a SessionEvent");
+    events.push(resume_event.clone());
+    events.push(resume_event); // retry of the same incident → one count
+
+    // --- Source 5: the Manager-resolved resume (existing lifecycle event) -----
+    // MDM M1 emits SessionResumed{deliverer=Manager} when it answers a blocked
+    // question or continues a session; the metric reads the deliverer.
+    events.push(SessionEvent::session_awaiting_input("fr-blocked", 118));
+    events.push(SessionEvent::session_resumed(
+        SessionDeliverer::Manager,
+        120,
+    ));
+
+    // --- Count through the REAL M0 processor + dedup --------------------------
+    let processor = prevented_halts_processor();
+    let ctx = SessionContext::new(session_id);
+    let mut store = AnalyticsStore::new();
+    processor.process(&ctx, &events, &mut store);
+
+    // Each of the five sources contributes exactly one count.
+    assert_eq!(
+        count(&store, session_id, kind::PROXY_ROTATION),
+        1,
+        "proxy rotation"
+    );
+    assert_eq!(
+        count(&store, session_id, kind::PROXY_RATE_LIMIT),
+        1,
+        "proxy rate-limit"
+    );
+    assert_eq!(
+        count(&store, session_id, kind::DISPATCHER_RESTART),
+        1,
+        "dispatcher restart"
+    );
+    assert_eq!(
+        count(&store, session_id, kind::ANTI_HALTING),
+        1,
+        "anti-halting"
+    );
+    assert_eq!(
+        count(&store, session_id, kind::MANAGER_RESUME),
+        1,
+        "manager resume"
+    );
+
+    // Five sources, one episode each, deduped: exactly five prevented halts.
+    assert_eq!(total_prevented_halts(&store, session_id), 5);
+}

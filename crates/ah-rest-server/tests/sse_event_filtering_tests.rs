@@ -511,6 +511,10 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionAwaitingInput(_) => "SessionAwaitingInput",
         SessionEvent::SessionResumed(_) => "SessionResumed",
         SessionEvent::SessionEnded(_) => "SessionEnded",
+        SessionEvent::ProxyCredentialRotated(_) => "ProxyCredentialRotated",
+        SessionEvent::ProxyRateLimitAbsorbed(_) => "ProxyRateLimitAbsorbed",
+        SessionEvent::DispatcherRestarted(_) => "DispatcherRestarted",
+        SessionEvent::AntiHaltingResumeConfirmed(_) => "AntiHaltingResumeConfirmed",
     }
 }
 

@@ -64,7 +64,8 @@ mod monitor;
 
 pub use config::AntiHaltingConfig;
 pub use events::{
-    AntiHaltingEvent, BroadcastEventEmitter, ChannelEventEmitter, EventEmitter, LoggingEventEmitter,
+    AntiHaltingEvent, BroadcastEventEmitter, ChannelEventEmitter, EventEmitter,
+    LoggingEventEmitter, StallIncident,
 };
 pub use feedback::{
     AgentFeedback, FeedbackKind, feedback_from_classification, feedback_from_loop_pattern,

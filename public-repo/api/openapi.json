@@ -5433,6 +5433,41 @@
           }
         }
       },
+      "SessionAntiHaltingResumeConfirmedEvent": {
+        "type": "object",
+        "description": "Objective event: an anti-halting intervention **resumed forward progress**\nafter a detected stall — a recovery, not a detection.\n\nThe anti-halting subsystem historically emitted detections only\n(`StallDetected`, `TimeoutExtended`, …) with no session/incident identity.\nThis event closes an incident opened at stall-detection: it carries the\n`intervention_id` that identifies the stall incident and the session it kept\nalive. The metric counts it as an \"anti-halting intervention resumed\nprogress\" prevented halt, deduped by `(session_id, intervention_id)` — one\ncount per stall incident, not per retry.",
+        "required": [
+          "interventionId",
+          "stallType",
+          "timestamp"
+        ],
+        "properties": {
+          "interventionId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The incident/intervention identity opened at stall-detection and closed\nby this resume-confirmed event. UTF-8 encoded. The metric dedup key."
+          },
+          "stallType": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The stall category that was recovered (e.g. `interactive`, `deadlock`,\n`busy_loop`, `progress_timeout`). UTF-8 encoded (diagnostics/breakdown)."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionAwaitingInputEvent": {
         "type": "object",
         "description": "Session-lifecycle event: the session requested input and parked, going\n`Dormant` waiting on a human/Manager reply.\n\nCarries the opening request (e.g. the feedback-request id) so consumers can\ncorrelate the wait with the request that opened it.",
@@ -6015,6 +6050,38 @@
           "to": {
             "$ref": "#/components/schemas/SnapshotReference",
             "description": "Session end/head snapshot."
+          }
+        }
+      },
+      "SessionDispatcherRestartedEvent": {
+        "type": "object",
+        "description": "Objective event: the long-horizon loop driver respawned a fresh dispatcher\nsession to continue a campaign that would otherwise have ended (the \"outer\nrestart loop\", see `specs/Public/Long-Horizon-Task-Execution.md`).\n\nThe metric counts it as a \"dispatcher restarted\" prevented halt, deduped by\n`(session_id, campaign_id, restart_seq)`. A controlled `# Stop` halt is\n**not** recorded as a restart (the loop driver stops instead of respawning),\nso it is never counted.",
+        "required": [
+          "campaignId",
+          "restartSeq",
+          "timestamp"
+        ],
+        "properties": {
+          "campaignId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The campaign the dispatcher is continuing (minted at campaign start).\nUTF-8 encoded. Part of the metric dedup key."
+          },
+          "restartSeq": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The restart counter (1 for the first respawn, 2 for the second, …). Part\nof the metric dedup key so a re-emitted record for the same restart folds\ninto one count.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
           }
         }
       },
@@ -6637,6 +6704,98 @@
               }
             ],
             "description": "Session-lifecycle: the session terminated (completed/failed/cancelled)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxyCredentialRotatedEvent",
+                "description": "Objective: the proxy transparently rotated credentials and the retried\nupstream call succeeded (Prevented-Halts source)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_credential_rotated"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Objective: the proxy transparently rotated credentials and the retried\nupstream call succeeded (Prevented-Halts source)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxyRateLimitAbsorbedEvent",
+                "description": "Objective: the proxy absorbed a 429/529 throttle transparently\n(Prevented-Halts source)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_rate_limit_absorbed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Objective: the proxy absorbed a 429/529 throttle transparently\n(Prevented-Halts source)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionDispatcherRestartedEvent",
+                "description": "Objective: the loop driver respawned a fresh dispatcher to continue a\ncampaign (Prevented-Halts source)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "dispatcher_restarted"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Objective: the loop driver respawned a fresh dispatcher to continue a\ncampaign (Prevented-Halts source)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAntiHaltingResumeConfirmedEvent",
+                "description": "Objective: an anti-halting intervention resumed forward progress after a\ndetected stall (Prevented-Halts source)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "anti_halting_resume_confirmed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Objective: an anti-halting intervention resumed forward progress after a\ndetected stall (Prevented-Halts source)."
           }
         ]
       },
@@ -7700,6 +7859,97 @@
               "null"
             ],
             "minimum": 0
+          }
+        }
+      },
+      "SessionProxyCredentialRotatedEvent": {
+        "type": "object",
+        "description": "Objective event: the LLM API proxy transparently rotated/refreshed\ncredentials and the retried upstream call succeeded **without** forwarding\nthe fault/429 to the agent.\n\nRecorded by the proxy for its own audit/credential analytics; the\nPrevented-Halts metric (see `specs/Public/Prevented-Halts-Metric.md`) counts\nit as a \"credential rotation succeeded\" prevented halt, deduped by\n`(session_id, upstream_request_id, account_rotated_to)`. It is **not** a\nbespoke halting event — it is the proxy's own `CredentialSwitchEvent` promoted\nfrom a `warn!` log to a typed, recorded event.",
+        "required": [
+          "upstreamRequestId",
+          "provider",
+          "accountRotatedTo",
+          "triggerStatus",
+          "timestamp"
+        ],
+        "properties": {
+          "accountRotatedTo": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The account rotated **to** (part of the metric dedup key). UTF-8 encoded."
+          },
+          "provider": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Provider name (e.g. `anthropic`). UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "triggerStatus": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The upstream status that triggered the rotation (401/403/429).",
+            "minimum": 0
+          },
+          "upstreamRequestId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The upstream request whose retry succeeded after the rotation. UTF-8\nencoded for SSZ compatibility. Part of the metric dedup key so all\ninternal retries of one request fold into one count."
+          }
+        }
+      },
+      "SessionProxyRateLimitAbsorbedEvent": {
+        "type": "object",
+        "description": "Objective event: the proxy held a 429/529 capacity throttle and retried\ntransparently until success, never delivering the throttle to the agent.\n\nRecorded by the proxy per absorbed episode (was previously only a `warn!`\nlog). The metric counts it as a \"rate-limit absorbed\" prevented halt, deduped\nby `(session_id, upstream_request_id)` so all retries of one request fold into\none count.",
+        "required": [
+          "upstreamRequestId",
+          "attempts",
+          "cumulativeWaitMs",
+          "timestamp"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of throttle attempts absorbed for this request.",
+            "minimum": 0
+          },
+          "cumulativeWaitMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative wall-clock the proxy held the request open, ms.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "upstreamRequestId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The upstream request that was held + retried. UTF-8 encoded. The metric\ndedup key — every retry of one request records the same id."
           }
         }
       },

@@ -10,11 +10,23 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+
+# Anti-halting diagnostic crates
+ah-background-proc = { path = "../ah-background-proc" }
 ah-command-trace-proto = { workspace = true }
+ah-hang-diag = { path = "../ah-hang-diag" }
 ah-ipc = { workspace = true }
+ah-loop-detector = { path = "../ah-loop-detector" }
+ah-output-guard = { path = "../ah-output-guard" }
+ah-proc-contain = { path = "../ah-proc-contain" }
+ah-proc-inspect = { path = "../ah-proc-inspect" }
+ah-rest-api-contract = { workspace = true }
+ah-stall-detector = { path = "../ah-stall-detector" }
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = "0.8"
 futures = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 tempfile = "3"
 thiserror = "1.0"
 tokio = { version = "1.0", features = [
@@ -26,14 +38,3 @@ tokio = { version = "1.0", features = [
   "macros",
 ] }
 tracing = "0.1"
-
-# Anti-halting diagnostic crates
-ah-background-proc = { path = "../ah-background-proc" }
-ah-hang-diag = { path = "../ah-hang-diag" }
-ah-loop-detector = { path = "../ah-loop-detector" }
-ah-output-guard = { path = "../ah-output-guard" }
-ah-proc-contain = { path = "../ah-proc-contain" }
-ah-proc-inspect = { path = "../ah-proc-inspect" }
-ah-stall-detector = { path = "../ah-stall-detector" }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"

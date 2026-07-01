@@ -3155,7 +3155,11 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionStarted(_)
         | RestSessionEvent::SessionAwaitingInput(_)
         | RestSessionEvent::SessionResumed(_)
-        | RestSessionEvent::SessionEnded(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::SessionEnded(_)
+        | RestSessionEvent::ProxyCredentialRotated(_)
+        | RestSessionEvent::ProxyRateLimitAbsorbed(_)
+        | RestSessionEvent::DispatcherRestarted(_)
+        | RestSessionEvent::AntiHaltingResumeConfirmed(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
         | RestSessionEvent::Error(_)

@@ -2490,6 +2490,144 @@ pub struct SessionEndedEvent {
     pub timestamp: u64,
 }
 
+/// Objective event: the LLM API proxy transparently rotated/refreshed
+/// credentials and the retried upstream call succeeded **without** forwarding
+/// the fault/429 to the agent.
+///
+/// Recorded by the proxy for its own audit/credential analytics; the
+/// Prevented-Halts metric (see `specs/Public/Prevented-Halts-Metric.md`) counts
+/// it as a "credential rotation succeeded" prevented halt, deduped by
+/// `(session_id, upstream_request_id, account_rotated_to)`. It is **not** a
+/// bespoke halting event — it is the proxy's own `CredentialSwitchEvent` promoted
+/// from a `warn!` log to a typed, recorded event.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionProxyCredentialRotatedEvent {
+    /// The upstream request whose retry succeeded after the rotation. UTF-8
+    /// encoded for SSZ compatibility. Part of the metric dedup key so all
+    /// internal retries of one request fold into one count.
+    #[serde(
+        rename = "upstreamRequestId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub upstream_request_id: Vec<u8>,
+    /// Provider name (e.g. `anthropic`). UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub provider: Vec<u8>,
+    /// The account rotated **to** (part of the metric dedup key). UTF-8 encoded.
+    #[serde(
+        rename = "accountRotatedTo",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub account_rotated_to: Vec<u8>,
+    /// The upstream status that triggered the rotation (401/403/429).
+    #[serde(rename = "triggerStatus")]
+    pub trigger_status: u16,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Objective event: the proxy held a 429/529 capacity throttle and retried
+/// transparently until success, never delivering the throttle to the agent.
+///
+/// Recorded by the proxy per absorbed episode (was previously only a `warn!`
+/// log). The metric counts it as a "rate-limit absorbed" prevented halt, deduped
+/// by `(session_id, upstream_request_id)` so all retries of one request fold into
+/// one count.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionProxyRateLimitAbsorbedEvent {
+    /// The upstream request that was held + retried. UTF-8 encoded. The metric
+    /// dedup key — every retry of one request records the same id.
+    #[serde(
+        rename = "upstreamRequestId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub upstream_request_id: Vec<u8>,
+    /// Number of throttle attempts absorbed for this request.
+    pub attempts: u32,
+    /// Cumulative wall-clock the proxy held the request open, ms.
+    #[serde(rename = "cumulativeWaitMs")]
+    pub cumulative_wait_ms: u64,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Objective event: the long-horizon loop driver respawned a fresh dispatcher
+/// session to continue a campaign that would otherwise have ended (the "outer
+/// restart loop", see `specs/Public/Long-Horizon-Task-Execution.md`).
+///
+/// The metric counts it as a "dispatcher restarted" prevented halt, deduped by
+/// `(session_id, campaign_id, restart_seq)`. A controlled `# Stop` halt is
+/// **not** recorded as a restart (the loop driver stops instead of respawning),
+/// so it is never counted.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionDispatcherRestartedEvent {
+    /// The campaign the dispatcher is continuing (minted at campaign start).
+    /// UTF-8 encoded. Part of the metric dedup key.
+    #[serde(
+        rename = "campaignId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub campaign_id: Vec<u8>,
+    /// The restart counter (1 for the first respawn, 2 for the second, …). Part
+    /// of the metric dedup key so a re-emitted record for the same restart folds
+    /// into one count.
+    #[serde(rename = "restartSeq")]
+    pub restart_seq: u32,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Objective event: an anti-halting intervention **resumed forward progress**
+/// after a detected stall — a recovery, not a detection.
+///
+/// The anti-halting subsystem historically emitted detections only
+/// (`StallDetected`, `TimeoutExtended`, …) with no session/incident identity.
+/// This event closes an incident opened at stall-detection: it carries the
+/// `intervention_id` that identifies the stall incident and the session it kept
+/// alive. The metric counts it as an "anti-halting intervention resumed
+/// progress" prevented halt, deduped by `(session_id, intervention_id)` — one
+/// count per stall incident, not per retry.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAntiHaltingResumeConfirmedEvent {
+    /// The incident/intervention identity opened at stall-detection and closed
+    /// by this resume-confirmed event. UTF-8 encoded. The metric dedup key.
+    #[serde(
+        rename = "interventionId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub intervention_id: Vec<u8>,
+    /// The stall category that was recovered (e.g. `interactive`, `deadlock`,
+    /// `busy_loop`, `progress_timeout`). UTF-8 encoded (diagnostics/breakdown).
+    #[serde(
+        rename = "stallType",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub stall_type: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -2545,6 +2683,18 @@ pub enum SessionEvent {
     SessionResumed(SessionResumedEvent),
     /// Session-lifecycle: the session terminated (completed/failed/cancelled).
     SessionEnded(SessionEndedEvent),
+    /// Objective: the proxy transparently rotated credentials and the retried
+    /// upstream call succeeded (Prevented-Halts source).
+    ProxyCredentialRotated(SessionProxyCredentialRotatedEvent),
+    /// Objective: the proxy absorbed a 429/529 throttle transparently
+    /// (Prevented-Halts source).
+    ProxyRateLimitAbsorbed(SessionProxyRateLimitAbsorbedEvent),
+    /// Objective: the loop driver respawned a fresh dispatcher to continue a
+    /// campaign (Prevented-Halts source).
+    DispatcherRestarted(SessionDispatcherRestartedEvent),
+    /// Objective: an anti-halting intervention resumed forward progress after a
+    /// detected stall (Prevented-Halts source).
+    AntiHaltingResumeConfirmed(SessionAntiHaltingResumeConfirmedEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -2589,6 +2739,10 @@ impl SessionEvent {
             SessionEvent::SessionAwaitingInput(event) => event.timestamp,
             SessionEvent::SessionResumed(event) => event.timestamp,
             SessionEvent::SessionEnded(event) => event.timestamp,
+            SessionEvent::ProxyCredentialRotated(event) => event.timestamp,
+            SessionEvent::ProxyRateLimitAbsorbed(event) => event.timestamp,
+            SessionEvent::DispatcherRestarted(event) => event.timestamp,
+            SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
         }
     }
 
@@ -3007,6 +3161,69 @@ impl SessionEvent {
     /// `outcome` (completed / failed / cancelled).
     pub fn session_ended(outcome: SessionEndOutcome, timestamp: u64) -> Self {
         Self::SessionEnded(SessionEndedEvent { outcome, timestamp })
+    }
+
+    /// Create a `ProxyCredentialRotated` objective event (a transparent
+    /// credential rotation whose retried upstream call succeeded). See
+    /// `specs/Public/Prevented-Halts-Metric.md`.
+    pub fn proxy_credential_rotated(
+        upstream_request_id: impl Into<String>,
+        provider: impl Into<String>,
+        account_rotated_to: impl Into<String>,
+        trigger_status: u16,
+        timestamp: u64,
+    ) -> Self {
+        Self::ProxyCredentialRotated(SessionProxyCredentialRotatedEvent {
+            upstream_request_id: upstream_request_id.into().into_bytes(),
+            provider: provider.into().into_bytes(),
+            account_rotated_to: account_rotated_to.into().into_bytes(),
+            trigger_status,
+            timestamp,
+        })
+    }
+
+    /// Create a `ProxyRateLimitAbsorbed` objective event (a 429/529 held and
+    /// retried transparently until success).
+    pub fn proxy_rate_limit_absorbed(
+        upstream_request_id: impl Into<String>,
+        attempts: u32,
+        cumulative_wait_ms: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::ProxyRateLimitAbsorbed(SessionProxyRateLimitAbsorbedEvent {
+            upstream_request_id: upstream_request_id.into().into_bytes(),
+            attempts,
+            cumulative_wait_ms,
+            timestamp,
+        })
+    }
+
+    /// Create a `DispatcherRestarted` objective event (the loop driver respawned
+    /// a fresh dispatcher to continue a campaign).
+    pub fn dispatcher_restarted(
+        campaign_id: impl Into<String>,
+        restart_seq: u32,
+        timestamp: u64,
+    ) -> Self {
+        Self::DispatcherRestarted(SessionDispatcherRestartedEvent {
+            campaign_id: campaign_id.into().into_bytes(),
+            restart_seq,
+            timestamp,
+        })
+    }
+
+    /// Create an `AntiHaltingResumeConfirmed` objective event (an intervention
+    /// resumed forward progress after a detected stall).
+    pub fn anti_halting_resume_confirmed(
+        intervention_id: impl Into<String>,
+        stall_type: impl Into<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::AntiHaltingResumeConfirmed(SessionAntiHaltingResumeConfirmedEvent {
+            intervention_id: intervention_id.into().into_bytes(),
+            stall_type: stall_type.into().into_bytes(),
+            timestamp,
+        })
     }
 }
 

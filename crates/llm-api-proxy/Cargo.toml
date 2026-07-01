@@ -12,17 +12,17 @@ repository.workspace = true
 
 [dependencies]
 
-# Multi-pattern exact-match tokenization for outbound secret shielding.
-aho-corasick = "1.1"
-
 # Additional utilities
 ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
-glob = { workspace = true }
+
+# Multi-pattern exact-match tokenization for outbound secret shielding.
+aho-corasick = "1.1"
 
 # LLM API clients
 anthropic-ai-sdk = "0.2"
@@ -43,6 +43,7 @@ config = "0.15"
 # gzip/deflate Content-Encoding handling on the outbound request body (M5).
 flate2 = "1"
 futures = "0.3"
+glob = { workspace = true }
 h2 = "0.4"
 # Hex encoding of known values (encoding-aware matching, M5) and outbound body
 # decode/encode helpers.

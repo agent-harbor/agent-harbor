@@ -201,6 +201,87 @@ pub enum AntiHaltingEvent {
         #[serde(default = "current_timestamp")]
         timestamp_secs: u64,
     },
+
+    /// An anti-halting intervention **resumed forward progress** after a
+    /// detected stall — a recovery, not a detection.
+    ///
+    /// This is the event the prevented-halts metric counts (see
+    /// `specs/Public/Prevented-Halts-Metric.md`). Unlike the detection events
+    /// above (which carry only a `pid`), it carries an **incident identity**:
+    /// the `session_id` it kept alive and the `intervention_id` opened at
+    /// stall-detection ([`StallIncident`]). The metric dedups by
+    /// `(session_id, intervention_id)` — one count per stall incident, not per
+    /// internal retry inside the recovery.
+    ResumeConfirmed {
+        /// The session the intervention kept progressing.
+        session_id: String,
+        /// The incident/intervention identity opened at stall-detection.
+        intervention_id: String,
+        /// The stall category that was recovered (e.g. `interactive`,
+        /// `deadlock`, `busy_loop`, `progress_timeout`).
+        stall_type: String,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+}
+
+/// A stall incident identity: opened when a stall is detected, closed by a
+/// [`AntiHaltingEvent::ResumeConfirmed`] when the intervention resumes progress.
+///
+/// The anti-halting subsystem historically emitted detections with only a `pid`
+/// and no session/incident id, so a recovery could not be attributed to the
+/// session it kept alive. This is the minimal identity the prevented-halts
+/// metric needs to count one prevented halt per stall incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StallIncident {
+    /// The session the stalled process belongs to.
+    pub session_id: String,
+    /// The unique intervention identity for this incident.
+    pub intervention_id: String,
+    /// The stall category detected.
+    pub stall_type: String,
+}
+
+impl StallIncident {
+    /// Open a new incident with a freshly-minted `intervention_id`.
+    #[must_use]
+    pub fn open(session_id: impl Into<String>, stall_type: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            intervention_id: format!("intervention-{}", uuid_v4_like()),
+            stall_type: stall_type.into(),
+        }
+    }
+
+    /// Close the incident with a resume-confirmed event: the intervention
+    /// resumed forward progress. This is the objective event the prevented-halts
+    /// metric counts.
+    #[must_use]
+    pub fn resume_confirmed(&self) -> AntiHaltingEvent {
+        AntiHaltingEvent::ResumeConfirmed {
+            session_id: self.session_id.clone(),
+            intervention_id: self.intervention_id.clone(),
+            stall_type: self.stall_type.clone(),
+            timestamp_secs: current_timestamp(),
+        }
+    }
+}
+
+/// Minimal, dependency-free unique-id source for an intervention identity.
+///
+/// The anti-halting crate deliberately avoids a `uuid` dependency; a monotonic
+/// counter mixed with the current nanosecond clock is sufficient to make each
+/// opened incident distinct within a process.
+fn uuid_v4_like() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}-{seq:x}")
 }
 
 impl AntiHaltingEvent {
@@ -218,6 +299,7 @@ impl AntiHaltingEvent {
             Self::StallDetected { .. } => "stall_detected",
             Self::ProgressMonitoringStarted { .. } => "progress_monitoring_started",
             Self::ProgressMonitoringStopped { .. } => "progress_monitoring_stopped",
+            Self::ResumeConfirmed { .. } => "resume_confirmed",
         }
     }
 
@@ -234,7 +316,8 @@ impl AntiHaltingEvent {
             | Self::ProgressMonitoringStopped { pid, .. } => Some(*pid),
             Self::FeedbackGenerated { .. }
             | Self::LoopDetected { .. }
-            | Self::StallDetected { .. } => None,
+            | Self::StallDetected { .. }
+            | Self::ResumeConfirmed { .. } => None,
         }
     }
 
@@ -251,7 +334,31 @@ impl AntiHaltingEvent {
             | Self::LoopDetected { timestamp_secs, .. }
             | Self::StallDetected { timestamp_secs, .. }
             | Self::ProgressMonitoringStarted { timestamp_secs, .. }
-            | Self::ProgressMonitoringStopped { timestamp_secs, .. } => *timestamp_secs,
+            | Self::ProgressMonitoringStopped { timestamp_secs, .. }
+            | Self::ResumeConfirmed { timestamp_secs, .. } => *timestamp_secs,
+        }
+    }
+
+    /// If this is a `ResumeConfirmed` recovery, project it onto the recorded
+    /// [`ah_rest_api_contract::SessionEvent`] the prevented-halts metric counts.
+    /// Detection events return `None` — the metric counts recoveries, not
+    /// detections.
+    #[must_use]
+    pub fn to_session_event(&self) -> Option<ah_rest_api_contract::SessionEvent> {
+        match self {
+            Self::ResumeConfirmed {
+                intervention_id,
+                stall_type,
+                timestamp_secs,
+                ..
+            } => Some(
+                ah_rest_api_contract::SessionEvent::anti_halting_resume_confirmed(
+                    intervention_id.clone(),
+                    stall_type.clone(),
+                    *timestamp_secs,
+                ),
+            ),
+            _ => None,
         }
     }
 
@@ -643,5 +750,49 @@ mod tests {
         assert!(emitter.is_active());
         emitter.emit(AntiHaltingEvent::diagnostic_started(123, 1));
         // Should not panic, just logs
+    }
+
+    // A stall incident carries a session/intervention identity and its
+    // resume-confirmed recovery projects onto the objective SessionEvent the
+    // prevented-halts metric counts; detections do NOT project (the metric
+    // counts recoveries, not detections). Session-Analytics M1;
+    // specs/Public/Prevented-Halts-Metric.md.
+    #[test]
+    fn resume_confirmed_incident_projects_onto_session_event() {
+        let incident = StallIncident::open("sess-x", "interactive");
+        assert!(incident.intervention_id.starts_with("intervention-"));
+        assert_eq!(incident.session_id, "sess-x");
+
+        let resume = incident.resume_confirmed();
+        assert_eq!(resume.event_type(), "resume_confirmed");
+        assert_eq!(resume.pid(), None);
+
+        let session_event = resume
+            .to_session_event()
+            .expect("resume-confirmed projects onto a SessionEvent");
+        match session_event {
+            ah_rest_api_contract::SessionEvent::AntiHaltingResumeConfirmed(ev) => {
+                assert_eq!(
+                    String::from_utf8_lossy(&ev.intervention_id),
+                    incident.intervention_id
+                );
+                assert_eq!(String::from_utf8_lossy(&ev.stall_type), "interactive");
+            }
+            other => panic!("expected AntiHaltingResumeConfirmed, got {other:?}"),
+        }
+
+        // A detection event does NOT project — the metric counts recoveries.
+        assert!(
+            AntiHaltingEvent::stall_detected("analysis_paralysis", 300)
+                .to_session_event()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stall_incidents_get_distinct_intervention_ids() {
+        let a = StallIncident::open("s", "deadlock");
+        let b = StallIncident::open("s", "deadlock");
+        assert_ne!(a.intervention_id, b.intervention_id);
     }
 }

@@ -230,7 +230,11 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         SessionEvent::SessionStarted(_)
         | SessionEvent::SessionAwaitingInput(_)
         | SessionEvent::SessionResumed(_)
-        | SessionEvent::SessionEnded(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::SessionEnded(_)
+        | SessionEvent::ProxyCredentialRotated(_)
+        | SessionEvent::ProxyRateLimitAbsorbed(_)
+        | SessionEvent::DispatcherRestarted(_)
+        | SessionEvent::AntiHaltingResumeConfirmed(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

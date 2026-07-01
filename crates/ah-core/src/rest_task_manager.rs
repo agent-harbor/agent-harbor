@@ -506,6 +506,51 @@ where
                 tool_execution_id: None,
                 ts: datetime_ts,
             },
+            ah_rest_api_contract::SessionEvent::ProxyCredentialRotated(event) => {
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!(
+                        "proxy rotated credentials to {} (trigger {})",
+                        String::from_utf8_lossy(&event.account_rotated_to),
+                        event.trigger_status
+                    ),
+                    tool_execution_id: None,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::ProxyRateLimitAbsorbed(event) => {
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!(
+                        "proxy absorbed rate limit ({} attempts, {} ms)",
+                        event.attempts, event.cumulative_wait_ms
+                    ),
+                    tool_execution_id: None,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "dispatcher restarted (campaign {}, seq {})",
+                    String::from_utf8_lossy(&event.campaign_id),
+                    event.restart_seq
+                ),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            },
+            ah_rest_api_contract::SessionEvent::AntiHaltingResumeConfirmed(event) => {
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!(
+                        "anti-halting resume confirmed (intervention {}, stall {})",
+                        String::from_utf8_lossy(&event.intervention_id),
+                        String::from_utf8_lossy(&event.stall_type)
+                    ),
+                    tool_execution_id: None,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }

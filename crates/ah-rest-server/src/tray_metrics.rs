@@ -360,7 +360,11 @@ fn classify(event: &SessionEvent) -> (u64, bool) {
         | SessionEvent::SessionStarted(_)
         | SessionEvent::SessionAwaitingInput(_)
         | SessionEvent::SessionResumed(_)
-        | SessionEvent::SessionEnded(_) => (0, true),
+        | SessionEvent::SessionEnded(_)
+        | SessionEvent::ProxyCredentialRotated(_)
+        | SessionEvent::ProxyRateLimitAbsorbed(_)
+        | SessionEvent::DispatcherRestarted(_)
+        | SessionEvent::AntiHaltingResumeConfirmed(_) => (0, true),
     }
 }
 

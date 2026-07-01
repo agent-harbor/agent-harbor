@@ -2376,6 +2376,10 @@ impl LlmApiProxy {
                 // Structured proxy-wait capture: this held-open interval is
                 // rate-limit-absorb time the agent waited (Session-Analytics M0).
                 timing.add_rate_limit_wait(wait);
+                // Objective prevented-halt evidence: one absorbed-throttle
+                // attempt for this request. All attempts fold into one episode
+                // (Session-Analytics M1, dedup key = upstream_request_id).
+                timing.add_rate_limit_absorb_attempt(wait.as_millis() as u64);
                 tokio::time::sleep(wait).await;
                 continue;
             }
@@ -2451,6 +2455,18 @@ impl LlmApiProxy {
                 session_switch_count: switch_count,
             };
             warn!("{}", event);
+            // Objective prevented-halt evidence: a transparent rotation whose
+            // retried upstream call will (on the next loop iteration) succeed
+            // without forwarding the fault to the agent. Promoted from the
+            // `warn!` above to typed data the prevented-halts metric counts
+            // (Session-Analytics M1). The retry outcome is confirmed by the loop
+            // continuing to a successful `Ok(response)` return; a rotation that
+            // then exhausts credentials returns early above and is not recorded.
+            timing.add_rotation(CredentialRotation {
+                provider: event.provider.clone(),
+                account_rotated_to: event.to_account.clone(),
+                trigger_status: status,
+            });
 
             active_account = credential.account_name.clone();
             active_provider = provider_with_credential_set(&active_provider, &credential);
@@ -3019,13 +3035,59 @@ pub struct ProviderResponse {
 /// doing, not the model's; surfacing them as structured data is what lets
 /// `ah_analytics::wait_time` decompose model-wait vs proxy-wait rather than
 /// inferring from a response-receipt timestamp alone.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestWaitTiming {
     /// Cumulative time spent rotating/refreshing credentials transparently, ms.
     pub credential_wait_ms: u64,
     /// Cumulative time spent absorbing 429/529 capacity throttles (holding +
     /// retrying) transparently, ms.
     pub rate_limit_wait_ms: u64,
+    /// Objective prevented-halt evidence accumulated over this request's
+    /// transparent recovery (credential rotations that succeeded, capacity
+    /// throttles that were absorbed). Promoted from `warn!`-only logs to typed
+    /// data the recorder turns into `SessionEvent`s the prevented-halts metric
+    /// counts (Session-Analytics M1, see
+    /// `specs/Public/Prevented-Halts-Metric.md`).
+    pub prevented_halts: PreventedHaltEvidence,
+}
+
+/// Objective prevented-halt evidence the proxy accumulates while recovering a
+/// single upstream request transparently.
+///
+/// This is the promotion of the proxy's already-computed
+/// [`CredentialSwitchEvent`] + absorbed-throttle data from `warn!` logs to typed
+/// objective events. It is deliberately *not* a "halting prevention" event: it
+/// carries the objective facts (which account we rotated to, how many throttle
+/// attempts we absorbed) that the prevented-halts derivation selects and counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreventedHaltEvidence {
+    /// Successful transparent credential rotations, in order. Each entry is the
+    /// account we rotated **to** whose retried upstream call then succeeded.
+    /// One `ProxyCredentialRotated` objective event per entry.
+    pub rotations: Vec<CredentialRotation>,
+    /// The absorbed-throttle episode for this request, if any 429/529 was held
+    /// and retried transparently. `Some` ⇒ one `ProxyRateLimitAbsorbed` event.
+    pub rate_limit_absorbed: Option<RateLimitAbsorbed>,
+}
+
+/// A single successful transparent credential rotation (objective).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialRotation {
+    /// Provider name (e.g. `anthropic`).
+    pub provider: String,
+    /// The account rotated **to** (dedup-key component).
+    pub account_rotated_to: String,
+    /// The upstream status that triggered the rotation (401/403/429).
+    pub trigger_status: u16,
+}
+
+/// The absorbed 429/529 capacity-throttle episode for one request (objective).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RateLimitAbsorbed {
+    /// Number of throttle attempts absorbed for this request.
+    pub attempts: u32,
+    /// Cumulative wall-clock the proxy held the request open, ms.
+    pub cumulative_wait_ms: u64,
 }
 
 impl RequestWaitTiming {
@@ -3037,6 +3099,65 @@ impl RequestWaitTiming {
     /// Record additional rate-limit-absorb wait.
     pub fn add_rate_limit_wait(&mut self, d: Duration) {
         self.rate_limit_wait_ms = self.rate_limit_wait_ms.saturating_add(d.as_millis() as u64);
+    }
+
+    /// Record a successful transparent credential rotation (objective evidence
+    /// the prevented-halts metric counts).
+    pub fn add_rotation(&mut self, rotation: CredentialRotation) {
+        self.prevented_halts.rotations.push(rotation);
+    }
+
+    /// Record one absorbed throttle attempt for this request. The first call
+    /// opens the episode; subsequent calls accumulate into the same episode so
+    /// all retries of one request fold into a single prevented-halt count.
+    pub fn add_rate_limit_absorb_attempt(&mut self, wait_ms: u64) {
+        let episode = self
+            .prevented_halts
+            .rate_limit_absorbed
+            .get_or_insert_with(RateLimitAbsorbed::default);
+        episode.attempts = episode.attempts.saturating_add(1);
+        episode.cumulative_wait_ms = episode.cumulative_wait_ms.saturating_add(wait_ms);
+    }
+}
+
+impl PreventedHaltEvidence {
+    /// Materialize the accumulated objective evidence into the recorded
+    /// [`ah_rest_api_contract::SessionEvent`]s the prevented-halts metric reads.
+    ///
+    /// `upstream_request_id` is the id of the upstream request this evidence
+    /// belongs to (the metric's dedup-key component); `timestamp` is the Unix
+    /// second to stamp on the emitted events. Called by the recorder layer once
+    /// the overall request has succeeded — a rotation/absorb whose request
+    /// ultimately failed is never surfaced here (the proxy returns early on
+    /// exhaustion), matching the spec's "retried call succeeded" condition.
+    pub fn to_session_events(
+        &self,
+        upstream_request_id: &str,
+        timestamp: u64,
+    ) -> Vec<ah_rest_api_contract::SessionEvent> {
+        let mut events = Vec::new();
+        for rotation in &self.rotations {
+            events.push(
+                ah_rest_api_contract::SessionEvent::proxy_credential_rotated(
+                    upstream_request_id,
+                    rotation.provider.clone(),
+                    rotation.account_rotated_to.clone(),
+                    rotation.trigger_status,
+                    timestamp,
+                ),
+            );
+        }
+        if let Some(absorbed) = &self.rate_limit_absorbed {
+            events.push(
+                ah_rest_api_contract::SessionEvent::proxy_rate_limit_absorbed(
+                    upstream_request_id,
+                    absorbed.attempts,
+                    absorbed.cumulative_wait_ms,
+                    timestamp,
+                ),
+            );
+        }
+        events
     }
 }
 
@@ -4338,5 +4459,68 @@ mod tests {
         // Should return None when exhausted
         assert!(get_next_credential(&session_config, "test").is_none());
         assert!(!has_more_credentials(&session_config, "test"));
+    }
+
+    /// The proxy's objective prevented-halt evidence (promoted from `warn!`
+    /// logs) materializes into the recorded `SessionEvent`s the prevented-halts
+    /// metric counts, with all absorbed-throttle attempts of one request folded
+    /// into a single episode (Session-Analytics M1;
+    /// specs/Public/Prevented-Halts-Metric.md).
+    #[test]
+    fn prevented_halt_evidence_materializes_objective_session_events() {
+        use ah_rest_api_contract::SessionEvent;
+
+        let mut timing = RequestWaitTiming::default();
+        // Two absorbed throttle attempts of ONE request → one episode.
+        timing.add_rate_limit_absorb_attempt(1000);
+        timing.add_rate_limit_absorb_attempt(2000);
+        // One successful transparent rotation.
+        timing.add_rotation(CredentialRotation {
+            provider: "anthropic".to_string(),
+            account_rotated_to: "acct-b".to_string(),
+            trigger_status: 429,
+        });
+
+        let absorbed = timing
+            .prevented_halts
+            .rate_limit_absorbed
+            .as_ref()
+            .expect("an absorbed-throttle episode was opened");
+        assert_eq!(absorbed.attempts, 2);
+        assert_eq!(absorbed.cumulative_wait_ms, 3000);
+
+        let events = timing.prevented_halts.to_session_events("req-42", 500);
+        assert_eq!(events.len(), 2, "one rotation event + one rate-limit event");
+
+        let rotated = events
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::ProxyCredentialRotated(ev) => Some(ev),
+                _ => None,
+            })
+            .expect("a ProxyCredentialRotated event");
+        assert_eq!(
+            String::from_utf8_lossy(&rotated.upstream_request_id),
+            "req-42"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&rotated.account_rotated_to),
+            "acct-b"
+        );
+        assert_eq!(rotated.trigger_status, 429);
+
+        let absorbed_ev = events
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::ProxyRateLimitAbsorbed(ev) => Some(ev),
+                _ => None,
+            })
+            .expect("a ProxyRateLimitAbsorbed event");
+        assert_eq!(
+            String::from_utf8_lossy(&absorbed_ev.upstream_request_id),
+            "req-42"
+        );
+        assert_eq!(absorbed_ev.attempts, 2);
+        assert_eq!(absorbed_ev.cumulative_wait_ms, 3000);
     }
 }

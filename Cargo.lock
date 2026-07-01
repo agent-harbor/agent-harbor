@@ -878,8 +878,10 @@ dependencies = [
 name = "ah-analytics"
 version = "0.4.0"
 dependencies = [
+ "ah-command-trace-server",
  "ah-hang-diag",
  "ah-rest-api-contract",
+ "llm-api-proxy",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -1350,6 +1352,7 @@ dependencies = [
  "ah-output-guard",
  "ah-proc-contain",
  "ah-proc-inspect",
+ "ah-rest-api-contract",
  "ah-stall-detector",
  "ethereum_ssz",
  "futures",
@@ -10855,6 +10858,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-ipc",
+ "ah-rest-api-contract",
  "ah-scenario-format",
  "aho-corasick",
  "anthropic-ai-sdk",
@@ -10937,6 +10941,7 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
  "ah-lib-loader",
+ "ah-rest-api-contract",
  "anyhow",
  "chrono",
  "clap",

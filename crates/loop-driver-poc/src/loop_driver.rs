@@ -115,6 +115,21 @@ pub struct LoopDriver {
 
     /// Current iteration count
     iteration: usize,
+
+    /// Campaign identity minted at construction, carried on every
+    /// `dispatcher_restart` objective event so the prevented-halts metric can
+    /// dedup by `(session_id, campaign_id, restart_seq)`
+    /// (see `specs/Public/Prevented-Halts-Metric.md`). Consumed by
+    /// [`LoopDriver::record_dispatcher_restart`] at the outer-restart site; the
+    /// POC's `run()` does not yet reach the outer restart loop.
+    #[allow(dead_code)]
+    campaign_id: String,
+
+    /// The outer-restart counter. `0` means no dispatcher has been respawned
+    /// yet; each transparent respawn increments it and is used as the
+    /// `restart_seq` of the emitted objective event.
+    #[allow(dead_code)]
+    restart_seq: u32,
 }
 
 impl LoopDriver {
@@ -131,7 +146,38 @@ impl LoopDriver {
         Self {
             config,
             iteration: 0,
+            campaign_id: format!("campaign-{}", uuid::Uuid::new_v4()),
+            restart_seq: 0,
         }
+    }
+
+    /// The campaign identity minted for this driver (dedup-key component of the
+    /// `dispatcher_restart` prevented-halts source).
+    #[allow(dead_code)] // consumed at the outer-restart site + verification tests
+    pub fn campaign_id(&self) -> &str {
+        &self.campaign_id
+    }
+
+    /// Record a transparent dispatcher restart: the loop driver respawned a
+    /// fresh dispatcher session to continue the campaign that would otherwise
+    /// have ended (the "outer restart loop" of
+    /// `specs/Public/Long-Horizon-Task-Execution.md`).
+    ///
+    /// Mints the next `restart_seq` and returns the objective
+    /// [`ah_rest_api_contract::SessionEvent::DispatcherRestarted`] event the
+    /// prevented-halts metric counts. A controlled `# Stop` halt does NOT call
+    /// this (the driver stops instead of respawning), so it is never counted.
+    #[allow(dead_code)] // wired at the outer-restart site; exercised by tests
+    pub fn record_dispatcher_restart(
+        &mut self,
+        timestamp: u64,
+    ) -> ah_rest_api_contract::SessionEvent {
+        self.restart_seq = self.restart_seq.saturating_add(1);
+        ah_rest_api_contract::SessionEvent::dispatcher_restarted(
+            self.campaign_id.clone(),
+            self.restart_seq,
+            timestamp,
+        )
     }
 
     /// Run the full loop: Implementation → Coordinator → Reviews → Supervisor
@@ -626,5 +672,36 @@ impl LoopDriver {
         );
 
         Ok((branch.branch_id, session_ids))
+    }
+}
+
+#[cfg(test)]
+mod prevented_halts_tests {
+    use super::*;
+    use ah_rest_api_contract::SessionEvent;
+
+    // Verifies the loop-driver outer-restart site records a `dispatcher_restart`
+    // objective event with a minted `campaign_id` and the restart counter used as
+    // `restart_seq` (Session-Analytics M1; specs/Public/Prevented-Halts-Metric.md).
+    #[test]
+    fn record_dispatcher_restart_mints_campaign_and_increments_seq() {
+        let mut driver = LoopDriver::new(LoopConfig::default());
+        let campaign = driver.campaign_id().to_string();
+        assert!(campaign.starts_with("campaign-"));
+
+        let first = driver.record_dispatcher_restart(1_000);
+        let second = driver.record_dispatcher_restart(2_000);
+
+        match (first, second) {
+            (SessionEvent::DispatcherRestarted(a), SessionEvent::DispatcherRestarted(b)) => {
+                assert_eq!(String::from_utf8_lossy(&a.campaign_id), campaign);
+                assert_eq!(String::from_utf8_lossy(&b.campaign_id), campaign);
+                assert_eq!(a.restart_seq, 1);
+                assert_eq!(b.restart_seq, 2);
+                assert_eq!(a.timestamp, 1_000);
+                assert_eq!(b.timestamp, 2_000);
+            }
+            _ => panic!("expected DispatcherRestarted events"),
+        }
     }
 }
