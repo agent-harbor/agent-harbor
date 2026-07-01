@@ -312,6 +312,13 @@ export interface SubmitOptions {
   extendedThinking?: boolean;
   /** Thinking token budget (service-specific) */
   thinkingBudget?: number;
+  /**
+   * Reasoning / intelligence mode to select before submitting. Either an
+   * `ah ask` thinking level (`instant` | `think` | `xthink` | `deep-think`) or a
+   * literal service menu label. The adapter selects it explicitly on every
+   * submit because ChatGPT persists the last-used mode across sessions.
+   */
+  mode?: string;
   /** Hint that this is a deep research query — use longer stability threshold */
   deepResearch?: boolean;
 }

@@ -378,6 +378,8 @@ pub struct ResolvedAskExpertConfig {
     /// When enabled, the chat service performs more thorough research with multi-step
     /// web searches before responding. Supported by ChatGPT and Gemini.
     pub deep_research: bool,
+    /// Reasoning/intelligence mode the adapter selects before submitting.
+    pub thinking_level: ah_config_types::ask::ThinkingLevel,
 }
 
 impl AskExpertArgs {
@@ -455,6 +457,7 @@ impl AskExpertArgs {
             stream,
             browser_executable: None,
             deep_research,
+            thinking_level: ah_config_types::ask::ThinkingLevel::default(),
         }
     }
 
@@ -616,6 +619,11 @@ pub(crate) struct SubmitResearchBriefOptions {
     /// Supported by ChatGPT and Gemini.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) deep_research: Option<bool>,
+    /// Reasoning/intelligence mode the browser adapter selects before submitting
+    /// (e.g. `deep-think` → ChatGPT "Pro Extended"). Serialized as `thinkingLevel`;
+    /// omitted for the default `instant` so unaware adapters are unaffected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) thinking_level: Option<String>,
 }
 
 fn build_submit_research_brief_params(
@@ -635,7 +643,17 @@ fn build_submit_research_brief_params(
             } else {
                 None
             },
+            thinking_level: thinking_level_option(resolved.thinking_level),
         }),
+    }
+}
+
+/// Map a thinking level to the wire value the adapter selects, omitting the
+/// default `instant` (no explicit selection needed / avoids churn).
+pub(crate) fn thinking_level_option(level: ah_config_types::ask::ThinkingLevel) -> Option<String> {
+    match level {
+        ah_config_types::ask::ThinkingLevel::Instant => None,
+        other => Some(other.to_string()),
     }
 }
 
@@ -1797,6 +1815,7 @@ pub(crate) struct ProviderResult {
 /// A `DisplaySession` must be provided to ensure a display is available
 /// (on headless Linux, this launches a nested Wayland compositor).
 #[allow(clippy::disallowed_methods, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_chat_service(
     question: &str,
     service: ChatService,
@@ -1804,6 +1823,7 @@ pub(crate) fn query_chat_service(
     timeout_secs: u64,
     stream: bool,
     deep_research: bool,
+    thinking_level: ah_config_types::ask::ThinkingLevel,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
@@ -1822,8 +1842,16 @@ pub(crate) fn query_chat_service(
     // Wayland display (nested compositor in headless, native display otherwise).
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
 
-    // Wait for RPC server to be ready
-    let ready_timeout = Duration::from_secs(30);
+    // Wait for RPC server to be ready. Electron cold-start (vite bundle load +
+    // Chromium spawn) can exceed 30s on a heavily loaded host (parallel builds /
+    // test suites), so allow a generous window; overridable via
+    // AH_ELECTRON_READY_TIMEOUT_SECS.
+    let ready_timeout = Duration::from_secs(
+        std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120),
+    );
     if let Err(err) = client.wait_for_ready(ready_timeout) {
         let _ = client.shutdown();
         return Err(err);
@@ -1838,6 +1866,7 @@ pub(crate) fn query_chat_service(
             timeout: timeout_secs,
             stream,
             deep_research: if deep_research { Some(true) } else { None },
+            thinking_level: thinking_level_option(thinking_level),
         }),
     };
 

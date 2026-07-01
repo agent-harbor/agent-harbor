@@ -346,6 +346,7 @@ impl ResearchArgs {
             timeout_secs: timeout,
             stream,
             deep_research: true,
+            thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
         };
 
         // Create output directory upfront

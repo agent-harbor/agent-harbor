@@ -288,6 +288,13 @@ export interface SubmitResearchBriefRequest {
     stream?: boolean;
     /** Optional model selection (provider-specific). */
     model?: string;
+    /**
+     * Reasoning / intelligence mode to select before submitting. An `ah ask`
+     * thinking level (`instant` | `think` | `xthink` | `deep-think`) or a literal
+     * service menu label. Selected explicitly on every submit because ChatGPT
+     * persists the last-used mode across sessions.
+     */
+    thinkingLevel?: string;
     /** Window width. Default: 1280 */
     width?: number;
     /** Window height. Default: 900 */
@@ -323,6 +330,8 @@ export interface ContinueResearchBriefRequest {
     timeout?: number;
     /** Whether to stream events (default: true). */
     stream?: boolean;
+    /** Reasoning / intelligence mode to (re)select before the follow-up. */
+    thinkingLevel?: string;
   };
 }
 
@@ -1938,6 +1947,7 @@ export class AutomationRpcServer {
           })
         : adapter.submitPrompt(frame, request.researchBrief, {
             timeout: timeoutMs,
+            mode: request.options?.thinkingLevel,
           });
 
       for await (const event of eventGenerator) {
@@ -2128,6 +2138,7 @@ export class AutomationRpcServer {
 
       const eventGenerator = session.adapter.submitPrompt(session.frame, prompt, {
         timeout: timeoutMs,
+        mode: (params as ContinueResearchBriefRequest).options?.thinkingLevel,
       });
 
       for await (const event of eventGenerator) {
@@ -2290,6 +2301,13 @@ export class AutomationRpcServer {
 
       if (options.model !== undefined && typeof options.model !== 'string') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.model must be a string');
+      }
+
+      if (options.thinkingLevel !== undefined && typeof options.thinkingLevel !== 'string') {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.thinkingLevel must be a string',
+        );
       }
 
       if (options.width !== undefined && typeof options.width !== 'number') {

@@ -8,6 +8,7 @@
 use crate::cloud_coding::{self, ProviderResult};
 use crate::display_session::DisplaySession;
 use crate::provider_discovery::Provider;
+use ah_config_types::ask::ThinkingLevel;
 use anyhow::Result;
 use std::process::Command;
 use std::sync::Arc;
@@ -19,6 +20,10 @@ pub(crate) struct QueryConfig {
     pub timeout_secs: u64,
     pub stream: bool,
     pub deep_research: bool,
+    /// Reasoning/intelligence mode the browser adapter should select before
+    /// submitting (e.g. `deep-think` → ChatGPT "Pro Extended"). Sent on every
+    /// query because chat UIs persist the last-used mode.
+    pub thinking_level: ThinkingLevel,
 }
 
 /// Query multiple providers in parallel and collect results.
@@ -119,6 +124,7 @@ async fn query_single(
                     config.timeout_secs,
                     config.stream,
                     config.deep_research,
+                    config.thinking_level,
                     &display_session,
                 )
                 .unwrap_or_else(|e| ProviderResult {

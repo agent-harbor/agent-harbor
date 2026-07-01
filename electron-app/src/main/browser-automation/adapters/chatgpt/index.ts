@@ -377,6 +377,13 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
+    // ChatGPT remembers the last-used intelligence/reasoning mode across sessions,
+    // so the requested mode must be selected explicitly on every submit. Without
+    // this the query silently runs in whatever mode was last active.
+    if (options?.mode) {
+      await this.selectIntelligenceMode(frame, options.mode);
+    }
+
     // Step 1: Put the prompt into the composer. A very large prompt won't fit in
     // the message textarea (and would blow the context if it did), so paste it —
     // ChatGPT converts a large pasted buffer into a file attachment. A short
@@ -1042,6 +1049,129 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     'button:has-text("o3")',
     'button:has-text("o1")',
   ];
+
+  /**
+   * Maps an `ah ask` thinking level to the exact label of a ChatGPT composer
+   * "Intelligence" menu item. The current UI (GPT-5.x) exposes the reasoning
+   * effort as a radio list on the composer's mode dropdown:
+   *   Instant · Medium · High · Extra High · Pro Extended
+   * where **Pro Extended** is the Pro model at maximum effort. `deep-think` must
+   * map to Pro Extended (the "Pro / Extended Thinking" mode) rather than the
+   * non-Pro "Extra High" reasoning level.
+   */
+  private static readonly INTELLIGENCE_MODE_LABELS: Record<string, string[]> = {
+    // Preferred label first; later entries are fallbacks for UI label drift.
+    instant: ['Instant'],
+    think: ['High', 'Medium'],
+    xthink: ['Extra High', 'High'],
+    'deep-think': ['Pro Extended', 'Pro'],
+  };
+
+  /**
+   * Explicitly select the composer "Intelligence" / reasoning mode.
+   *
+   * ChatGPT persists the last-used mode across sessions, so a query that needs a
+   * specific mode (e.g. `--deep-think` → Pro Extended) must set it every time or
+   * it silently inherits whatever was last active. The mode control lives on the
+   * composer as a `button[aria-haspopup="menu"]` whose text is the current mode;
+   * opening it reveals a `role="menu"` of `role="menuitemradio"` options, one per
+   * level, with `aria-checked="true"` on the active one.
+   *
+   * @param frame - the Playwright frame hosting the ChatGPT UI
+   * @param level - the `ah ask` thinking level (`instant`|`think`|`xthink`|`deep-think`)
+   *                or a literal menu label (e.g. `"Pro Extended"`).
+   */
+  async selectIntelligenceMode(frame: Frame, level: string): Promise<void> {
+    const candidates = ChatGptAdapter.INTELLIGENCE_MODE_LABELS[level] ?? [level];
+    const allKnownLabels = ['Instant', 'Medium', 'High', 'Extra High', 'Pro Extended', 'Pro'];
+
+    // 1. Wait for the composer mode button to render (page load is flaky under load).
+    const findModeButton = () =>
+      frame.evaluateHandle((labels: string[]) => {
+        const btns = Array.from(
+          document.querySelectorAll('button[aria-haspopup="menu"]'),
+        ) as HTMLElement[];
+        // The composer mode button's text is exactly one of the known mode labels.
+        return (
+          btns.find(b => {
+            const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
+            return labels.some(l => t === l || t.startsWith(l));
+          }) || null
+        );
+      }, allKnownLabels);
+
+    let modeButton = null as Awaited<ReturnType<typeof findModeButton>> | null;
+    const deadline = Date.now() + ChatGptAdapter.MODEL_SELECTION_TIMEOUT_MS * 2;
+    while (Date.now() < deadline) {
+      const handle = await findModeButton();
+      if (handle.asElement()) {
+        modeButton = handle;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 500));
+    }
+    const buttonEl = modeButton?.asElement();
+    if (!buttonEl) {
+      throw ChatError.elementNotFound(
+        'Composer intelligence-mode button',
+        'button[aria-haspopup="menu"] with a mode label',
+      );
+    }
+
+    // 2. If the target mode is already active, nothing to do.
+    const currentText = ((await buttonEl.textContent()) || '').replace(/\s+/g, ' ').trim();
+    if (candidates.some(c => currentText === c || currentText.startsWith(c))) {
+      return;
+    }
+
+    // 3. Open the menu and click the matching radio option.
+    await (buttonEl as unknown as { click: () => Promise<void> }).click();
+    await frame
+      .waitForSelector('[role="menu"] [role="menuitemradio"]', {
+        state: 'visible',
+        timeout: ChatGptAdapter.MODEL_SELECTION_TIMEOUT_MS,
+      })
+      .catch(() => {
+        /* fall through to the click attempt, which will throw if truly absent */
+      });
+
+    const clicked = await frame.evaluate((labels: string[]) => {
+      const items = Array.from(
+        document.querySelectorAll('[role="menuitemradio"], [role="menuitem"]'),
+      ) as HTMLElement[];
+      for (const label of labels) {
+        const item = items.find(el => {
+          const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          return t === label || t.startsWith(label);
+        });
+        if (item) {
+          item.click();
+          return label;
+        }
+      }
+      return null;
+    }, candidates);
+
+    if (!clicked) {
+      await frame.page().keyboard.press('Escape').catch(() => {});
+      throw ChatError.elementNotFound(
+        `Intelligence mode option for "${level}"`,
+        `menuitemradio matching ${candidates.join(' | ')}`,
+      );
+    }
+
+    // 4. Confirm the button now reflects the selected mode (best-effort).
+    await new Promise(r => setTimeout(r, 600));
+    const after = ((await buttonEl.textContent().catch(() => '')) || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!candidates.some(c => after === c || after.startsWith(c))) {
+      // Not fatal — the click registered — but log so mismatches are visible.
+      console.error(
+        `[chatgpt] selectIntelligenceMode: requested "${clicked}" but button shows "${after}"`,
+      );
+    }
+  }
 
   /**
    * Open the composer plus menu and wait for the Radix tools menu to become visible.

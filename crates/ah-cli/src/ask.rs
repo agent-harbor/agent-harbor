@@ -184,8 +184,10 @@ impl AskArgs {
         // Resolve question from positional arg, --prompt-file, or stdin
         let question = self.resolve_question()?;
 
-        // Resolve thinking level (deep-research defaults to deep-think)
-        let _thinking_level = self.resolve_thinking_level(&ask_config);
+        // Resolve thinking level (deep-research defaults to deep-think). This
+        // selects the browser adapter's reasoning mode (e.g. deep-think →
+        // ChatGPT "Pro Extended") on every query.
+        let thinking_level = self.resolve_thinking_level(&ask_config);
 
         // Resolve streaming
         let stream = if self.stream {
@@ -277,6 +279,7 @@ impl AskArgs {
             timeout_secs: timeout,
             stream,
             deep_research,
+            thinking_level,
         };
 
         let results = parallel_query::query_parallel(&question, &providers, &query_config).await;
