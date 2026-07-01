@@ -2471,6 +2471,22 @@ export class ApiClient {
         return this.request(`/sessions/${encodeURIComponent(id)}/fs-snapshots${suffix ? `?${suffix}` : ''}`);
     }
     /**
+     * Reclaims disk space by deleting the selected session filesystem snapshots.
+     *
+     * Pinned snapshots (the active snapshot and branch points with live
+     * descendants) are rejected server-side and reported in `rejected`; the
+     * response returns the recomputed session footprint so the caller can update
+     * the storage bar and the Task Details "changes recorded" chip live.
+     *
+     * Backs `POST /api/v1/sessions/:id/fs-snapshots/reclaim`.
+     */
+    async reclaimSessionFsSnapshots(id, request) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/fs-snapshots/reclaim`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
      * Creates a filesystem snapshot on a session timeline.
      */
     async createSessionFsSnapshot(id, request) {

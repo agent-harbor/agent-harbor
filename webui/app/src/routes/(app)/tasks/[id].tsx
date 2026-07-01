@@ -66,6 +66,14 @@ import { SessionBreadcrumbs } from '../../../components/task-details/SessionBrea
 import { ManagerPopupHeader } from '../../../components/task-details/ManagerPopupHeader';
 import { SessionTimelineScrubber } from '../../../components/task-details/SessionTimelineScrubber';
 import { OpenInIdeButton } from '../../../components/task-details/OpenInIdeButton';
+import { SnapshotBrowser } from '../../../components/task-details/SnapshotBrowser';
+import { TaskHealthChips } from '../../../components/task-details/TaskHealthChips';
+import {
+  countPreventedHaltEvents,
+  deriveTaskHealthChips,
+  type HealthChipNavIntent,
+  type PreventedHaltSourceEvent,
+} from '../../../viewmodel/task-health-chips-vm';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -97,6 +105,9 @@ import type {
   SnapshotDiffFileStat,
   SnapshotDiffResponse,
   SessionTimelineResponse,
+  SessionFsSnapshot,
+  SessionSnapshotFootprint,
+  FsSnapshotProvider,
   TaskSessionsResponse,
 } from '../../../lib/api';
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
@@ -268,6 +279,13 @@ export default function TaskDetailsPage() {
   const [filePreviews, setFilePreviews] = createSignal<Record<string, FilePreviewState>>({});
   const [diffError, setDiffError] = createSignal<string | null>(null);
   const [sessionFilesError, setSessionFilesError] = createSignal<string | null>(null);
+  // Session-Analytics M4: recorded-changes browser panel (opened by the
+  // "N changes recorded · S MB" chip) and a live footprint override applied
+  // after a reclaim so the header chip updates without a refetch.
+  const [showSnapshotBrowser, setShowSnapshotBrowser] = createSignal(false);
+  const [footprintOverride, setFootprintOverride] = createSignal<SessionSnapshotFootprint | null>(
+    null,
+  );
   const taskDetailsLayout = createMemo(
     () =>
       new TaskDetailsLayoutVM({
@@ -441,6 +459,21 @@ export default function TaskDetailsPage() {
       if (!sessionId) return null;
       try {
         return await apiClient.getSessionTimeline(sessionId);
+      } catch {
+        return null;
+      }
+    },
+  );
+
+  // Session-Analytics M4: the session's recorded changes (filesystem snapshots)
+  // + footprint, backing the header "N changes recorded · S MB" chip and the
+  // Snapshot Browser reclamation surface.
+  const [sessionFsSnapshotsData, { refetch: refetchSessionFsSnapshots }] = createResource(
+    focusedSessionId,
+    async sessionId => {
+      if (!sessionId) return null;
+      try {
+        return await apiClient.listSessionFsSnapshots(sessionId);
       } catch {
         return null;
       }
@@ -816,6 +849,62 @@ export default function TaskDetailsPage() {
     }
     return events;
   });
+
+  // Session-Analytics M4: derive the Task Details header health chips.
+  //
+  // - changes-recorded + disk footprint come from the fs-snapshots endpoint
+  //   (a live footprint override, set after a reclaim, takes precedence);
+  // - halts-prevented is derived from the session event stream, mirroring the
+  //   analytics metric (`crates/ah-analytics/src/prevented_halts.rs`).
+  const recordedChanges = createMemo<SessionFsSnapshot[]>(
+    () => sessionFsSnapshotsData()?.snapshots ?? [],
+  );
+
+  const sessionFootprint = createMemo<SessionSnapshotFootprint | null>(
+    () => footprintOverride() ?? sessionFsSnapshotsData()?.footprint ?? null,
+  );
+
+  const preventedHaltsCount = createMemo(() =>
+    countPreventedHaltEvents(initialActivityEvents() as unknown as PreventedHaltSourceEvent[]),
+  );
+
+  const healthChips = createMemo(() => {
+    const sessionId = focusedSessionId();
+    if (!sessionId) return null;
+    const footprint = sessionFootprint();
+    return deriveTaskHealthChips({
+      sessionId,
+      preventedHalts: preventedHaltsCount(),
+      changesRecorded: footprint?.snapshotCount ?? recordedChanges().length,
+      diskBytes: footprint?.totalNominalBytes ?? 0,
+    });
+  });
+
+  // Reset the post-reclaim footprint override + close the browser when the
+  // focused session changes so stale state never leaks across sessions.
+  createEffect(() => {
+    focusedSessionId();
+    setFootprintOverride(null);
+    setShowSnapshotBrowser(false);
+  });
+
+  const handleHealthChipActivate = (intent: HealthChipNavIntent) => {
+    if (intent.target === 'snapshot-browser') {
+      setShowSnapshotBrowser(true);
+      return;
+    }
+    // analytics-session deep-link seam — the destination Analytics screen lands
+    // in SA M5; navigating to the route is the stable M4 navigation seam.
+    navigate(intent.route);
+  };
+
+  const handleReclaimSnapshots = async (snapshotIds: string[]) => {
+    const sessionId = focusedSessionId();
+    if (!sessionId) {
+      throw new Error('No focused session for reclaim');
+    }
+    return apiClient.reclaimSessionFsSnapshots(sessionId, { snapshotIds });
+  };
 
   const handleFeedbackRespond = async (feedbackId: string, response: unknown) => {
     const id = taskScopedId();
@@ -1310,6 +1399,13 @@ export default function TaskDetailsPage() {
             class="flex min-w-0 flex-[1_1_30rem] flex-wrap items-center justify-end gap-2"
             data-testid="task-details-header-controls"
           >
+            {/* Session-Analytics M4: session-health chips (halts prevented +
+                changes recorded · disk). Halts deep-links to Session Analytics
+                (SA M5 seam); changes opens the Snapshot Browser. */}
+            <Show when={healthChips()}>
+              <TaskHealthChips chips={healthChips()!} onActivate={handleHealthChipActivate} />
+            </Show>
+
             <Show when={pendingFeedbackCount() > 0}>
               <FeedbackBadge
                 pendingCount={pendingFeedbackCount()}
@@ -1604,6 +1700,54 @@ export default function TaskDetailsPage() {
             </>
           }
         />
+
+        {/* Session-Analytics M4: AgentFS Snapshot Browser recorded-changes
+            management surface, opened by the "changes recorded" chip. Reclaim
+            updates the footprint override so the header chip refreshes live. */}
+        <Show when={showSnapshotBrowser()}>
+          <div
+            class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-6"
+            data-testid="snapshot-browser-overlay"
+          >
+            <div class="max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-bdr-subtle bg-surface-page p-5 shadow-2xl">
+              <div class="mb-4 flex items-center justify-between">
+                <h3 class="text-sm font-semibold text-heading">Recorded changes</h3>
+                <button
+                  type="button"
+                  class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:text-heading"
+                  data-testid="snapshot-browser-close"
+                  onClick={() => setShowSnapshotBrowser(false)}
+                >
+                  Close
+                </button>
+              </div>
+              <SnapshotBrowser
+                snapshots={recordedChanges().map(change => ({
+                  id: change.id,
+                  sessionId: focusedSessionId() ?? '',
+                  label: change.label,
+                  provider: change.provider as FsSnapshotProvider,
+                  createdAt: change.snapshot.createdAt,
+                  size: change.nominalBytes,
+                  isBranchPoint: (change.usedInBranches?.length ?? 0) > 0,
+                }))}
+                branches={[]}
+                providerStatus={{
+                  provider: recordedChanges()[0]?.provider ?? 'agentfs',
+                  available: true,
+                  snapshotCount: sessionFootprint()?.snapshotCount ?? recordedChanges().length,
+                }}
+                recordedChanges={recordedChanges()}
+                {...(sessionFootprint() ? { footprint: sessionFootprint()! } : {})}
+                onReclaim={handleReclaimSnapshots}
+                onFootprintChange={footprint => {
+                  setFootprintOverride(footprint);
+                  void refetchSessionFsSnapshots();
+                }}
+              />
+            </div>
+          </div>
+        </Show>
       </div>
     </Show>
   );

@@ -13,12 +13,14 @@
  * rendering and user interaction.
  */
 
-import { createSignal, For, Show } from 'solid-js';
+import { createMemo, createSignal, For, Show } from 'solid-js';
 import type {
   FsSnapshot,
   FsBranch,
   FsProviderStatus,
   FsSnapshotProvider,
+  SessionFsSnapshot,
+  SessionSnapshotFootprint,
 } from '@agent-harbor/rest-client';
 
 import {
@@ -30,6 +32,12 @@ import {
   calculateStorageUsage,
   type SnapshotTreeNode,
 } from '../../viewmodel/snapshot-vm.js';
+import {
+  SnapshotBrowserStore,
+  isSnapshotSelectable,
+  snapshotFreeableBytes,
+  type ReclaimFn,
+} from '../../viewmodel/snapshot-browser-store.js';
 
 // =============================================================================
 // Props
@@ -46,6 +54,30 @@ export interface SnapshotBrowserProps {
   currentSnapshotId?: string;
   /** Called when "Create Branch" is clicked on a snapshot */
   onCreateBranch?: (snapshotId: string, branchName: string) => void;
+
+  // ---------------------------------------------------------------------------
+  // Recorded-changes reclamation (Session-Analytics M4)
+  // ---------------------------------------------------------------------------
+  /**
+   * The session's recorded changes (SA M2 `SessionFsSnapshot` shape, from
+   * `GET /sessions/:id/fs-snapshots`). When provided, the browser renders the
+   * multi-select + delete/reclaim management surface.
+   */
+  recordedChanges?: SessionFsSnapshot[];
+  /** The session footprint backing the storage bar and the total-reclaimable display. */
+  footprint?: SessionSnapshotFootprint;
+  /** Provider total space in bytes for the used/total storage bar (optional). */
+  totalSpaceBytes?: number;
+  /**
+   * Reclaim boundary — wraps `client.reclaimSessionFsSnapshots`. Required to
+   * enable the "Delete Selected" action.
+   */
+  onReclaim?: ReclaimFn;
+  /**
+   * Called after a reclaim with the server-recomputed footprint so the parent
+   * (Task Details header) can update the "N changes recorded · S MB" chip live.
+   */
+  onFootprintChange?: (footprint: SessionSnapshotFootprint) => void;
 }
 
 // =============================================================================
@@ -87,6 +119,52 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
       props.onCreateBranch?.(snapId, newBranchName().trim());
       setBranchDialogSnapshotId(null);
       setNewBranchName('');
+    }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Recorded-changes reclamation (SA M4)
+  //
+  // The store owns the multi-select + reclaim logic; the component mirrors its
+  // state through a `tick` signal bumped after every mutation so Solid
+  // re-derives the rendered rows, footer, and storage bar.
+  // ---------------------------------------------------------------------------
+  const [tick, setTick] = createSignal(0);
+  const bump = () => setTick(t => t + 1);
+  const [confirmingReclaim, setConfirmingReclaim] = createSignal(false);
+
+  // Re-create the store when the recorded-changes data identity changes (e.g.
+  // an external refetch). The store then owns the state until the next reset.
+  const reclaimStore = createMemo<SnapshotBrowserStore | null>(() => {
+    if (!props.recordedChanges || !props.footprint || !props.onReclaim) return null;
+    return new SnapshotBrowserStore({
+      // The reclaim boundary (`onReclaim`) already binds the session id; the
+      // store's own id is only an identity tag here.
+      sessionId: props.currentSnapshotId ?? 'session',
+      snapshots: props.recordedChanges,
+      footprint: props.footprint,
+      reclaim: props.onReclaim,
+      ...(props.totalSpaceBytes !== undefined ? { totalSpaceBytes: props.totalSpaceBytes } : {}),
+    });
+  });
+
+  const reclaimBar = () => {
+    tick();
+    return reclaimStore()?.storageBar;
+  };
+  const recordedRows = () => {
+    tick();
+    return reclaimStore()?.snapshots ?? [];
+  };
+
+  const handleReclaim = async () => {
+    const store = reclaimStore();
+    if (!store || !store.canReclaim) return;
+    const outcome = await store.reclaimSelected();
+    bump();
+    setConfirmingReclaim(false);
+    if (outcome) {
+      props.onFootprintChange?.(outcome.footprint);
     }
   };
 
@@ -214,6 +292,181 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
           </div>
         </Show>
       </div>
+
+      {/* Recorded-changes reclamation surface (SA M4). Rendered only when the
+          session's recorded changes + footprint + reclaim boundary are wired. */}
+      <Show when={reclaimStore()}>
+        <div
+          class="rounded-lg border border-bdr-subtle bg-surface-card"
+          data-testid="snapshot-reclamation"
+        >
+          {/* Footprint / storage summary bar */}
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-bdr-subtle p-3">
+            <div class="text-sm text-heading">
+              <span class="font-medium" data-testid="reclamation-count">
+                {reclaimBar()!.snapshotCount} recorded change
+                {reclaimBar()!.snapshotCount !== 1 ? 's' : ''}
+              </span>
+              <span class="ml-2 text-xs text-muted" data-testid="reclamation-footprint">
+                {reclaimBar()!.nominalLabel}
+              </span>
+            </div>
+            <div class="flex items-center gap-3">
+              <Show
+                when={reclaimBar()!.reclaimableReportable}
+                fallback={
+                  <span class="text-xs text-muted" data-testid="reclamation-reclaimable">
+                    reclaimable: not reported
+                  </span>
+                }
+              >
+                <span class="text-xs text-muted" data-testid="reclamation-reclaimable">
+                  {reclaimBar()!.reclaimableLabel} reclaimable
+                </span>
+              </Show>
+              <Show when={reclaimBar()!.usageLabel}>
+                <div class="flex items-center gap-2 min-w-[160px]">
+                  <div class="flex-1 h-2 rounded-full bg-surface-hover overflow-hidden">
+                    <div
+                      class={`h-full rounded-full transition-all ${
+                        reclaimBar()!.percent > 90
+                          ? 'bg-red-400'
+                          : reclaimBar()!.percent > 70
+                            ? 'bg-amber-400'
+                            : 'bg-brand-primary'
+                      }`}
+                      style={{ width: `${reclaimBar()!.percent}%` }}
+                      data-testid="reclamation-storage-bar"
+                    />
+                  </div>
+                  <span class="text-xs text-muted whitespace-nowrap">
+                    {reclaimBar()!.usageLabel}
+                  </span>
+                </div>
+              </Show>
+            </div>
+          </div>
+
+          {/* Recorded-change rows with multi-select */}
+          <div class="divide-y divide-bdr-subtle">
+            <For each={recordedRows()}>
+              {change => {
+                const store = () => reclaimStore()!;
+                const selectable = () => isSnapshotSelectable(change);
+                const checked = () => {
+                  tick();
+                  return store().isSelected(change.id);
+                };
+                return (
+                  <div
+                    class={`flex items-center gap-3 p-3 ${selectable() ? '' : 'opacity-50'}`}
+                    data-testid="reclamation-row"
+                    data-snapshot-id={change.id}
+                    data-pinned={change.pinned ? 'true' : 'false'}
+                  >
+                    <input
+                      type="checkbox"
+                      class="h-4 w-4 shrink-0 accent-brand-primary"
+                      checked={checked()}
+                      disabled={!selectable()}
+                      aria-label={`Select ${change.label}`}
+                      data-testid="reclamation-checkbox"
+                      onChange={() => {
+                        store().toggle(change.id);
+                        bump();
+                      }}
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2">
+                        <span class="truncate text-sm text-heading">{change.label}</span>
+                        <Show when={change.pinned}>
+                          <span
+                            class="inline-flex items-center rounded-full border border-amber-500/20 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400"
+                            data-testid="reclamation-pinned-badge"
+                            title={change.pinnedReason ?? 'pinned'}
+                          >
+                            Pinned
+                          </span>
+                        </Show>
+                      </div>
+                      <div class="text-xs text-muted">
+                        {getSnapshotAge(change.snapshot.createdAt)}
+                      </div>
+                    </div>
+                    <div class="shrink-0 text-right">
+                      <div class="text-xs text-muted">
+                        {formatSnapshotSize(change.nominalBytes)}
+                      </div>
+                      <div
+                        class="text-[11px] text-brand-primary"
+                        data-testid="reclamation-row-reclaimable"
+                      >
+                        {formatSnapshotSize(snapshotFreeableBytes(change))} reclaimable
+                      </div>
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+
+          {/* Footer: selection summary + Delete Selected */}
+          <div class="flex flex-wrap items-center justify-between gap-3 border-t border-bdr-subtle p-3">
+            <div class="text-xs text-muted" data-testid="reclamation-selection-summary">
+              {reclaimStore()!.selectedCount} selected ·{' '}
+              {formatSnapshotSize(reclaimStore()!.bytesToFree)} to free
+            </div>
+            <div class="flex items-center gap-2">
+              <Show when={reclaimStore()!.lastRejected.length > 0}>
+                <span class="text-[11px] text-amber-400" data-testid="reclamation-rejected">
+                  {reclaimStore()!.lastRejected.length} pinned skipped
+                </span>
+              </Show>
+              <button
+                type="button"
+                class="rounded-lg bg-red-500/90 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={!reclaimStore()!.canReclaim}
+                data-testid="reclamation-delete-selected"
+                onClick={() => setConfirmingReclaim(true)}
+              >
+                Delete Selected
+              </button>
+            </div>
+          </div>
+        </div>
+      </Show>
+
+      {/* Reclaim confirmation dialog */}
+      <Show when={confirmingReclaim() && reclaimStore()}>
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+          <div class="w-96 rounded-xl border border-bdr-subtle bg-surface-page p-6 shadow-xl">
+            <h4 class="mb-2 text-sm font-semibold text-heading">Delete recorded changes?</h4>
+            <p class="mb-4 text-xs text-muted">
+              This permanently deletes {reclaimStore()!.selectedCount} recorded change
+              {reclaimStore()!.selectedCount !== 1 ? 's' : ''} and frees{' '}
+              {formatSnapshotSize(reclaimStore()!.bytesToFree)}. Pinned changes are skipped. This
+              cannot be undone.
+            </p>
+            <div class="flex justify-end gap-2">
+              <button
+                type="button"
+                class="rounded-lg px-3 py-1.5 text-xs text-secondary transition-colors hover:text-heading"
+                onClick={() => setConfirmingReclaim(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="rounded-lg bg-red-500/90 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-500"
+                data-testid="reclamation-confirm-delete"
+                onClick={() => void handleReclaim()}
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      </Show>
 
       <div class="flex gap-4">
         {/* Snapshot Timeline */}

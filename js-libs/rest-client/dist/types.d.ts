@@ -3840,6 +3840,11 @@ export interface SessionFsSnapshot {
     label: string;
     provider: string;
     snapshot: SessionFsSnapshotRef;
+    nominalBytes: number;
+    reclaimableBytes?: number;
+    reportability: string;
+    pinned?: boolean;
+    pinnedReason?: string;
     branchable: boolean;
     usedInBranches: string[];
     description?: string;
@@ -3876,9 +3881,29 @@ export interface ListSessionFsSnapshotsQuery {
     branchable?: boolean;
     limit?: number;
 }
+export interface SessionSnapshotFootprint {
+    snapshotCount: number;
+    totalNominalBytes: number;
+    totalReclaimableBytes: number;
+    reclaimableReportable: boolean;
+}
 export interface ListSessionFsSnapshotsResponse {
     snapshots: SessionFsSnapshot[];
     total: number;
+    footprint: SessionSnapshotFootprint;
+}
+export interface ReclaimSessionFsSnapshotsRequest {
+    snapshotIds: string[];
+}
+export interface ReclaimSnapshotRejection {
+    id: string;
+    reason: string;
+    message: string;
+}
+export interface ReclaimSessionFsSnapshotsResponse {
+    deleted: string[];
+    rejected: ReclaimSnapshotRejection[];
+    footprint: SessionSnapshotFootprint;
 }
 export interface CreateSessionMomentRequest {
     label?: string;

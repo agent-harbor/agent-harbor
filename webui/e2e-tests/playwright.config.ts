@@ -174,6 +174,13 @@ export default defineConfig({
         '**/complete-rest-m1-task-details.spec.ts',
         '**/complete-rest-m5-conversation-export-downloads.spec.ts',
         '**/complete-rest-m9-task-details-snapshot-diff.spec.ts',
+        // Session-Analytics M4: Task Details health chips (halts prevented +
+        // changes recorded · disk) and the Snapshot Browser recorded-changes
+        // reclamation surface, driven against the real SSR /tasks/:id route
+        // with the session + fs-snapshots + reclaim endpoints doubled via
+        // MockServerClient + `page.route`.
+        '**/session-analytics-m4-health-chips.spec.ts',
+        '**/session-analytics-m4-snapshot-reclaim.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',

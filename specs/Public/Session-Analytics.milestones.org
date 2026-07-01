@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Implement M0 — the analytics foundation: the metric store + generic event-stream metric processor + session schema (role, project_id) + lifecycle-event consumption. The prevented-halts metric is then built on it in M1, like any other derived metric.
   :last_updated: 2026-07-01
-  :current_milestone: M2
+  :current_milestone: M4
   :executive_summary: Planned: prevented-halts metric + open-source session/project/global analytics, replacing the raw snapshot count with a prevented-halts indicator and adding snapshot/disk reclamation and an Analytics screen.
   :END:
 
@@ -178,35 +178,40 @@
 
 ** M4: WebUI Task Details Indicators & Changes Reclamation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1 M2
    :END:
 
 *** Deliverables
-    - [ ] Add "N halts prevented" and "N changes recorded · S MB" chips to the Task Details header per [[file:WebUI-PRD.md][WebUI PRD]]
-    - [ ] Extend the AgentFS Snapshot Browser with multi-select, reclaimable display, pinned rows, and delete/reclaim
-    - [ ] Chips deep-link: halts-prevented to the Analytics session view, changes-recorded to the Snapshot Browser
+    - [X] Add "N halts prevented" and "N changes recorded · S MB" chips to the Task Details header per [[file:WebUI-PRD.md][WebUI PRD]] — =webui/shared/src/viewmodel/task-health-chips-vm.ts= (=deriveTaskHealthChips=; =countPreventedHaltEvents= mirrors =crates/ah-analytics/src/prevented_halts.rs= dedup over the =session_resumed{deliverer=manager}=/=proxy_*=/=dispatcher_restarted=/=anti_halting_resume_confirmed= source events) rendered by =webui/shared/src/components/task-details/TaskHealthChips.tsx=; wired into =webui/app/src/routes/(app)/tasks/[id].tsx= header (changes count + disk from the =listSessionFsSnapshots= footprint)
+    - [X] Extend the AgentFS Snapshot Browser with multi-select, reclaimable display, pinned rows, and delete/reclaim — =webui/shared/src/viewmodel/snapshot-browser-store.ts= (=SnapshotBrowserStore=: multi-select rejecting pinned rows, bytes-to-free, =reclaimSelected= via =POST /sessions/:id/fs-snapshots/reclaim=, live footprint/storage-bar update) rendered by the extended =webui/shared/src/components/task-details/SnapshotBrowser.tsx= (=snapshot-reclamation= panel); reclaim client method added in =js-libs/rest-client/src/client.ts= (=reclaimSessionFsSnapshots=)
+    - [X] Chips deep-link: halts-prevented to the Analytics session view, changes-recorded to the Snapshot Browser — =task-health-chips-vm.ts= (=haltsPreventedNavIntent= → =/analytics/sessions/:id=, the SA M5 destination seam mirroring the TUI =SessionViewerNavIntent::OpenAnalyticsForSession=; =changesRecordedNavIntent= → Snapshot Browser); the halts route resolves to a documented placeholder view =webui/app/src/routes/(app)/analytics/sessions/[id].tsx= (full Analytics screen lands in SA M5), and the changes chip opens the Snapshot Browser panel in the Task Details route
 
 *** Verification
     - test_name: test_webui_task_details_health_chips_store
       description: Lowest layer (=webui/app/src/**/__tests__/= Vitest) — the store/viewmodel derives the halts-prevented and changes-recorded+disk chips and their deep-link targets from session data
-      status: pending
+      status: passing
+      evidence: =webui/app/src/viewmodel/__tests__/task-health-chips-vm.test.ts= (8 tests) — =yarn vitest run= green
 
     - test_name: test_webui_snapshot_browser_store_delete_reclaim
       description: Lowest layer — the snapshot-browser store handles multi-select + delete/reclaim and rejects pinned rows, updating the storage bar
-      status: pending
+      status: passing
+      evidence: =webui/app/src/viewmodel/__tests__/snapshot-browser-store.test.ts= (10 tests) — =yarn vitest run= green
 
     - test_name: scenario_webui_task_details_chips_and_reclaim
       description: Scenario layer (=webui/app/src/test/__tests__/=, fake time) — multi-step flow: chips render, opening the browser, selecting and reclaiming updates the chip
-      status: pending
+      status: passing
+      evidence: =webui/app/src/test/__tests__/session-analytics-m4-scenario.test.ts= — fake-timer flow (chips → open browser → select + reclaim → chip updates), =yarn vitest run= green
 
     - test_name: e2e_webui_task_details_health_chips
       description: Higher layer (Playwright, =webui/e2e-tests/=) — Task Details shows the chips with correct values and links
       status: pending
+      note: Spec written and registered (=webui/e2e-tests/tests/session-analytics-m4-health-chips.spec.ts=, added to the =browser-tests= project). Environment-blocked in this sandbox: the mock REST control server is not running, so =MockServerClient.setSessionsState= returns 404 — the sibling =complete-rest-m1-task-details.spec.ts= fails identically here. Not run to a pass; do not mark passing until executed against the full e2e harness (=webui/e2e-tests/start-servers.sh=).
 
     - test_name: e2e_webui_snapshot_browser_delete_reclaims
       description: The Snapshot Browser deletes selected recorded changes, rejects pinned ones, and updates the storage bar and chip
       status: pending
+      note: Spec written and registered (=webui/e2e-tests/tests/session-analytics-m4-snapshot-reclaim.spec.ts=, added to the =browser-tests= project). Same environment block as above (mock REST control server not running in this sandbox).
 
 ** M5: Analytics Screen (TUI + WebUI)
    :PROPERTIES:

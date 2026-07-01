@@ -1,0 +1,65 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * TaskHealthChips component (Session-Analytics M4).
+ *
+ * Renders the two session-health chips on the Task Details header:
+ * - **⛨ N halts prevented** — deep-links to the Session Analytics session view.
+ * - **◳ N changes recorded · S MB** — opens the AgentFS Snapshot Browser.
+ *
+ * Pure view: all counts/labels/deep-link intents come from the
+ * `task-health-chips-vm` ViewModel; this component maps semantic state to
+ * glyphs + styling and forwards activation as a navigation intent.
+ */
+
+import type {
+  TaskHealthChips as TaskHealthChipsVM,
+  HealthChipNavIntent,
+} from '../../viewmodel/task-health-chips-vm.js';
+
+const CHIP_GLYPH = {
+  'halts-prevented': '⛨', // ⛨
+  'changes-recorded': '◳', // ◳
+} as const;
+
+export interface TaskHealthChipsProps {
+  /** The derived chips from `deriveTaskHealthChips`. */
+  chips: TaskHealthChipsVM;
+  /** Called when a chip is activated, with its deep-link navigation intent. */
+  onActivate: (intent: HealthChipNavIntent) => void;
+}
+
+export const TaskHealthChips = (props: TaskHealthChipsProps) => {
+  const chipClass =
+    'inline-flex items-center gap-1 rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs text-secondary transition-colors hover:border-brand-primary/50 hover:text-heading focus:outline-none focus:ring-1 focus:ring-brand-primary';
+
+  return (
+    <div class="flex flex-shrink-0 items-center gap-2" data-testid="task-health-chips">
+      <button
+        type="button"
+        class={chipClass}
+        data-testid={props.chips.haltsPrevented.testId}
+        data-nav-target={props.chips.haltsPrevented.nav.target}
+        data-nav-route={props.chips.haltsPrevented.nav.route}
+        title="View prevented halts in Session Analytics"
+        onClick={() => props.onActivate(props.chips.haltsPrevented.nav)}
+      >
+        <span aria-hidden="true">{CHIP_GLYPH['halts-prevented']}</span>
+        <span>{props.chips.haltsPrevented.label}</span>
+      </button>
+      <button
+        type="button"
+        class={chipClass}
+        data-testid={props.chips.changesRecorded.testId}
+        data-nav-target={props.chips.changesRecorded.nav.target}
+        data-nav-route={props.chips.changesRecorded.nav.route}
+        title="Manage recorded changes and reclaim disk space"
+        onClick={() => props.onActivate(props.chips.changesRecorded.nav)}
+      >
+        <span aria-hidden="true">{CHIP_GLYPH['changes-recorded']}</span>
+        <span>{props.chips.changesRecorded.label}</span>
+      </button>
+    </div>
+  );
+};
