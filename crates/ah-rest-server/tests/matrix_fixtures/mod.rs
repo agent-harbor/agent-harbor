@@ -255,6 +255,9 @@ impl DendriteFixture {
         let status = resp.status();
         let body: serde_json::Value = resp.json().await?;
         if !status.is_success() {
+            if body.get("errcode").and_then(|v| v.as_str()) == Some("M_USER_IN_USE") {
+                return self.login_user(localpart, password).await;
+            }
             anyhow::bail!("register failed ({status}): {body}");
         }
         let user_id = body
@@ -266,6 +269,46 @@ impl DendriteFixture {
             .get("access_token")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("missing access_token in register response: {body}"))?
+            .to_string();
+        Ok((user_id, access_token))
+    }
+
+    /// Login an existing fixture user. Used when a homeserver already has the
+    /// requested localpart, which can happen after a previous failed test left
+    /// a Dendrite process alive long enough for a later fixture to interact
+    /// with it.
+    pub async fn login_user(
+        &self,
+        localpart: &str,
+        password: &str,
+    ) -> anyhow::Result<(String, String)> {
+        let resp = self
+            .http
+            .post(format!("{}/_matrix/client/v3/login", self.base_url()))
+            .json(&serde_json::json!({
+                "type": "m.login.password",
+                "identifier": {
+                    "type": "m.id.user",
+                    "user": localpart,
+                },
+                "password": password,
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await?;
+        if !status.is_success() {
+            anyhow::bail!("login failed ({status}): {body}");
+        }
+        let user_id = body
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing user_id in login response: {body}"))?
+            .to_string();
+        let access_token = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing access_token in login response: {body}"))?
             .to_string();
         Ok((user_id, access_token))
     }

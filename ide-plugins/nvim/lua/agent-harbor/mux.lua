@@ -101,6 +101,17 @@ local function selected_task(task_id_override)
       return task
     end
   end
+  if task_id_override then
+    local ok, tasks = pcall(rest.list_tasks, daemon.endpoint, { timeout_ms = 10000 })
+    if ok then
+      for _, task in ipairs(tasks or {}) do
+        if task_id(task) == task_id_override then
+          return task
+        end
+      end
+    end
+    return { id = task_id_override }
+  end
   return panel.state.tasks[1]
 end
 

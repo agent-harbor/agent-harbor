@@ -78,6 +78,15 @@ fn verification_is_passing(raw: &str) -> bool {
 /// Scan a single parsed milestone file and return every `completed`-milestone /
 /// not-passing-test contradiction. An empty vec means the file is consistent.
 pub fn check_file(file: &StatusFile) -> Vec<StatusGateViolation> {
+    let parsed = check_file_parsed(file);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+
+    check_file_lines(file)
+}
+
+fn check_file_parsed(file: &StatusFile) -> Vec<StatusGateViolation> {
     let mut violations = Vec::new();
 
     let milestones = match file
@@ -128,6 +137,178 @@ pub fn check_file(file: &StatusFile) -> Vec<StatusGateViolation> {
     }
 
     violations
+}
+
+#[derive(Debug)]
+struct RawMilestone {
+    title: String,
+    line: usize,
+    status: String,
+    verifications: Vec<RawVerification>,
+}
+
+#[derive(Debug)]
+struct RawVerification {
+    test_name: String,
+    status: String,
+    line: usize,
+}
+
+fn check_file_lines(file: &StatusFile) -> Vec<StatusGateViolation> {
+    let mut milestones = Vec::new();
+    let mut in_milestone_section = false;
+    let mut milestone_section_level = 0;
+    let mut current: Option<RawMilestone> = None;
+    let mut current_level = 0;
+    let mut in_verification = false;
+    let mut current_entry: Option<(usize, Vec<String>)> = None;
+
+    for (index, line) in file.lines.iter().enumerate() {
+        let line_no = index + 1;
+        let trimmed = line.trim();
+
+        if let Some((level, title)) = heading(trimmed) {
+            flush_raw_entry(&mut current, &mut current_entry);
+
+            if in_milestone_section && level <= milestone_section_level {
+                flush_raw_milestone(&mut milestones, &mut current);
+                in_milestone_section = false;
+                in_verification = false;
+            }
+
+            if level == 1 && matches!(title, "Milestones" | "Milestone Content") {
+                flush_raw_milestone(&mut milestones, &mut current);
+                in_milestone_section = true;
+                milestone_section_level = level;
+                in_verification = false;
+                continue;
+            }
+
+            if in_milestone_section && level == milestone_section_level + 1 {
+                flush_raw_milestone(&mut milestones, &mut current);
+                current = Some(RawMilestone {
+                    title: title.to_string(),
+                    line: line_no,
+                    status: String::new(),
+                    verifications: Vec::new(),
+                });
+                current_level = level;
+                in_verification = false;
+                continue;
+            }
+
+            if current.is_some() && level == current_level + 1 && title == "Verification" {
+                in_verification = true;
+                continue;
+            }
+
+            if current.is_some() && level <= current_level + 1 {
+                in_verification = false;
+            }
+            continue;
+        }
+
+        if let Some(milestone) = current.as_mut() {
+            if let Some(status) = trimmed.strip_prefix(":status:") {
+                milestone.status = status.trim().to_string();
+                continue;
+            }
+        }
+
+        if in_verification {
+            if let Some(entry) = strip_list_marker_prefix(trimmed) {
+                flush_raw_entry(&mut current, &mut current_entry);
+                current_entry = Some((line_no, vec![entry.trim().to_string()]));
+            } else if let Some((_, lines)) = current_entry.as_mut() {
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    flush_raw_entry(&mut current, &mut current_entry);
+    flush_raw_milestone(&mut milestones, &mut current);
+
+    milestones
+        .into_iter()
+        .filter(|milestone| milestone_is_completed(&milestone.status))
+        .flat_map(|milestone| {
+            milestone.verifications.into_iter().filter_map(move |verification| {
+                (!verification_is_passing(&verification.status)).then(|| StatusGateViolation {
+                    milestone_title: milestone.title.clone(),
+                    milestone_line: milestone.line,
+                    test_name: verification.test_name,
+                    test_status: verification.status,
+                    test_line: verification.line,
+                })
+            })
+        })
+        .collect()
+}
+
+fn heading(trimmed: &str) -> Option<(usize, &str)> {
+    let stars = trimmed.chars().take_while(|c| *c == '*').count();
+    if stars == 0 || !trimmed[stars..].starts_with(' ') {
+        return None;
+    }
+    Some((stars, trimmed[stars + 1..].trim()))
+}
+
+fn flush_raw_milestone(milestones: &mut Vec<RawMilestone>, current: &mut Option<RawMilestone>) {
+    if let Some(milestone) = current.take() {
+        milestones.push(milestone);
+    }
+}
+
+fn flush_raw_entry(
+    current: &mut Option<RawMilestone>,
+    current_entry: &mut Option<(usize, Vec<String>)>,
+) {
+    let Some((line, lines)) = current_entry.take() else {
+        return;
+    };
+    let mut test_name = String::new();
+    let mut status = String::new();
+    for line_text in lines {
+        let Some((key, value)) = line_text.trim().split_once(':') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "test_name" => test_name = value.trim().to_string(),
+            "status" => status = value.trim().to_string(),
+            _ => {}
+        }
+    }
+    if !test_name.is_empty() || !status.is_empty() {
+        if let Some(milestone) = current.as_mut() {
+            milestone.verifications.push(RawVerification {
+                test_name,
+                status,
+                line,
+            });
+        }
+    }
+}
+
+fn strip_list_marker_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        return Some(rest);
+    }
+
+    let index = trimmed.find(['.', ')'])?;
+    let (candidate, rest) = trimmed.split_at(index + 1);
+    if candidate[..candidate.len() - 1].chars().all(|c| c.is_ascii_digit()) && rest.starts_with(' ')
+    {
+        Some(&rest[1..])
+    } else {
+        None
+    }
 }
 
 /// Parse + gate the milestone file at `path`. Returns the violations (empty =

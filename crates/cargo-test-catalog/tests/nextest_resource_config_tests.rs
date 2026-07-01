@@ -422,6 +422,10 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "tests/ide-e2e/vim/tests/support/vim9_host.rs",
         filter_fragments: &["package(ide-e2e-vim)"],
     },
+    CoveredPtySource {
+        path: "crates/ah-remote-session-daemon/tests/m3_command_exec.rs",
+        filter_fragments: &["package(ah-remote-session-daemon) & binary(m3_command_exec)"],
+    },
 ];
 
 #[test]

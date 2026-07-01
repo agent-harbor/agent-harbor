@@ -278,6 +278,8 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
     );
 
     let tmp = tempfile::tempdir()?;
+    let ah_home = tmp.path().join("ah-home");
+    std::fs::create_dir_all(&ah_home)?;
     let uds_path = tmp.path().join("acp.sock");
     let first =
         IsolatedOpenCode::create(tmp.path(), "first", "test-proxy-a", "test-model-a").await?;
@@ -304,6 +306,8 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
         .arg("disable")
         .arg("--acp-agent-cmd")
         .arg(second.acp_command())
+        .env("AH_HOME", &ah_home)
+        .env("AH_DAEMON_DB_PATH", ah_home.join("daemon.sqlite"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
@@ -358,6 +362,8 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
         .arg("--uds")
         .arg("--daemonize")
         .arg("disabled")
+        .env("AH_HOME", &ah_home)
+        .env("AH_DAEMON_DB_PATH", ah_home.join("daemon.sqlite"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());

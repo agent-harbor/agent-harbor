@@ -186,7 +186,7 @@ fn parse_headline(headline: &Headline, line_index: &LineIndex) -> Section {
     let title = headline.title_raw().trim().to_string();
     let content = section_content(headline.section(), line_index);
     let verification_entries = if title == "Verification" {
-        parse_verification_entries(headline.section(), line_index)
+        parse_verification_entries(headline, line_index)
     } else {
         Vec::new()
     };
@@ -292,27 +292,40 @@ fn is_in_code_block(lines: &[String], index: usize) -> bool {
 ///   status: passing
 /// ```
 fn parse_verification_entries(
-    section: Option<OrgSection>,
+    headline: &Headline,
     line_index: &LineIndex,
 ) -> Vec<VerificationEntry> {
-    section
-        .into_iter()
-        .flat_map(|section| section.syntax().children().filter_map(List::cast))
+    let parsed: Vec<_> = headline
+        .syntax()
+        .descendants()
+        .filter_map(List::cast)
         .flat_map(|list| list.items())
         .filter_map(|item| parse_verification_item(&item, line_index))
+        .collect();
+    if !parsed.is_empty() {
+        return parsed;
+    }
+
+    raw_list_entries(headline, line_index)
+        .into_iter()
+        .filter_map(|(start_line, text)| parse_verification_text(&text, start_line))
         .collect()
 }
 
 fn parse_verification_item(item: &ListItem, line_index: &LineIndex) -> Option<VerificationEntry> {
+    parse_verification_text(&list_item_text(item), line_index.line_for(item.start()))
+}
+
+fn parse_verification_text(text: &str, start_line: usize) -> Option<VerificationEntry> {
     let mut entry = VerificationEntry {
         test_name: None,
         file: None,
         description: None,
         status: None,
-        start_line: line_index.line_for(item.start()),
+        start_line,
     };
 
-    for line in list_item_text(item).lines() {
+    for line in text.lines() {
         let Some((key, value)) = line.trim().split_once(':') else {
             continue;
         };
@@ -330,6 +343,71 @@ fn parse_verification_item(item: &ListItem, line_index: &LineIndex) -> Option<Ve
         || entry.description.is_some()
         || entry.status.is_some())
     .then_some(entry)
+}
+
+fn raw_list_entries(headline: &Headline, line_index: &LineIndex) -> Vec<(usize, String)> {
+    let mut entries = Vec::new();
+    let mut current = Vec::new();
+    let mut current_line = 0;
+    let mut in_properties = false;
+    let headline_line = line_index.line_for(headline.start());
+
+    for (offset, line) in headline.raw().lines().enumerate().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case(":PROPERTIES:") {
+            in_properties = true;
+            continue;
+        }
+        if in_properties {
+            if trimmed.eq_ignore_ascii_case(":END:") {
+                in_properties = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with('*') {
+            break;
+        }
+
+        if let Some(entry) = strip_list_marker_prefix(trimmed) {
+            if !current.is_empty() {
+                entries.push((current_line, current.join("\n").trim().to_string()));
+                current.clear();
+            }
+            current_line = headline_line + offset;
+            current.push(entry.trim().to_string());
+        } else if !current.is_empty() {
+            current.push(trimmed.to_string());
+        }
+    }
+
+    if !current.is_empty() {
+        entries.push((current_line, current.join("\n").trim().to_string()));
+    }
+
+    entries.into_iter().filter(|(_, entry)| !entry.is_empty()).collect()
+}
+
+fn strip_list_marker_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        return Some(rest);
+    }
+
+    let index = trimmed.find(['.', ')'])?;
+    let (candidate, rest) = trimmed.split_at(index + 1);
+    if candidate[..candidate.len() - 1].chars().all(|c| c.is_ascii_digit()) && rest.starts_with(' ')
+    {
+        Some(&rest[1..])
+    } else {
+        None
+    }
 }
 
 /// Parse file paths from Key Source Files Org list items.

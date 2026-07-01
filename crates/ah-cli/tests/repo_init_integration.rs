@@ -22,6 +22,7 @@ fn ah_cmd(home: &TempDir, test_name: &str) -> Command {
     std::fs::create_dir_all(&log_dir).expect("create log dir");
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("ah"));
     cmd.env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_LOG_FILE", log_dir.join(format!("{test_name}.log")));
     cmd
 }

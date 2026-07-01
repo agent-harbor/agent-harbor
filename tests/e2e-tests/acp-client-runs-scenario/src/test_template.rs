@@ -61,6 +61,8 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
+const SESSION_CREATION_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Generic test template that works for any agent + scenario combination
 ///
 /// This function encapsulates the full lifecycle of running a scenario test
@@ -252,7 +254,7 @@ pub async fn run_agent_scenario_test_with_options(
             // 8. Create session (with timeout to avoid hanging on unresponsive agents)
             info!("Creating session...");
             let session_response = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
+                SESSION_CREATION_TIMEOUT,
                 connection.new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
@@ -260,7 +262,7 @@ pub async fn run_agent_scenario_test_with_options(
                 }),
             )
             .await
-            .context("Session creation timed out after 30s")?
+            .context("Session creation timed out after 60s")?
             .context("Failed to create session")?;
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);

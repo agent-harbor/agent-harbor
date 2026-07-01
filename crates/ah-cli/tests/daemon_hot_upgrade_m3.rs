@@ -91,6 +91,7 @@ impl M3Env {
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.ah_bin);
         cmd.env("AH_HOME", &self.ah_home)
+            .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env("AH_DAEMON_PID_FILE", &self.pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)

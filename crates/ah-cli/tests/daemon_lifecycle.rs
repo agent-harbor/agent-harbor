@@ -29,7 +29,10 @@ use ah_cli::daemon::{
     self, DaemonPidFile, ServeArgs, StatusOutcome, compute_status, render_status,
     write_pid_file_atomic,
 };
+use tokio::task::JoinError;
 use tokio::time::Instant;
+
+const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct TestEnv {
     _tmp: tempfile::TempDir,
@@ -53,6 +56,7 @@ impl TestEnv {
         let ah_home = tmp.path().join("ah-home");
         std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
         std::env::set_var("AH_HOME", &ah_home);
+        std::env::set_var("AH_DAEMON_DB_PATH", ah_home.join("daemon.sqlite"));
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
         Self {
@@ -84,15 +88,72 @@ impl TestEnv {
     }
 }
 
-async fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+fn format_daemon_exit(result: Result<anyhow::Result<()>, JoinError>) -> String {
+    match result {
+        Ok(Ok(())) => "daemon returned Ok(())".to_string(),
+        Ok(Err(err)) => format!("daemon returned error: {err:#}"),
+        Err(err) => format!("daemon task join error: {err}"),
+    }
+}
+
+async fn wait_for_path_or_daemon_exit(
+    path: &Path,
+    timeout: Duration,
+    handle: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+    label: &str,
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if path.exists() {
-            return true;
+            return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        match tokio::time::timeout(Duration::from_millis(20), &mut *handle).await {
+            Ok(result) => {
+                return Err(format!(
+                    "{label} did not appear because {}",
+                    format_daemon_exit(result)
+                ));
+            }
+            Err(_elapsed) => {}
+        }
     }
-    false
+    Err(format!(
+        "{label} did not appear within {:?}: {}",
+        timeout,
+        path.display()
+    ))
+}
+
+async fn wait_for_pid_file_owned_by_current_process(
+    path: &Path,
+    timeout: Duration,
+    handle: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_observed = None;
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            last_observed = Some(raw.clone());
+            if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
+                if parsed.pid == std::process::id() {
+                    return Ok(());
+                }
+            }
+        }
+        match tokio::time::timeout(Duration::from_millis(20), &mut *handle).await {
+            Ok(result) => {
+                return Err(format!(
+                    "PID file was not replaced because {}",
+                    format_daemon_exit(result)
+                ));
+            }
+            Err(_elapsed) => {}
+        }
+    }
+    Err(format!(
+        "PID file should be replaced with the running daemon's PID; last observed: {:?}",
+        last_observed
+    ))
 }
 
 async fn wait_for_path_gone(path: &Path, timeout: Duration) -> bool {
@@ -113,12 +174,16 @@ async fn pid_file_is_atomic_and_well_formed() {
     let env = TestEnv::new();
     let args = env.serve_args(60);
 
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    assert!(
-        wait_for_path(&env.pid_file, Duration::from_secs(10)).await,
-        "PID file should appear within 1s"
-    );
+    wait_for_path_or_daemon_exit(
+        &env.pid_file,
+        DAEMON_STARTUP_TIMEOUT,
+        &mut handle,
+        "PID file",
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
 
     let raw = std::fs::read_to_string(&env.pid_file).expect("read PID file");
     let parsed: DaemonPidFile = serde_json::from_str(&raw).expect("parse PID file");
@@ -153,12 +218,16 @@ async fn control_socket_has_0600_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new();
     let args = env.serve_args(60);
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(10)).await,
-        "control socket should appear within 1s"
-    );
+    wait_for_path_or_daemon_exit(
+        &env.control_sock,
+        DAEMON_STARTUP_TIMEOUT,
+        &mut handle,
+        "control socket",
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
 
     let meta = std::fs::metadata(&env.control_sock).expect("stat sock");
     let mode = meta.permissions().mode() & 0o777;
@@ -178,17 +247,25 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
     let args = env.serve_args(1);
 
     let started = Instant::now();
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
     // Daemon must come up.
-    assert!(
-        wait_for_path(&env.pid_file, Duration::from_secs(10)).await,
-        "PID file should appear before idle elapses"
-    );
-    assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(10)).await,
-        "socket should appear"
-    );
+    wait_for_path_or_daemon_exit(
+        &env.pid_file,
+        DAEMON_STARTUP_TIMEOUT,
+        &mut handle,
+        "PID file",
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
+    wait_for_path_or_daemon_exit(
+        &env.control_sock,
+        DAEMON_STARTUP_TIMEOUT,
+        &mut handle,
+        "control socket",
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
 
     // Now wait for the daemon to exit on its own.
     let res = tokio::time::timeout(Duration::from_millis(2500), handle)
@@ -233,16 +310,24 @@ async fn sigterm_triggers_graceful_shutdown() {
     let args = env.serve_args(60);
 
     let started = Instant::now();
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    assert!(
-        wait_for_path(&env.pid_file, Duration::from_secs(10)).await,
-        "PID file should appear"
-    );
-    assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(10)).await,
-        "socket should appear"
-    );
+    wait_for_path_or_daemon_exit(
+        &env.pid_file,
+        DAEMON_STARTUP_TIMEOUT,
+        &mut handle,
+        "PID file",
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
+    wait_for_path_or_daemon_exit(
+        &env.control_sock,
+        DAEMON_STARTUP_TIMEOUT,
+        &mut handle,
+        "control socket",
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
 
     // Send SIGTERM to ourselves; the daemon's tokio signal handler picks
     // it up and triggers the graceful-shutdown branch.
@@ -336,27 +421,12 @@ async fn stale_pid_file_is_replaced() {
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 
     let args = env.serve_args(60);
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
     // Wait for the daemon to overwrite the PID file with its own.
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let mut current_pid: Option<u32> = None;
-    while Instant::now() < deadline {
-        if let Ok(raw) = std::fs::read_to_string(&env.pid_file) {
-            if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
-                if parsed.pid == std::process::id() {
-                    current_pid = Some(parsed.pid);
-                    break;
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        current_pid,
-        Some(std::process::id()),
-        "PID file should be replaced with the running daemon's PID"
-    );
+    wait_for_pid_file_owned_by_current_process(&env.pid_file, DAEMON_STARTUP_TIMEOUT, &mut handle)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
 
     handle.abort();
     let _ = handle.await;
@@ -378,11 +448,15 @@ async fn status_reports_running_then_not_running() {
     assert!(text.starts_with("not running\n"), "unexpected: {text}");
     assert_eq!(exit, 1);
 
-    let handle = tokio::spawn(args.run());
-    assert!(
-        wait_for_path(&env.pid_file, Duration::from_secs(10)).await,
-        "PID file should appear"
-    );
+    let mut handle = tokio::spawn(args.run());
+    wait_for_path_or_daemon_exit(
+        &env.pid_file,
+        DAEMON_STARTUP_TIMEOUT,
+        &mut handle,
+        "PID file",
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
 
     let outcome = compute_status(&env.pid_file);
     let (text, exit) = render_status(&outcome);

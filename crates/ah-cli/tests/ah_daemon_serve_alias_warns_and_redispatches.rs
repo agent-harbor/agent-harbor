@@ -137,6 +137,7 @@ async fn wait_for_captured_line_or_child_exit(
 async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
     let tmp = tempfile::tempdir().context("create tempdir")?;
     let ah_home = tmp.path();
+    let daemon_db = ah_home.join("daemon.sqlite");
     let pid_file = ah_home.join("daemon.pid");
     let control_sock = ah_home.join("daemon.sock");
     let socket_dir = ah_home.join("sockets");
@@ -159,6 +160,7 @@ async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
         .arg("--idle-timeout")
         .arg("60")
         .env("AH_HOME", ah_home)
+        .env("AH_DAEMON_DB_PATH", &daemon_db)
         .env("AH_DAEMON_PID_FILE", &pid_file)
         .env("AH_SOCKET_DIR", &socket_dir)
         .env("AH_OPERATIONS_WORKER_INTERVAL_SECS", "3600")

@@ -2253,14 +2253,8 @@ impl TestHarness {
                     "Dismissing bypass permissions dialog (needs_down={})...",
                     needs_down
                 );
-                if needs_down {
-                    if self.recorder.send("\x1b[B").await.is_err() {
-                        pty_closed = true;
-                        continue;
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                if self.recorder.send("\r").await.is_err() {
+                let input = if needs_down { "2\r" } else { "\r" };
+                if self.recorder.send(input).await.is_err() {
                     pty_closed = true;
                 } else {
                     tokio::time::sleep(Duration::from_millis(3000)).await;

@@ -7,7 +7,7 @@
 
 use clap::{Args, Subcommand};
 use orgize::Org;
-use orgize::ast::{Headline, List, OrgTable, OrgTableRow, PropertyDrawer};
+use orgize::ast::{Headline, OrgTable, OrgTableRow, PropertyDrawer};
 use rowan::ast::AstNode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -566,7 +566,7 @@ fn parse_milestones_from_org(org: &Org) -> Vec<Milestone> {
         return section.headlines().filter_map(parse_milestone_headline).collect();
     }
 
-    Vec::new()
+    org.document().headlines().filter_map(parse_milestone_headline).collect()
 }
 
 fn parse_milestone_stubs_from_file(
@@ -902,20 +902,10 @@ fn parse_deliverables(milestone: &Headline) -> Vec<Deliverable> {
         return Vec::new();
     };
 
-    let mut parsed = Vec::new();
-    for list in headline_lists(&deliverables) {
-        for item in list.items() {
-            let Some(checkbox) = item.checkbox() else {
-                continue;
-            };
-            let checked = checkbox.to_string().eq_ignore_ascii_case("x");
-            let text = list_item_text(&item);
-            if !text.is_empty() {
-                parsed.push(Deliverable { text, checked });
-            }
-        }
-    }
-    parsed
+    headline_list_entries(&deliverables)
+        .into_iter()
+        .filter_map(|entry| parse_deliverable_entry(&entry))
+        .collect()
 }
 
 fn parse_verification(milestone: &Headline) -> Vec<Verification> {
@@ -923,15 +913,10 @@ fn parse_verification(milestone: &Headline) -> Vec<Verification> {
         return Vec::new();
     };
 
-    let mut parsed = Vec::new();
-    for list in headline_lists(&verification) {
-        for item in list.items() {
-            if let Some(entry) = parse_verification_entry(&list_item_text(&item)) {
-                parsed.push(entry);
-            }
-        }
-    }
-    parsed
+    headline_list_entries(&verification)
+        .into_iter()
+        .filter_map(|entry| parse_verification_entry(&entry))
+        .collect()
 }
 
 fn child_headline(parent: &Headline, title: &str) -> Option<Headline> {
@@ -940,20 +925,8 @@ fn child_headline(parent: &Headline, title: &str) -> Option<Headline> {
         .find(|headline| headline_title(headline).eq_ignore_ascii_case(title))
 }
 
-fn headline_lists(headline: &Headline) -> Vec<List> {
-    headline
-        .section()
-        .into_iter()
-        .flat_map(|section| section.syntax().children().filter_map(List::cast))
-        .collect()
-}
-
 fn headline_tables(headline: &Headline) -> Vec<OrgTable> {
-    headline
-        .section()
-        .into_iter()
-        .flat_map(|section| section.syntax().children().filter_map(OrgTable::cast))
-        .collect()
+    headline.syntax().descendants().filter_map(OrgTable::cast).collect()
 }
 
 fn milestone_group_tables(groups: &Headline) -> Vec<OrgTable> {
@@ -1034,46 +1007,90 @@ fn title_from_page_cell(id: &str, page_cell: &str) -> Option<String> {
     Some(label)
 }
 
-fn list_item_text(item: &orgize::ast::ListItem) -> String {
-    let raw = item.raw();
-    let mut lines = raw.lines();
-    let Some(first) = lines.next() else {
-        return String::new();
-    };
+fn headline_list_entries(headline: &Headline) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut current = Vec::new();
+    let mut in_properties = false;
 
-    let mut text = Vec::new();
-    text.push(strip_list_marker(first).to_string());
-    text.extend(lines.map(|line| line.trim().to_string()));
-    text.join("\n").trim().to_string()
+    for line in headline.raw().lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case(":PROPERTIES:") {
+            in_properties = true;
+            continue;
+        }
+        if in_properties {
+            if trimmed.eq_ignore_ascii_case(":END:") {
+                in_properties = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with('*') {
+            break;
+        }
+
+        if let Some(entry) = strip_list_marker_prefix(trimmed) {
+            if !current.is_empty() {
+                entries.push(current.join("\n").trim().to_string());
+                current.clear();
+            }
+            current.push(entry.trim().to_string());
+        } else if !current.is_empty() {
+            current.push(trimmed.to_string());
+        }
+    }
+
+    if !current.is_empty() {
+        entries.push(current.join("\n").trim().to_string());
+    }
+
+    entries.into_iter().filter(|entry| !entry.is_empty()).collect()
 }
 
-fn strip_list_marker(line: &str) -> &str {
+fn strip_list_marker_prefix(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
-    let after_bullet = if let Some(rest) = trimmed
+    if let Some(rest) = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("+ "))
         .or_else(|| trimmed.strip_prefix("* "))
     {
-        rest
-    } else if let Some(index) = trimmed.find(['.', ')']) {
-        let (candidate, rest) = trimmed.split_at(index + 1);
-        if candidate[..candidate.len() - 1].chars().all(|c| c.is_ascii_digit())
-            && rest.starts_with(' ')
-        {
-            &rest[1..]
-        } else {
-            trimmed
-        }
+        return Some(rest);
+    }
+
+    let index = trimmed.find(['.', ')'])?;
+    let (candidate, rest) = trimmed.split_at(index + 1);
+    if candidate[..candidate.len() - 1].chars().all(|c| c.is_ascii_digit()) && rest.starts_with(' ')
+    {
+        Some(&rest[1..])
     } else {
-        trimmed
+        None
+    }
+}
+
+fn parse_deliverable_entry(entry: &str) -> Option<Deliverable> {
+    let trimmed = entry.trim();
+    let (checked, text) = if let Some(rest) =
+        trimmed.strip_prefix("[X] ").or_else(|| trimmed.strip_prefix("[x] "))
+    {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("[ ] ").or_else(|| trimmed.strip_prefix("[-] "))
+    {
+        (false, rest)
+    } else {
+        return None;
     };
 
-    after_bullet
-        .strip_prefix("[X] ")
-        .or_else(|| after_bullet.strip_prefix("[x] "))
-        .or_else(|| after_bullet.strip_prefix("[ ] "))
-        .or_else(|| after_bullet.strip_prefix("[-] "))
-        .unwrap_or(after_bullet)
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(Deliverable {
+            text: text.to_string(),
+            checked,
+        })
+    }
 }
 
 fn parse_verification_entry(text: &str) -> Option<Verification> {

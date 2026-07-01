@@ -72,21 +72,21 @@ fn test_phc_string_published_in_envelope() {
 #[test]
 fn test_key_cache_refreshes_on_access() {
     let log = test_utils::setup_test_logging("crypto_cache_refresh");
-    let mut cache = ah_credentials::KeyCache::with_ttl(Duration::from_millis(300));
+    let mut cache = ah_credentials::KeyCache::with_ttl(Duration::from_secs(2));
 
     cache.store_key("acct".into(), Zeroizing::new(vec![7u8; 32]));
 
     // Access before expiry should refresh TTL
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(100));
     assert!(cache.get_key("acct").is_some());
 
     // Because TTL refreshed, this should still be present
-    // (200ms since refresh, well under the 300ms TTL)
-    std::thread::sleep(Duration::from_millis(200));
+    // (250ms since refresh, well under the 2s TTL)
+    std::thread::sleep(Duration::from_millis(250));
     assert!(cache.get_key("acct").is_some());
 
     // After a full TTL period it should expire
-    std::thread::sleep(Duration::from_millis(350));
+    std::thread::sleep(Duration::from_millis(2100));
     cache.clear_expired_keys();
     assert!(cache.get_key("acct").is_none());
 

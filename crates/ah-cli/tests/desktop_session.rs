@@ -24,6 +24,7 @@ static LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
 struct TestEnv {
     _tmp: TempDir,
     runtime_dir: PathBuf,
+    ah_home: PathBuf,
     ah_bin: PathBuf,
     log_path: PathBuf,
 }
@@ -32,7 +33,9 @@ impl TestEnv {
     fn new(test_name: &str) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let runtime_dir = tmp.path().join("runtime");
+        let ah_home = tmp.path().join("ah-home");
         fs::create_dir_all(&runtime_dir).expect("runtime dir");
+        fs::create_dir_all(&ah_home).expect("AH_HOME dir");
 
         let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -51,6 +54,7 @@ impl TestEnv {
         Self {
             _tmp: tmp,
             runtime_dir,
+            ah_home,
             ah_bin: assert_cmd::cargo::cargo_bin("ah"),
             log_path,
         }
@@ -59,6 +63,8 @@ impl TestEnv {
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.ah_bin);
         cmd.env("AH_AUTOMATION_SESSIONS_DIR", &self.runtime_dir)
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env("AH_DESKTOP_SESSION_BACKEND", "mock")
             .env_remove("AH_DESKTOP_SESSION");
         cmd
@@ -67,6 +73,8 @@ impl TestEnv {
     fn real_desktop_command(&self) -> Command {
         let mut cmd = Command::new(&self.ah_bin);
         cmd.env("AH_AUTOMATION_SESSIONS_DIR", &self.runtime_dir)
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env_remove("AH_DESKTOP_SESSION_BACKEND")
             .env_remove("AH_DESKTOP_SESSION");
         cmd

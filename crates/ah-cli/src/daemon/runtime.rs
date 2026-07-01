@@ -1221,7 +1221,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // tmux multiplexer.)
     let task_manager = ah_tui_multiplexer::create_local_task_manager_with_multiplexer(
         ah_tui_multiplexer::TaskManagerConfig {
-            recording_disabled: false,
+            recording_disabled: task_manager_sock_path.is_none(),
             config_file: None,
             mcp_config_path: None,
             tui_user_shell: None,

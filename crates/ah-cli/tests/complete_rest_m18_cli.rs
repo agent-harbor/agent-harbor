@@ -212,6 +212,7 @@ fn run_ah_json(ah_home: &Path, cwd: &Path, args: Vec<String>) -> Result<Value> {
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .args(&args)
         .env("AH_HOME", ah_home)
+        .env("AH_DAEMON_DB_PATH", ah_home.join("daemon.sqlite"))
         .env("HOME", ah_home)
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")

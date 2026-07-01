@@ -178,12 +178,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ah_cli::remote::{find_remote_session_daemon, remote_agent_env};
+use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
 use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
+use tokio::net::UnixStream;
 
 /// The execution-location dimension of the matrix (Appendix A sketch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +402,34 @@ fn require_shim() -> PathBuf {
     )
 }
 
+/// Locate the AgentFS e2e helper binary built by `just build-rust-test-binaries`.
+fn require_agentfs_helper() -> PathBuf {
+    #[cfg(windows)]
+    const BIN: &str = "agentfs-e2e-test-helper.exe";
+    #[cfg(not(windows))]
+    const BIN: &str = "agentfs-e2e-test-helper";
+
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf()))
+        })
+        .expect("resolve target dir");
+    for profile in ["debug", "release"] {
+        let direct = target_dir.join(profile).join(BIN);
+        if direct.exists() {
+            return direct;
+        }
+        let deps = target_dir.join(profile).join("deps").join(BIN);
+        if deps.exists() {
+            return deps;
+        }
+    }
+    panic!("agentfs-e2e-test-helper not found; build it with `just build-rust-test-binaries`");
+}
+
 /// Resolve the `ah` and `mock-agent` binaries built into the cargo target dir.
 fn ah_bin() -> PathBuf {
     #[allow(deprecated)]
@@ -434,7 +465,7 @@ timeline:
   - agentToolUse:
       toolName: runCmd
       args:
-        cmd: "printf 'edit+command marker\\n' > '{marker}'; printf 'READBACK '; cat '{marker}'; printf 'DONE\\n'"
+        cmd: "printf 'edit+command marker\n' > '{marker}'; printf 'READBACK '; cat '{marker}'; printf 'DONE\n'"
       progress:
         - relativeTime: 0
           message: 'starting'
@@ -444,6 +475,40 @@ timeline:
           - relativeTime: 0
             content: 'Edited the file and ran the command'
 "#,
+        marker = marker_path
+    );
+    let path = dir.join("remote_edit_and_command.yaml");
+    std::fs::write(&path, scenario).expect("write scenario");
+    path
+}
+
+fn write_agentfs_canonical_scenario(dir: &Path, marker_path: &str, helper_path: &Path) -> PathBuf {
+    let scenario = format!(
+        r#"# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+name: remote_edit_and_command
+tags: [acp, terminal, ssh-remote-sessions, m8]
+acp:
+  capabilities:
+    loadSession: false
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Edit a file and run a command'
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        cmd: "'{helper}' m3-write '{marker}' 'edit+command marker'; printf 'READBACK '; '{helper}' m3-read '{marker}'; printf 'DONE\\n'"
+      progress:
+        - relativeTime: 0
+          message: 'starting'
+      status: in_progress
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Edited the file and ran the command'
+"#,
+        helper = helper_path.display(),
         marker = marker_path
     );
     let path = dir.join("remote_edit_and_command.yaml");
@@ -513,6 +578,51 @@ fn run_mock_agent_recorded(
     // is asserted by `command_io_remote_local`), not by this top-level `.ahr`;
     // here we pin that the agent session recording itself is identical.
     recording_signature(&ahr_output(ahr))
+}
+
+/// Read a path through the remote command-exec service. The daemon injects the
+/// deployed loopback FS interpose env into that child, matching the path that
+/// wrote the marker in the canonical command scenario.
+async fn read_via_remote_command_exec(
+    local_command_exec_socket: &Path,
+    path: &str,
+) -> (Option<u32>, String) {
+    let helper = require_agentfs_helper();
+    let args = vec!["m3-read".to_string(), path.to_string()];
+
+    let mut last_err = String::new();
+    for attempt in 0u32..8 {
+        let output_buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = PassthroughRecorderConfig {
+            command: helper.display().to_string(),
+            args: args.clone(),
+            pty_cols: 80,
+            pty_rows: 24,
+            session_socket_grace_period_ms: 0,
+            output_buffer: Some(Arc::clone(&output_buffer)),
+            ..Default::default()
+        };
+        let attempt_result = async {
+            let stream = UnixStream::connect(local_command_exec_socket)
+                .await
+                .map_err(|e| format!("connect: {e}"))?;
+            let mut recorder = PassthroughRecorder::from_remote_command_exec(stream, config)
+                .await
+                .map_err(|e| format!("handshake: {e:#}"))?;
+            let result = recorder.run().await.map_err(|e| format!("run: {e:#}"))?;
+            let out = String::from_utf8_lossy(&output_buffer.lock().unwrap()).to_string();
+            Ok::<(Option<u32>, String), String>((result.exit_status.code, out))
+        }
+        .await;
+        match attempt_result {
+            Ok(ok) => return ok,
+            Err(e) => {
+                last_err = e;
+                tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt + 1))).await;
+            }
+        }
+    }
+    panic!("remote command read failed after retries: {last_err}");
 }
 
 /// Extract the recorded command output bytes from a `.ahr` file.
@@ -587,6 +697,7 @@ struct CellResult {
     recording_sig: String,
     agent_connected_to_remote_daemon: bool,
     command_io_remote_local: bool,
+    command_io_diagnostic: String,
 }
 
 async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
@@ -607,7 +718,9 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             let workdir = tmp.path().join("ws");
             std::fs::create_dir_all(&workdir).unwrap();
             let marker = workdir.join("ah_m8_marker.txt");
-            let scenario = write_canonical_scenario(&scen_dir, &marker.to_string_lossy());
+            let helper = require_agentfs_helper();
+            let scenario =
+                write_agentfs_canonical_scenario(&scen_dir, &marker.to_string_lossy(), &helper);
             let envelope = run_mock_agent_recorded(&scenario, &workdir, &ahr, &[]);
             assert!(
                 marker.exists(),
@@ -618,6 +731,7 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
                 recording_sig: envelope,
                 agent_connected_to_remote_daemon: false,
                 command_io_remote_local: false,
+                command_io_diagnostic: String::new(),
             }
         }
         RemoteMode::SshLocalhost => {
@@ -668,7 +782,8 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             let marker = format!("/ah_m8_marker_{}.txt", std::process::id());
             let workdir = tmp.path().join("ws");
             std::fs::create_dir_all(&workdir).unwrap();
-            let scenario = write_canonical_scenario(&scen_dir, &marker);
+            let helper = require_agentfs_helper();
+            let scenario = write_agentfs_canonical_scenario(&scen_dir, &marker, &helper);
 
             // Apply ONLY the command-exec routing (`AH_REMOTE_COMMAND_EXEC_SOCKET`)
             // to the recorder stack. This is the env entry that makes the agent's
@@ -701,9 +816,18 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             .await
             .expect("join recorder thread");
 
-            // Remote-local proof: the file the command wrote is served by the
-            // daemon's loopback interpose (in-memory FsCore), so it must NOT
-            // exist on the remote real disk.
+            // Remote-local proof:
+            //
+            // 1. Positive: read the command's marker back through command-exec
+            //    again. The daemon injects the same loopback interpose env, so a
+            //    successful read proves the write reached its shared FsCore.
+            // 2. Negative: the same path must be absent from both real disks,
+            //    otherwise the command bypassed remote-local interpose.
+            let (fs_read_code, fs_read_output) =
+                read_via_remote_command_exec(session.local_command_exec_socket(), &marker).await;
+            let fs_read_ok =
+                fs_read_code == Some(0) && fs_read_output.contains("READ edit+command marker");
+
             let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
                 .await
                 .expect("probe executor");
@@ -714,16 +838,24 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
                 )
                 .await
                 .expect("probe remote disk");
-            let command_io_remote_local = probe_out.stdout_trimmed() == "ABSENT";
-
-            // The local workspace must NOT contain the marker either: in remote
-            // mode the write was forwarded, not executed against the local disk.
-            let local_marker_leaked = workdir.join("ah_m8_marker.txt").exists();
+            let remote_real_disk_absent = probe_out.stdout_trimmed() == "ABSENT";
+            let local_real_disk_absent = !Path::new(&marker).exists();
+            let command_io_remote_local =
+                fs_read_ok && remote_real_disk_absent && local_real_disk_absent;
+            let command_io_diagnostic = format!(
+                "marker={marker}; fs_read_code={:?}; fs_read_output={:?}; \
+                 remote_disk_probe={:?}; local_real_disk_absent={}",
+                fs_read_code,
+                fs_read_output,
+                probe_out.stdout_trimmed(),
+                local_real_disk_absent
+            );
 
             let result = CellResult {
                 recording_sig: envelope,
                 agent_connected_to_remote_daemon,
-                command_io_remote_local: command_io_remote_local && !local_marker_leaked,
+                command_io_remote_local,
+                command_io_diagnostic,
             };
             session.close().await.expect("close session");
             result
@@ -790,7 +922,8 @@ async fn remote_agent_matrix_command_io_is_remote_local() {
         remote.command_io_remote_local,
         "the command's file write must be served remote-local by the daemon's loopback \
          interpose (absent from both the remote real disk and the local workspace), not \
-         forwarded across the network"
+         forwarded across the network; diagnostics: {}",
+        remote.command_io_diagnostic
     );
 }
 

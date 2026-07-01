@@ -227,13 +227,26 @@ async fn server_activates_executor_on_session_dispatch() {
     )
     .await;
 
-    // Background task: wait a tick, then "let the executor come back
-    // online" by registering it in the presence registry. This models
-    // the synthetic `Hello` the LR1 spec describes.
+    // Background task: wait until the dispatcher has actually requested
+    // activation, then "let the executor come back online" by registering it
+    // in the presence registry. A fixed sleep can race with the handler under
+    // full-suite load: if registration happens before the GET reaches its
+    // presence check, the production fast-path legitimately skips the
+    // activator and this test stops covering LR1.
     let presence = harness.presence.clone();
+    let activator = harness.activator.clone();
     let exec_id = executor_id.to_string();
     let hello_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if activator.calls().await.iter().any(|call| call == &exec_id) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         // Model a real executor that comes back online and then KEEPS
         // heartbeating. A single registration is marked `degraded` after
         // 300ms and `lost` after 600ms (PresenceConfig::tight_for_tests),
