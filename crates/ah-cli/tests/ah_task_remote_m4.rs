@@ -104,6 +104,7 @@ async fn open_session(sshd: &LocalSshd, host: ah_remote_exec::RemoteHost) -> Rem
         mode: ServerMode::InPlace,
         workdir: None,
         provision_source: Default::default(),
+        command_exec_nonce: None,
     })
     .await
     .expect("open remote session over loopback ssh")

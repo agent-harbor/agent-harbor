@@ -186,6 +186,7 @@ async fn remote_child_shares_agent_fs_view() {
         // This e2e exercises the AgentFS overlay backend (the M2/M3 path).
         mode: ServerMode::Agentfs,
         confine: true,
+        command_exec_nonce: None,
     };
     let daemon = RemoteSessionDaemon::bind(config).expect("bind remote-session daemon");
     let shutdown = daemon.shutdown_handle();

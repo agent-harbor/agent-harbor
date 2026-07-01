@@ -191,6 +191,7 @@ async fn remote_session_child_shares_agent_fs_view() {
         mode: ServerMode::Agentfs,
         workdir: None,
         provision_source: Default::default(),
+        command_exec_nonce: None,
     })
     .await
     .expect("open remote session over loopback ssh");

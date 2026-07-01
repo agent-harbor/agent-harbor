@@ -18,6 +18,14 @@ use std::{
 /// Environment keys controlling passthrough rewrite.
 const ENV_PASSTHROUGH: &str = "AH_CMDTRACE_PASSTHROUGH";
 const ENV_SKIP: &str = "AH_CMDTRACE_SKIP_REWRITE";
+/// Test-only decisiveness hatch. When truthy, the shim performs NO passthrough
+/// rewrite regardless of how it was loaded (LD_PRELOAD injection or
+/// auto-propagation from a parent recorder), so an agent's self-exec'd command
+/// runs locally and is NOT forwarded to any remote command-exec service. Never
+/// set in production; the remote-agent matrix's negative test sets it to prove
+/// its nonce-backed "lands on real remote FS" assertion is decisive (the marker
+/// then lacks the daemon-injected nonce because the command bypassed the daemon).
+const ENV_DISABLE_SHIM: &str = "AH_CMDTRACE_DISABLE_SHIM";
 const ENV_SESSION_SOCKET: &str = "AH_CMDTRACE_SESSION_SOCKET";
 const ENV_PARENT_SOCKET: &str = "AH_CMDTRACE_PARENT_SOCKET";
 const ENV_AH_PATH: &str = "AH_CMDTRACE_AH_PATH";
@@ -95,6 +103,11 @@ impl PassthroughConfig {
     /// `consume_marker` is true the one-shot `AH_CMDTRACE_PASSTHROUGH` flag is
     /// removed from the current process environment.
     fn from_env_impl(consume_marker: bool) -> Option<Self> {
+        // Test-only decisiveness hatch: fully disable the passthrough rewrite so
+        // the command runs locally (uninterceptable), bypassing remote routing.
+        if is_truthy(std::env::var(ENV_DISABLE_SHIM).ok().as_deref()) {
+            return None;
+        }
         if is_truthy(std::env::var(ENV_SKIP).ok().as_deref()) {
             return None;
         }

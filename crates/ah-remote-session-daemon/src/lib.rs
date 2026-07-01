@@ -119,6 +119,14 @@ pub struct RemoteSessionConfig {
     /// `--unconfined` flag sets it false for trusted callers. Ignored in
     /// agentfs mode.
     pub confine: bool,
+    /// Optional routing-witness nonce injected into EVERY command-exec child's
+    /// environment as `AH_REMOTE_EXEC_NONCE=<value>`. `None` (the default and
+    /// production behavior) injects nothing. A test sets a fresh random value
+    /// and asserts a probed marker contains it, proving — decisively, even on a
+    /// loopback where the "remote" FS is a real local directory — that the
+    /// command executed THROUGH this daemon rather than coincidentally landing
+    /// on a shared filesystem.
+    pub command_exec_nonce: Option<String>,
 }
 
 impl Default for RemoteSessionConfig {
@@ -134,6 +142,7 @@ impl Default for RemoteSessionConfig {
             cleanup_scratch_dir: None,
             mode: ServerMode::InPlace,
             confine: true,
+            command_exec_nonce: None,
         }
     }
 }
@@ -323,6 +332,9 @@ pub struct RemoteSessionDaemon {
     shared: Arc<Shared>,
     idle_timeout: Option<Duration>,
     fs_shim_path: Option<PathBuf>,
+    /// Routing-witness nonce injected into command-exec children (see
+    /// [`RemoteSessionConfig::command_exec_nonce`]).
+    command_exec_nonce: Option<String>,
 }
 
 impl RemoteSessionDaemon {
@@ -395,6 +407,7 @@ impl RemoteSessionDaemon {
             shared: Arc::new(Shared::new()),
             idle_timeout: config.idle_timeout,
             fs_shim_path: config.fs_shim_path,
+            command_exec_nonce: config.command_exec_nonce,
         })
     }
 
@@ -442,6 +455,7 @@ impl RemoteSessionDaemon {
             shared,
             idle_timeout,
             fs_shim_path,
+            command_exec_nonce,
         } = self;
 
         let daemon_uid = current_uid();
@@ -506,6 +520,7 @@ impl RemoteSessionDaemon {
                         loopback,
                         command_cwd,
                         daemon_uid,
+                        command_exec_nonce,
                     )
                 })
                 .context("failed to spawn command-exec accept thread")?
@@ -622,6 +637,7 @@ fn command_exec_accept_loop(
     loopback: command_exec::LoopbackFsEnv,
     command_cwd: Option<PathBuf>,
     daemon_uid: u32,
+    command_exec_nonce: Option<String>,
 ) {
     // The command-exec service spawns PTYs and relays their events over the
     // network using the async ah-recorder backend, so each connection runs on a
@@ -689,12 +705,14 @@ fn command_exec_accept_loop(
         let loopback = loopback.clone();
         let children = shared.children.clone();
         let command_cwd = command_cwd.clone();
+        let command_exec_nonce = command_exec_nonce.clone();
         runtime.spawn(async move {
             command_exec::serve_command_exec_connection_tracked(
                 tokio_stream,
                 loopback,
                 children,
                 command_cwd,
+                command_exec_nonce,
             )
             .await;
             shared.active_connections.fetch_sub(1, Ordering::SeqCst);

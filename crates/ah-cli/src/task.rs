@@ -1741,6 +1741,10 @@ impl TaskCreateArgs {
                 // in here as an `Auto { fallback }`; absent them this is the
                 // historical SCP-only behavior.
                 provision_source: remote_provision_source,
+                // Production leaves the routing-witness nonce unset (no
+                // `AH_REMOTE_EXEC_NONCE` injected into command-exec children);
+                // only loopback decisiveness tests set it.
+                command_exec_nonce: None,
             })
             .await
             .map_err(|e| anyhow::anyhow!("Failed to open remote session: {e}"))?;

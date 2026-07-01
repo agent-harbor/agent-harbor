@@ -120,6 +120,7 @@ async fn remote_session_survives_transient_disconnect() {
         mode: ServerMode::Agentfs,
         workdir: None,
         provision_source: Default::default(),
+        command_exec_nonce: None,
     })
     .await
     .expect("open remote session");
@@ -255,6 +256,7 @@ async fn remote_session_no_orphans_after_kill() {
         mode: ServerMode::Agentfs,
         workdir: None,
         provision_source: Default::default(),
+        command_exec_nonce: None,
     })
     .await
     .expect("open remote session");

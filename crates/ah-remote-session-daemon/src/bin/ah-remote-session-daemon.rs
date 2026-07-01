@@ -81,6 +81,15 @@ struct Cli {
     #[arg(long)]
     cleanup_scratch_dir: Option<String>,
 
+    /// Routing-witness nonce injected into EVERY command-exec child's
+    /// environment as `AH_REMOTE_EXEC_NONCE=<value>`. Omitted in production (no
+    /// nonce is injected). Loopback tests set a fresh random value and assert a
+    /// probed marker contains it, proving the command actually ran through this
+    /// daemon's command-exec service rather than coincidentally landing on a
+    /// shared filesystem.
+    #[arg(long)]
+    command_exec_nonce: Option<String>,
+
     #[command(flatten)]
     logging: CliLoggingArgs,
 }
@@ -121,6 +130,7 @@ fn main() {
         cleanup_scratch_dir: cli.cleanup_scratch_dir.as_ref().map(PathBuf::from),
         mode,
         confine: !cli.unconfined,
+        command_exec_nonce: cli.command_exec_nonce.clone(),
     };
 
     let daemon = match RemoteSessionDaemon::bind(config) {

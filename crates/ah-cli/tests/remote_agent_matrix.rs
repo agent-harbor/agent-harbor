@@ -444,6 +444,30 @@ fn mock_agent_bin() -> PathBuf {
     }
 }
 
+/// A fresh, unique routing-witness nonce for one matrix cell.
+///
+/// The daemon injects this value into EVERY command-exec child as
+/// `AH_REMOTE_EXEC_NONCE=<value>` (see
+/// `ah_remote_session_daemon::command_exec`). A canonical scenario command reads
+/// `$AH_REMOTE_EXEC_NONCE` and writes it into the marker, so the marker contains
+/// this exact nonce **iff** the command actually ran THROUGH the remote
+/// command-exec daemon. On a loopback fixture — where the "remote" `--workdir`
+/// is a real LOCAL directory — a command that bypassed the daemon (e.g. a codex
+/// self-exec with the command-trace shim disabled) produces a marker WITHOUT the
+/// nonce, so the assertion is decisive rather than a filesystem-presence
+/// coincidence. Alphanumeric only (no shell metacharacters), unique per call.
+fn fresh_exec_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("ahnonce{:x}{:x}{:x}", std::process::id(), nanos, seq)
+}
+
 /// Write a per-cell canonical scenario whose `runCmd` **edits a file AND runs a
 /// command** (writes `marker_path`, reads it back). The marker path differs per
 /// cell (a local workspace path vs. a root-level FsCore path), but the printed
@@ -465,7 +489,7 @@ timeline:
   - agentToolUse:
       toolName: runCmd
       args:
-        cmd: "printf 'edit+command marker\n' > '{marker}'; printf 'READBACK '; cat '{marker}'; printf 'DONE\n'"
+        cmd: "printf 'edit+command marker %s\n' \"$AH_REMOTE_EXEC_NONCE\" > '{marker}'; printf 'READBACK '; cat '{marker}'; printf 'DONE\n'"
       progress:
         - relativeTime: 0
           message: 'starting'
@@ -498,7 +522,7 @@ timeline:
   - agentToolUse:
       toolName: runCmd
       args:
-        cmd: "'{helper}' m3-write '{marker}' 'edit+command marker'; printf 'READBACK '; '{helper}' m3-read '{marker}'; printf 'DONE\\n'"
+        cmd: "'{helper}' m3-write '{marker}' \"edit+command marker $AH_REMOTE_EXEC_NONCE\"; printf 'READBACK '; '{helper}' m3-read '{marker}'; printf 'DONE\\n'"
       progress:
         - relativeTime: 0
           message: 'starting'
@@ -739,6 +763,11 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             let sshd = LocalSshd::start().expect("local sshd fixture");
             let shim = require_shim();
 
+            // A fresh routing-witness nonce for this cell: the daemon injects it
+            // into the command-exec child that writes the marker, and the read-back
+            // must observe it — proving the write ran THROUGH the daemon.
+            let exec_nonce = fresh_exec_nonce();
+
             // Real RemoteSession: deploy daemon + shim, launch with
             // `--fs-shim-path`, forward both sockets — exactly as `ah task
             // --remote` does.
@@ -754,6 +783,7 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
                 mode: ServerMode::Agentfs,
                 workdir: None,
                 provision_source: Default::default(),
+                command_exec_nonce: Some(exec_nonce.clone()),
             })
             .await
             .expect("open remote session over loopback ssh");
@@ -825,8 +855,12 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             //    otherwise the command bypassed remote-local interpose.
             let (fs_read_code, fs_read_output) =
                 read_via_remote_command_exec(session.local_command_exec_socket(), &marker).await;
-            let fs_read_ok =
-                fs_read_code == Some(0) && fs_read_output.contains("READ edit+command marker");
+            // Decisive: the marker must carry the daemon-injected nonce. A write
+            // that bypassed the command-exec daemon would leave `$AH_REMOTE_EXEC_NONCE`
+            // empty, so the marker would lack this exact value.
+            let fs_read_ok = fs_read_code == Some(0)
+                && fs_read_output.contains("READ edit+command marker")
+                && fs_read_output.contains(&exec_nonce);
 
             let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
                 .await
@@ -843,7 +877,7 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             let command_io_remote_local =
                 fs_read_ok && remote_real_disk_absent && local_real_disk_absent;
             let command_io_diagnostic = format!(
-                "marker={marker}; fs_read_code={:?}; fs_read_output={:?}; \
+                "marker={marker}; nonce={exec_nonce}; fs_read_code={:?}; fs_read_output={:?}; \
                  remote_disk_probe={:?}; local_real_disk_absent={}",
                 fs_read_code,
                 fs_read_output,
@@ -1327,7 +1361,7 @@ timeline:
       toolName: runCmd
       toolCallId: m12-edit-and-command
       args:
-        cmd: "printf 'edit+command marker\\n' > '{marker}'; printf 'READBACK '; cat '{marker}'; printf 'DONE\\n'"
+        cmd: "printf 'edit+command marker %s\\n' \"$AH_REMOTE_EXEC_NONCE\" > '{marker}'; printf 'READBACK '; cat '{marker}'; printf 'DONE\\n'"
       result: 'READBACK edit+command marker\nDONE'
       status: ok
   - llmResponse:
@@ -1390,6 +1424,7 @@ fn run_real_agent_recorded(
     ahr: &Path,
     session_id: &str,
     interpose_env: &[(String, String)],
+    disable_shim: bool,
 ) -> anyhow::Result<(String, String)> {
     let ah = ah_bin();
     let (acp_cmd, provider_env) =
@@ -1425,6 +1460,14 @@ fn run_real_agent_recorded(
     if let Ok(logf) = std::env::var("AH_M12_DEBUG_LOG_FILE") {
         child_env.push(("AH_LOG_FILE".into(), logf));
         child_env.push(("RUST_LOG".into(), "debug".into()));
+    }
+    // Decisiveness hatch (negative test only): disable the command-trace shim so
+    // the agent's self-exec'd command bypasses the remote command-exec routing.
+    // The marker then lacks the daemon-injected nonce, proving the positive
+    // cell's nonce assertion is decisive. `ah agent start` reads this from its
+    // process env (set via `--env` below); it is never set in production.
+    if disable_shim {
+        child_env.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
     }
     child_env.extend(interpose_env.iter().cloned());
 
@@ -1561,11 +1604,33 @@ struct RealAgentOutcome {
     command_sig: String,
     /// The marker file's bytes as read back from the REAL remote disk (independent probe).
     remote_marker_bytes: String,
+    /// The routing-witness nonce injected into the command-exec daemon for this
+    /// cell. The marker contains it IFF the agent's command ran THROUGH the
+    /// daemon (see [`fresh_exec_nonce`]); the caller asserts on it.
+    exec_nonce: String,
 }
 
 /// Run ONE real-agent cell: scripted proxy + in-place `RemoteSession` over local
 /// sshd + the agent through `ah agent record`, then probe the real remote disk.
 async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<RealAgentOutcome> {
+    run_real_agent_cell_inner(agent, bin, true).await
+}
+
+/// The body of [`run_real_agent_cell`], parameterized by `expect_routing`.
+///
+/// When `expect_routing` is `true` (the normal path) the command-trace shim is
+/// injected, so the agent's self-exec'd command routes through the remote
+/// command-exec daemon; the cell asserts NO local leak and returns a marker
+/// carrying the daemon-injected nonce. When `false` (the negative decisiveness
+/// test) the shim is disabled via `AH_CMDTRACE_DISABLE_SHIM`, so the command runs
+/// LOCALLY and bypasses the daemon: the no-local-leak assertion is skipped (a
+/// local leak is EXPECTED here) and the returned remote marker will NOT contain
+/// the nonce — which is exactly what proves the positive assertion is decisive.
+async fn run_real_agent_cell_inner(
+    agent: AgentType,
+    bin: PathBuf,
+    expect_routing: bool,
+) -> anyhow::Result<RealAgentOutcome> {
     use_short_socket_tmpdir();
     let tmp = tempfile::tempdir().expect("tempdir");
     let scen_dir = tmp.path().join("scenario");
@@ -1603,6 +1668,12 @@ async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<R
     let marker_rel = "m12_marker.txt";
     let marker_basename = "m12_marker.txt";
 
+    // Routing-witness nonce: the daemon injects it into the command-exec child, so
+    // the marker carries it IFF the agent's self-exec'd command routed through the
+    // daemon (see `fresh_exec_nonce`). Decisive even on a loopback where the
+    // "remote" `--workdir` is a real local directory.
+    let exec_nonce = fresh_exec_nonce();
+
     // Scenario points the agent at the proxy; the proxy is keyed to the agent.
     // `workspace_root` for the proxy uses the local scratch (the proxy only uses
     // it for its own request bookkeeping — the real edit happens remote-side).
@@ -1627,6 +1698,7 @@ async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<R
         mode: ServerMode::InPlace,
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),
+        command_exec_nonce: Some(exec_nonce.clone()),
     })
     .await
     .expect("open in-place remote session over loopback ssh");
@@ -1681,24 +1753,29 @@ async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<R
             &ahr_c,
             &sid_c,
             &env_c,
+            !expect_routing,
         )
     })
     .await
     .expect("join recorder thread")?;
 
     // In remote in-place mode the marker must NOT leak onto any LOCAL path — the
-    // shell child's write was interposed and forwarded to the remote daemon.
-    for p in &local_marker_paths {
-        // Only count it as a leak if it actually carries our marker content (the
-        // absolute `/` path may pre-exist on some hosts).
-        if p.exists() {
-            let leaked = std::fs::read_to_string(p).unwrap_or_default();
-            assert!(
-                !leaked.contains("edit+command marker"),
-                "{agent:?}: the edit leaked onto a LOCAL path ({}); it must be forwarded to \
-                 the remote FS, not written locally",
-                p.display()
-            );
+    // shell child's write was interposed and forwarded to the remote daemon. In
+    // the negative (shim-disabled) path a local leak is EXPECTED (that is the
+    // whole point), so we skip this assertion there.
+    if expect_routing {
+        for p in &local_marker_paths {
+            // Only count it as a leak if it actually carries our marker content (the
+            // absolute `/` path may pre-exist on some hosts).
+            if p.exists() {
+                let leaked = std::fs::read_to_string(p).unwrap_or_default();
+                assert!(
+                    !leaked.contains("edit+command marker"),
+                    "{agent:?}: the edit leaked onto a LOCAL path ({}); it must be forwarded to \
+                     the remote FS, not written locally",
+                    p.display()
+                );
+            }
         }
     }
 
@@ -1731,6 +1808,7 @@ async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<R
         recording_sig,
         command_sig,
         remote_marker_bytes,
+        exec_nonce,
     })
 }
 
@@ -1808,6 +1886,16 @@ async fn remote_agent_matrix_real_agents_over_ssh() {
                     outcome.remote_marker_bytes.contains("edit+command marker"),
                     "{agent:?}: the agent's edit must persist on the real remote FS \
                      under --workdir (independent ssh probe); got: {:?}",
+                    outcome.remote_marker_bytes
+                );
+                // DECISIVE: the marker must carry the daemon-injected nonce,
+                // proving the command executed THROUGH the remote command-exec
+                // daemon (not a loopback FS coincidence).
+                assert!(
+                    outcome.remote_marker_bytes.contains(&outcome.exec_nonce),
+                    "{agent:?}: the remote marker must contain the daemon-injected \
+                     nonce {:?}; got: {:?}",
+                    outcome.exec_nonce,
                     outcome.remote_marker_bytes
                 );
                 // The recording captured the scenario (non-vacuous).
@@ -1939,6 +2027,11 @@ async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
     let marker_rel = "term_cmd_marker.txt";
     let scenario = write_canonical_scenario(&scen_dir, marker_rel);
 
+    // Routing-witness nonce: the daemon injects it into the command-exec child, so
+    // the marker carries it IFF the ACP terminal/create command actually ran on
+    // the remote daemon (not in a local PTY on a coincidentally-shared loopback FS).
+    let exec_nonce = fresh_exec_nonce();
+
     let mut session = RemoteSession::open(RemoteSessionConfig {
         host: sshd.remote_host(),
         ssh_config: sshd.ssh_config(),
@@ -1948,6 +2041,7 @@ async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
         mode: ServerMode::InPlace,
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),
+        command_exec_nonce: Some(exec_nonce.clone()),
     })
     .await
     .expect("open in-place remote session over loopback ssh");
@@ -2008,6 +2102,15 @@ async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
         remote_bytes.contains("edit+command marker"),
         "the agent's ACP terminal/create command must execute on the real remote FS under \
          --workdir (independent ssh probe); got: {remote_bytes:?}"
+    );
+    // Decisive: the marker must carry the daemon-injected nonce, proving the
+    // command ran THROUGH the command-exec daemon (a local PTY would leave
+    // `$AH_REMOTE_EXEC_NONCE` empty, so the marker would lack this value even
+    // though the loopback "remote" workdir is a real local directory).
+    assert!(
+        remote_bytes.contains(&exec_nonce),
+        "the remote marker must contain the daemon-injected nonce {exec_nonce:?} \
+         (proves daemon routing, not a loopback FS coincidence); got: {remote_bytes:?}"
     );
 
     session.close().await.expect("close in-place session");
@@ -2085,6 +2188,20 @@ async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
 
     // Default in-place session (no FS-interpose shim deployed — exactly the
     // production `ah task --remote` in-place wiring).
+    //
+    // Note on the routing-witness nonce: the daemon's `AH_REMOTE_EXEC_NONCE`
+    // injection cannot make THIS cell decisive. The `fs/write_text_file` handler
+    // routes through a daemon-run `sh -c 'printf … | base64 -d > path'`
+    // (crates/ah-agents/src/acp_session.rs), but that command writes the ACP
+    // protocol's FIXED content verbatim — it does not read `$AH_REMOTE_EXEC_NONCE`,
+    // and we must not modify the production write to append env bytes (it would
+    // corrupt the file). So no nonce is set here. This cell stays decisive by a
+    // DIFFERENT signal: the write's relative path resolves against the daemon
+    // child's cwd (the remote `--workdir`, `/tmp/ah-m12-fswrite-<pid>`), a path
+    // distinct from the ACP client's local cwd (`workdir_local`). Had the write
+    // NOT routed through the daemon it would have landed under `workdir_local`
+    // (asserted absent below), not at the probed remote path — so the remote-probe
+    // hit plus the no-local-leak check together prove daemon routing.
     let mut session = RemoteSession::open(RemoteSessionConfig {
         host: sshd.remote_host(),
         ssh_config: sshd.ssh_config(),
@@ -2094,6 +2211,7 @@ async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
         mode: ServerMode::InPlace,
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),
+        command_exec_nonce: None,
     })
     .await
     .expect("open in-place remote session over loopback ssh");
@@ -2216,8 +2334,73 @@ async fn remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs() {
          (independent ssh probe); got: {:?}",
         outcome.remote_marker_bytes
     );
+    // DECISIVE: the marker must carry the daemon-injected nonce. Only a command
+    // that actually executed THROUGH the remote command-exec daemon sees
+    // `AH_REMOTE_EXEC_NONCE` in its environment; a codex self-exec that bypassed
+    // the daemon (e.g. with the command-trace shim disabled) would write a marker
+    // WITHOUT the nonce even though the loopback "remote" workdir is a real local
+    // directory. The companion negative test
+    // `remote_agent_matrix_codex_native_exec_routing_is_decisive` proves this
+    // assertion fails when routing is disabled.
+    assert!(
+        outcome.remote_marker_bytes.contains(&outcome.exec_nonce),
+        "codex's remote marker must contain the daemon-injected nonce {:?} \
+         (proves daemon routing, not a loopback FS coincidence); got: {:?}",
+        outcome.exec_nonce,
+        outcome.remote_marker_bytes
+    );
     assert!(
         !outcome.recording_sig.trim().is_empty(),
         "codex recording must be non-empty"
+    );
+}
+
+/// `remote_agent_matrix_codex_native_exec_routing_is_decisive` (M12 /
+/// decisiveness): the negative companion to
+/// `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`. It proves the
+/// positive cell's nonce assertion is DECISIVE and not a loopback filesystem
+/// coincidence: with the command-trace shim DISABLED (`AH_CMDTRACE_DISABLE_SHIM`),
+/// codex's self-exec'd tool command bypasses the remote command-exec daemon and
+/// runs LOCALLY, so the daemon never injects `AH_REMOTE_EXEC_NONCE` into it and
+/// the marker it produces does NOT contain the cell's nonce. If the "lands on real
+/// remote FS" check were merely a filesystem-presence check on a shared loopback
+/// disk, this test would (wrongly) still see the nonce; it must not.
+///
+/// Deterministic: the shell command is valid and completes locally, so the codex
+/// turn finishes; the remote probe then finds no nonce-bearing marker.
+///
+/// Runs for real only when `codex-acp` AND `llm-api-proxy` are installed (genuine
+/// `which`-based detection); otherwise it is a real environment skip.
+///
+/// @tag ah-cli ssh-remote-sessions m12 native-exec decisiveness loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_agent_matrix_codex_native_exec_routing_is_decisive() {
+    use_short_socket_tmpdir();
+
+    let Some(bin) = AgentType::Codex.resolve_binary() else {
+        return;
+    };
+    if require_llm_api_proxy().is_none() {
+        return;
+    }
+
+    // Shim DISABLED: codex's self-exec runs locally, bypassing the daemon.
+    let outcome = run_real_agent_cell_inner(AgentType::Codex, bin, false)
+        .await
+        .unwrap_or_else(|e| panic!("M12 codex decisiveness cell failed: {e:#}"));
+
+    // The remote marker must NOT carry the nonce: without the shim the command
+    // never ran through the command-exec daemon, so `$AH_REMOTE_EXEC_NONCE` was
+    // empty. This is the decisive negative that makes the positive cell's nonce
+    // assertion meaningful (a bare filesystem-presence check would not
+    // distinguish this case on a loopback FS).
+    assert!(
+        !outcome.remote_marker_bytes.contains(&outcome.exec_nonce),
+        "with the command-trace shim DISABLED the marker must NOT contain the \
+         daemon-injected nonce {:?} (the command bypassed the daemon); got: {:?}. \
+         If it DOES contain the nonce, the nonce mechanism is not decisive.",
+        outcome.exec_nonce,
+        outcome.remote_marker_bytes
     );
 }

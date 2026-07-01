@@ -76,6 +76,11 @@ pub struct LaunchOptions {
     /// in-place real-FS root / overlay root). `None` leaves the daemon's
     /// default.
     pub workdir: Option<String>,
+    /// Optional routing-witness nonce wired into the daemon's
+    /// `--command-exec-nonce`. The daemon injects it into every command-exec
+    /// child's environment as `AH_REMOTE_EXEC_NONCE=<value>`. `None` (the
+    /// default and production behavior) injects nothing.
+    pub command_exec_nonce: Option<String>,
     /// How long to wait for the ready line to appear.
     pub ready_timeout: Duration,
 }
@@ -192,6 +197,11 @@ fn build_daemon_command(opts: &LaunchOptions) -> String {
     if let Some(ref shim) = opts.fs_shim_path {
         daemon_cmd.push_str(&format!(" --fs-shim-path {}", shell_quote(shim)));
     }
+    // Wire the routing-witness nonce so the daemon injects `AH_REMOTE_EXEC_NONCE`
+    // into every command-exec child (tests only; production leaves it unset).
+    if let Some(ref nonce) = opts.command_exec_nonce {
+        daemon_cmd.push_str(&format!(" --command-exec-nonce {}", shell_quote(nonce)));
+    }
     // Hand the scratch dir to the daemon so it self-cleans on shutdown even if
     // the local side dies without calling `RemoteSession::close` (M7).
     daemon_cmd.push_str(&format!(
@@ -237,6 +247,7 @@ mod tests {
             fs_shim_path: shim.map(|s| s.to_string()),
             mode: "agentfs".into(),
             workdir: None,
+            command_exec_nonce: None,
             ready_timeout: Duration::from_secs(20),
         }
     }
@@ -270,6 +281,30 @@ mod tests {
         assert!(
             !cmd.contains("--fs-shim-path"),
             "no shim path → no --fs-shim-path flag; got: {cmd}"
+        );
+    }
+
+    /// The routing-witness nonce is wired via `--command-exec-nonce` when set,
+    /// and omitted otherwise (production leaves it unset).
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions launch command-exec-nonce
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn daemon_command_wires_command_exec_nonce_when_set() {
+        let opts = LaunchOptions {
+            command_exec_nonce: Some("nonce-abc123".into()),
+            ..opts_with_shim(None)
+        };
+        let cmd = build_daemon_command(&opts);
+        assert!(
+            cmd.contains("--command-exec-nonce 'nonce-abc123'"),
+            "must wire --command-exec-nonce when set; got: {cmd}"
+        );
+
+        let cmd_none = build_daemon_command(&opts_with_shim(None));
+        assert!(
+            !cmd_none.contains("--command-exec-nonce"),
+            "no nonce → no --command-exec-nonce flag; got: {cmd_none}"
         );
     }
 

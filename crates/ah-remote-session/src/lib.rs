@@ -77,6 +77,14 @@ pub struct RemoteSessionConfig {
     /// else-download). Defaults to `Auto` with no download fallback, which is the
     /// historical SCP-only behavior.
     pub provision_source: deploy::ProvisionSource,
+    /// Optional routing-witness nonce forwarded to the remote daemon's
+    /// `--command-exec-nonce`. The daemon injects it into every command-exec
+    /// child's environment as `AH_REMOTE_EXEC_NONCE=<value>`. `None` (the
+    /// default and production behavior) injects nothing. Tests set a fresh
+    /// random value and assert a probed marker contains it, proving a command
+    /// executed THROUGH the daemon rather than coincidentally landing on a
+    /// shared (loopback) filesystem.
+    pub command_exec_nonce: Option<String>,
 }
 
 impl RemoteSessionConfig {
@@ -124,6 +132,7 @@ impl RemoteSession {
             mode,
             workdir,
             provision_source,
+            command_exec_nonce,
         } = config;
 
         // In-place mode (the default, §1.1) does NOT deploy the interpose shim:
@@ -227,6 +236,7 @@ impl RemoteSession {
             fs_shim_path: remote_fs_shim,
             mode: mode_flag.to_string(),
             workdir: workdir.clone(),
+            command_exec_nonce: command_exec_nonce.clone(),
             ready_timeout: Duration::from_secs(20),
         };
         let launched = launch::launch_daemon(&executor, &launch_opts).await?;

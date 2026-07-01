@@ -136,18 +136,28 @@ pub async fn serve_command_exec_connection<S>(stream: S, loopback: LoopbackFsEnv
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    serve_command_exec_connection_tracked(stream, loopback, ChildRegistry::default(), None).await;
+    serve_command_exec_connection_tracked(stream, loopback, ChildRegistry::default(), None, None)
+        .await;
 }
 
 /// Like [`serve_command_exec_connection`], but registers the spawned child PID
 /// in `children` so the daemon's shutdown reaper can guarantee no orphaned
 /// remote process survives teardown (M7). The PID is unregistered when the
 /// relay ends (child exited or client disconnected).
+///
+/// `exec_nonce`, when set, is injected into every spawned child's environment as
+/// `AH_REMOTE_EXEC_NONCE=<value>`. It is a routing witness: a command that
+/// actually executed THROUGH this command-exec service sees the nonce in its
+/// environment, whereas a command that bypassed the daemon (ran locally) does
+/// not. Loopback tests use it to prove — decisively, even when the "remote" FS
+/// is a real local directory — that a marker was produced by a daemon-run child.
+/// Production launches leave it `None`, so no nonce is injected.
 pub async fn serve_command_exec_connection_tracked<S>(
     stream: S,
     loopback: LoopbackFsEnv,
     children: ChildRegistry,
     default_cwd: Option<PathBuf>,
+    exec_nonce: Option<String>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -191,6 +201,19 @@ pub async fn serve_command_exec_connection_tracked<S>(
             existing.1 = v;
         } else {
             env.push((k, v));
+        }
+    }
+    // Inject the routing-witness nonce (when configured) into the child env. A
+    // command that actually runs THROUGH this service therefore sees
+    // `AH_REMOTE_EXEC_NONCE` set; one that bypassed the daemon does not. This is
+    // what makes the loopback "lands on real remote FS" tests decisive: the
+    // marker they probe contains the nonce IFF a daemon-run child produced it.
+    if let Some(ref nonce) = exec_nonce {
+        let key = "AH_REMOTE_EXEC_NONCE".to_string();
+        if let Some(existing) = env.iter_mut().find(|(ek, _)| *ek == key) {
+            existing.1 = nonce.clone();
+        } else {
+            env.push((key, nonce.clone()));
         }
     }
 
