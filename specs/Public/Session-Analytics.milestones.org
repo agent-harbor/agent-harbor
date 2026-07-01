@@ -140,41 +140,41 @@
 
 ** M3: Session-Viewer Indicators & Changes Modal (TUI)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1 M2
    :END:
 
 *** Deliverables
-    - [ ] Replace the SessionViewer status-bar snapshot count with the "N halts prevented" indicator per [[file:ah-agent-record.md][ah-agent-record]]
-    - [ ] Add the "N changes recorded · S MB" indicator to the SessionViewer status bar and the Agent Activity footer per [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]]
-    - [ ] Show the scroll-position indicator only when content is actually scrollable/scrolled, docked to the opposite screen edge so it never shifts the other indicators
-    - [ ] Implement the recorded-changes management modal (lists recorded changes/snapshots, multi-select, pinned rows, delete & live footprint update) and =SNAPSHOT_MANAGEMENT_MODE=
-    - [ ] =Ctrl+Shift+S= opens the modal; indicators deep-link into the Analytics session view
+    - [X] Replace the SessionViewer status-bar snapshot count with the "N halts prevented" indicator per [[file:ah-agent-record.md][ah-agent-record]] — =crates/ah-tui/src/view_model/session_indicators.rs= (=SessionIndicatorsViewModel::halts_label=) rendered by =crates/ah-tui/src/view/session_viewer.rs= (=render_status_bar=), replacing the former =Snapshots: N= counter
+    - [X] Add the "N changes recorded · S MB" indicator to the SessionViewer status bar and the Agent Activity footer per [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]] — =session_indicators.rs= (=changes_label=); status bar in =view/session_viewer.rs=, footer in =crates/ah-tui/src/view/agent_session_view.rs= (via =AgentSessionViewModel::footer_indicators=), rendered when the footer has room
+    - [X] Show the scroll-position indicator only when content is actually scrollable/scrolled, docked to the opposite screen edge so it never shifts the other indicators — =session_indicators.rs= (=ScrollIndicator=, =DockEdge=; =derive= emits it only when total content exceeds the on-screen rows) + right-docked spacer in =render_status_bar=
+    - [X] Implement the recorded-changes management modal (lists recorded changes/snapshots, multi-select, pinned rows, delete & live footprint update) and =SNAPSHOT_MANAGEMENT_MODE= — =crates/ah-tui/src/view_model/changes_modal.rs= (=ChangesModalViewModel=) + =SNAPSHOT_MANAGEMENT_MODE= in =crates/ah-tui/src/view_model/session_viewer_model.rs=; rendered by =render_changes_modal=
+    - [X] =Ctrl+Shift+S= opens the modal; indicators deep-link into the Analytics session view — =session_viewer_model.rs= (=handle_key_event= opens the modal on =Ctrl+Shift+S=; =activate_analytics_deeplink= / =SessionViewerNavIntent::OpenAnalyticsForSession= is the deep-link seam whose destination screen lands in SA M5)
 
 *** Verification
     - test_name: test_status_bar_viewmodel_indicators
       description: Lowest layer (=crates/ah-tui/src/view_model/=) — the status-bar viewmodel derives the halts-prevented count, the changes-recorded count + disk, and a scroll indicator that is present only when scrollable and docked to the opposite edge, from model state
-      status: pending
+      status: passing
 
     - test_name: test_changes_modal_viewmodel_selection_and_pins
       description: Lowest layer — the recorded-changes modal viewmodel supports multi-select, marks pinned rows non-selectable, and computes reclaimable/total bytes
-      status: pending
+      status: passing
 
     - test_name: snapshot_session_viewer_status_bar
       description: Golden snapshot (=crates/ah-tui/tests/snapshot_*.rs=, TestBackend) — the status bar renders the halts/changes indicators and a docked scroll indicator that does not shift them
-      status: pending
+      status: passing
 
     - test_name: e2e_session_viewer_shows_halts_prevented
       description: Higher layer — the status bar shows "N halts prevented" instead of the raw snapshot count, and "N changes recorded"
-      status: pending
+      status: passing
 
     - test_name: e2e_session_viewer_scroll_indicator_docked
       description: The scroll indicator appears only when scrolling is possible and is docked to the opposite edge without shifting the halts/changes indicators
-      status: pending
+      status: passing
 
     - test_name: e2e_changes_modal_reclaims_disk
       description: The TUI modal deletes selected recorded changes, skips pinned rows, and live-updates the footprint indicator
-      status: pending
+      status: passing
 
 ** M4: WebUI Task Details Indicators & Changes Reclamation
    :PROPERTIES:

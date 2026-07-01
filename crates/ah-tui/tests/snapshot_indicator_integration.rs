@@ -23,7 +23,7 @@
 //! │     - Internally sets up AHR recording + session viewer             │
 //! │     - Agent's start() installs PostToolUse snapshot hooks           │
 //! │     - Hooks fire `ah agent fs snapshot` (auto-detects git provider) │
-//! │  3. Monitor status bar region for "Snapshots: N" counter changes    │
+//! │  3. Monitor status bar region for "N changes recorded" counter chgs │
 //! │     via wait_for_region_change() on the bottom status bar           │
 //! │  4. At each change, capture golden screenshot via insta             │
 //! │  5. Verify indicator markers appear in gutter column                │
@@ -980,21 +980,15 @@ fn normalize_screen(content: &str) -> String {
         .unwrap()
         .replace_all(&s, "Read Cargo.toml [offset=1, limit=30]")
         .to_string();
-    // Scroll position varies with terminal content
-    s = regex::Regex::new(r"Scroll: \d+/\d+")
+    // The SessionViewer status bar (Session-Analytics M3) shows the
+    // halts-prevented / changes-recorded health indicators plus a conditional,
+    // right-docked scroll indicator. All of these vary with timing and terminal
+    // content (counts, disk figures, scroll position), so collapse the whole
+    // status-bar line to a stable token. The numeric change count is asserted
+    // separately from the visual snapshot via `parse_snapshot_count`.
+    s = regex::Regex::new(r"(?m)^.*changes recorded.*$")
         .unwrap()
-        .replace_all(&s, "Scroll: [N]/[N]")
-        .to_string();
-    // The exact count visible in a golden is timing-sensitive: the test
-    // asserts the numeric maximum separately from the visual snapshot.
-    s = regex::Regex::new(r"Snapshots: \d+")
-        .unwrap()
-        .replace_all(&s, "Snapshots: [N]")
-        .to_string();
-    // Last snapshot line number varies
-    s = regex::Regex::new(r"Last snapshot at line \d+")
-        .unwrap()
-        .replace_all(&s, "Last snapshot at line [N]")
+        .replace_all(&s, "  [STATUS BAR]")
         .to_string();
     s
 }
@@ -1025,14 +1019,16 @@ fn prompt_fragment_visible(screen: &str, prompt: &str) -> bool {
 }
 
 fn screen_shows_unsubmitted_initial_prompt(screen: &str, prompt: &str) -> bool {
-    regex::Regex::new(r"Snapshots:\s*0\b").unwrap().is_match(screen)
+    // Zero recorded changes on the SessionViewer status bar (Session-Analytics
+    // M3) means the initial prompt has not yet been submitted.
+    regex::Regex::new(r"\b0\s+changes recorded").unwrap().is_match(screen)
         && prompt_fragment_visible(screen, prompt)
 }
 
 #[test]
 fn unsubmitted_initial_prompt_detector_handles_wrapped_prompt() {
     let screen = "\
-Snapshots: 0 | Scroll: 12/12
+\u{26E8} 0 halts prevented \u{2022} \u{25F3} 0 changes recorded \u{00B7} 0 MB \u{2022} NORMAL
   > Create a utils module for the project. Read the existing config, search
     for related patterns, then create and refine the module. Delegate test file
     creation to a sub-agent.";
@@ -1046,7 +1042,7 @@ Snapshots: 0 | Scroll: 12/12
 #[test]
 fn unsubmitted_initial_prompt_detector_ignores_started_sessions() {
     let screen = "\
-Snapshots: 1 | Last snapshot at line 42
+\u{26E8} 0 halts prevented \u{2022} \u{25F3} 1 changes recorded \u{00B7} 0 MB \u{2022} NORMAL
   > Create a utils module for the project. Delegate test file creation to a sub-agent.";
 
     assert!(!screen_shows_unsubmitted_initial_prompt(
@@ -2158,7 +2154,7 @@ impl TestHarness {
         Self::start_agent(claude_config(), width, height).await
     }
 
-    /// Wait for the status bar to appear (contains "Snapshots:").
+    /// Wait for the status bar to appear (contains "changes recorded").
     ///
     /// For Claude Code, also dismisses first-run dialogs (trust, bypass,
     /// theme picker). Other agents may have their own onboarding dialogs;
@@ -2358,11 +2354,11 @@ impl TestHarness {
                 || screen.contains("Choose the text style")
                 || screen.contains("Let's get started");
 
-            if !has_dialog && screen.contains("Snapshots:") {
+            if !has_dialog && screen.contains("changes recorded") {
                 // Check if agent content is visible (not just blank + status bar)
                 let non_blank_lines = screen
                     .lines()
-                    .filter(|l| !l.trim().is_empty() && !l.contains("Scroll:"))
+                    .filter(|l| !l.trim().is_empty() && !l.contains("changes recorded"))
                     .count();
                 if non_blank_lines > 2 || dialog_dismissed {
                     return Ok(true);
@@ -2391,9 +2387,13 @@ impl TestHarness {
         }
     }
 
-    /// Extract the snapshot count from a screen text string.
+    /// Extract the recorded-changes count from a screen text string.
+    ///
+    /// The SessionViewer status bar (Session-Analytics M3) replaced the raw
+    /// `Snapshots: N` counter with the `◳ N changes recorded · S MB` indicator;
+    /// the recorded-changes count equals the number of filesystem snapshots.
     fn parse_snapshot_count(screen: &str) -> Option<usize> {
-        regex::Regex::new(r"Snapshots:\s*(\d+)")
+        regex::Regex::new(r"(\d+)\s+changes recorded")
             .unwrap()
             .captures(screen)
             .and_then(|caps| caps.get(1))

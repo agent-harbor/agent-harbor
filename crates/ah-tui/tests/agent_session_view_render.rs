@@ -664,6 +664,34 @@ fn test_render_footer_context_critical() {
     assert_eq!(style.fg, Some(theme.error));
 }
 
+/// Verifies the session-health indicators (Session-Analytics M3) render in the
+/// Agent Activity footer when the terminal is wide enough to hold them, without
+/// displacing the target/context status.
+#[test]
+fn test_render_footer_health_indicators_when_wide() {
+    let theme = Theme::default();
+    let mut vm = support::vm_with_events("footer-health", vec![], 3);
+    vm.set_halts_prevented(3);
+    vm.set_snapshot_footprint(ah_rest_api_contract::types::SessionSnapshotFootprint {
+        snapshot_count: 5,
+        total_nominal_bytes: 412 * 1024 * 1024,
+        total_reclaimable_bytes: 268 * 1024 * 1024,
+        reclaimable_reportable: true,
+    });
+    // A wide terminal leaves room in the footer gap for the health group.
+    let buffer = render_buffer(&vm, 160, 12, &theme);
+    assert!(
+        find_text(&buffer, "3 halts prevented").is_some(),
+        "footer shows the halts-prevented indicator on a wide terminal"
+    );
+    assert!(
+        find_text(&buffer, "5 changes recorded").is_some(),
+        "footer shows the changes-recorded indicator on a wide terminal"
+    );
+    // The context status remains visible alongside the health indicators.
+    assert!(find_text(&buffer, "Context: 45%").is_some());
+}
+
 /// Verifies hero card renders below fork tooltip when active.
 #[test]
 fn test_render_hero_below_fork() {

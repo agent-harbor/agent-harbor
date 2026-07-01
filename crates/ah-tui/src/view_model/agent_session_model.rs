@@ -143,6 +143,12 @@ pub struct AgentSessionViewModel {
     context_tokens_used: u64,
     /// Total tokens available
     context_tokens_total: u64,
+    /// Prevented-halts count for this session (Session-Analytics M1), surfaced
+    /// by the footer "N halts prevented" indicator.
+    halts_prevented: usize,
+    /// Aggregated snapshot disk footprint (Session-Analytics M2), surfaced by
+    /// the footer "N changes recorded · S MB" indicator.
+    snapshot_footprint: ah_rest_api_contract::types::SessionSnapshotFootprint,
     /// Optional override for "now" used when computing elapsed time during rendering.
     /// When `Some`, the render layer uses this instant instead of `clock.now()`,
     /// making snapshot tests deterministic (no timer flicker between 00:00 and 00:01).
@@ -231,9 +237,45 @@ impl AgentSessionViewModel {
             context_files: Vec::new(),
             context_tokens_used: 0,
             context_tokens_total: 0,
+            halts_prevented: 0,
+            snapshot_footprint: ah_rest_api_contract::types::SessionSnapshotFootprint::default(),
             render_now: None,
             clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Set the prevented-halts count surfaced by the footer indicator
+    /// (Session-Analytics M1).
+    pub fn set_halts_prevented(&mut self, count: usize) {
+        self.halts_prevented = count;
+    }
+
+    /// Adopt the aggregated snapshot disk footprint (Session-Analytics M2) that
+    /// drives the "N changes recorded · S MB" footer indicator.
+    pub fn set_snapshot_footprint(
+        &mut self,
+        footprint: ah_rest_api_contract::types::SessionSnapshotFootprint,
+    ) {
+        self.snapshot_footprint = footprint;
+    }
+
+    /// Derive the render-ready footer session-health indicators from model
+    /// state, mirroring the SessionViewer status bar. The scroll indicator is
+    /// present only when the activity list is scrollable and is docked to the
+    /// edge opposite the health group.
+    pub fn footer_indicators(
+        &self,
+    ) -> crate::view_model::session_indicators::SessionIndicatorsViewModel {
+        let total = self.activity.len();
+        let last_visible = (self.scroll + self.viewport_rows).min(total).max(1);
+        crate::view_model::session_indicators::SessionIndicatorsViewModel::derive(
+            self.halts_prevented,
+            self.snapshot_footprint.snapshot_count as usize,
+            self.snapshot_footprint.total_nominal_bytes,
+            last_visible,
+            total,
+            self.viewport_rows,
+        )
     }
 
     /// Override the "now" instant used for elapsed-time display during rendering.

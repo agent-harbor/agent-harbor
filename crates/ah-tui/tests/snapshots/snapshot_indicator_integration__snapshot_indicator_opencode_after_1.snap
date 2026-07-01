@@ -12,4 +12,4 @@ expression: normalized
 ▶
   → Read Cargo.toml [offset=1, limit=30]
 
-  Scroll: [N]/[N] • Snapshots: [N] • Last snapshot at line [N] • NORMAL
+  [STATUS BAR]

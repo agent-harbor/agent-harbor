@@ -230,6 +230,110 @@ pub fn render_session_viewer(
 
         render_status_bar(frame, status_area, view_model, theme);
     }
+
+    // The recorded-changes management modal renders on top of everything.
+    if let Some(modal) = &view_model.changes_modal {
+        render_changes_modal(frame, area, modal, theme);
+    }
+}
+
+/// Render the recorded-changes management modal
+/// (`specs/Public/Agent-Activity-TUI-PRD.md` §Snapshot Management Modal).
+fn render_changes_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &crate::view_model::changes_modal::ChangesModalViewModel,
+    theme: &Theme,
+) {
+    let width = area.width.saturating_sub(8).clamp(20, 84);
+    let height = (modal.rows.len() as u16 + 6).min(area.height.saturating_sub(2)).max(6);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let modal_area = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    frame.render_widget(Clear, modal_area);
+
+    let total_mb = modal.total_bytes() / (1024 * 1024);
+    let reclaimable_mb = modal.total_reclaimable_bytes() / (1024 * 1024);
+    let snap_count = modal.rows.len();
+    let title = format!(
+        " Snapshots — {snap_count} snaps · {total_mb} MB   reclaimable: {reclaimable_mb} MB "
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .title(title)
+        .style(Style::default().bg(theme.bg));
+    let inner = block.inner(modal_area);
+    frame.render_widget(block, modal_area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, row) in modal.rows.iter().enumerate() {
+        let checkbox = if row.pinned {
+            "[·]"
+        } else if row.selected {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let size_mb = row.nominal_bytes / (1024 * 1024);
+        let detail = if row.pinned {
+            let reason = row.pinned_reason.as_deref().unwrap_or("pinned");
+            format!("— {reason}")
+        } else if row.reportability == "reclaimable" {
+            let recl_mb = row.effective_reclaimable() / (1024 * 1024);
+            format!("{size_mb} MB  ({recl_mb} MB reclaimable)")
+        } else {
+            format!("{size_mb} MB")
+        };
+        let time_label = &row.time_label;
+        let label = &row.label;
+        let text = format!("{checkbox} {time_label}  {label}  {detail}");
+        let mut style = if row.pinned {
+            Style::default().fg(theme.muted)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        if idx == modal.focus {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+
+    // Footer: selection summary and destructive action.
+    let footer = if modal.confirming {
+        let sel = modal.selected_count();
+        Line::from(Span::styled(
+            format!("Delete {sel} snapshot(s)? Enter = confirm · Esc = cancel"),
+            Style::default().fg(theme.error),
+        ))
+    } else {
+        let sel = modal.selected_count();
+        let frees_mb = modal.selected_reclaimable_bytes() / (1024 * 1024);
+        Line::from(vec![
+            Span::styled(
+                format!("Selected: {sel} · frees {frees_mb} MB"),
+                Style::default().fg(theme.text),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                "[ Delete Selected ] [Esc]",
+                Style::default().fg(theme.error),
+            ),
+        ])
+    };
+    lines.push(Line::from(""));
+    lines.push(footer);
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.bg)),
+        inner,
+    );
 }
 
 fn render_instruction_entry(
@@ -706,21 +810,24 @@ fn render_status_bar(
         footer_area = horizontal_chunks[1];
     }
 
-    let mut spans: Vec<Span> = Vec::new();
+    // Health indicators replace the former raw "Scroll / Snapshots" counters
+    // (see specs/Public/ah-agent-record.md §Status Bar Indicators). They are
+    // docked to the LEFT; the scroll indicator (when present) is docked to the
+    // opposite (RIGHT) edge so it never shifts them.
+    let indicators = view_model.status_bar_indicators();
     let bullet = " • ";
 
-    let first_visible = view_model.scroll_offset.as_usize();
-    let viewport_height = view_model.display_rows() as usize;
-    let last_visible = (first_visible + viewport_height).saturating_sub(1);
-    let total_rows = view_model.total_rows();
+    let mut spans: Vec<Span> = Vec::new();
 
-    // Use 1-based indexing for display (show last visible line number)
-    let display_last_visible = last_visible.min(total_rows.saturating_sub(1)) + 1;
-    let display_total = total_rows;
-
+    // ⛨ N halts prevented — count in `success`; zero rendered muted.
+    let halts_color = if indicators.halts_prevented > 0 {
+        theme.success
+    } else {
+        theme.muted
+    };
     spans.push(Span::styled(
-        format!("Scroll: {}/{}", display_last_visible, display_total),
-        Style::default().fg(theme.text),
+        indicators.halts_label(),
+        Style::default().fg(halts_color),
     ));
 
     spans.push(Span::styled(
@@ -728,25 +835,11 @@ fn render_status_bar(
         Style::default().fg(theme.border),
     ));
 
-    let recording_state = view_model.recording_terminal_state.borrow();
+    // ◳ N changes recorded · S MB
     spans.push(Span::styled(
-        format!("Snapshots: {}", recording_state.all_snapshots().len()),
-        Style::default().fg(theme.primary),
+        indicators.changes_label(),
+        Style::default().fg(theme.text),
     ));
-    if let Some(last_snapshot) = recording_state.all_snapshots().last() {
-        spans.push(Span::styled(
-            bullet.to_string(),
-            Style::default().fg(theme.border),
-        ));
-        spans.push(Span::styled(
-            format!(
-                "Last snapshot at line {}",
-                last_snapshot.effective_indicator_line() + 1
-            ),
-            Style::default().fg(theme.warning),
-        ));
-    }
-    drop(recording_state);
 
     spans.push(Span::styled(
         bullet.to_string(),
@@ -773,6 +866,21 @@ fn render_status_bar(
             format!(" • {msg}"),
             Style::default().fg(theme.error),
         ));
+    }
+
+    // Dock the scroll indicator to the right edge (opposite the health group)
+    // by inserting a flexible spacer. The spacer collapses to nothing when the
+    // indicator is absent, so the left indicators never move.
+    if let Some(scroll) = indicators.scroll {
+        let left_width = Line::from(spans.clone()).width();
+        let scroll_label = scroll.label();
+        let scroll_width = scroll_label.chars().count();
+        let total_width = footer_area.width as usize;
+        let spacer = total_width.saturating_sub(left_width + scroll_width);
+        if spacer > 0 {
+            spans.push(Span::raw(" ".repeat(spacer)));
+            spans.push(Span::styled(scroll_label, Style::default().fg(theme.muted)));
+        }
     }
 
     frame.render_widget(

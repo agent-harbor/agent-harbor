@@ -18,4 +18,4 @@ expression: normalized
 ▶
   ✱ Grep "fn.*str.*->.*String" in src/ · 2 matches
 
-  Scroll: [N]/[N] • Snapshots: [N] • Last snapshot at line [N] • NORMAL
+  [STATUS BAR]

@@ -1736,17 +1736,51 @@ pub fn render_agent_session(
         };
         let left_width = width_of(left_text);
         let spacer = footer_width.saturating_sub(left_width + right_width + 1);
-        let line = Line::from(vec![
+
+        // Session-health indicators (Agent-Activity-TUI-PRD.md §Footer): the
+        // prevented-halts count and the recorded-changes count + disk. They are
+        // placed in the gap between the shortcut hints and the target/context
+        // status, but only when the terminal is wide enough to hold them without
+        // displacing either — otherwise the footer degrades gracefully.
+        let indicators = vm.footer_indicators();
+        let health = format!(
+            "{}   {}",
+            indicators.halts_label(),
+            indicators.changes_label()
+        );
+        let health_width = width_of(&health);
+        let mut spans = vec![
             Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
             Span::styled(left_text, Style::default().fg(theme.muted)),
-            Span::raw(" ".repeat(spacer.max(1))),
-            Span::styled(
-                right_text,
-                Style::default().fg(context_color(context_pct, theme)),
-            ),
-            Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
-        ]);
-        let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
+        ];
+        if spacer >= health_width + 4 {
+            // Health group fits: left gap, health, remaining gap, then status.
+            let remaining = spacer - health_width - 2;
+            spans.push(Span::raw("  "));
+            let halts_color = if indicators.halts_prevented > 0 {
+                theme.success
+            } else {
+                theme.muted
+            };
+            spans.push(Span::styled(
+                indicators.halts_label(),
+                Style::default().fg(halts_color),
+            ));
+            spans.push(Span::styled("   ", Style::default().fg(theme.muted)));
+            spans.push(Span::styled(
+                indicators.changes_label(),
+                Style::default().fg(theme.text),
+            ));
+            spans.push(Span::raw(" ".repeat(remaining.max(1))));
+        } else {
+            spans.push(Span::raw(" ".repeat(spacer.max(1))));
+        }
+        spans.push(Span::styled(
+            right_text,
+            Style::default().fg(context_color(context_pct, theme)),
+        ));
+        spans.push(Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)));
+        let footer = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg));
         frame.render_widget(footer, footer_area);
     }
 

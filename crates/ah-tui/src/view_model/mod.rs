@@ -61,11 +61,13 @@ pub mod arena;
 pub mod autocomplete;
 pub mod branch_creation_model;
 pub mod branch_selector_model;
+pub mod changes_modal;
 pub mod dashboard_model;
 pub mod fleet_status;
 pub mod input;
 pub mod plan_modal;
 pub mod repository_selector_model;
+pub mod session_indicators;
 pub mod session_viewer_model;
 pub mod settings_dialog;
 pub mod sudo_approval_model;
@@ -88,6 +90,7 @@ pub use branch_creation_model::{
 pub use branch_selector_model::{
     BranchDisplayItem, BranchIcon, BranchSelectorViewModel, BranchSortOrder, BranchState,
 };
+pub use changes_modal::{ChangesModalRow, ChangesModalViewModel};
 pub use fleet_status::{
     FenceStateVM, FenceStatusVM, FleetInfoVM, FleetStatusViewModel, HostStatusVM, HostSummaryVM,
     OperatingSystemVM, SessionStatusVM,
@@ -100,6 +103,7 @@ pub use plan_modal::{
 pub use repository_selector_model::{
     RepositoryDisplayItem, RepositoryIcon, RepositorySelectorViewModel, RepositorySortOrder,
 };
+pub use session_indicators::{DockEdge, ScrollIndicator, SessionIndicatorsViewModel};
 pub use session_viewer_model::{
     DisplayItem, GutterConfig, GutterPosition, SessionViewerFocusState as RecorderFocusState,
     SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,

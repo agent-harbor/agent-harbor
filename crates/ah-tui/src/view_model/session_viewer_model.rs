@@ -12,13 +12,18 @@ use crate::theme::Theme;
 
 // Keyboard operations used in session viewer
 use crate::view_model::autocomplete::{AutocompleteDependencies, InlineAutocomplete};
+use crate::view_model::changes_modal::{ChangesModalRow, ChangesModalViewModel};
 use crate::view_model::input::minor_modes;
+use crate::view_model::session_indicators::SessionIndicatorsViewModel;
 use crate::view_model::task_entry::DRAFT_TEXT_EDITING_MODE;
 use crate::view_model::task_entry::{
     AutocompleteManager, KeyboardOperationResult, TaskEntryControlsViewModel, TaskEntryViewModel,
 };
 use crate::view_model::{ButtonStyle, ButtonViewModel, DraftSaveState};
 use ah_recorder::{LineIndex, Snapshot, TerminalState};
+use ah_rest_api_contract::types::{
+    ReclaimSessionFsSnapshotsResponse, SessionFsSnapshot, SessionSnapshotFootprint,
+};
 use chrono::Utc;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
@@ -57,6 +62,34 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::DismissOverlay,
         KeyboardOperation::DraftNewTask,
     ]);
+
+// Minor mode active while the recorded-changes management modal is open
+// (`specs/Public/Agent-Activity-TUI-PRD.md` §4.9 SNAPSHOT_MANAGEMENT_MODE).
+// Follows the same conventions as `MODAL_NAVIGATION_MODE`: navigate between
+// rows, toggle the focused checkbox, and dismiss the modal.
+pub static SNAPSHOT_MANAGEMENT_MODE: crate::view_model::input::InputMinorMode =
+    crate::view_model::input::InputMinorMode::new(&[
+        KeyboardOperation::NavigateUp,
+        KeyboardOperation::NavigateDown,
+        KeyboardOperation::MoveToNextLine,
+        KeyboardOperation::MoveToPreviousLine,
+        KeyboardOperation::ActivateCurrentItem,
+        KeyboardOperation::DismissOverlay,
+    ]);
+
+/// Deep-link navigation intent produced by activating a status-bar indicator.
+///
+/// The Analytics session view itself is delivered by Session-Analytics M5; this
+/// enum is the stable seam the SessionViewer emits today so the destination can
+/// be wired without further TUI churn once that screen exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionViewerNavIntent {
+    /// Navigate to the Analytics view for the current session.
+    OpenAnalyticsForSession {
+        /// Session ID to focus, when known.
+        session_id: Option<String>,
+    },
+}
 
 /// Operations that should be forwarded to the agent PTY in LiveRecording mode
 /// instead of being handled by the session viewer. These are keys the agent needs
@@ -377,6 +410,30 @@ pub struct SessionViewerViewModel {
 
     /// Current snapshot index for task entry navigation (in live mode)
     pub current_snapshot_index: Option<usize>,
+
+    /// Prevented-halts count for this session, fed from the analytics store
+    /// (Session-Analytics M1). Surfaced by the "N halts prevented" indicator.
+    pub halts_prevented: usize,
+
+    /// Aggregated snapshot disk footprint for the session (Session-Analytics
+    /// M2). Drives the "N changes recorded · S MB" indicator and updates live
+    /// after a reclaim.
+    pub snapshot_footprint: SessionSnapshotFootprint,
+
+    /// Per-snapshot detail used to populate the recorded-changes management
+    /// modal. When empty, the modal falls back to the recorder's live snapshot
+    /// list (which lacks disk/pin attribution).
+    pub fs_snapshots: Vec<SessionFsSnapshot>,
+
+    /// The recorded-changes management modal, when open.
+    pub changes_modal: Option<ChangesModalViewModel>,
+
+    /// Pending deep-link navigation intent produced by activating an indicator.
+    /// Drained by the event loop (Analytics destination lands in SA M5).
+    pub pending_nav: Option<SessionViewerNavIntent>,
+
+    /// Session ID used for indicator deep-links, when known.
+    pub session_id: Option<String>,
 }
 
 impl SessionViewerViewModel {
@@ -433,6 +490,12 @@ impl SessionViewerViewModel {
             task_entry_visible,
             search_state: None,
             current_snapshot_index: None,
+            halts_prevented: 0,
+            snapshot_footprint: SessionSnapshotFootprint::default(),
+            fs_snapshots: Vec::new(),
+            changes_modal: None,
+            pending_nav: None,
+            session_id: None,
         }
     }
 
@@ -516,6 +579,18 @@ impl SessionViewerViewModel {
     /// for prompt history, Tab for completion) are NOT claimed — they pass through to
     /// the agent PTY instead.
     pub fn resolves_key(&self, key: &KeyEvent) -> bool {
+        // While the recorded-changes modal is open it captures all input.
+        if self.changes_modal.is_some() {
+            return true;
+        }
+
+        // Ctrl+Shift+S opens the recorded-changes management modal.
+        if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+        {
+            return true;
+        }
+
         // Ctrl+Up/Down (without Shift) are always handled as 3-line scroll
         // from tmux mouse wheel. Claim them so record.rs doesn't forward to PTY.
         // Ctrl+Shift+Up/Down are snapshot navigation and handled by SESSION_VIEWER_MODE.
@@ -589,6 +664,20 @@ impl SessionViewerViewModel {
 
     /// Handle keyboard events
     fn handle_key_event(&mut self, key: KeyEvent) -> Vec<super::Msg> {
+        // The recorded-changes management modal captures all input while open.
+        if self.changes_modal.is_some() {
+            return self.handle_changes_modal_key(key);
+        }
+
+        // Ctrl+Shift+S opens the recorded-changes management modal. Handled as a
+        // raw key (like Ctrl+Up/Down below) so it works regardless of focus.
+        if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+        {
+            self.open_changes_modal();
+            return vec![];
+        }
+
         // Clear exit confirmation on any non-ESC key
         if !matches!(key.code, KeyCode::Esc) {
             self.exit_confirmation_armed = false;
@@ -667,6 +756,48 @@ impl SessionViewerViewModel {
         tracing::debug!("resolve_key_to_operation: {:?} -> None", key);
 
         // Key not handled by any input mode
+        vec![]
+    }
+
+    /// Handle keyboard input while the recorded-changes management modal is open
+    /// (`SNAPSHOT_MANAGEMENT_MODE`). Returns any domain messages to emit.
+    ///
+    /// Navigation moves the focused row, `activate-current-item` toggles the
+    /// focused checkbox (or confirms a pending delete), and `dismiss-overlay`
+    /// closes the modal (or cancels a pending delete). The actual reclaim REST
+    /// call is issued by the event loop when this returns
+    /// [`super::Msg`]-carried confirmation; the modal exposes the request via
+    /// [`ChangesModalViewModel::reclaim_request`].
+    fn handle_changes_modal_key(&mut self, key: KeyEvent) -> Vec<super::Msg> {
+        let settings = crate::Settings::default();
+        let operation = SNAPSHOT_MANAGEMENT_MODE.resolve_key_to_operation(&key, &settings);
+        let Some(modal) = self.changes_modal.as_mut() else {
+            return vec![];
+        };
+        match operation {
+            Some(KeyboardOperation::NavigateUp) | Some(KeyboardOperation::MoveToPreviousLine) => {
+                modal.move_up();
+            }
+            Some(KeyboardOperation::NavigateDown) | Some(KeyboardOperation::MoveToNextLine) => {
+                modal.move_down();
+            }
+            Some(KeyboardOperation::ActivateCurrentItem) => {
+                if modal.confirming {
+                    // Confirm the destructive delete: surface the request so the
+                    // event loop can call the REST reclaim endpoint.
+                    return vec![];
+                }
+                modal.toggle_focused();
+            }
+            Some(KeyboardOperation::DismissOverlay) => {
+                if modal.confirming {
+                    modal.cancel_delete();
+                } else {
+                    self.close_changes_modal();
+                }
+            }
+            _ => {}
+        }
         vec![]
     }
 
@@ -1131,6 +1262,167 @@ impl SessionViewerViewModel {
     /// Update snapshot count
     pub fn set_snapshot_count(&mut self, count: usize) {
         self.status_bar.snapshot_count = count;
+    }
+
+    /// Set the prevented-halts count surfaced by the status-bar indicator.
+    pub fn set_halts_prevented(&mut self, count: usize) {
+        self.halts_prevented = count;
+    }
+
+    /// Adopt an aggregated snapshot disk footprint (drives the changes-recorded
+    /// indicator and updates it live after a reclaim).
+    pub fn set_snapshot_footprint(&mut self, footprint: SessionSnapshotFootprint) {
+        self.snapshot_footprint = footprint;
+    }
+
+    /// Provide the per-snapshot detail used to populate the changes modal.
+    pub fn set_fs_snapshots(&mut self, snapshots: Vec<SessionFsSnapshot>) {
+        self.fs_snapshots = snapshots;
+    }
+
+    /// Number of recorded changes (filesystem snapshots) the session holds.
+    ///
+    /// Prefers the aggregated footprint (populated in review/REST-backed modes);
+    /// falls back to the recorder's live snapshot list otherwise.
+    pub fn changes_recorded(&self) -> usize {
+        let recorder = self.recording_terminal_state.borrow().all_snapshots().len();
+        (self.snapshot_footprint.snapshot_count as usize).max(recorder)
+    }
+
+    /// On-disk bytes the recorded changes consume.
+    pub fn changes_disk_bytes(&self) -> u64 {
+        self.snapshot_footprint.total_nominal_bytes
+    }
+
+    /// Actual number of terminal content lines in memory (unpadded).
+    ///
+    /// Unlike [`total_rows`](Self::total_rows), this does not pad up to the
+    /// terminal height, so it reflects whether the content is really scrollable.
+    fn content_lines(&self) -> usize {
+        self.recording_terminal_state.borrow().total_output_lines_in_memory()
+    }
+
+    /// The 1-based number of the last content line currently visible.
+    fn last_visible_line(&self) -> usize {
+        let viewport_height = self.display_rows() as usize;
+        let content = self.content_lines();
+        let first_visible = if self.auto_follow && !self.task_entry_visible {
+            content.saturating_sub(viewport_height)
+        } else {
+            self.scroll_offset.as_usize()
+        };
+        (first_visible + viewport_height).min(content).max(1)
+    }
+
+    /// Derive the render-ready status-bar indicators from model state.
+    ///
+    /// This is the lowest presentation layer for the status bar: it produces the
+    /// halts-prevented count, the changes-recorded count + disk, and the
+    /// conditional scroll indicator, which is present only when the content is
+    /// actually scrollable (there is scrollback beyond the on-screen rows) and
+    /// is docked to the opposite edge.
+    ///
+    /// The vt100 model always pads the current screen to the terminal height, so
+    /// "scrollable" is keyed off whether the total content exceeds the on-screen
+    /// row count (i.e. scrollback exists), not merely the slightly-shorter
+    /// viewport left after the status bar.
+    pub fn status_bar_indicators(&self) -> SessionIndicatorsViewModel {
+        let content = self.content_lines();
+        let screen_rows = self.terminal_rows as usize;
+        SessionIndicatorsViewModel::derive(
+            self.halts_prevented,
+            self.changes_recorded(),
+            self.changes_disk_bytes(),
+            self.last_visible_line(),
+            content,
+            screen_rows,
+        )
+    }
+
+    /// Activate the halts-prevented indicator: emit a deep-link into the
+    /// Analytics session view (destination screen lands in SA M5).
+    pub fn activate_analytics_deeplink(&mut self) {
+        self.pending_nav = Some(SessionViewerNavIntent::OpenAnalyticsForSession {
+            session_id: self.session_id.clone(),
+        });
+    }
+
+    /// Drain any pending deep-link navigation intent.
+    pub fn take_pending_nav(&mut self) -> Option<SessionViewerNavIntent> {
+        self.pending_nav.take()
+    }
+
+    /// Whether the recorded-changes management modal is currently open.
+    pub fn changes_modal_open(&self) -> bool {
+        self.changes_modal.is_some()
+    }
+
+    /// Open the recorded-changes management modal.
+    ///
+    /// Uses the per-snapshot detail supplied via [`set_fs_snapshots`] when
+    /// available; otherwise synthesizes rows from the recorder's live snapshot
+    /// list, pinning the active (latest) snapshot to protect time-travel.
+    pub fn open_changes_modal(&mut self) {
+        let modal = if !self.fs_snapshots.is_empty() {
+            ChangesModalViewModel::from_snapshots(
+                &self.fs_snapshots,
+                self.snapshot_footprint.clone(),
+            )
+        } else {
+            self.changes_modal_from_recorder()
+        };
+        self.changes_modal = Some(modal);
+    }
+
+    /// Close the recorded-changes management modal.
+    pub fn close_changes_modal(&mut self) {
+        self.changes_modal = None;
+    }
+
+    /// Apply the result of a REST reclaim call: update the open modal and the
+    /// session footprint so the status-bar indicator updates live.
+    pub fn apply_reclaim_response(&mut self, response: &ReclaimSessionFsSnapshotsResponse) {
+        if let Some(modal) = self.changes_modal.as_mut() {
+            modal.apply_reclaim_result(response);
+        }
+        self.snapshot_footprint = response.footprint.clone();
+        // Drop reclaimed entries from the cached detail so a re-open is correct.
+        let deleted: std::collections::HashSet<&str> =
+            response.deleted.iter().map(String::as_str).collect();
+        self.fs_snapshots.retain(|s| !deleted.contains(s.id.as_str()));
+    }
+
+    /// Build a changes modal from the recorder's live snapshot list. Byte
+    /// attribution is unavailable here, so rows report `notReportable`; the
+    /// latest snapshot is pinned as the active one.
+    fn changes_modal_from_recorder(&self) -> ChangesModalViewModel {
+        let recording_state = self.recording_terminal_state.borrow();
+        let snapshots = recording_state.all_snapshots();
+        let last_index = snapshots.len().saturating_sub(1);
+        let rows = snapshots
+            .iter()
+            .enumerate()
+            .map(|(idx, snapshot)| {
+                let pinned = idx == last_index && !snapshots.is_empty();
+                ChangesModalRow {
+                    id: format!("snapshot_{}_{}", snapshot.line.0, snapshot.ts_ns),
+                    time_label: format!("#{}", idx + 1),
+                    label: format!("snapshot at line {}", snapshot.line.0 + 1),
+                    nominal_bytes: 0,
+                    reclaimable_bytes: None,
+                    reportability: "notReportable".to_string(),
+                    pinned,
+                    pinned_reason: pinned.then(|| "activeSnapshot".to_string()),
+                    selected: false,
+                }
+            })
+            .collect();
+        ChangesModalViewModel {
+            rows,
+            focus: 0,
+            footprint: self.snapshot_footprint.clone(),
+            confirming: false,
+        }
     }
 
     /// Set error message
