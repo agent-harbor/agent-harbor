@@ -368,8 +368,24 @@
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
         };
+        # Wrap for sandbox-tool discovery, and bundle the portable static-musl
+        # remote-session daemon into a discoverable libexec location so
+        # `ah ssh <user@host>` can provision a daemon that actually execs on a
+        # stock (non-Nix) remote. The bundled artifact is named by the target
+        # triple the remote probe selects (`ah-remote-session-daemon-<arch>-<os>`,
+        # see crates/ah-remote-session/src/probe.rs). Only x86_64-linux is
+        # bundled today; other arches use the on-target `--daemon-url` download
+        # path (aarch64-linux is a follow-up). The default (glibc) daemon build is
+        # dynamically linked against the Nix ld-linux and cannot exec on a stock
+        # remote, which is exactly the gap this closes.
         postInstall = ''
           wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
+        ''
+        + pkgs.lib.optionalString isLinux ''
+          mkdir -p $out/libexec/agent-harbor
+          cp ${ah-remote-session-daemon-musl}/bin/ah-remote-session-daemon \
+            $out/libexec/agent-harbor/ah-remote-session-daemon-x86_64-linux
+          chmod 0755 $out/libexec/agent-harbor/ah-remote-session-daemon-x86_64-linux
         '';
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI";

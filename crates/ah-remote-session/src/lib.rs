@@ -157,6 +157,27 @@ impl RemoteSession {
         let platform = probe::probe_platform(&executor).await?;
         debug!(?platform, artifact = %platform.daemon_artifact(), "probed remote platform");
 
+        // Prefer a bundled *portable* per-arch daemon matching the JUST-probed
+        // arch. A Nix-installed `ah` ships a fully-static (musl) daemon under
+        // `libexec/agent-harbor/ah-remote-session-daemon-<arch>-<os>`; the config's
+        // default `daemon_binary` is the glibc build dynamically linked against the
+        // Nix ld-linux, which cannot exec on a stock remote. The explicit
+        // `AH_REMOTE_SESSION_DAEMON_BIN` override and a direct `daemon_binary`
+        // (used by tests, and by cargo/dev builds with no bundle) win when no
+        // portable artifact is discoverable — `resolve_portable_daemon` returns
+        // `None` in those cases, leaving `daemon_binary` unchanged byte-for-byte.
+        let daemon_binary = match probe::resolve_portable_daemon(&platform) {
+            Some(portable) => {
+                info!(
+                    portable = %portable.display(),
+                    artifact = %platform.daemon_artifact(),
+                    "using bundled portable remote-session daemon"
+                );
+                portable
+            }
+            None => daemon_binary,
+        };
+
         // Per-session remote scratch dir under the user's home.
         let session_id = uuid_like();
         let scratch_dir = format!("/tmp/ah-remote-session-{session_id}");

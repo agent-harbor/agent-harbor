@@ -10,6 +10,7 @@
 //! (`select_daemon_artifact`).
 
 use ah_remote_exec::{RemoteExecutor, Result};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The probed OS family of the remote host.
@@ -101,6 +102,51 @@ pub async fn probe_platform(executor: &dyn RemoteExecutor) -> Result<RemotePlatf
     })
 }
 
+/// Locate a bundled *portable* per-arch daemon matching `platform` by searching
+/// for a `libexec/agent-harbor/<artifact>` file among the ancestors of `exe`.
+///
+/// The Nix `ah` package installs the fully-static (musl) daemon under
+/// `$out/libexec/agent-harbor/ah-remote-session-daemon-<arch>-<os>` (see
+/// `nix/packages.nix`), so from `$out/bin/ah` walking up to `$out` finds
+/// `$out/libexec/agent-harbor/…`. Returns the first existing match, else `None`.
+///
+/// This is the deterministic core exercised by unit tests;
+/// [`resolve_portable_daemon`] is the production wrapper that feeds it
+/// `current_exe()`.
+pub fn resolve_portable_daemon_near(exe: &Path, platform: &RemotePlatform) -> Option<PathBuf> {
+    let artifact = platform.daemon_artifact();
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join("libexec").join("agent-harbor").join(&artifact);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolve the bundled portable per-arch daemon for the *just-probed* remote
+/// `platform`, relative to the running executable.
+///
+/// Production `ah ssh` uses this AFTER the OS/arch probe so a Nix-installed `ah`
+/// (whose default daemon build is dynamically linked against the Nix ld-linux,
+/// and thus cannot exec on a stock remote) deploys the portable static daemon
+/// bundled next to it instead.
+///
+/// The explicit `AH_REMOTE_SESSION_DAEMON_BIN` override takes precedence: when
+/// it is set this returns `None` so the caller's explicitly-resolved
+/// `daemon_binary` wins (tests and packaged installs that pin a specific
+/// daemon). It also returns `None` when no bundled artifact for this arch is
+/// found next to the executable — e.g. a plain `cargo`-built `ah`/test binary
+/// with no `libexec/agent-harbor/` sibling — so the caller falls back to its
+/// configured `daemon_binary` unchanged.
+pub fn resolve_portable_daemon(platform: &RemotePlatform) -> Option<PathBuf> {
+    if std::env::var_os("AH_REMOTE_SESSION_DAEMON_BIN").is_some() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    resolve_portable_daemon_near(&exe, platform)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +179,55 @@ mod tests {
     #[test]
     fn rejects_unknown_kernel() {
         assert!(parse_uname_sm("Plan9 x86_64").is_none());
+    }
+
+    /// The arch-aware resolver finds the bundled portable daemon for the probed
+    /// platform under `libexec/agent-harbor/` next to a (fake) `bin/ah` exe, and
+    /// returns `None` for an arch that was not bundled (falling back to the
+    /// caller's configured daemon).
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions provision portable
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn resolve_portable_daemon_matches_probed_arch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        // Mirror the Nix layout: $out/bin/ah + $out/libexec/agent-harbor/<triple>.
+        let bin_dir = root.join("bin");
+        let libexec = root.join("libexec").join("agent-harbor");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&libexec).unwrap();
+        let fake_exe = bin_dir.join("ah");
+        std::fs::write(&fake_exe, b"#!/bin/sh\n").unwrap();
+        let x86 = libexec.join("ah-remote-session-daemon-x86_64-linux");
+        std::fs::write(&x86, b"static-daemon").unwrap();
+
+        let linux_x86 = RemotePlatform {
+            os: RemoteOs::Linux,
+            arch: RemoteArch::X86_64,
+        };
+        let found = resolve_portable_daemon_near(&fake_exe, &linux_x86)
+            .expect("bundled x86_64-linux daemon resolves");
+        assert_eq!(found, x86);
+
+        // An arch that was NOT bundled resolves to None (caller falls back).
+        let linux_arm = RemotePlatform {
+            os: RemoteOs::Linux,
+            arch: RemoteArch::Aarch64,
+        };
+        assert!(
+            resolve_portable_daemon_near(&fake_exe, &linux_arm).is_none(),
+            "missing aarch64 bundle must fall back (None)"
+        );
+
+        // No libexec sibling at all (plain cargo/test layout) → None.
+        let bare = tempfile::tempdir().unwrap();
+        let bare_exe = bare.path().join("deps").join("some-test-bin");
+        std::fs::create_dir_all(bare_exe.parent().unwrap()).unwrap();
+        std::fs::write(&bare_exe, b"x").unwrap();
+        assert!(
+            resolve_portable_daemon_near(&bare_exe, &linux_x86).is_none(),
+            "no libexec/agent-harbor sibling must yield None"
+        );
     }
 }
