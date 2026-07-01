@@ -110,6 +110,21 @@ attached sessions whose attach-token issuance is "unfamiliar"
 (new sandbox host, large geographic jump, anomalous setup
 fingerprint) for human review.
 
+**MITM CA keys are sandbox-local, never central (round-13
+Gemini-DeepThink HIGH).** The interpose proxy terminates TLS with a
+CA the agent's clients trust, so it must control a CA private key.
+That CA MUST be **generated fresh and unique inside each sandbox**
+during Stage A (`ah managed-sandbox install-ca --generate-local`);
+its private key never leaves the sandbox. The AH server MUST NOT
+issue, hold, escrow, or distribute a MITM CA private key: a single
+shared CA installed across untrusted, provider-owned sandboxes would
+let any user extract the key and MITM the HTTPS traffic of every
+other user who trusts it — a catastrophic PKI failure. This matches
+`LLM-API-Proxy-MITM.status.md`, whose proxy likewise uses a
+locally-generated CA. Because the CA is per-sandbox, its trust is
+confined to that sandbox's own trust store and never anchors trust
+for any other environment.
+
 ## 3. Lifecycle
 
 ```
@@ -164,9 +179,13 @@ provider's "environment setup" / "Dev environment" /
    `server_url`, `server_tls_pin_sha256`, `attach_token`. The
    attach token is what the user copied from the AH WebUI's
    "Managed Sandbox" page.
-3. Installs the AH MITM CA cert into the sandbox's system trust
-   store so the agent's HTTPS clients accept the proxy's
-   intercept cert at runtime.
+3. **Generates a fresh, unique MITM CA keypair locally inside the
+   sandbox** and installs *that* cert into the system trust store,
+   so the agent's HTTPS clients accept the proxy's intercept cert
+   at runtime. The CA private key never leaves this sandbox, and
+   the AH server never issues, holds, or distributes it (see the
+   security note below) — a shared central CA private key would let
+   any user extract it and MITM every other user who trusts that CA.
 4. Pre-warms the QUIC route by opening a single attach probe
    (`ah managed-sandbox probe`) — early failure on stage A is far
    easier to debug than failure inside an agent run.
@@ -299,7 +318,8 @@ When the interpose layer attaches, it:
 1. Starts a thread running an HTTPS-forward-proxy on a random
    loopback port.
 2. Generates a per-task leaf cert (CN: arbitrary) signed by the
-   CA installed in Stage A.
+   sandbox-local CA generated in Stage A (whose private key lives
+   only in this sandbox).
 3. Sets `HTTPS_PROXY=http://127.0.0.1:<port>` in the agent's
    environment block so the agent's HTTPS clients use the proxy.
 4. For each request: terminates TLS at the proxy, mints a leaf
@@ -442,7 +462,10 @@ EOF
 chmod 0600 ~/.config/agent-harbor/managed-sandbox.toml
 ah managed-sandbox install-ca \
     --trust-store system \
-    --ca-url https://ap.example.com/api/v1/managed-sandbox/ca.pem
+    --generate-local
+# Generates a FRESH, UNIQUE CA keypair *inside this sandbox* and installs the
+# local cert into the trust store. The AH server does NOT issue or hold this
+# CA's private key (see the security note below).
 ah managed-sandbox probe --json > /tmp/ah-probe.json
 ```
 
