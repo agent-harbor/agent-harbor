@@ -754,8 +754,9 @@ fn resolve_wiki_milestones(
         }
 
         if let Some(depends_on) = &reference.depends_on {
-            if normalized_dependency_list(depends_on)
-                != normalized_dependency_list(&milestone.depends_on)
+            if !milestone.depends_on.is_empty()
+                && normalized_dependency_list(depends_on)
+                    != normalized_dependency_list(&milestone.depends_on)
             {
                 anyhow::bail!(
                     "Milestone {} depends_on mismatch: root has {:?}, detail page {} has {:?}",
@@ -769,6 +770,9 @@ fn resolve_wiki_milestones(
 
         if milestone.status.is_empty() {
             milestone.status = reference.status.unwrap_or_default();
+        }
+        if milestone.depends_on.is_empty() {
+            milestone.depends_on = reference.depends_on.unwrap_or_default();
         }
         milestones.push(milestone);
     }
@@ -883,7 +887,7 @@ fn headline_title(headline: &Headline) -> String {
 }
 
 fn headline_property(headline: &Headline, key: &str) -> Option<String> {
-    property_value(headline.properties(), key)
+    property_value(headline.properties(), key).or_else(|| raw_headline_property(headline, key))
 }
 
 fn property_value(drawer: Option<PropertyDrawer>, key: &str) -> Option<String> {
@@ -895,6 +899,50 @@ fn property_value(drawer: Option<PropertyDrawer>, key: &str) -> Option<String> {
                 .then(|| value.to_string().trim().to_string())
         })
     })
+}
+
+fn raw_headline_property(headline: &Headline, key: &str) -> Option<String> {
+    raw_headline_properties(&headline.raw())
+        .into_iter()
+        .find_map(|(property_key, value)| property_key.eq_ignore_ascii_case(key).then_some(value))
+}
+
+fn raw_headline_properties(raw: &str) -> Vec<(String, String)> {
+    let mut lines = raw.lines();
+    let _heading = lines.next();
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case(":PROPERTIES:") {
+            let mut properties = Vec::new();
+            for property_line in lines {
+                let trimmed = property_line.trim();
+                if trimmed.eq_ignore_ascii_case(":END:") {
+                    break;
+                }
+                if let Some((key, value)) = parse_property_line(trimmed) {
+                    properties.push((key, value));
+                }
+            }
+            return properties;
+        }
+        break;
+    }
+
+    Vec::new()
+}
+
+fn parse_property_line(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix(':')?;
+    let (key, value) = rest.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), value.trim().to_string()))
 }
 
 fn parse_deliverables(milestone: &Headline) -> Vec<Deliverable> {
@@ -930,7 +978,7 @@ fn headline_tables(headline: &Headline) -> Vec<OrgTable> {
 }
 
 fn milestone_group_tables(groups: &Headline) -> Vec<OrgTable> {
-    let mut tables = headline_tables(groups);
+    let mut tables = Vec::new();
     for group in groups.headlines() {
         tables.extend(headline_tables(&group));
     }

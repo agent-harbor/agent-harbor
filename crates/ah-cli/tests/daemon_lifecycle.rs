@@ -246,7 +246,6 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
     let env = TestEnv::new();
     let args = env.serve_args(1);
 
-    let started = Instant::now();
     let mut handle = tokio::spawn(args.run());
 
     // Daemon must come up.
@@ -268,13 +267,14 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
     .unwrap_or_else(|err| panic!("{err}"));
 
     // Now wait for the daemon to exit on its own.
+    let idle_started = Instant::now();
     let res = tokio::time::timeout(Duration::from_millis(2500), handle)
         .await
         .expect("daemon should exit on idle timeout")
         .expect("join handle");
     res.expect("daemon returned error");
 
-    let elapsed = started.elapsed();
+    let elapsed = idle_started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(900),
         "elapsed {:?} should be at least the idle window",

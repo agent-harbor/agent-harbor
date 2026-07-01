@@ -450,6 +450,7 @@ package(ah-mux) & (
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
 )
+| package(ah-cli) & binary(remote_agent_matrix)
 | package(ah-fs-snapshots-daemon) & binary(run_elevated)
 | package(ah-agents) & (
   test(/terminal_executor::tests::/)
@@ -683,6 +684,7 @@ package(ah-mux) & (
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
 )
+| package(ah-cli) & binary(remote_agent_matrix)
 | package(ah-fs-snapshots-daemon) & binary(run_elevated)
 | package(ah-agents) & (
   test(/terminal_executor::tests::/)

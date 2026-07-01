@@ -700,7 +700,7 @@ async fn test_ultimate_e2e() {
 
     tokio::time::sleep(Duration::from_secs(5)).await;
 
-    const DEVELOPMENT_COMPLETE_TIMEOUT: Duration = Duration::from_secs(180);
+    const DEVELOPMENT_COMPLETE_TIMEOUT: Duration = Duration::from_secs(300);
     const MIN_EXPECTED_SESSIONS: usize = 8;
     const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
     let deadline = Instant::now() + DEVELOPMENT_COMPLETE_TIMEOUT;

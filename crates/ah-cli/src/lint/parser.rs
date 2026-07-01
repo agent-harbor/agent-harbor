@@ -9,7 +9,7 @@
 
 use anyhow::Result;
 use orgize::Org;
-use orgize::ast::{Headline, Keyword, List, ListItem, PropertyDrawer, Section as OrgSection};
+use orgize::ast::{Headline, Keyword, List, ListItem, Section as OrgSection};
 use regex::Regex;
 use rowan::ast::AstNode;
 use std::collections::HashMap;
@@ -200,7 +200,7 @@ fn parse_headline(headline: &Headline, line_index: &LineIndex) -> Section {
         level: headline.level(),
         title,
         line: line_index.line_for(headline.start()),
-        properties: parse_properties(headline.properties(), line_index),
+        properties: parse_properties(headline, line_index),
         subsections: headline.headlines().map(|child| parse_headline(&child, line_index)).collect(),
         content,
         verification_entries,
@@ -208,24 +208,78 @@ fn parse_headline(headline: &Headline, line_index: &LineIndex) -> Section {
     }
 }
 
-fn parse_properties(
-    drawer: Option<PropertyDrawer>,
-    line_index: &LineIndex,
-) -> HashMap<String, PropertyValue> {
-    drawer
-        .into_iter()
-        .flat_map(|drawer| {
-            drawer.iter().map(|(key, value)| {
-                (
-                    key.to_string().to_lowercase(),
-                    PropertyValue {
-                        value: value.to_string().trim().to_string(),
-                        line: line_index.line_for(key.start()),
-                    },
-                )
-            })
-        })
-        .collect()
+fn parse_properties(headline: &Headline, line_index: &LineIndex) -> HashMap<String, PropertyValue> {
+    let mut properties = HashMap::new();
+
+    if let Some(drawer) = headline.properties() {
+        for (key, value) in drawer.iter() {
+            properties.insert(
+                key.to_string().to_lowercase(),
+                PropertyValue {
+                    value: value.to_string().trim().to_string(),
+                    line: line_index.line_for(key.start()),
+                },
+            );
+        }
+    }
+
+    for property in raw_headline_properties(headline) {
+        properties.entry(property.key.to_lowercase()).or_insert(PropertyValue {
+            value: property.value,
+            line: line_index.line_for(headline.start()) + property.relative_line,
+        });
+    }
+
+    properties
+}
+
+struct RawHeadlineProperty {
+    key: String,
+    value: String,
+    relative_line: usize,
+}
+
+fn raw_headline_properties(headline: &Headline) -> Vec<RawHeadlineProperty> {
+    let raw = headline.raw();
+    let mut lines = raw.lines().enumerate();
+    let _heading = lines.next();
+
+    while let Some((_line_index, line)) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case(":PROPERTIES:") {
+            let mut properties = Vec::new();
+            for (line_index, property_line) in lines {
+                let trimmed = property_line.trim();
+                if trimmed.eq_ignore_ascii_case(":END:") {
+                    break;
+                }
+                if let Some((key, value)) = parse_property_line(trimmed) {
+                    properties.push(RawHeadlineProperty {
+                        key,
+                        value,
+                        relative_line: line_index,
+                    });
+                }
+            }
+            return properties;
+        }
+        break;
+    }
+
+    Vec::new()
+}
+
+fn parse_property_line(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix(':')?;
+    let (key, value) = rest.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), value.trim().to_string()))
 }
 
 fn section_content(section: Option<OrgSection>, line_index: &LineIndex) -> Vec<ContentLine> {

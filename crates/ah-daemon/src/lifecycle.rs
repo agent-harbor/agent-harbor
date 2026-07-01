@@ -15,8 +15,12 @@ use tracing::warn;
 use {
     std::os::unix::fs::MetadataExt,
     std::os::unix::fs::PermissionsExt,
+    std::sync::Mutex,
     tokio::net::{UnixListener, UnixStream},
 };
+
+#[cfg(unix)]
+static SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -175,8 +179,11 @@ pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
         if path.exists() {
             let _ = std::fs::remove_file(&path);
         }
-        let l = UnixListener::bind(&path)?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let l = bind_unix_listener_private(&path)?;
+        if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(&path);
+            return Err(err.into());
+        }
         cleanups.push(SocketCleanup::for_existing(path.clone())?);
         listeners.push(PreBoundListener {
             socket_path: path,
@@ -188,6 +195,20 @@ pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
         listeners,
         cleanups,
     })
+}
+
+#[cfg(unix)]
+fn bind_unix_listener_private(path: &std::path::Path) -> std::io::Result<UnixListener> {
+    let _guard = SOCKET_BIND_UMASK_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Unix-domain socket path permissions are determined at bind time from the
+    // process umask. Use a restrictive umask for the short bind window so
+    // observers can never see the socket as world-accessible before chmod runs.
+    let previous_umask = unsafe { libc::umask(0o177) };
+    let bind_result = UnixListener::bind(path);
+    unsafe {
+        libc::umask(previous_umask);
+    }
+    bind_result
 }
 
 /// A bound listener paired with the handler that will dispatch its
@@ -369,6 +390,7 @@ pub async fn run_bound_with_handlers(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
@@ -406,6 +428,19 @@ mod tests {
             elapsed
         );
         assert!(!sock.exists(), "socket should be cleaned up on exit");
+    }
+
+    #[tokio::test]
+    async fn bind_paths_creates_private_socket_path() {
+        let dir = tempdir().unwrap();
+        let sock = dir.path().join("private.sock");
+
+        let bound = bind_paths(vec![sock.clone()]).expect("bind private socket");
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket mode should be private");
+
+        drop(bound);
+        assert!(!sock.exists(), "socket should be cleaned up on drop");
     }
 
     #[tokio::test]

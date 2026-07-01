@@ -27,11 +27,11 @@ const SINGLE_TASK_TITLE: &str = "Implement greeting helper";
 const EXPECTED_FILE: &str = "src/lib.rs";
 // The panel must stay open long enough to absorb all asynchronous sub-agent
 // fan-out events and daemon-diff file promotions, then observe the resulting
-// counts hold steady. 15s was too tight once the loop waits for stability
-// rather than the first terminal frame; 45s gives comfortable head-room under
-// load while staying well within the nextest slow-timeout for this suite.
-const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 45_000;
-const NEOVIM_HARNESS_TIMEOUT: Duration = Duration::from_secs(60);
+// counts hold steady. Under the full Rust suite the daemon can still be draining
+// reviewer/supervisor fan-out beyond 45s, so keep this local wait aligned with
+// the outer Rust convergence deadline instead of failing the first Neovim pass.
+const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 120_000;
+const NEOVIM_HARNESS_TIMEOUT: Duration = Duration::from_secs(150);
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]

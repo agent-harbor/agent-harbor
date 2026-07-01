@@ -301,6 +301,10 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        path: "crates/ah-cli/tests/remote_agent_matrix.rs",
+        filter_fragments: &["package(ah-cli) & binary(remote_agent_matrix)"],
+    },
+    CoveredPtySource {
         path: "crates/ah-cli/src/task.rs",
         filter_fragments: &[
             "package(ah-cli)",

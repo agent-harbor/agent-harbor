@@ -1056,10 +1056,14 @@ Snapshots: 1 | Last snapshot at line 42
 }
 
 fn claude_prompt_waiting_on_welcome(screen: &str) -> bool {
-    screen.contains("Claude Code")
-        && (screen.contains("Welcome back!") || screen.contains("Tips for getting started"))
+    claude_welcome_screen(screen)
         && (prompt_fragment_visible(screen, CLAUDE_SNAPSHOT_TEST_PROMPT)
             || screen.contains("Create a utils module"))
+}
+
+fn claude_welcome_screen(screen: &str) -> bool {
+    screen.contains("Claude Code")
+        && (screen.contains("Welcome back!") || screen.contains("Tips for getting started"))
 }
 
 // ── Agent test configuration ───────────────────────────────────────────
@@ -1704,6 +1708,12 @@ Create a utils module for the project. Read the existing config
     assert!(!claude_prompt_waiting_on_welcome(
         "Claude Code v2.1.77\nRunning tool call..."
     ));
+    assert!(claude_welcome_screen(
+        "╭─── Claude Code v2.1.123 ─╮\n│ Welcome back! │ Tips for getting started │"
+    ));
+    assert!(!claude_prompt_waiting_on_welcome(
+        "╭─── Claude Code v2.1.123 ─╮\n│ Welcome back! │ Tips for getting started │"
+    ));
 }
 
 // ── Test infrastructure ─────────────────────────────────────────────────
@@ -2307,10 +2317,23 @@ impl TestHarness {
             // exercises the real interactive TUI path instead of idling there.
             if !pty_closed
                 && self.agent_name == "claude"
-                && claude_prompt_waiting_on_welcome(&screen)
+                && !self.initial_prompt_submit_retry_sent
+                && claude_welcome_screen(&screen)
             {
-                eprintln!("Submitting Claude prompt from welcome screen...");
-                if self.recorder.send("\r").await.is_err() {
+                let prompt_visible = claude_prompt_waiting_on_welcome(&screen);
+                let input = if prompt_visible {
+                    "\r".to_string()
+                } else if let Some(prompt) = self.initial_prompt {
+                    format!("{prompt}\r")
+                } else {
+                    "\r".to_string()
+                };
+                eprintln!(
+                    "Submitting Claude prompt from welcome screen (prompt_visible={})...",
+                    prompt_visible
+                );
+                self.initial_prompt_submit_retry_sent = true;
+                if self.recorder.send(&input).await.is_err() {
                     pty_closed = true;
                 } else {
                     tokio::time::sleep(Duration::from_millis(3000)).await;
