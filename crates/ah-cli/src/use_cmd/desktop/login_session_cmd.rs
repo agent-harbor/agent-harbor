@@ -24,6 +24,8 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
+use std::time::Duration;
+
 use ah_domain_types::remote_view::*;
 use anyhow::{Context, Result};
 use clap::Args;
@@ -53,6 +55,16 @@ impl LoginService {
             LoginService::Claude => "https://claude.ai",
             LoginService::Gemini => "https://gemini.google.com",
             LoginService::Grok => "https://grok.com",
+        }
+    }
+
+    /// Automation provider identifier passed to the Electron `awaitLogin` RPC.
+    fn provider_str(self) -> &'static str {
+        match self {
+            LoginService::Chatgpt => "chatgpt",
+            LoginService::Claude => "claude",
+            LoginService::Gemini => "gemini",
+            LoginService::Grok => "grok",
         }
     }
 }
@@ -118,53 +130,12 @@ impl LoginSessionArgs {
                 self.profile
             );
         }
-        let user_data_dir = profile_dir.join("browsers").join("chromium");
-        std::fs::create_dir_all(user_data_dir.join("Default"))?;
+        std::fs::create_dir_all(profile_dir.join("browsers").join("chromium").join("Default"))?;
 
-        // (b) Launch the login browser into the display session and detach it so
-        // it keeps running independently of this command (which then manages the
-        // remote-view host and blocks on Ctrl-C).
-        let browser_binary = crate::browser_profiles::commands::find_chromium_binary();
-        let mut cmd = std::process::Command::new(&browser_binary);
-        cmd.arg(format!("--user-data-dir={}", user_data_dir.display()))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg(self.service.login_url())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-
-        // Point the browser at the (possibly nested) display and, on headless /
-        // GPU-less hosts, force software rendering so Chromium starts.
-        for (key, val) in display_session.env_overrides() {
-            match val {
-                Some(v) => {
-                    cmd.env(key, v);
-                }
-                None => {
-                    cmd.env_remove(key);
-                }
-            }
-        }
-        for flag in display_session.chromium_flags() {
-            cmd.arg(flag);
-        }
-        detach(&mut cmd);
-
-        let browser_child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to launch browser (tried '{browser_binary}'). \
-                 Ensure Chromium or Chrome is installed."
-            )
-        })?;
-        let browser_pid = browser_child.id();
-        // Detach the handle: the browser is in its own session and we track it by
-        // PID; dropping the Child does not kill it.
-        std::mem::forget(browser_child);
-
-        // (c) Export the display session's environment into the current process
-        // so the WayvncProvider (which reads WAYLAND_DISPLAY / XDG_RUNTIME_DIR
-        // from the environment) attaches to the same compositor.
+        // (b) Export the display session's environment into the current process so
+        // the WayvncProvider (which reads WAYLAND_DISPLAY / XDG_RUNTIME_DIR from the
+        // environment) attaches to the same nested compositor the Electron browser
+        // renders into.
         for (key, val) in display_session.env_overrides() {
             // SAFETY: single-threaded at this point in command execution.
             unsafe {
@@ -179,8 +150,9 @@ impl LoginSessionArgs {
         // A stable identifier for this session's remote-view host.
         let host_id = format!("login-{}-{}", self.profile, std::process::id());
 
-        // (d) Start the wayvnc remote-view host attached to the compositor, and
-        // serve a noVNC browser client.
+        // (c) Start the wayvnc remote-view host attached to the compositor and
+        // serve a noVNC browser client (before the login window renders, so the
+        // WebUI can display it immediately).
         let config = RemoteViewConfig {
             provider: RemoteViewProvider::Wayvnc,
             server_endpoint: self.vnc.clone(),
@@ -194,26 +166,64 @@ impl LoginSessionArgs {
             .start(&config)
             .map_err(|e| anyhow::anyhow!("Failed to start wayvnc remote-view host: {e}"))?;
 
-        // (e) Persist remote-view state to the same file the REST endpoint reads.
+        // (d) Persist remote-view state to the same file the REST endpoint reads.
         let pids = provider.pids();
         save_state(&status, &config, &pids).context("Failed to persist remote-view state")?;
 
-        // (f) Print WebUI hints.
+        // (e) Print WebUI hints.
         println!("Login session ready for service: {:?}", self.service);
         println!("  Profile:     {}", self.profile);
-        println!("  Browser PID: {browser_pid}");
         println!("  VNC bind:    {}", self.vnc);
         println!(
             "  noVNC:       {}  (loopback; reached via the WebUI same-origin /novnc/ proxy)",
             self.novnc
         );
         println!();
-        println!("Open the WebUI → /remote-view to view and drive the login.");
-        println!("Press Ctrl-C when you have finished logging in to tear down the session.");
+        println!("Open the WebUI → /remote-view to view and complete the login.");
+        println!(
+            "The Agent Harbor automation browser is shown; log in there — it uses the"
+        );
+        println!(
+            "same profile the agent drives, so no cookie transfer is needed. This exits"
+        );
+        println!("automatically once login is detected (Ctrl-C to abort).");
 
-        // (g) Block until Ctrl-C, then stop the provider and clear state.
-        tokio::signal::ctrl_c().await.context("Failed to listen for Ctrl-C")?;
-        println!();
+        // (f) Interactive login through the **Electron automation browser** itself:
+        // a visible (non-offscreen) window rendered into this compositor and
+        // surfaced via wayvnc/noVNC in the WebUI. The login persists to the same
+        // `browsers/chromium` profile the automation drives — no standalone browser,
+        // no cookie copy. This is the spec's "surface the viewport, user logs in,
+        // resume" flow, done with the real automation browser.
+        let provider_str = self.service.provider_str().to_string();
+        let profile_root = profile_dir.clone();
+        let login = tokio::task::spawn_blocking(move || -> Result<String> {
+            let electron_config = ah_core::find_electron_for_automation()
+                .map_err(|e| anyhow::anyhow!("Could not find Electron for automation: {e}"))?;
+            let mut client = crate::cloud_coding::ElectronRpcClient::spawn(
+                &electron_config,
+                &profile_root,
+                &display_session,
+            )?;
+            client.wait_for_ready(std::time::Duration::from_secs(120))?;
+            let result =
+                client.call_await_login(&provider_str, &profile_root, Duration::from_secs(600));
+            let _ = client.shutdown();
+            let resp = result?;
+            Ok(match resp.username {
+                Some(u) if resp.status == "authenticated" => format!("authenticated as {u}"),
+                _ => resp.status,
+            })
+        });
+
+        tokio::select! {
+            r = login => match r {
+                Ok(Ok(msg)) => println!("\nLogin result: {msg}"),
+                Ok(Err(e)) => eprintln!("\nLogin error: {e}"),
+                Err(e) => eprintln!("\nLogin task join error: {e}"),
+            },
+            _ = tokio::signal::ctrl_c() => println!("\nAborted by user."),
+        }
+
         println!("Shutting down remote-view session...");
         let _ = provider.stop();
         clear_state();

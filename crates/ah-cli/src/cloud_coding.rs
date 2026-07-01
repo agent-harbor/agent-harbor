@@ -1034,6 +1034,16 @@ mod electron_rpc_timeout_tests {
     }
 }
 
+/// Result of the interactive `awaitLogin` handoff.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AwaitLoginResponse {
+    /// `authenticated` | `timeout` | `unknown`.
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) username: Option<String>,
+}
+
 impl ElectronRpcClient {
     /// Spawn Electron in automation mode and create an RPC client.
     ///
@@ -1282,6 +1292,62 @@ impl ElectronRpcClient {
                     }
                     other => {
                         trace!(method = %other, "Received unhandled notification");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drive the interactive login handoff (`awaitLogin` RPC): open the automation
+    /// browser as a **visible** window at the service's login page (surfaced through
+    /// the session compositor / remote display), and block until the user has
+    /// completed the login (`verifyLogin` → authenticated) or the timeout elapses.
+    /// The login persists to the same `browsers/chromium` profile the automation
+    /// drives, so no cookie transfer is needed.
+    pub(crate) fn call_await_login(
+        &mut self,
+        provider: &str,
+        profile_path: &std::path::Path,
+        timeout: Duration,
+    ) -> Result<AwaitLoginResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let params = serde_json::json!({
+            "provider": provider,
+            "profilePath": profile_path.to_string_lossy(),
+            "options": { "timeout": timeout.as_secs() },
+        });
+        let request = JsonRpcRequest::new("awaitLogin", params, id);
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+        stdin.flush()?;
+
+        // The RPC enforces its own login timeout; allow a little extra for teardown.
+        let deadline = Instant::now() + timeout + Duration::from_secs(30);
+        let timeout_message = "Timed out waiting for the login RPC response".to_string();
+        loop {
+            let Some(line) =
+                recv_electron_stdout_line(&self.stdout_rx, deadline, &timeout_message)?
+            else {
+                anyhow::bail!("Electron process exited unexpectedly");
+            };
+            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
+                if response.id == Some(id) {
+                    if let Some(error) = response.error {
+                        return Err(anyhow!("RPC error (code {}): {}", error.code, error.message));
+                    }
+                    if let Some(result) = response.result {
+                        return serde_json::from_value(result)
+                            .context("Failed to parse awaitLogin response");
+                    }
+                    anyhow::bail!("awaitLogin response has neither result nor error");
+                }
+            }
+            if let Ok(n) = serde_json::from_str::<JsonRpcNotification>(&line) {
+                if n.method == "awaitLoginStatus" {
+                    if let Some(status) =
+                        n.params.as_ref().and_then(|p| p.get("status")).and_then(|s| s.as_str())
+                    {
+                        eprintln!("  login status: {status}");
                     }
                 }
             }

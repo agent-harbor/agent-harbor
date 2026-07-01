@@ -354,6 +354,139 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   private static readonly STREAMING_POLL_INTERVAL_MS = 50;
 
   /**
+   * Prompts longer than this are pasted (and become a "Pasted text" file
+   * attachment) rather than typed into the composer. Typing a huge buffer
+   * character-by-character into the Quill contenteditable is prohibitively slow,
+   * and a huge inline message would also blow the model context; attaching lets
+   * Gemini ingest the document. ~12k chars is well under the composer's
+   * practical limit while still catching real "review this file" payloads.
+   */
+  private static readonly LARGE_PROMPT_PASTE_THRESHOLD = 12000;
+
+  /** Timeout for locating/selecting a menu control (ms). */
+  private static readonly MODE_SELECTION_TIMEOUT_MS = 8000;
+
+  /**
+   * Select the Gemini reasoning "thinking level" before submitting. The mode
+   * picker button (showing the current model, e.g. "Pro") opens a menu whose
+   * bottom row, "Thinking level", opens a submenu of `<gem-menu-item>` options:
+   * Standard, Extended, Deep Think. Gemini persists the last-used level, so the
+   * requested one is selected explicitly on every submit.
+   *
+   * @param frame - The Playwright Frame containing the Gemini UI
+   * @param level - `ah ask` thinking level (`instant`|`think`|`xthink`|`deep-think`)
+   *   or a literal submenu label ("Standard"|"Extended"|"Deep Think").
+   */
+  async selectThinkingLevel(frame: Frame, level: string): Promise<void> {
+    const target = GeminiAdapter.THINKING_LEVEL_LABELS[level] ?? level;
+
+    // 1. Open the mode picker menu.
+    const modeButton =
+      (await frame.$(geminiModeSelectors.modeButton)) ??
+      (await frame.$(geminiModeSelectors.modeButtonFallback));
+    if (!modeButton) {
+      throw ChatError.elementNotFound('Gemini mode picker button', geminiModeSelectors.modeButton);
+    }
+    await modeButton.click();
+
+    // 2. Click the "Thinking level" row to open the submenu.
+    await frame
+      .waitForSelector(geminiModeSelectors.menuItemRole, {
+        state: 'visible',
+        timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS,
+      })
+      .catch(() => undefined);
+    const openedSub = await frame.evaluate(
+      ({ sel, text }) => {
+        const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
+        const row = items.find(el => (el.textContent || '').replace(/\s+/g, ' ').trim().startsWith(text));
+        if (!row) return false;
+        (row.closest('[role="menuitem"],button') ?? row).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+        return true;
+      },
+      { sel: geminiModeSelectors.menuItemRole, text: geminiModeSelectors.thinkingLevelMenuItemText },
+    );
+    if (!openedSub) {
+      await frame.page().keyboard.press('Escape').catch(() => undefined);
+      throw ChatError.elementNotFound('Gemini "Thinking level" menu item', 'menuitem text="Thinking level"');
+    }
+
+    // 3. Click the target level option (Standard / Extended / Deep Think).
+    await new Promise(r => setTimeout(r, 500));
+    const clicked = await frame.evaluate(
+      ({ sel, label }) => {
+        const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
+        const opt = items.find(el => (el.textContent || '').replace(/\s+/g, ' ').trim().startsWith(label));
+        if (!opt) return false;
+        opt.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        return true;
+      },
+      { sel: geminiModeSelectors.menuItemRole, label: target },
+    );
+    if (!clicked) {
+      await frame.page().keyboard.press('Escape').catch(() => undefined);
+      throw ChatError.elementNotFound(
+        `Gemini thinking-level option for "${level}"`,
+        `menuitem text^="${target}"`,
+      );
+    }
+    // Close the menu so it doesn't overlap the composer.
+    await frame.page().keyboard.press('Escape').catch(() => undefined);
+    await new Promise(r => setTimeout(r, 400));
+  }
+
+  /**
+   * Maps `ah ask` thinking levels to Gemini "Thinking level" submenu labels.
+   * `deep-think` selects Deep Think (max parallel reasoning, requires an
+   * eligible subscription); lighter levels map to Standard/Extended.
+   */
+  private static readonly THINKING_LEVEL_LABELS: Record<string, string> = {
+    'deep-think': 'Deep Think',
+    xthink: 'Deep Think',
+    think: 'Extended',
+    instant: 'Standard',
+  };
+
+  /**
+   * Paste a large buffer into the composer so Gemini converts it to a file
+   * attachment. A synthetic `paste` event carrying a `DataTransfer` is
+   * dispatched (no dependency on the OS clipboard, which may be unavailable on a
+   * headless host), then we wait for the attachment chip to appear.
+   *
+   * @param frame - The Playwright Frame containing the Gemini UI
+   * @param text - The content to attach
+   */
+  private async pasteAsAttachment(frame: Frame, text: string): Promise<void> {
+    const builder = this.inputSelector() as SelectorBuilder;
+    const input = await builder.waitOn(frame);
+    await input.focus();
+    await input.evaluate((el, payload) => {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', payload as string);
+      el.dispatchEvent(
+        new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }),
+      );
+    }, text);
+
+    // Wait for Gemini to ingest the paste into an attachment chip, then for any
+    // upload/processing spinner to settle, up to a bound.
+    const page = frame.page();
+    const attachDeadline = Date.now() + 30000;
+    const attachmentSelector =
+      '[data-test-id*="file"], [class*="attachment"], [class*="file-preview"], button[aria-label*="Remove" i]';
+    while (Date.now() < attachDeadline) {
+      const hasAttachment = await frame
+        .evaluate(sel => !!document.querySelector(sel), attachmentSelector)
+        .catch(() => false);
+      if (hasAttachment) break;
+      await page.waitForTimeout(500);
+    }
+    await page.waitForTimeout(2000);
+  }
+
+  /**
    * Submit a prompt and receive streaming events.
    *
    * This method:
@@ -378,11 +511,42 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
-    // Step 1: Type the prompt into the input field (contenteditable)
-    await this.typeIntoInput(frame, prompt);
+    // Step 0: Select the reasoning mode (thinking level). Gemini persists the
+    // last-used thinking level, so the requested one (e.g. `deep-think` →
+    // "Deep Think") must be selected explicitly on every submit.
+    if (options?.mode) {
+      await this.selectThinkingLevel(frame, options.mode);
+    }
 
-    // Step 2: Click the send button
-    await this.clickSubmit(frame);
+    // Step 1: Put the prompt into the composer. A very large prompt won't fit in
+    // the composer (and would blow the model context), so paste it — Gemini
+    // converts a large pasted buffer into a "Pasted text" file attachment. A
+    // short instruction is then typed as the actual message referencing it.
+    if (prompt.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
+      const sep = prompt.indexOf('\n\n');
+      const lead = sep > 0 ? prompt.slice(0, sep).trim() : '';
+      const body = sep > 0 ? prompt.slice(sep + 2) : prompt;
+      const useLead =
+        lead.length > 0 &&
+        lead.length <= 500 &&
+        body.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD;
+      await this.pasteAsAttachment(frame, useLead ? body : prompt);
+      await this.typeIntoInput(
+        frame,
+        useLead
+          ? lead
+          : 'Please review the attached content thoroughly and report your findings in detail.',
+      );
+    } else {
+      await this.typeIntoInput(frame, prompt);
+    }
+
+    // Step 2: Click the send button, fall back to pressing Enter.
+    try {
+      await this.clickSubmit(frame);
+    } catch {
+      await frame.page().keyboard.press('Enter');
+    }
 
     // Step 3: Yield 'started' event
     yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
@@ -397,15 +561,32 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     let lastContent = '';
     let lastChangeTime = Date.now();
     let responseAppeared = false;
-    // For deep research, use a much longer stability threshold since the
-    // response text may not change for minutes during the research phase.
-    const stabilityThresholdMs = options?.deepResearch ? 60000 : 2000;
-    const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
+    // "Patient" mode: for Deep Research OR the Deep Think reasoning level, the
+    // model spends minutes reasoning before ANY answer text renders (the final
+    // `.markdown-main-panel` stays empty during "Refining the draft…"), and then
+    // streams the answer with multi-second gaps. A short grace/stability window
+    // would give up before the answer appears or cut it off mid-stream, so we
+    // wait the full timeout for the first token and use a long stability window.
+    const patient = options?.deepResearch === true || /deep/i.test(options?.mode ?? '');
+    const stabilityThresholdMs = patient ? 30000 : 2000;
+    const maxWaitForResponseMs = patient ? timeout : Math.min(timeout, 30000);
 
     while (Date.now() - startTime < timeout) {
       const content = await this.extractLastResponseContent(frame);
 
-      if (content && content !== prompt && !prompt.startsWith(content)) {
+      // Deep Think runs asynchronously: Gemini parks a placeholder ("I'm on it.
+      // Responses with Deep Think can take some time… Generating your response…
+      // Check back later") and streams the real answer minutes later, after the
+      // Stop button has already disappeared. Treat the placeholder as "still
+      // pending" so the poll keeps waiting for the real answer instead of
+      // settling on the placeholder.
+      const pending =
+        patient &&
+        /check back later|generating your response|responses with deep think can take|deep think can take some time|^i'?m on it/i.test(
+          content,
+        );
+
+      if (content && content !== prompt && !prompt.startsWith(content) && !pending) {
         if (content !== lastContent) {
           // New content appeared or existing content grew
           const delta =
@@ -460,64 +641,27 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
    */
   private async extractLastResponseContent(frame: Frame): Promise<string> {
     return frame.evaluate(() => {
-      // Strategy 1: Look for markdown content within model response turns.
-      // Gemini renders model responses with markdown-rendered content inside
-      // elements with class names containing "markdown" or within message
-      // containers that have model role indicators.
-      const markdownSelectors = [
-        // Gemini's rendered markdown content area
-        '[data-message-role="model"] .markdown',
-        '[data-message-role="model"] [class*="markdown"]',
-        '[data-message-role="model"] [class*="response-content"]',
-        // The model turn's inner content (avoid outer UI labels)
-        'message-content[data-message-author-role="model"]',
-        '.model-response-text',
-      ];
-      for (const sel of markdownSelectors) {
-        const elements = document.querySelectorAll(sel);
-        if (elements.length > 0) {
-          const last = elements[elements.length - 1];
-          const text = last.textContent?.trim();
-          if (text) return text;
-        }
-      }
+      // The current Gemini UI renders each MODEL turn as a custom
+      // `<model-response>` element whose rendered markdown lives in
+      // `.markdown-main-panel`. The USER turn renders separately (in
+      // `<user-query>` / `.query-text`), and the composer footer carries a fixed
+      // "Gemini is AI and can make mistakes…" disclaimer. We must extract ONLY
+      // the model turn — never the user echo or the disclaimer — otherwise the
+      // streaming poll settles on chrome text before the answer renders.
+      //
+      // Scope every query to the last <model-response>; if none exists yet the
+      // answer hasn't started, so return '' and let the caller keep polling.
+      const responses = document.querySelectorAll('model-response, .model-response');
+      if (responses.length === 0) return '';
+      const last = responses[responses.length - 1];
 
-      // Strategy 2: Find the last model turn container and extract only
-      // the inner content, skipping header/label elements.
-      const modelTurns = document.querySelectorAll('[data-message-role="model"]');
-      if (modelTurns.length > 0) {
-        const lastTurn = modelTurns[modelTurns.length - 1];
-        // Try to find the content area within the turn, skipping labels
-        const contentArea =
-          lastTurn.querySelector('[class*="content"]') ||
-          lastTurn.querySelector('[class*="text"]') ||
-          lastTurn.querySelector('p') ||
-          lastTurn.querySelector('div > div');
-        if (contentArea) {
-          const text = contentArea.textContent?.trim();
-          if (text) return text;
-        }
-        // Fallback: use the full turn text but it may include labels
-        const text = lastTurn.textContent?.trim();
-        if (text) return text;
-      }
-
-      // Strategy 3: Broad fallback — find the last substantial text block
-      // that looks like a response (not a UI control).
-      const candidates = document.querySelectorAll(
-        '[class*="response"] p, [class*="model"] p, [class*="answer"] p, [class*="markdown"] p',
-      );
-      if (candidates.length > 0) {
-        // Collect all paragraph text from the last response area
-        const texts: string[] = [];
-        for (const el of candidates) {
-          const t = el.textContent?.trim();
-          if (t) texts.push(t);
-        }
-        if (texts.length > 0) return texts.join('\n');
-      }
-
-      return '';
+      const inner =
+        last.querySelector('.markdown-main-panel') ||
+        last.querySelector('[class*="markdown"]') ||
+        last.querySelector('message-content') ||
+        last;
+      const text = inner.textContent?.replace(/\s+\n/g, '\n').trim();
+      return text ?? '';
     });
   }
 

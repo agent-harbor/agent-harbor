@@ -28,35 +28,39 @@ export const geminiSelectors = {
    * Main prompt input.
    * Gemini uses a contenteditable div with aria-label for the input field.
    */
-  input: selector('div[role="textbox"][aria-label="Enter a prompt here"]')
+  input: selector('div.ql-editor[contenteditable="true"]')
+    .withFallback('div[role="textbox"][aria-label="Enter a prompt for Gemini"]')
     .withFallback('[contenteditable="true"]')
-    .withFallback('[data-testid="prompt-textarea"]')
-    .withDescription('Main prompt input (contenteditable)'),
+    .withDescription('Main prompt input (Quill contenteditable)'),
 
   /**
    * Send message button.
    * Appears when text is entered in the input.
    */
   submit: selector('button[aria-label="Send message"]')
+    .withFallback('button.send-button')
     .withFallback('[data-testid="send-button"]')
-    .withFallback('button:has-text("Send")')
     .withDescription('Send message button'),
 
   /**
    * Stop generation button.
    * Visible only during response streaming.
    */
-  stop: selector('button[aria-label="Stop"]')
+  stop: selector('button[aria-label="Stop response"]')
+    .withFallback('button[aria-label="Stop"]')
+    .withFallback('button.stop')
     .withFallback('[data-testid="stop-button"]')
     .withDescription('Stop generation button'),
 
   /**
    * Assistant message container.
-   * Contains the response content from Gemini.
+   * Contains the response content from Gemini (custom `<model-response>`
+   * element in the current UI, with the rendered markdown inside
+   * `.markdown-main-panel`).
    */
-  responseContainer: selector('[data-message-role="model"]')
+  responseContainer: selector('model-response')
     .withFallback('.model-response')
-    .withFallback('[data-testid="response-container"]')
+    .withFallback('.markdown-main-panel')
     .withDescription('Model response container'),
 
   /**
@@ -100,11 +104,14 @@ export const geminiAuthSelectors = {
    * Presence of any of these indicates authenticated state via Google Account.
    */
   loggedIn: [
+    // The account switcher carries an aria-label like
+    // "Google Account: Zahary Karadjov (zahary@gmail.com)". In the current UI
+    // this lives on an <a>, not a <button>, so match any element.
+    '[aria-label*="Google Account"]',
     'img[alt*="Google Account"]',
     // NOTE: [data-ogsr-up] was removed — it exists on Google pages regardless
     // of authentication state and caused false-positive auth detection.
     '[data-testid="user-menu"]',
-    'button[aria-label*="Google Account"]',
   ],
 
   /**
@@ -161,34 +168,28 @@ export const geminiHistorySelectors = {
  */
 export const geminiModeSelectors = {
   /**
-   * Mode picker dropdown trigger.
+   * Mode picker button (shows current model, e.g. "Pro"). Opens a menu listing
+   * the models (3.x Flash-Lite / Flash / Pro) plus a "Thinking level" submenu.
    */
-  modePicker: 'group[aria-label="Open mode picker"]',
+  modeButton: '[data-test-id="bard-mode-menu-button"]',
 
   /**
-   * Mode picker button (shows current mode).
+   * Fallback mode picker button (class-based).
    */
-  modeButton: '[data-testid="mode-selector"]',
+  modeButtonFallback: 'button.gds-mode-switch-button',
 
   /**
-   * Fast mode option.
+   * Menu item that opens the thinking-level submenu (text "Thinking level").
+   * Matched by text in code because it has no stable test id.
    */
-  modeFast: '[data-testid="mode-option-fast"]',
+  thinkingLevelMenuItemText: 'Thinking level',
 
   /**
-   * Quality mode option.
+   * Thinking-level submenu options are `<gem-menu-item role="menuitem">` whose
+   * text starts with the level name (Standard / Extended / Deep Think). Matched
+   * by text in code.
    */
-  modeQuality: '[data-testid="mode-option-quality"]',
-
-  /**
-   * Creative mode option.
-   */
-  modeCreative: '[data-testid="mode-option-creative"]',
-
-  /**
-   * Generic mode option button patterns for detection.
-   */
-  modeButtons: 'button:has-text("Fast"), button:has-text("Quality"), button:has-text("Creative")',
+  menuItemRole: 'gem-menu-item[role="menuitem"], [role="menuitem"], [role="menuitemradio"]',
 };
 
 /**

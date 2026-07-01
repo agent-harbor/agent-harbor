@@ -439,6 +439,7 @@ export class AutomationRpcServer {
       ['sessionEvalScript', this.handleSessionEvalScript.bind(this)],
       ['submitResearchBrief', this.handleSubmitResearchBrief.bind(this)],
       ['continueResearchBrief', this.handleContinueResearchBrief.bind(this)],
+      ['awaitLogin', this.handleAwaitLogin.bind(this)],
     ]);
   }
 
@@ -740,6 +741,105 @@ export class AutomationRpcServer {
       }
       const message = error instanceof Error ? error.message : 'Unknown sessionOpen error';
       throw new RpcError(JsonRpcErrorCode.SessionError, message);
+    }
+  }
+
+  /**
+   * Interactive login handoff. Opens the automation browser as a **visible,
+   * non-offscreen** window (rendered into the session compositor so a remote
+   * display — wayvnc/noVNC surfaced in the WebUI — can show it) at the service's
+   * login page, using the *same* `browsers/chromium` profile the automation
+   * later drives. The user completes the login in that window; this polls
+   * `verifyLogin` until authenticated (or the timeout) and returns — the login
+   * cookies are already in the profile, so no cross-browser cookie transfer is
+   * needed. This is the spec's "surface the viewport, user logs in, resume"
+   * flow done with the real Electron browser.
+   *
+   * @param params - `{ provider, profilePath, options?: { timeout?, width?, height? } }`
+   * @returns `{ status, username? }` once authenticated (or on timeout)
+   */
+  private async handleAwaitLogin(params: unknown): Promise<{
+    status: string;
+    username?: string;
+  }> {
+    const req = params as {
+      provider: ProviderType;
+      profilePath: string;
+      options?: { timeout?: number; width?: number; height?: number };
+    };
+    if (!req || typeof req.provider !== 'string' || typeof req.profilePath !== 'string') {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        'awaitLogin requires { provider, profilePath }',
+      );
+    }
+    if (!(req.provider in PROVIDER_URLS)) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `Invalid provider: ${req.provider}. Valid providers: ${Object.keys(PROVIDER_URLS).join(', ')}`,
+      );
+    }
+    const timeoutMs = (req.options?.timeout ?? 600) * 1000;
+    const adapter = this.createAdapter(req.provider);
+    const startUrl = PROVIDER_URLS[req.provider];
+
+    // Visible window (not offscreen) so the compositor/remote-display shows it.
+    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
+      headless: false,
+      startUrl,
+      timeout: timeoutMs,
+      width: req.options?.width,
+      height: req.options?.height,
+    });
+
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      await page.waitForLoadState('domcontentloaded', { timeout: timeoutMs }).catch(() => undefined);
+
+      // Google consent interstitial (Gemini) — accept so the user reaches login.
+      if (page.url().includes('consent.google.com')) {
+        for (const sel of [
+          'button[aria-label="Accept all"]',
+          'button:has-text("Accept all")',
+          'button:has-text("I agree")',
+        ]) {
+          const btn = await page.$(sel).catch(() => null);
+          if (btn) {
+            await btn.click().catch(() => undefined);
+            await page
+              .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 })
+              .catch(() => undefined);
+            break;
+          }
+        }
+      }
+
+      const frame = page.mainFrame();
+      const deadline = Date.now() + timeoutMs;
+      let last = 'unknown';
+      // Poll verifyLogin until authenticated or timeout. The window stays visible
+      // the whole time so the user can complete any login/2FA steps.
+      while (Date.now() < deadline) {
+        const status = await adapter.verifyLogin(frame).catch(() => ({ status: 'unknown' as const }));
+        if (status.status !== last) {
+          last = status.status;
+          this.sendNotification('awaitLoginStatus', { provider: req.provider, status: status.status });
+        }
+        if (status.status === 'authenticated') {
+          const username = 'username' in status ? status.username : undefined;
+          return { status: 'authenticated', username };
+        }
+        await new Promise(r => setTimeout(r, 3000));
+      }
+      return { status: 'timeout' };
+    } finally {
+      // Tear down the login window; cookies persist in the profile on disk.
+      try {
+        if (!instance.window.isDestroyed()) instance.window.close();
+      } catch {
+        /* ignore */
+      }
+      this.browserInstances.delete(instance.id);
     }
   }
 
