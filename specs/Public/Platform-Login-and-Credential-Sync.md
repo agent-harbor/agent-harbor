@@ -297,6 +297,17 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   unlocks the vault. **Never the only path** (a lost passkey would be
   unrecoverable) — always co-enrolled with passphrase or a recovery key. Support
   is uneven across platforms, so it is an enhancement, not a hard dependency.
+  **The PRF unlock ceremony MUST run only in a non-replaceable client root** — a
+  native/local app or an IWA gated by an independent externally-pinned reference
+  monitor — and **never in server-delivered AH-origin web code.** A WebAuthn
+  relying-party script controls the `get()` extensions, so malicious/compromised
+  AH-served JS on an unpinned web origin could request the vault PRF (even during an
+  unrelated ceremony such as a third-party authorization) and exfiltrate the derived
+  secret, defeating the zero-knowledge guarantee. Domain-separated PRF `salt`/`info`
+  labels stop honest-code cross-use but not a malicious same-origin script; only a
+  non-replaceable unlock root closes it. See
+  [Third-Party-Web-Integration.md](../../platform/specs/Third-Party-Web-Integration.md)
+  (Transport B PRF separation).
 
 ### Device Enrollment and Trust
 
