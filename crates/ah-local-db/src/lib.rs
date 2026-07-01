@@ -302,6 +302,7 @@ pub use models::{
     FsSnapshotStore,
     KvStore,
     RecordLayer3ProjectImageArtifactParams,
+    RecordLayer4BranchStartingPointArtifactParams,
     // Recordings index (Dev-VM-Sessions M3 AHR streaming HWM + finalize state)
     RecordingsIndexRecord,
     RecordingsIndexStore,
@@ -933,6 +934,110 @@ mod integration_tests {
             repeated.id,
             record.id,
             "recording the same immutable artifact twice must be idempotent; log={}",
+            log_path.display()
+        );
+    }
+
+    /// Test: Successful Layer-4 image builds record the immutable commit and
+    /// parent artifact identity.
+    #[tokio::test]
+    async fn test_layer4_builder_records_commit_and_parent_layer() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("test_layer4_builder_records_commit_and_parent_layer.log");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T13:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let params = RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: "https://github.com/agent-harbor/agent-harbor.git".to_string(),
+            resolved_source_commit: "1234567890abcdef".to_string(),
+            source_ref: Some("refs/heads/feature".to_string()),
+            recipe_cache_key: "materialization-key-layer4".to_string(),
+            recipe_name: "agent-harbor".to_string(),
+            mode: "clean".to_string(),
+            parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider: "qemu".to_string(),
+            provider_reference: "ah-linux-agent-harbor-startingpoint-1234567".to_string(),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "qemu".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 30_000,
+            actual_size_bytes: Some(18_000),
+            logical_size_bytes: Some(30_000),
+            build_duration: std::time::Duration::from_millis(2500),
+            created_at,
+        };
+
+        let record = store.record_layer4_branch_starting_point_artifact(&params).await.unwrap();
+        std::fs::write(
+            &log_path,
+            format!(
+                "record_id={}\nartifact_identity={:?}\nparent={:?}\n",
+                record.id, record.artifact_identity, record.parent_artifact_identity
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(record.kind, "clean-build");
+        assert_eq!(record.base_commit, params.resolved_source_commit);
+        assert_eq!(
+            record.resolved_source_commit.as_deref(),
+            Some(params.resolved_source_commit.as_str())
+        );
+        assert_eq!(
+            record.parent_artifact_identity.as_deref(),
+            Some(params.parent_artifact_identity.as_str())
+        );
+        assert_eq!(
+            record.recipe_cache_key.as_deref(),
+            Some(params.recipe_cache_key.as_str())
+        );
+        assert_eq!(record.artifact_kind.as_deref(), Some("local-vm-image"));
+        assert_eq!(record.artifact_size_bytes, Some(30_000));
+
+        let storage: serde_json::Value =
+            serde_json::from_str(&record.storage_json).expect("storage JSON parses");
+        assert_eq!(storage["layer"], 4);
+        assert_eq!(
+            storage["parent_artifact_identity"],
+            params.parent_artifact_identity.as_str()
+        );
+
+        let artifact_json: serde_json::Value =
+            serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            artifact_json["resolved_source_commit"],
+            params.resolved_source_commit.as_str()
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["layer"],
+            "4"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["mode"],
+            "clean"
+        );
+
+        let repeated = store.record_layer4_branch_starting_point_artifact(&params).await.unwrap();
+        assert_eq!(
+            repeated.id,
+            record.id,
+            "recording the same Layer-4 artifact twice must be idempotent; log={}",
             log_path.display()
         );
     }

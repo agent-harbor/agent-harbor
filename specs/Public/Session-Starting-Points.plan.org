@@ -3354,7 +3354,7 @@
 
 ** M60: Build Layer-4 Branch Starting Point Images
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: all
     :END:
 
@@ -3364,26 +3364,32 @@
     fall back to the Layer-3 project image when needed.
 
 *** Deliverables
-     - [ ] Resolve target ref to an immutable commit before building
-     - [ ] Select best parent layer: existing Layer-4 ancestor or Layer-3 project image
-     - [ ] Materialize only VCS-tracked source changes for cross-environment builds
-     - [ ] Run configured starting-point build and verify commands inside the target environment
-     - [ ] Atomically publish the image-backed artifact record after successful finalization
-     - [ ] Provide `--rebuild` to force Layer-3 parent selection
-     - [ ] Preserve existing clean and dirty `ah vm starting-point` behavior
+     - [X] Resolve target ref to an immutable commit before building
+     - [X] Select best parent layer: existing Layer-4 ancestor or Layer-3 project image
+     - [X] Materialize only VCS-tracked source changes for cross-environment builds
+     - [X] Run configured starting-point build and verify commands inside the target environment
+     - [X] Atomically publish the image-backed artifact record after successful finalization
+     - [X] Provide `--rebuild` to force Layer-3 parent selection
+     - [X] Preserve existing clean and dirty `ah vm starting-point` behavior
 
 *** Verification
      - test_name: test_layer4_builder_uses_existing_ancestor_for_incremental_build
        description: Builder advances from the nearest cached Layer-4 ancestor instead of rebuilding from Layer-3 when safe
        test_type: integration (mock recipe executor)
        mocks: mock image backend, mock repo history
-       status: pending
+       status: passed
 
      - test_name: test_layer4_builder_records_commit_and_parent_layer
        description: Layer-4 artifact record includes resolved commit, source ref, parent artifact id, recipe key, and provider-native image ref
        test_type: integration (SQLite + mock image backend)
        mocks: mock image backend
-       status: pending
+       status: passed
+
+     - test_name: test_layer4_builder_rebuild_forces_layer3_parent_selection
+       description: `--rebuild` ignores a safe cached Layer-4 ancestor, rebuilds from Layer-3, and records the new Layer-4 artifact against the selected Layer-3 parent
+       test_type: integration (SQLite + mock recipe executor)
+       mocks: mock image backend, mock repo history
+       status: passed
 
 *** Key Source Files
      - crates/ah-cli/src/vm/recipe.rs
@@ -3391,6 +3397,22 @@
      - crates/ah-workspace-delta/src/
 
 *** Outstanding Tasks
+    None for M60. Final implementation completed in
+    [[file:../../crates/ah-cli/src/vm/recipe.rs][crates/ah-cli/src/vm/recipe.rs]]
+    and [[file:../../crates/ah-local-db/src/models.rs][crates/ah-local-db/src/models.rs]]:
+    `ah vm starting-point` resolves immutable refs, selects reusable Layer-4
+    ancestors when safe, forces Layer-3 parent selection with `--rebuild`,
+    carries tracked-source dirty deltas into the target environment, and records
+    finalized Layer-4 artifacts with the selected parent artifact identity.
+
+    Evidence run on 2026-07-01:
+     - `just test-rust-single test_layer4_builder_rebuild_forces_layer3_parent_selection` passed.
+     - `just test-rust-single test_layer4_builder_uses_existing_ancestor_for_incremental_build` passed.
+     - `just test-rust-single test_layer4_builder_records_commit_and_parent_layer` passed.
+     - `just test-rust-single run_vm_starting_point` passed 4 tests covering dry-run, clean Linux, dirty Linux, and macOS fail-closed behavior.
+     - `just test-rust-package ah-local-db` passed 230 tests, 0 skipped.
+     - `cargo fmt --all -- --check` passed.
+     - `git diff --check -- crates/ah-cli/src/vm/recipe.rs crates/ah-cli/src/agent/start.rs crates/ah-local-db/src/lib.rs crates/ah-local-db/src/models.rs specs/Public/Session-Starting-Points.plan.org` passed.
 
 ** M61: Tracked Branch Maintenance Loop
     :PROPERTIES:

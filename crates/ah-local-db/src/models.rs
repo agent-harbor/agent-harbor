@@ -5840,6 +5840,45 @@ pub struct RecordLayer3ProjectImageArtifactParams {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Parameters for recording a successful Layer-4 branch starting-point image.
+#[derive(Debug, Clone)]
+pub struct RecordLayer4BranchStartingPointArtifactParams {
+    /// Repository URL or local repository identifier.
+    pub repo_url: String,
+    /// Resolved source commit materialized in the starting-point image.
+    pub resolved_source_commit: String,
+    /// Source ref requested before resolution, when known.
+    pub source_ref: Option<String>,
+    /// Recipe/materialization cache key that produced the image.
+    pub recipe_cache_key: String,
+    /// Recipe name from `[recipe].name`.
+    pub recipe_name: String,
+    /// Starting-point mode, usually `clean` or `dirty`.
+    pub mode: String,
+    /// Parent Layer-3 or Layer-4 artifact identity.
+    pub parent_artifact_identity: String,
+    /// Provider-neutral artifact kind.
+    pub artifact_kind: ah_domain_types::starting_point::StartingPointArtifactKind,
+    /// Provider family, such as `oci`, `qemu`, `tart`, or `lima`.
+    pub provider: String,
+    /// Provider-native image reference.
+    pub provider_reference: String,
+    /// Execution environment selector.
+    pub execution_environment: ah_domain_types::starting_point::StartingPointExecutionEnvironment,
+    /// Architecture selector.
+    pub architecture: ah_domain_types::starting_point::StartingPointArchitecture,
+    /// Compatibility size value stored in `artifact_size_bytes`.
+    pub size_bytes: u64,
+    /// Actual provider storage bytes, when known.
+    pub actual_size_bytes: Option<u64>,
+    /// Logical provider image size, when known.
+    pub logical_size_bytes: Option<u64>,
+    /// Wall-clock build duration.
+    pub build_duration: std::time::Duration,
+    /// Artifact creation time.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Filter for querying starting points.
 #[derive(Debug, Clone, Default)]
 pub struct StartingPointFilter {
@@ -5985,6 +6024,115 @@ impl<'a> StartingPointStore<'a> {
         self.insert(&CreateStartingPointParams {
             id: Some(artifact.id.as_str().to_string()),
             kind: "clean-build".to_string(),
+            repo_url: params.repo_url.clone(),
+            base_commit: params.resolved_source_commit.clone(),
+            working_copy_patch: None,
+            storage_json,
+            disk_usage_bytes: i64::try_from(params.size_bytes).unwrap_or(i64::MAX),
+            creation_duration_ms: i64::try_from(params.build_duration.as_millis())
+                .unwrap_or(i64::MAX),
+            artifact: Some(artifact_params),
+        })
+        .await
+    }
+
+    /// Record a successful Layer-4 branch starting-point image build in the
+    /// unified starting-point artifact store.
+    ///
+    /// The row is inserted only after the provider image has been finalized by
+    /// the caller. The insert is idempotent by deterministic artifact identity:
+    /// repeated calls for the same immutable selectors return the existing row.
+    pub async fn record_layer4_branch_starting_point_artifact(
+        &self,
+        params: &RecordLayer4BranchStartingPointArtifactParams,
+    ) -> crate::Result<StartingPointRecord> {
+        use ah_domain_types::starting_point::{
+            ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactId,
+            StartingPointArtifactInit, StartingPointRetentionClass,
+        };
+
+        let parent_layer = StartingPointArtifactId::new(params.parent_artifact_identity.clone());
+        let mut provider_metadata = BTreeMap::new();
+        provider_metadata.insert("layer".to_string(), "4".to_string());
+        provider_metadata.insert("recipe_name".to_string(), params.recipe_name.clone());
+        provider_metadata.insert("mode".to_string(), params.mode.clone());
+        provider_metadata.insert(
+            "parent_artifact_identity".to_string(),
+            params.parent_artifact_identity.clone(),
+        );
+        let provider_native_artifact_ref = ProviderNativeArtifactRef {
+            provider: params.provider.clone(),
+            reference: params.provider_reference.clone(),
+            metadata: provider_metadata,
+        };
+        let artifact = StartingPointArtifact::new(StartingPointArtifactInit {
+            kind: params.artifact_kind,
+            parent_layer: Some(parent_layer),
+            recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            resolved_source_commit: params.resolved_source_commit.clone(),
+            source_ref: params.source_ref.clone(),
+            execution_environment: params.execution_environment.clone(),
+            architecture: params.architecture.clone(),
+            provider_native_artifact_ref,
+            size_bytes: params.size_bytes,
+            actual_size_bytes: params.actual_size_bytes,
+            logical_size_bytes: params.logical_size_bytes,
+            build_duration: params.build_duration,
+            created_at: params.created_at,
+            last_used_at: None,
+            use_count: 0,
+            retention_class: StartingPointRetentionClass::Cache,
+        });
+
+        if let Some(existing) =
+            self.get_by_artifact_identity_including_tombstoned(artifact.id.as_str()).await?
+        {
+            return Ok(existing);
+        }
+
+        let artifact_params = CreateStartingPointArtifactParams {
+            artifact_json: serde_json::to_string(&artifact)?,
+            artifact_kind: artifact.kind.as_str().to_string(),
+            artifact_identity: artifact.id.as_str().to_string(),
+            parent_artifact_identity: artifact
+                .parent_layer
+                .as_ref()
+                .map(|id| id.as_str().to_string()),
+            recipe_cache_key: artifact.recipe_cache_key.clone(),
+            resolved_source_commit: artifact.resolved_source_commit.clone(),
+            source_ref: artifact.source_ref.clone(),
+            execution_environment_json: serde_json::to_string(&artifact.execution_environment)?,
+            architecture_json: serde_json::to_string(&artifact.architecture)?,
+            provider_artifact_ref_json: serde_json::to_string(
+                &artifact.provider_native_artifact_ref,
+            )?,
+            artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+            artifact_build_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+                .unwrap_or(i64::MAX),
+            artifact_created_at: artifact.created_at.to_rfc3339(),
+            artifact_last_used_at: artifact.last_used_at.map(|used_at| used_at.to_rfc3339()),
+            artifact_use_count: i64::try_from(artifact.use_count).unwrap_or(i64::MAX),
+            retention_class: artifact.retention_class.as_str().to_string(),
+        };
+        let storage_json = serde_json::json!({
+            "type": "image-artifact",
+            "layer": 4,
+            "mode": params.mode,
+            "artifact_identity": artifact.id.as_str(),
+            "parent_artifact_identity": params.parent_artifact_identity,
+            "provider": params.provider,
+            "reference": params.provider_reference,
+        })
+        .to_string();
+        let kind = if params.mode == "dirty" {
+            "dirty"
+        } else {
+            "clean-build"
+        };
+
+        self.insert(&CreateStartingPointParams {
+            id: Some(artifact.id.as_str().to_string()),
+            kind: kind.to_string(),
             repo_url: params.repo_url.clone(),
             base_commit: params.resolved_source_commit.clone(),
             working_copy_patch: None,

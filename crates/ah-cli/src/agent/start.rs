@@ -239,6 +239,7 @@ fn materialize_devcontainer_starting_point_image(
         dirty,
         r#ref: None,
         backend: Some(orch.runtime_bin().to_string()),
+        rebuild: false,
         dry_run: false,
     };
     let output =
@@ -307,6 +308,7 @@ fn materialize_vm_starting_point_image(
         dirty,
         r#ref: None,
         backend,
+        rebuild: false,
         dry_run: false,
     };
     let output = crate::vm::recipe::run_vm_starting_point(orch, &args, Some(start_dir), true)?;
