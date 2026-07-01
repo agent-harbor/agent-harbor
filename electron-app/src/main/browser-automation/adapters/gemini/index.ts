@@ -380,7 +380,15 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   async selectThinkingLevel(frame: Frame, level: string): Promise<void> {
     const target = GeminiAdapter.THINKING_LEVEL_LABELS[level] ?? level;
 
-    // 1. Open the mode picker menu.
+    // 1. Open the mode picker menu. The composer can take a few seconds to render
+    // after navigation/upload under load, so wait for the button rather than probing
+    // once (a single `frame.$` races the page and intermittently throws not-found).
+    await frame
+      .waitForSelector(
+        `${geminiModeSelectors.modeButton}, ${geminiModeSelectors.modeButtonFallback}`,
+        { state: 'visible', timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS * 2 },
+      )
+      .catch(() => undefined);
     const modeButton =
       (await frame.$(geminiModeSelectors.modeButton)) ??
       (await frame.$(geminiModeSelectors.modeButtonFallback));
@@ -413,20 +421,65 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       throw ChatError.elementNotFound('Gemini "Thinking level" menu item', 'menuitem text="Thinking level"');
     }
 
-    // 3. Click the target level option (Standard / Extended / Deep Think).
-    await new Promise(r => setTimeout(r, 500));
-    const clicked = await frame.evaluate(
-      ({ sel, label }) => {
-        const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
-        const opt = items.find(el => (el.textContent || '').replace(/\s+/g, ' ').trim().startsWith(label));
-        if (!opt) return false;
-        opt.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-        return true;
-      },
-      { sel: geminiModeSelectors.menuItemRole, label: target },
-    );
+    // 3. Click the target level option (Standard / Extended / Deep Think). The
+    // submenu can render lazily (and sometimes only opens on hover), so poll for the
+    // option for a few seconds, re-triggering the "Thinking level" row each attempt,
+    // rather than checking once after a fixed delay.
+    let clicked = false;
+    const optDeadline = Date.now() + GeminiAdapter.MODE_SELECTION_TIMEOUT_MS;
+    while (Date.now() < optDeadline && !clicked) {
+      await new Promise(r => setTimeout(r, 400));
+      clicked = await frame.evaluate(
+        ({ sel, label, rowText }) => {
+          const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
+          const norm = (el: Element) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+          const opt = items.find(el => norm(el).startsWith(label));
+          if (opt) {
+            opt.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            return true;
+          }
+          // Submenu not open yet — re-trigger the "Thinking level" row (hover + click).
+          const row = items.find(el => norm(el).startsWith(rowText));
+          if (row) {
+            const target = row.closest('[role="menuitem"],button') ?? row;
+            target.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+            target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          }
+          return false;
+        },
+        {
+          sel: geminiModeSelectors.menuItemRole,
+          label: target,
+          rowText: geminiModeSelectors.thinkingLevelMenuItemText,
+        },
+      );
+    }
     if (!clicked) {
+      // Distinguish "option genuinely unavailable" (e.g. Deep Think requires Pro, and
+      // Pro is rate-limited → the option is removed from the submenu and the model rows
+      // show a "Limit resets …" label) from a real selector/timing bug. This is a
+      // usage-quota condition, not a broken adapter.
+      const diag = await frame
+        .evaluate(sel => {
+          const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
+          const norm = (e: Element) => (e.textContent || '').replace(/\s+/g, ' ').trim();
+          const labels = items.map(norm).filter(Boolean);
+          return {
+            submenuOpen: labels.some(t => /^(standard|extended)\b/i.test(t)),
+            limited: labels.some(t => /limit resets/i.test(t)),
+          };
+        }, geminiModeSelectors.menuItemRole)
+        .catch(() => ({ submenuOpen: false, limited: false }));
       await frame.page().keyboard.press('Escape').catch(() => undefined);
+      if (diag.submenuOpen && (diag.limited || /deep think/i.test(target))) {
+        throw new ChatError(
+          'ServiceError',
+          `Gemini "${target}" thinking level is currently unavailable — the account has ` +
+            `hit its usage limit for the required model (the mode menu shows "Limit ` +
+            `resets …"). Retry after the limit resets, or use a lower thinking level.`,
+          { level, target },
+        );
+      }
       throw ChatError.elementNotFound(
         `Gemini thinking-level option for "${level}"`,
         `menuitem text^="${target}"`,
