@@ -1255,7 +1255,9 @@ Responses API SSE shape mismatch (see PoC §1). ACP stdio is the reliable non-TU
 - **Permission prompts** — Use `--always-approve` in automation; `[ui] permission_mode = "always-approve"` in config.
 - **Subagents** — Parent sessions store `subagents/<id>/meta.json`; child sessions are separate session directories.
 - **Tool ID format** — IDs embed tool name suffix (`-composer_call_*`, etc.); parser must use full string for fusion correlation.
-- **No Nix entry in repo** — `nix/package-sets/tools.nix` does not yet list `grok` (M15).
+- **Nix availability is pin-dependent** — M15 adds `pkgs.grok` when the active
+  nixpkgs exposes it, with a `grok-install-note` devshell hook documenting the
+  user-profile/newer-nixpkgs fallback when the current pin lacks `pkgs.grok`.
 
 ---
 

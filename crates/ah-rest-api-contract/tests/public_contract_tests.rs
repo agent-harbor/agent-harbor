@@ -91,6 +91,33 @@ fn test_generated_openapi_output_validates_current_contract_types() {
 }
 
 #[test]
+fn test_openapi_agent_software_schema_includes_grok() {
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize generated OpenAPI schema");
+    assert_agent_software_enum_contains_grok(&generated, "generated OpenAPI schema");
+
+    let published_path = repo_root().join("public-repo/api/openapi.json");
+    let published: Value = serde_json::from_str(
+        &std::fs::read_to_string(&published_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", published_path.display())),
+    )
+    .unwrap_or_else(|err| panic!("parse {}: {err}", published_path.display()));
+    assert_agent_software_enum_contains_grok(&published, &published_path.display().to_string());
+}
+
+fn assert_agent_software_enum_contains_grok(openapi: &Value, source: &str) {
+    let enum_values = openapi
+        .pointer("/components/schemas/AgentSoftware/enum")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{source} must expose components.schemas.AgentSoftware.enum"));
+
+    assert!(
+        enum_values.iter().any(|value| value.as_str() == Some("Grok")),
+        "{source} AgentSoftware enum must include Grok"
+    );
+}
+
+#[test]
 fn test_codetracer_worktree_file_contract_openapi_fields() {
     let openapi = serde_json::to_value(ah_rest_api_contract::openapi_schema())
         .expect("serialize OpenAPI schema");

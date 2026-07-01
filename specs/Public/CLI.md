@@ -1917,7 +1917,7 @@ DESCRIPTION
 OPTIONS
   --dynamic-agent-instructions <yes|no>    Creates agent instructions files from a single file stored
                                            in `.agents/dynamic-instructions.md` (default: yes)
-  --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
+  --supported-agents <all|codex|claude|grok|cursor|windsurf|zed|copilot|...>
                                            Supported agent types (default: all)
 ```
 
@@ -1939,7 +1939,7 @@ DESCRIPTION
   Create relative symlinks from per‑agent instruction paths to a single source file.
 
 OPTIONS
-  --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
+  --supported-agents <all|codex|claude|grok|cursor|windsurf|zed|copilot|...>
                                            Supported agent types (default: all)
   --force                                  Force overwrite existing symlinks
   --dry-run                                Show what would be done without making changes
@@ -2028,7 +2028,7 @@ DESCRIPTION
 
 OPTIONS
   --self-test                  Run quick installation self-test (verify binaries, Node.js, FUSE, sandbox)
-  --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
+  --supported-agents <all|codex|claude|grok|cursor|windsurf|zed|copilot|...>
                                Supported agent types (default: all)
   --check-agent-credentials <skip|check|debug>
                                Agent credential checking level: skip (don't check), check (standard, default), debug (shows secrets)
@@ -2793,7 +2793,7 @@ OPTIONS
 CONFIGURATION
   [ask]
   service-preference = ["chatgpt", "claude", "gemini", "grok"]
-  agent-preference = ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
+  agent-preference = ["claude", "codex", "grok", "copilot", "cursor", "gemini", "amp"]
   timeout = 120
   stream = true
   thinking-level = "instant"

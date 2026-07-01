@@ -402,4 +402,33 @@ mod tests {
             result.source
         );
     }
+
+    /// Tests Grok Build model listing uses the deterministic catalog fallback.
+    #[tokio::test]
+    async fn test_list_models_for_grok() {
+        let args = AgentModelsArgs {
+            agent: AgentSoftware::Grok,
+            output_format: OutputFormat::Text,
+            acp_agent_cmd: None,
+        };
+
+        let result = args.list_models().await.unwrap();
+        let model_ids: Vec<_> = result.models.iter().map(|model| model.id.as_str()).collect();
+
+        assert_eq!(result.agent, "grok");
+        assert_eq!(result.source, Some("catalog".to_string()));
+        assert!(result.error.is_none());
+        assert!(
+            model_ids.contains(&"grok-build"),
+            "`ah agent models --agent grok` must list the default Grok Build model"
+        );
+        assert!(
+            model_ids.contains(&"grok-composer-2.5-fast"),
+            "`ah agent models --agent grok` must list Grok's fast composer model"
+        );
+        assert!(
+            result.models.iter().any(|model| model.id == "grok-build" && model.is_default),
+            "grok-build must be marked as the default model"
+        );
+    }
 }

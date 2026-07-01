@@ -474,6 +474,20 @@ mod tests {
         assert!(agents.contains(&"grok"));
     }
 
+    /// Verifies Grok is exposed by the public agent registry when compiled in.
+    #[cfg(feature = "grok-build")]
+    #[test]
+    fn test_available_agents_includes_grok() {
+        let agents = available_agents();
+        assert!(
+            agents.contains(&"grok"),
+            "available_agents() must include Grok Build when the grok-build feature is enabled"
+        );
+
+        let agent = agent_by_name("grok").expect("agent_by_name(\"grok\") should resolve");
+        assert_eq!(agent.name(), "grok");
+    }
+
     /// Verifies claude() returns agent with correct name.
     #[cfg(feature = "claude")]
     #[test]

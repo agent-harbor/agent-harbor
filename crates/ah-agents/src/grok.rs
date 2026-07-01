@@ -15,11 +15,11 @@
 //! Agent Harbor maps `AgentLaunchConfig::home_dir` to the parent directory and
 //! places Grok state in `home_dir/.grok/`, setting `GROK_HOME` accordingly.
 
-use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
+use crate::{binary_resolver, credential_acquisition::CredentialAcquirer};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -57,12 +57,16 @@ pub struct GrokAgent {
 
 impl GrokAgent {
     pub fn new() -> Self {
-        let binary_path = which::which("grok")
-            .ok()
-            .and_then(|p| p.to_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| "grok".to_string());
+        let resolved = binary_resolver::resolve_preferred_binary("grok", "AH_GROK_BINARY");
+        info!(
+            binary = %resolved.path,
+            source = ?resolved.source,
+            "Using Grok Build CLI binary"
+        );
 
-        Self { binary_path }
+        Self {
+            binary_path: resolved.path,
+        }
     }
 
     fn parse_version(output: &str) -> AgentResult<AgentVersion> {

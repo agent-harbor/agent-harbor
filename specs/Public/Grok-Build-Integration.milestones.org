@@ -689,32 +689,61 @@
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M5 M6
+   :completed: 2026-06-30
    :END:
 
    Ensure `grok` is available in the Nix dev shell, discoverable by health probes,
    listed in agent catalogs, and selectable in TUI/WebUI/REST surfaces.
 
 *** Deliverables
-    - [ ] Add Grok Build CLI to =nix/package-sets/tools.nix= devshell (nixpkgs package, vendor overlay, or documented install hook)
-    - [ ] Create =crates/ah-cli/src/health/agents/grok.rs= and wire in =health/agents/mod.rs=
-    - [ ] Implement =ah agent models --agent grok= in =agent/models.rs= (catalog or live probe)
-    - [ ] Add Grok to agent catalog in =crates/ah-core/src/agent_catalog.rs= and =agent_catalog_tests.rs=
-    - [ ] Add Grok to TUI =agents_selector_model.rs= PRIORITY list
-    - [ ] Verify WebUI/REST catalog exposes Grok via OpenAPI =AgentSoftware= schema (=ah-rest-server/src/models.rs=)
-    - [ ] Add Grok to =Configuration.md= =agent-preference= examples and =supported_agents= docs
-    - [ ] Verify =agent_by_name("grok")= and =available_agents()= include Grok
-    - [ ] Add =grok_sandbox_modes.rs= in =tests/agent-matrix/sandbox-modes/tests/= (or document platform skip)
+    - [X] Add Grok Build CLI to =nix/package-sets/tools.nix= devshell (uses =pkgs.grok= when available; otherwise installs documented =grok-install-note= hook)
+    - [X] Create =crates/ah-cli/src/health/agents/grok.rs= and wire in =health/agents/mod.rs=
+    - [X] Implement =ah agent models --agent grok= in =agent/models.rs= through deterministic catalog fallback
+    - [X] Add Grok to agent catalog in =crates/ah-core/src/agent_catalog.rs= and =agent_catalog_tests.rs=
+    - [X] Add Grok to TUI =agents_selector_model.rs= PRIORITY list
+    - [X] Verify WebUI/REST catalog exposes Grok via OpenAPI =AgentSoftware= schema (=public-repo/api/openapi.json= generated from =ah-rest-api-contract=)
+    - [X] Add Grok to =Configuration.md= =agent-preference= examples and =supported_agents= docs
+    - [X] Verify =agent_by_name("grok")= and =available_agents()= include Grok
+    - [X] Add =grok_sandbox_modes.rs= in =tests/agent-matrix/sandbox-modes/tests/=
 
 *** Verification
     - test_name: test_available_agents_includes_grok
       description: available_agents() returns grok when feature enabled
-      status: pending
+      status: done
+      file: crates/ah-agents/src/lib.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_available_agents_includes_grok=. The test asserts =available_agents()= contains =grok= and =agent_by_name("grok")= resolves the Grok executor; nextest reported 1 passed, 0 failed, 0 ignored.
 
     - test_name: test_agent_catalog_lists_grok
       description: Agent catalog includes Grok with correct display name
-      status: pending
+      status: done
+      file: crates/ah-core/tests/agent_catalog_tests.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_agent_catalog_lists_grok=. The test asserts the default catalog contains =AgentSoftware::Grok=, display name =Grok Build=, default model =grok-build=, the fast composer model, and code/file/terminal capabilities; nextest reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: test_list_models_for_grok
+      description: =ah agent models --agent grok= returns catalog models without requiring live Grok
+      status: done
+      file: crates/ah-cli/src/agent/models.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_list_models_for_grok=. The test reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: test_openapi_agent_software_schema_includes_grok
+      description: Generated and checked-in OpenAPI =AgentSoftware= schema include Grok
+      status: done
+      file: crates/ah-rest-api-contract/tests/public_contract_tests.rs
+      notes: Verified 2026-06-30 with =just test-rust-package ah-rest-api-contract test_openapi_agent_software_schema_includes_grok=. The test reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: catalog_load_auto_selects_grok_before_unprioritized_agents
+      description: TUI auto-selection priority includes Grok ahead of unprioritized agents
+      status: done
+      file: crates/ah-tui/tests/model_viewmodel_tests.rs
+      notes: Verified 2026-06-30 with =just test-rust-package ah-tui catalog_load_auto_selects_grok_before_unprioritized_agents=. The test reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: grok_sandbox_modes
+      description: Grok direct launcher runs under default, no-sandbox, and allow-network sandbox modes with a deterministic fake Grok binary
+      status: done
+      file: tests/agent-matrix/sandbox-modes/tests/grok_sandbox_modes.rs
+      notes: Verified 2026-06-30 with =just test-rust-package agent-matrix-sandbox-modes fake_grok_contract_self_check cell_grok_default_sandbox cell_grok_no_sandbox cell_grok_allow_network=. The run reported 4 passed, 0 failed, 0 ignored; the 5 skipped tests were non-selected tests filtered out by the command.
 
 ** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
    :PROPERTIES:

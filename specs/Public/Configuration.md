@@ -88,7 +88,7 @@ Configuration for the `ah ask` command (quick AI answers):
 ```toml
 [ask]
 service-preference = ["chatgpt", "claude", "gemini", "grok"]
-agent-preference = ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
+agent-preference = ["claude", "codex", "grok", "copilot", "cursor", "gemini", "amp"]
 timeout = 120                # Per-service timeout in seconds
 stream = true                # Enable streaming output
 thinking-level = "instant"   # instant | think | xthink | deep-think
@@ -113,7 +113,7 @@ The existing `[research]` section now supports additional keys for `ah research`
 [research]
 service = "chatgpt"                     # (existing) Default single service
 service-preference = ["chatgpt", "gemini", "claude", "grok"]  # (new) Multi-provider preference
-agent-preference = ["claude", "codex"]  # (new) Agent preference order
+agent-preference = ["claude", "codex", "grok"]  # (new) Agent preference order
 timeout = 600                           # (existing) Default: 600s for research
 stream = true                           # (existing)
 deep-research = true                    # (existing) Default: true for ah research
@@ -448,7 +448,7 @@ chatgpt-username = "alice@example.com"
 codex-workspace = "main"
 
 [repo]
-supported-agents = "all" # or ["codex","claude","cursor"]
+supported-agents = "all" # or ["codex","claude","grok","cursor"]
 
   [repo.init]
   vcs = "git"

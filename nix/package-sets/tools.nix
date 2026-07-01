@@ -256,6 +256,20 @@
         exec ${pkgs.goose-cli}/bin/goose "$@"
       '';
 
+      # Grok Build is distributed by xAI as a closed-source CLI. Newer nixpkgs
+      # revisions may expose it as `pkgs.grok`; older pins do not. Keep the
+      # devshell deterministic by adding the package when available and a hook
+      # that documents the required user-level install path otherwise.
+      grok-install-note = pkgs.writeShellScriptBin "grok-install-note" ''
+        cat >&2 <<'EOF'
+        Grok Build CLI is not exposed by this nixpkgs pin as pkgs.grok.
+        Install a newer nixpkgs/home-manager package that provides `grok`, or
+        install the xAI CLI into your user profile so `grok --version` works
+        before running Grok launcher or sandbox-matrix tests.
+        EOF
+        exit 1
+      '';
+
     in
     {
       legacyPackages = rec {
@@ -285,7 +299,9 @@
             claude-code-acp-package
             claude-code-acp-alias
             pkgs.codex-acp
-          ];
+          ]
+          ++ lib.optional (pkgs ? grok) pkgs.grok
+          ++ lib.optional (!(pkgs ? grok)) grok-install-note;
 
         # AI-powered coding assistants and related tools
         # Prefer nixpkgs packages so flake input bumps reuse the official binary
