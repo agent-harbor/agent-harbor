@@ -589,6 +589,30 @@ File-heavy sessions store full file contents inline (can be large — session `0
 
 **Agent Harbor session forking (M10):** fork writer copies `chat_history.jsonl`, `updates.jsonl`, `summary.json`, and aligned `rewind_points.jsonl` into a synthetic `GROK_HOME`, then launches with `--resume <fork-id>` or pre-seeded files.
 
+**AHR checkpoint resume (M14):** Agent Harbor converts AHR `UserInput`, `Thought`, `ToolUse`, and
+`ToolResult` events into the generic observed-event timeline, then uses `GrokSessionWriter` to
+generate `chat_history.jsonl`. The resume harness writes that file and companion files under:
+
+```text
+$GROK_HOME/sessions/<url-encoded-cwd>/<session-uuid>/
+  chat_history.jsonl
+  updates.jsonl
+  rewind_points.jsonl
+  summary.json
+```
+
+The resumed command must pass the UUID, not the path:
+
+```bash
+GROK_HOME=/tmp/ah-grok-home \
+GROK_CLI_CHAT_PROXY_BASE_URL=http://127.0.0.1:18081/v1 \
+XAI_API_KEY=xai-test-key \
+grok --resume <session-uuid> -p "Continue from where you left off" --cwd <project>
+```
+
+The M14 `e2e_grok_resume_from_checkpoint` test verifies that the first Grok provider request after
+resume contains the exact AHR-derived history markers from the generated `chat_history.jsonl`.
+
 ### `tool_use_id` extraction for `EventFusionBuffer`
 
 Primary correlation path for [AHR Event Fusion](../AHR-Event-Fusion.md):
@@ -830,18 +854,23 @@ Grok stores credentials as a JSON object. File mode is `0600` (user read/write o
 
 This differs from Grok runtime precedence intentionally: AH discovery favors explicit API keys for import/health probes while still extracting OAuth bearer tokens from `auth.json`.
 
-#### Credential reload behavior (Fault-Injection matrix, preliminary)
+#### Credential reload behavior (Fault-Injection matrix)
 
-Empirical `just probe-agent-credential-reload grok` is deferred to M14/M18. Source-backed preliminary classification:
+M14 adds `grok` to `scripts/probe_agent_credential_reload.py`,
+`just probe-agent-credential-reload-all`, and `just probe-agent-fault-matrix`. The probe seeds
+`$GROK_HOME/auth.json` with an xAI API key, routes `cli-chat-proxy.grok.com` and `api.x.ai`
+through transparent MITM, rewrites the native credential file after the first inference request,
+and records whether post-fault retries use the primary or alternate credential. Source-backed
+classification before live probe evidence:
 
-| Property              | Value                                                                                                                 |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Reload behavior       | **Dynamic** — bundled docs document hot reload of `auth.json` on next API call; OIDC refresh rewrites tokens in place |
-| Mid-request rewrite   | **Unknown** — no transparent MITM probe yet; treat in-flight credential switching as unverified                       |
-| Preferred AH strategy | **Proxy-side auth switching** (Rust agent, Codex-class) once M18 wires stored accounts                                |
-| Auth shape for proxy  | `Authorization: Bearer` with JWT from `auth.json` `key` or `XAI_API_KEY`                                              |
-| Billing model         | Subscription OAuth/OIDC preferred; `XAI_API_KEY` is metered API-key mode                                              |
-| Subscription protocol | xAI OAuth at `auth.x.ai` — observed in M1 PoC; transparent reload probe **pending**                                   |
+| Property              | Value                                                                                                                                       |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reload behavior       | **Dynamic** — bundled docs document hot reload of `auth.json` on next API call; OIDC refresh rewrites tokens in place                       |
+| Mid-request rewrite   | **Probe target added in M14** — treat in-flight credential switching as unverified until the live probe records alternate use after rewrite |
+| Preferred AH strategy | **Proxy-side auth switching** (Rust agent, Codex-class) once M18 wires stored accounts                                                      |
+| Auth shape for proxy  | `Authorization: Bearer` with JWT from `auth.json` `key` or `XAI_API_KEY`                                                                    |
+| Billing model         | Subscription OAuth/OIDC preferred; `XAI_API_KEY` is metered API-key mode                                                                    |
+| Subscription protocol | xAI OAuth at `auth.x.ai` — observed in M1 PoC; transparent API-key reload probe added in M14                                                |
 
 #### AH-managed agent homes
 

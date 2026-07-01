@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Proceed to M14
+  :next_steps: Proceed to M15
   :last_updated: 2026-06-30
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M14
+  :current_milestone: M15
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -643,7 +643,8 @@
 
 ** M14: Resume, Anti-Halting, and Fault-Injection Matrix
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-30
    :depends_on: M7 M10
    :END:
 
@@ -651,24 +652,40 @@
    matrices to include Grok.
 
 *** Deliverables
-    - [ ] Add Grok to =resume_from_ahr_matrix.rs= (or document resume limitations)
-    - [ ] Add =grok_stuck_commands.rs= in =tests/agent-matrix/stuck-commands/tests/=
-    - [ ] Add Grok to =just probe-agent-fault-matrix= agent list
-    - [ ] Add Grok to =session_file_ahr_agreement.rs= agent matrix
-    - [ ] Add Grok to =cross_client_resume.rs= if ACP resume is supported
-    - [ ] Add =grok= to =scripts/probe_agent_credential_reload.py= and =just probe-agent-credential-reload-all=
-    - [ ] Add Grok inference paths to =scripts/probe_agent_fault_matrix.py=
-    - [ ] Document Grok row in [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] (auth_mode, reload behavior, proxy switching, billing model)
-    - [ ] Document Grok resume/fork semantics in agent spec
+    - [X] Add Grok to =resume_from_ahr_matrix.rs= (or document resume limitations)
+    - [X] Add =grok_stuck_commands.rs= in =tests/agent-matrix/stuck-commands/tests/=
+    - [X] Add Grok to =just probe-agent-fault-matrix= agent list
+    - [X] Add Grok to =session_file_ahr_agreement.rs= agent matrix
+    - [X] Add Grok to =cross_client_resume.rs= because ACP/session-file resume is supported
+    - [X] Add =grok= to =scripts/probe_agent_credential_reload.py= and =just probe-agent-credential-reload-all=
+    - [X] Add Grok inference paths to =scripts/probe_agent_fault_matrix.py=
+    - [X] Document Grok row in [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] (auth_mode, reload behavior, proxy switching, billing model)
+    - [X] Document Grok resume/fork semantics in agent spec
 
 *** Verification
     - test_name: e2e_grok_resume_from_checkpoint
       description: Grok resumes session from AHR checkpoint when supported
-      status: pending
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs
+      notes: Verified 2026-06-30 with =just test-rust-single e2e_grok_resume_from_checkpoint=. The test migrated an AHR checkpoint into Grok's UUID-based =chat_history.jsonl= layout under synthetic =GROK_HOME=, resumed Grok through the local proxy with dummy xAI credentials, and reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory.
 
     - test_name: grok_stuck_command_interactive_stdin
       description: Anti-halting detects and recovers from interactive stdin hang
-      status: pending
+      status: done
+      file: tests/agent-matrix/stuck-commands/tests/grok_stuck_commands.rs
+      notes: Verified 2026-06-30 with =just test-rust-single grok_stuck_command_interactive_stdin=. Grok executed the interactive-stdin stuck-command scenario through the local proxy, anti-halting detected and recovered from the hang, and the run reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory.
+
+    - test_name: session_file_agreement_grok
+      description: Grok native session file events and AHR events agree for the all-events scenario
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs
+      notes: Verified 2026-06-30 with =just test-rust-single session_file_agreement_grok=. The REST executor Grok watcher captured 9 tool-use events and 9 tool-result events from =chat_history.jsonl=, and AHR tool names exactly matched the native Grok session file.
+
+    - test_name: cross_client_resume_claude_to_grok
+      description: Claude-origin AHR history can be converted to a Grok resume session file
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/cross_client_resume.rs
+      notes: Verified 2026-06-30 with =just test-rust-single cross_client_resume_claude_to_grok=. The test reconstructed Claude-origin AHR history, converted it through the Grok session writer, and wrote a structurally valid Grok =chat_history.jsonl= resume file.
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:

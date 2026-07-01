@@ -72,7 +72,7 @@ timeline:
       toolName: listDir
       toolCallId: grok-glob-src
       args:
-        pattern: 'src/**/*.rs'
+        pattern: 'src'
         path: '.'
       result: |
         src/main.rs

@@ -30,6 +30,8 @@ use tracing::{debug, info};
 
 const DEFAULT_GROK_MODEL_ID: &str = "grok-build";
 const GROK_COMPOSER_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
+const DEFAULT_NONINTERACTIVE_MAX_TURNS: u32 = 2;
+const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
 
 /// Minimal `config.toml` for non-interactive synthetic HOME launches (M2 fixture).
 pub const MINIMAL_CONFIG_TOML: &str = r#"[ui]
@@ -386,6 +388,21 @@ impl GrokAgent {
         }
     }
 
+    fn noninteractive_max_turns(config: &AgentLaunchConfig) -> u32 {
+        config
+            .env_vars
+            .iter()
+            .rev()
+            .find_map(|(key, value)| {
+                if key == GROK_MAX_TURNS_ENV {
+                    value.parse::<u32>().ok().filter(|turns| *turns > 0)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(DEFAULT_NONINTERACTIVE_MAX_TURNS)
+    }
+
     fn apply_acp_proxy_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
         if let Some(proxy) = Self::proxy_base_url(config) {
             cmd.arg("--cli-chat-proxy-base-url").arg(&proxy);
@@ -480,7 +497,7 @@ impl AgentExecutor for GrokAgent {
             cmd.arg("-p").arg(prompt);
             cmd.arg("--cwd").arg(&config.working_dir);
             cmd.arg("--no-subagents");
-            cmd.arg("--max-turns").arg("2");
+            cmd.arg("--max-turns").arg(Self::noninteractive_max_turns(&config).to_string());
             cmd.arg("--output-format")
                 .arg(Self::output_format_arg(config.output_config.output_format));
             Self::apply_automation_flags(&mut cmd, &config);
@@ -998,6 +1015,19 @@ mod tests {
                 Some("XAI_API_KEY")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_headless_honors_max_turns_env() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+        let config = test_config(home.path(), work.path()).env(GROK_MAX_TURNS_ENV, "12");
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["--max-turns", "12"]));
     }
 
     /// Optional live integration: requires `grok` on PATH and seeded auth in the user home.

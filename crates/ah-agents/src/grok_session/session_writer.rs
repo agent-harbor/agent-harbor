@@ -176,19 +176,19 @@ impl GrokSessionWriter {
         model_id: &str,
     ) -> Value {
         let arguments = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
-        let content = preamble.map(|text| {
-            if text.ends_with('\n') {
-                text.to_string()
-            } else {
-                format!("{text}\n")
-            }
-        });
+        let content = preamble
+            .map(|text| {
+                if text.ends_with('\n') {
+                    text.to_string()
+                } else {
+                    format!("{text}\n")
+                }
+            })
+            .unwrap_or_default();
 
         let mut entry = Map::new();
         entry.insert("type".to_string(), Value::String("assistant".to_string()));
-        if let Some(text) = content {
-            entry.insert("content".to_string(), Value::String(text));
-        }
+        entry.insert("content".to_string(), Value::String(content));
         entry.insert(
             "tool_calls".to_string(),
             serde_json::json!([{
@@ -659,6 +659,12 @@ pub fn validate_grok_session_structure(entries: &[GrokChatEntry]) -> Result<(), 
                 }
             }
             "assistant" => {
+                if entry.content.is_none() {
+                    return Err(format!(
+                        "assistant entry at line {} must include content",
+                        index + 1
+                    ));
+                }
                 let has_text = entry.content.as_ref().is_some_and(|c| !c.trim().is_empty());
                 let has_tools = entry.tool_calls.as_ref().is_some_and(|t| !t.is_empty());
                 if !has_text && !has_tools {
@@ -840,6 +846,17 @@ mod tests {
         assert!(entries.iter().any(|e| e.entry_type == "reasoning"));
         assert!(entries.iter().any(|e| e.entry_type == "assistant"));
         assert!(entries.iter().any(|e| e.entry_type == "tool_result"));
+        let assistant_tool_entry = entries
+            .iter()
+            .find(|entry| {
+                entry.entry_type == "assistant"
+                    && entry.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+            })
+            .expect("assistant tool entry");
+        assert!(
+            assistant_tool_entry.content.is_some(),
+            "assistant tool entries must include content for Grok resume"
+        );
     }
 
     #[test]

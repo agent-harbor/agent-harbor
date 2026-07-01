@@ -370,7 +370,7 @@ impl AgentSoftware {
     pub fn has_session_writer(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::Grok
         )
     }
 
@@ -1441,6 +1441,7 @@ mod tests {
         assert!(grok.has_direct_launcher());
         assert!(grok.supports_acp());
         assert!(grok.supports_resume());
+        assert!(grok.has_session_writer());
         assert_eq!(
             AgentSoftware::from_str_flexible("grok"),
             Some(AgentSoftware::Grok)

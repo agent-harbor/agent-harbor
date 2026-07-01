@@ -3752,7 +3752,7 @@ probe-agent-credential-reload-list:
 
 # Run all currently active credential reload probes.
 probe-agent-credential-reload-all timeout="90" *args:
-    for agent in codex claude qwen gemini opencode goose cursor copilot; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
+    for agent in codex claude qwen gemini opencode goose cursor copilot grok; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
 
 # Run transparent fault-status probes and summarize retry-vs-halt signals.
 # Usage: just probe-agent-fault-matrix 60 --agent codex --fault-status 505

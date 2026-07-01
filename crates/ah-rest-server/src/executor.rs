@@ -143,6 +143,30 @@ fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
     }
 }
 
+fn append_direct_launcher_agent_flag(extra_cli_args: &mut Vec<String>, flag: String) {
+    if !extra_cli_args.iter().any(|arg| arg == "--") {
+        extra_cli_args.push("--".to_string());
+    }
+    extra_cli_args.push(flag);
+}
+
+fn grok_max_turns_setting(session: &Session) -> Option<u64> {
+    if session.agent.agent.software != AgentSoftware::Grok {
+        return None;
+    }
+
+    session
+        .agent
+        .settings
+        .get("max_turns")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+        })
+        .filter(|turns| *turns > 0)
+}
+
 /// Configure agent-specific environment variables based on LLM provider configuration.
 ///
 /// Different agents require different environment variables for LLM backend configuration:
@@ -1260,6 +1284,18 @@ impl TaskExecutor {
         // selected a specific provider. Auto-snapshot attempts can slow down
         // execution significantly, but clap rejects duplicate --fs-snapshots flags.
         ensure_fs_snapshots_arg(&mut extra_cli_args, "disable");
+
+        if let Some(max_turns) = grok_max_turns_setting(&internal_session.session) {
+            append_direct_launcher_agent_flag(
+                &mut extra_cli_args,
+                format!("AH_GROK_MAX_TURNS={max_turns}"),
+            );
+            info!(
+                session_id = %session_id,
+                max_turns,
+                "Configured Grok max turns from agent settings"
+            );
+        }
 
         // Start the agent process with sandbox and ACP configuration.
         // REST API execution is always headless since there's no terminal attached.
@@ -2405,6 +2441,9 @@ impl TaskExecutor {
                 AgentSoftware::Opencode => Box::new(
                     ah_agents::session_watchers::OpenCodeSessionWatcher::new(session_file),
                 ),
+                AgentSoftware::Grok => Box::new(
+                    ah_agents::session_watchers::GrokSessionWatcher::new(session_file),
+                ),
                 _ => return,
             };
 
@@ -3144,6 +3183,7 @@ fn native_agent_home_dir(
         AgentSoftware::Goose => "goose",
         AgentSoftware::Acp => "acp",
         AgentSoftware::Opencode => "opencode",
+        AgentSoftware::Grok => "grok",
         _ => return None,
     };
 
@@ -3177,6 +3217,10 @@ fn native_session_watch_root(
             // OpenCode 1.1.x uses nested JSON under storage/session; 1.2.x
             // writes SQLite DBs directly below this data root.
             Some(native_home.join(".local").join("share").join("opencode"))
+        }
+        AgentSoftware::Grok => {
+            // Grok writes chat histories under .grok/sessions/<encoded-cwd>/<uuid>/.
+            Some(native_home.join(".grok").join("sessions"))
         }
         _ => None,
     }
@@ -3233,6 +3277,7 @@ fn is_native_session_file(path: &Path, agent_software: AgentSoftware) -> bool {
                 || (path.extension().is_some_and(|ext| ext == "json")
                     && path_str.replace('\\', "/").contains("/storage/session/"))
         }
+        AgentSoftware::Grok => path.file_name().is_some_and(|name| name == "chat_history.jsonl"),
         _ => false,
     }
 }
@@ -3981,6 +4026,36 @@ mod tests {
             .expect("Codex should have a native session watch root");
 
         assert_eq!(root, native_home.join(".codex").join("sessions"));
+    }
+
+    #[test]
+    fn grok_session_watcher_uses_sessions_root() {
+        let native_home = PathBuf::from("/tmp/ah-home/agents/grok");
+        let workspace = PathBuf::from("/tmp/workspace");
+
+        let root = native_session_watch_root(&native_home, &AgentSoftware::Grok, &workspace)
+            .expect("Grok should have a native session watch root");
+
+        assert_eq!(root, native_home.join(".grok").join("sessions"));
+    }
+
+    #[test]
+    fn grok_session_file_discovery_finds_chat_history_files() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let sessions_root = temp_dir.path().join(".grok").join("sessions");
+        let session_dir = sessions_root.join("%2Ftmp%2Fworkspace").join("019e0000-session");
+        std::fs::create_dir_all(&session_dir).expect("create session dir");
+
+        let history = session_dir.join("chat_history.jsonl");
+        let ignored_jsonl = session_dir.join("other.jsonl");
+        let ignored_summary = session_dir.join("summary.json");
+        std::fs::write(&history, "{}\n").expect("write Grok history");
+        std::fs::write(&ignored_jsonl, "{}\n").expect("write ignored jsonl");
+        std::fs::write(&ignored_summary, "{}\n").expect("write ignored summary");
+
+        let files = find_native_session_files(&sessions_root, AgentSoftware::Grok);
+
+        assert_eq!(files, vec![history]);
     }
 
     #[test]

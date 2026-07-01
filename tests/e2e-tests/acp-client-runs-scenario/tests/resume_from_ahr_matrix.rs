@@ -41,10 +41,15 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
+use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
+use ah_core::{
+    AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
+    ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
+};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
-    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus,
+    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus,
 };
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
@@ -55,6 +60,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::StreamExt;
 use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
+use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -1132,6 +1139,550 @@ fn codex_lines_to_jsonl(lines: &[serde_json::Value]) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
+// AHR -> Grok chat_history.jsonl conversion
+// ---------------------------------------------------------------------------
+
+/// Convert AHR `SessionEvent`s into a Grok `ObservedEventTimeline`.
+///
+/// The production Grok writer owns the native `chat_history.jsonl` schema. This
+/// adapter only projects AHR events into the generic observed-event model that
+/// the writer already consumes for session forking.
+fn ahr_events_to_grok_timeline(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    project_dir: &Path,
+) -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(session_id.to_string(), project_dir.to_path_buf())
+        .with_model("grok-composer-2.5-fast")
+        .with_provider("xai");
+    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Grok, metadata);
+    let mut pending_tools: HashMap<String, (String, serde_json::Value)> = HashMap::new();
+    let mut event_index = 0usize;
+
+    for event in events {
+        match event {
+            ApiSessionEvent::UserInput(ui) => {
+                let content = String::from_utf8_lossy(&ui.content).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                push_grok_observed_event(
+                    &mut timeline,
+                    &mut event_index,
+                    ObservedEventKind::UserMessage { content },
+                    project_dir,
+                );
+            }
+            ApiSessionEvent::Thought(t) => {
+                let content = String::from_utf8_lossy(&t.thought).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                push_grok_observed_event(
+                    &mut timeline,
+                    &mut event_index,
+                    ObservedEventKind::AgentMessage {
+                        content,
+                        is_thinking: false,
+                    },
+                    project_dir,
+                );
+            }
+            ApiSessionEvent::ToolUse(tu) => {
+                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
+                let tool_args = String::from_utf8_lossy(&tu.tool_args).to_string();
+                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
+                pending_tools.insert(
+                    exec_id,
+                    grok_tool_call_from_ahr(&tool_name, &tool_args, project_dir),
+                );
+            }
+            ApiSessionEvent::ToolResult(tr) => {
+                let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
+                let (tool_name, args) = pending_tools.remove(&exec_id).unwrap_or_else(|| {
+                    let fallback_name = String::from_utf8_lossy(&tr.tool_name).to_string();
+                    grok_tool_call_from_ahr(&fallback_name, "{}", project_dir)
+                });
+                let result_content = grok_tool_result_content(&tr.tool_output);
+                let is_error = matches!(tr.status, SessionToolStatus::Failed);
+                push_grok_observed_event(
+                    &mut timeline,
+                    &mut event_index,
+                    ObservedEventKind::ToolExecution {
+                        tool_name,
+                        args,
+                        result: AhToolResult {
+                            content: result_content,
+                            is_error,
+                        },
+                        duration_ms: 0,
+                    },
+                    project_dir,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for (_exec_id, (tool_name, args)) in pending_tools {
+        push_grok_observed_event(
+            &mut timeline,
+            &mut event_index,
+            ObservedEventKind::ToolExecution {
+                tool_name,
+                args,
+                result: AhToolResult::error("Tool execution was interrupted before AHR result"),
+                duration_ms: 0,
+            },
+            project_dir,
+        );
+    }
+
+    timeline
+}
+
+fn push_grok_observed_event(
+    timeline: &mut ObservedEventTimeline,
+    event_index: &mut usize,
+    kind: ObservedEventKind,
+    project_dir: &Path,
+) {
+    let event = ObservedEvent::new(format!("grok-ahr-{event_index}"), kind, 0)
+        .with_cwd(project_dir.to_path_buf());
+    timeline.push_event(event);
+    *event_index += 1;
+}
+
+fn grok_tool_result_content(tool_output: &[u8]) -> String {
+    let content = String::from_utf8_lossy(tool_output).to_string();
+    if content.is_empty() {
+        "Tool completed without output".to_string()
+    } else {
+        content
+    }
+}
+
+fn grok_tool_call_from_ahr(
+    tool_name: &str,
+    tool_args_str: &str,
+    project_dir: &Path,
+) -> (String, serde_json::Value) {
+    let parsed_args = serde_json::from_str(tool_args_str).unwrap_or_else(|_| serde_json::json!({}));
+    let scenario_args = json_object_to_yaml_args(&parsed_args);
+    let tool_profiles = ToolProfiles::with_workspace_root(project_dir);
+
+    if let Some(mapped) =
+        tool_profiles.map_tool_call(AgentSoftware::Grok, tool_name, &scenario_args)
+    {
+        let args = serde_json::to_value(mapped.args).unwrap_or_else(|_| serde_json::json!({}));
+        if !mapped.name.trim().is_empty() {
+            return (mapped.name, args);
+        }
+    }
+
+    grok_fallback_tool_call(tool_name, parsed_args)
+}
+
+fn grok_fallback_tool_call(
+    tool_name: &str,
+    parsed_args: serde_json::Value,
+) -> (String, serde_json::Value) {
+    let trimmed_name = tool_name.trim();
+
+    if trimmed_name.eq_ignore_ascii_case("task") {
+        return (
+            "spawn_subagent".to_string(),
+            serde_json::json!({
+                "description": parsed_args
+                    .get("description")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("AHR sub-agent task"),
+                "prompt": parsed_args
+                    .get("prompt")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("Continue the recorded sub-agent task from AHR history"),
+            }),
+        );
+    }
+
+    if trimmed_name.is_empty() {
+        return (
+            "use_tool".to_string(),
+            serde_json::json!({
+                "tool_name": "unknown_ahr_tool",
+                "arguments": parsed_args,
+            }),
+        );
+    }
+
+    (trimmed_name.to_string(), parsed_args)
+}
+
+fn grok_session_file_from_ahr(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    project_dir: &Path,
+) -> Result<Vec<u8>> {
+    let timeline = ahr_events_to_grok_timeline(events, session_id, project_dir);
+    let writer = GrokSessionWriter::new();
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .context("failed to generate Grok chat_history.jsonl from AHR events")?;
+    let entries = GrokSessionWriter::parse_jsonl(&content.bytes)
+        .context("generated Grok chat_history.jsonl did not parse")?;
+    validate_grok_session_structure(&entries)
+        .map_err(|err| anyhow::anyhow!("generated Grok chat_history.jsonl is invalid: {err}"))?;
+    Ok(content.bytes)
+}
+
+fn assert_grok_chat_history_contains_required_markers(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    let missing = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !text.contains(marker))
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "Generated Grok chat_history.jsonl is missing AHR history markers: {missing:?}"
+    );
+}
+
+fn write_grok_resume_session(
+    grok_home: &Path,
+    project_dir: &Path,
+    session_id: &str,
+    chat_history: &[u8],
+    proxy_base_url: &str,
+) -> Result<PathBuf> {
+    let session_dir = grok_home
+        .join("sessions")
+        .join(encode_grok_project_path(project_dir))
+        .join(session_id);
+    std::fs::create_dir_all(&session_dir)
+        .with_context(|| format!("creating Grok resume dir {}", session_dir.display()))?;
+
+    let chat_history_path = session_dir.join("chat_history.jsonl");
+    std::fs::write(&chat_history_path, chat_history)
+        .with_context(|| format!("writing {}", chat_history_path.display()))?;
+
+    let now = Utc::now().to_rfc3339();
+    let prompt = "Continue from where you left off";
+    let chat_message_count = grok_chat_history_line_count(chat_history);
+    let summary = serde_json::json!({
+        "info": {
+            "id": session_id,
+            "cwd": project_dir.to_string_lossy(),
+        },
+        "session_summary": prompt,
+        "created_at": now,
+        "updated_at": now,
+        "num_messages": chat_message_count,
+        "num_chat_messages": chat_message_count,
+        "current_model_id": "grok-build",
+        "next_trace_turn": 1,
+        "chat_format_version": 1,
+        "llm_proxy_base_url": proxy_base_url,
+        "grok_home": grok_home.to_string_lossy(),
+        "generated_title": prompt,
+        "agent_name": "grok-build-plan",
+        "sandbox_profile": "off",
+    });
+    std::fs::write(
+        session_dir.join("summary.json"),
+        serde_json::to_vec_pretty(&summary)?,
+    )?;
+    std::fs::write(session_dir.join("events.jsonl"), b"")?;
+    std::fs::write(session_dir.join("summary.json.lock"), b"")?;
+    std::fs::write(session_dir.join("updates.jsonl"), b"")?;
+    std::fs::write(
+        session_dir.join("rewind_points.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&serde_json::json!({
+                "prompt_index": 0,
+                "created_at": now,
+                "file_snapshots": {},
+                "after_snapshots": {},
+            }))?
+        ),
+    )?;
+    std::fs::write(
+        session_dir.join("signals.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "turnCount": 1,
+            "userMessageCount": 1,
+            "assistantMessageCount": chat_message_count.saturating_sub(2),
+            "errorCount": 0,
+            "toolFailureCount": 0,
+            "cancellationCount": 0,
+            "contextWindowTokens": 128000,
+            "contextTokensUsed": chat_history.len(),
+            "toolCallCount": 0,
+            "toolsUsed": [],
+            "modelsUsed": ["grok-build"],
+            "primaryModelId": "grok-build",
+        }))?,
+    )?;
+    std::fs::write(
+        session_dir.join("prompt_context.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "prompt_mode": "extend",
+            "audience": "primary",
+            "agents_md_files": [],
+            "persona_summaries": [],
+            "build_timestamp_utc": now,
+            "memory_enabled": false,
+            "working_directory": project_dir.to_string_lossy(),
+            "current_date": Utc::now().format("%Y-%m-%d").to_string(),
+            "is_non_interactive": true,
+        }))?,
+    )?;
+    std::fs::write(session_dir.join("system_prompt.txt"), b"")?;
+
+    let project_sessions_dir =
+        session_dir.parent().context("Grok session dir should have a project parent")?;
+    let prompt_history = serde_json::json!({
+        "timestamp": now,
+        "session_id": session_id,
+        "prompt": prompt,
+        "is_bash": false,
+    });
+    std::fs::write(
+        project_sessions_dir.join("prompt_history.jsonl"),
+        format!("{}\n", serde_json::to_string(&prompt_history)?),
+    )?;
+
+    std::fs::write(grok_home.join("active_sessions.json"), b"[]")?;
+    write_grok_session_search_index(
+        &grok_home.join("sessions").join("session_search.sqlite"),
+        project_dir,
+        session_id,
+        prompt,
+        chat_history,
+    )?;
+
+    Ok(chat_history_path)
+}
+
+fn grok_chat_history_line_count(chat_history: &[u8]) -> usize {
+    String::from_utf8_lossy(chat_history)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+}
+
+fn write_grok_session_search_index(
+    index_path: &Path,
+    project_dir: &Path,
+    session_id: &str,
+    title: &str,
+    chat_history: &[u8],
+) -> Result<()> {
+    let parent = index_path
+        .parent()
+        .context("Grok session search index should have a parent directory")?;
+    std::fs::create_dir_all(parent)?;
+
+    let conn = Connection::open(index_path)
+        .with_context(|| format!("opening Grok session search index {}", index_path.display()))?;
+    conn.execute_batch(
+        r#"
+        CREATE TABLE meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE session_docs (
+            session_id TEXT PRIMARY KEY,
+            cwd TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            last_indexed_offset INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE VIRTUAL TABLE session_docs_fts USING fts5(
+            title,
+            content,
+            content='session_docs',
+            content_rowid='rowid'
+        );
+        CREATE TRIGGER session_docs_ai AFTER INSERT ON session_docs BEGIN
+            INSERT INTO session_docs_fts(rowid, title, content)
+            VALUES (new.rowid, new.title, new.content);
+        END;
+        CREATE TRIGGER session_docs_ad AFTER DELETE ON session_docs BEGIN
+            INSERT INTO session_docs_fts(session_docs_fts, rowid, title, content)
+            VALUES ('delete', old.rowid, old.title, old.content);
+        END;
+        CREATE TRIGGER session_docs_au AFTER UPDATE ON session_docs BEGIN
+            INSERT INTO session_docs_fts(session_docs_fts, rowid, title, content)
+            VALUES ('delete', old.rowid, old.title, old.content);
+            INSERT INTO session_docs_fts(rowid, title, content)
+            VALUES (new.rowid, new.title, new.content);
+        END;
+        "#,
+    )?;
+
+    let content = String::from_utf8_lossy(chat_history);
+    let content_hash = hex_sha256(content.as_bytes());
+    let updated_at = Utc::now().timestamp();
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+        params!["session_search_schema_version", "3"],
+    )?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+        params!["last_bootstrap_at", updated_at.to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO session_docs \
+         (session_id, cwd, updated_at, title, content, content_hash, last_indexed_offset) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            session_id,
+            project_dir.to_string_lossy(),
+            updated_at,
+            title,
+            content.as_ref(),
+            content_hash,
+            chat_history.len() as i64,
+        ],
+    )?;
+
+    Ok(())
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn write_grok_proxy_config(grok_home: &Path, proxy_base_url: &str) -> Result<()> {
+    std::fs::create_dir_all(grok_home)
+        .with_context(|| format!("creating GROK_HOME {}", grok_home.display()))?;
+    let config = format!(
+        r#"[ui]
+permission_mode = "always-approve"
+project_picker_disabled = true
+auto_update = false
+auto_update_checks = false
+
+[endpoints]
+models_base_url = "{proxy_base_url}"
+
+[models]
+default = "grok-build"
+
+[model.grok-build]
+model = "grok-build"
+base_url = "{proxy_base_url}"
+api_backend = "responses"
+env_key = "XAI_API_KEY"
+
+[model.grok-composer-2.5-fast]
+model = "grok-composer-2.5-fast"
+base_url = "{proxy_base_url}"
+api_backend = "responses"
+env_key = "XAI_API_KEY"
+"#
+    );
+    std::fs::write(grok_home.join("config.toml"), config)?;
+    Ok(())
+}
+
+fn encode_grok_project_path(project_dir: &Path) -> String {
+    let absolute = if project_dir.is_absolute() {
+        project_dir.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(project_dir)
+    };
+
+    absolute
+        .to_string_lossy()
+        .chars()
+        .map(|ch| match ch {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => ch.to_string(),
+            '/' => "%2F".to_string(),
+            _ => format!("%{:02X}", ch as u8),
+        })
+        .collect()
+}
+
+#[test]
+fn ahr_to_grok_session_file_preserves_required_history() {
+    let temp_dir = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = temp_dir.path().join("project");
+    std::fs::create_dir_all(workspace.join("src")).expect("workspace dirs");
+
+    let events = vec![
+        ApiSessionEvent::user_input(
+            "Create a utils module for the project and inspect project.toml".to_string(),
+            "text",
+            None,
+            None,
+            1,
+        ),
+        ApiSessionEvent::thought(
+            "Implemented src/utils.rs with format_greeting and wrap_error".to_string(),
+            None,
+            2,
+        ),
+        ApiSessionEvent::tool_use(
+            "writeFile".to_string(),
+            serde_json::json!({
+                "path": "src/utils.rs",
+                "text": "pub fn format_greeting(name: &str) -> String { format!(\"Hello, {name}!\") }\n\
+                         pub fn wrap_error(message: &str) -> String { format!(\"error: {message}\") }"
+            })
+            .to_string(),
+            "grok-write-utils".to_string(),
+            SessionToolStatus::Started,
+            3,
+        ),
+        ApiSessionEvent::tool_result(
+            "writeFile".to_string(),
+            "File written: src/utils.rs".to_string(),
+            "grok-write-utils".to_string(),
+            SessionToolStatus::Completed,
+            4,
+        ),
+        ApiSessionEvent::tool_use(
+            "writeFile".to_string(),
+            serde_json::json!({
+                "path": "tests/test_utils.rs",
+                "text": "assert_eq!(format_greeting(\"AH\"), \"Hello, AH!\");"
+            })
+            .to_string(),
+            "grok-write-tests".to_string(),
+            SessionToolStatus::Started,
+            5,
+        ),
+        ApiSessionEvent::tool_result(
+            "writeFile".to_string(),
+            "File written: tests/test_utils.rs".to_string(),
+            "grok-write-tests".to_string(),
+            SessionToolStatus::Completed,
+            6,
+        ),
+    ];
+
+    let bytes =
+        grok_session_file_from_ahr(&events, "019f2000-0000-7000-9000-000000000014", &workspace)
+            .expect("generate Grok chat history");
+    assert_grok_chat_history_contains_required_markers(&bytes);
+
+    let entries = GrokSessionWriter::parse_jsonl(&bytes).expect("parse generated JSONL");
+    assert!(
+        entries.iter().any(|entry| entry
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| calls.iter().any(|call| call.name == "write"))),
+        "Grok session should contain native write tool calls: {entries:#?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Request log verification
 // ---------------------------------------------------------------------------
 
@@ -1645,6 +2196,201 @@ async fn resume_from_ahr_codex() -> Result<()> {
     assert!(
         verification_passed,
         "Codex first resumed request did not contain the exact AHR-derived history: {detail}"
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Test: Resume Grok from AHR
+// ---------------------------------------------------------------------------
+
+/// Level 3 test: record a session via AHR, generate a Grok Build
+/// `chat_history.jsonl`, resume Grok by UUID, and verify the first LLM request
+/// contains conversation history from the original recording.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
+    init();
+    tracing::info!("Test: e2e_grok_resume_from_checkpoint");
+
+    assert_agent_binary("grok");
+    let _ = assert_mock_agent_binary();
+
+    // ------------------------------------------------------------------ //
+    // Phase 1: Record session via REST server + mock-agent
+    // ------------------------------------------------------------------ //
+
+    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
+
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+
+    // ------------------------------------------------------------------ //
+    // Phase 2: Generate Grok chat_history.jsonl from AHR
+    // ------------------------------------------------------------------ //
+
+    let resume_dir = tempfile::tempdir()?;
+    let resume_home = resume_dir.path().join("home");
+    std::fs::create_dir_all(&resume_home)?;
+
+    let project_dir = resume_dir.path().join("project");
+    std::fs::create_dir_all(&project_dir)?;
+    init_git_repo(&project_dir)?;
+
+    let resume_session_id = Uuid::now_v7().to_string();
+    let grok_home = resume_home.join(".grok");
+
+    let chat_history = grok_session_file_from_ahr(&ahr_events, &resume_session_id, &project_dir)?;
+    assert_grok_chat_history_contains_required_markers(&chat_history);
+
+    tracing::info!(
+        "Generated Grok chat_history.jsonl from {} AHR events ({} bytes)",
+        ahr_events.len(),
+        chat_history.len()
+    );
+
+    // ------------------------------------------------------------------ //
+    // Phase 3: Start LLM mock proxy and resume Grok
+    // ------------------------------------------------------------------ //
+
+    let resume_scenario_path = resume_scenarios_dir().join("grok_resume.yaml");
+    if !resume_scenario_path.exists() {
+        anyhow::bail!(
+            "Resume scenario not found: {}",
+            resume_scenario_path.display()
+        );
+    }
+
+    let port = allocate_port().await?;
+    let request_log = resume_dir.path().join("captured-requests.jsonl");
+
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(resume_dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+
+    let proxy = orchestrator
+        .spawn_proxy_for_agent_with_options(
+            &resume_scenario_path,
+            port,
+            AgentType::Grok,
+            None,
+            Some(request_log.as_path()),
+        )
+        .await?;
+
+    tracing::info!(
+        "Proxy started on port {} (PID: {})",
+        proxy.port(),
+        proxy.pid()
+    );
+
+    let base_url = format!("http://localhost:{}/v1", proxy.port());
+    write_grok_proxy_config(&grok_home, &base_url)?;
+    let chat_history_path = write_grok_resume_session(
+        &grok_home,
+        &project_dir,
+        &resume_session_id,
+        &chat_history,
+        &base_url,
+    )?;
+
+    tracing::info!(
+        "Wrote Grok session file: {} ({} bytes)",
+        chat_history_path.display(),
+        std::fs::metadata(&chat_history_path)?.len()
+    );
+
+    let grok_path = which::which("grok").context("grok binary not on PATH")?;
+    let grok_debug_log =
+        std::env::temp_dir().join(format!("ah-grok-resume-{resume_session_id}-debug.log"));
+    let mut cmd = tokio::process::Command::new(grok_path);
+    cmd.arg("--resume")
+        .arg(&resume_session_id)
+        .arg("-p")
+        .arg("Continue from where you left off")
+        .arg("--cwd")
+        .arg(&project_dir)
+        .arg("--always-approve")
+        .arg("--no-subagents")
+        .arg("--max-turns")
+        .arg("2")
+        .arg("--output-format")
+        .arg("plain")
+        .arg("--debug")
+        .arg("--debug-file")
+        .arg(&grok_debug_log)
+        .env("HOME", &resume_home)
+        .env("USERPROFILE", &resume_home)
+        .env("GROK_HOME", &grok_home)
+        .env("GROK_CLI_CHAT_PROXY_BASE_URL", &base_url)
+        .env("GROK_API_BASE_URL", &base_url)
+        .env("GROK_MODELS_BASE_URL", &base_url)
+        .env("XAI_API_KEY", "xai-test-ahr-resume-key")
+        .current_dir(&project_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    tracing::info!("Launching: grok --resume {} -p ...", resume_session_id);
+
+    let child = cmd.spawn();
+
+    match child {
+        Ok(child) => {
+            let output = wait_for_child_output(child, "Grok", Duration::from_secs(90)).await?;
+            tracing::info!("Grok exited with status: {}", output.status);
+
+            let stdout_text = String::from_utf8_lossy(&output.stdout);
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            if !stdout_text.is_empty() {
+                tracing::debug!(
+                    "Grok stdout (first 2000 chars): {}",
+                    &stdout_text[..stdout_text.len().min(2000)]
+                );
+            }
+            if !stderr_text.is_empty() {
+                tracing::debug!(
+                    "Grok stderr (first 2000 chars): {}",
+                    &stderr_text[..stderr_text.len().min(2000)]
+                );
+            }
+            if !output.status.success() {
+                tracing::error!("Grok resume debug log: {}", grok_debug_log.display());
+            }
+            assert!(
+                output.status.success(),
+                "Grok resume exited with {}\ndebug log: {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                grok_debug_log.display(),
+                stdout_text,
+                stderr_text
+            );
+        }
+        Err(e) => {
+            if let Err(e) = proxy.kill().await {
+                tracing::warn!("Failed to kill proxy: {}", e);
+            }
+            orchestrator.cleanup().await?;
+            anyhow::bail!("Failed to spawn Grok: {e}");
+        }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Phase 4: Verify
+    // ------------------------------------------------------------------ //
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (verification_passed, detail) = verify_request_log_has_history(&request_log);
+    tracing::info!("Grok resume verification: {}", detail);
+
+    if let Err(e) = proxy.kill().await {
+        tracing::warn!("Failed to kill proxy: {}", e);
+    }
+    orchestrator.cleanup().await?;
+
+    assert!(
+        verification_passed,
+        "Grok first resumed request did not contain the exact AHR-derived history: {detail}"
     );
 
     Ok(())

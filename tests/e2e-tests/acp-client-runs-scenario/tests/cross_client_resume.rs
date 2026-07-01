@@ -32,10 +32,15 @@ use ah_agents::codex_session::{
     CodexMessagePayload, CodexMeta, CodexRolloutItem, CodexRolloutLine, CodexSessionMetaPayload,
     CodexShellAction,
 };
+use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
+use ah_core::{
+    AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
+    ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
+};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
-    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus,
+    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus,
 };
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
@@ -45,6 +50,7 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::StreamExt;
+use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -409,6 +415,220 @@ fn codex_lines_to_jsonl(lines: &[CodexRolloutLine]) -> Result<String> {
         content.push('\n');
     }
     Ok(content)
+}
+
+// ---------------------------------------------------------------------------
+// AHR -> Grok chat_history.jsonl conversion
+// ---------------------------------------------------------------------------
+
+const GROK_CROSS_CLIENT_MARKERS: &[&str] = &[
+    "project.toml",
+    "src/utils.rs",
+    "tests/test_utils.rs",
+    "format_greeting",
+    "wrap_error",
+];
+
+fn ahr_events_to_grok_timeline(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    project_dir: &Path,
+) -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(session_id.to_string(), project_dir.to_path_buf())
+        .with_model("grok-composer-2.5-fast")
+        .with_provider("xai");
+    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Grok, metadata);
+    let mut pending_tools: HashMap<String, (String, serde_json::Value)> = HashMap::new();
+    let mut event_index = 0usize;
+
+    for event in events {
+        match event {
+            ApiSessionEvent::UserInput(ui) => {
+                let content = String::from_utf8_lossy(&ui.content).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                push_grok_observed_event(
+                    &mut timeline,
+                    &mut event_index,
+                    ObservedEventKind::UserMessage { content },
+                    project_dir,
+                );
+            }
+            ApiSessionEvent::Thought(t) => {
+                let content = String::from_utf8_lossy(&t.thought).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                push_grok_observed_event(
+                    &mut timeline,
+                    &mut event_index,
+                    ObservedEventKind::AgentMessage {
+                        content,
+                        is_thinking: false,
+                    },
+                    project_dir,
+                );
+            }
+            ApiSessionEvent::ToolUse(tu) => {
+                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
+                let tool_args = String::from_utf8_lossy(&tu.tool_args).to_string();
+                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
+                pending_tools.insert(
+                    exec_id,
+                    grok_tool_call_from_ahr(&tool_name, &tool_args, project_dir),
+                );
+            }
+            ApiSessionEvent::ToolResult(tr) => {
+                let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
+                let (tool_name, args) = pending_tools.remove(&exec_id).unwrap_or_else(|| {
+                    let fallback_name = String::from_utf8_lossy(&tr.tool_name).to_string();
+                    grok_tool_call_from_ahr(&fallback_name, "{}", project_dir)
+                });
+                let result_content = grok_tool_result_content(&tr.tool_output);
+                let is_error = matches!(tr.status, SessionToolStatus::Failed);
+                push_grok_observed_event(
+                    &mut timeline,
+                    &mut event_index,
+                    ObservedEventKind::ToolExecution {
+                        tool_name,
+                        args,
+                        result: AhToolResult {
+                            content: result_content,
+                            is_error,
+                        },
+                        duration_ms: 0,
+                    },
+                    project_dir,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for (_exec_id, (tool_name, args)) in pending_tools {
+        push_grok_observed_event(
+            &mut timeline,
+            &mut event_index,
+            ObservedEventKind::ToolExecution {
+                tool_name,
+                args,
+                result: AhToolResult::error("Tool execution was interrupted before AHR result"),
+                duration_ms: 0,
+            },
+            project_dir,
+        );
+    }
+
+    timeline
+}
+
+fn push_grok_observed_event(
+    timeline: &mut ObservedEventTimeline,
+    event_index: &mut usize,
+    kind: ObservedEventKind,
+    project_dir: &Path,
+) {
+    let event = ObservedEvent::new(format!("grok-cross-client-{event_index}"), kind, 0)
+        .with_cwd(project_dir.to_path_buf());
+    timeline.push_event(event);
+    *event_index += 1;
+}
+
+fn grok_tool_result_content(tool_output: &[u8]) -> String {
+    let content = String::from_utf8_lossy(tool_output).to_string();
+    if content.is_empty() {
+        "Tool completed without output".to_string()
+    } else {
+        content
+    }
+}
+
+fn grok_tool_call_from_ahr(
+    tool_name: &str,
+    tool_args_str: &str,
+    project_dir: &Path,
+) -> (String, serde_json::Value) {
+    let parsed_args = serde_json::from_str(tool_args_str).unwrap_or_else(|_| serde_json::json!({}));
+    let scenario_args = json_object_to_yaml_args(&parsed_args);
+    let tool_profiles = ToolProfiles::with_workspace_root(project_dir);
+
+    if let Some(mapped) =
+        tool_profiles.map_tool_call(AgentSoftware::Grok, tool_name, &scenario_args)
+    {
+        let args = serde_json::to_value(mapped.args).unwrap_or_else(|_| serde_json::json!({}));
+        if !mapped.name.trim().is_empty() {
+            return (mapped.name, args);
+        }
+    }
+
+    grok_fallback_tool_call(tool_name, parsed_args)
+}
+
+fn grok_fallback_tool_call(
+    tool_name: &str,
+    parsed_args: serde_json::Value,
+) -> (String, serde_json::Value) {
+    let trimmed_name = tool_name.trim();
+
+    if trimmed_name.eq_ignore_ascii_case("task") {
+        return (
+            "spawn_subagent".to_string(),
+            serde_json::json!({
+                "description": parsed_args
+                    .get("description")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("AHR sub-agent task"),
+                "prompt": parsed_args
+                    .get("prompt")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("Continue the recorded sub-agent task from AHR history"),
+            }),
+        );
+    }
+
+    if trimmed_name.is_empty() {
+        return (
+            "use_tool".to_string(),
+            serde_json::json!({
+                "tool_name": "unknown_ahr_tool",
+                "arguments": parsed_args,
+            }),
+        );
+    }
+
+    (trimmed_name.to_string(), parsed_args)
+}
+
+fn json_object_to_yaml_args(value: &serde_json::Value) -> HashMap<String, serde_yaml::Value> {
+    value
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(key, value)| {
+                    serde_yaml::to_value(value).ok().map(|yaml| (key.clone(), yaml))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn grok_session_jsonl_from_ahr(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    project_dir: &Path,
+) -> Result<Vec<u8>> {
+    let timeline = ahr_events_to_grok_timeline(events, session_id, project_dir);
+    let writer = GrokSessionWriter::new();
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .context("failed to generate Grok chat_history.jsonl from AHR events")?;
+    let entries = GrokSessionWriter::parse_jsonl(&content.bytes)
+        .context("generated Grok chat_history.jsonl did not parse")?;
+    validate_grok_session_structure(&entries)
+        .map_err(|err| anyhow::anyhow!("generated Grok chat_history.jsonl is invalid: {err}"))?;
+    Ok(content.bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +1010,215 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
         ahr_events.len(),
         codex_lines.len(),
         type_counts
+    );
+
+    Ok(())
+}
+
+/// Cross-client resume test: record a Claude Code-style AHR session with the
+/// mock ACP agent, convert the AHR events to Grok Build `chat_history.jsonl`,
+/// and verify the generated native file is structurally valid.
+///
+/// M10 added the ACP resume launcher path for Grok, which resumes by UUID from
+/// `$GROK_HOME/sessions/<encoded-cwd>/<uuid>/chat_history.jsonl`. This test
+/// guards the cross-client input side of that path.
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_client_resume_claude_to_grok() -> Result<()> {
+    init();
+    tracing::info!("Test: cross_client_resume_claude_to_grok");
+
+    let mock_agent_binary = find_mock_agent_binary()
+        .context("mock-agent binary must be built for cross-client Grok resume coverage")?;
+
+    // ------------------------------------------------------------------ //
+    // Phase 1: Record session via REST server + mock-agent
+    // ------------------------------------------------------------------ //
+
+    let temp_dir = tempfile::tempdir()?;
+    let workspace_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_dir)?;
+    init_git_repo(&workspace_dir)?;
+
+    let recordings_dir = temp_dir.path().join("recordings");
+    let db_path = temp_dir.path().join("capture-grok.sqlite");
+
+    let server = start_test_server(&db_path, &recordings_dir).await?;
+    let api_url = server.url();
+    tracing::info!("REST server started at {}", api_url);
+
+    let client = RestClient::from_url(&api_url, AuthConfig::default())?;
+
+    let scenario_path = session_format_scenarios_dir().join("claude_code_all_events.yaml");
+    assert!(
+        scenario_path.exists(),
+        "Scenario file not found: {}",
+        scenario_path.display()
+    );
+
+    let launch_cmd = AcpLaunchCommand {
+        binary: mock_agent_binary.to_path_buf(),
+        args: vec![
+            "--disable-follower".to_string(),
+            "--scenario".to_string(),
+            scenario_path.to_string_lossy().to_string(),
+        ],
+    };
+
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Acp,
+            version: "test".to_string(),
+        },
+        model: "test-model".to_string(),
+        count: 1,
+        settings: Default::default(),
+        display_name: Some("Cross-Client Grok Capture Agent".to_string()),
+        acp_stdio_launch_command: Some(launch_cmd),
+    };
+
+    let request = CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: "Test cross-client capture for Claude-to-Grok resume".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace_dir.to_string_lossy().to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![agent],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: Default::default(),
+        webhooks: vec![],
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    };
+
+    let response = client.create_task(&request).await?;
+    let session_id = response
+        .session_ids
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("No session IDs returned"))?;
+
+    tracing::info!("Task created, session_id = {}", session_id);
+
+    let _events =
+        collect_events_until_complete(&client, &session_id, Duration::from_secs(60)).await?;
+    tracing::info!("SSE collection complete ({} events)", _events.len());
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // ------------------------------------------------------------------ //
+    // Phase 2: Read AHR and convert to Grok chat_history.jsonl
+    // ------------------------------------------------------------------ //
+
+    let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
+    assert!(
+        events_ahr.exists(),
+        "AHR file should exist at {}",
+        events_ahr.display()
+    );
+
+    let ahr_events = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr)?;
+    tracing::info!("Reconstructed {} events from AHR", ahr_events.len());
+    assert!(
+        !ahr_events.is_empty(),
+        "AHR should contain at least one event"
+    );
+
+    drop(server);
+
+    let grok_session_id = Uuid::new_v4().to_string();
+    let chat_history = grok_session_jsonl_from_ahr(&ahr_events, &grok_session_id, &workspace_dir)?;
+    let chat_history_path = temp_dir.path().join("cross-client-chat_history.jsonl");
+    std::fs::write(&chat_history_path, &chat_history)?;
+
+    tracing::info!(
+        "Wrote Grok chat history: {} ({} bytes)",
+        chat_history_path.display(),
+        chat_history.len()
+    );
+
+    let text = String::from_utf8_lossy(&chat_history);
+    let missing_markers = GROK_CROSS_CLIENT_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !text.contains(marker))
+        .collect::<Vec<_>>();
+    assert!(
+        missing_markers.is_empty(),
+        "Grok cross-client chat_history omitted AHR markers: {missing_markers:?}"
+    );
+
+    let entries = GrokSessionWriter::parse_jsonl(&chat_history)?;
+    validate_grok_session_structure(&entries)
+        .map_err(|err| anyhow::anyhow!("Grok cross-client chat_history invalid: {err}"))?;
+
+    let user_entries = entries.iter().filter(|entry| entry.entry_type == "user").count();
+    let assistant_entries = entries.iter().filter(|entry| entry.entry_type == "assistant").count();
+    let tool_calls = entries
+        .iter()
+        .filter_map(|entry| entry.tool_calls.as_ref())
+        .flat_map(|calls| calls.iter())
+        .collect::<Vec<_>>();
+    let tool_results = entries.iter().filter(|entry| entry.entry_type == "tool_result").count();
+
+    assert!(
+        user_entries > 0,
+        "Grok cross-client chat_history must contain user entries"
+    );
+    assert!(
+        assistant_entries > 0,
+        "Grok cross-client chat_history must contain assistant entries"
+    );
+    assert!(
+        !tool_calls.is_empty(),
+        "Grok cross-client chat_history must contain tool calls"
+    );
+    assert_eq!(
+        tool_calls.len(),
+        tool_results,
+        "Grok cross-client chat_history must pair every tool call with a tool_result"
+    );
+    assert!(
+        tool_calls.iter().any(|call| call.name == "write"),
+        "Grok cross-client chat_history should contain native write tool calls: {tool_calls:#?}"
+    );
+
+    assert!(
+        AgentSoftware::Grok.supports_resume(),
+        "Grok should support resume after M10"
+    );
+    assert!(
+        AgentSoftware::Grok.has_session_writer(),
+        "Grok should have a session writer after M10"
+    );
+
+    tracing::info!(
+        "Cross-client Grok resume test PASSED: {} AHR events -> {} chat_history bytes",
+        ahr_events.len(),
+        chat_history.len(),
     );
 
     Ok(())
