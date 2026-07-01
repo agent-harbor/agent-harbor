@@ -31,9 +31,10 @@ use std::sync::{Arc, Mutex};
 
 use ah_domain_types::SessionLiveness;
 use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome, SessionEvent, SessionStatus};
+use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::SharedRunningAgent;
+use crate::{AgentInput, RunningAgentError, RunningAgentResult, SharedRunningAgent};
 
 /// Sink that receives the canonical session-lifecycle transition events emitted
 /// by a [`Session`] as it changes state.
@@ -66,6 +67,52 @@ pub trait SessionLifecycleSink: Send + Sync {
     /// by every emitting transition with a status whose
     /// [`SessionStatus::liveness`] equals the new [`SessionLiveness`].
     fn persist_status(&self, session_id: &str, status: SessionStatus);
+}
+
+/// The append-only **durable inbox** seam (`specs/Public/Session-Lifecycle.md`
+/// §Unified Delivery).
+///
+/// Every message handed to [`Session::deliver`] is persisted here **before** it
+/// is routed, so it is never lost if the process dies before consuming it. This
+/// is the single seam unifying the two delivery paths that exist today — the
+/// live recorder-socket push and the append-only instructions inbox: the live
+/// path persists *in addition* to pushing, and the dormant path persists and
+/// then resumes a process that drains the inbox on startup.
+///
+/// `ah-running-agent` stays free of any storage dependency; the daemon / REST
+/// layer supplies a concrete inbox (the `.ah/instructions.md` inbox / the
+/// recorded session history) behind this trait.
+pub trait SessionInbox: Send + Sync {
+    /// Append `message` to the session's durable inbox. Implementations must be
+    /// append-only and durable; a message that is enqueued survives process
+    /// death and is observable by a resumed process draining the inbox.
+    fn enqueue(&self, session_id: &str, message: &str);
+}
+
+/// The **resume recipe** seam (`specs/Public/Session-Lifecycle.md` §Resume /
+/// Continuation).
+///
+/// Materializes a fresh live [`RunningAgent`](crate::RunningAgent) for a dormant
+/// session from its durable state and **consumes the queued inbox messages** so
+/// the resumed process picks up where the session left off. The returned handle
+/// is adopted by the same [`Session`] (same session id, continuous history).
+///
+/// # M1 / M2 boundary
+///
+/// For Session-Lifecycle **M1** this is the "trigger resume" hook: a resumer
+/// really materializes a process and really drains the inbox into it (tests
+/// supply a mock/test process; the contract — a resumed process that consumes
+/// the queued message — is exercised end-to-end). The *production* recipe —
+/// wiring `SessionForker` + `AgentExecutor::import_session` + the per-agent
+/// `--resume` / `--session` flags + the snapshot-restore / session-file
+/// regeneration continuity guarantee — is **M2**. M1 deliberately leaves that
+/// production forker/import wiring to M2; this trait is the seam M2 fills.
+#[async_trait]
+pub trait SessionResumer: Send + Sync {
+    /// Materialize a fresh live handle for `session_id` from durable state and
+    /// consume the queued inbox messages on startup. Returns the adopted
+    /// `RunningAgent` (which must share `session_id`).
+    async fn resume(&self, session_id: &str) -> RunningAgentResult<SharedRunningAgent>;
 }
 
 /// Current wall-clock time in Unix milliseconds, the timestamp encoding used by
@@ -124,6 +171,13 @@ pub struct Session {
     /// events are recorded). The daemon / REST layer attaches a sink via
     /// [`Session::set_lifecycle_sink`].
     lifecycle: Option<Arc<dyn SessionLifecycleSink>>,
+    /// Optional durable inbox. When attached, every message handed to
+    /// [`Session::deliver`] is persisted here before being routed, so it is
+    /// never lost if the process dies before consuming it.
+    inbox: Option<Arc<dyn SessionInbox>>,
+    /// Optional resume recipe. When attached, delivering to a `Dormant` session
+    /// materializes a fresh live handle (which drains the inbox) and adopts it.
+    resumer: Option<Arc<dyn SessionResumer>>,
 }
 
 impl Session {
@@ -136,6 +190,8 @@ impl Session {
             agent: None,
             resuming: false,
             lifecycle: None,
+            inbox: None,
+            resumer: None,
         }
     }
 
@@ -146,6 +202,8 @@ impl Session {
             agent: Some(agent),
             resuming: false,
             lifecycle: None,
+            inbox: None,
+            resumer: None,
         }
     }
 
@@ -225,6 +283,35 @@ impl Session {
         self.lifecycle.is_some()
     }
 
+    /// Attach the durable [`SessionInbox`] this session persists delivered
+    /// messages to. Replaces any previously attached inbox.
+    pub fn set_inbox(&mut self, inbox: Arc<dyn SessionInbox>) {
+        self.inbox = Some(inbox);
+    }
+
+    /// Attach the [`SessionResumer`] used to materialize a live handle when a
+    /// message is delivered to a `Dormant` session. Replaces any previously
+    /// attached resumer.
+    pub fn set_resumer(&mut self, resumer: Arc<dyn SessionResumer>) {
+        self.resumer = Some(resumer);
+    }
+
+    /// `true` if a durable inbox is attached.
+    pub fn has_inbox(&self) -> bool {
+        self.inbox.is_some()
+    }
+
+    /// `true` if a resumer is attached.
+    pub fn has_resumer(&self) -> bool {
+        self.resumer.is_some()
+    }
+
+    fn persist_to_inbox(&self, message: &str) {
+        if let Some(inbox) = self.inbox.as_ref() {
+            inbox.enqueue(self.session_id(), message);
+        }
+    }
+
     fn emit(&self, event: SessionEvent) {
         if let Some(sink) = self.lifecycle.as_ref() {
             sink.record_event(self.session_id(), event);
@@ -291,6 +378,86 @@ impl Session {
         self.persist_status(outcome.to_status());
         self.emit(SessionEvent::session_ended(outcome, now_millis()));
     }
+
+    /// **Unified delivery** (`specs/Public/Session-Lifecycle.md` §Unified
+    /// Delivery): the single entry point any producer (a human via the
+    /// WebUI/TUI, the Manager Agent, a channel adapter) uses to send a message
+    /// into a session, **liveness-agnostic to the caller**.
+    ///
+    /// The message is first persisted to the durable inbox (when one is
+    /// attached) so it survives process death, then routed on the authoritative
+    /// [`Session::liveness`]:
+    ///
+    /// - **`Live`** — pushed to the running agent via
+    ///   [`RunningAgent::send_input`](crate::RunningAgent::send_input)
+    ///   (`AgentInput::Prompt`), *and* the message stays persisted in the inbox
+    ///   so it is not lost if the process dies before consuming it.
+    /// - **`Dormant`** — the inbox now holds the message; the session
+    ///   transitions to `Resuming` (emitting [`SessionEvent::SessionResumed`]
+    ///   with `deliverer`), the attached [`SessionResumer`] materializes a fresh
+    ///   live handle that drains the inbox on startup, and that handle is
+    ///   adopted (transitioning back to `Live`). Returns
+    ///   [`RunningAgentError::NotSupported`] when no resumer is attached (the
+    ///   message is durably queued regardless, so it is delivered once a process
+    ///   is materialized).
+    /// - **`Resuming`** — queued only; the in-flight materializing process
+    ///   consumes it from the inbox on startup.
+    ///
+    /// `deliverer` records who sent the resuming message (human / Manager /
+    /// system); it is the field the Prevented-Halts metric
+    /// (`specs/Public/Prevented-Halts-Metric.md`) reads to count Manager-driven
+    /// continuations on the `Dormant` path.
+    pub async fn deliver(
+        &mut self,
+        message: &str,
+        deliverer: SessionDeliverer,
+    ) -> RunningAgentResult<SessionDeliveryOutcome> {
+        // Persist first so the message is never lost, even on the live path
+        // (if the process dies before consuming it) — per the spec.
+        self.persist_to_inbox(message);
+
+        match self.liveness().await {
+            SessionLiveness::Live => {
+                let agent = self.agent.as_ref().expect("Live implies a backing handle");
+                agent.send_input(AgentInput::Prompt(message.to_string())).await?;
+                Ok(SessionDeliveryOutcome::PushedToLive)
+            }
+            SessionLiveness::Resuming => {
+                // A process is already being materialized; it drains the inbox
+                // on startup. Nothing more to do — the message is queued.
+                Ok(SessionDeliveryOutcome::Queued)
+            }
+            SessionLiveness::Dormant => {
+                let resumer = self.resumer.clone().ok_or_else(|| {
+                    RunningAgentError::not_supported(
+                        "deliver to Dormant session without a resumer (message durably queued)",
+                    )
+                })?;
+                // Transition Dormant -> Resuming and emit SessionResumed(deliverer).
+                self.resume(deliverer);
+                // Materialize a fresh live handle that drains the queued inbox
+                // messages on startup, then adopt it (Resuming -> Live).
+                let agent = resumer.resume(self.session_id()).await?;
+                self.adopt(agent);
+                Ok(SessionDeliveryOutcome::ResumedAndConsumed)
+            }
+        }
+    }
+}
+
+/// What [`Session::deliver`] did with a message, so callers can surface the
+/// right user-facing affordance without re-probing liveness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDeliveryOutcome {
+    /// The session was `Live`: the message was pushed to the running agent
+    /// (and persisted to the inbox).
+    PushedToLive,
+    /// The session was `Dormant`: it was resumed into a fresh live handle that
+    /// consumed the queued message on startup.
+    ResumedAndConsumed,
+    /// The session was already `Resuming`: the message was queued for the
+    /// in-flight materializing process to consume on startup.
+    Queued,
 }
 
 impl std::fmt::Debug for Session {

@@ -43,28 +43,50 @@
 
 ** M1: Unified Delivery Routing
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Implement =Session::deliver(message)=: push to the live agent when Live; queue to the durable inbox and trigger resume when Dormant; queue when Resuming
-    - [ ] Make =POST /api/v1/sessions/{id}/input= dispatch through =Session::deliver= (today it is a stub that only logs)
-    - [ ] Persist every delivered message to the durable inbox even on the live path, so it is not lost if the process dies before consuming it
-    - [ ] Route =respond_to_feedback= delivery through =Session::deliver= (today it only writes the DB and relies on external polling)
+    - [X] Implement =Session::deliver(message)=: push to the live agent when Live; queue to the durable inbox and trigger resume when Dormant; queue when Resuming
+    - [X] Make =POST /api/v1/sessions/{id}/input= dispatch through =Session::deliver= (today it is a stub that only logs)
+    - [X] Persist every delivered message to the durable inbox even on the live path, so it is not lost if the process dies before consuming it
+    - [X] Route =respond_to_feedback= delivery through =Session::deliver= (today it only writes the DB and relies on external polling)
+
+    Implementation notes:
+    - =Session::deliver(message, deliverer)= lives in
+      =crates/ah-running-agent/src/session.rs=. It persists to the durable inbox
+      first (so a message is never lost even on the live path), then routes on the
+      authoritative liveness: =Live= pushes via =RunningAgent::send_input=;
+      =Dormant= emits =SessionResumed(deliverer)= (M3 event), invokes the attached
+      =SessionResumer= to materialize a fresh handle that drains the inbox, and
+      adopts it; =Resuming= only queues. The two new seams — =SessionInbox=
+      (durable inbox) and =SessionResumer= (resume recipe) — keep =ah-running-agent=
+      storage-free; the daemon/REST layer supplies concrete impls.
+    - REST wiring lives in =crates/ah-rest-server/src/session_delivery.rs=
+      (=deliver_to_session= + =LiveAgentBridge= over =TaskController::inject_message=,
+      =RestSessionInbox= over the recorded history, =RestSessionResumer=).
+      =POST /api/v1/sessions/{id}/input= (=handlers/running_agent.rs::post_input=)
+      and =respond_to_feedback= (=handlers/feedback.rs=) both dispatch through it.
+    - M1/M2 boundary: M1 implements deliver-routing + durable-inbox persistence +
+      the trigger to leave =Dormant= (a real resume that materializes a process and
+      drains the queued message — proven in tests). The production resume
+      continuation (=SessionForker= + =AgentExecutor::import_session= + per-agent
+      =--resume=/=--session= flags + snapshot restore + history-continuity) is left
+      to M2; =SessionResumer= / =RestSessionResumer= are the documented seams M2 fills.
 
 *** Verification
     - test_name: test_deliver_live_pushes_to_agent
       description: deliver() on a Live session pushes the message to the running agent and persists it to the inbox
-      status: pending
+      status: passing
 
     - test_name: test_deliver_dormant_resumes_and_consumes
       description: deliver() on a Dormant session resumes it and the resumed process consumes the queued message on startup
-      status: pending
+      status: passing
 
     - test_name: e2e_input_route_dispatches_through_session
       description: POST /sessions/{id}/input reaches the agent (live) or resumes and delivers (dormant), not just logs
-      status: pending
+      status: passing
 
 ** M2: Resume-from-Dormant Continuation
    :PROPERTIES:

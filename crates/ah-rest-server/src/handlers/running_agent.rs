@@ -16,22 +16,23 @@
 //! The new `/input` route is the typed superset that
 //! [`ah_running_agent::RemoteRunningAgent`] talks to.
 //!
-//! Behaviour in this commit is intentionally minimal: handlers accept
-//! requests, validate the session exists, and emit a typed
-//! [`SessionEvent::Log`] on the session's event stream describing what
-//! was requested. The server-side dispatch to an in-process
-//! `Box<dyn RunningAgent>` registry lands in a follow-up commit (it
-//! requires plumbing through AppState and the session controller);
-//! today the events surface the request envelope so the client
-//! observes round-trip behaviour and the contract is enforceable.
+//! Session-Lifecycle **M1**: `POST /api/v1/sessions/{id}/input` no longer
+//! merely logs the request. A `Prompt` input is dispatched through the unified
+//! [`ah_running_agent::Session::deliver`] entry point (via
+//! [`crate::session_delivery::deliver_to_session`]) so it reaches the live
+//! agent when the session is `Live`, or resumes the session and delivers the
+//! queued message when it is `Dormant` — and is persisted to the durable inbox
+//! either way. `set_model` / `permissions` remain request-envelope logs until
+//! the in-process `RunningAgent` registry lands (SC32 follow-up).
 
 use crate::ServerResult;
 use crate::error::ServerError;
 use crate::handlers::sessions::require_tenant_session;
+use crate::session_delivery::deliver_to_session;
 use crate::state::AppState;
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
-use ah_running_agent::AgentInput;
+use ah_running_agent::{AgentInput, SessionDeliverer};
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -60,9 +61,35 @@ pub async fn post_input(
     Path(session_id): Path<String>,
     Json(payload): Json<RunningAgentInputRequest>,
 ) -> ServerResult<Json<RunningAgentInputResponse>> {
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    // Session-Lifecycle M1: a `Prompt` is dispatched through the unified
+    // `Session::deliver` entry point — pushed to the live agent when the
+    // session is `Live`, or used to resume a `Dormant` session and consumed by
+    // the resumed process — and persisted to the durable inbox either way. The
+    // caller does not need to know whether a process is alive.
+    if let AgentInput::Prompt(text) = &payload.input {
+        deliver_to_session(
+            state.session_store.clone(),
+            state.task_controller.clone(),
+            None,
+            &session_id,
+            internal.session.status,
+            text,
+            SessionDeliverer::Human,
+        )
+        .await?;
+        return Ok(Json(RunningAgentInputResponse {
+            session_id,
+            accepted: true,
+        }));
+    }
+
+    // Non-prompt inputs (keystrokes / raw ACP requests) are not part of the M1
+    // unified-delivery contract; surface the request envelope on the event
+    // stream until the in-process RunningAgent registry lands (SC32 follow-up).
     let summary = match &payload.input {
-        AgentInput::Prompt(s) => format!("prompt: {} chars", s.chars().count()),
+        AgentInput::Prompt(_) => unreachable!("handled above"),
         AgentInput::Keystrokes(b) => format!("keystrokes: {} bytes", b.len()),
         AgentInput::AcpRequest(v) => {
             let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("<unknown>");

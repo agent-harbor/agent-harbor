@@ -576,6 +576,70 @@ async fn record_feedback_response_event(
     }
 }
 
+/// Compose the human's feedback reply into a single text message and deliver it
+/// into the bound session through the unified [`Session::deliver`] entry point.
+///
+/// Best-effort: feedback with no bound session, or a delivery that cannot reach
+/// a backend, is logged and ignored (the DB row and the recorded
+/// `feedback_responded` event are still authoritative). This is the
+/// Session-Lifecycle M1 replacement for the prior "write DB, rely on polling"
+/// behavior.
+///
+/// [`Session::deliver`]: ah_running_agent::Session::deliver
+async fn deliver_feedback_response_to_session(
+    state: &AppState,
+    record: &FeedbackRequestRecord,
+    response: &serde_json::Value,
+    comment: Option<&str>,
+) {
+    let Some(session_id) = record.session_id.clone() else {
+        return;
+    };
+
+    // Compose a plain-text reply: the answer (string answers verbatim, richer
+    // payloads as compact JSON) plus any free-text comment.
+    let answer = match response {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let message = match comment {
+        Some(c) if !c.trim().is_empty() => format!("{answer}\n\n{c}"),
+        _ => answer,
+    };
+
+    // Resolve the session's authoritative persisted status to route push-vs-resume.
+    let status = match state.session_store.get_session(&session_id).await {
+        Ok(Some(internal)) => internal.session.status,
+        Ok(None) => {
+            warn!(session_id = %session_id, "feedback session not found; skipping delivery");
+            return;
+        }
+        Err(err) => {
+            warn!(session_id = %session_id, error = %err, "failed to load feedback session for delivery");
+            return;
+        }
+    };
+
+    if let Err(err) = crate::session_delivery::deliver_to_session(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        None,
+        &session_id,
+        status,
+        &message,
+        ah_running_agent::SessionDeliverer::Human,
+    )
+    .await
+    {
+        warn!(
+            session_id = %session_id,
+            feedback_id = %record.id.0,
+            error = %err,
+            "failed to deliver feedback response through Session::deliver"
+        );
+    }
+}
+
 // =============================================================================
 // Feedback Endpoints
 // =============================================================================
@@ -734,6 +798,15 @@ pub async fn respond_to_feedback(
     let comment = request.comment.clone();
     let record = store.respond(fid, response_payload.clone(), comment.clone()).await?;
     record_feedback_response_event(&state, &record, &response_payload, comment.as_deref()).await;
+
+    // Session-Lifecycle M1: route the human's reply through the unified
+    // `Session::deliver` entry point instead of only writing the DB row and
+    // relying on external polling. When the feedback is bound to a session, the
+    // reply is pushed to the live agent if it is running, or resumes the
+    // session and is consumed by the resumed process if it is dormant — and is
+    // persisted to the durable inbox either way.
+    deliver_feedback_response_to_session(&state, &record, &response_payload, comment.as_deref())
+        .await;
 
     Ok(Json(RespondToFeedbackResponse {
         id: record.id.0.to_string(),

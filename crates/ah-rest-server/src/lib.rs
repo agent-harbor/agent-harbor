@@ -57,6 +57,7 @@ pub mod security_audit;
 pub mod server;
 pub mod service_activator;
 pub mod services;
+pub mod session_delivery;
 pub mod slack_inbound;
 pub mod state;
 pub mod sudo_approvals;

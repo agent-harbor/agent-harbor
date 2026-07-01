@@ -32,7 +32,10 @@ pub mod mock;
 pub mod remote;
 pub mod session;
 
-pub use session::{Session, SessionIdentity, SessionLifecycleSink, SessionRegistry};
+pub use session::{
+    Session, SessionDeliveryOutcome, SessionIdentity, SessionInbox, SessionLifecycleSink,
+    SessionRegistry, SessionResumer,
+};
 // Re-exported for convenience so callers of the Session abstraction get the
 // authoritative liveness state from this crate's surface.
 pub use ah_domain_types::SessionLiveness;
