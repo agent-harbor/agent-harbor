@@ -34,6 +34,7 @@
 //! and in-memory AgentFS without pulling in the REST server or CLI.
 
 pub mod auto_select;
+pub mod branch_maintenance;
 pub mod cost;
 pub mod host_fs;
 pub mod provider;

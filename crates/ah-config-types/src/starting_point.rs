@@ -28,6 +28,20 @@
 //! eviction-threshold = "8GiB"     # Start eviction when exceeding this
 //! per-repo-quota = "5GiB"         # Per-repository quota
 //! tombstone-retention = "7d"      # How long to keep tombstone records
+//!
+//! [[starting-point.tracked-refs]]
+//! project = "agent-harbor"
+//! repo-url = "https://github.com/example/agent-harbor.git"
+//! ref = "refs/heads/main"
+//! refresh-cadence = "15m"
+//! stale-after = "2h"
+//!
+//! [[starting-point.tracked-refs.execution-environments]]
+//! kind = "local-vm"
+//! name = "qemu-linux"
+//! os = "linux"
+//! arch = "x86_64"
+//! artifact-kind = "local-vm-image"
 //! ```
 //!
 //! ## Environment Variables
@@ -112,6 +126,86 @@ pub struct StartingPointConfig {
     /// Cache management configuration for the starting points subsystem.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheConfig>,
+
+    /// Branches or refs whose Layer-4 starting-point artifacts should be
+    /// refreshed by the daemon/server maintenance loop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracked_refs: Option<Vec<TrackedRefConfig>>,
+}
+
+/// A project ref that should be kept warm by branch maintenance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TrackedRefConfig {
+    /// Stable project identifier used in status and lock keys.
+    pub project: String,
+
+    /// Repository URL or local repository identifier.
+    pub repo_url: String,
+
+    /// Git ref to fetch and resolve, for example `refs/heads/main`.
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+
+    /// Execution environments that should receive warmed Layer-4 artifacts.
+    #[serde(default)]
+    pub execution_environments: Vec<TrackedExecutionEnvironmentConfig>,
+
+    /// Refresh cadence as a duration string, such as `15m` or `1h`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_cadence: Option<String>,
+
+    /// Age after which an artifact is considered stale even if it targets the
+    /// current commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_after: Option<String>,
+
+    /// Retention policy for older artifacts produced for this tracked ref.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention: Option<TrackedRefRetentionConfig>,
+}
+
+/// Execution environment selector for tracked-ref maintenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct TrackedExecutionEnvironmentConfig {
+    /// Environment family, matching starting-point artifact environment kinds.
+    pub kind: String,
+
+    /// Stable environment name within the family.
+    pub name: String,
+
+    /// Operating-system selector for the target artifact.
+    pub os: String,
+
+    /// CPU architecture selector for the target artifact.
+    pub arch: String,
+
+    /// Optional architecture variant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+
+    /// Artifact kind expected from the builder.
+    pub artifact_kind: String,
+}
+
+/// Retention policy for maintained branch artifacts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TrackedRefRetentionConfig {
+    /// Minimum number of successful artifacts to retain for this ref and
+    /// environment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_successful: Option<u32>,
+
+    /// Maximum age for retained artifacts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<String>,
+
+    /// Retention class to write onto produced artifacts when supported by the
+    /// backing store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_class: Option<String>,
 }
 
 /// Configurable weights for the cost function used in automatic selection.
@@ -273,6 +367,9 @@ impl StartingPointConfig {
                 cache.tombstone_retention.clone_from(&other_cache.tombstone_retention);
             }
             self.cache = Some(cache);
+        }
+        if other.tracked_refs.is_some() {
+            self.tracked_refs.clone_from(&other.tracked_refs);
         }
     }
 }
@@ -448,6 +545,7 @@ mod tests {
                 per_repo_quota: Some("5GiB".to_string()),
                 tombstone_retention: Some("7d".to_string()),
             }),
+            tracked_refs: None,
         };
 
         let json = serde_json::to_string_pretty(&config).unwrap();
@@ -463,6 +561,46 @@ mod tests {
         assert!(json.contains("\"eviction-threshold\""));
         assert!(json.contains("\"per-repo-quota\""));
         assert!(json.contains("\"tombstone-retention\""));
+    }
+
+    #[test]
+    fn test_tracked_ref_config_toml_parsing() {
+        let toml_str = r#"
+            [[tracked-refs]]
+            project = "agent-harbor"
+            repo-url = "https://github.com/example/agent-harbor.git"
+            ref = "refs/heads/main"
+            refresh-cadence = "15m"
+            stale-after = "2h"
+
+            [tracked-refs.retention]
+            keep-successful = 3
+            max-age = "14d"
+            retention-class = "cache"
+
+            [[tracked-refs.execution-environments]]
+            kind = "local-vm"
+            name = "qemu-linux"
+            os = "linux"
+            arch = "x86_64"
+            artifact-kind = "local-vm-image"
+        "#;
+
+        let config: StartingPointConfig = toml::from_str(toml_str).unwrap();
+        let tracked = config.tracked_refs.as_ref().unwrap();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].project, "agent-harbor");
+        assert_eq!(tracked[0].ref_name, "refs/heads/main");
+        assert_eq!(tracked[0].refresh_cadence.as_deref(), Some("15m"));
+        assert_eq!(
+            tracked[0].retention.as_ref().unwrap().keep_successful,
+            Some(3)
+        );
+        assert_eq!(tracked[0].execution_environments.len(), 1);
+        assert_eq!(
+            tracked[0].execution_environments[0].artifact_kind,
+            "local-vm-image"
+        );
     }
 
     /// Verifies that `StartingPointConfig` parses correctly from TOML with

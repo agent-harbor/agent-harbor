@@ -429,6 +429,13 @@ impl DefaultServerDependencies {
                 chat_picker_state.clone(),
             ));
 
+        let branch_maintenance_tracked_refs = Arc::new(
+            config
+                .starting_point
+                .as_ref()
+                .and_then(|starting_point| starting_point.tracked_refs.clone())
+                .unwrap_or_default(),
+        );
         let github_per_install_concurrency = config.github_per_install_concurrency;
         let db_for_enrollment = Arc::clone(&db);
         let state = AppState {
@@ -441,6 +448,9 @@ impl DefaultServerDependencies {
             mock_control_state: None,
             starting_point_provider: None,
             starting_point_ownership: Arc::new(crate::state::StartingPointOwnershipRegistry::new()),
+            branch_maintenance_service: Some(crate::state::default_branch_maintenance_service()),
+            branch_maintenance_tracked_refs,
+            branch_maintenance_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),

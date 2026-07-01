@@ -264,6 +264,13 @@ impl MockServerDependencies {
         let channel_router =
             crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
                 .await;
+        let branch_maintenance_tracked_refs = std::sync::Arc::new(
+            config
+                .starting_point
+                .as_ref()
+                .and_then(|starting_point| starting_point.tracked_refs.clone())
+                .unwrap_or_default(),
+        );
         let db_for_m2 = Arc::clone(&db);
         let state = AppState {
             db,
@@ -277,6 +284,9 @@ impl MockServerDependencies {
             starting_point_ownership: std::sync::Arc::new(
                 crate::state::StartingPointOwnershipRegistry::new(),
             ),
+            branch_maintenance_service: None,
+            branch_maintenance_tracked_refs,
+            branch_maintenance_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
@@ -1723,6 +1733,9 @@ impl RealAgentDependencies {
             starting_point_ownership: std::sync::Arc::new(
                 crate::state::StartingPointOwnershipRegistry::new(),
             ),
+            branch_maintenance_service: None,
+            branch_maintenance_tracked_refs: std::sync::Arc::new(Vec::new()),
+            branch_maintenance_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),

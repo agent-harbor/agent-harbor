@@ -458,7 +458,7 @@ async fn main() -> Result<()> {
                 });
             ah_cli::milestone::run(args, &repo_root).await
         }
-        Some(Commands::StartingPoints(args)) => args.run().await,
+        Some(Commands::StartingPoints(args)) => args.run(&config_result.config).await,
         Some(Commands::Session { subcommand }) => {
             ah_cli::session_cmd::handle_session_command(subcommand, &config_result.config, cli.json)
                 .await

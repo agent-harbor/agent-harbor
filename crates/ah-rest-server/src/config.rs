@@ -10,6 +10,7 @@
 //!
 //! Configuration is loaded in that order, with later sources overriding earlier ones.
 
+use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::EventStoragePolicy;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
@@ -177,6 +178,10 @@ pub struct ServerConfig {
 
     /// Execution environment configuration
     pub execution: ExecutionConfig,
+
+    /// Session starting-point subsystem configuration, including tracked refs
+    /// kept warm by the daemon/server branch-maintenance loop.
+    pub starting_point: Option<StartingPointConfig>,
 
     /// Enable serving the WebUI static assets alongside the API.
     ///
@@ -572,6 +577,7 @@ impl Default for ServerConfig {
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
             execution: ExecutionConfig::default(),
+            starting_point: None,
             enable_webui: false,
             deployment_mode,
             platform: PlatformConfig::default(),
@@ -854,6 +860,9 @@ pub struct TomlConfig {
     #[serde(default)]
     pub execution: TomlExecutionConfig,
 
+    #[serde(default, rename = "starting-point")]
+    pub starting_point: Option<StartingPointConfig>,
+
     #[serde(default)]
     pub acp: TomlAcpConfig,
 
@@ -1113,6 +1122,10 @@ impl ServerConfig {
 
         if let Some(ref url) = toml.execution.default_llm_provider_url {
             config.execution.default_llm_provider_url = Some(url.clone());
+        }
+
+        if let Some(starting_point) = &toml.starting_point {
+            config.starting_point = Some(starting_point.clone());
         }
 
         // Merge ACP config

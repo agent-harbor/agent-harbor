@@ -2988,6 +2988,7 @@ name = "ah-starting-point"
 version = "0.4.0"
 dependencies = [
  "agentfs-core",
+ "ah-config-types",
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",

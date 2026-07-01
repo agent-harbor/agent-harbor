@@ -96,6 +96,9 @@ pub struct BoundServer {
     /// runner shutdown without holding a reference to the full state.
     scheduled_tasks_shutdown_tx:
         std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    /// Handle for the tracked-ref branch-maintenance worker shutdown channel.
+    branch_maintenance_shutdown_tx:
+        std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
 }
 
 impl Server {
@@ -356,6 +359,7 @@ impl Server {
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
+        start_branch_maintenance_worker_from_state(&mut state);
         let state = state;
 
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
@@ -1298,6 +1302,18 @@ impl Server {
                 get(handlers::starting_points::list_starting_points),
             )
             .route(
+                "/starting-points/branch-maintenance/status",
+                get(handlers::starting_points::branch_maintenance_status),
+            )
+            .route(
+                "/starting-points/branch-maintenance/refresh",
+                post(handlers::starting_points::trigger_branch_maintenance_refresh),
+            )
+            .route(
+                "/starting-points/branch-maintenance/webhook",
+                post(handlers::starting_points::trigger_branch_maintenance_webhook),
+            )
+            .route(
                 "/starting-points/:id",
                 get(handlers::starting_points::get_starting_point),
             )
@@ -2007,12 +2023,15 @@ impl Server {
         .await;
 
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
+        let branch_maintenance_shutdown_tx =
+            self.pending_state.branch_maintenance_shutdown_tx.clone();
         Ok(BoundServer {
             listener,
             app: self.app,
             acp_gateway: self.acp_gateway,
             bot_supervisor,
             scheduled_tasks_shutdown_tx,
+            branch_maintenance_shutdown_tx,
         })
     }
 
@@ -2050,6 +2069,11 @@ impl Server {
     pub fn shutdown_scheduled_tasks_runner(&self) {
         shutdown_scheduled_tasks_runner_from_state(&self.pending_state);
     }
+
+    /// Signal the tracked-ref branch-maintenance worker to shut down.
+    pub fn shutdown_branch_maintenance_worker(&self) {
+        shutdown_branch_maintenance_worker_from_state(&self.pending_state);
+    }
 }
 
 /// Helper used by both [`Server::shutdown_scheduled_tasks_runner`]
@@ -2063,6 +2087,51 @@ fn shutdown_scheduled_tasks_runner_from_state(state: &AppState) {
         // for another reason — error path, etc.) in which case `send`
         // returns Err; that's a successful no-op for our purposes.
         let _ = tx.send(());
+    }
+}
+
+fn configured_branch_maintenance_refs(
+    state: &AppState,
+) -> Vec<ah_config_types::starting_point::TrackedRefConfig> {
+    state
+        .config
+        .starting_point
+        .as_ref()
+        .and_then(|starting_point| starting_point.tracked_refs.clone())
+        .unwrap_or_default()
+}
+
+fn start_branch_maintenance_worker_from_state(state: &mut AppState) -> bool {
+    let tracked_refs = configured_branch_maintenance_refs(state);
+    state.branch_maintenance_tracked_refs = std::sync::Arc::new(tracked_refs.clone());
+    if tracked_refs.is_empty() {
+        return false;
+    }
+
+    let Some(service) = state.branch_maintenance_service.as_ref() else {
+        warn!(
+            configured_refs = tracked_refs.len(),
+            "branch maintenance configured but no BranchMaintenanceService is available"
+        );
+        return false;
+    };
+
+    let worker = ah_starting_point::branch_maintenance::BranchMaintenanceWorker::new(
+        (**service).clone(),
+        tracked_refs,
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    *state.branch_maintenance_shutdown_tx.lock().unwrap() = Some(shutdown_tx);
+    tokio::spawn(async move {
+        worker.run_until_shutdown(shutdown_rx).await;
+    });
+    true
+}
+
+fn shutdown_branch_maintenance_worker_from_state(state: &AppState) {
+    let sender = state.branch_maintenance_shutdown_tx.lock().unwrap().take();
+    if let Some(tx) = sender {
+        let _ = tx.send(true);
     }
 }
 
@@ -2327,6 +2396,14 @@ impl BoundServer {
         }
     }
 
+    /// Signal the tracked-ref branch-maintenance worker to shut down.
+    pub fn shutdown_branch_maintenance_worker(&self) {
+        let sender = self.branch_maintenance_shutdown_tx.lock().unwrap().take();
+        if let Some(tx) = sender {
+            let _ = tx.send(true);
+        }
+    }
+
     /// Borrow the shared shutdown-channel handle.  Used by tests +
     /// integration callers that want to defer the actual `send` call
     /// to a tokio signal handler installed by the caller.
@@ -2334,6 +2411,13 @@ impl BoundServer {
         &self,
     ) -> std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> {
         self.scheduled_tasks_shutdown_tx.clone()
+    }
+
+    /// Borrow the shared branch-maintenance shutdown handle.
+    pub fn branch_maintenance_shutdown_handle(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>> {
+        self.branch_maintenance_shutdown_tx.clone()
     }
 
     /// Start serving requests.
@@ -2773,6 +2857,55 @@ mod tests {
         assert!(
             server_disabled.acp_bind_addr().is_none(),
             "gateway should remain disabled when flag is off"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_maintenance_worker_starts_when_tracked_refs_are_configured() {
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            starting_point: Some(ah_config_types::starting_point::StartingPointConfig {
+                tracked_refs: Some(vec![ah_config_types::starting_point::TrackedRefConfig {
+                    project: "agent-harbor".to_string(),
+                    repo_url: "memory://agent-harbor".to_string(),
+                    ref_name: "refs/heads/main".to_string(),
+                    execution_environments: vec![
+                        ah_config_types::starting_point::TrackedExecutionEnvironmentConfig {
+                            kind: "local-host".to_string(),
+                            name: "host".to_string(),
+                            os: "linux".to_string(),
+                            arch: "x86_64".to_string(),
+                            variant: None,
+                            artifact_kind: "filesystem-snapshot".to_string(),
+                        },
+                    ],
+                    refresh_cadence: Some("1h".to_string()),
+                    stale_after: None,
+                    retention: None,
+                }]),
+                ..ah_config_types::starting_point::StartingPointConfig::default()
+            }),
+            ..ServerConfig::default()
+        };
+
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+        let mut state = deps.into_state();
+        state.branch_maintenance_service = Some(crate::state::default_branch_maintenance_service());
+        let server = Server::with_state(config, state).await.expect("server");
+
+        assert!(
+            server.pending_state.branch_maintenance_shutdown_tx.lock().unwrap().is_some(),
+            "configured tracked refs should start a branch-maintenance worker"
+        );
+        assert_eq!(
+            server.pending_state.branch_maintenance_tracked_refs.len(),
+            1
+        );
+
+        server.shutdown_branch_maintenance_worker();
+        assert!(
+            server.pending_state.branch_maintenance_shutdown_tx.lock().unwrap().is_none(),
+            "shutdown should consume the branch-maintenance handle"
         );
     }
 

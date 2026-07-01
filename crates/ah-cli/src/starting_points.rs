@@ -25,6 +25,7 @@
 
 use std::path::Path;
 
+use ah_config_types::starting_point::TrackedRefConfig;
 use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointKind, StorageStats,
@@ -34,10 +35,17 @@ use ah_local_db::{
     CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
     StartingPointStore, TenantContext,
 };
-use ah_starting_point::StartingPointProvider;
+use ah_starting_point::{
+    StartingPointProvider,
+    branch_maintenance::{BranchMaintenanceRefresh, BranchMaintenanceStatus, RefreshTrigger},
+};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::rest_cli::{RestTargetArgs, print_json};
 
 /// Parse cost weights from a "time:space:predictability" string.
 ///
@@ -113,6 +121,8 @@ pub enum StartingPointsCommands {
     Capture(CaptureArgs),
     /// Show cache status and statistics
     Status(StatusArgs),
+    /// Inspect or trigger tracked-ref branch maintenance
+    BranchMaintenance(BranchMaintenanceArgs),
 }
 
 /// Arguments for `ah starting-points list`.
@@ -216,9 +226,70 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
+/// Arguments for `ah starting-points branch-maintenance`.
+#[derive(Debug, Clone, Args)]
+pub struct BranchMaintenanceArgs {
+    #[command(subcommand)]
+    pub command: BranchMaintenanceCommands,
+}
+
+/// Available branch-maintenance subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum BranchMaintenanceCommands {
+    /// Show configured tracked refs and in-process maintenance status
+    Status(BranchMaintenanceStatusArgs),
+    /// Trigger a refresh pass for configured tracked refs
+    Refresh(BranchMaintenanceRefreshArgs),
+}
+
+/// Arguments for `ah starting-points branch-maintenance status`.
+#[derive(Debug, Clone, Args)]
+pub struct BranchMaintenanceStatusArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah starting-points branch-maintenance refresh`.
+#[derive(Debug, Clone, Args)]
+pub struct BranchMaintenanceRefreshArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+
+    /// Treat the refresh as a webhook-triggered pass instead of manual.
+    #[arg(long)]
+    pub webhook: bool,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BranchMaintenanceStatusResponse {
+    configured_tracked_refs: Vec<TrackedRefConfig>,
+    statuses: Vec<BranchMaintenanceStatus>,
+    count: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct BranchMaintenanceRefreshResponse {
+    refreshes: Vec<BranchMaintenanceRefresh>,
+    count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct BranchMaintenanceTriggerRequest {
+    trigger: Option<RefreshTrigger>,
+}
+
 impl StartingPointsArgs {
     /// Dispatch to the appropriate subcommand.
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, config: &Config) -> Result<()> {
         match self.command {
             StartingPointsCommands::List(args) => args.run().await,
             StartingPointsCommands::Show(args) => args.run().await,
@@ -226,6 +297,7 @@ impl StartingPointsArgs {
             StartingPointsCommands::Delete(args) => args.run().await,
             StartingPointsCommands::Capture(args) => args.run().await,
             StartingPointsCommands::Status(args) => args.run().await,
+            StartingPointsCommands::BranchMaintenance(args) => args.run(config).await,
         }
     }
 }
@@ -615,6 +687,90 @@ impl StatusArgs {
         }
 
         Ok(())
+    }
+}
+
+impl BranchMaintenanceArgs {
+    pub async fn run(self, config: &Config) -> Result<()> {
+        match self.command {
+            BranchMaintenanceCommands::Status(args) => args.run(config).await,
+            BranchMaintenanceCommands::Refresh(args) => args.run(config).await,
+        }
+    }
+}
+
+impl BranchMaintenanceStatusArgs {
+    pub async fn run(self, config: &Config) -> Result<()> {
+        let target = self.rest.client_or_observe_local_daemon(config).await?;
+        let response: BranchMaintenanceStatusResponse =
+            target.get_json("/api/v1/starting-points/branch-maintenance/status").await?;
+
+        if self.json {
+            print_json(&response)?;
+        } else {
+            println!("Branch maintenance");
+            println!("  tracked refs: {}", response.configured_tracked_refs.len());
+            println!("  in-process statuses: {}", response.count);
+            println!("  server: {}", target.base_url());
+            for tracked_ref in response.configured_tracked_refs {
+                println!(
+                    "  - {} {} ({})",
+                    tracked_ref.project, tracked_ref.ref_name, tracked_ref.repo_url
+                );
+            }
+            for status in response.statuses {
+                let result = status.last_result.as_ref();
+                let outcome = result
+                    .map(|result| format!("{:?}", result.outcome))
+                    .unwrap_or_else(|| "Never refreshed".to_string());
+                println!("    status {} => {}", status.key, outcome);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl BranchMaintenanceRefreshArgs {
+    pub async fn run(self, config: &Config) -> Result<()> {
+        let target = self.rest.client_or_observe_local_daemon(config).await?;
+        let path = if self.webhook {
+            "/api/v1/starting-points/branch-maintenance/webhook"
+        } else {
+            "/api/v1/starting-points/branch-maintenance/refresh"
+        };
+        let request = BranchMaintenanceTriggerRequest {
+            trigger: (!self.webhook).then_some(RefreshTrigger::Manual),
+        };
+        let response: BranchMaintenanceRefreshResponse = target.post_json(path, &request).await?;
+
+        if self.json {
+            print_json(&response)?;
+        } else {
+            print_branch_maintenance_refresh_text(&response.refreshes);
+        }
+
+        Ok(())
+    }
+}
+
+fn print_branch_maintenance_refresh_text(refreshes: &[BranchMaintenanceRefresh]) {
+    println!("Branch maintenance refreshes: {}", refreshes.len());
+    for refresh in refreshes {
+        let result = refresh.status.last_result.as_ref();
+        let outcome = result
+            .map(|result| format!("{:?}", result.outcome))
+            .unwrap_or_else(|| "Unknown".to_string());
+        let message = result
+            .map(|result| result.message.as_str())
+            .unwrap_or("refresh did not report a result");
+        println!(
+            "  - {} => {} ({})",
+            refresh.key,
+            outcome,
+            refresh.resolved_source_commit.as_deref().unwrap_or("unresolved")
+        );
+        println!("    {message}");
     }
 }
 

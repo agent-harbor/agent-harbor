@@ -54,6 +54,7 @@ ah-agents = { workspace = true }
 # session/project/global metric records the Analytics screen renders.
 ah-analytics = { workspace = true }
 ah-command-trace-proto = { workspace = true }
+ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 # Delegated Agent Layer (Phase F.4) session lifecycle.  Used by the
 # F.4 sessions / audit-log REST handlers to drive the terminate path
@@ -261,7 +262,6 @@ ah-access-pointd = { workspace = true }
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
 ah-cli = { workspace = true }
-ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }

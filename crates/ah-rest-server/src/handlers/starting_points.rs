@@ -29,11 +29,15 @@ use crate::{
     config::DeploymentMode,
     error::{ServerError, ServerResult},
 };
+use ah_config_types::starting_point::TrackedRefConfig;
 use ah_domain_types::starting_point::{
     BuildConfig, StartingPointArtifact, StartingPointId, StartingPointKind,
 };
 use ah_local_db::TenantContext;
 use ah_starting_point::StartingPointProvider;
+use ah_starting_point::branch_maintenance::{
+    BranchMaintenanceRefresh, BranchMaintenanceService, BranchMaintenanceStatus, RefreshTrigger,
+};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -110,6 +114,30 @@ pub struct ListStartingPointsResponse {
     pub count: usize,
 }
 
+/// Response for `GET /api/v1/starting-points/branch-maintenance/status`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchMaintenanceStatusResponse {
+    pub configured_tracked_refs: Vec<TrackedRefConfig>,
+    pub statuses: Vec<BranchMaintenanceStatus>,
+    pub count: usize,
+}
+
+/// Request body for branch-maintenance refresh triggers.
+#[derive(Debug, Default, Deserialize)]
+pub struct BranchMaintenanceRefreshRequest {
+    #[serde(default, rename = "trackedRefs", alias = "tracked_refs")]
+    pub tracked_refs: Option<Vec<TrackedRefConfig>>,
+    pub trigger: Option<RefreshTrigger>,
+}
+
+/// Response for branch-maintenance refresh triggers.
+#[derive(Debug, Serialize)]
+pub struct BranchMaintenanceRefreshResponse {
+    pub refreshes: Vec<BranchMaintenanceRefresh>,
+    pub count: usize,
+}
+
 // ---------------------------------------------------------------------------
 // Conversions
 // ---------------------------------------------------------------------------
@@ -166,6 +194,55 @@ fn get_provider(state: &AppState) -> ServerResult<&Arc<dyn StartingPointProvider
             "starting-points: no StartingPointProvider configured".to_string(),
         )
     })
+}
+
+fn get_branch_maintenance_service(
+    state: &AppState,
+) -> ServerResult<&Arc<BranchMaintenanceService>> {
+    state.branch_maintenance_service.as_ref().ok_or_else(|| {
+        ServerError::NotImplemented(
+            "starting-points branch maintenance: no BranchMaintenanceService configured"
+                .to_string(),
+        )
+    })
+}
+
+fn configured_branch_maintenance_refs(state: &AppState) -> ServerResult<Vec<TrackedRefConfig>> {
+    let tracked_refs = state.branch_maintenance_tracked_refs.as_ref().clone();
+    if tracked_refs.is_empty() {
+        return Err(ServerError::BadRequest(
+            "starting-points branch maintenance has no configured tracked refs".to_string(),
+        ));
+    }
+    Ok(tracked_refs)
+}
+
+fn branch_maintenance_refs_for_request(
+    state: &AppState,
+    request: Option<&BranchMaintenanceRefreshRequest>,
+) -> ServerResult<Vec<TrackedRefConfig>> {
+    let configured = configured_branch_maintenance_refs(state)?;
+    let Some(requested) = request.and_then(|request| request.tracked_refs.as_ref()) else {
+        return Ok(configured);
+    };
+    if requested.is_empty() {
+        return Ok(configured);
+    }
+
+    let mut filtered = Vec::with_capacity(requested.len());
+    for requested_ref in requested {
+        let Some(configured_ref) = configured.iter().find(|candidate| *candidate == requested_ref)
+        else {
+            return Err(ServerError::BadRequest(format!(
+                "branch-maintenance refresh target {} {} ({}) is not configured on this server",
+                requested_ref.project, requested_ref.ref_name, requested_ref.repo_url
+            )));
+        };
+        if !filtered.contains(configured_ref) {
+            filtered.push(configured_ref.clone());
+        }
+    }
+    Ok(filtered)
 }
 
 fn allow_unregistered_starting_points(state: &AppState) -> bool {
@@ -471,9 +548,83 @@ pub async fn delete_starting_point(
     Ok(Json(serde_json::json!({ "deleted": id })))
 }
 
+/// List in-flight and last-result status for tracked-ref branch maintenance.
+///
+/// `GET /api/v1/starting-points/branch-maintenance/status`
+pub async fn branch_maintenance_status(
+    State(state): State<AppState>,
+) -> ServerResult<Json<BranchMaintenanceStatusResponse>> {
+    let service = get_branch_maintenance_service(&state)?;
+    let configured_tracked_refs = configured_branch_maintenance_refs(&state)?;
+    let statuses = service.all_statuses().await;
+    Ok(Json(BranchMaintenanceStatusResponse {
+        configured_tracked_refs,
+        count: statuses.len(),
+        statuses,
+    }))
+}
+
+/// Trigger a manual or explicit branch-maintenance refresh.
+///
+/// `POST /api/v1/starting-points/branch-maintenance/refresh`
+pub async fn trigger_branch_maintenance_refresh(
+    State(state): State<AppState>,
+    request: Option<Json<BranchMaintenanceRefreshRequest>>,
+) -> ServerResult<Json<BranchMaintenanceRefreshResponse>> {
+    let service = get_branch_maintenance_service(&state)?;
+    let request = request.map(|Json(request)| request);
+    let tracked_refs = branch_maintenance_refs_for_request(&state, request.as_ref())?;
+    let trigger = request
+        .as_ref()
+        .and_then(|request| request.trigger)
+        .unwrap_or(RefreshTrigger::Manual);
+    let refreshes = service.refresh_tracked_refs(&tracked_refs, trigger).await;
+    Ok(Json(BranchMaintenanceRefreshResponse {
+        count: refreshes.len(),
+        refreshes,
+    }))
+}
+
+/// Trigger branch maintenance from a repository webhook.
+///
+/// `POST /api/v1/starting-points/branch-maintenance/webhook`
+pub async fn trigger_branch_maintenance_webhook(
+    State(state): State<AppState>,
+    request: Option<Json<BranchMaintenanceRefreshRequest>>,
+) -> ServerResult<Json<BranchMaintenanceRefreshResponse>> {
+    let service = get_branch_maintenance_service(&state)?;
+    let request = request.map(|Json(request)| request);
+    let tracked_refs = branch_maintenance_refs_for_request(&state, request.as_ref())?;
+    let refreshes = service.refresh_tracked_refs(&tracked_refs, RefreshTrigger::Webhook).await;
+    Ok(Json(BranchMaintenanceRefreshResponse {
+        count: refreshes.len(),
+        refreshes,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_recognised_remote_repo_url;
+    use super::{
+        BranchMaintenanceRefreshRequest, branch_maintenance_status, is_recognised_remote_repo_url,
+        trigger_branch_maintenance_refresh,
+    };
+    use crate::{
+        config::ServerConfig, error::ServerError, mock_dependencies::MockServerDependencies,
+        state::default_branch_maintenance_service,
+    };
+    use ah_config_types::starting_point::{
+        StartingPointConfig, TrackedExecutionEnvironmentConfig, TrackedRefConfig,
+    };
+    use ah_starting_point::branch_maintenance::{
+        BranchMaintenanceError, BranchMaintenanceKey, BranchMaintenanceService, BranchRefResolver,
+        Layer4ArtifactBuilder, Layer4ArtifactCatalog, Layer4ArtifactSummary, Layer4BuildRequest,
+        RefreshTrigger,
+    };
+    use async_trait::async_trait;
+    use axum::{Json, extract::State};
+    use chrono::{DateTime, Utc};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Mutex;
 
     #[test]
     fn remote_repo_url_accepts_well_known_schemes() {
@@ -522,5 +673,201 @@ mod tests {
         assert!(!is_recognised_remote_repo_url("/etc:passwd"));
         // SCP form requires both `@` and a hostname before the colon.
         assert!(!is_recognised_remote_repo_url("host:path"));
+    }
+
+    #[tokio::test]
+    async fn branch_maintenance_refresh_uses_configured_refs_when_body_omits_filter() {
+        let configured = tracked_ref("configured", "memory://configured", "refs/heads/main");
+        let supplied = tracked_ref("supplied", "memory://supplied", "refs/heads/main");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let state = branch_maintenance_state(
+            vec![configured.clone()],
+            Arc::new(test_branch_maintenance_service(Arc::clone(&captured))),
+        )
+        .await;
+
+        let Json(response) = trigger_branch_maintenance_refresh(
+            State(state),
+            Some(Json(BranchMaintenanceRefreshRequest {
+                tracked_refs: None,
+                trigger: Some(RefreshTrigger::Manual),
+            })),
+        )
+        .await
+        .expect("refresh should use configured refs");
+
+        assert_eq!(response.count, 1);
+        assert_eq!(response.refreshes[0].key.project, configured.project);
+        let requests = captured.lock().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].key.project, configured.project);
+        assert_ne!(requests[0].key.project, supplied.project);
+    }
+
+    #[tokio::test]
+    async fn branch_maintenance_refresh_rejects_unconfigured_request_ref() {
+        let configured = tracked_ref("configured", "memory://configured", "refs/heads/main");
+        let supplied = tracked_ref("supplied", "memory://supplied", "refs/heads/main");
+        let state = branch_maintenance_state(
+            vec![configured],
+            Arc::new(test_branch_maintenance_service(Arc::new(Mutex::new(
+                Vec::new(),
+            )))),
+        )
+        .await;
+
+        let err = trigger_branch_maintenance_refresh(
+            State(state),
+            Some(Json(BranchMaintenanceRefreshRequest {
+                tracked_refs: Some(vec![supplied]),
+                trigger: Some(RefreshTrigger::Manual),
+            })),
+        )
+        .await
+        .expect_err("unconfigured caller-supplied refs must be rejected");
+
+        match err {
+            ServerError::BadRequest(message) => {
+                assert!(message.contains("is not configured on this server"));
+            }
+            other => panic!("expected bad request, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_maintenance_status_returns_configured_refs() {
+        let configured = tracked_ref("configured", "memory://configured", "refs/heads/main");
+        let state = branch_maintenance_state(
+            vec![configured.clone()],
+            default_branch_maintenance_service(),
+        )
+        .await;
+
+        let Json(response) = branch_maintenance_status(State(state))
+            .await
+            .expect("status should succeed with configured refs");
+
+        assert_eq!(response.configured_tracked_refs, vec![configured]);
+        assert_eq!(response.count, 0);
+        assert!(response.statuses.is_empty());
+    }
+
+    #[tokio::test]
+    async fn branch_maintenance_refresh_rejects_empty_server_configuration() {
+        let state =
+            branch_maintenance_state(Vec::new(), default_branch_maintenance_service()).await;
+
+        let err = trigger_branch_maintenance_refresh(State(state), None)
+            .await
+            .expect_err("empty server config should fail clearly");
+
+        match err {
+            ServerError::BadRequest(message) => {
+                assert!(message.contains("no configured tracked refs"));
+            }
+            other => panic!("expected bad request, got {other:?}"),
+        }
+    }
+
+    async fn branch_maintenance_state(
+        tracked_refs: Vec<TrackedRefConfig>,
+        service: Arc<BranchMaintenanceService>,
+    ) -> crate::state::AppState {
+        let config = ServerConfig {
+            starting_point: Some(StartingPointConfig {
+                tracked_refs: Some(tracked_refs.clone()),
+                ..StartingPointConfig::default()
+            }),
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.branch_maintenance_service = Some(service);
+        state.branch_maintenance_tracked_refs = Arc::new(tracked_refs);
+        state
+    }
+
+    fn tracked_ref(project: &str, repo_url: &str, ref_name: &str) -> TrackedRefConfig {
+        TrackedRefConfig {
+            project: project.to_string(),
+            repo_url: repo_url.to_string(),
+            ref_name: ref_name.to_string(),
+            execution_environments: vec![TrackedExecutionEnvironmentConfig {
+                kind: "local-host".to_string(),
+                name: "host".to_string(),
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+                artifact_kind: "filesystem-snapshot".to_string(),
+            }],
+            refresh_cadence: None,
+            stale_after: None,
+            retention: None,
+        }
+    }
+
+    fn test_branch_maintenance_service(
+        captured: Arc<Mutex<Vec<Layer4BuildRequest>>>,
+    ) -> BranchMaintenanceService {
+        BranchMaintenanceService::new(
+            Arc::new(StaticResolver),
+            Arc::new(EmptyCatalog),
+            Arc::new(CapturingBuilder { captured }),
+        )
+    }
+
+    struct StaticResolver;
+
+    #[async_trait]
+    impl BranchRefResolver for StaticResolver {
+        async fn fetch_and_resolve(
+            &self,
+            _repo_url: &str,
+            _ref_name: &str,
+        ) -> Result<String, BranchMaintenanceError> {
+            Ok("commit-1".to_string())
+        }
+    }
+
+    struct EmptyCatalog;
+
+    #[async_trait]
+    impl Layer4ArtifactCatalog for EmptyCatalog {
+        async fn find_valid_artifact(
+            &self,
+            _key: &BranchMaintenanceKey,
+            _resolved_source_commit: &str,
+            _stale_after: Duration,
+            _now: DateTime<Utc>,
+        ) -> Result<Option<Layer4ArtifactSummary>, BranchMaintenanceError> {
+            Ok(None)
+        }
+
+        async fn latest_valid_artifact(
+            &self,
+            _key: &BranchMaintenanceKey,
+        ) -> Result<Option<Layer4ArtifactSummary>, BranchMaintenanceError> {
+            Ok(None)
+        }
+    }
+
+    struct CapturingBuilder {
+        captured: Arc<Mutex<Vec<Layer4BuildRequest>>>,
+    }
+
+    #[async_trait]
+    impl Layer4ArtifactBuilder for CapturingBuilder {
+        async fn build_layer4_artifact(
+            &self,
+            request: Layer4BuildRequest,
+        ) -> Result<Layer4ArtifactSummary, BranchMaintenanceError> {
+            self.captured.lock().await.push(request.clone());
+            Ok(Layer4ArtifactSummary {
+                artifact_identity: format!("artifact:{}", request.key.project),
+                resolved_source_commit: request.resolved_source_commit,
+                source_ref: Some(request.key.ref_name),
+                created_at: Utc::now(),
+            })
+        }
     }
 }

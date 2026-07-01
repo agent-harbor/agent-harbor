@@ -14,10 +14,17 @@ use crate::{
     sdk_auth::SdkTokenIssuer,
     tray_metrics::TokenRateAggregator,
 };
+use ah_config_types::starting_point::TrackedRefConfig;
 use ah_domain_types::AgentCatalog;
 use ah_local_db::{DEFAULT_TENANT_ID, Database, TenantContext};
 use ah_rest_api_contract::{ContextFile, EditorWindowFocusEvent, EditorWindowInfo};
-use ah_starting_point::StartingPointProvider;
+use ah_starting_point::{
+    StartingPointProvider,
+    branch_maintenance::{
+        BranchMaintenanceService, EmptyLayer4ArtifactCatalog, GitBranchRefResolver,
+        UnsupportedLayer4ArtifactBuilder,
+    },
+};
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
@@ -2195,6 +2202,28 @@ pub struct AppState {
     /// Tenant ownership for IDs stored by the global starting point provider.
     pub starting_point_ownership: Arc<StartingPointOwnershipRegistry>,
 
+    /// Optional branch-maintenance service for tracked Layer-4 starting-point refs.
+    ///
+    /// When `None`, branch-maintenance status and trigger endpoints return
+    /// 501 Not Implemented with an explicit unconfigured-service message.
+    pub branch_maintenance_service: Option<Arc<BranchMaintenanceService>>,
+
+    /// Tracked refs configured for daemon/server branch maintenance.
+    ///
+    /// These refs come from `ServerConfig::starting_point.tracked_refs` at
+    /// startup and are the authoritative input for scheduled refreshes and REST
+    /// refresh/webhook triggers. Request bodies may only narrow this configured
+    /// set; they cannot introduce ad-hoc maintenance targets.
+    pub branch_maintenance_tracked_refs: Arc<Vec<TrackedRefConfig>>,
+
+    /// Shutdown channel for the background branch-maintenance worker.
+    ///
+    /// The sender is stored separately from the spawned task so the same
+    /// idempotent shutdown path used by other server background runners can
+    /// signal the worker without needing mutable access to AppState.
+    pub branch_maintenance_shutdown_tx:
+        std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+
     /// Dynamic host registry for executor fleet management.
     ///
     /// This registry is shared across all REST handlers and can be updated at
@@ -2940,6 +2969,20 @@ pub struct AppState {
     /// task-launch path registers a per-session registry when a task is created
     /// with an armed `[sudo]` config. Cloned cheaply (`Arc` inside).
     pub sudo_approvals: crate::sudo_approvals::SudoApprovalBridge,
+}
+
+/// Default branch-maintenance service used by production server wiring.
+///
+/// Concrete Layer-4 builders are provided by later substrate-specific image
+/// adapters. Until then, refreshes still fetch and resolve refs, coalesce per
+/// key, update observable status, and fail with an explicit unsupported-builder
+/// error instead of silently doing nothing.
+pub fn default_branch_maintenance_service() -> Arc<BranchMaintenanceService> {
+    Arc::new(BranchMaintenanceService::new(
+        Arc::new(GitBranchRefResolver),
+        Arc::new(EmptyLayer4ArtifactCatalog),
+        Arc::new(UnsupportedLayer4ArtifactBuilder),
+    ))
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

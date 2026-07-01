@@ -101,21 +101,25 @@ fn ensure_git_success(output: std::process::Output, operation: &str) -> Result<S
     }
 }
 
-fn workspace_head_matches_commit(cwd: &std::path::Path, commit: &str) -> Result<bool> {
-    let output = run_git_command(cwd, &["rev-parse", "HEAD"], "rev-parse HEAD")?;
-    let head = ensure_git_success(output, "rev-parse HEAD")?;
-    Ok(head.trim() == commit)
-}
-
 fn resolve_workspace_commit(cwd: &std::path::Path, commit: &str) -> Result<String> {
-    let commitish = format!("{commit}^{{commit}}");
+    let commit_object = format!("{commit}^{{commit}}");
     let output = run_git_command(
         cwd,
-        &["rev-parse", "--verify", "--end-of-options", &commitish],
-        "rev-parse --verify commit",
+        &["rev-parse", "--verify", "--end-of-options", &commit_object],
+        "rev-parse commit",
     )?;
-    let resolved = ensure_git_success(output, "rev-parse --verify commit")?;
-    Ok(resolved.trim().to_owned())
+    let resolved = ensure_git_success(output, "rev-parse commit")?;
+    let resolved = resolved.trim();
+    if resolved.is_empty() || !resolved.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("git rev-parse commit returned an invalid object id: {resolved:?}");
+    }
+    Ok(resolved.to_owned())
+}
+
+fn workspace_head_matches_commit(cwd: &std::path::Path, resolved_commit: &str) -> Result<bool> {
+    let output = run_git_command(cwd, &["rev-parse", "HEAD"], "rev-parse HEAD")?;
+    let head = ensure_git_success(output, "rev-parse HEAD")?;
+    Ok(head.trim() == resolved_commit)
 }
 
 fn checkout_workspace_commit(cwd: &std::path::Path, commit: &str) -> Result<()> {
@@ -787,6 +791,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::io::Write;
 
     use ah_domain_types::fs_snapshots::SnapshotProviderKind;
 
@@ -842,15 +847,12 @@ for arg in "$@"; do
 done
 printf '\n' >> "$AH_FAKE_GIT_ARGV_LOG"
 if [ "$1" = "rev-parse" ]; then
-  if [ "$2" = "HEAD" ]; then
-    printf 'current-head\n'
-  else
-    printf 'resolved-commit\n'
-  fi
-  exit 0
+  printf 'not a revision\n' >&2
+  exit 1
 fi
 if [ "$1" = "checkout" ]; then
-  exit 0
+  printf 'checkout must not run for an invalid attacker-controlled revision\n' >&2
+  exit 2
 fi
 exit 1
 "#,
@@ -867,8 +869,12 @@ exit 1
         let _path_guard = EnvVarGuard::set_os("PATH", path);
         let _log_guard = EnvVarGuard::set_path("AH_FAKE_GIT_ARGV_LOG", &log_path);
 
-        checkout_workspace_commit(temp.path(), "--orphan=pwn")
-            .expect("fake checkout should succeed");
+        let error = checkout_workspace_commit(temp.path(), "--orphan=pwn")
+            .expect_err("attacker-controlled option-like revision should be rejected");
+        assert!(
+            error.to_string().contains("rev-parse commit failed"),
+            "unexpected checkout error: {error:#}"
+        );
 
         let log = std::fs::read_to_string(&log_path).expect("read fake git argv log");
         assert!(
@@ -878,9 +884,91 @@ exit 1
             "rev-parse must terminate options before attacker-controlled commit names; log:\n{log}"
         );
         assert!(
-            log.lines()
-                .any(|line| line == "4\tcheckout\t--detach\t--force\tresolved-commit"),
-            "checkout must use the resolved object ID, not attacker-controlled commit names; log:\n{log}"
+            !log.lines().any(|line| line.contains("\tcheckout\t")),
+            "checkout must not receive attacker-controlled commit names; log:\n{log}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(host_fs_git_path)]
+    fn checkout_workspace_commit_detaches_at_real_commit_oid() {
+        fn run_git(repo: &std::path::Path, args: &[&str], log_path: &std::path::Path) -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .expect("git command should execute");
+
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+                .expect("open git test log");
+            writeln!(log, "$ git {}", args.join(" ")).expect("write git test log");
+            writeln!(log, "status: {}", output.status).expect("write git test log");
+            writeln!(log, "stdout:\n{}", String::from_utf8_lossy(&output.stdout))
+                .expect("write git test log");
+            writeln!(log, "stderr:\n{}", String::from_utf8_lossy(&output.stderr))
+                .expect("write git test log");
+
+            if !output.status.success() {
+                let size =
+                    std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or_default();
+                panic!(
+                    "git {} failed; log: {} ({} bytes)",
+                    args.join(" "),
+                    log_path.display(),
+                    size
+                );
+            }
+
+            String::from_utf8(output.stdout).expect("git stdout should be utf-8")
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_dir = tempfile::tempdir().expect("git test log dir");
+        let repo = temp.path();
+        let log_path = log_dir.path().join("checkout-real-commit-git.log");
+
+        run_git(repo, &["init"], &log_path);
+        run_git(repo, &["config", "user.email", "test@test.com"], &log_path);
+        run_git(repo, &["config", "user.name", "Test"], &log_path);
+        run_git(repo, &["config", "commit.gpgSign", "false"], &log_path);
+
+        std::fs::write(repo.join("src.txt"), "commit a\n").expect("write commit A file");
+        run_git(repo, &["add", "."], &log_path);
+        run_git(repo, &["commit", "-m", "commit A"], &log_path);
+        let commit_a = run_git(repo, &["rev-parse", "HEAD"], &log_path).trim().to_owned();
+
+        std::fs::write(repo.join("src.txt"), "commit b\n").expect("write commit B file");
+        run_git(repo, &["commit", "-am", "commit B"], &log_path);
+        let commit_b = run_git(repo, &["rev-parse", "HEAD"], &log_path).trim().to_owned();
+
+        checkout_workspace_commit(repo, &commit_a).expect("checkout commit A");
+        assert_eq!(
+            run_git(repo, &["rev-parse", "HEAD"], &log_path).trim(),
+            commit_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src.txt")).expect("read commit A file"),
+            "commit a\n"
+        );
+
+        checkout_workspace_commit(repo, &commit_b).expect("checkout commit B");
+        assert_eq!(
+            run_git(repo, &["rev-parse", "HEAD"], &log_path).trim(),
+            commit_b
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src.txt")).expect("read commit B file"),
+            "commit b\n"
+        );
+        assert_eq!(
+            run_git(repo, &["branch", "--show-current"], &log_path).trim(),
+            "",
+            "checkout should leave the workspace detached"
         );
     }
 

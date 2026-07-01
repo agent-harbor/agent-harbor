@@ -85,6 +85,9 @@ async fn spawn_export_server(
         starting_point_ownership: Arc::new(
             ah_rest_server::state::StartingPointOwnershipRegistry::new(),
         ),
+        branch_maintenance_service: None,
+        branch_maintenance_tracked_refs: Arc::new(Vec::new()),
+        branch_maintenance_shutdown_tx: Arc::new(std::sync::Mutex::new(None)),
         host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
         enrollment_service: None,
         sandbox_host_capacity: Arc::new(
