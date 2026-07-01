@@ -83,21 +83,37 @@
       description: `ah webui` from target/aarch64-apple-darwin/release/ah starts, serves the real CSR shell, and the assert passes.
       status: pending
 
-** M3: Exclude the unix-only `ah-sudo-broker` from the Windows build
+** M3: Make `ah-sudo-broker` compile on Windows (cfg-gate now; finish Windows support later)
    :PROPERTIES:
    :status: planned
    :depends_on: M1
    :external_prereqs:
    :END:
 
+   NOTE: =ah-sudo-broker= is NOT a unix-only crate to be dropped — it is the
+   cross-platform *policy engine* for the configurable sudo broker, and
+   [[file:Sandboxing/Sudo-Broker.md][Sudo-Broker]] already specifies Windows
+   support: intercept the native "Sudo for Windows" (Win11 24H2), =runas=, and
+   =ShellExecute("runas")= front-ends and route them through the broker's own
+   policy engine + a per-session elevated helper (named-pipe transport, ConPTY
+   relay, Detours API hooks). Research confirms the design is current: native
+   Windows =sudo= is GA in 24H2, off by default, UAC-only, and has NO policy
+   layer (no sudoers), so it cannot replace this broker — and Microsoft's own
+   docs flag its in-session modes as an escalation-of-privilege vector, which is
+   why the spec intercepts/replaces rather than delegates. The build failure is
+   simply that the Windows implementation is unfinished and the unix-only code
+   is not cfg-gated, so unix APIs leak into the MSVC compile (63 errors:
+   =getpwnam=, =Permissions::from_mode=, =ExitStatus::signal=, =from_raw_fd=).
+
 *** Deliverables
-    - [ ] =ah-sudo-broker= is a unix sudo-broker (uses =getpwnam=, =Permissions::from_mode=, =ExitStatus::signal=, =from_raw_fd=) and does not compile for =x86_64-pc-windows-msvc= (63 errors). cfg-gate the crate out of the Windows dependency graph — make its dependents pull it only under =[target.'cfg(unix)'.dependencies]= (or feature-gate the sudo-broker path), so the Windows =ah.exe= does not compile it. Decide/confirm the intended Windows behavior of the sudo-broker feature.
-    - [ ] Tighten the M1 macOS cfg: the =getentropy= branch uses =#[cfg(not(target_os = "linux"))]=, which also matches Windows (2 of the 63 errors); narrow to =#[cfg(all(unix, not(target_os = "linux")))]= so it is never attempted on Windows.
-    - [ ] Windows =ah.exe= compiles for the MSVC target and the "Verify Windows ah.exe serves the embedded WebUI" step runs (then, like macOS, confirm it serves — pending M2-class runtime issues surfacing)
+    - [ ] Immediate (release unblock): cfg-gate the unix-only code (=getpwnam=, =PermissionsExt::from_mode=, =ExitStatusExt::signal=, =from_raw_fd=, and the =libc::getentropy= branch) behind =#[cfg(unix)]= so =ah-sudo-broker= COMPILES for =x86_64-pc-windows-msvc=; the not-yet-implemented Windows transport/elevated-helper paths may =unimplemented!()=/stub until the crate's Windows milestone lands. Do NOT drop the crate from the Windows binary — the Windows sudo-broker is a planned feature.
+    - [ ] Tighten the M1 macOS cfg: the =getentropy= branch uses =#[cfg(not(target_os = "linux"))]= (also matches Windows — 2 of the 63 errors); narrow to =#[cfg(all(unix, not(target_os = "linux")))]= and add a Windows =RtlGenRandom=/=BCryptGenRandom= (or a portable =getrandom=-crate) path so randomness works on all targets.
+    - [ ] Windows =ah.exe= compiles for the MSVC target and the "Verify Windows ah.exe serves the embedded WebUI" step runs (serve confirmation may surface an M2-class runtime issue separately).
+    - [ ] Follow-up (tracked in [[file:Sandboxing/Sudo-Broker.md][Sudo-Broker]], not a 0.5.0 blocker): implement the full Windows sudo-broker — intercept native =sudo= (24H2)/=runas=/=ShellExecute("runas")=, elevated helper via =ShellExecute(.., "runas", ..)=, named-pipe transport, ConPTY relay, Detours hooks.
 
 *** Verification
     - test_name: release-dry-run :: Build Windows Electron installers (NSIS + MSI)
-      description: The Windows CLI + installer build compiles (no ah-sudo-broker errors) and produces the NSIS/MSI artifacts.
+      description: The Windows CLI + installer build compiles (ah-sudo-broker compiles under cfg-gating) and produces the NSIS/MSI artifacts.
       status: pending
 
 ** M4: All-green multi-platform release dry-run (acceptance gate)

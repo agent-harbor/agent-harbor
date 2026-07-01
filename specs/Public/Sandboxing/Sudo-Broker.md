@@ -330,6 +330,21 @@ session:
    process attached to the agent's console.
 3. Disarm terminates the helper, dropping the elevated token.
 
+> **Native "Sudo for Windows" (Win11 24H2) — why the broker intercepts rather
+> than delegates.** As of Windows 11 24H2 Microsoft ships a native, open-source
+> `sudo` ([microsoft/sudo](https://github.com/microsoft/sudo)), off by default,
+> enabled via *Settings → System → Advanced* or `sudo config --enable <mode>`.
+> It elevates **only via UAC** and has **no policy/authorization layer** (no
+> `sudoers`, no per-command rules) — so it cannot replace this broker's policy
+> engine; it is just one more elevation *front-end* the broker must intercept.
+> Its in-session `normal`/`disableInput` modes are, by Microsoft's own
+> documentation, "a potential escalation-of-privilege vector" (an unelevated
+> process can drive the elevated one over the sudo.exe↔sudo.exe channel), which
+> is exactly why the broker **replaces** the real `sudo.exe`/`runas` with its
+> own vetted elevated helper rather than shelling out to them. Native `sudo`
+> does not yet support `runas`-style run-as-another-user. For richer
+> third-party behavior see [gsudo](https://github.com/gerardog/gsudo).
+
 If launched from a non-interactive service context (no window station), the
 helper is started with `CreateProcessAsUser` into the interactive session per
 the documented session-0 break-in pattern.
