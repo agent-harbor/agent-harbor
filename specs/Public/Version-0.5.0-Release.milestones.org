@@ -1,0 +1,118 @@
+#+TITLE: Version 0.5.0 Release Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M2 (macOS `ah webui` SIGABRT) and M3 (exclude unix-only ah-sudo-broker from the Windows build) are the two outstanding blockers for an all-green release; M0/M1 are done and confirmed in real CI.
+  :last_updated: 2026-07-01
+  :current_milestone: M2
+  :executive_summary: Tracks what remains before a fully-green 0.5.0 release. The WebUI is now built + embedded + serve-verified across every packaging channel (M0), and three pre-existing compile blockers were cleared so the release workflow builds again (M1). Linux packages, Docker, and all Linux WebUI-serve/verify jobs are GREEN in the release dry-run. Two pre-existing, platform-specific issues remain: a macOS runtime crash in `ah webui` (M2) and the unix-only `ah-sudo-broker` crate being compiled for Windows (M3). M4 is the acceptance gate: an all-green multi-platform release dry-run.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Ship 0.5.0 with the WebUI correctly bundled and served across every publishing channel, and with the multi-platform release workflow (Linux packages, Docker, macOS app/DMG, Windows installers) green end-to-end on a dry-run before a tagged release.
+  :related_specs: [[file:Packaging.md][Packaging]], [[file:../../platform/specs/Platform-Deployment-Topology.md][Platform Deployment Topology]], [[file:Windows.Release.status.md][Windows Release Status]], [[file:First.Release.status.md][First Release Status]], [[file:Release-Workflow-Improvements.plan.org][Release Workflow Improvements]], [[file:Installed-Version-Activation.milestones.org][Installed Version Activation Milestones]]
+  :END:
+
+  This file was created to move the 0.5.0 release blockers out of ad-hoc tracking and
+  into a checked-in, machine-parseable plan. The evidence for the completed milestones is
+  the release workflow dry-run (=release.yml=, =workflow_dispatch= with =dry_run=true=): as
+  of run on OSS =d44f559e1=, the Linux package, Docker, Electron-Linux, and all Linux
+  verify jobs (including the WebUI-serve asserts) are green; only the macOS and Windows jobs
+  are red, for the reasons captured in M2 and M3.
+
+* Milestones
+
+** M0: Hermetic WebUI packaging + serve-verification across all channels
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [X] Hermetic in-Nix WebUI CSR build (=nix/webui-csr.nix=): offline yarn-berry deps FOD + offline =build-csr.sh=, overlaid into =rustWorkspaceSource= so =nix build .#ah= / =.#ah-rest-server= embed the WebUI with no out-of-band step (chosen at eval time: git-tracked fast path else hermetic build)
+    - [X] =crates/ah-rest-server/build.rs= re-embeds on CSR change (=rerun-if-changed=)
+    - [X] Release wiring: =just build-webui-csr-embed= runs before every package build in the =build-linux= job; =release-docker-image= one-shot for Docker; removed the dead =AH_WEBUI_DIST= / =WEBUI_EMBED_DIR= no-op vars
+    - [X] Post-build/post-install proof that the WebUI is SERVED (not the "WebUI not available" fallback): =scripts/assert-ah-webui-embedded.sh= (+ =.ps1= for Windows); the distro install verifiers (=verify-{deb,rpm,alpine,arch}-install.sh=) fetch =/= and fail on the fallback page; CI asserts the Linux portable / macOS / Windows binaries serve the WebUI
+    - [X] Packaging contract documented in [[file:Packaging.md][Packaging]] (WebUI embedding + verification section)
+
+*** Verification
+    - test_name: build-linux :: Verify portable ah serves the embedded WebUI
+      description: In the release dry-run, the portable musl `ah` serves the real CSR shell (not the fallback). GREEN.
+      status: passing
+    - test_name: verify-linux-packages (containers)
+      description: deb/rpm/AppImage install verifiers pass with the strict WebUI check. GREEN.
+      status: passing
+    - test_name: assert-ah-webui-embedded.sh (local, all channels)
+      description: `.#ah`, `.#ah-rest-server`, `.#ah-portable`, docker image, and the .deb payload each serve the embedded WebUI locally.
+      status: passing
+
+** M1: Unblock the release build — clear pre-existing compile errors
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [X] Bump the stale =inputs.platform= flake pin so =ah-rest-server= (and the infra production build) compile from the flake (was missing =hosted_boot=/=front_door=)
+    - [X] =browser-credentials-migration=: enable the =cbc= =alloc= feature so =decrypt_padded_vec_mut= exists (E0599); it is in the common dep tree, so it had failed every package build
+    - [X] =ah-sudo-broker= (macOS): =libc::getrandom= (Linux-only) → =libc::getentropy= on Darwin, cfg-gated; unblocks the macOS CLI compile
+    - [X] =ah-agents= (Windows): unix-only =tokio::net::UnixStream::connect= → cross-platform =ah_ipc::connect=; unblocks the Windows CLI compile past this crate
+
+*** Verification
+    - test_name: release-dry-run :: Build Linux packages + Docker
+      description: With the fixes, the Linux package and Docker jobs build fully green in the release dry-run on d44f559e1.
+      status: passing
+
+** M2: Fix the macOS `ah webui` runtime crash (SIGABRT)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0, M1
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [ ] Diagnose the =Abort trap: 6= (SIGABRT) that =ah webui= raises immediately on the macOS runner (the whole macOS build + Electron app compile; the crash is at =ah webui= startup, caught by the "Verify macOS ah serves the embedded WebUI" step — the first CI step to ever exercise `ah webui` on macOS). Likely a panic-on-abort in daemon spawn / a macOS-specific path or a libSystem call; NOT a WebUI-embed issue.
+    - [ ] Fix the crash so =ah webui= starts and serves on macOS (aarch64-apple-darwin), then confirm the served page is the real embedded CSR shell
+    - [ ] Requires a macOS environment to reproduce/verify (cannot repro on Linux)
+
+*** Verification
+    - test_name: release-dry-run :: Verify macOS ah serves the embedded WebUI
+      description: `ah webui` from target/aarch64-apple-darwin/release/ah starts, serves the real CSR shell, and the assert passes.
+      status: pending
+
+** M3: Exclude the unix-only `ah-sudo-broker` from the Windows build
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [ ] =ah-sudo-broker= is a unix sudo-broker (uses =getpwnam=, =Permissions::from_mode=, =ExitStatus::signal=, =from_raw_fd=) and does not compile for =x86_64-pc-windows-msvc= (63 errors). cfg-gate the crate out of the Windows dependency graph — make its dependents pull it only under =[target.'cfg(unix)'.dependencies]= (or feature-gate the sudo-broker path), so the Windows =ah.exe= does not compile it. Decide/confirm the intended Windows behavior of the sudo-broker feature.
+    - [ ] Tighten the M1 macOS cfg: the =getentropy= branch uses =#[cfg(not(target_os = "linux"))]=, which also matches Windows (2 of the 63 errors); narrow to =#[cfg(all(unix, not(target_os = "linux")))]= so it is never attempted on Windows.
+    - [ ] Windows =ah.exe= compiles for the MSVC target and the "Verify Windows ah.exe serves the embedded WebUI" step runs (then, like macOS, confirm it serves — pending M2-class runtime issues surfacing)
+
+*** Verification
+    - test_name: release-dry-run :: Build Windows Electron installers (NSIS + MSI)
+      description: The Windows CLI + installer build compiles (no ah-sudo-broker errors) and produces the NSIS/MSI artifacts.
+      status: pending
+
+** M4: All-green multi-platform release dry-run (acceptance gate)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [ ] A =release.yml= =dry_run= on =dev= completes with every non-skipped job green: Linux packages, Docker, macOS app/DMG, Windows installers, plus the Verify jobs (incl. the macOS/Windows WebUI-serve asserts)
+    - [ ] Homebrew tap staging + package-repo jobs exercised (or explicitly deferred with rationale)
+    - [ ] Only after an all-green dry-run: cut the =v0.5.0= tag to run the real (publishing) release
+
+*** Verification
+    - test_name: release.yml (dry_run) — all jobs green
+      description: A tagged-equivalent dry-run of the release workflow passes on every platform.
+      status: pending
