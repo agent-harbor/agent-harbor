@@ -570,7 +570,11 @@ impl TerminalCommandExecutor {
                             socket = %socket_path.display(),
                             "Routing ACP terminal command to remote command-exec service"
                         );
-                        match tokio::net::UnixStream::connect(socket_path).await {
+                        // Use the cross-platform IPC connector (Unix socket on
+                        // unix, named pipe on Windows) so this compiles and runs
+                        // on every target rather than referencing the unix-only
+                        // `tokio::net::UnixStream`.
+                        match ah_ipc::connect(socket_path).await {
                             Ok(stream) => {
                                 ah_recorder::passthrough_recorder::PassthroughRecorder::from_remote_command_exec(
                                     stream,

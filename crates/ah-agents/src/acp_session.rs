@@ -271,7 +271,10 @@ async fn run_remote_exec(
                 output_buffer,
                 ..Default::default()
             };
-            let stream = tokio::net::UnixStream::connect(&socket).await.with_context(|| {
+            // Cross-platform IPC connect (Unix socket on unix, named pipe on
+            // Windows) — `tokio::net::UnixStream` is unix-only and would fail to
+            // resolve on the Windows target.
+            let stream = ah_ipc::connect(&socket).await.with_context(|| {
                 format!("connect remote command-exec socket {}", socket.display())
             })?;
             let mut recorder =

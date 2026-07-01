@@ -145,12 +145,28 @@ fn make_runtime_dir() -> std::io::Result<PathBuf> {
 /// A short random alphanumeric suffix derived from OS randomness.
 fn random_suffix() -> String {
     let mut bytes = [0u8; 8];
+    // Fill `bytes` with OS randomness. Linux has `getrandom(2)`; Darwin's libc
+    // has no `getrandom` but provides `getentropy(2)` (which fills at most 256
+    // bytes per call — 8 is well under that limit). Both fall back to a
+    // pid/time mix on failure.
+    #[cfg(target_os = "linux")]
     // SAFETY: getrandom writes up to `len` bytes into the buffer; we pass a
-    // valid pointer/len pair and check the return value. On failure we fall
-    // back to a pid/time mix.
+    // valid pointer/len pair and check the return value.
     #[allow(unsafe_code)]
-    let rc = unsafe { libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len(), 0) };
-    if rc != bytes.len() as isize {
+    let ok = {
+        let rc =
+            unsafe { libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len(), 0) };
+        rc == bytes.len() as isize
+    };
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: getentropy writes exactly `len` bytes (<= 256) into a valid
+    // buffer; we check the return value and fall back on failure.
+    #[allow(unsafe_code)]
+    let ok = {
+        let rc = unsafe { libc::getentropy(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len()) };
+        rc == 0
+    };
+    if !ok {
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
