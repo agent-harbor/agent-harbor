@@ -10,12 +10,11 @@
 //! target `just test-in-vm`.
 //!
 //! This binary is intentionally small: it parses CLI args, validates
-//! the test-isolation plan, and dispatches to a backend. The backend
-//! defaults to the in-memory [`MockLifecycle`] when no live VM
-//! infrastructure is available (e.g. when the M34 NixOS guest image
-//! hasn't been realised yet on the host) so the M36 Justfile target
-//! itself + its smoke tests can run end-to-end on a developer laptop
-//! without a live VM.
+//! the test-isolation plan, and dispatches to a backend. The in-memory
+//! [`MockLifecycle`] is available only as an explicit harness smoke
+//! test; it must never be the implicit `just test-in-vm` fallback
+//! because its passing JUnit XML does not prove the AH suite ran in a
+//! guest VM.
 //!
 //! # Why not put this in `crates/ah-cli`?
 //!
@@ -47,7 +46,8 @@ OPTIONS:
     --vcpus <N>          Override vCPU cap (must be <= M34 ceiling)
     --ram-mib <N>        Override RAM cap in MiB
     --disk-gib <N>       Override disk cap in GiB
-    --backend <NAME>     Backend to use: 'mock' (default) | 'tart' | 'libvirt'
+    --backend <NAME>     Backend to use: 'mock' | 'tart' | 'libvirt'
+    --allow-mock-smoke   Permit --backend mock as a harness smoke test only
     --dry-run            Validate the plan + print it; do not invoke backend
     --help               Print this help
 
@@ -135,8 +135,38 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    match parsed.backend.as_str() {
-        "mock" => {
+    match parsed.backend.as_deref() {
+        None => {
+            eprintln!(
+                "no test-in-vm backend configured.\n\
+                 `just test-in-vm` must run the AH suite in a real guest VM; \
+                 the mock backend is only a harness smoke test and is not \
+                 full-suite verification.\n\
+                 Remediation: set AH_TEST_IN_VM_BACKEND=tart or \
+                 AH_TEST_IN_VM_BACKEND=libvirt once that backend is wired on \
+                 this host. For a smoke test only, run `just test-in-vm-smoke` \
+                 or pass --backend mock --allow-mock-smoke."
+            );
+            ExitCode::from(6)
+        }
+        Some("mock") => {
+            if !parsed.allow_mock_smoke && !env_flag_enabled("AH_TEST_IN_VM_ALLOW_MOCK") {
+                eprintln!(
+                    "refusing to run the mock backend without an explicit \
+                     smoke-test opt-in.\n\
+                     Mock mode exercises the harness orchestrator only; it \
+                     does not run the AH suite and its passing JUnit XML must \
+                     not be counted as full-suite verification.\n\
+                     Remediation: run `just test-in-vm-smoke`, set \
+                     AH_TEST_IN_VM_ALLOW_MOCK=1, or pass --allow-mock-smoke \
+                     with --backend mock."
+                );
+                return ExitCode::from(7);
+            }
+            eprintln!(
+                "MOCK SMOKE ONLY: exercising the test-isolation harness; \
+                 this is not AH full-suite verification."
+            );
             let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(e) => {
@@ -164,17 +194,17 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        "tart" | "libvirt" => {
+        Some("tart" | "libvirt") => {
             eprintln!(
                 "backend {:?} requires the M34 NixOS guest image. \
                  See nixos-modules/vm-images/nixos-ah-test-guest/README.md for \
                  the operator steps. Falling back to the mock backend would \
                  give a misleading PASS, so this binary refuses to proceed.",
-                parsed.backend
+                parsed.backend.as_deref().unwrap_or("<unset>")
             );
             ExitCode::from(6)
         }
-        other => {
+        Some(other) => {
             eprintln!("unknown backend: {other:?}");
             ExitCode::from(2)
         }
@@ -189,7 +219,8 @@ struct ParsedArgs {
     vcpus: Option<u32>,
     ram_mib: Option<u32>,
     disk_gib: Option<u32>,
-    backend: String,
+    backend: Option<String>,
+    allow_mock_smoke: bool,
     dry_run: bool,
 }
 
@@ -199,7 +230,8 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut vcpus: Option<u32> = None;
     let mut ram_mib: Option<u32> = None;
     let mut disk_gib: Option<u32> = None;
-    let mut backend = "mock".to_string();
+    let mut backend: Option<String> = None;
+    let mut allow_mock_smoke = false;
     let mut dry_run = false;
     let mut crate_selector: Option<String> = None;
 
@@ -245,7 +277,10 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
             "--backend" => {
                 i += 1;
-                backend = args.get(i).ok_or("--backend needs a value")?.clone();
+                backend = Some(args.get(i).ok_or("--backend needs a value")?.clone());
+            }
+            "--allow-mock-smoke" => {
+                allow_mock_smoke = true;
             }
             "--dry-run" => {
                 dry_run = true;
@@ -275,8 +310,15 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
         ram_mib,
         disk_gib,
         backend,
+        allow_mock_smoke,
         dry_run,
     })
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
 }
 
 fn print_outcome(outcome: &ah_harness_vm::test_isolation::TestIsolationOutcome) {

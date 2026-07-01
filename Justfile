@@ -619,30 +619,73 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
 # `just test-*` recipe produces, so `just test-results` and CI
 # consumers work unchanged.
 #
-# When the M34 NixOS guest image is not yet realised on the host, the
-# binary defaults to a mock backend that exercises the orchestrator's
-# state machine end-to-end without standing up a real VM. The mock
-# backend's PASS does *not* indicate the AH suite passed — it
-# indicates the harness wiring works. The Justfile prints the chosen
-# backend explicitly so the operator can see which mode they got.
+# Mock mode is not a fallback for missing VM infrastructure. It is a
+# harness smoke test only, requires an explicit opt-in, and writes to a
+# separate JUnit path so it cannot be mistaken for AH full-suite
+# verification.
 
-# Run the AH test suite inside the M34 NixOS guest (or a mock for dry
-# runs). Pass a crate name as the first positional arg to scope the
-# run to one crate; omit it to run the workspace.
+# Run the AH test suite inside the M34 NixOS guest. Pass a crate name as
+# the first positional arg to scope the run to one crate; omit it to run
+# the workspace.
 test-in-vm *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    backend="${AH_TEST_IN_VM_BACKEND:-mock}"
+    backend="${AH_TEST_IN_VM_BACKEND:-}"
+    backend_args=()
+    backend_label="<unset>"
+    case "$backend" in
+        "")
+            echo "[just test-in-vm] no real backend configured." >&2
+            echo "[just test-in-vm] This recipe runs the AH suite in a real guest VM and never falls back to mock." >&2
+            echo "[just test-in-vm] Set AH_TEST_IN_VM_BACKEND=tart or AH_TEST_IN_VM_BACKEND=libvirt when available." >&2
+            echo "[just test-in-vm] For a harness smoke test only, run: just test-in-vm-smoke" >&2
+            exit 6
+            ;;
+        mock)
+            echo "[just test-in-vm] refusing AH_TEST_IN_VM_BACKEND=mock for the full-suite recipe." >&2
+            echo "[just test-in-vm] Mock mode does not run the AH suite and must not write target/nextest/test-in-vm/junit.xml." >&2
+            echo "[just test-in-vm] Run the explicit smoke path instead: just test-in-vm-smoke" >&2
+            exit 7
+            ;;
+        tart|libvirt)
+            backend_args=(--backend "$backend")
+            backend_label="$backend"
+            ;;
+        *)
+            echo "[just test-in-vm] unknown AH_TEST_IN_VM_BACKEND=$backend" >&2
+            echo "[just test-in-vm] expected tart or libvirt; use just test-in-vm-smoke for mock." >&2
+            exit 2
+            ;;
+    esac
     junit_dir="{{root-dir}}/target/nextest/test-in-vm"
     mkdir -p "$junit_dir"
     junit_path="$junit_dir/junit.xml"
-    echo "[just test-in-vm] backend=$backend junit=$junit_path"
+    echo "[just test-in-vm] backend=$backend_label junit=$junit_path"
     echo "[just test-in-vm] NOTE: the AH test suite runs INSIDE the guest VM."
     cd "{{root-dir}}"
     cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm \
         --workspace "{{root-dir}}" \
         --junit "$junit_path" \
-        --backend "$backend" \
+        "${backend_args[@]}" \
+        {{args}}
+
+# Smoke-test the test-isolation harness with the in-memory mock backend.
+# This does not run the AH suite and must not be counted as full-suite
+# verification.
+test-in-vm-smoke *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    junit_dir="{{root-dir}}/target/nextest/test-in-vm-smoke"
+    mkdir -p "$junit_dir"
+    junit_path="$junit_dir/junit.xml"
+    echo "[just test-in-vm-smoke] backend=mock junit=$junit_path"
+    echo "[just test-in-vm-smoke] MOCK SMOKE ONLY: not AH full-suite verification."
+    cd "{{root-dir}}"
+    cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm \
+        --workspace "{{root-dir}}" \
+        --junit "$junit_path" \
+        --backend mock \
+        --allow-mock-smoke \
         {{args}}
 
 # Convenience aliases for the M36 verification probes — each scopes
@@ -704,10 +747,21 @@ test-all *args:
     set -euo pipefail
     cat >&2 <<'WARN'
     =======================================================================
-    NOTE: 'just test-all' is a broad compatibility alias and currently
-    delegates to 'just test-rust'. For issue fixing, prefer calling the
-    concrete suite target directly so the scope is explicit.
-    Set AH_TEST_ALL_ACK=1 to skip this notice.
+    WARNING: 'just test-all' runs the FULL AH workspace test suite on the
+    HOST. This has been known to lock up macOS developer machines (heavy
+    parallel cargo + FUSE-heavy AgentFS tests + electron e2e load).
+    The recommended way to run the heavy suite is:
+        just test-in-vm-tart       (working today, Tart-based escape hatch)
+        just test-in-vm            (NixOS-backed harness; requires a real
+                                    backend, never implicit mock mode)
+    Both execute the suite INSIDE a guest VM so a runaway linker or
+    leaked FUSE mount cannot OOM-kill the host. The Tart path streams
+    output to target/vm-tests/<timestamp>.log; the harness path drops
+    JUnit XML at target/nextest/test-in-vm/junit.xml.
+    If you are running this from a CI worker that ALREADY isolates the
+    test run (its own container, VM, or runner sandbox), set
+    AH_TEST_ALL_ACK=1 in the environment to skip this warning.
+    Otherwise, press Ctrl-C in the next 5 seconds to abort.
     =======================================================================
     WARN
     if [ "${AH_TEST_ALL_ACK:-0}" != "1" ]; then sleep 5; fi

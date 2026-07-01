@@ -69,6 +69,20 @@ fn verify_documentation_warns_against_host_test_invocation() {
         "just test-in-vm",
         "README.md must recommend `just test-in-vm`",
     );
+    assert_contains(
+        &readme,
+        "just test-in-vm-smoke",
+        "README.md must document the explicit mock smoke path",
+    );
+    assert_contains(
+        &readme,
+        "never falls back to mock",
+        "README.md must state that full-suite test-in-vm does not use mock fallback",
+    );
+    assert!(
+        !readme.contains("binary defaults to a mock backend"),
+        "README.md must not claim that the full-suite binary defaults to mock"
+    );
     assert!(
         readme.to_ascii_lowercase().contains("hang")
             || readme.to_ascii_lowercase().contains("lock up"),

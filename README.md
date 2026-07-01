@@ -235,10 +235,39 @@ just test-rust-single some_test_name
 just test-in-vm-dry-run
 ```
 
-`just test-in-vm` remains available for work on the VM isolation harness
-and for cases where guest execution is the thing being validated. Its JUnit
-XML lands at `target/nextest/test-in-vm/junit.xml`, which keeps it compatible
-with `just test-results`.
+How it works:
+
+1. The `just test-in-vm` recipe wraps the `ah-harness-vm-test` binary,
+   which implements the M35 test-isolation harness: clone the M34
+   NixOS guest image → boot it → Mutagen-sync your working copy into
+   the guest → exec `cargo nextest run` inside the guest → pull the
+   JUnit XML back to the host → tear the guest down.
+2. The harness refuses to proceed if the host's filesystem would be
+   mounted writable in the guest. This is the campaign-central safety
+   contract — see `crates/ah-harness-vm/src/test_isolation.rs`.
+3. The harness respects the M34 resource caps (8 vCPU / 16 GiB RAM /
+   100 GiB disk by default) and the M37 per-host-class tightenings;
+   see `specs/Public/AH-Test-Resource-Profile.md` for the per-host
+   knobs.
+4. When the M34 guest image isn't realised on the host yet, the
+   full-suite `just test-in-vm` recipe fails closed and asks for a
+   real backend (`AH_TEST_IN_VM_BACKEND=tart` or `libvirt`, when
+   available). It never falls back to mock and never writes mock
+   results to `target/nextest/test-in-vm/junit.xml`.
+
+Mock mode is only for harness smoke testing. Use
+`just test-in-vm-smoke` when you need the in-memory backend; it writes
+to `target/nextest/test-in-vm-smoke/junit.xml` so the result cannot be
+mistaken for full-suite verification. Harness developers can also run
+the binary directly with `--backend mock --allow-mock-smoke`.
+
+For finer-grained iteration on a single crate that you've already
+proven safe on the host (e.g. a small library crate with no FUSE /
+heavy parallel cargo behaviour), `just test-rust-package <name>` runs
+directly on the host inside the Nix devshell — that's the right tool
+for unit-level work. For anything workspace-wide or involving AgentFS,
+electron, the sandbox helpers, or the loop driver, stay in
+`just test-in-vm`.
 
 `just test-all` is preserved for CI runners that already isolate the
 test invocation in their own container/VM/sandbox; on a developer
