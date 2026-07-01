@@ -110,8 +110,7 @@ attached sessions whose attach-token issuance is "unfamiliar"
 (new sandbox host, large geographic jump, anomalous setup
 fingerprint) for human review.
 
-**MITM CA keys are sandbox-local, never central (round-13
-Gemini-DeepThink HIGH).** The interpose proxy terminates TLS with a
+**MITM CA keys are sandbox-local, never central.** The interpose proxy terminates TLS with a
 CA the agent's clients trust, so it must control a CA private key.
 That CA MUST be **generated fresh and unique inside each sandbox**
 during Stage A (`ah managed-sandbox install-ca --generate-local`);

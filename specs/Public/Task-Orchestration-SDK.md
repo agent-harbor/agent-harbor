@@ -378,7 +378,7 @@ implementation/reviewer/etc. sessions are future work; those tokens
 will allow reading milestone/context state without granting session
 spawn, notifications, or loop-driver privileges.
 
-Multi-tenant isolation is mandatory (round-14 Gemini-DeepThink CRITICAL):
+Multi-tenant isolation is mandatory:
 `AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint
 time, and the API authorization middleware MUST `SET LOCAL ah.org_id`
 to **that** claim before executing any TaskOrchestrationSDK query. The
