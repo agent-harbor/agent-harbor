@@ -147,13 +147,13 @@ impl AcpAgent {
     }
 
     #[cfg(feature = "grok-build")]
-    fn ensure_grok_proxy_arg(launch: &mut AcpLaunchCommand, proxy_base_url: &str) {
-        if launch.args.iter().any(|existing| existing == "--cli-chat-proxy-base-url") {
+    fn ensure_grok_proxy_arg(launch: &mut AcpLaunchCommand, flag: &str, proxy_base_url: &str) {
+        if launch.args.iter().any(|existing| existing == flag) {
             return;
         }
 
         let insert_at = Self::grok_stdio_arg_index(&launch.args);
-        launch.args.insert(insert_at, "--cli-chat-proxy-base-url".to_string());
+        launch.args.insert(insert_at, flag.to_string());
         launch.args.insert(insert_at + 1, proxy_base_url.to_string());
     }
 
@@ -167,11 +167,8 @@ impl AcpAgent {
             return Ok(());
         }
 
-        let grok_home = crate::grok::GrokAgent::prepare_session_grok_home(
-            &config.home_dir,
-            config.copy_credentials,
-        )
-        .await?;
+        let grok_home =
+            crate::grok::GrokAgent::prepare_session_grok_home_for_launch(config).await?;
         cmd.env("GROK_HOME", &grok_home);
 
         Self::ensure_grok_arg_before_stdio(launch, "--no-leader");
@@ -179,7 +176,10 @@ impl AcpAgent {
 
         if let Some(proxy) = crate::grok::GrokAgent::proxy_base_url(config) {
             cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy);
-            Self::ensure_grok_proxy_arg(launch, &proxy);
+            cmd.env("GROK_API_BASE_URL", &proxy);
+            cmd.env("GROK_MODELS_BASE_URL", &proxy);
+            Self::ensure_grok_proxy_arg(launch, "--cli-chat-proxy-base-url", &proxy);
+            Self::ensure_grok_proxy_arg(launch, "--xai-api-base-url", &proxy);
         }
 
         if let Some(api_key) = crate::grok::GrokAgent::xai_api_key(config) {
@@ -882,6 +882,11 @@ mod tests {
             "expected Grok proxy CLI flag in delegated args, got {:?}",
             delegated.args
         );
+        assert!(
+            delegated.args.windows(2).any(|w| w == ["--xai-api-base-url", proxy_url]),
+            "expected Grok xAI API base URL flag in delegated args, got {:?}",
+            delegated.args
+        );
         assert_eq!(delegated.args.last().map(String::as_str), Some("stdio"));
 
         let grok_home = home.path().join(".grok");
@@ -891,6 +896,14 @@ mod tests {
         );
         assert_eq!(
             envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_MODELS_BASE_URL").map(String::as_str),
             Some(proxy_url)
         );
         assert_eq!(

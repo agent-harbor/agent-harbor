@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Proceed to M12
+  :next_steps: Proceed to M14
   :last_updated: 2026-06-30
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M12
+  :current_milestone: M14
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -583,28 +583,63 @@
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-06-30
    :depends_on: M6 M7
    :END:
 
    Extend direct-launcher integration tests and sandbox matrix to cover Grok.
 
 *** Deliverables
-    - [ ] Add Grok to =launcher_codex_basic_scenario= pattern (=launcher_grok_basic_scenario=)
-    - [ ] Add Grok recording parity test vs =ah agent start --agent grok=
-    - [ ] Add Grok to =rest_api_sandbox_matrix.rs= agent selection
-    - [ ] Add Grok to =sandboxed_matrix_{simple,fs_isolation,sandbox_properties}.rs=
-    - [ ] Add Grok to =acp_bridge_parity.rs= and =rest_harness_real_agent.rs= where applicable
-    - [ ] Verify =--llm-api= flag propagates through =ah grok= to =--xai-api-base-url=
+    - [X] Add Grok to =launcher_codex_basic_scenario= pattern (=launcher_grok_basic_scenario=)
+    - [X] Add Grok recording parity test vs =ah agent start --agent grok=
+    - [X] Add Grok to =rest_api_sandbox_matrix.rs= agent selection
+    - [X] Add Grok to =sandboxed_matrix_{simple,fs_isolation,sandbox_properties}.rs=
+    - [X] Add Grok to =acp_bridge_parity.rs= and =rest_harness_real_agent.rs= where applicable
+    - [X] Verify =--llm-api= flag propagates through =ah grok= to the Grok local proxy env route (=GROK_CLI_CHAT_PROXY_BASE_URL=, =GROK_API_BASE_URL=, =GROK_MODELS_BASE_URL=)
 
 *** Verification
     - test_name: launcher_grok_basic_scenario
       description: ah grok executes scenario via LlmMockServer and writes expected files
-      status: pending
+      status: done
+      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
+      notes: Verified 2026-06-30 with =just test-rust-single launcher_grok_basic_scenario=. The Grok launcher executed the basic file-writing scenario through =llm-api-proxy=, created the expected artifact, and archived a Grok proxy request proving the =--llm-api= route was used; reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory.
 
     - test_name: launcher_grok_sandbox_on_by_default
       description: ah grok runs in sandbox by default
-      status: pending
+      status: done
+      file: crates/ah-cli/src/common_agent_flags.rs
+      notes: Verified 2026-06-30 with =just test-rust-single launcher_grok_sandbox_on_by_default=. The launcher argument conversion for =ah grok= enables sandboxing by default and selects the local sandbox profile; reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory.
+
+    - test_name: grok_launcher_command_uses_direct_launcher_shape
+      description: task execution uses the direct =ah grok= launcher path instead of falling back to =ah agent start --agent grok=
+      status: done
+      file: crates/ah-core/src/agent_executor.rs
+      notes: Verified 2026-06-30 with =just test-rust-single grok_launcher_command_uses_direct_launcher_shape=. The command shape starts with the resolved =ah= binary, invokes =grok= directly, passes the selected model and session id, and does not contain =agent start --agent grok=.
+
+    - test_name: recording_command_disables_inner_recorder_for_grok_launcher
+      description: recording wrapper keeps Grok on the direct launcher path and disables nested recording
+      status: done
+      file: crates/ah-core/src/agent_executor.rs
+      notes: Verified 2026-06-30 with =just test-rust-single recording_command_disables_inner_recorder_for_grok_launcher=. The wrapper uses =ah agent record -- ... ah grok --no-record --no-sandbox=, forwards the task-manager socket once, and does not fall back to =ah agent start --agent grok=.
+
+    - test_name: m13_grok_rest_and_sandbox_matrix_cells
+      description: REST sandbox and sandboxed matrix coverage includes Grok simple, write-isolation, and sandbox-profile cells
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/sandboxed_matrix_simple.rs
+      notes: Verified 2026-06-30 with =just test-rust-package acp-client-runs-scenario -E '"test(/test_grok_simple_rest_api_matrix_cell|test_grok_write_isolation_via_rest_api|test_grok_sandbox_profile_matrix_cell/)"'=. All three Grok cells passed with no ignored tests; coverage spans =sandboxed_matrix_simple.rs=, =sandboxed_matrix_fs_isolation.rs=, and =sandboxed_matrix_sandbox_properties.rs=.
+
+    - test_name: m13_grok_acp_bridge_and_rest_harness
+      description: ACP bridge parity and REST real-agent harness include Grok command/model coverage
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/acp_bridge_parity.rs
+      notes: Verified 2026-06-30 with =just test-rust-package acp-client-runs-scenario -E '"test(/test_builder_bridge_mode_with_grok_agent_cmd|test_grok_acp_command_matches_current_cli|grok_real_agent_mode_uses_grok_model|test_rest_api_agent_type_discovery/)"'=. All four targeted Grok coverage tests passed.
+
+    - test_name: m13_grok_llm_api_proxy_route
+      description: Grok launcher and REST paths propagate local proxy model/base-url configuration without real xAI credentials
+      status: done
+      file: crates/ah-agents/src/grok.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_grok_prepare_launch_headless=, =just test-rust-package ah-rest-server -E '"test(grok_llm_provider_env_uses_grok_proxy_vars)"'=, and =just test-rust-package llm-api-proxy -E '"test(scenario_models_include_grok_models_for_grok_agent)"'=. The launcher writes proxy-backed Grok config, seeds dummy local API-key behavior, exposes =GROK_CLI_CHAT_PROXY_BASE_URL=, =GROK_API_BASE_URL=, and =GROK_MODELS_BASE_URL=, and the proxy advertises Grok models for ACP model selection.
 
 ** M14: Resume, Anti-Halting, and Fault-Injection Matrix
    :PROPERTIES:

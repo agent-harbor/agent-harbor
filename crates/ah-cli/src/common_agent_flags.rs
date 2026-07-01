@@ -864,6 +864,21 @@ mod tests {
     }
 
     #[test]
+    fn launcher_grok_sandbox_on_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
+
+        assert!(
+            args.sandbox,
+            "ah grok should inherit launcher semantics with sandbox enabled by default"
+        );
+        assert_eq!(
+            args.sandbox_type, "local",
+            "ah grok should default to the local sandbox profile"
+        );
+    }
+
+    #[test]
     fn sandbox_disabled_with_no_sandbox_flag() {
         let mut flags = default_flags();
         flags.no_sandbox = true;

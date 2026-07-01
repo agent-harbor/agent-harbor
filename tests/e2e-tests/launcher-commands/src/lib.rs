@@ -108,6 +108,7 @@ pub fn resolve_scenario_file(relative_path: &str) -> PathBuf {
 pub struct ProxyHandle {
     child: Option<tokio::process::Child>,
     port: u16,
+    agent_requests_dir: PathBuf,
 }
 
 impl ProxyHandle {
@@ -166,6 +167,7 @@ impl ProxyHandle {
         let handle = Self {
             child: Some(child),
             port,
+            agent_requests_dir,
         };
 
         // Wait for health check
@@ -182,6 +184,11 @@ impl ProxyHandle {
     /// Get the base URL.
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Directory where the proxy archives observed agent request shapes.
+    pub fn agent_requests_dir(&self) -> &Path {
+        &self.agent_requests_dir
     }
 
     /// Wait for the proxy to respond to health checks.

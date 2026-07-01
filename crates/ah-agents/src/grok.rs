@@ -28,6 +28,9 @@ use std::process::Stdio;
 use tokio::process::{Child, Command};
 use tracing::{debug, info};
 
+const DEFAULT_GROK_MODEL_ID: &str = "grok-build";
+const GROK_COMPOSER_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
+
 /// Minimal `config.toml` for non-interactive synthetic HOME launches (M2 fixture).
 pub const MINIMAL_CONFIG_TOML: &str = r#"[ui]
 permission_mode = "always-approve"
@@ -162,6 +165,8 @@ impl GrokAgent {
             .clone()
             .filter(|value| !value.trim().is_empty())
             .or_else(|| Self::config_or_process_env(config, "GROK_CLI_CHAT_PROXY_BASE_URL"))
+            .or_else(|| Self::config_or_process_env(config, "GROK_MODELS_BASE_URL"))
+            .or_else(|| Self::config_or_process_env(config, "GROK_API_BASE_URL"))
     }
 
     pub(crate) fn xai_api_key(config: &AgentLaunchConfig) -> Option<String> {
@@ -184,6 +189,96 @@ impl GrokAgent {
                 config_path
             ))
         })?;
+        Ok(())
+    }
+
+    fn ensure_toml_table<'a>(table: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
+        let value = table
+            .entry(key.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !value.is_table() {
+            *value = toml::Value::Table(toml::Table::new());
+        }
+        value.as_table_mut().expect("value was forced to a table")
+    }
+
+    fn proxy_model_ids(config: &AgentLaunchConfig) -> Vec<String> {
+        let mut ids = vec![
+            DEFAULT_GROK_MODEL_ID.to_string(),
+            GROK_COMPOSER_TEST_MODEL_ID.to_string(),
+        ];
+        if let Some(model) =
+            config.model.as_deref().map(str::trim).filter(|model| !model.is_empty())
+        {
+            if !ids.iter().any(|id| id == model) {
+                ids.push(model.to_string());
+            }
+        }
+        ids
+    }
+
+    async fn write_proxy_model_config(
+        grok_home: &Path,
+        config: &AgentLaunchConfig,
+    ) -> AgentResult<()> {
+        let Some(proxy) = Self::proxy_base_url(config) else {
+            return Ok(());
+        };
+
+        let config_path = grok_home.join("config.toml");
+        let content = match tokio::fs::read_to_string(&config_path).await {
+            Ok(content) if !content.trim().is_empty() => content,
+            Ok(_) => MINIMAL_CONFIG_TOML.to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MINIMAL_CONFIG_TOML.to_string(),
+            Err(e) => {
+                return Err(AgentError::ConfigCreationFailed(format!(
+                    "Failed to read Grok config {:?}: {e}",
+                    config_path
+                )));
+            }
+        };
+
+        let mut table: toml::Table = toml::from_str(&content).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to parse Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+
+        let endpoints = Self::ensure_toml_table(&mut table, "endpoints");
+        endpoints.insert(
+            "models_base_url".to_string(),
+            toml::Value::String(proxy.clone()),
+        );
+
+        let models = Self::ensure_toml_table(&mut table, "model");
+        for model_id in Self::proxy_model_ids(config) {
+            let model = Self::ensure_toml_table(models, &model_id);
+            model.insert("model".to_string(), toml::Value::String(model_id));
+            model.insert("base_url".to_string(), toml::Value::String(proxy.clone()));
+            model.insert(
+                "api_backend".to_string(),
+                toml::Value::String("responses".to_string()),
+            );
+            model.insert(
+                "env_key".to_string(),
+                toml::Value::String("XAI_API_KEY".to_string()),
+            );
+        }
+
+        let serialized = toml::to_string_pretty(&table).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to serialize Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+        tokio::fs::write(&config_path, serialized).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+
         Ok(())
     }
 
@@ -240,6 +335,15 @@ impl GrokAgent {
         Ok(grok_home)
     }
 
+    pub async fn prepare_session_grok_home_for_launch(
+        config: &AgentLaunchConfig,
+    ) -> AgentResult<PathBuf> {
+        let grok_home =
+            Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?;
+        Self::write_proxy_model_config(&grok_home, config).await?;
+        Ok(grok_home)
+    }
+
     fn uses_acp_stdio(config: &AgentLaunchConfig) -> bool {
         config.acp_stdio_command.is_some()
             || config
@@ -257,6 +361,8 @@ impl GrokAgent {
 
         if let Some(proxy) = Self::proxy_base_url(config) {
             cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy);
+            cmd.env("GROK_API_BASE_URL", &proxy);
+            cmd.env("GROK_MODELS_BASE_URL", &proxy);
         }
 
         if let Some(api_key) = Self::xai_api_key(config) {
@@ -277,6 +383,13 @@ impl GrokAgent {
     fn apply_automation_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
         if config.unrestricted || config.output_config.non_interactive || !config.interactive {
             cmd.arg("--always-approve");
+        }
+    }
+
+    fn apply_acp_proxy_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
+        if let Some(proxy) = Self::proxy_base_url(config) {
+            cmd.arg("--cli-chat-proxy-base-url").arg(&proxy);
+            cmd.arg("--xai-api-base-url").arg(proxy);
         }
     }
 
@@ -329,8 +442,7 @@ impl AgentExecutor for GrokAgent {
             config.prompt.as_ref().map(|p| p.chars().take(50).collect::<String>())
         );
 
-        let grok_home =
-            Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?;
+        let grok_home = Self::prepare_session_grok_home_for_launch(&config).await?;
         let non_interactive = config.output_config.non_interactive || !config.interactive;
         let acp_stdio = Self::uses_acp_stdio(&config);
 
@@ -346,9 +458,7 @@ impl AgentExecutor for GrokAgent {
                 cmd.arg("-m").arg(model);
             }
 
-            if let Some(proxy) = Self::proxy_base_url(&config) {
-                cmd.arg("--cli-chat-proxy-base-url").arg(proxy);
-            }
+            Self::apply_acp_proxy_flags(&mut cmd, &config);
 
             if let Some(acp_cmd) = &config.acp_stdio_command {
                 for arg in &acp_cmd.args {
@@ -370,7 +480,7 @@ impl AgentExecutor for GrokAgent {
             cmd.arg("-p").arg(prompt);
             cmd.arg("--cwd").arg(&config.working_dir);
             cmd.arg("--no-subagents");
-            cmd.arg("--max-turns").arg("1");
+            cmd.arg("--max-turns").arg("2");
             cmd.arg("--output-format")
                 .arg(Self::output_format_arg(config.output_config.output_format));
             Self::apply_automation_flags(&mut cmd, &config);
@@ -805,6 +915,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-p", "Reply with exactly: adapter-ok"]));
         assert!(args.contains(&"--always-approve".to_string()));
         assert!(args.contains(&"--no-subagents".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--max-turns", "2"]));
         assert!(args.windows(2).any(|w| w == ["--output-format", "plain"]));
         assert!(args.windows(2).any(|w| w == ["--cwd", work.path().to_str().unwrap()]));
         assert_eq!(
@@ -821,6 +932,72 @@ mod tests {
         let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
         assert!(config_content.contains("permission_mode = \"always-approve\""));
         assert!(config_content.contains("project_picker_disabled = true"));
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_headless_uses_proxy_env() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let proxy_url = "http://127.0.0.1:43827/v1";
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.api_server = Some(proxy_url.to_string());
+        config.api_key = Some("xai-test-key".to_string());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+        let envs = command_envs(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["-p", "Reply with exactly: adapter-ok"]));
+        assert!(
+            !args.iter().any(|arg| arg == "--xai-api-base-url"),
+            "headless Grok launches route the local proxy through env vars, not ACP-only flags: {args:?}"
+        );
+        assert_eq!(
+            envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
+
+        let grok_config = home.path().join(".grok/config.toml");
+        let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
+        let parsed: toml::Value = toml::from_str(&config_content).unwrap();
+        assert_eq!(
+            parsed
+                .get("endpoints")
+                .and_then(|value| value.get("models_base_url"))
+                .and_then(toml::Value::as_str),
+            Some(proxy_url)
+        );
+        for model_id in [DEFAULT_GROK_MODEL_ID, GROK_COMPOSER_TEST_MODEL_ID] {
+            let model_config = parsed
+                .get("model")
+                .and_then(|value| value.get(model_id))
+                .unwrap_or_else(|| panic!("missing model config for {model_id}"));
+            assert_eq!(
+                model_config.get("base_url").and_then(toml::Value::as_str),
+                Some(proxy_url)
+            );
+            assert_eq!(
+                model_config.get("api_backend").and_then(toml::Value::as_str),
+                Some("responses")
+            );
+            assert_eq!(
+                model_config.get("env_key").and_then(toml::Value::as_str),
+                Some("XAI_API_KEY")
+            );
+        }
     }
 
     /// Optional live integration: requires `grok` on PATH and seeded auth in the user home.
@@ -862,9 +1039,12 @@ mod tests {
     async fn test_grok_prepare_launch_acp_stdio() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
+        let proxy_url = "http://127.0.0.1:43827/v1";
         let agent = GrokAgent::new();
         let mut config = test_config(home.path(), work.path());
         config.prompt = None;
+        config.api_server = Some(proxy_url.to_string());
+        config.api_key = Some("xai-test-key".to_string());
         config.acp_stdio_command = Some(ah_domain_types::AcpLaunchCommand {
             binary: PathBuf::from("grok"),
             args: vec!["stdio".to_string()],
@@ -872,11 +1052,36 @@ mod tests {
 
         let cmd = agent.prepare_launch(config).await.unwrap();
         let args = command_args(&cmd);
+        let envs = command_envs(&cmd);
 
         assert_eq!(args.first().map(String::as_str), Some("agent"));
         assert!(args.contains(&"--no-leader".to_string()));
         assert!(args.contains(&"--always-approve".to_string()));
+        assert!(
+            args.windows(2).any(|w| w == ["--cli-chat-proxy-base-url", proxy_url]),
+            "expected Grok ACP CLI-chat proxy flag, got args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--xai-api-base-url", proxy_url]),
+            "expected Grok ACP xAI API base URL flag, got args={args:?}"
+        );
         assert_eq!(args.last().map(String::as_str), Some("stdio"));
+        assert_eq!(
+            envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
     }
 
     #[tokio::test]

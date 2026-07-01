@@ -49,6 +49,23 @@ fn test_builder_bridge_mode_with_agent_cmd() {
     );
 }
 
+/// Tests AcpClientBuilder bridge mode with the Grok ACP command.
+#[test]
+fn test_builder_bridge_mode_with_grok_agent_cmd() {
+    let command = format!(
+        "{} {}",
+        AgentType::Grok.binary_name(),
+        AgentType::Grok.acp_args().join(" ")
+    );
+    let builder = AcpClientBuilder::new().acp_agent_cmd(command.clone()).daemonize_never();
+
+    assert!(
+        builder.is_bridge_mode(),
+        "Builder with Grok acp_agent_cmd should be bridge mode"
+    );
+    assert_eq!(builder.acp_agent_cmd.as_deref(), Some(command.as_str()));
+}
+
 /// Tests AcpClientBuilder detects bridge mode with remote_server.
 #[test]
 fn test_builder_bridge_mode_with_remote_server() {

@@ -1219,6 +1219,66 @@ async fn test_tool_validation() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[tokio::test]
+async fn valid_tool_validation_archives_request_when_archive_dir_is_overridden()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tempfile::TempDir;
+
+    let previous_archive_dir = std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR");
+    let previous_force_failure = std::env::var_os("FORCE_TOOLS_VALIDATION_FAILURE");
+    std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
+
+    let temp_dir = TempDir::new()?;
+    std::env::set_var("LLM_API_PROXY_AGENT_REQUESTS_DIR", temp_dir.path());
+
+    let mut config = ProxyConfig::default();
+    config.scenario.agent_type = Some("grok".to_string());
+    config.scenario.agent_version = Some("0.2.73".to_string());
+    let config = Arc::new(RwLock::new(config));
+    let player = ScenarioPlayer::new(config).await?;
+
+    let valid_tools = vec![serde_json::json!({
+        "type": "function",
+        "name": "write",
+        "description": "Write a file"
+    })];
+    let request_body = serde_json::json!({
+        "model": "grok-build",
+        "input": [{"type": "message", "role": "user", "content": "Write a greeting file"}],
+        "tools": valid_tools
+    });
+
+    player
+        .validate_tool_definitions(
+            request_body["tools"].as_array().expect("tools array"),
+            &request_body,
+            &HashMap::new(),
+        )
+        .await?;
+
+    let request_file = temp_dir.path().join("grok").join("0.2.73").join("request.json");
+    assert!(
+        request_file.exists(),
+        "valid Grok tool-bearing request should be archived under overridden directory"
+    );
+    let archived = std::fs::read_to_string(&request_file)?;
+    assert!(
+        archived.contains("\"write\""),
+        "archived request should contain the observed Grok write tool: {archived}"
+    );
+
+    match previous_archive_dir {
+        Some(value) => std::env::set_var("LLM_API_PROXY_AGENT_REQUESTS_DIR", value),
+        None => std::env::remove_var("LLM_API_PROXY_AGENT_REQUESTS_DIR"),
+    }
+    match previous_force_failure {
+        Some(value) => std::env::set_var("FORCE_TOOLS_VALIDATION_FAILURE", value),
+        None => std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE"),
+    }
+
+    Ok(())
+}
+
 /// Tests strict mode validation fails for invalid tool definitions.
 #[tokio::test]
 async fn test_tool_validation_strict_mode() -> Result<(), Box<dyn std::error::Error>> {

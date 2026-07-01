@@ -2730,7 +2730,12 @@ impl LlmApiProxy {
         let config = self.config.read().await;
         let default_provider = &config.routing.default_provider;
 
-        let models = if let Some(provider) = config.providers.get(default_provider) {
+        let models = if config.scenario.agent_type.as_deref() == Some("grok") {
+            vec![
+                "grok-build".to_string(),
+                "grok-composer-2.5-fast".to_string(),
+            ]
+        } else if let Some(provider) = config.providers.get(default_provider) {
             if !provider.models.is_empty() {
                 provider.models.clone()
             } else {
@@ -3363,10 +3368,26 @@ pub fn has_more_credentials(session_config: &SessionConfig, provider_name: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProxyConfig;
 
     // =========================================================================
     // M9 Verification: Error Classification Tests
     // =========================================================================
+
+    #[tokio::test]
+    async fn scenario_models_include_grok_models_for_grok_agent() {
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.agent_type = Some("grok".to_string());
+        let proxy = LlmApiProxy::new(config).await.expect("proxy");
+
+        let response = proxy.list_models_scenario().await.expect("models");
+        let data = response.payload["data"].as_array().expect("data array");
+        let ids: Vec<_> = data.iter().filter_map(|model| model["id"].as_str()).collect();
+
+        assert!(ids.contains(&"grok-build"));
+        assert!(ids.contains(&"grok-composer-2.5-fast"));
+    }
 
     /// Test: 401 is classified as credential error.
     #[test]

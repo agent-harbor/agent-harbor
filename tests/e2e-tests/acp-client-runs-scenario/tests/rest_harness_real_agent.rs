@@ -83,6 +83,16 @@ fn opencode_acp_command(config_path: &Path, home: &Path) -> String {
     .to_command_string()
 }
 
+fn grok_acp_command() -> String {
+    let args = AgentType::Grok.acp_args().into_iter().map(str::to_string).collect();
+
+    AcpLaunchCommand {
+        binary: PathBuf::from(AgentType::Grok.binary_name()),
+        args,
+    }
+    .to_command_string()
+}
+
 fn opencode_xdg_env(home: &Path) -> Vec<String> {
     vec![
         format!("XDG_CONFIG_HOME={}", home.join(".config").to_string_lossy()),
@@ -206,6 +216,15 @@ fn test_opencode_acp_command_matches_current_cli_and_isolates_xdg_dirs() {
         !command.contains("--pure"),
         "OpenCode ACP no longer accepts the removed --pure flag"
     );
+}
+
+#[test]
+fn test_grok_acp_command_matches_current_cli() {
+    let command = grok_acp_command();
+    let parsed = AcpLaunchCommand::from_command_string(&command).expect("parse Grok ACP command");
+
+    assert_eq!(parsed.binary, PathBuf::from(AgentType::Grok.binary_name()));
+    assert_eq!(parsed.args, vec!["agent".to_string(), "stdio".to_string()]);
 }
 
 /// Test that real agent mode requires a prompt.

@@ -24,7 +24,7 @@ use ah_core::{
     task_manager_ipc::{BoxedIpcStream, IpcListener},
     task_manager_wire::{TaskManagerMessage, socket_dir},
 };
-use ah_domain_types::AgentSoftware;
+use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_local_db::Database;
 use ah_rest_api_contract::{
     LlmProviderConfig, Session, SessionEvent, SessionStatus, SessionToolStatus,
@@ -71,6 +71,16 @@ fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
     }
 }
 
+fn is_grok_acp_launch_command(command: Option<&AcpLaunchCommand>) -> bool {
+    let Some(command) = command else {
+        return false;
+    };
+    let binary_name = command.binary.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    matches!(binary_name, "grok" | "grok.exe")
+        && command.args.first().is_some_and(|arg| arg == "agent")
+        && command.args.iter().any(|arg| arg == "stdio")
+}
+
 fn session_event_kind(event: &SessionEvent) -> &'static str {
     match event {
         SessionEvent::Status(_) => "status",
@@ -107,18 +117,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
 
 fn uses_launcher_sandbox_semantics(session: &Session) -> bool {
     session.agent.acp_stdio_launch_command.is_some()
-        || matches!(
-            session.agent.agent.software,
-            AgentSoftware::Codex
-                | AgentSoftware::Claude
-                | AgentSoftware::Copilot
-                | AgentSoftware::CursorCli
-                | AgentSoftware::Gemini
-                | AgentSoftware::Goose
-                | AgentSoftware::Amp
-                | AgentSoftware::Opencode
-                | AgentSoftware::Qwen
-        )
+        || session.agent.agent.software.has_direct_launcher()
 }
 
 fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
@@ -154,6 +153,7 @@ fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
 /// | Codex       | `OPENAI_BASE_URL` (with `/v1` suffix), `OPENAI_API_KEY`, `CODEX_API_KEY` |
 /// | Claude Code | `ANTHROPIC_BASE_URL` (without `/v1` suffix), `ANTHROPIC_API_KEY` |
 /// | Goose       | `OPENAI_HOST` (host only, no path), `OPENAI_API_KEY`           |
+/// | Grok        | `GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_API_BASE_URL`, `GROK_MODELS_BASE_URL`, `XAI_API_KEY` |
 ///
 /// # Arguments
 /// * `agent_software` - The agent software type being configured
@@ -208,6 +208,18 @@ fn configure_llm_provider_env_vars(
                 env_vars.push(("GOOSE_MODEL".to_string(), model.clone()));
             }
             debug!("Configured Goose with OPENAI_HOST and OPENAI_API_KEY");
+        }
+        AgentSoftware::Grok => {
+            env_vars.push((
+                "GROK_CLI_CHAT_PROXY_BASE_URL".to_string(),
+                base_url.to_string(),
+            ));
+            env_vars.push(("GROK_API_BASE_URL".to_string(), base_url.to_string()));
+            env_vars.push(("GROK_MODELS_BASE_URL".to_string(), base_url.to_string()));
+            env_vars.push(("XAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!(
+                "Configured Grok with GROK_CLI_CHAT_PROXY_BASE_URL, GROK_API_BASE_URL, GROK_MODELS_BASE_URL, and XAI_API_KEY"
+            );
         }
         _ => {
             // For other agents, fall back to generic OpenAI-style env vars
@@ -1175,15 +1187,18 @@ impl TaskExecutor {
         } else {
             internal_session.session.agent.agent.software.cli_arg().to_string()
         };
-        let launch_model =
-            if internal_session.session.agent.agent.software == AgentSoftware::Opencode {
-                normalize_opencode_model_for_llm_provider(
-                    &internal_session.session.agent.model,
-                    internal_session.session.llm_provider.as_ref(),
-                )
-            } else {
-                internal_session.session.agent.model.clone()
-            };
+        let launch_model = if is_grok_acp_launch_command(
+            internal_session.session.agent.acp_stdio_launch_command.as_ref(),
+        ) {
+            String::new()
+        } else if internal_session.session.agent.agent.software == AgentSoftware::Opencode {
+            normalize_opencode_model_for_llm_provider(
+                &internal_session.session.agent.model,
+                internal_session.session.llm_provider.as_ref(),
+            )
+        } else {
+            internal_session.session.agent.model.clone()
+        };
 
         // Determine the working copy mode for the agent process.
         //
@@ -3849,6 +3864,36 @@ mod tests {
     }
 
     #[test]
+    fn grok_llm_provider_env_uses_grok_proxy_vars() {
+        let provider = test_llm_provider(Some("grok-composer-2.5-fast"));
+        let mut env_vars = Vec::new();
+
+        configure_llm_provider_env_vars(&AgentSoftware::Grok, &provider, &mut env_vars);
+
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+        assert_eq!(
+            env.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(provider.base_url.as_str()),
+            "Grok headless launches must use the CLI-chat proxy env route"
+        );
+        assert_eq!(
+            env.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(provider.base_url.as_str()),
+            "Grok headless launches must route Responses API calls through the local proxy"
+        );
+        assert_eq!(
+            env.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(provider.base_url.as_str()),
+            "Grok headless launches must use the documented model endpoint override"
+        );
+        assert_eq!(env.get("XAI_API_KEY").map(String::as_str), Some("test-key"));
+        assert!(
+            !env.contains_key("OPENAI_BASE_URL"),
+            "plain Grok launches should not rely on the generic OpenAI base URL fallback"
+        );
+    }
+
+    #[test]
     fn opencode_rest_model_is_normalized_only_for_custom_llm_provider() {
         let provider = test_llm_provider(Some("test-model"));
 
@@ -4608,6 +4653,42 @@ mod tests {
         assert_eq!(client_args.common.allow_containers, Some(false));
         assert_eq!(client_args.common.allow_vms, Some(false));
         assert_eq!(client_args.common.allow_kvm, Some(false));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grok_rest_sandbox_uses_launcher_semantics() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Grok;
+        request.agents[0].model = "grok-composer-2.5-fast".to_string();
+        request.agents[0].acp_stdio_launch_command = None;
+        request.sandbox = Some(SandboxConfig {
+            allow_network: Some(false),
+            containers: Some(false),
+            ..SandboxConfig::default()
+        });
+
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session should exist");
+
+        let args = sandbox_extra_cli_args_for_session(&session.session);
+
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some("__enable_sandbox"),
+            "REST Grok sessions must remove the launcher --no-sandbox baseline instead of appending legacy --sandbox"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--sandbox"),
+            "Grok direct launchers do not accept the legacy ah agent start --sandbox flag: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--allow-network", "false"]),
+            "Grok sandbox policy should forward explicit network setting: {args:?}"
+        );
 
         Ok(())
     }

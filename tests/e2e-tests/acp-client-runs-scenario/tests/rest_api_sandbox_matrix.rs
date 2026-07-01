@@ -1775,6 +1775,7 @@ async fn test_rest_api_fs_verification_comprehensive() -> Result<()> {
 /// | Codex | ACP via LLM Proxy | llm-api-proxy binary |
 /// | Claude Code | ACP via LLM Proxy | llm-api-proxy binary |
 /// | Goose | ACP via LLM Proxy | llm-api-proxy binary |
+/// | Grok | ACP via LLM Proxy | llm-api-proxy binary |
 ///
 /// Real agent testing requires:
 /// 1. LLM API Proxy running to intercept and mock LLM responses
@@ -1888,6 +1889,7 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Goose,
+        AgentType::Grok,
     ]
     .into_iter()
     .filter(|&agent| caps.is_agent_available(agent))
@@ -2241,6 +2243,7 @@ async fn test_real_agents_via_rest_api_inner() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Goose,
+        AgentType::Grok,
     ]
     .into_iter()
     .filter(|&agent| caps.is_agent_available(agent))

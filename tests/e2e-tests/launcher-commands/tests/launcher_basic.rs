@@ -11,6 +11,7 @@
 //! - `llm-api-proxy` binary (cargo build -p llm-api-proxy)
 //! - `codex` binary (agent must be installed)
 
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -31,34 +32,15 @@ fn require_ah_bin() -> std::path::PathBuf {
     bin
 }
 
-/// Test that `ah codex` with the basic_launcher scenario creates `greeting.txt`.
-///
-/// This test:
-/// 1. Creates a temp directory as workspace with an initial commit
-/// 2. Starts the LLM mock server (llm-api-proxy test-server)
-/// 3. Runs `ah codex --non-interactive --no-sandbox "..." --llm-api <url>`
-/// 4. Verifies greeting.txt exists in the temp directory
-#[tokio::test]
-async fn test_codex_basic_launcher() -> Result<()> {
-    // The Codex agent is provided unconditionally by the project's Nix
-    // dev-shell (see flake/devshell). Per M14 strict-test rules we assert
-    // its presence rather than gracefully skip.
+fn require_agent_binary(agent_binary: &str) {
     assert!(
-        which::which("codex").is_ok(),
-        "codex must be on PATH (provided by the Nix dev-shell). \
+        which::which(agent_binary).is_ok(),
+        "{agent_binary} must be on PATH (provided by the Nix dev-shell). \
          Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
     );
+}
 
-    let ah_bin = require_ah_bin();
-
-    let tmp = tempfile::tempdir()?;
-    let workspace = tmp.path();
-    let fake_home = workspace.join(".test-home");
-    let ah_home = workspace.join(".test-ah-home");
-    std::fs::create_dir_all(&fake_home)?;
-    std::fs::create_dir_all(&ah_home)?;
-
-    // Initialize a git repo with an initial commit (needed for git worktree)
+fn init_git_workspace(workspace: &Path) -> Result<()> {
     let git_init = Command::new("git").args(["init"]).current_dir(workspace).output()?;
     assert!(git_init.status.success(), "git init failed");
     let _ = Command::new("git")
@@ -76,7 +58,43 @@ async fn test_codex_basic_launcher() -> Result<()> {
         .current_dir(workspace)
         .output();
 
-    // Start the LLM API Proxy mock server (built by `just test-rust`)
+    Ok(())
+}
+
+fn file_count_recursive(path: &Path) -> Result<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
+
+    let mut count = 0;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            count += file_count_recursive(&path)?;
+        } else {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+async fn run_basic_launcher_scenario(
+    launcher: &str,
+    proxy_agent_type: &str,
+    extra_args: &[&str],
+) -> Result<()> {
+    require_agent_binary(launcher);
+    let ah_bin = require_ah_bin();
+
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path();
+    let fake_home = workspace.join(".test-home");
+    let ah_home = workspace.join(".test-ah-home");
+    std::fs::create_dir_all(&fake_home)?;
+    std::fs::create_dir_all(&ah_home)?;
+    init_git_workspace(workspace)?;
+
     let scenario_file = resolve_scenario_file("tests/scenarios/launcher/basic_launcher.yaml");
     assert!(
         scenario_file.exists(),
@@ -84,7 +102,7 @@ async fn test_codex_basic_launcher() -> Result<()> {
         scenario_file.display()
     );
 
-    let mut proxy = ProxyHandle::spawn(&scenario_file, "codex", workspace).await.expect(
+    let mut proxy = ProxyHandle::spawn(&scenario_file, proxy_agent_type, workspace).await.expect(
         "Failed to spawn llm-api-proxy test-server.\n\
              Build it with: cargo build -p llm-api-proxy\n\
              Or run the full suite: just test-rust",
@@ -92,23 +110,26 @@ async fn test_codex_basic_launcher() -> Result<()> {
 
     let llm_api_url = format!("{}/v1", proxy.base_url());
 
-    // Run `ah codex` as a real process (prompt is positional) with a bounded
+    // Run `ah <launcher>` as a real process (prompt is positional) with a bounded
     // wait so a hung child does not hang the test runner. `kill_on_drop`
     // ensures the child is killed cross-platform when the future holding
     // its handle is dropped (e.g. when the timeout below fires).
-    let child = TokioCommand::new(&ah_bin)
-        .args([
-            "codex",
-            "--non-interactive",
-            "--no-sandbox",
-            "--working-copy",
-            "in-place",
-            "--llm-api",
-            &llm_api_url,
-            "--cwd",
-            workspace.to_str().unwrap(),
-            "Write a greeting file",
-        ])
+    let mut cmd = TokioCommand::new(&ah_bin);
+    cmd.args([
+        launcher,
+        "--non-interactive",
+        "--no-sandbox",
+        "--working-copy",
+        "in-place",
+        "--llm-api",
+        &llm_api_url,
+        "--cwd",
+        workspace.to_str().unwrap(),
+    ]);
+    cmd.args(extra_args);
+    cmd.arg("Write a greeting file");
+
+    let child = cmd
         .env("NO_COLOR", "1")
         .env("_AH_TEST_HOME", &fake_home)
         .env("AH_HOME", &ah_home)
@@ -122,7 +143,7 @@ async fn test_codex_basic_launcher() -> Result<()> {
         match tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await {
             Ok(wait_result) => wait_result
                 .unwrap_or_else(|e| panic!("Failed to run ah binary at {:?}: {}", ah_bin, e)),
-            Err(_) => panic!("`ah codex` timed out after 120 seconds"),
+            Err(_) => panic!("`ah {launcher}` timed out after 120 seconds"),
         };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -134,7 +155,7 @@ async fn test_codex_basic_launcher() -> Result<()> {
     // Verify the command succeeded
     assert!(
         output.status.success(),
-        "ah codex failed with exit code {:?}\nstdout:\n{}\nstderr:\n{}",
+        "ah {launcher} failed with exit code {:?}\nstdout:\n{}\nstderr:\n{}",
         output.status.code(),
         stdout,
         stderr
@@ -148,6 +169,38 @@ async fn test_codex_basic_launcher() -> Result<()> {
         stdout,
         stderr
     );
+    let greeting = std::fs::read_to_string(&greeting_file)?;
+    assert!(
+        greeting.contains("Hello from launcher test"),
+        "greeting.txt should contain the scripted proxy response, got: {greeting:?}"
+    );
+
+    let request_count = file_count_recursive(proxy.agent_requests_dir())?;
+    assert!(
+        request_count > 0,
+        "expected llm-api-proxy to archive at least one {proxy_agent_type} request under {}, \
+         proving --llm-api was used by ah {launcher}",
+        proxy.agent_requests_dir().display()
+    );
 
     Ok(())
+}
+
+/// Test that `ah codex` with the basic_launcher scenario creates `greeting.txt`.
+///
+/// This test:
+/// 1. Creates a temp directory as workspace with an initial commit
+/// 2. Starts the LLM mock server (llm-api-proxy test-server)
+/// 3. Runs `ah codex --non-interactive --no-sandbox "..." --llm-api <url>`
+/// 4. Verifies greeting.txt exists in the temp directory
+#[tokio::test]
+async fn test_codex_basic_launcher() -> Result<()> {
+    run_basic_launcher_scenario("codex", "codex", &[]).await
+}
+
+/// Verifies that `ah grok` executes the basic launcher scenario through the
+/// LLM API proxy and writes the expected file artifact.
+#[tokio::test]
+async fn launcher_grok_basic_scenario() -> Result<()> {
+    run_basic_launcher_scenario("grok", "grok", &["--llm-api-key", "xai-test-key"]).await
 }

@@ -61,6 +61,28 @@ fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
 }
 
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn require_grok_matrix_prerequisites() {
+    assert!(
+        which::which("grok").is_ok(),
+        "grok must be on PATH for Grok filesystem-isolation matrix coverage"
+    );
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH for Grok filesystem-isolation matrix coverage"
+    );
+}
+
 /// Initialize tracing for tests
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -731,6 +753,51 @@ async fn test_write_isolation_via_rest_api() {
     assert!(
         results.has_fs_isolation(),
         "Filesystem isolation check failed - marker files may have leaked to source"
+    );
+}
+
+/// Covers the Grok real-agent cell in the filesystem-isolation REST API matrix.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_grok_write_isolation_via_rest_api() {
+    init_tracing();
+    require_grok_matrix_prerequisites();
+
+    let caps = TestFilesystemCapabilities::detect();
+    assert!(
+        caps.git_ready,
+        "git worktree support is required for Grok filesystem-isolation matrix coverage"
+    );
+
+    let scenario_path = scenarios_dir().join("fs_verification/write_marker_real.yaml");
+    assert!(
+        scenario_path.exists(),
+        "Scenario file not found at {}",
+        scenario_path.display()
+    );
+
+    let config = SandboxedMatrixConfig {
+        agents: vec![AgentType::Grok],
+        working_copy_modes: vec!["git_worktree".to_string()],
+        sandbox_profiles: vec![SandboxProfile::Disabled],
+        timeout: Duration::from_secs(180),
+        execution_modes: vec![ExecutionMode::RestApi],
+        log_dir: Some(repo_root().join("target/m13-grok-matrix-logs/fs-isolation")),
+    };
+
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Grok filesystem-isolation REST matrix infrastructure should not fail");
+
+    info!("{}", results.detailed_report());
+
+    assert_eq!(results.cells.len(), 1);
+    assert_eq!(results.skipped_count(), 0, "Grok cell must not be skipped");
+    assert_eq!(results.failed_count(), 0, "{}", results.detailed_report());
+    assert_eq!(results.passed_count(), 1, "{}", results.detailed_report());
+    assert!(
+        results.has_fs_isolation(),
+        "Grok git_worktree cell must verify write isolation: {}",
+        results.detailed_report()
     );
 }
 

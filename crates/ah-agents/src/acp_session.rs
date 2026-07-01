@@ -90,6 +90,17 @@ fn resolve_acp_file_path(workspace_dir: &Option<PathBuf>, path_str: &str) -> Pat
     }
 }
 
+fn jsonrpc_error_summary(value: &Value) -> Option<String> {
+    let error = value.get("error")?;
+    let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("unknown error");
+    let data = error.get("data").map(Value::to_string);
+
+    Some(match data {
+        Some(data) => format!("{message}: {data}"),
+        None => message.to_string(),
+    })
+}
+
 fn write_acp_text_file(
     workspace_dir: &Option<PathBuf>,
     path_str: &str,
@@ -852,8 +863,14 @@ impl AcpAgentSession {
             "Received session/new response"
         );
 
-        // Parse session/new response to extract agent's session ID
+        // Parse session/new response to extract agent's session ID.
         if let Ok(response_val) = serde_json::from_str::<Value>(&session_new_response) {
+            if let Some(error) = jsonrpc_error_summary(&response_val) {
+                self.entry.set_state(SessionState::Failed).await;
+                *self.ended.lock().await = true;
+                return Err(anyhow::anyhow!("ACP session/new failed: {error}"));
+            }
+
             if let Some(result) = response_val.get("result") {
                 if let Some(agent_sid) = result.get("sessionId").and_then(|s| s.as_str()) {
                     if agent_sid != self.entry.session_id() {
@@ -2683,6 +2700,60 @@ mod tests {
         assert_eq!(config.protocol_version, 1);
         assert_eq!(config.pty_cols, 120);
         assert_eq!(config.pty_rows, 40);
+    }
+
+    #[test]
+    fn jsonrpc_error_summary_includes_message_and_data() {
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {
+                "code": -32602,
+                "message": "Invalid params",
+                "data": "invalid session id"
+            }
+        });
+
+        assert_eq!(
+            jsonrpc_error_summary(&value).as_deref(),
+            Some("Invalid params: \"invalid session id\"")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_fails_when_session_new_returns_error() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"id":2'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid params","data":"Invalid UUID format for _meta.sessionId"}}'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: PathBuf::from("sh"),
+                args: vec!["-c".to_string(), script.to_string()],
+            },
+            ..Default::default()
+        };
+
+        let mut session = AcpAgentSession::new("not-a-uuid".to_string(), config).expect("session");
+        let err = session.start().await.expect_err("session/new error should fail start");
+        let message = err.to_string();
+
+        assert!(
+            message.contains("ACP session/new failed: Invalid params"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(session.state(), SessionState::Failed);
+        assert!(session.is_ended());
     }
 
     #[test]

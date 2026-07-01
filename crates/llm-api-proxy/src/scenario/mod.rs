@@ -785,6 +785,16 @@ impl ScenarioPlayer {
 
         let valid_tools = self.tool_profiles.valid_tools_for_agent_type(agent_type_enum);
 
+        if Self::agent_request_archive_override_set() {
+            self.save_agent_request(
+                request_body,
+                "observed_tools",
+                "Capturing observed tool-bearing request",
+                agent_version,
+                headers,
+            )?;
+        }
+
         for tool_def in tool_definitions {
             if let Some(tool_name) = tool_def.get("name").and_then(|n| n.as_str()) {
                 // Force validation failure if FORCE_TOOLS_VALIDATION_FAILURE is set
@@ -825,6 +835,10 @@ impl ScenarioPlayer {
         }
 
         Ok(())
+    }
+
+    fn agent_request_archive_override_set() -> bool {
+        std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR").is_some_and(|dir| !dir.is_empty())
     }
 
     /// Handle FORCE_TOOLS_VALIDATION_FAILURE environment variable for tool changes tracking
@@ -2423,6 +2437,11 @@ impl ScenarioSession {
                         actual.is_empty()
                     } else {
                         actual.contains(expected)
+                            || Self::write_file_created_result_matches(
+                                scenario_tool_use,
+                                expected,
+                                actual,
+                            )
                     })
                 }
                 (serde_yaml::Value::String(expected), serde_json::Value::Array(content_blocks)) => {
@@ -2445,6 +2464,51 @@ impl ScenarioSession {
             // If no expected result in scenario, accept any tool result
             Ok(true)
         }
+    }
+
+    fn write_file_created_result_matches(
+        scenario_tool_use: &serde_yaml::Value,
+        expected: &str,
+        actual: &str,
+    ) -> bool {
+        let expected = expected.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !matches!(
+            expected.as_str(),
+            "file created" | "file created successfully"
+        ) {
+            return false;
+        }
+
+        let tool_name = scenario_tool_use
+            .get("toolName")
+            .or_else(|| scenario_tool_use.get("tool_name"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        if !matches!(tool_name, "writeFile" | "write") {
+            return false;
+        }
+
+        let actual_lower = actual.trim().to_ascii_lowercase();
+        if !actual_lower.starts_with("the file ") || !actual_lower.contains(" has been created") {
+            return false;
+        }
+
+        Self::scenario_tool_path(scenario_tool_use).is_some_and(|path| {
+            let path = path.trim();
+            !path.is_empty()
+                && (actual.contains(path)
+                    || std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| !name.is_empty() && actual.contains(name)))
+        })
+    }
+
+    fn scenario_tool_path(scenario_tool_use: &serde_yaml::Value) -> Option<&str> {
+        let args = scenario_tool_use.get("args")?;
+        ["path", "filePath", "target_file", "targetFile"]
+            .iter()
+            .find_map(|key| args.get(*key)?.as_str())
     }
 
     /// Find the next response in the scenario sequentially (fallback for backward compatibility)
@@ -7509,6 +7573,92 @@ timeline:
             .as_str()
             .expect("scripted follow-up content");
         assert_eq!(matching_content, "Test completed successfully");
+    }
+
+    #[test]
+    fn grok_write_file_created_tool_result_advances_to_follow_up_response() {
+        let mut log =
+            TestLog::new("grok_write_file_created_tool_result_advances_to_follow_up_response");
+        let scenario = parse_scenario(
+            r#"
+name: grok_write_follow_up
+timeline:
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll create a greeting file for you."
+  - agentToolUse:
+      toolName: writeFile
+      args:
+        path: greeting.txt
+        text: Hello from launcher test
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Created greeting.txt successfully"
+"#,
+        );
+        let mut session = make_session(None);
+        session.agent_type = tool_profiles::AgentSoftware::Grok;
+
+        let prompt = openai_responses_user_request("Write a greeting file", true);
+        let first = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &prompt,
+                crate::converters::ApiFormat::OpenAIResponses,
+                true,
+            )
+            .expect("initial prompt should produce Grok write tool call");
+        let first_sse = first.sse_data.as_deref().expect("streaming response");
+        let _ = writeln!(log.file, "first_sse={first_sse}");
+        assert!(
+            first_sse.contains("\"name\":\"write\""),
+            "initial Grok response should use current write tool shape: {first_sse}"
+        );
+        assert_eq!(
+            session.current_event_index, 2,
+            "initial response should consume the scripted write tool use"
+        );
+
+        let follow_up_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "call_grok_write",
+                    "output": "The file /tmp/ah-launcher/greeting.txt has been created."
+                }],
+                "stream": true
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-grok-write-follow-up".to_string(),
+            streaming: true,
+        };
+
+        let follow_up = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::NextResponse,
+                &follow_up_request,
+                crate::converters::ApiFormat::OpenAIResponses,
+                true,
+            )
+            .expect("Grok write success output should advance to follow-up response");
+        let sse = follow_up.sse_data.as_deref().expect("streaming follow-up");
+        let _ = writeln!(log.file, "follow_up_sse={sse}");
+        assert_eq!(
+            collect_openai_responses_sse_text(sse),
+            "Created greeting.txt successfully"
+        );
+        assert_eq!(
+            session.current_event_index, 3,
+            "follow-up response should advance past the terminal llmResponse"
+        );
     }
 
     #[test]

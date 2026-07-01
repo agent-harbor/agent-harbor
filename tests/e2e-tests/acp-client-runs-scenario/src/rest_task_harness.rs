@@ -177,6 +177,22 @@ impl SpawnMode {
     }
 }
 
+fn model_for_acp_launch_command(command: &AcpLaunchCommand) -> String {
+    if config_gen::is_opencode_launch_command(command) {
+        return config_gen::OPENCODE_TEST_MODEL_ID.to_string();
+    }
+
+    let binary_name = command.binary.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if matches!(binary_name, "grok" | "grok.exe")
+        && command.args.first().is_some_and(|arg| arg == "agent")
+        && command.args.iter().any(|arg| arg == "stdio")
+    {
+        return config_gen::GROK_TEST_MODEL_ID.to_string();
+    }
+
+    "test-model".to_string()
+}
+
 /// RestTaskManager harness implementation.
 ///
 /// This harness tests scenario execution through the REST API infrastructure,
@@ -645,11 +661,7 @@ impl RestTaskHarness {
 
         // Build the agent launch command based on spawn mode
         let acp_launch_cmd = self.build_launch_command()?;
-        let model = if config_gen::is_opencode_launch_command(&acp_launch_cmd) {
-            config_gen::OPENCODE_TEST_MODEL_ID.to_string()
-        } else {
-            "test-model".to_string()
-        };
+        let model = model_for_acp_launch_command(&acp_launch_cmd);
 
         // Build AgentChoice with the ACP launch command
         let agent_choice = AgentChoice {
@@ -1769,6 +1781,20 @@ mod tests {
         let mock_real = SpawnMode::mock_agent_real(Duration::from_secs(60));
         assert!(mock_real.is_real_agent());
         assert_eq!(mock_real.timeout(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn grok_real_agent_mode_uses_grok_model() -> Result<()> {
+        let command = AcpLaunchCommand::from_command_string("grok agent stdio")
+            .map_err(anyhow::Error::msg)?;
+
+        assert_eq!(
+            model_for_acp_launch_command(&command),
+            config_gen::GROK_TEST_MODEL_ID,
+            "Grok ACP rejects the generic test-model before making LLM proxy requests"
+        );
+
+        Ok(())
     }
 
     /// Tests ensure_server_started sets server_addr after startup.

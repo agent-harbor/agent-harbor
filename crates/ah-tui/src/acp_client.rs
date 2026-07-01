@@ -679,6 +679,10 @@ async fn start_session_and_send_initial_prompt(
     Ok(())
 }
 
+fn new_tui_acp_session_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
 /// Very small TaskManager stub to satisfy the Agent Activity loop.
 struct NullTaskManager {
     tx: tokio::sync::broadcast::Sender<CoreSessionEvent>,
@@ -2374,7 +2378,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         .build();
 
     // Create session ID
-    let session_id = format!("tui-session-{}", Uuid::new_v4());
+    let session_id = new_tui_acp_session_id();
 
     // Create TuiAcpSession
     let mut session = ah_agents::TuiAcpSession::new(session_id.clone(), session_config)?;
@@ -3470,6 +3474,14 @@ mod tests {
             session.calls,
             vec!["start".to_string(), "prompt:hello".to_string()]
         );
+    }
+
+    #[test]
+    fn tui_acp_session_ids_are_uuid_shaped() {
+        let session_id = new_tui_acp_session_id();
+
+        uuid::Uuid::parse_str(&session_id)
+            .unwrap_or_else(|err| panic!("session id should parse as UUID: {session_id}: {err}"));
     }
 
     #[test]

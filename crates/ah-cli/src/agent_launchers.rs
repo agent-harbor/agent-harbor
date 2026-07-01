@@ -165,7 +165,13 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
             "AH_CURSOR_FORCE_HTTP1_AGENT",
             "NODE_OPTIONS",
         ],
-        AgentSoftware::Grok => &["XAI_API_KEY", "GROK_HOME", "GROK_CLI_CHAT_PROXY_BASE_URL"],
+        AgentSoftware::Grok => &[
+            "XAI_API_KEY",
+            "GROK_HOME",
+            "GROK_CLI_CHAT_PROXY_BASE_URL",
+            "GROK_API_BASE_URL",
+            "GROK_MODELS_BASE_URL",
+        ],
         _ => &[],
     };
 
