@@ -366,11 +366,30 @@ credential** that:
   the SDK list (sandbox/fleet/runtime endpoints, admin endpoints,
   onboarding endpoints, user preferences, billing).
 
-The credential is passed to the agent process via an environment
-variable (`AH_SDK_TOKEN`) plus `AH_SDK_BASE_URL`, both of which the
-language wrappers pick up automatically. Agents that bypass the
-wrappers and use raw HTTP must set the `Authorization: AhSdkToken
-<token>` header themselves.
+The credential is exposed to the agent process **without placing a usable
+bearer token in the agent's own readable environment** — a plaintext
+`AH_SDK_TOKEN` env var would be **ambient authority** an LLM-driven agent
+could be prompt-injected into reading (`env`) and exfiltrating, and because
+a plain bearer has **no sender constraint** a thief could replay it from the
+public internet to spawn sub-sessions, spoof `channels.notify`, or drive
+`feedback.ask`. Instead, for any agent that is prompt-injectable (all
+third-party-BYOS sessions, and by default all sessions), the SDK is reached
+through **one of**:
+
+- **A local domain socket brokered by a non-LLM supervisor** (the
+  `ah` enrollment/executor daemon): the agent connects to a UNIX socket
+  (`AH_SDK_SOCK`); the daemon authenticates the peer via OS **`SO_PEERCRED`**
+  (uid/pid), attaches the task/tenant identity server-side, and proxies to
+  the platform. No token lives in agent-readable memory or env; stealing the
+  socket path grants nothing off-host.
+- **Or a sender-constrained (DPoP/mTLS) SDK token whose private key is held
+  by that out-of-process supervisor**, which signs each SDK request on the
+  agent's behalf. The agent never holds a replayable bearer.
+
+Language wrappers pick up `AH_SDK_SOCK` (or the supervisor endpoint)
+automatically. A raw bearer in `AH_SDK_TOKEN` is permitted **only** for a
+fully-trusted, non-third-party local context and is never used for a
+third-party-reachable agent.
 
 A Manager Agent cannot mint additional tokens. M19 mints only the
 manager's task-scoped token. Narrower per-sub-session SDK tokens for

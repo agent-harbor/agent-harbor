@@ -186,36 +186,39 @@ the parsed payloads:
   (and pattern-detected) secret values in the system prompt, messages,
   tool-result content, and tool-call inputs are replaced with stable placeholder
   tokens, so the provider never receives the real value.
-- **Response path:** before the response (including streaming SSE chunks) reaches
-  the agent, placeholder tokens are replaced back with the real secret value, so
-  the agent stays fully functional — a tool call that writes a shielded key writes
-  the _real_ key, not a redaction marker.
-- **Egress redaction is enforced at the MCP-relay boundary, NOT by selective
-  un-shielding at the MITM layer.** The MITM proxy un-shields **indiscriminately** (every
-  placeholder → real value) so the agent stays functional and there is **no
-  parser-differential** to exploit: if the proxy tried to decide *at the network layer*
-  whether a placeholder sits inside a "site-writeback tool call" vs. conversational text,
-  an attacker could prompt the LLM to format the tool call with malformed JSON,
-  chunk-boundary splits, or nested markdown that a lenient agent parser extracts but the
-  proxy's stream-parser misses — mis-classifying it as text and un-shielding it into
-  plaintext that the agent then forwards to the site. The proxy must not make that
-  judgement. Instead, **irreversible secret redaction on egress happens where the payload
-  is already parsed and unambiguous — the MCP relay boundary**, which receives structured
-  JSON-RPC tool-invocation frames from the agent and the structured site-facing event
-  stream. Before **anything** crosses the AH boundary toward a third party, the relay
-  runs the shielding detector as an **irreversible** scan over:
-  - the **arguments of any `site-writeback`/`cross-connector` (third-party-routed) tool
-    call**, and
-  - the **site-facing session event stream** (`Thought`/`Answer`/trace/AHR excerpts on
-    `/tp/{cid}/relay`) — a prompt-injected agent can read `~/.ssh/id_rsa` and simply
-    **repeat the secret in its final text**, which the MITM un-shields to plaintext and
-    the relay would otherwise broadcast to the site; the event stream is a
-    `site-writeback` egress sink and gets the same irreversible redaction.
-
-  Reversible un-shielding to the real value is permitted **only** for payloads executing
-  in a **local/trusted** environment, never for anything routed to a third party. This
-  composes with the integration spec's rule that a third-party-routed tool's *arguments*
-  and the site event stream are egress sinks.
+- **Response path — trusted-session vs. untrusted-session behavior differs, because a
+  reversible un-shield + an LLM is a de-obfuscation oracle.** For a **fully trusted local
+  session** (no third-party grant, the agent and its outputs are trusted), placeholder
+  tokens may be replaced back with the real value before the response reaches the agent,
+  so a tool call that writes a shielded key writes the _real_ key. **This reversible
+  un-shielding is UNSAFE for any session reachable by a third party and MUST NOT be
+  used there** — no content scan at the egress boundary can save it, because the agent
+  is an **obfuscation oracle**: prompt-injected to `echo '<SECRET_1>' | base64`, the MITM
+  un-shields the placeholder, the agent base64-encodes the *real* secret, and the LLM
+  hands the encoded string to a site-writeback tool; a relay scanner looking for the
+  plaintext finds nothing and forwards it. Chunking, hex, ROT13, chunk-splitting, etc.
+  generalize the bypass. Content scanning at a boundary cannot defeat an oracle.
+- **Untrusted/third-party sessions: the agent NEVER receives plaintext.** Placeholders
+  stay placeholders in every agent-readable surface — shell env, files, memory, model
+  I/O, tool results, and the site-facing event stream. A secret is resolved to its real
+  value **only inside a trusted, out-of-process egress broker at the moment of use** for
+  a **vetted destination** (e.g. an authenticated-HTTP-request broker tool that consumes
+  `<SECRET_1>`, substitutes the real value into the outbound request it makes itself, and
+  **never returns the plaintext or the raw response body to the agent's readable
+  state**). The agent orchestrates *by placeholder*; it never holds the cleartext, so
+  there is nothing for it to launder. This is the standard secret-broker pattern and it
+  is the only design that survives an LLM-controlled agent.
+- **Defense-in-depth at the MCP-relay boundary (still required).** The MITM never makes
+  the "is this a site-writeback tool call?" judgement (a network-layer parser-differential
+  an attacker could exploit). Independently, before **anything** crosses the AH boundary
+  to a third party — the **arguments of any `site-writeback`/`cross-connector` tool call**
+  and the **site-facing session event stream** (`/tp/{cid}/relay`) — the relay runs an
+  **irreversible** placeholder/secret scan using a **stateful streaming matcher**
+  (streaming Aho-Corasick / rolling buffer of at least the longest secret+pattern), so a
+  secret **split across stream chunks** (`sk-ant-12` ‖ `3456789`) cannot slip through a
+  stateless per-chunk check; emission is delayed until no partial-match state is pending.
+  With placeholders-only for untrusted sessions there is normally no plaintext to catch
+  here, but the scan stays as a backstop against any residual real value.
 
 This is distinct from credential brokering (which protects the provider auth
 credential and is handled by proxy-side credential management) and from
