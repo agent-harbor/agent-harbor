@@ -1,0 +1,261 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Analytics screen rendering (Session-Analytics **M5**).
+//!
+//! Draws the [`AnalyticsViewModel`]'s selected-tier [`ah_analytics::AnalyticsView`]:
+//! a scope tab strip (session / project / global) followed by the metric
+//! sections — prevented halts, agent wait time, CPU/IO ratio, models, tokens,
+//! snapshots + disk footprint, session activity, and the context-size heatmap
+//! bucketed by agent role. Per `specs/Public/Session-Analytics.md`
+//! §"Analytics Screen" and `specs/Public/TUI-PRD.md` (dashboard header entry).
+
+use ah_analytics::{AnalyticsView, HeatmapSection};
+use ratatui::{prelude::*, widgets::*};
+
+use crate::theme::Theme;
+use crate::view_model::analytics_model::AnalyticsViewModel;
+
+/// The heatmap shading ramp (low → high occupancy).
+const HEATMAP_RAMP: [char; 5] = [' ', '░', '▒', '▓', '█'];
+
+/// Render the Analytics screen into `area`.
+pub fn render_analytics_screen(
+    frame: &mut Frame<'_>,
+    view_model: &AnalyticsViewModel,
+    area: Rect,
+    theme: &Theme,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .title(Span::styled(
+            " Analytics ",
+            Style::default().fg(theme.primary).bold(),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // scope tabs
+            Constraint::Length(1), // spacer
+            Constraint::Min(1),    // metric sections
+        ])
+        .split(inner);
+
+    render_scope_tabs(frame, view_model, chunks[0], theme);
+    render_sections(frame, view_model.current_view(), chunks[2], theme);
+}
+
+fn render_scope_tabs(
+    frame: &mut Frame<'_>,
+    view_model: &AnalyticsViewModel,
+    area: Rect,
+    theme: &Theme,
+) {
+    let mut spans: Vec<Span> = Vec::new();
+    for (idx, tier) in view_model.tiers().into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("  ", Style::default().fg(theme.muted)));
+        }
+        let selected = idx == view_model.selected_index();
+        let style = if selected {
+            Style::default().fg(theme.primary).bold().underlined()
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        spans.push(Span::styled(tier.label(), style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_sections(frame: &mut Frame<'_>, view: &AnalyticsView, area: Rect, theme: &Theme) {
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Prevented halts.
+    section_header(&mut lines, "Halts prevented", theme);
+    lines.push(metric_line(
+        "total",
+        &view.prevented_halts.total.to_string(),
+        theme,
+    ));
+    for kind in &view.prevented_halts.by_kind {
+        lines.push(metric_line(
+            &format!("  {}", kind.label),
+            &kind.value.to_string(),
+            theme,
+        ));
+    }
+
+    // Agent wait time.
+    section_header(&mut lines, "Agent wait time", theme);
+    lines.push(metric_line(
+        "total",
+        &format!("{} ms", view.wait_time.total_ms),
+        theme,
+    ));
+    for cat in &view.wait_time.by_category {
+        lines.push(metric_line(
+            &format!("  {}", cat.label),
+            &format!("{} ms", cat.value),
+            theme,
+        ));
+    }
+
+    // CPU / IO ratio.
+    section_header(&mut lines, "CPU / IO ratio", theme);
+    let ratio = view
+        .cpu_io
+        .cpu_to_io_ratio
+        .map(|r| format!("{r:.2}"))
+        .unwrap_or_else(|| "—".to_string());
+    lines.push(metric_line("cpu/io", &ratio, theme));
+    for row in &view.cpu_io.by_command {
+        lines.push(metric_line(
+            &format!("  {}", row.command),
+            &format!("{}µs · {}B", row.cpu_time_us, row.io_bytes),
+            theme,
+        ));
+    }
+
+    // Models used.
+    section_header(&mut lines, "Models used", theme);
+    if view.models.is_empty() {
+        lines.push(metric_line("  (none)", "", theme));
+    }
+    for model in &view.models {
+        lines.push(metric_line(
+            &format!("  {}", model.label),
+            &model.value.to_string(),
+            theme,
+        ));
+    }
+
+    // Tokens.
+    section_header(&mut lines, "Tokens", theme);
+    lines.push(metric_line("input", &view.tokens.input.to_string(), theme));
+    lines.push(metric_line(
+        "output",
+        &view.tokens.output.to_string(),
+        theme,
+    ));
+    lines.push(metric_line(
+        "cached",
+        &view.tokens.cached.to_string(),
+        theme,
+    ));
+    lines.push(metric_line(
+        "total",
+        &view.tokens.total().to_string(),
+        theme,
+    ));
+
+    // Snapshots + disk footprint.
+    section_header(&mut lines, "Changes recorded", theme);
+    lines.push(metric_line(
+        "snapshots",
+        &view.snapshots.snapshot_count.to_string(),
+        theme,
+    ));
+    lines.push(metric_line(
+        "disk",
+        &format!(
+            "{} MB nominal · {} MB reclaimable",
+            view.snapshots.total_nominal_bytes / (1024 * 1024),
+            view.snapshots.total_reclaimable_bytes / (1024 * 1024)
+        ),
+        theme,
+    ));
+
+    // Session activity + human response.
+    section_header(&mut lines, "Session activity", theme);
+    lines.push(metric_line(
+        "non-idle",
+        &format!("{} ms", view.activity.non_idle_ms),
+        theme,
+    ));
+    lines.push(metric_line(
+        "avg turn",
+        &opt_ms(view.activity.avg_turn_ms),
+        theme,
+    ));
+    lines.push(metric_line(
+        "avg idle",
+        &opt_ms(view.activity.avg_idle_ms),
+        theme,
+    ));
+    lines.push(metric_line(
+        "avg human response",
+        &opt_ms(view.human_response.avg_response_ms),
+        theme,
+    ));
+
+    // Context heatmap (role × time).
+    section_header(&mut lines, "Context heatmap (role × time)", theme);
+    render_heatmap_lines(&mut lines, &view.context_heatmap, theme);
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, area);
+}
+
+fn render_heatmap_lines(lines: &mut Vec<Line>, heatmap: &HeatmapSection, theme: &Theme) {
+    if heatmap.roles.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no context-occupancy samples)",
+            Style::default().fg(theme.muted),
+        )));
+        return;
+    }
+    for role in &heatmap.roles {
+        let mut spans: Vec<Span> = vec![Span::styled(
+            format!("  {role:<16}"),
+            Style::default().fg(theme.text),
+        )];
+        for cell in heatmap.cells_for_role(role) {
+            spans.push(Span::styled(
+                heatmap_glyph(cell.occupancy).to_string(),
+                Style::default().fg(theme.primary),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+}
+
+/// Map an occupancy value to a shading glyph. Occupancy percent is a fraction in
+/// `[0, 1]`; absolute-token values (window unknown) are softly capped.
+fn heatmap_glyph(occupancy: f64) -> char {
+    let intensity = if occupancy <= 1.0 {
+        occupancy.max(0.0)
+    } else {
+        (occupancy / 200_000.0).min(1.0)
+    };
+    let idx = ((intensity * (HEATMAP_RAMP.len() as f64 - 1.0)).round() as usize)
+        .min(HEATMAP_RAMP.len() - 1);
+    HEATMAP_RAMP[idx]
+}
+
+fn opt_ms(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{} ms", v.round() as i64),
+        None => "—".to_string(),
+    }
+}
+
+fn section_header(lines: &mut Vec<Line>, title: &str, theme: &Theme) {
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        title.to_string(),
+        Style::default().fg(theme.accent).bold(),
+    )));
+}
+
+fn metric_line<'a>(label: &str, value: &str, theme: &Theme) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(format!("{label:<20}"), Style::default().fg(theme.muted)),
+        Span::styled(value.to_string(), Style::default().fg(theme.text)),
+    ])
+}

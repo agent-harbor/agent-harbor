@@ -886,6 +886,124 @@
           }
         }
       },
+      "AnalyticsCounter": {
+        "type": "object",
+        "description": "A summable analytics counter row at the requested scope (Session-Analytics M5).",
+        "required": [
+          "metric",
+          "value"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "description": "Free-form dimension bucket, e.g. `kind=proxy` / `model=claude-opus`."
+          },
+          "metric": {
+            "type": "string",
+            "description": "Stable metric key (matches `ah_analytics::Metric::sql_key`)."
+          },
+          "value": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The summed counter value.",
+            "minimum": 0
+          }
+        }
+      },
+      "AnalyticsQuery": {
+        "type": "object",
+        "description": "Query for `GET /api/v1/analytics` (Session-Analytics M5).",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The scope identifier: a session id (`session`), a project id\n(`project`), or omitted / empty for `global`."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/AnalyticsScopeTier",
+            "description": "The aggregation tier to roll the metrics up to."
+          }
+        }
+      },
+      "AnalyticsRollup": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/analytics` (Session-Analytics M5).\n\nCarries the **rolled-up** metric records (counters + samples) at the\nrequested scope, plus the aggregated snapshot footprint. The TUI and WebUI\nAnalytics view-models derive the rendered sections (halts, wait-time, context\nheatmap, models, tokens, …) from these records, so both frontends compute the\nsame series/heatmap buckets from one wire shape.",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "counters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsCounter"
+            },
+            "description": "Summable counter records at this scope."
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsSample"
+            },
+            "description": "Time-series sample records at this scope."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/AnalyticsScopeTier",
+            "description": "The tier the records were rolled up to."
+          },
+          "scopeId": {
+            "type": "string",
+            "description": "The scope identifier (session/project id; empty for global)."
+          },
+          "snapshotFootprint": {
+            "$ref": "#/components/schemas/SessionSnapshotFootprint",
+            "description": "Aggregated snapshots + disk footprint across the scope."
+          }
+        }
+      },
+      "AnalyticsSample": {
+        "type": "object",
+        "description": "A single analytics time-series sample at the requested scope (Session-Analytics M5).",
+        "required": [
+          "metric",
+          "timestamp",
+          "value"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "description": "Free-form dimension bucket, e.g. `role=implementation;project=proj-a`."
+          },
+          "metric": {
+            "type": "string",
+            "description": "Stable metric key (matches `ah_analytics::Metric::sql_key`)."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds) of the sample.",
+            "minimum": 0
+          },
+          "value": {
+            "type": "number",
+            "format": "double",
+            "description": "The observed value (units are metric-dependent)."
+          }
+        }
+      },
+      "AnalyticsScopeTier": {
+        "type": "string",
+        "description": "The aggregation tier an analytics query is scoped to (Session-Analytics M5).\n\nMirrors `ah_analytics::Scope`: the Analytics screen renders per-session,\nper-project, and installation-wide (global) views over the same rolled-up\nmetric substrate.",
+        "enum": [
+          "session",
+          "project",
+          "global"
+        ]
+      },
       "AppendContextFileRequest": {
         "type": "object",
         "description": "Body for `POST /api/v1/tasks/{taskId}/context-files/{name}/append`.",

@@ -5883,6 +5883,104 @@ pub struct ReclaimSessionFsSnapshotsResponse {
     pub footprint: SessionSnapshotFootprint,
 }
 
+/// The aggregation tier an analytics query is scoped to (Session-Analytics M5).
+///
+/// Mirrors `ah_analytics::Scope`: the Analytics screen renders per-session,
+/// per-project, and installation-wide (global) views over the same rolled-up
+/// metric substrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum AnalyticsScopeTier {
+    /// A single session.
+    Session,
+    /// All sessions across a project.
+    Project,
+    /// Installation-wide.
+    Global,
+}
+
+impl AnalyticsScopeTier {
+    /// The stable discriminator string (`session` / `project` / `global`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AnalyticsScopeTier::Session => "session",
+            AnalyticsScopeTier::Project => "project",
+            AnalyticsScopeTier::Global => "global",
+        }
+    }
+}
+
+/// Query for `GET /api/v1/analytics` (Session-Analytics M5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsQuery {
+    /// The aggregation tier to roll the metrics up to.
+    pub scope: AnalyticsScopeTier,
+    /// The scope identifier: a session id (`session`), a project id
+    /// (`project`), or omitted / empty for `global`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// A summable analytics counter row at the requested scope (Session-Analytics M5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsCounter {
+    /// Stable metric key (matches `ah_analytics::Metric::sql_key`).
+    pub metric: String,
+    /// Free-form dimension bucket, e.g. `kind=proxy` / `model=claude-opus`.
+    #[serde(default)]
+    pub bucket: String,
+    /// The summed counter value.
+    pub value: u64,
+}
+
+/// A single analytics time-series sample at the requested scope (Session-Analytics M5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsSample {
+    /// Stable metric key (matches `ah_analytics::Metric::sql_key`).
+    pub metric: String,
+    /// Free-form dimension bucket, e.g. `role=implementation;project=proj-a`.
+    #[serde(default)]
+    pub bucket: String,
+    /// Unix timestamp (seconds) of the sample.
+    pub timestamp: u64,
+    /// The observed value (units are metric-dependent).
+    pub value: f64,
+}
+
+/// Response for `GET /api/v1/analytics` (Session-Analytics M5).
+///
+/// Carries the **rolled-up** metric records (counters + samples) at the
+/// requested scope, plus the aggregated snapshot footprint. The TUI and WebUI
+/// Analytics view-models derive the rendered sections (halts, wait-time, context
+/// heatmap, models, tokens, …) from these records, so both frontends compute the
+/// same series/heatmap buckets from one wire shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsRollup {
+    /// The tier the records were rolled up to.
+    pub scope: AnalyticsScopeTier,
+    /// The scope identifier (session/project id; empty for global).
+    #[serde(default)]
+    pub scope_id: String,
+    /// Summable counter records at this scope.
+    #[serde(default)]
+    pub counters: Vec<AnalyticsCounter>,
+    /// Time-series sample records at this scope.
+    #[serde(default)]
+    pub samples: Vec<AnalyticsSample>,
+    /// Aggregated snapshots + disk footprint across the scope.
+    #[serde(default)]
+    pub snapshot_footprint: SessionSnapshotFootprint,
+}
+
 /// Request body for `POST /api/v1/sessions/{id}/moments`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

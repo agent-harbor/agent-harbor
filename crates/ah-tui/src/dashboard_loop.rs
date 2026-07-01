@@ -239,6 +239,43 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             continue;
                         }
 
+                        // Session-Analytics M5: while the Analytics screen is
+                        // open it captures keys (Esc closes, arrows switch
+                        // scope tabs). Ctrl+G opens it from the dashboard
+                        // (the header "Analytics" action).
+                        if view_model.analytics_open() {
+                            view_model.handle_analytics_key(processed_key.code);
+                            refresh_ui(
+                                &mut view_model,
+                                &mut terminal,
+                                &mut view_cache,
+                                &mut hit_registry,
+                                &theme,
+                            )?;
+                            continue;
+                        }
+                        if processed_key.code == KeyCode::Char('g')
+                            && processed_key
+                                .modifiers
+                                .contains(crossterm::event::KeyModifiers::CONTROL)
+                        {
+                            let screen = crate::view_model::AnalyticsViewModel::from_rollup(
+                                &ah_analytics::AnalyticsStore::new(),
+                                None,
+                                None,
+                                ah_analytics::SnapshotFootprintInput::default(),
+                            );
+                            view_model.open_analytics(screen);
+                            refresh_ui(
+                                &mut view_model,
+                                &mut terminal,
+                                &mut view_cache,
+                                &mut hit_registry,
+                                &theme,
+                            )?;
+                            continue;
+                        }
+
                         if let Err(error) = view_model.update(ViewModelMsg::Key(processed_key)) {
                             error!("Error handling key event: {}", error);
                         }

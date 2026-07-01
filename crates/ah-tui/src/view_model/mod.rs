@@ -57,6 +57,7 @@
 
 pub mod agent_session_model;
 pub mod agents_selector_model;
+pub mod analytics_model;
 pub mod arena;
 pub mod autocomplete;
 pub mod branch_creation_model;
@@ -83,6 +84,7 @@ pub use agents_selector_model::{
     MouseAction, Msg, SettingsFieldType, SettingsFieldViewModel, StatusBarViewModel, TaskCardInfo,
     TaskCardTypeEnum, TaskItem, ViewModel, create_draft_card_from_task,
 };
+pub use analytics_model::{AnalyticsScopeTier, AnalyticsViewModel};
 pub use autocomplete::{AutocompleteKeyResult, InlineAutocomplete, Item, MenuContext, Trigger};
 pub use branch_creation_model::{
     BranchCreationFocus, BranchCreationParams, BranchCreationViewModel, BranchNameValidation,

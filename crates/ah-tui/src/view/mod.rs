@@ -80,6 +80,7 @@ pub struct TuiDependencies {
 }
 pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering
+pub mod analytics_view; // Analytics screen rendering (Session-Analytics M5)
 pub mod autocomplete; // Autocomplete rendering components
 pub mod branch_creation; // Branch creation dialog for creating new branches
 pub mod branch_selector; // Branch selector widget for branch management

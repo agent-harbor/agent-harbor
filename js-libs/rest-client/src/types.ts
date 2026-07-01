@@ -4415,6 +4415,53 @@ export interface ReclaimSessionFsSnapshotsResponse {
   footprint: SessionSnapshotFootprint;
 }
 
+// =============================================================================
+// Session-Analytics M5 — Analytics screen rollups
+// =============================================================================
+
+/** The aggregation tier an analytics query is scoped to. */
+export type AnalyticsScopeTier = 'session' | 'project' | 'global';
+
+/** Query for `GET /api/v1/analytics`. */
+export interface AnalyticsQuery {
+  scope: AnalyticsScopeTier;
+  /** Session id (`session`) / project id (`project`); omit for `global`. */
+  id?: string;
+}
+
+/** A summable analytics counter row at the requested scope. */
+export interface AnalyticsCounter {
+  /** Stable metric key (e.g. `tokens`, `prevented_halt`, `model_requests`). */
+  metric: string;
+  /** Free-form dimension bucket, e.g. `kind=proxy` / `model=claude-opus`. */
+  bucket: string;
+  value: number;
+}
+
+/** A single analytics time-series sample at the requested scope. */
+export interface AnalyticsSample {
+  /** Stable metric key (e.g. `context_occupancy`, `agent_wait_ms`). */
+  metric: string;
+  /** Free-form dimension bucket, e.g. `role=implementation;project=proj-a`. */
+  bucket: string;
+  /** Unix timestamp (seconds) of the sample. */
+  timestamp: number;
+  value: number;
+}
+
+/**
+ * Response for `GET /api/v1/analytics`: the rolled-up metric records at the
+ * requested scope, plus the aggregated snapshot footprint. The Analytics screen
+ * view-model derives the rendered sections from these records.
+ */
+export interface AnalyticsRollup {
+  scope: AnalyticsScopeTier;
+  scopeId: string;
+  counters: AnalyticsCounter[];
+  samples: AnalyticsSample[];
+  snapshotFootprint: SessionSnapshotFootprint;
+}
+
 export interface CreateSessionMomentRequest {
   label?: string;
   description?: string;

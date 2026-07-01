@@ -107,6 +107,20 @@ test.describe('Session-Analytics M4 — Task Details health chips', () => {
         body: JSON.stringify(FS_SNAPSHOTS_RESPONSE),
       }),
     );
+    // Analytics rollup for the deep-link destination (SA M5 Analytics screen).
+    await page.route(/\/api\/v1\/analytics(\?.*)?$/, route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          scope: 'session',
+          scopeId: SESSION_ID,
+          counters: [{ metric: 'prevented_halt', bucket: 'kind=proxy', value: 3 }],
+          samples: [],
+          snapshotFootprint: FS_SNAPSHOTS_RESPONSE.footprint,
+        }),
+      }),
+    );
 
     try {
       await context.gotoWithMockData(page, `/tasks/${SESSION_ID}`, '[data-testid="task-details"]');
@@ -126,10 +140,13 @@ test.describe('Session-Analytics M4 — Task Details health chips', () => {
       await expect(changesChip).toContainText('3 changes recorded · 512 MB');
       await expect(changesChip).toHaveAttribute('data-nav-target', 'snapshot-browser');
 
-      // Halts chip deep-links to the Session Analytics session view (SA M5 seam).
+      // Halts chip deep-links to the Session Analytics screen (SA M5), which
+      // opens at session scope for this session.
       await haltsChip.click();
-      await expect(page.getByTestId('analytics-session-view')).toBeVisible();
-      await expect(page.getByTestId('analytics-session-id')).toContainText(SESSION_ID);
+      const analyticsScreen = page.getByTestId('analytics-screen');
+      await expect(analyticsScreen).toBeVisible();
+      await expect(analyticsScreen).toHaveAttribute('data-scope', 'session');
+      await expect(analyticsScreen).toHaveAttribute('data-scope-id', SESSION_ID);
     } finally {
       await context.cleanup();
       await defaultContext.cleanup();

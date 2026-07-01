@@ -111,6 +111,23 @@ export const Navbar = (props: NavbarProps) => {
             <span aria-hidden="true">🖥️</span> Remote View
           </A>
           <A
+            href="/analytics"
+            class={`
+              rounded-lg px-4 py-2 font-mono text-sm font-medium transition-all duration-200
+              focus-visible:ring-2 focus-visible:ring-cyan-400
+              focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
+            `}
+            classList={{
+              'bg-surface-hover text-heading': isActive('/analytics'),
+              'text-secondary hover:text-heading hover:bg-surface-hover/50':
+                !isActive('/analytics'),
+            }}
+            aria-current={location.pathname === '/analytics' ? 'page' : undefined}
+            data-testid="nav-analytics"
+          >
+            <span aria-hidden="true">📊</span> Analytics
+          </A>
+          <A
             href="/settings"
             class={`
               rounded-lg px-4 py-2 font-mono text-sm font-medium transition-all duration-200

@@ -4724,6 +4724,12 @@ pub struct ViewModel {
 
     _pending_bubbled_operation: Option<KeyboardOperation>, // underscore: reserved for future bubbling chain handling
     _bubbled_operation_consumed: bool, // underscore: reserved for future bubbling chain handling
+
+    /// The Analytics screen, when open (Session-Analytics M5). Rendered
+    /// full-screen over the dashboard by `crate::view::render`; opened from the
+    /// dashboard header action or the SessionViewer
+    /// `OpenAnalyticsForSession` deep-link, and dismissed with `Esc`.
+    pub analytics_screen: Option<crate::view_model::AnalyticsViewModel>,
 }
 
 impl ViewModel {
@@ -4735,6 +4741,80 @@ impl ViewModel {
     // [`crate::scheduled_tasks`]; the dashboard's ViewModel owns the
     // row snapshot + selection cursor and surfaces the public API
     // operators (and tests) invoke to drive the view.
+
+    // ---------------------------------------------------------------
+    // Session-Analytics M5: Analytics screen (dashboard header entry +
+    // SessionViewer `OpenAnalyticsForSession` deep-link destination)
+    // ---------------------------------------------------------------
+
+    /// Open the Analytics screen full-screen over the dashboard with a
+    /// pre-derived [`crate::view_model::AnalyticsViewModel`]. The header action
+    /// and the SessionViewer deep-link both route here.
+    pub fn open_analytics(&mut self, screen: crate::view_model::AnalyticsViewModel) {
+        self.analytics_screen = Some(screen);
+        self.needs_redraw = true;
+        self.needs_full_clear = true;
+    }
+
+    /// Close the Analytics screen and return to the dashboard.
+    pub fn close_analytics(&mut self) {
+        if self.analytics_screen.take().is_some() {
+            self.needs_redraw = true;
+            self.needs_full_clear = true;
+        }
+    }
+
+    /// Whether the Analytics screen is currently open.
+    pub fn analytics_open(&self) -> bool {
+        self.analytics_screen.is_some()
+    }
+
+    /// Handle a key while the Analytics screen is open. Returns `true` when the
+    /// key was consumed (so the caller must not fall through to dashboard
+    /// handling). `Esc` closes the screen; Left/Right switch scope tabs.
+    pub fn handle_analytics_key(&mut self, code: KeyCode) -> bool {
+        let Some(screen) = self.analytics_screen.as_mut() else {
+            return false;
+        };
+        match code {
+            KeyCode::Esc => {
+                self.close_analytics();
+                true
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                screen.select_next();
+                self.needs_redraw = true;
+                true
+            }
+            KeyCode::Left | KeyCode::BackTab => {
+                screen.select_prev();
+                self.needs_redraw = true;
+                true
+            }
+            _ => true, // swallow other keys while the screen is captured
+        }
+    }
+
+    /// Consume a [`crate::view_model::session_viewer_model::SessionViewerNavIntent`]
+    /// (the SA-M3 deep-link seam) by opening the Analytics screen at session
+    /// scope for the intent's session, using the supplied rolled-up data.
+    pub fn activate_analytics_deeplink(
+        &mut self,
+        intent: &crate::view_model::session_viewer_model::SessionViewerNavIntent,
+        store: &ah_analytics::AnalyticsStore,
+        project_id: Option<String>,
+        footprint: ah_analytics::SnapshotFootprintInput,
+    ) {
+        use crate::view_model::session_viewer_model::SessionViewerNavIntent;
+        let SessionViewerNavIntent::OpenAnalyticsForSession { session_id } = intent;
+        let screen = crate::view_model::AnalyticsViewModel::from_rollup(
+            store,
+            session_id.clone(),
+            project_id,
+            footprint,
+        );
+        self.open_analytics(screen);
+    }
 
     /// Open the Scheduled Tasks view as a full-screen modal overlay.
     /// Pre-populates the row list from the caller-supplied snapshot;
@@ -5245,6 +5325,7 @@ impl ViewModel {
             temp_launch_options: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
+            analytics_screen: None,
         };
 
         for card in &mut viewmodel.draft_cards {

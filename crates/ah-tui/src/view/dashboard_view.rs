@@ -165,6 +165,14 @@ pub fn render(
     let bg = Block::default().style(Style::default().bg(theme.bg));
     frame.render_widget(bg, size);
 
+    // Session-Analytics M5: when the Analytics screen is open it takes over the
+    // whole viewport (opened from the header action or a SessionViewer
+    // deep-link). Render it and return before the dashboard layout runs.
+    if let Some(analytics) = view_model.analytics_screen.as_ref() {
+        crate::view::analytics_view::render_analytics_screen(frame, analytics, size, theme);
+        return;
+    }
+
     // Main layout (adaptive to terminal size)
     let min_header_height = 0;
     let min_tasks_height = 5;

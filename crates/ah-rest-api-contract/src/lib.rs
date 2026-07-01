@@ -238,6 +238,12 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ReclaimSessionFsSnapshotsRequest,
             ReclaimSnapshotRejection,
             ReclaimSessionFsSnapshotsResponse,
+            // Session-Analytics M5 — Analytics screen rollups
+            AnalyticsScopeTier,
+            AnalyticsQuery,
+            AnalyticsCounter,
+            AnalyticsSample,
+            AnalyticsRollup,
             CreateSessionMomentRequest,
             SessionSeekRequest,
             SessionSeekResponse,

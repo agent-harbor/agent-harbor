@@ -160,6 +160,8 @@ import type {
   ListSessionFsSnapshotsResponse,
   ReclaimSessionFsSnapshotsRequest,
   ReclaimSessionFsSnapshotsResponse,
+  AnalyticsQuery,
+  AnalyticsRollup,
   SessionPromptResponse,
   SessionRecordingQuery,
   SessionRecordingResponse,
@@ -3114,6 +3116,26 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(request),
     });
+  }
+
+  /**
+   * Fetches the rolled-up analytics records for the Analytics screen at the
+   * requested scope (`session` / `project` / `global`).
+   *
+   * The response carries the session→project→global rolled-up counters and
+   * time-series samples plus the aggregated snapshot footprint; the Analytics
+   * view-model derives the rendered metric sections (halts, wait-time, context
+   * heatmap, models, tokens, …) from these records.
+   *
+   * Backs `GET /api/v1/analytics` (Session-Analytics M5).
+   */
+  async getAnalytics(query: AnalyticsQuery): Promise<AnalyticsRollup> {
+    const params = new URLSearchParams();
+    params.set('scope', query.scope);
+    if (query.id !== undefined && query.id !== '') {
+      params.set('id', query.id);
+    }
+    return this.request(`/analytics?${params.toString()}`);
   }
 
   /**

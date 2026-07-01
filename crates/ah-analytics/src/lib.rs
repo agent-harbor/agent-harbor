@@ -50,6 +50,7 @@ pub mod prevented_halts;
 pub mod processor;
 pub mod rollup;
 pub mod store;
+pub mod views;
 pub mod wait_time;
 
 /// Errors surfaced by the analytics layer.
@@ -71,4 +72,9 @@ pub use rollup::{
     roll_up_activity,
 };
 pub use store::{AnalyticsStore, Counter, Metric, SamplePoint, Scope};
+pub use views::{
+    ActivitySection, AnalyticsView, CpuIoSection, DEFAULT_HEATMAP_BUCKET_SECS, HeatmapCell,
+    HeatmapSection, HumanResponseSection, LabeledCount, PreventedHaltsSection, ProcessResourceRow,
+    SnapshotFootprintInput, TokensSection, WaitTimeSection, build_view, build_view_with_bucket,
+};
 pub use wait_time::{RequestTiming, WaitBreakdown, decompose, totals};

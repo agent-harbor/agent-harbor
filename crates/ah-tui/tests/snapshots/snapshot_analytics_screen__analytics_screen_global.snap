@@ -1,0 +1,44 @@
+---
+source: crates/ah-tui/tests/snapshot_analytics_screen.rs
+expression: buffer_text(&render(&vm))
+---
+┌ Analytics ───────────────────────────────────────────────────────────────────┐
+│Session  Project  Global                                                      │
+│                                                                              │
+│Halts prevented                                                               │
+│total               3                                                         │
+│  manager           1                                                         │
+│  proxy             2                                                         │
+│                                                                              │
+│Agent wait time                                                               │
+│total               1500 ms                                                   │
+│  model             1500 ms                                                   │
+│                                                                              │
+│CPU / IO ratio                                                                │
+│cpu/io              2.00                                                      │
+│  agent             4000µs · 2000B                                            │
+│                                                                              │
+│Models used                                                                   │
+│  claude-opus       3                                                         │
+│                                                                              │
+│Tokens                                                                        │
+│input               800                                                       │
+│output              120                                                       │
+│cached              0                                                         │
+│total               920                                                       │
+│                                                                              │
+│Changes recorded                                                              │
+│snapshots           5                                                         │
+│disk                412 MB nominal · 268 MB reclaimable                       │
+│                                                                              │
+│Session activity                                                              │
+│non-idle            20000 ms                                                  │
+│avg turn            3000 ms                                                   │
+│avg idle            —                                                         │
+│avg human response  —                                                         │
+│                                                                              │
+│Context heatmap (role × time)                                                 │
+│  implementation  ░▒                                                          │
+│  research        ▒▓                                                          │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

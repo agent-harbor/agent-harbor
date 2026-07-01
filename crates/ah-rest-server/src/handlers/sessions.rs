@@ -137,6 +137,18 @@ fn footprint_for_snapshots(snapshots: &[SessionFsSnapshot]) -> SessionSnapshotFo
     }
 }
 
+/// Aggregate the snapshot disk footprint for a single session (Session-Analytics
+/// M2 accounting), exposed so the M5 Analytics handler can total it across the
+/// sessions in a project/global scope.
+pub(crate) async fn session_snapshot_footprint(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<SessionSnapshotFootprint> {
+    let data = build_timeline_data(state, tenant_ctx, session_id).await?;
+    Ok(footprint_for_snapshots(&data.fs_snapshots))
+}
+
 fn child_workspace_path(parent_workspace: &str, child_session_id: &str) -> ServerResult<PathBuf> {
     let parent_workspace = PathBuf::from(parent_workspace);
     if !parent_workspace.is_absolute() {

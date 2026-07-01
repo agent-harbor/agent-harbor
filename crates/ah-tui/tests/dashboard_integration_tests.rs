@@ -219,6 +219,63 @@ async fn ds109_double_escape_exits_dashboard() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Session-Analytics M5: Analytics screen from the dashboard
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// e2e_tui_analytics_screen_from_dashboard: the Analytics screen opens from the
+/// dashboard (Ctrl+G header action) and renders the metric views; the scope
+/// tab strip (Session / Project / Global) and section headers appear, and Esc
+/// returns to the dashboard.
+///
+/// Input-dependent, like `ds011`: `crossterm::event::read()` hangs in the basic
+/// expectrl PTY, so this test is environment-blocked in the sandbox and its
+/// verification is tracked `pending` in the Session-Analytics milestone file.
+/// It is written against the real wiring (`dashboard_loop` Ctrl+G handler +
+/// `render_analytics_screen`) so it passes once run under the full PTY harness.
+#[tokio::test]
+#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
+async fn e2e_tui_analytics_screen_from_dashboard() {
+    let mut runner = dashboard_builder(120, 40).spawn().await.expect("spawn");
+
+    runner
+        .wait_for_text("New Task", DASHBOARD_INITIAL_RENDER_TIMEOUT)
+        .await
+        .expect("initial render");
+
+    // Ctrl+G opens the Analytics screen (the dashboard header "Analytics" action).
+    runner.send_control('g').await.expect("send ctrl+g");
+
+    // The Analytics screen renders its title, scope tabs, and metric sections.
+    runner
+        .wait_for_text("Analytics", Duration::from_secs(5))
+        .await
+        .expect("Analytics screen title should appear");
+    runner
+        .wait_for_text("Global", Duration::from_secs(5))
+        .await
+        .expect("scope tab strip should include Global");
+    runner
+        .wait_for_text("Halts prevented", Duration::from_secs(5))
+        .await
+        .expect("prevented-halts section should render");
+    runner
+        .wait_for_text("Context heatmap", Duration::from_secs(5))
+        .await
+        .expect("context heatmap section should render");
+
+    // Esc returns to the dashboard.
+    runner.send("\x1b").await.expect("send escape");
+    runner
+        .wait_for_text("New Task", Duration::from_secs(5))
+        .await
+        .expect("dashboard should return after closing Analytics");
+
+    runner.send_control('c').await.ok();
+    runner.send_control('c').await.ok();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Mouse interaction tests
 // ─────────────────────────────────────────────────────────────────────────────
 

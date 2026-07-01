@@ -863,6 +863,8 @@ impl Server {
                 "/sessions/:id/fs-snapshots/reclaim",
                 post(handlers::sessions::reclaim_session_fs_snapshots),
             )
+            // Session-Analytics M5 — Analytics screen rollups
+            .route("/analytics", get(handlers::analytics::get_analytics))
             .route(
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),

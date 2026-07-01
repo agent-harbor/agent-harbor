@@ -16,6 +16,9 @@ agent-client-protocol-schema = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
+# Session-Analytics rollups (M5 Analytics screen): the metric-view derivation
+# the Analytics screen view-model renders from rolled-up data.
+ah-analytics = { workspace = true }
 ah-client-api = { workspace = true }
 ah-core = { workspace = true }
 ah-daemon = { workspace = true }

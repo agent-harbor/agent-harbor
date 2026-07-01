@@ -4,6 +4,7 @@
 //! Request handlers
 
 pub mod agentfs;
+pub mod analytics;
 pub mod branches;
 pub mod capabilities;
 pub mod chat_install_placement;

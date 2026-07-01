@@ -181,6 +181,8 @@ export default defineConfig({
         // MockServerClient + `page.route`.
         '**/session-analytics-m4-health-chips.spec.ts',
         '**/session-analytics-m4-snapshot-reclaim.spec.ts',
+        '**/session-analytics-m5-navigation.spec.ts',
+        '**/session-analytics-m5-context-heatmap.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',

@@ -41,6 +41,9 @@ ah-bot-manager = { workspace = true }
 
 # Core functionality
 ah-agents = { workspace = true }
+# Session-Analytics rollups (M5 Analytics screen endpoint): derives the
+# session/project/global metric records the Analytics screen renders.
+ah-analytics = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
 # Delegated Agent Layer (Phase F.4) session lifecycle.  Used by the
