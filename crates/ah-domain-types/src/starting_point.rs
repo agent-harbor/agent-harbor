@@ -314,6 +314,11 @@ pub struct StartingPointArtifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_size_bytes: Option<u64>,
 
+    /// Provider-reported or AH-estimated recurring cloud storage cost, when
+    /// this artifact is backed by a cloud image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_storage_cost: Option<StartingPointCloudStorageCost>,
+
     /// Wall-clock build/capture duration.
     #[serde(with = "serde_duration_millis")]
     pub build_duration: Duration,
@@ -368,6 +373,7 @@ impl StartingPointArtifact {
             size_bytes,
             actual_size_bytes: None,
             logical_size_bytes: None,
+            cloud_storage_cost: None,
             build_duration,
             created_at,
             last_used_at: None,
@@ -402,6 +408,7 @@ impl StartingPointArtifact {
             size_bytes: init.size_bytes,
             actual_size_bytes: init.actual_size_bytes,
             logical_size_bytes: init.logical_size_bytes,
+            cloud_storage_cost: init.cloud_storage_cost,
             build_duration: init.build_duration,
             created_at: init.created_at,
             last_used_at: init.last_used_at,
@@ -466,11 +473,33 @@ pub struct StartingPointArtifactInit {
     pub size_bytes: u64,
     pub actual_size_bytes: Option<u64>,
     pub logical_size_bytes: Option<u64>,
+    pub cloud_storage_cost: Option<StartingPointCloudStorageCost>,
     pub build_duration: Duration,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     pub use_count: u64,
     pub retention_class: StartingPointRetentionClass,
+}
+
+/// Provider-reported or AH-estimated cloud storage cost for an image-backed
+/// starting-point artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StartingPointCloudStorageCost {
+    /// ISO 4217 currency code, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+
+    /// Estimated monthly storage cost in micros of `currency`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_monthly_storage_cost_micros: Option<u64>,
+
+    /// Billable GiB-month quantity used by the estimate, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_gib_month: Option<u64>,
+
+    /// Source for the estimate, such as a provider billing API or price sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Borrowed input used by the artifact identity function.
@@ -1183,6 +1212,7 @@ mod tests {
             size_bytes: 123_456,
             actual_size_bytes: Some(98_765),
             logical_size_bytes: Some(123_456),
+            cloud_storage_cost: None,
             build_duration: Duration::from_millis(9_876),
             created_at,
             last_used_at: Some(created_at),
@@ -1228,6 +1258,12 @@ mod tests {
             size_bytes: 10,
             actual_size_bytes: Some(8),
             logical_size_bytes: Some(10),
+            cloud_storage_cost: Some(StartingPointCloudStorageCost {
+                currency: Some("USD".to_string()),
+                estimated_monthly_storage_cost_micros: Some(1_250_000),
+                storage_gib_month: Some(10),
+                source: Some("test-price-sheet".to_string()),
+            }),
             build_duration: Duration::from_secs(1),
             created_at,
             last_used_at: None,

@@ -24,7 +24,7 @@ use ah_domain_types::starting_point::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Provider-reported local image size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +123,9 @@ pub struct ImageAdapterReconcileReport {
     pub stale_locks_removed: Vec<PathBuf>,
     /// Interrupted finalization/copy temp files removed.
     pub interrupted_finalizations_removed: Vec<PathBuf>,
+    /// Stale create-intent sidecars removed after their target/staging files
+    /// no longer represented an in-flight image mutation.
+    pub stale_create_intents_removed: Vec<PathBuf>,
 }
 
 /// Provider-neutral local image artifact adapter.
@@ -285,6 +288,15 @@ fn parse_retention(value: &str) -> StartingPointRetentionClass {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct LocalImageCreateIntent {
+    source: ProviderNativeArtifactRef,
+    target: ProviderNativeArtifactRef,
+    retention_class: StartingPointRetentionClass,
+    recorded_at: DateTime<Utc>,
+    staging_reference: Option<String>,
+}
+
 /// Filesystem-backed QCOW2/local disk image adapter.
 #[derive(Debug)]
 pub struct Qcow2ImageAdapter {
@@ -365,6 +377,10 @@ impl Qcow2ImageAdapter {
         path.with_extension("qcow2.lock")
     }
 
+    fn create_intent_path(path: &Path) -> PathBuf {
+        path.with_extension("qcow2.ah-create-intent")
+    }
+
     fn temp_path(path: &Path, purpose: &str) -> PathBuf {
         let file_name = path
             .file_name()
@@ -390,6 +406,12 @@ impl Qcow2ImageAdapter {
     ) -> Result<()> {
         fs::write(Self::retention_path(path), retention_class.as_str())
             .with_context(|| format!("write retention sidecar for {}", path.display()))
+    }
+
+    fn write_create_intent(&self, path: &Path, intent: &LocalImageCreateIntent) -> Result<()> {
+        let payload = serde_json::to_vec_pretty(intent)?;
+        fs::write(Self::create_intent_path(path), payload)
+            .with_context(|| format!("write create intent for {}", path.display()))
     }
 
     fn is_active_sidecar(path: &Path, active_paths: &BTreeSet<PathBuf>) -> bool {
@@ -464,6 +486,16 @@ impl StartingPointImageAdapter for Qcow2ImageAdapter {
         }
         let target = self.managed_image_path(&request.target)?;
         let staging = Self::temp_path(&target, "create");
+        self.write_create_intent(
+            &target,
+            &LocalImageCreateIntent {
+                source: request.source.clone(),
+                target: request.target.clone(),
+                retention_class: request.retention_class,
+                recorded_at: Utc::now(),
+                staging_reference: Some(staging.to_string_lossy().into_owned()),
+            },
+        )?;
         fs::copy(&source, &staging).with_context(|| {
             format!(
                 "copy QCOW2 source {} to staging {}",
@@ -486,6 +518,7 @@ impl StartingPointImageAdapter for Qcow2ImageAdapter {
         let staging = self.image_path(&request.pending.staging_ref)?;
         if target.is_file() && !staging.exists() {
             self.write_retention(&target, request.pending.retention_class)?;
+            let _ = fs::remove_file(Self::create_intent_path(&target));
             return self
                 .resolve(&request.pending.target_ref)
                 .await?
@@ -505,6 +538,7 @@ impl StartingPointImageAdapter for Qcow2ImageAdapter {
         let _ = fs::remove_file(&lock_path);
         rename_result?;
         self.write_retention(&target, request.pending.retention_class)?;
+        let _ = fs::remove_file(Self::create_intent_path(&target));
         self.resolve(&request.pending.target_ref)
             .await?
             .ok_or_else(|| anyhow!("finalized QCOW2 image missing: {}", target.display()))
@@ -519,6 +553,7 @@ impl StartingPointImageAdapter for Qcow2ImageAdapter {
         };
         let _ = fs::remove_file(Self::retention_path(&path));
         let _ = fs::remove_file(Self::lock_path(&path));
+        let _ = fs::remove_file(Self::create_intent_path(&path));
         Ok(ImageDeleteOutcome { deleted })
     }
 
@@ -585,6 +620,13 @@ impl StartingPointImageAdapter for Qcow2ImageAdapter {
                     format!("remove interrupted finalization {}", path.display())
                 })?;
                 report.interrupted_finalizations_removed.push(path);
+            } else if name.ends_with(".qcow2.ah-create-intent") {
+                if Self::is_active_sidecar(&path, &active_paths) {
+                    continue;
+                }
+                fs::remove_file(&path)
+                    .with_context(|| format!("remove stale create intent {}", path.display()))?;
+                report.stale_create_intents_removed.push(path);
             }
         }
 
@@ -1347,9 +1389,15 @@ mod tests {
         let stale_temp = temp.path().join(".stale.qcow2.tmp-finalize-123");
         let stale_lock = temp.path().join("stale.qcow2.lock");
         let active_lock = temp.path().join("active.qcow2.lock");
+        let stale_create_intent =
+            Qcow2ImageAdapter::create_intent_path(&temp.path().join("stale.qcow2"));
+        let active_create_intent = Qcow2ImageAdapter::create_intent_path(&active_path);
         fs::write(&stale_temp, b"partial").expect("write stale temp");
         fs::write(&stale_lock, b"stale lock").expect("write stale lock");
         fs::write(&active_lock, b"active lock").expect("write active lock");
+        fs::write(&stale_create_intent, b"stale create intent").expect("write stale create intent");
+        fs::write(&active_create_intent, b"active create intent")
+            .expect("write active create intent");
 
         let report = adapter
             .reconcile(ImageAdapterReconcileOptions {
@@ -1364,13 +1412,25 @@ mod tests {
             "interrupted finalization temp should be removed"
         );
         assert!(!stale_lock.exists(), "stale lock should be removed");
+        assert!(
+            !stale_create_intent.exists(),
+            "stale create-intent sidecar should be removed"
+        );
         assert!(active_path.exists(), "active finalized image must remain");
         assert!(
             active_lock.exists(),
             "lock sidecar for active image must not be removed"
         );
+        assert!(
+            active_create_intent.exists(),
+            "create-intent sidecar for active image must not be removed"
+        );
         assert_eq!(report.interrupted_finalizations_removed, vec![stale_temp]);
         assert_eq!(report.stale_locks_removed, vec![stale_lock]);
+        assert_eq!(
+            report.stale_create_intents_removed,
+            vec![stale_create_intent]
+        );
         assert!(
             adapter.resolve(&active_ref).await.expect("resolve active image").is_some(),
             "cleanup must not delete active image refs"

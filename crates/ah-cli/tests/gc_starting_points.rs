@@ -22,14 +22,28 @@
 //! 8. `test_gc_removes_orphaned_starting_points` — removes starting points for unknown repos
 //! 9. `test_gc_removes_corrupted_starting_points` — removes entries with corrupt metadata
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use ah_cli::gc::{
-    DefaultInUseChecker, DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, InUseChecker,
-    SnapshotVerifier, run_gc,
+    DefaultInUseChecker, DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, ImageGcBackend,
+    ImageGcDeleteOutcome, ImageGcReconcileOutcome, InUseChecker, SnapshotVerifier, run_gc,
+    run_gc_with_image_backend,
+};
+use ah_cli::starting_points::{
+    ImageArtifactSizeSummary, format_status_json_with_image_sizes,
+    format_status_text_with_image_sizes,
+};
+use ah_domain_types::starting_point::{
+    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
+    StartingPointArtifactInit, StartingPointArtifactKind, StartingPointCloudStorageCost,
+    StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+    StartingPointRetentionClass, StorageStats,
 };
 use ah_local_db::{
-    CreateStartingPointParams, Database, StartingPointRecord, StartingPointStore, TenantContext,
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
+    StartingPointStore, TenantContext,
 };
 
 // ---------------------------------------------------------------------------
@@ -64,6 +78,111 @@ fn fixture_params(
     }
 }
 
+fn image_fixture_params(
+    id: &str,
+    repo_url: &str,
+    commit: &str,
+    provider: &str,
+    reference: &str,
+    kind: StartingPointArtifactKind,
+    actual_size_bytes: Option<u64>,
+    logical_size_bytes: Option<u64>,
+    cloud_cost_micros: Option<u64>,
+) -> CreateStartingPointParams {
+    let provider_native_artifact_ref = ProviderNativeArtifactRef {
+        provider: provider.to_string(),
+        reference: reference.to_string(),
+        metadata: BTreeMap::from([("layer".to_string(), "4".to_string())]),
+    };
+    let artifact = StartingPointArtifact::new(StartingPointArtifactInit {
+        kind,
+        parent_layer: None,
+        recipe_cache_key: Some(format!("recipe-{id}")),
+        resolved_source_commit: commit.to_string(),
+        source_ref: Some("refs/heads/main".to_string()),
+        execution_environment: StartingPointExecutionEnvironment {
+            kind: if kind == StartingPointArtifactKind::CloudVmImage {
+                StartingPointExecutionEnvironmentKind::CloudVm
+            } else {
+                StartingPointExecutionEnvironmentKind::LocalVm
+            },
+            name: provider.to_string(),
+        },
+        architecture: StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            variant: None,
+        },
+        provider_native_artifact_ref,
+        size_bytes: actual_size_bytes.or(logical_size_bytes).unwrap_or(0),
+        actual_size_bytes,
+        logical_size_bytes,
+        cloud_storage_cost: cloud_cost_micros.map(|value| StartingPointCloudStorageCost {
+            currency: Some("USD".to_string()),
+            estimated_monthly_storage_cost_micros: Some(value),
+            storage_gib_month: Some(42),
+            source: Some("mock-price-sheet".to_string()),
+        }),
+        build_duration: Duration::from_millis(250),
+        created_at: chrono::Utc::now(),
+        last_used_at: None,
+        use_count: 0,
+        retention_class: StartingPointRetentionClass::Cache,
+    });
+
+    CreateStartingPointParams {
+        id: Some(id.to_string()),
+        kind: "clean-build".to_string(),
+        repo_url: repo_url.to_string(),
+        base_commit: commit.to_string(),
+        working_copy_patch: None,
+        storage_json: serde_json::json!({
+            "type": "image-artifact",
+            "layer": 4,
+            "artifact_identity": artifact.id.as_str(),
+            "provider": provider,
+            "reference": reference,
+        })
+        .to_string(),
+        disk_usage_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+        creation_duration_ms: 250,
+        artifact: Some(CreateStartingPointArtifactParams {
+            artifact_json: serde_json::to_string(&artifact).unwrap(),
+            artifact_kind: artifact.kind.as_str().to_string(),
+            artifact_identity: artifact.id.as_str().to_string(),
+            parent_artifact_identity: None,
+            recipe_cache_key: artifact.recipe_cache_key.clone(),
+            resolved_source_commit: artifact.resolved_source_commit.clone(),
+            source_ref: artifact.source_ref.clone(),
+            execution_environment_json: serde_json::to_string(&artifact.execution_environment)
+                .unwrap(),
+            architecture_json: serde_json::to_string(&artifact.architecture).unwrap(),
+            provider_artifact_ref_json: serde_json::to_string(
+                &artifact.provider_native_artifact_ref,
+            )
+            .unwrap(),
+            artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+            artifact_build_duration_ms: 250,
+            artifact_created_at: artifact.created_at.to_rfc3339(),
+            artifact_last_used_at: None,
+            artifact_use_count: 0,
+            retention_class: artifact.retention_class.as_str().to_string(),
+        }),
+    }
+}
+
+fn write_m65_log(name: &str, body: impl AsRef<str>) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from("target/test-logs/ah-cli-gc-starting-points");
+    std::fs::create_dir_all(&dir).expect("create M65 test log dir");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before epoch")
+        .as_nanos();
+    let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+    std::fs::write(&path, body.as_ref()).expect("write M65 test log");
+    path
+}
+
 /// Snapshot verifier that reports specific starting-point IDs as having
 /// missing snapshots.
 struct MissingSnapshotVerifier {
@@ -88,6 +207,90 @@ struct MockInUseChecker {
 impl InUseChecker for MockInUseChecker {
     async fn is_in_use(&self, id: &str) -> bool {
         self.in_use_ids.contains(id)
+    }
+}
+
+struct MockArtifactInUseChecker {
+    in_use_artifact_ids: HashSet<String>,
+}
+
+#[async_trait::async_trait]
+impl InUseChecker for MockArtifactInUseChecker {
+    async fn is_in_use(&self, _id: &str) -> bool {
+        false
+    }
+
+    async fn is_artifact_in_use(&self, artifact_identity: &str) -> bool {
+        self.in_use_artifact_ids.contains(artifact_identity)
+    }
+}
+
+#[derive(Default)]
+struct MockImageGcBackend {
+    images: Mutex<HashMap<String, StartingPointArtifact>>,
+    deleted: Mutex<Vec<String>>,
+    reconciled_refs: Mutex<Vec<Vec<String>>>,
+}
+
+impl MockImageGcBackend {
+    fn seed_from_record(&self, record: &StartingPointRecord) -> StartingPointArtifact {
+        let artifact: StartingPointArtifact =
+            serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+        self.images.lock().expect("images mutex poisoned").insert(
+            artifact.provider_native_artifact_ref.reference.clone(),
+            artifact.clone(),
+        );
+        artifact
+    }
+
+    fn has_image(&self, reference: &str) -> bool {
+        self.images.lock().expect("images mutex poisoned").contains_key(reference)
+    }
+
+    fn deleted_refs(&self) -> Vec<String> {
+        self.deleted.lock().expect("deleted mutex poisoned").clone()
+    }
+
+    fn reconciled_refs(&self) -> Vec<Vec<String>> {
+        self.reconciled_refs.lock().expect("reconciled refs mutex poisoned").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageGcBackend for MockImageGcBackend {
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        _dry_run: bool,
+    ) -> anyhow::Result<ImageGcReconcileOutcome> {
+        self.reconciled_refs
+            .lock()
+            .expect("reconciled refs mutex poisoned")
+            .push(active_refs.iter().map(|reference| reference.reference.clone()).collect());
+        Ok(ImageGcReconcileOutcome::default())
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        _reason: &str,
+        dry_run: bool,
+    ) -> anyhow::Result<ImageGcDeleteOutcome> {
+        let reference = artifact.provider_native_artifact_ref.reference.clone();
+        let existed = self.images.lock().expect("images mutex poisoned").contains_key(&reference);
+        if existed && !dry_run {
+            self.images.lock().expect("images mutex poisoned").remove(&reference);
+            self.deleted.lock().expect("deleted mutex poisoned").push(reference);
+        }
+        Ok(ImageGcDeleteOutcome {
+            deleted: existed,
+            reclaimed_actual_size_bytes: artifact.actual_size_bytes,
+            reclaimed_logical_size_bytes: artifact.logical_size_bytes,
+            reclaimed_cloud_storage_cost_micros: artifact
+                .cloud_storage_cost
+                .as_ref()
+                .and_then(|cost| cost.estimated_monthly_storage_cost_micros),
+        })
     }
 }
 
@@ -840,4 +1043,472 @@ async fn test_gc_removes_corrupted_starting_points() {
             entry.reason
         );
     }
+}
+
+#[tokio::test]
+async fn test_image_gc_does_not_delete_active_session_artifact() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/image-active.git";
+
+    store
+        .insert(&image_fixture_params(
+            "sp-image-active",
+            repo,
+            "commit-active",
+            "mock-local-vm",
+            "local-image-active",
+            StartingPointArtifactKind::LocalVmImage,
+            Some(4096),
+            Some(8192),
+            None,
+        ))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-image-active", 90).await;
+    let record = store.get("sp-image-active").await.unwrap().unwrap();
+    let backend = MockImageGcBackend::default();
+    let artifact = backend.seed_from_record(&record);
+
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+    let verifier = DefaultSnapshotVerifier;
+    let checker = MockArtifactInUseChecker {
+        in_use_artifact_ids: HashSet::from([artifact.id.as_str().to_string()]),
+    };
+
+    let result = run_gc_with_image_backend(&store, &config, &verifier, &checker, &backend)
+        .await
+        .unwrap();
+    let log_path = write_m65_log(
+        "test_image_gc_does_not_delete_active_session_artifact",
+        format!(
+            "result={result:#?}\nartifact_id={}\ndeleted={:?}\n",
+            artifact.id,
+            backend.deleted_refs()
+        ),
+    );
+
+    assert!(
+        store.get("sp-image-active").await.unwrap().is_some(),
+        "active image-backed record must remain; log={}",
+        log_path.display()
+    );
+    assert!(
+        backend.has_image("local-image-active"),
+        "active image artifact must not be deleted; log={}",
+        log_path.display()
+    );
+    assert!(
+        result.skipped_in_use.contains(&"sp-image-active".to_string()),
+        "active artifact should be reported as skipped; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_image_gc_reclaims_stale_cloud_images() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/cloud-image.git";
+
+    store
+        .insert(&image_fixture_params(
+            "sp-cloud-stale",
+            repo,
+            "commit-cloud",
+            "aws-ec2",
+            "ami-stale-m65",
+            StartingPointArtifactKind::CloudVmImage,
+            Some(5 * 1024),
+            Some(10 * 1024),
+            Some(2_500_000),
+        ))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-cloud-stale", 120).await;
+    let record = store.get("sp-cloud-stale").await.unwrap().unwrap();
+    let backend = MockImageGcBackend::default();
+    backend.seed_from_record(&record);
+
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .unwrap();
+    let log_path = write_m65_log(
+        "test_image_gc_reclaims_stale_cloud_images",
+        format!("result={result:#?}\ndeleted={:?}\n", backend.deleted_refs()),
+    );
+
+    assert!(
+        store.get("sp-cloud-stale").await.unwrap().is_none(),
+        "stale cloud image record should be removed after backend delete; log={}",
+        log_path.display()
+    );
+    assert!(
+        !backend.has_image("ami-stale-m65"),
+        "stale cloud provider image should be deleted; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.total_actual_image_bytes_reclaimed,
+        5 * 1024,
+        "actual image bytes should be reported; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.total_logical_image_bytes_reclaimed,
+        10 * 1024,
+        "logical image bytes should be reported; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.total_cloud_storage_cost_reclaimed_micros,
+        Some(2_500_000),
+        "cloud storage cost should be reclaimed; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_image_gc_default_backend_fails_closed_without_deleting_record() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/default-backend-image.git";
+
+    store
+        .insert(&image_fixture_params(
+            "sp-image-no-backend",
+            repo,
+            "commit-no-backend",
+            "aws-ec2",
+            "ami-no-backend-m65",
+            StartingPointArtifactKind::CloudVmImage,
+            Some(4096),
+            Some(8192),
+            None,
+        ))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-image-no-backend", 120).await;
+
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let err = run_gc(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+    )
+    .await
+    .expect_err("default image backend must fail closed for real image deletion");
+    let record_after = store.get("sp-image-no-backend").await.unwrap();
+    let log_path = write_m65_log(
+        "test_image_gc_default_backend_fails_closed_without_deleting_record",
+        format!("error={err:#}\nrecord_after={record_after:#?}\n"),
+    );
+
+    assert!(
+        err.to_string().contains("Failed to delete image artifact")
+            || format!("{err:#}").contains("no provider-native image GC backend configured"),
+        "error should identify the missing provider backend; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_some(),
+        "DB ownership row must remain when provider image deletion cannot be proven; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_image_gc_fails_closed_for_image_record_without_artifact_metadata() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/missing-artifact-metadata.git";
+
+    store
+        .insert(&CreateStartingPointParams {
+            id: Some("sp-image-missing-artifact-json".to_string()),
+            kind: "clean-build".to_string(),
+            repo_url: repo.to_string(),
+            base_commit: "commit-missing-artifact-json".to_string(),
+            working_copy_patch: None,
+            storage_json: serde_json::json!({
+                "type": "image-artifact",
+                "layer": 4,
+                "artifact_identity": "artifact-missing-json",
+                "provider": "aws-ec2",
+                "reference": "ami-missing-json-m65",
+            })
+            .to_string(),
+            disk_usage_bytes: 8192,
+            creation_duration_ms: 250,
+            artifact: None,
+        })
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-image-missing-artifact-json", 120).await;
+
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let err = run_gc(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+    )
+    .await
+    .expect_err("image-backed records without artifact metadata must fail closed");
+    let record_after = store.get("sp-image-missing-artifact-json").await.unwrap();
+    let log_path = write_m65_log(
+        "test_image_gc_fails_closed_for_image_record_without_artifact_metadata",
+        format!("error={err:#}\nrecord_after={record_after:#?}\n"),
+    );
+
+    assert!(
+        format!("{err:#}").contains("no parseable artifact metadata"),
+        "error should explain that image ownership metadata is incomplete; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_some(),
+        "DB ownership row must remain when provider deletion cannot be constructed; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_image_gc_reconcile_receives_all_owned_image_refs() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/reconcile-owned-image.git";
+
+    store
+        .insert(&image_fixture_params(
+            "sp-image-owned-not-in-use",
+            repo,
+            "commit-owned-image",
+            "mock-local-vm",
+            "local-owned-not-in-use",
+            StartingPointArtifactKind::LocalVmImage,
+            Some(4096),
+            Some(8192),
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 365,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+    let backend = MockImageGcBackend::default();
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .unwrap();
+    let reconciled_refs = backend.reconciled_refs();
+    let record_after = store.get("sp-image-owned-not-in-use").await.unwrap();
+    let log_path = write_m65_log(
+        "test_image_gc_reconcile_receives_all_owned_image_refs",
+        format!("result={result:#?}\nreconciled_refs={reconciled_refs:#?}\n"),
+    );
+
+    assert!(
+        reconciled_refs
+            .iter()
+            .any(|refs| refs.iter().any(|reference| reference == "local-owned-not-in-use")),
+        "reconcile must receive DB-owned image refs even when they are not session-in-use; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_some(),
+        "non-stale image-backed record should remain after reconcile-only GC; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_image_status_reports_actual_and_logical_sizes() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/status-image.git";
+
+    store
+        .insert(&image_fixture_params(
+            "sp-status-local",
+            repo,
+            "commit-local",
+            "mock-local-vm",
+            "local-status",
+            StartingPointArtifactKind::LocalVmImage,
+            Some(1_000),
+            Some(10_000),
+            None,
+        ))
+        .await
+        .unwrap();
+    store
+        .insert(&image_fixture_params(
+            "sp-status-cloud",
+            repo,
+            "commit-cloud",
+            "aws-ec2",
+            "ami-status",
+            StartingPointArtifactKind::CloudVmImage,
+            Some(2_000),
+            Some(20_000),
+            Some(3_000_000),
+        ))
+        .await
+        .unwrap();
+
+    let records = store.list_all().await.unwrap();
+    let summary = ImageArtifactSizeSummary::from_records(&records);
+    let stats = ah_domain_types::starting_point::StorageStats {
+        total_size_bytes: records.iter().map(|record| record.disk_usage_bytes as u64).sum(),
+        starting_point_count: records.len() as u64,
+        oldest_age: None,
+        per_repo: vec![],
+    };
+    let json = format_status_json_with_image_sizes(&stats, &[], Some(&summary)).unwrap();
+    let text = format_status_text_with_image_sizes(&stats, &[], Some(&summary));
+    let log_path = write_m65_log(
+        "test_image_status_reports_actual_and_logical_sizes",
+        format!("summary={summary:#?}\njson={json}\ntext=\n{text}\n"),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+    assert_eq!(
+        summary.actual_size_bytes,
+        3_000,
+        "actual sizes must be summed independently from logical sizes; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        summary.logical_size_bytes,
+        30_000,
+        "logical sizes must not be confused with sparse disk usage; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        parsed["image_artifacts"]["actual_size_bytes"],
+        3_000,
+        "JSON status should expose actual size; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        parsed["image_artifacts"]["logical_size_bytes"],
+        30_000,
+        "JSON status should expose logical size; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        parsed["image_artifacts"]["cloud_storage_cost_micros"],
+        3_000_000,
+        "JSON status should expose cloud storage cost; log={}",
+        log_path.display()
+    );
+    assert!(
+        text.contains("Actual size:")
+            && text.contains("Logical size:")
+            && text.contains("Cloud storage:"),
+        "text status should label actual/logical sizes and cloud cost separately; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn test_image_status_text_reports_image_only_cache() {
+    let summary = ImageArtifactSizeSummary {
+        artifact_count: 2,
+        logical_size_bytes: 30_000,
+        actual_size_bytes: 3_000,
+        cloud_storage_cost_micros: Some(3_000_000),
+        cloud_storage_cost_currency: Some("USD".to_string()),
+    };
+    let stats = StorageStats {
+        total_size_bytes: 0,
+        starting_point_count: 0,
+        oldest_age: None,
+        per_repo: vec![],
+    };
+
+    let text = format_status_text_with_image_sizes(&stats, &[], Some(&summary));
+    let log_path = write_m65_log(
+        "test_image_status_text_reports_image_only_cache",
+        format!("summary={summary:#?}\ntext=\n{text}\n"),
+    );
+
+    assert!(
+        text.contains("Image Artifacts:"),
+        "text status should show image telemetry without filesystem entries; log={}",
+        log_path.display()
+    );
+    assert!(
+        text.contains("Actual size:"),
+        "text status should show actual image size; log={}",
+        log_path.display()
+    );
+    assert!(
+        text.contains("Logical size:"),
+        "text status should show logical image size; log={}",
+        log_path.display()
+    );
+    assert!(
+        text.contains("Cloud storage:"),
+        "text status should show cloud storage cost; log={}",
+        log_path.display()
+    );
 }

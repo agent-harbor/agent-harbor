@@ -3740,7 +3740,7 @@
 
 ** M65: Image GC, Safety Persistence, and Cost/Size Telemetry
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -3750,32 +3750,71 @@
 
 *** Deliverables
      - [ ] Persist image creation intent before local or cloud image mutations
+       - Partial: cloud adapter already records durable intent before remote
+         create; QCOW2 local adapter now writes a create-intent sidecar before
+         copy/finalize mutation. Command-backed local adapters still need a
+         durable intent store.
      - [ ] Reconcile in-flight image builds after daemon/server restart
+       - Partial: GC now has a provider-neutral image reconciler hook and the
+         cloud adapter retains unfinished-intent reconciliation. The default
+         production backend is fail-closed for real image deletion until local
+         and cloud adapters are wired into server startup.
      - [ ] Delete stale local images according to retention policy
+       - Partial: GC deletes image-backed records through an injected image
+         backend before dropping DB ownership rows, honors protected retention,
+         and fails closed without a provider-native backend. Production local
+         adapters are not yet registered with the GC backend.
      - [ ] Delete stale cloud images and replicas according to retention policy
+       - Partial: same provider-neutral delete path reports reclaimed
+         cost/size and is tested with a mock cloud image backend. Provider
+         native cloud adapters still need production GC registration.
      - [ ] Never delete images currently referenced by active or resumable sessions
-     - [ ] Report logical size, actual disk size, and cloud storage cost where available
-     - [ ] Add `ah starting-points status` and REST fields for image-backed artifact sizes
-     - [ ] Add cleanup for stale lock files and partial image finalization artifacts
+       - Partial: GC now checks both starting-point IDs and artifact identities
+         through `InUseChecker`, with regression coverage. The default
+         production checker still needs to query the real active/resumable
+         session store.
+     - [X] Report logical size, actual disk size, and cloud storage cost where available
+     - [X] Add `ah starting-points status` and REST fields for image-backed artifact sizes
+     - [X] Add cleanup for stale lock files and partial image finalization artifacts
+       - Implemented for QCOW2 lock files, interrupted temp finalizations, and
+         stale local create-intent sidecars.
 
 *** Verification
      - test_name: test_image_gc_does_not_delete_active_session_artifact
        description: GC skips image-backed artifacts referenced by active or resumable sessions
        test_type: integration (SQLite + mock image backend)
        mocks: mock image backend
-       status: pending
+       status: passing
 
      - test_name: test_image_gc_reclaims_stale_cloud_images
        description: Reconciler deletes stale cloud images and records reclaimed cost/size metadata
        test_type: integration (mock cloud API + SQLite)
        mocks: mock cloud API
-       status: pending
+       status: passing
 
      - test_name: test_image_status_reports_actual_and_logical_sizes
        description: Status command reports size fields returned by local image adapters without confusing sparse logical size and disk usage
        test_type: integration (CLI + mock image backend)
        mocks: mock image backend
-       status: pending
+       status: passing
+
+     - test_name: test_image_gc_default_backend_fails_closed_without_deleting_record
+       description: Default image GC backend errors before DB ownership deletion when no provider-native backend is configured
+       test_type: integration (SQLite + default image backend)
+       mocks: none
+       status: passing
+
+     - test_name: test_image_status_text_reports_image_only_cache
+       description: Text status reports image artifact telemetry when filesystem-provider stats have zero entries
+       test_type: formatter regression
+       mocks: none
+       status: passing
+
+     - test_name: test_qcow2_adapter_reconciles_interrupted_finalize
+       description: QCOW2 reconciliation removes stale create-intent sidecars, preserves active-image sidecars, and reports stale_create_intents_removed
+       test_type: async unit test
+       mocks: tempfile image store
+       status: passing
 
 *** Key Source Files
      - crates/ah-cli/src/gc.rs
@@ -3784,6 +3823,17 @@
      - crates/ah-vm-lifecycle/src/
 
 *** Outstanding Tasks
+     - Wire `ImageGcBackend` to production local image adapters and cloud image
+       adapters so the fail-closed default is only a safety fallback.
+     - Persist local image creation intent for command-backed local image
+       adapters, not only QCOW2.
+     - Connect the production `InUseChecker` to active and resumable session
+       metadata so artifact identities protect real sessions, not only tests.
+     - Register cloud intent persistence in the daemon/server DB and run image
+       reconciliation during daemon/server restart.
+     - Extend provider-native cloud delete implementations to explicitly
+       remove provider replicas where the cloud backend requires per-replica
+       deletion.
 
 ** M66: E2E Validation Matrix for Image-Backed Starting Points
     :PROPERTIES:

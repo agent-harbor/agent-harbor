@@ -657,7 +657,10 @@ impl StatusArgs {
     pub async fn run(&self) -> Result<()> {
         let git_provider = ah_fs_snapshots::GitProvider::default();
         let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
-        self.run_with_provider(&provider).await
+        let db = Database::open_default().await.context("Failed to open database")?;
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        self.run_with_provider_and_store(&provider, &store).await
     }
 
     /// Execute the status command against the given provider.
@@ -683,6 +686,36 @@ impl StatusArgs {
             println!("{output}");
         } else {
             let output = format_status_text(&stats, &warnings);
+            print!("{output}");
+        }
+
+        Ok(())
+    }
+
+    /// Execute status against a provider and DB store, adding image-backed
+    /// artifact size and cloud-cost telemetry from persisted records.
+    pub async fn run_with_provider_and_store(
+        &self,
+        provider: &dyn StartingPointProvider,
+        store: &StartingPointStore<'_>,
+    ) -> Result<()> {
+        let stats = provider
+            .storage_stats()
+            .await
+            .context("Failed to retrieve storage statistics")?;
+        let records = store
+            .list_all()
+            .await
+            .context("Failed to retrieve starting-point artifact records")?;
+        let image_sizes = ImageArtifactSizeSummary::from_records(&records);
+        let warnings = generate_warnings(&stats);
+
+        if self.json {
+            let output =
+                format_status_json_with_image_sizes(&stats, &warnings, Some(&image_sizes))?;
+            println!("{output}");
+        } else {
+            let output = format_status_text_with_image_sizes(&stats, &warnings, Some(&image_sizes));
             print!("{output}");
         }
 
@@ -1293,12 +1326,24 @@ pub fn generate_warnings(stats: &StorageStats) -> Vec<String> {
 /// When the cache is empty, a short "No starting points in cache." message
 /// is returned instead of the full table.
 pub fn format_status_text(stats: &StorageStats, warnings: &[String]) -> String {
+    format_status_text_with_image_sizes(stats, warnings, None)
+}
+
+/// Render storage statistics, warnings, and optional image artifact telemetry
+/// as a human-readable text block.
+pub fn format_status_text_with_image_sizes(
+    stats: &StorageStats,
+    warnings: &[String],
+    image_sizes: Option<&ImageArtifactSizeSummary>,
+) -> String {
     let mut out = String::new();
 
     out.push_str("Starting Points Cache Status\n");
     out.push_str("=============================\n\n");
 
-    if stats.starting_point_count == 0 {
+    let image_sizes = image_sizes.filter(|summary| summary.artifact_count > 0);
+
+    if stats.starting_point_count == 0 && image_sizes.is_none() {
         out.push_str("  No starting points in cache.\n");
         return out;
     }
@@ -1314,6 +1359,29 @@ pub fn format_status_text(stats: &StorageStats, warnings: &[String]) -> String {
 
     if let Some(oldest) = &stats.oldest_age {
         out.push_str(&format!("  Oldest entry:   {}\n", format_timedelta(oldest)));
+    }
+
+    if let Some(image_sizes) = image_sizes {
+        out.push_str("\nImage Artifacts:\n");
+        out.push_str(&format!(
+            "  Artifacts:      {}\n",
+            image_sizes.artifact_count
+        ));
+        out.push_str(&format!(
+            "  Logical size:   {}\n",
+            format_bytes(image_sizes.logical_size_bytes)
+        ));
+        out.push_str(&format!(
+            "  Actual size:    {}\n",
+            format_bytes(image_sizes.actual_size_bytes)
+        ));
+        if let Some(cost) = image_sizes.cloud_storage_cost_micros {
+            let currency = image_sizes.cloud_storage_cost_currency.as_deref().unwrap_or("units");
+            out.push_str(&format!(
+                "  Cloud storage:  {} micros/month ({currency})\n",
+                cost
+            ));
+        }
     }
 
     // Per-repository breakdown.
@@ -1345,6 +1413,16 @@ pub fn format_status_text(stats: &StorageStats, warnings: &[String]) -> String {
 /// The output is a single JSON object containing numeric and human-readable
 /// fields for all metrics, plus a `warnings` array.
 pub fn format_status_json(stats: &StorageStats, warnings: &[String]) -> Result<String> {
+    format_status_json_with_image_sizes(stats, warnings, None)
+}
+
+/// Render storage statistics, warnings, and optional image artifact telemetry
+/// as a pretty-printed JSON string.
+pub fn format_status_json_with_image_sizes(
+    stats: &StorageStats,
+    warnings: &[String],
+    image_sizes: Option<&ImageArtifactSizeSummary>,
+) -> Result<String> {
     let oldest_age_str = stats.oldest_age.as_ref().map(format_timedelta);
 
     let per_repo: Vec<serde_json::Value> = stats
@@ -1360,16 +1438,76 @@ pub fn format_status_json(stats: &StorageStats, warnings: &[String]) -> Result<S
         })
         .collect();
 
+    let image_artifacts = image_sizes.map(|summary| {
+        serde_json::json!({
+            "artifact_count": summary.artifact_count,
+            "logical_size_bytes": summary.logical_size_bytes,
+            "logical_size_human": format_bytes(summary.logical_size_bytes),
+            "actual_size_bytes": summary.actual_size_bytes,
+            "actual_size_human": format_bytes(summary.actual_size_bytes),
+            "cloud_storage_cost_micros": summary.cloud_storage_cost_micros,
+            "cloud_storage_cost_currency": summary.cloud_storage_cost_currency,
+        })
+    });
+
     let output = serde_json::json!({
         "total_size_bytes": stats.total_size_bytes,
         "total_size_human": format_bytes(stats.total_size_bytes),
         "starting_point_count": stats.starting_point_count,
         "oldest_age": oldest_age_str,
         "per_repo": per_repo,
+        "image_artifacts": image_artifacts,
         "warnings": warnings,
     });
 
     serde_json::to_string_pretty(&output).context("Failed to serialize status as JSON")
+}
+
+/// Aggregate image-backed artifact size/cost telemetry for status output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ImageArtifactSizeSummary {
+    pub artifact_count: u64,
+    pub logical_size_bytes: u64,
+    pub actual_size_bytes: u64,
+    pub cloud_storage_cost_micros: Option<u64>,
+    pub cloud_storage_cost_currency: Option<String>,
+}
+
+impl ImageArtifactSizeSummary {
+    pub fn from_records(records: &[StartingPointRecord]) -> Self {
+        let mut summary = Self::default();
+        for record in records {
+            let Some(artifact) = starting_point_record_artifact(record) else {
+                continue;
+            };
+            if artifact.kind
+                == ah_domain_types::starting_point::StartingPointArtifactKind::FilesystemSnapshot
+            {
+                continue;
+            }
+
+            summary.artifact_count += 1;
+            summary.logical_size_bytes +=
+                artifact.logical_size_bytes.unwrap_or(artifact.size_bytes);
+            summary.actual_size_bytes += artifact.actual_size_bytes.unwrap_or(artifact.size_bytes);
+            if let Some(cost) = artifact.cloud_storage_cost {
+                if let Some(value) = cost.estimated_monthly_storage_cost_micros {
+                    summary.cloud_storage_cost_micros =
+                        Some(summary.cloud_storage_cost_micros.unwrap_or(0) + value);
+                }
+                if summary.cloud_storage_cost_currency.is_none() {
+                    summary.cloud_storage_cost_currency = cost.currency;
+                }
+            }
+        }
+        summary
+    }
+}
+
+fn starting_point_record_artifact(
+    record: &StartingPointRecord,
+) -> Option<ah_domain_types::starting_point::StartingPointArtifact> {
+    record.artifact_json.as_deref().and_then(|json| serde_json::from_str(json).ok())
 }
 
 /// Format a byte count as a human-readable size string using binary prefixes

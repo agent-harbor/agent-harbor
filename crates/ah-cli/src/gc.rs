@@ -47,8 +47,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
+use ah_domain_types::starting_point::{
+    ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
+    StartingPointRetentionClass,
+};
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use tracing::{debug, info, warn};
@@ -111,6 +115,12 @@ pub trait InUseChecker: Send + Sync {
     /// Returns `true` if the starting point with the given ID is currently
     /// being used by an active session and must not be removed.
     async fn is_in_use(&self, id: &str) -> bool;
+
+    /// Returns `true` if an artifact identity is referenced by an active or
+    /// resumable session and must not be removed.
+    async fn is_artifact_in_use(&self, _artifact_identity: &str) -> bool {
+        false
+    }
 }
 
 /// Default in-use checker that reports no starting points as in use.
@@ -124,6 +134,79 @@ impl InUseChecker for DefaultInUseChecker {
     async fn is_in_use(&self, _id: &str) -> bool {
         false
     }
+}
+
+/// Provider-neutral backend for image artifact cleanup.
+#[async_trait::async_trait]
+pub trait ImageGcBackend: Send + Sync {
+    /// Reconcile interrupted image builds and remove stale local lock/temp
+    /// artifacts before retention deletion runs.
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome>;
+
+    /// Delete one image-backed artifact. Implementations must treat missing
+    /// provider-native resources as idempotent success.
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome>;
+}
+
+/// Default image GC backend used when no provider-native adapters are wired.
+pub struct DefaultImageGcBackend;
+
+#[async_trait::async_trait]
+impl ImageGcBackend for DefaultImageGcBackend {
+    async fn reconcile(
+        &self,
+        _active_refs: &[ProviderNativeArtifactRef],
+        _dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome> {
+        Ok(ImageGcReconcileOutcome::default())
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        _reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome> {
+        if !dry_run && artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
+            bail!(
+                "no provider-native image GC backend configured for {} artifact '{}' (provider '{}', reference '{}')",
+                artifact.kind.as_str(),
+                artifact.id,
+                artifact.provider_native_artifact_ref.provider,
+                artifact.provider_native_artifact_ref.reference,
+            );
+        }
+        Ok(ImageGcDeleteOutcome::default())
+    }
+}
+
+/// Provider-native image reconciliation result.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ImageGcReconcileOutcome {
+    pub adopted_in_flight_builds: u64,
+    pub deleted_orphaned_cloud_images: u64,
+    pub stale_locks_removed: u64,
+    pub partial_finalizations_removed: u64,
+    pub stale_create_intents_removed: u64,
+    pub reclaimed_cloud_storage_cost_micros: Option<u64>,
+}
+
+/// Provider-native image delete result.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ImageGcDeleteOutcome {
+    pub deleted: bool,
+    pub reclaimed_actual_size_bytes: Option<u64>,
+    pub reclaimed_logical_size_bytes: Option<u64>,
+    pub reclaimed_cloud_storage_cost_micros: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +284,18 @@ pub struct GcResult {
     pub total_space_reclaimed_bytes: i64,
     /// Starting points that were skipped because they are in use.
     pub skipped_in_use: Vec<String>,
+    /// Starting points skipped because their artifact retention class is protected.
+    pub skipped_protected: Vec<String>,
+    /// Provider-native image artifacts deleted alongside stale DB records.
+    pub deleted_image_artifacts: Vec<GcEntry>,
+    /// Reconciliation and stale-local-artifact cleanup performed by image backends.
+    pub image_reconcile: ImageGcReconcileOutcome,
+    /// Total actual provider storage bytes reclaimed from image backends.
+    pub total_actual_image_bytes_reclaimed: u64,
+    /// Total logical provider image bytes reclaimed from image backends.
+    pub total_logical_image_bytes_reclaimed: u64,
+    /// Estimated monthly cloud storage cost reclaimed in micros, where known.
+    pub total_cloud_storage_cost_reclaimed_micros: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +403,8 @@ impl GcStartingPointsArgs {
     pub async fn run_with_db(&self, db: &Database) -> Result<()> {
         let verifier = DefaultSnapshotVerifier;
         let checker = DefaultInUseChecker;
-        self.run_with_db_and_deps(db, &verifier, &checker).await
+        let image_backend = DefaultImageGcBackend;
+        self.run_with_db_and_deps(db, &verifier, &checker, &image_backend).await
     }
 
     /// Execute GC with full dependency injection for testability.
@@ -321,6 +417,7 @@ impl GcStartingPointsArgs {
         db: &Database,
         verifier: &dyn SnapshotVerifier,
         checker: &dyn InUseChecker,
+        image_backend: &dyn ImageGcBackend,
     ) -> Result<()> {
         let config = GcConfig {
             tombstone_retention_days: self.tombstone_retention,
@@ -334,7 +431,8 @@ impl GcStartingPointsArgs {
         let tenant = TenantContext::default();
         let store = StartingPointStore::new(db.pool(), &tenant);
 
-        let result = run_gc(&store, &config, verifier, checker).await?;
+        let result =
+            run_gc_with_image_backend(&store, &config, verifier, checker, image_backend).await?;
 
         if self.json {
             let output = format_gc_json(&result)?;
@@ -780,7 +878,26 @@ pub async fn run_gc(
     verifier: &dyn SnapshotVerifier,
     checker: &dyn InUseChecker,
 ) -> Result<GcResult> {
+    let image_backend = DefaultImageGcBackend;
+    run_gc_with_image_backend(store, config, verifier, checker, &image_backend).await
+}
+
+/// Run garbage collection with an explicit provider-native image backend.
+pub async fn run_gc_with_image_backend(
+    store: &StartingPointStore<'_>,
+    config: &GcConfig,
+    verifier: &dyn SnapshotVerifier,
+    checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
+) -> Result<GcResult> {
     let mut result = GcResult::default();
+
+    info!("Phase 0: Reconciling in-flight image builds and stale image artifacts");
+    let active_refs = active_image_refs(store).await?;
+    result.image_reconcile = image_backend
+        .reconcile(&active_refs, config.dry_run)
+        .await
+        .context("Failed to reconcile image artifacts")?;
 
     // Phase 1: Reconciliation sweep — verify all active records against
     // their backing snapshots. Tombstone any whose snapshot is missing.
@@ -792,12 +909,12 @@ pub async fn run_gc(
         "Phase 2: Purging tombstoned records older than {} days",
         config.tombstone_retention_days
     );
-    purge_expired_tombstones(store, config, &mut result).await?;
+    purge_expired_tombstones(store, config, checker, image_backend, &mut result).await?;
 
     // Phase 3: Remove orphaned starting points (no associated repository).
     if !config.known_repos.is_empty() {
         info!("Phase 3: Removing orphaned starting points");
-        remove_orphaned(store, config, checker, &mut result).await?;
+        remove_orphaned(store, config, checker, image_backend, &mut result).await?;
     } else {
         debug!("Phase 3: Skipping orphan detection (no --known-repos provided)");
     }
@@ -807,19 +924,19 @@ pub async fn run_gc(
         "Phase 4: Removing starting points older than {} days",
         config.max_age_days
     );
-    remove_stale(store, config, checker, &mut result).await?;
+    remove_stale(store, config, checker, image_backend, &mut result).await?;
 
     // Phase 5: Detect and remove corrupted/incomplete starting points.
     info!("Phase 5: Detecting corrupted/incomplete starting points");
-    remove_corrupted(store, config, checker, &mut result).await?;
+    remove_corrupted(store, config, checker, image_backend, &mut result).await?;
 
     // Phase 6: LRU eviction if total cache exceeds threshold.
     info!("Phase 6: LRU eviction check");
-    lru_eviction(store, config, checker, &mut result).await?;
+    lru_eviction(store, config, checker, image_backend, &mut result).await?;
 
     // Phase 7: Per-repo quota eviction.
     info!("Phase 7: Per-repo quota eviction check");
-    per_repo_quota_eviction(store, config, checker, &mut result).await?;
+    per_repo_quota_eviction(store, config, checker, image_backend, &mut result).await?;
 
     Ok(result)
 }
@@ -843,7 +960,7 @@ async fn reconciliation_sweep(
         .context("Failed to list active starting points for reconciliation")?;
 
     for record in &active_records {
-        if checker.is_in_use(&record.id).await {
+        if should_skip_for_in_use(record, checker).await {
             debug!(
                 "Skipping in-use starting point {} during reconciliation",
                 record.id
@@ -892,39 +1009,56 @@ async fn reconciliation_sweep(
 async fn purge_expired_tombstones(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
+    checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
-    if config.dry_run {
-        // In dry-run mode, count how many would be purged without actually purging.
-        // We inspect all tombstoned records to determine which ones are past retention.
-        let all_records = store
-            .list_all_including_tombstoned()
-            .await
-            .context("Failed to list all records for dry-run tombstone count")?;
+    let all_records = store
+        .list_all_including_tombstoned()
+        .await
+        .context("Failed to list all records for tombstone purge")?;
 
-        let cutoff =
-            chrono::Utc::now() - chrono::Duration::days(i64::from(config.tombstone_retention_days));
-        let cutoff_str = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let cutoff =
+        chrono::Utc::now() - chrono::Duration::days(i64::from(config.tombstone_retention_days));
+    let cutoff_str = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        let mut count = 0u64;
-        for record in &all_records {
-            if record.status == "tombstone" {
-                if let Some(ref tombstoned_at) = record.tombstoned_at {
-                    if tombstoned_at <= &cutoff_str {
-                        count += 1;
-                    }
-                }
-            }
+    let mut purged = 0u64;
+    for record in &all_records {
+        if record.status != "tombstone" {
+            continue;
         }
-        result.purged_tombstones = count;
-    } else {
-        let purged = store
-            .purge_tombstoned(config.tombstone_retention_days)
-            .await
-            .context("Failed to purge expired tombstones")?;
-        result.purged_tombstones = purged;
-        info!("Purged {} expired tombstoned records", purged);
+        if record
+            .tombstoned_at
+            .as_ref()
+            .is_none_or(|tombstoned_at| tombstoned_at > &cutoff_str)
+        {
+            continue;
+        }
+        if should_skip_for_in_use(record, checker).await {
+            result.skipped_in_use.push(record.id.clone());
+            continue;
+        }
+        if should_skip_for_retention(record, result) {
+            continue;
+        }
+
+        delete_image_artifact_for_record(
+            record,
+            "expired-tombstone",
+            config,
+            image_backend,
+            result,
+        )
+        .await?;
+        if !config.dry_run {
+            store.delete(&record.id).await.with_context(|| {
+                format!("Failed to purge tombstoned starting point '{}'", record.id)
+            })?;
+        }
+        purged += 1;
     }
+    result.purged_tombstones = purged;
+    info!("Purged {} expired tombstoned records", purged);
 
     Ok(())
 }
@@ -938,6 +1072,7 @@ async fn remove_orphaned(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -947,9 +1082,12 @@ async fn remove_orphaned(
 
     for record in &active_records {
         if !config.known_repos.contains(&record.repo_url) {
-            if checker.is_in_use(&record.id).await {
+            if should_skip_for_in_use(record, checker).await {
                 debug!("Skipping in-use orphaned starting point {}", record.id);
                 result.skipped_in_use.push(record.id.clone());
+                continue;
+            }
+            if should_skip_for_retention(record, result) {
                 continue;
             }
 
@@ -968,9 +1106,14 @@ async fn remove_orphaned(
             };
 
             if !config.dry_run {
+                delete_image_artifact_for_record(record, "orphaned", config, image_backend, result)
+                    .await?;
                 store.delete(&record.id).await.with_context(|| {
                     format!("Failed to delete orphaned starting point '{}'", record.id)
                 })?;
+            } else {
+                delete_image_artifact_for_record(record, "orphaned", config, image_backend, result)
+                    .await?;
             }
 
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
@@ -990,6 +1133,7 @@ async fn remove_stale(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -1002,9 +1146,12 @@ async fn remove_stale(
 
     for record in &active_records {
         if record.created_at <= cutoff_str {
-            if checker.is_in_use(&record.id).await {
+            if should_skip_for_in_use(record, checker).await {
                 debug!("Skipping in-use stale starting point {}", record.id);
                 result.skipped_in_use.push(record.id.clone());
+                continue;
+            }
+            if should_skip_for_retention(record, result) {
                 continue;
             }
 
@@ -1020,9 +1167,14 @@ async fn remove_stale(
             };
 
             if !config.dry_run {
+                delete_image_artifact_for_record(record, "stale", config, image_backend, result)
+                    .await?;
                 store.delete(&record.id).await.with_context(|| {
                     format!("Failed to delete stale starting point '{}'", record.id)
                 })?;
+            } else {
+                delete_image_artifact_for_record(record, "stale", config, image_backend, result)
+                    .await?;
             }
 
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
@@ -1048,6 +1200,7 @@ async fn remove_corrupted(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -1057,7 +1210,7 @@ async fn remove_corrupted(
 
     for record in &active_records {
         if let Some(reason) = detect_corruption(record) {
-            if checker.is_in_use(&record.id).await {
+            if should_skip_for_in_use(record, checker).await {
                 debug!("Skipping in-use corrupted starting point {}", record.id);
                 result.skipped_in_use.push(record.id.clone());
                 continue;
@@ -1075,9 +1228,26 @@ async fn remove_corrupted(
             };
 
             if !config.dry_run {
+                delete_image_artifact_for_record(
+                    record,
+                    "corrupted",
+                    config,
+                    image_backend,
+                    result,
+                )
+                .await?;
                 store.delete(&record.id).await.with_context(|| {
                     format!("Failed to delete corrupted starting point '{}'", record.id)
                 })?;
+            } else {
+                delete_image_artifact_for_record(
+                    record,
+                    "corrupted",
+                    config,
+                    image_backend,
+                    result,
+                )
+                .await?;
             }
 
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
@@ -1106,10 +1276,12 @@ pub fn detect_corruption(record: &StartingPointRecord) -> Option<String> {
         Err(_) => return Some("storage_json is not valid JSON".to_string()),
     };
 
-    // Check 2: storage_json must contain a snapshot_id somewhere in its structure.
-    // The expected format is either `{"FsSnapshot": {"snapshot_id": "..."}}` or
-    // `{"snapshot_id": "..."}`.
+    // Check 2: storage_json must contain either filesystem snapshot metadata
+    // or the image-artifact ownership fields used by image-backed records.
     if !json_contains_key(&storage, "snapshot_id") {
+        if is_valid_image_artifact_storage(&storage) {
+            return None;
+        }
         return Some("storage_json missing snapshot_id".to_string());
     }
 
@@ -1144,6 +1316,156 @@ fn json_contains_key(value: &serde_json::Value, key: &str) -> bool {
     }
 }
 
+fn is_valid_image_artifact_storage(value: &serde_json::Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.get("type").and_then(serde_json::Value::as_str) == Some("image-artifact")
+        && object.get("artifact_identity").and_then(serde_json::Value::as_str).is_some()
+        && object.get("provider").and_then(serde_json::Value::as_str).is_some()
+        && object.get("reference").and_then(serde_json::Value::as_str).is_some()
+}
+
+async fn active_image_refs(
+    store: &StartingPointStore<'_>,
+) -> Result<Vec<ProviderNativeArtifactRef>> {
+    let records = store
+        .list_all()
+        .await
+        .context("Failed to list active starting points for image reconciliation")?;
+    let mut refs = Vec::new();
+    for record in &records {
+        if let Some(artifact) = starting_point_record_artifact(record) {
+            if artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
+                refs.push(artifact.provider_native_artifact_ref);
+            }
+        }
+    }
+    Ok(refs)
+}
+
+async fn should_skip_for_in_use(record: &StartingPointRecord, checker: &dyn InUseChecker) -> bool {
+    if checker.is_in_use(&record.id).await {
+        return true;
+    }
+    match record.artifact_identity.as_deref() {
+        Some(artifact_identity) => checker.is_artifact_in_use(artifact_identity).await,
+        None => false,
+    }
+}
+
+fn should_skip_for_retention(record: &StartingPointRecord, result: &mut GcResult) -> bool {
+    if record_retention_class(record) == Some(StartingPointRetentionClass::Protected) {
+        debug!(
+            "Skipping protected starting point {} during retention cleanup",
+            record.id
+        );
+        result.skipped_protected.push(record.id.clone());
+        return true;
+    }
+    false
+}
+
+async fn delete_image_artifact_for_record(
+    record: &StartingPointRecord,
+    reason: &str,
+    config: &GcConfig,
+    image_backend: &dyn ImageGcBackend,
+    result: &mut GcResult,
+) -> Result<()> {
+    let artifact = match parse_record_artifact(record)? {
+        Some(artifact) => artifact,
+        None if record_declares_image_artifact(record) => {
+            bail!(
+                "starting point '{}' is image-backed but has no parseable artifact metadata; refusing to delete DB ownership row",
+                record.id
+            );
+        }
+        None => return Ok(()),
+    };
+    if artifact.kind == StartingPointArtifactKind::FilesystemSnapshot {
+        return Ok(());
+    }
+
+    let outcome = image_backend
+        .delete_artifact(&artifact, reason, config.dry_run)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to delete image artifact '{}' for starting point '{}'",
+                artifact.id, record.id
+            )
+        })?;
+
+    if outcome.deleted {
+        result.deleted_image_artifacts.push(GcEntry {
+            id: record.id.clone(),
+            repo_url: record.repo_url.clone(),
+            disk_usage_bytes: record.disk_usage_bytes,
+            reason: format!("image artifact deleted: {reason}"),
+        });
+    }
+    if let Some(bytes) = outcome.reclaimed_actual_size_bytes {
+        result.total_actual_image_bytes_reclaimed += bytes;
+    }
+    if let Some(bytes) = outcome.reclaimed_logical_size_bytes {
+        result.total_logical_image_bytes_reclaimed += bytes;
+    }
+    if let Some(cost) = outcome.reclaimed_cloud_storage_cost_micros {
+        result.total_cloud_storage_cost_reclaimed_micros =
+            Some(result.total_cloud_storage_cost_reclaimed_micros.unwrap_or(0) + cost);
+    }
+
+    Ok(())
+}
+
+fn starting_point_record_artifact(record: &StartingPointRecord) -> Option<StartingPointArtifact> {
+    record.artifact_json.as_deref().and_then(|json| serde_json::from_str(json).ok())
+}
+
+fn parse_record_artifact(record: &StartingPointRecord) -> Result<Option<StartingPointArtifact>> {
+    match record.artifact_json.as_deref() {
+        Some(json) => serde_json::from_str(json)
+            .with_context(|| {
+                format!(
+                    "Failed to parse artifact metadata for starting point '{}'",
+                    record.id
+                )
+            })
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+fn record_declares_image_artifact(record: &StartingPointRecord) -> bool {
+    if record
+        .artifact_kind
+        .as_deref()
+        .is_some_and(|kind| kind != StartingPointArtifactKind::FilesystemSnapshot.as_str())
+    {
+        return true;
+    }
+
+    record
+        .storage_json
+        .parse::<serde_json::Value>()
+        .ok()
+        .and_then(|value| value.get("type").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .is_some_and(|storage_type| storage_type == "image-artifact")
+}
+
+fn record_retention_class(record: &StartingPointRecord) -> Option<StartingPointRetentionClass> {
+    if let Some(artifact) = starting_point_record_artifact(record) {
+        return Some(artifact.retention_class);
+    }
+    match record.retention_class.as_deref() {
+        Some("ephemeral") => Some(StartingPointRetentionClass::Ephemeral),
+        Some("cache") => Some(StartingPointRetentionClass::Cache),
+        Some("protected") => Some(StartingPointRetentionClass::Protected),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Phase 6: LRU eviction
 // ---------------------------------------------------------------------------
@@ -1158,6 +1480,7 @@ async fn lru_eviction(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -1202,12 +1525,15 @@ async fn lru_eviction(
             break;
         }
 
-        if checker.is_in_use(&record.id).await {
+        if should_skip_for_in_use(record, checker).await {
             debug!(
                 "Skipping in-use starting point {} during LRU eviction",
                 record.id
             );
             result.skipped_in_use.push(record.id.clone());
+            continue;
+        }
+        if should_skip_for_retention(record, result) {
             continue;
         }
 
@@ -1228,12 +1554,17 @@ async fn lru_eviction(
         };
 
         if !config.dry_run {
+            delete_image_artifact_for_record(record, "lru-eviction", config, image_backend, result)
+                .await?;
             store.delete(&record.id).await.with_context(|| {
                 format!(
                     "Failed to delete starting point '{}' during LRU eviction",
                     record.id
                 )
             })?;
+        } else {
+            delete_image_artifact_for_record(record, "lru-eviction", config, image_backend, result)
+                .await?;
         }
 
         current_total -= record.disk_usage_bytes;
@@ -1254,6 +1585,7 @@ async fn per_repo_quota_eviction(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -1296,12 +1628,15 @@ async fn per_repo_quota_eviction(
                 break;
             }
 
-            if checker.is_in_use(&record.id).await {
+            if should_skip_for_in_use(record, checker).await {
                 debug!(
                     "Skipping in-use starting point {} during per-repo eviction",
                     record.id
                 );
                 result.skipped_in_use.push(record.id.clone());
+                continue;
+            }
+            if should_skip_for_retention(record, result) {
                 continue;
             }
 
@@ -1322,12 +1657,29 @@ async fn per_repo_quota_eviction(
             };
 
             if !config.dry_run {
+                delete_image_artifact_for_record(
+                    record,
+                    "per-repo-quota",
+                    config,
+                    image_backend,
+                    result,
+                )
+                .await?;
                 store.delete(&record.id).await.with_context(|| {
                     format!(
                         "Failed to delete starting point '{}' during per-repo quota eviction",
                         record.id
                     )
                 })?;
+            } else {
+                delete_image_artifact_for_record(
+                    record,
+                    "per-repo-quota",
+                    config,
+                    image_backend,
+                    result,
+                )
+                .await?;
             }
 
             current_repo_total -= record.disk_usage_bytes;
@@ -1362,6 +1714,36 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
     }
 
     // Phase 1: Reconciliation
+    let image_reconcile_total = result.image_reconcile.adopted_in_flight_builds
+        + result.image_reconcile.deleted_orphaned_cloud_images
+        + result.image_reconcile.stale_locks_removed
+        + result.image_reconcile.partial_finalizations_removed
+        + result.image_reconcile.stale_create_intents_removed;
+    if image_reconcile_total > 0 {
+        out.push_str("Image reconciliation:\n");
+        out.push_str(&format!(
+            "  - adopted in-flight builds: {}\n",
+            result.image_reconcile.adopted_in_flight_builds
+        ));
+        out.push_str(&format!(
+            "  - deleted orphaned cloud images: {}\n",
+            result.image_reconcile.deleted_orphaned_cloud_images
+        ));
+        out.push_str(&format!(
+            "  - stale locks removed: {}\n",
+            result.image_reconcile.stale_locks_removed
+        ));
+        out.push_str(&format!(
+            "  - partial finalizations removed: {}\n",
+            result.image_reconcile.partial_finalizations_removed
+        ));
+        out.push_str(&format!(
+            "  - stale create intents removed: {}\n",
+            result.image_reconcile.stale_create_intents_removed
+        ));
+        out.push('\n');
+    }
+
     if !result.tombstoned_missing_snapshots.is_empty() {
         out.push_str(&format!(
             "Tombstoned (missing snapshots): {}\n",
@@ -1468,6 +1850,23 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
         out.push('\n');
     }
 
+    // Image-backed artifacts deleted alongside records.
+    if !result.deleted_image_artifacts.is_empty() {
+        out.push_str(&format!(
+            "Deleted image artifacts: {}\n",
+            result.deleted_image_artifacts.len()
+        ));
+        for entry in &result.deleted_image_artifacts {
+            out.push_str(&format!(
+                "  - {} ({}, {})\n",
+                entry.id,
+                entry.repo_url,
+                format_size(entry.disk_usage_bytes)
+            ));
+        }
+        out.push('\n');
+    }
+
     // Skipped in-use
     if !result.skipped_in_use.is_empty() {
         out.push_str(&format!(
@@ -1480,6 +1879,17 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
         out.push('\n');
     }
 
+    if !result.skipped_protected.is_empty() {
+        out.push_str(&format!(
+            "Skipped (protected retention): {}\n",
+            result.skipped_protected.len()
+        ));
+        for id in &result.skipped_protected {
+            out.push_str(&format!("  - {id}\n"));
+        }
+        out.push('\n');
+    }
+
     // Summary
     let any_action = !result.tombstoned_missing_snapshots.is_empty()
         || result.purged_tombstones > 0
@@ -1487,7 +1897,9 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
         || !result.removed_stale.is_empty()
         || !result.removed_corrupted.is_empty()
         || !result.evicted_lru.is_empty()
-        || !result.evicted_per_repo_quota.is_empty();
+        || !result.evicted_per_repo_quota.is_empty()
+        || !result.deleted_image_artifacts.is_empty()
+        || image_reconcile_total > 0;
 
     if any_action {
         out.push_str(&format!(
@@ -1495,6 +1907,25 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
             format_size(result.total_space_reclaimed_bytes),
             result.total_space_reclaimed_bytes
         ));
+        if result.total_actual_image_bytes_reclaimed > 0 {
+            out.push_str(&format!(
+                "Actual image storage reclaimed: {} ({} bytes)\n",
+                format_bytes(result.total_actual_image_bytes_reclaimed),
+                result.total_actual_image_bytes_reclaimed
+            ));
+        }
+        if result.total_logical_image_bytes_reclaimed > 0 {
+            out.push_str(&format!(
+                "Logical image storage reclaimed: {} ({} bytes)\n",
+                format_bytes(result.total_logical_image_bytes_reclaimed),
+                result.total_logical_image_bytes_reclaimed
+            ));
+        }
+        if let Some(cost) = result.total_cloud_storage_cost_reclaimed_micros {
+            out.push_str(&format!(
+                "Cloud storage cost reclaimed: {cost} micros/month\n"
+            ));
+        }
     } else {
         out.push_str("No starting points needed cleanup.\n");
     }

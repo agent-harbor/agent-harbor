@@ -102,6 +102,19 @@ pub struct StartingPointResponse {
 
     /// Provider-neutral backing artifact metadata.
     pub artifact: Option<StartingPointArtifact>,
+
+    /// Compatibility image artifact size in bytes, when this starting point is
+    /// backed by a first-class artifact record.
+    pub artifact_size_bytes: Option<u64>,
+
+    /// Actual provider storage bytes for image-backed artifacts, when known.
+    pub artifact_actual_size_bytes: Option<u64>,
+
+    /// Logical, virtual, or guest-visible image bytes, when known.
+    pub artifact_logical_size_bytes: Option<u64>,
+
+    /// Estimated monthly cloud image storage cost in micros, when known.
+    pub artifact_cloud_storage_cost_micros: Option<u64>,
 }
 
 /// Response for `GET /api/v1/starting-points` — lists matching starting points.
@@ -152,6 +165,19 @@ fn to_response(sp: &ah_domain_types::starting_point::StartingPoint) -> StartingP
         .and_then(|v| v.as_str().map(String::from))
         .unwrap_or_else(|| format!("{:?}", sp.kind));
 
+    let artifact = sp.artifact_or_derived();
+    let artifact_size_bytes = artifact.as_ref().map(|artifact| artifact.size_bytes);
+    let artifact_actual_size_bytes =
+        artifact.as_ref().and_then(|artifact| artifact.actual_size_bytes);
+    let artifact_logical_size_bytes =
+        artifact.as_ref().and_then(|artifact| artifact.logical_size_bytes);
+    let artifact_cloud_storage_cost_micros = artifact.as_ref().and_then(|artifact| {
+        artifact
+            .cloud_storage_cost
+            .as_ref()
+            .and_then(|cost| cost.estimated_monthly_storage_cost_micros)
+    });
+
     StartingPointResponse {
         id: sp.id.as_str().to_owned(),
         kind: kind_str,
@@ -160,7 +186,11 @@ fn to_response(sp: &ah_domain_types::starting_point::StartingPoint) -> StartingP
         created_at: sp.created_at.to_rfc3339(),
         disk_usage_bytes: sp.disk_usage_bytes,
         creation_duration_ms: sp.creation_duration.as_millis() as u64,
-        artifact: sp.artifact_or_derived(),
+        artifact,
+        artifact_size_bytes,
+        artifact_actual_size_bytes,
+        artifact_logical_size_bytes,
+        artifact_cloud_storage_cost_micros,
     }
 }
 
