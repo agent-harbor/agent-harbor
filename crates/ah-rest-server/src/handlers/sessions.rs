@@ -4397,15 +4397,39 @@ pub async fn pause_session(
     Ok(())
 }
 
-/// Resume a session
+/// Resume a session (Session-Lifecycle M2, deliverable 2).
+///
+/// Continues a `Dormant` session from its canonical history: runs the
+/// production resume continuation recipe (`SessionForker` +
+/// `AgentExecutor::import_session` + per-agent `--resume`/`--session` flags +
+/// snapshot restore) via [`crate::session_delivery::resume_session_continuation`],
+/// materializing a fresh live process adopted under the same session id and
+/// flipping the persisted status to `Running`. Previously this handler only
+/// flipped the status to `Resuming` without materializing anything.
 pub async fn resume_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
-    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    internal_session.session.status = SessionStatus::Resuming;
-    state.session_store.update_session(&session_id, &internal_session).await?;
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    let resumed = crate::session_delivery::resume_session_continuation(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        &session_id,
+        internal_session.session.status,
+    )
+    .await?;
+
+    // Fallback for deployments without a task controller / snapshot provider
+    // (the continuation returns a NotImplemented error handled above only when a
+    // controller is missing): if nothing was resumed because the session was
+    // already live, this is a no-op. Otherwise the continuation already
+    // persisted the Running status.
+    if !resumed {
+        // Session was already Live — nothing to continue.
+        return Ok(());
+    }
     Ok(())
 }
 

@@ -1,0 +1,286 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session-Lifecycle **M2** lowest-layer verification: the production
+//! resume-from-dormant continuation machinery.
+//!
+//! [`ProductionResumeMachinery::resume`] wires the real continuation recipe —
+//! reconstruct the canonical history, `SessionForker` (snapshot restore +
+//! native session-file regeneration + queued-message injection + per-agent
+//! `--resume`/`--session` flags), `AgentExecutor::import_session`, then launch
+//! and adopt under the same session id. These tests run all of that for real;
+//! the *only* mocked boundary is the final process spawn (the LLM/network
+//! boundary), supplied here as a recording [`ResumeLauncher`].
+//!
+//! Validates `specs/Public/Session-Lifecycle.md` (§Resume / Continuation) and
+//! the M2 milestone in `specs/Public/Session-Lifecycle.milestones.org`.
+//!
+//! @tag session-lifecycle
+//! @tag integration
+//! @spec specs/Public/Session-Lifecycle.md
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use ah_core::AgentLaunchConfig;
+use ah_core::observed_events::{
+    AgentType, ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata,
+};
+use ah_fs_snapshots::{
+    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, SnapshotInfo,
+    SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
+};
+use ah_rest_server::resume_machinery::{
+    ProductionResumeMachinery, ProviderFactory, ResumeContext, ResumeLauncher,
+};
+use ah_running_agent::mock::MockRunningAgent;
+use ah_running_agent::{RunningAgentResult, SharedRunningAgent};
+use async_trait::async_trait;
+use mock_agent::MockAgentSessionWriter;
+
+/// A snapshot provider that branches into a fresh real temp directory, so the
+/// forker genuinely restores a workspace and writes the regenerated native
+/// session file there. Nothing about the fork/import recipe is faked.
+struct TempWorkspaceProvider {
+    root: PathBuf,
+}
+
+impl TempWorkspaceProvider {
+    fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
+
+impl FsSnapshotProvider for TempWorkspaceProvider {
+    fn kind(&self) -> SnapshotProviderKind {
+        SnapshotProviderKind::AgentFs
+    }
+    fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
+        ProviderCapabilities {
+            kind: SnapshotProviderKind::AgentFs,
+            score: 100,
+            supports_cow_overlay: true,
+            notes: vec![],
+            metadata: std::collections::HashMap::new(),
+        }
+    }
+    fn prepare_writable_workspace(
+        &self,
+        _repo: &Path,
+        mode: WorkingCopyMode,
+    ) -> ah_fs_snapshots::Result<PreparedWorkspace> {
+        std::fs::create_dir_all(&self.root).unwrap();
+        Ok(PreparedWorkspace {
+            exec_path: self.root.clone(),
+            working_copy: mode,
+            provider: SnapshotProviderKind::AgentFs,
+            cleanup_token: "temp-token".to_string(),
+        })
+    }
+    fn snapshot_now(
+        &self,
+        _ws: &PreparedWorkspace,
+        label: Option<&str>,
+    ) -> ah_fs_snapshots::Result<SnapshotRef> {
+        Ok(SnapshotRef {
+            id: "temp-snap".to_string(),
+            label: label.map(String::from),
+            provider: SnapshotProviderKind::AgentFs,
+            meta: std::collections::HashMap::new(),
+        })
+    }
+    fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots::Result<PathBuf> {
+        Ok(self.root.clone())
+    }
+    fn branch_from_snapshot(
+        &self,
+        _snap: &SnapshotRef,
+        mode: WorkingCopyMode,
+    ) -> ah_fs_snapshots::Result<PreparedWorkspace> {
+        std::fs::create_dir_all(&self.root).unwrap();
+        Ok(PreparedWorkspace {
+            exec_path: self.root.clone(),
+            working_copy: mode,
+            provider: SnapshotProviderKind::AgentFs,
+            cleanup_token: "temp-token".to_string(),
+        })
+    }
+    fn list_snapshots(&self, _dir: &Path) -> ah_fs_snapshots::Result<Vec<SnapshotInfo>> {
+        Ok(vec![])
+    }
+    fn cleanup(&self, _token: &str) -> ah_fs_snapshots::Result<()> {
+        Ok(())
+    }
+}
+
+/// The mocked boundary: a launcher that records the launch config it received
+/// and returns a real [`MockRunningAgent`] adopted under the same session id.
+#[derive(Default)]
+struct RecordingLauncher {
+    launched: Mutex<Vec<(String, AgentLaunchConfig)>>,
+    produced: Mutex<Vec<Arc<MockRunningAgent>>>,
+}
+
+impl RecordingLauncher {
+    fn last_produced(&self) -> Arc<MockRunningAgent> {
+        self.produced.lock().unwrap().last().cloned().expect("a process was launched")
+    }
+}
+
+#[async_trait]
+impl ResumeLauncher for RecordingLauncher {
+    async fn launch(
+        &self,
+        session_id: &str,
+        launch_config: &AgentLaunchConfig,
+    ) -> RunningAgentResult<SharedRunningAgent> {
+        self.launched
+            .lock()
+            .unwrap()
+            .push((session_id.to_string(), launch_config.clone()));
+        let agent = Arc::new(MockRunningAgent::new(session_id, vec![]));
+        self.produced.lock().unwrap().push(agent.clone());
+        Ok(agent as SharedRunningAgent)
+    }
+}
+
+/// Build a `ResumeContext` for a mock-agent session with a prior history of two
+/// turns, a workspace at `workspace`, and one queued continuation message.
+fn make_context(session_id: &str, workspace: PathBuf) -> ResumeContext {
+    // Reconstructed "pre-dormant" history: an observed timeline with two turns.
+    let metadata = SessionMetadata::new(session_id.to_string(), workspace.clone());
+    let mut timeline = ObservedEventTimeline::new(AgentType::MockAgent, metadata);
+    timeline.push_event(ObservedEvent::new(
+        "e1".into(),
+        ObservedEventKind::UserMessage {
+            content: "first user turn".into(),
+        },
+        0,
+    ));
+    timeline.push_event(ObservedEvent::new(
+        "e2".into(),
+        ObservedEventKind::AgentMessage {
+            content: "first agent reply".into(),
+            is_thinking: false,
+        },
+        0,
+    ));
+
+    ResumeContext {
+        session_id: session_id.to_string(),
+        agent_type: AgentType::MockAgent,
+        // No import_session for the mock agent (no matching AgentExecutor); the
+        // forker still regenerates + injects for real.
+        agent_name: None,
+        workspace_path: workspace,
+        history: vec![],
+        observed_timeline: Some(timeline),
+        queued_messages: vec!["please continue the task".to_string()],
+    }
+}
+
+fn machinery(root: PathBuf, launcher: Arc<RecordingLauncher>) -> ProductionResumeMachinery {
+    let factory: ProviderFactory =
+        Arc::new(move |_ws: &Path| Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _));
+    let mut m = ProductionResumeMachinery::new(factory, launcher);
+    m.register_writer(
+        AgentType::MockAgent,
+        Arc::new(MockAgentSessionWriter::new()),
+    );
+    m
+}
+
+/// Resume produces a new `RunningAgent` adopted by the same `Session` id with no
+/// history discontinuity: the freshly forked native session file contains the
+/// pre-dormant history *and* the injected continuation message, in order.
+#[tokio::test]
+async fn test_resume_adopts_handle_same_session_id() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    let launcher = Arc::new(RecordingLauncher::default());
+    let m = machinery(tmp.path().join("fork"), launcher.clone());
+
+    let ctx = make_context("sess-adopt", workspace);
+    let handle = m.resume(ctx).await.expect("resume");
+
+    // (1) Same session id — the handle is adoptable by the same Session.
+    assert_eq!(
+        handle.session_id(),
+        "sess-adopt",
+        "resumed handle must share the session id"
+    );
+    assert!(handle.is_running().await, "resumed handle is live");
+
+    // (2) The launcher received a launch config with the per-agent resume flag
+    //     and the regenerated native session-file path (the resume recipe).
+    let launched = launcher.launched.lock().unwrap();
+    assert_eq!(launched.len(), 1, "exactly one process launched");
+    let (launched_id, config) = &launched[0];
+    assert_eq!(launched_id, "sess-adopt");
+    assert!(config.resume_mode, "resume mode is set");
+    let args = config.to_cli_args();
+    assert!(
+        args.iter().any(|a| a == "--resume"),
+        "mock-agent resume uses --resume flag, got: {args:?}"
+    );
+    let session_file =
+        config.session_file_path.as_ref().expect("regenerated native session file path");
+
+    // (3) Continuity: the regenerated native session file holds the pre-dormant
+    //     history AND the injected continuation message, in order — proving no
+    //     history discontinuity above the Session boundary.
+    let contents = std::fs::read_to_string(session_file).expect("read regenerated session file");
+    let first = contents.find("first user turn").expect("pre-dormant user turn present");
+    let reply = contents.find("first agent reply").expect("pre-dormant agent turn present");
+    let injected = contents
+        .find("please continue the task")
+        .expect("injected continuation message present");
+    assert!(
+        first < reply && reply < injected,
+        "history must be continuous and ordered (prior turns then continuation), got:\n{contents}"
+    );
+}
+
+/// A dormant session is resumed into a new live agent process with continuous
+/// history and serves the next turn: after resume the adopted process accepts
+/// and records the next prompt.
+#[tokio::test]
+async fn e2e_resume_dormant_session_continues() {
+    use ah_running_agent::{AgentInput, Session, SessionDeliverer, SessionInbox};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    let launcher = Arc::new(RecordingLauncher::default());
+    let m = Arc::new(machinery(tmp.path().join("fork"), launcher.clone()));
+
+    // Materialize the resumed process from the dormant session's canonical
+    // history via the production machinery.
+    let ctx = make_context("sess-e2e", workspace);
+    let resumed = m.resume(ctx).await.expect("resume");
+    assert_eq!(resumed.session_id(), "sess-e2e");
+
+    // Adopt it under a Session and prove the resumed process serves the next
+    // turn (indistinguishable above the Session boundary from the original).
+    let mut session = Session::live("sess-e2e", resumed.clone());
+    let next = session
+        .deliver("the next turn", SessionDeliverer::Human)
+        .await
+        .expect("deliver next turn");
+    assert_eq!(
+        next,
+        ah_running_agent::SessionDeliveryOutcome::PushedToLive,
+        "the resumed session is live and serves the next turn directly"
+    );
+
+    // The freshly resumed process received the next turn.
+    let mock = launcher.last_produced();
+    let inputs = mock.recorded_inputs().await;
+    assert!(
+        inputs
+            .iter()
+            .any(|i| matches!(i, AgentInput::Prompt(p) if p == "the next turn")),
+        "the resumed process serves the next turn, got: {inputs:?}"
+    );
+
+    let _ = std::marker::PhantomData::<Box<dyn SessionInbox>>;
+}

@@ -425,16 +425,27 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Resume(args) => {
-            if args.message.is_some() {
-                bail!(
-                    "session resume --message is planned; use `ah session prompt {}` after resume",
-                    args.session_id
-                );
-            }
+            // Session-Lifecycle M2: `/resume` now runs the production resume
+            // continuation (SessionForker + import_session + resume flags),
+            // materializing a fresh live process from the canonical history.
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
                 .post_empty(&format!("/api/v1/sessions/{}/resume", args.session_id))
                 .await?;
+            // If a message was supplied, deliver it into the (now resumed)
+            // session through the unified delivery route so the continued
+            // process consumes it as the next turn.
+            if let Some(message) = args.message.as_ref() {
+                target
+                    .rest_client()
+                    .prompt_session(
+                        &args.session_id,
+                        &SessionPromptRequest {
+                            prompt: message.clone(),
+                        },
+                    )
+                    .await?;
+            }
             if json {
                 print_json_value(response)
             } else {

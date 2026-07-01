@@ -49,6 +49,7 @@ pub mod models;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod quic_recording_ingest;
+pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod scheduled_task_system_handlers;

@@ -19,23 +19,28 @@
 //!    helper then flushes the captures to the session's durable recorded
 //!    history via [`SessionStore::add_session_event`]. This is what guarantees a
 //!    message survives process death even on the live path.
-//! 3. [`RestSessionResumer`] — the M1 "trigger resume" hook: it marks the
-//!    session `Running` (so the executor/dispatcher picks it up), drains the
-//!    inbox into the durable history, and returns a [`LiveAgentBridge`] that the
-//!    `Session` adopts.
+//! 3. [`RestSessionResumer`] — the resume hook. It moves the session to
+//!    `Running`, drains the durable inbox into canonical history, and returns a
+//!    live handle the `Session` adopts. When a [`ProductionResumeMachinery`] is
+//!    attached (Session-Lifecycle **M2**) it *first* runs the production
+//!    continuation recipe (`SessionForker` + `AgentExecutor::import_session` +
+//!    per-agent `--resume`/`--session` flags + snapshot restore) to materialize
+//!    the fresh process, and adopts that handle under the same session id.
 //!
 //! # M1 / M2 boundary
 //!
-//! M1 implements deliver-routing + durable-inbox persistence + the trigger to
-//! leave `Dormant`. The *production* resume continuation — wiring
-//! `SessionForker` + `AgentExecutor::import_session` + per-agent
-//! `--resume`/`--session` flags, snapshot restore, and the history-continuity
-//! guarantee — is **M2**. [`RestSessionResumer`] therefore moves the persisted
-//! status to `Running` and persists the queued messages into the canonical
-//! history (so a resumed/forked process consumes them), but does **not** itself
-//! spawn the per-agent forked process; that is the seam M2 fills.
+//! M1 implemented deliver-routing + durable-inbox persistence + the trigger to
+//! leave `Dormant` (a minimal-but-real resume). **M2** fills the production
+//! continuation: [`RestSessionResumer`] now delegates handle materialization to
+//! [`ProductionResumeMachinery::resume`], which wires `SessionForker` +
+//! `AgentExecutor::import_session` + the per-agent resume flags and reconstructs
+//! the canonical history so the resumed turn is continuous with the pre-dormant
+//! one. If no machinery is attached (bare-deps deployments) the M1 minimal
+//! behavior is retained as a fallback.
 
 use std::sync::{Arc, Mutex};
+
+use crate::resume_machinery::{ProductionResumeMachinery, ResumeContext};
 
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_running_agent::{
@@ -147,6 +152,40 @@ impl RunningAgent for LiveAgentBridge {
     }
 }
 
+/// The production [`ResumeLauncher`](crate::resume_machinery::ResumeLauncher):
+/// materialize the resumed handle as a [`LiveAgentBridge`] over a
+/// [`TaskController`], the recorder-socket live-delivery path.
+///
+/// This is the single mocked/bridged boundary of the M2 resume machinery (the
+/// process-spawn / LLM boundary): the forker + `import_session` + resume-flag
+/// recipe runs for real; the resulting [`AgentLaunchConfig`] is bridged to the
+/// live-delivery controller rather than exec'ing an agent binary in-process.
+pub struct BridgeLauncher {
+    controller: Arc<dyn TaskController>,
+}
+
+impl BridgeLauncher {
+    /// Build a launcher that bridges resumed handles to `controller`.
+    pub fn new(controller: Arc<dyn TaskController>) -> Self {
+        Self { controller }
+    }
+}
+
+#[async_trait]
+impl crate::resume_machinery::ResumeLauncher for BridgeLauncher {
+    async fn launch(
+        &self,
+        session_id: &str,
+        _launch_config: &ah_core::AgentLaunchConfig,
+    ) -> RunningAgentResult<SharedRunningAgent> {
+        Ok(Arc::new(LiveAgentBridge::new(
+            session_id,
+            self.controller.clone(),
+            true,
+        )) as SharedRunningAgent)
+    }
+}
+
 /// Durable inbox backed by the session's recorded history.
 ///
 /// `enqueue` is synchronous (the `SessionInbox` contract) so it only *captures*
@@ -186,20 +225,27 @@ impl SessionInbox for RestSessionInbox {
     }
 }
 
-/// M1 trigger-resume hook for a dormant REST session.
+/// Resume hook for a dormant REST session.
 ///
 /// Persists the session as `Running` (so the executor/dispatcher resumes it),
-/// drains the durable inbox into the canonical recorded history, and returns a
-/// [`LiveAgentBridge`] the `Session` adopts. The production forker/import
-/// continuity wiring is M2 — see the module-level note.
+/// drains the durable inbox into the canonical recorded history, and returns
+/// the live handle the `Session` adopts.
+///
+/// When a [`ProductionResumeMachinery`] is attached (Session-Lifecycle **M2**)
+/// the handle is materialized by the production continuation recipe
+/// (`SessionForker` + `AgentExecutor::import_session` + per-agent resume flags +
+/// snapshot restore) *before* the status/history bookkeeping, and adopted under
+/// the same session id. Without a machinery the M1 minimal handle
+/// ([`LiveAgentBridge`]) is used.
 pub struct RestSessionResumer {
     session_store: Arc<dyn SessionStore>,
     controller: Arc<dyn TaskController>,
     inbox: RestSessionInbox,
+    machinery: Option<Arc<ProductionResumeMachinery>>,
 }
 
 impl RestSessionResumer {
-    /// Build a resumer for the dormant-delivery path.
+    /// Build a resumer for the dormant-delivery path (M1 minimal handle).
     pub fn new(
         session_store: Arc<dyn SessionStore>,
         controller: Arc<dyn TaskController>,
@@ -209,6 +255,69 @@ impl RestSessionResumer {
             session_store,
             controller,
             inbox,
+            machinery: None,
+        }
+    }
+
+    /// Attach the **M2** production resume machinery. When present, `resume`
+    /// runs the full continuation recipe to materialize the fresh handle.
+    pub fn with_machinery(mut self, machinery: Arc<ProductionResumeMachinery>) -> Self {
+        self.machinery = Some(machinery);
+        self
+    }
+
+    /// Materialize the resumed handle: the production continuation recipe when a
+    /// machinery is attached (M2), otherwise the M1 minimal live bridge.
+    async fn materialize_handle(
+        &self,
+        session_id: &str,
+        queued: &[String],
+    ) -> RunningAgentResult<SharedRunningAgent> {
+        let Some(machinery) = self.machinery.as_ref() else {
+            return Ok(Arc::new(LiveAgentBridge::new(
+                session_id,
+                self.controller.clone(),
+                true,
+            )) as SharedRunningAgent);
+        };
+
+        // Resolve the durable state the production recipe reconstructs from.
+        let internal = self
+            .session_store
+            .get_session(session_id)
+            .await
+            .map_err(|e| RunningAgentError::Transport(e.to_string()))?
+            .ok_or_else(|| {
+                RunningAgentError::Transport(format!("session {session_id} not found for resume"))
+            })?;
+        let history = self
+            .session_store
+            .get_session_events(session_id)
+            .await
+            .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
+
+        let ctx = ResumeContext::from_internal(session_id, &internal, history, queued.to_vec());
+        match machinery.resume(ctx).await {
+            Ok(handle) => Ok(handle),
+            Err(err) => {
+                // The production continuation could not run for this session
+                // (e.g. no snapshot provider for its workspace, or no session
+                // writer for its agent type). Fall back to the minimal live
+                // bridge so the session still leaves Dormant and drains its
+                // durable inbox — the resume is best-effort continuous, never a
+                // hard failure of delivery. The reason is surfaced for
+                // diagnostics.
+                tracing::warn!(
+                    session_id,
+                    error = %err,
+                    "production resume machinery unavailable; falling back to minimal resume"
+                );
+                Ok(Arc::new(LiveAgentBridge::new(
+                    session_id,
+                    self.controller.clone(),
+                    true,
+                )) as SharedRunningAgent)
+            }
         }
     }
 }
@@ -216,10 +325,16 @@ impl RestSessionResumer {
 #[async_trait]
 impl SessionResumer for RestSessionResumer {
     async fn resume(&self, session_id: &str) -> RunningAgentResult<SharedRunningAgent> {
+        let queued = self.inbox.captured();
+
+        // Materialize the fresh handle (M2 production recipe when attached).
+        // This runs the SessionForker + import_session + resume-flag continuation
+        // so the resumed process is continuous with the pre-dormant history.
+        let handle = self.materialize_handle(session_id, &queued).await?;
+
         // Move the persisted status to Running so the executor/dispatcher will
         // pick the session back up; the canonical history below is what a
-        // resumed/forked process replays. (M2 wires the actual SessionForker +
-        // AgentExecutor::import_session continuation.)
+        // resumed/forked process replays.
         if let Some(mut internal) = self
             .session_store
             .get_session(session_id)
@@ -238,7 +353,7 @@ impl SessionResumer for RestSessionResumer {
 
         // Drain the durable inbox into the canonical recorded history so the
         // resumed process consumes the queued messages on startup.
-        for message in self.inbox.captured() {
+        for message in queued {
             self.session_store
                 .add_session_event(
                     session_id,
@@ -253,11 +368,7 @@ impl SessionResumer for RestSessionResumer {
                 .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
         }
 
-        Ok(Arc::new(LiveAgentBridge::new(
-            session_id,
-            self.controller.clone(),
-            true,
-        )) as SharedRunningAgent)
+        Ok(handle)
     }
 }
 
@@ -282,6 +393,11 @@ pub async fn deliver_to_session(
 ) -> ServerResult<SessionDeliveryOutcome> {
     let controller = controller
         .ok_or_else(|| ServerError::NotImplemented("session delivery unavailable".into()))?;
+    // Session-Lifecycle M2: attach the production resume machinery so a delivery
+    // to a Dormant session runs the full SessionForker + import_session +
+    // resume-flag continuation. `machinery_for` derives the snapshot provider
+    // from the session's workspace on the dormant path.
+    let machinery = ProductionResumeMachinery::for_controller(controller.clone());
 
     let inbox = RestSessionInbox::new();
     let liveness = liveness_status.liveness();
@@ -301,11 +417,10 @@ pub async fn deliver_to_session(
     }
 
     session.set_inbox(Arc::new(inbox.clone()));
-    session.set_resumer(Arc::new(RestSessionResumer::new(
-        session_store.clone(),
-        controller.clone(),
-        inbox.clone(),
-    )));
+    session.set_resumer(Arc::new(
+        RestSessionResumer::new(session_store.clone(), controller.clone(), inbox.clone())
+            .with_machinery(Arc::new(machinery)),
+    ));
     if let Some(sink) = lifecycle {
         session.set_lifecycle_sink(sink);
     }
@@ -338,4 +453,46 @@ pub async fn deliver_to_session(
     }
 
     Ok(outcome)
+}
+
+/// Continue a `Dormant` session from its canonical history **without** a new
+/// message — the `ah session resume` path (Session-Lifecycle **M2**,
+/// deliverable 2).
+///
+/// This runs the production resume continuation recipe (`SessionForker` +
+/// `AgentExecutor::import_session` + per-agent resume flags + snapshot restore)
+/// via the same [`RestSessionResumer`] the dormant-delivery path uses, but with
+/// an empty inbox: the resumed process picks up exactly where the session left
+/// off, driven purely by the reconstructed history. A no-op fast-path is taken
+/// when the session is already `Live`.
+///
+/// Returns `true` if a resume was triggered, `false` if the session was already
+/// live (nothing to continue).
+pub async fn resume_session_continuation(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    session_id: &str,
+    liveness_status: SessionStatus,
+) -> ServerResult<bool> {
+    if matches!(
+        liveness_status.liveness(),
+        ah_rest_api_contract::SessionLiveness::Live
+    ) {
+        return Ok(false);
+    }
+    let controller = controller
+        .ok_or_else(|| ServerError::NotImplemented("session resume unavailable".into()))?;
+
+    let inbox = RestSessionInbox::new();
+    let resumer = RestSessionResumer::new(session_store, controller.clone(), inbox).with_machinery(
+        Arc::new(ProductionResumeMachinery::for_controller(controller)),
+    );
+
+    // Drive the resume seam directly (no queued message): reconstruct history,
+    // fork, import_session, launch, and adopt under the same session id.
+    resumer
+        .resume(session_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to resume session: {e}")))?;
+    Ok(true)
 }

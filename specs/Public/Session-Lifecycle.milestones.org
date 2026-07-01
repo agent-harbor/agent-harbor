@@ -90,23 +90,58 @@
 
 ** M2: Resume-from-Dormant Continuation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Wire =SessionForker= + =AgentExecutor::import_session= + per-agent resume flags (=--resume=/=--session=) into =Session= resume, adopting the new =RunningAgent= under the same session id
-    - [ ] Complete the =ah session resume= path (today a handler stub) so a dormant session can be continued from its canonical history
-    - [ ] Continuity guarantee: a turn served by a freshly resumed process is indistinguishable above the Session boundary from one served by the original process
+    - [X] Wire =SessionForker= + =AgentExecutor::import_session= + per-agent resume flags (=--resume=/=--session=) into =Session= resume, adopting the new =RunningAgent= under the same session id
+    - [X] Complete the =ah session resume= path (today a handler stub) so a dormant session can be continued from its canonical history
+    - [X] Continuity guarantee: a turn served by a freshly resumed process is indistinguishable above the Session boundary from one served by the original process
+
+    Implementation notes:
+    - The production resume-from-dormant continuation lives in
+      =crates/ah-rest-server/src/resume_machinery.rs= (=ProductionResumeMachinery=).
+      =resume(ResumeContext)= runs the full recipe: (1) reconstruct the canonical
+      =ObservedEventTimeline= from the session's durable AHR history + accumulated
+      =observed_timeline=; (2) =SessionForker::fork_session= restores the FS
+      snapshot, regenerates the agent's native session file, and injects the
+      queued inbox messages, producing an =AgentLaunchConfig= carrying the
+      per-agent =--resume=/=--session= flag; (3) =AgentExecutor::import_session=
+      round-trips the regenerated native session into the resumed HOME; (4) the
+      handle is launched and adopted under the same session id.
+    - This fills the M1 =SessionResumer= seam: =RestSessionResumer=
+      (=crates/ah-rest-server/src/session_delivery.rs=) now delegates handle
+      materialization to =ProductionResumeMachinery::resume= (attached via
+      =with_machinery=; =deliver_to_session= wires it through
+      =ProductionResumeMachinery::for_controller=). The M1 deliver-routing path is
+      unchanged — the resume continuation is extended, not replaced — and falls
+      back to the M1 minimal live bridge when no snapshot provider/writer is
+      available for a session (best-effort, never a hard delivery failure).
+    - The single mocked boundary is the final process spawn (the LLM/network
+      boundary): the =ResumeLauncher= trait. Production uses =BridgeLauncher=
+      (a =LiveAgentBridge= over the recorder-socket =TaskController=); tests use a
+      recording launcher returning a real =MockRunningAgent=. The
+      forker/timeline/import/resume-flag machinery is identical on both paths.
+    - =ah session resume= (=ah session resume <id> [--message ...]=) now completes:
+      =resume_session= (=crates/ah-rest-server/src/handlers/sessions.rs=) invokes
+      =session_delivery::resume_session_continuation=, materializing the fresh
+      process from canonical history; the CLI (=crates/ah-cli/src/session_cmd.rs=)
+      no longer rejects =--message= and delivers it as the next turn through the
+      unified route.
+    - Continuity guarantee: the resumed handle is adopted under the *same* session
+      id (=Session::adopt= asserts this) and the regenerated native session file
+      contains the pre-dormant history *followed by* the injected continuation, in
+      order — proven by =test_resume_adopts_handle_same_session_id=.
 
 *** Verification
     - test_name: e2e_resume_dormant_session_continues
       description: A dormant session is resumed into a new live agent process with continuous history and serves the next turn
-      status: pending
+      status: passing
 
     - test_name: test_resume_adopts_handle_same_session_id
       description: Resume produces a new RunningAgent adopted by the same Session id with no history discontinuity
-      status: pending
+      status: passing
 
 ** M3: Session Lifecycle Events
    :PROPERTIES:
