@@ -450,40 +450,112 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   };
 
   /**
-   * Paste a large buffer into the composer so Gemini converts it to a file
-   * attachment. A synthetic `paste` event carrying a `DataTransfer` is
-   * dispatched (no dependency on the OS clipboard, which may be unavailable on a
-   * headless host), then we wait for the attachment chip to appear.
+   * Upload a large buffer to Gemini as a real file attachment. Gemini does not
+   * reliably convert a synthetic paste into an attachment, so we write the text
+   * to a temp `.md` file and drive the composer's "Upload & tools" → "Upload
+   * files" picker (intercepting the file chooser, or setting the hidden
+   * `<input type=file>` directly), then wait for the attachment chip to settle.
    *
    * @param frame - The Playwright Frame containing the Gemini UI
    * @param text - The content to attach
    */
-  private async pasteAsAttachment(frame: Frame, text: string): Promise<void> {
-    const builder = this.inputSelector() as SelectorBuilder;
-    const input = await builder.waitOn(frame);
-    await input.focus();
-    await input.evaluate((el, payload) => {
-      const dt = new DataTransfer();
-      dt.setData('text/plain', payload as string);
-      el.dispatchEvent(
-        new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }),
-      );
-    }, text);
+  private async uploadTextAsFile(frame: Frame, text: string): Promise<void> {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const tmpPath = path.join(
+      os.tmpdir(),
+      `ah-gemini-upload-${Date.now()}-${Math.floor(process.hrtime()[1] % 1e6)}.md`,
+    );
+    fs.writeFileSync(tmpPath, text, 'utf8');
 
-    // Wait for Gemini to ingest the paste into an attachment chip, then for any
-    // upload/processing spinner to settle, up to a bound.
     const page = frame.page();
-    const attachDeadline = Date.now() + 30000;
-    const attachmentSelector =
-      '[data-test-id*="file"], [class*="attachment"], [class*="file-preview"], button[aria-label*="Remove" i]';
-    while (Date.now() < attachDeadline) {
-      const hasAttachment = await frame
-        .evaluate(sel => !!document.querySelector(sel), attachmentSelector)
-        .catch(() => false);
-      if (hasAttachment) break;
-      await page.waitForTimeout(500);
+    try {
+      // First choice: a Playwright-interceptable file chooser. Gemini's "Upload
+      // files" item usually opens a native/File-System-Access dialog that does
+      // NOT surface as a Playwright 'filechooser' event, so this often times out
+      // — we fall through to a synthetic drag-drop, which the composer's drop
+      // zone accepts without any OS dialog.
+      let attached = false;
+      const plus = await frame.$('button[aria-label*="upload" i], button[aria-label*="add" i]');
+      if (plus) {
+        const viaChooser = await Promise.all([
+          page
+            .waitForEvent('filechooser', { timeout: 4000 })
+            .then(async c => {
+              await c.setFiles(tmpPath);
+              return true;
+            })
+            .catch(() => false),
+          (async () => {
+            await plus.click();
+            await page.waitForTimeout(400);
+            const fileInput = await frame.$('input[type="file"]');
+            if (fileInput) {
+              await fileInput.setInputFiles(tmpPath).catch(() => undefined);
+              return;
+            }
+            await frame.evaluate(() => {
+              const items = Array.from(
+                document.querySelectorAll('[role="menuitem"], gem-menu-item, button'),
+              ) as HTMLElement[];
+              const it = items.find(e =>
+                /^upload files/i.test((e.textContent || '').replace(/\s+/g, ' ').trim()),
+              );
+              (it ?? undefined)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            });
+          })(),
+        ]);
+        attached = viaChooser[0] === true;
+        // Close any lingering menu before trying the drop fallback.
+        await page.keyboard.press('Escape').catch(() => undefined);
+      }
+
+      // Fallback: synthetic drag-drop of a real File onto the composer. Gemini's
+      // dropzone reads dataTransfer.files, so we hand it a File built in-page.
+      if (!attached) {
+        const builder = this.inputSelector() as SelectorBuilder;
+        const input = await builder.waitOn(frame);
+        await input.evaluate((el, payload) => {
+          const target = (el.closest('[data-node-type], form, main') as HTMLElement) || el;
+          const dt = new DataTransfer();
+          const file = new File([payload as string], 'review.md', { type: 'text/markdown' });
+          dt.items.add(file);
+          for (const type of ['dragenter', 'dragover', 'drop']) {
+            target.dispatchEvent(
+              new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }),
+            );
+          }
+        }, text);
+      }
+
+      // Wait for the attachment chip to appear and the upload spinner to clear.
+      const attachDeadline = Date.now() + 60000;
+      const attachmentSelector =
+        '[data-test-id*="file"], [class*="file-preview"], [class*="attachment"], ' +
+        'uploader-file-preview, button[aria-label*="Remove" i]';
+      while (Date.now() < attachDeadline) {
+        const ok = await frame
+          .evaluate(sel => !!document.querySelector(sel), attachmentSelector)
+          .catch(() => false);
+        if (ok) {
+          attached = true;
+          break;
+        }
+        await page.waitForTimeout(500);
+      }
+      if (!attached) {
+        throw ChatError.elementNotFound('Gemini upload attachment chip', attachmentSelector);
+      }
+      // Let the upload/processing finish before we send.
+      await page.waitForTimeout(3000);
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        /* ignore */
+      }
     }
-    await page.waitForTimeout(2000);
   }
 
   /**
@@ -519,23 +591,25 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     }
 
     // Step 1: Put the prompt into the composer. A very large prompt won't fit in
-    // the composer (and would blow the model context), so paste it — Gemini
-    // converts a large pasted buffer into a "Pasted text" file attachment. A
-    // short instruction is then typed as the actual message referencing it.
+    // the composer (and would blow the model context), so upload it as a real
+    // file — unlike ChatGPT, Gemini does NOT reliably turn a synthetic paste into
+    // an attachment (the buffer is silently dropped), so we write the bulk to a
+    // temp file and drive the "Upload files" picker. A short instruction is then
+    // typed as the actual message referencing the attached document.
     if (prompt.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
       const sep = prompt.indexOf('\n\n');
       const lead = sep > 0 ? prompt.slice(0, sep).trim() : '';
       const body = sep > 0 ? prompt.slice(sep + 2) : prompt;
       const useLead =
         lead.length > 0 &&
-        lead.length <= 500 &&
+        lead.length <= 1000 &&
         body.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD;
-      await this.pasteAsAttachment(frame, useLead ? body : prompt);
+      await this.uploadTextAsFile(frame, useLead ? body : prompt);
       await this.typeIntoInput(
         frame,
         useLead
           ? lead
-          : 'Please review the attached content thoroughly and report your findings in detail.',
+          : 'Please review the attached document thoroughly and report your findings in detail.',
       );
     } else {
       await this.typeIntoInput(frame, prompt);
