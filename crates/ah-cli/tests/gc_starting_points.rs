@@ -2079,6 +2079,84 @@ fn test_default_cloud_operations_do_not_register_gcp_without_credentials() {
 
 #[test]
 #[serial_test::serial]
+fn test_default_cloud_operations_register_azure_with_credentials() {
+    let _subscription = EnvVarGuard::set(
+        "AZURE_SUBSCRIPTION_ID",
+        "00000000-0000-0000-0000-000000000000",
+    );
+    let _token = EnvVarGuard::set("AZURE_ACCESS_TOKEN", "m65-azure-registration-token");
+    let _resource_group = EnvVarGuard::set("AZURE_RESOURCE_GROUP", "rg-test");
+    let _location = EnvVarGuard::set("AZURE_LOCATION", "eastus");
+    let _endpoint = EnvVarGuard::set("AZURE_ENDPOINT", "http://127.0.0.1:1");
+
+    let operations = default_provider_cloud_image_operations();
+    let providers: Vec<String> =
+        operations.iter().map(|operation| operation.provider().to_string()).collect();
+    let log_path = write_m65_log(
+        "test_default_cloud_operations_register_azure_with_credentials",
+        format!("providers={providers:#?}\n"),
+    );
+
+    assert!(
+        providers.iter().any(|provider| provider == "azure-vm"),
+        "Azure managed image operations should register when AZURE_SUBSCRIPTION_ID and AZURE_ACCESS_TOKEN are configured; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_default_cloud_operations_do_not_register_azure_without_access_token() {
+    let _subscription = EnvVarGuard::set(
+        "AZURE_SUBSCRIPTION_ID",
+        "00000000-0000-0000-0000-000000000000",
+    );
+    let _token = EnvVarGuard::remove("AZURE_ACCESS_TOKEN");
+    let _resource_group = EnvVarGuard::set("AZURE_RESOURCE_GROUP", "rg-test");
+    let _location = EnvVarGuard::set("AZURE_LOCATION", "eastus");
+    let _endpoint = EnvVarGuard::set("AZURE_ENDPOINT", "http://127.0.0.1:1");
+
+    let operations = default_provider_cloud_image_operations();
+    let providers: Vec<String> =
+        operations.iter().map(|operation| operation.provider().to_string()).collect();
+    let log_path = write_m65_log(
+        "test_default_cloud_operations_do_not_register_azure_without_access_token",
+        format!("providers={providers:#?}\n"),
+    );
+
+    assert!(
+        !providers.iter().any(|provider| provider == "azure-vm"),
+        "Azure managed image operations must not register without AZURE_ACCESS_TOKEN; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_default_cloud_operations_do_not_register_azure_without_subscription() {
+    let _subscription = EnvVarGuard::remove("AZURE_SUBSCRIPTION_ID");
+    let _token = EnvVarGuard::set("AZURE_ACCESS_TOKEN", "m65-azure-registration-token");
+    let _resource_group = EnvVarGuard::set("AZURE_RESOURCE_GROUP", "rg-test");
+    let _location = EnvVarGuard::set("AZURE_LOCATION", "eastus");
+    let _endpoint = EnvVarGuard::set("AZURE_ENDPOINT", "http://127.0.0.1:1");
+
+    let operations = default_provider_cloud_image_operations();
+    let providers: Vec<String> =
+        operations.iter().map(|operation| operation.provider().to_string()).collect();
+    let log_path = write_m65_log(
+        "test_default_cloud_operations_do_not_register_azure_without_subscription",
+        format!("providers={providers:#?}\n"),
+    );
+
+    assert!(
+        !providers.iter().any(|provider| provider == "azure-vm"),
+        "Azure managed image operations must not register without AZURE_SUBSCRIPTION_ID; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn test_default_cloud_operations_register_hetzner_with_credentials() {
     let _token = EnvVarGuard::set("HCLOUD_TOKEN", "m65-hcloud-registration-token");
     let _location = EnvVarGuard::set("HCLOUD_LOCATION", "fsn1");

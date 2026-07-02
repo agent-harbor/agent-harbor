@@ -126,6 +126,14 @@ impl AzureVmOrchestrator {
         )
     }
 
+    fn managed_image_url(&self, image_name: &str) -> String {
+        let image_name = azure_path_segment(image_name);
+        format!(
+            "{}/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/images/{image_name}?api-version=2024-03-01",
+            self.endpoint, self.config.subscription_id, self.config.resource_group
+        )
+    }
+
     fn auth_req(
         &self,
         mut req: reqwest::blocking::RequestBuilder,
@@ -182,6 +190,25 @@ impl VmOrchestrator for AzureVmOrchestrator {
     }
     fn list_images(&self) -> Result<Vec<String>, VmError> {
         Ok(vec![])
+    }
+
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        let url = self.managed_image_url(image);
+        let resp = self
+            .auth_req(self.http.delete(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("azure delete image: {e}")))?;
+        let status = resp.status();
+        match status.as_u16() {
+            200 | 202 => Ok(()),
+            204 | 404 => Err(VmError::NotFound(image.to_string())),
+            _ => {
+                let text = resp.text().unwrap_or_default();
+                Err(VmError::OperationFailed(format!(
+                    "azure DELETE managed image '{image}' HTTP {status}: {text}"
+                )))
+            }
+        }
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
@@ -268,6 +295,34 @@ impl VmOrchestrator for AzureVmOrchestrator {
     }
     fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
         Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn image_digest(&self, image: &str) -> Result<String, VmError> {
+        let url = self.managed_image_url(image);
+        let resp = self
+            .auth_req(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("azure get image: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(VmError::NotFound(image.to_string()));
+        }
+        if !status.is_success() {
+            let text = resp.text().unwrap_or_default();
+            return Err(VmError::OperationFailed(format!(
+                "azure GET managed image '{image}' HTTP {status}: {text}"
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .map_err(|e| VmError::OperationFailed(format!("decode image: {e}")))?;
+        let id = body.get("id").and_then(|value| value.as_str());
+        match id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => Ok(id.to_string()),
+            None => Err(VmError::OperationFailed(format!(
+                "azure GET managed image '{image}' returned no stable id"
+            ))),
+        }
     }
 }
 
@@ -417,6 +472,23 @@ impl CloudOrchestrator for AzureVmOrchestrator {
         Ok(out)
     }
 
+    /// Azure managed images are scoped to a resource group and location. GC may
+    /// omit scope, pass `global` from provider-neutral metadata, or pass the
+    /// configured image location; any other explicit scope is refused before
+    /// issuing the resource-group DELETE.
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        let requested_region = region.map(str::trim).filter(|region| !region.is_empty());
+        if let Some(region) = requested_region {
+            if region != "global" && region != self.config.location {
+                return Err(VmError::OperationFailed(format!(
+                    "azure managed image deletion for '{image}' requested scope '{region}', but orchestrator location is '{}'",
+                    self.config.location
+                )));
+            }
+        }
+        self.delete_image(image)
+    }
+
     /// Reconciler inventory: list every VM in the resource group and match by
     /// the `tags` map M2 wrote verbatim. ARM's resource-group VM list
     /// (`.../virtualMachines`) has no server-side tag predicate, so this is a
@@ -516,6 +588,19 @@ fn azure_power_to_vmstate(power: &str) -> VmState {
         "starting" => VmState::Starting,
         _ => VmState::Starting,
     }
+}
+
+fn azure_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 // ---------------------------------------------------------------------------
@@ -724,6 +809,139 @@ mod tests {
             r.created_at.as_deref(),
             Some("2026-06-01T12:34:56Z"),
             "created_at must come from the ProvisioningState status time"
+        );
+    }
+
+    #[test]
+    fn image_digest_gets_managed_image_with_bearer_auth() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/subscriptions/", |req| {
+            assert_eq!(
+                req.uri,
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-test/providers/Microsoft.Compute/images/managed-image-1?api-version=2024-03-01"
+            );
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer TESTTOKEN")
+            );
+            CannedResponse::ok_json(serde_json::json!({
+                "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-test/providers/Microsoft.Compute/images/managed-image-1",
+                "name": "managed-image-1",
+                "location": "eastus"
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let digest = orch.image_digest("managed-image-1").expect("resolve managed image digest");
+        assert_eq!(
+            digest,
+            "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-test/providers/Microsoft.Compute/images/managed-image-1"
+        );
+    }
+
+    #[test]
+    fn image_digest_fails_closed_without_stable_id() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/subscriptions/", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "name": "managed-image-1",
+                "location": "eastus"
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let err = orch
+            .image_digest("managed-image-1")
+            .expect_err("successful response without id must fail closed");
+        assert!(matches!(err, VmError::OperationFailed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn image_digest_maps_404_to_not_found() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/subscriptions/", |_| {
+            CannedResponse::err(404, "not found")
+        });
+
+        let orch = make_orch(&server.base_url);
+        let err = orch
+            .image_digest("managed-image-1")
+            .expect_err("missing managed image should be NotFound");
+        assert!(matches!(err, VmError::NotFound(id) if id == "managed-image-1"));
+    }
+
+    #[test]
+    fn delete_image_deletes_managed_image_with_bearer_auth() {
+        let server = MockServer::start();
+        server.route(Method::Delete, "/subscriptions/", |req| {
+            assert_eq!(
+                req.uri,
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-test/providers/Microsoft.Compute/images/managed-image-1?api-version=2024-03-01"
+            );
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer TESTTOKEN")
+            );
+            CannedResponse {
+                status: 202,
+                body: "{}".to_string(),
+                content_type: "application/json",
+            }
+        });
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image("managed-image-1").expect("delete managed image");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Delete);
+    }
+
+    #[test]
+    fn delete_image_maps_204_and_404_to_not_found() {
+        for status in [204, 404] {
+            let server = MockServer::start();
+            server.route(Method::Delete, "/subscriptions/", move |_| CannedResponse {
+                status,
+                body: String::new(),
+                content_type: "application/json",
+            });
+
+            let orch = make_orch(&server.base_url);
+            let err = orch
+                .delete_image("managed-image-1")
+                .expect_err("missing managed image should be NotFound");
+            assert!(
+                matches!(err, VmError::NotFound(ref id) if id == "managed-image-1"),
+                "status {status} returned {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_image_in_region_allows_global_or_configured_location_only() {
+        let server = MockServer::start();
+        server.route(Method::Delete, "/subscriptions/", |_| CannedResponse {
+            status: 202,
+            body: "{}".to_string(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image_in_region("managed-image-1", None)
+            .expect("delete without explicit scope");
+        orch.delete_image_in_region("managed-image-1", Some("global"))
+            .expect("delete with global scope");
+        orch.delete_image_in_region("managed-image-1", Some("eastus"))
+            .expect("delete with configured location");
+        let err = orch
+            .delete_image_in_region("managed-image-1", Some("westeurope"))
+            .expect_err("unrelated explicit region must fail closed");
+        assert!(matches!(err, VmError::OperationFailed(_)), "{err:?}");
+        assert_eq!(
+            server.captured().len(),
+            3,
+            "region guard must reject before DELETE"
         );
     }
 

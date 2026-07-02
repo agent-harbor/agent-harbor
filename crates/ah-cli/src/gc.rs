@@ -48,11 +48,12 @@ use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 
+use ah_cloud_vm::azure::AzureVmConfig;
 use ah_cloud_vm::gcp::GcpComputeConfig;
 use ah_cloud_vm::{
-    AwsEc2Orchestrator, CloudImageOperationMapper, CloudOrchestrator, DigitalOceanOrchestrator,
-    GcpComputeOrchestrator, HetznerCloudOrchestrator, ProviderCloudImageOperationMapper,
-    ProviderImageLookup, ProviderImageSource,
+    AwsEc2Orchestrator, AzureVmOrchestrator, CloudImageOperationMapper, CloudOrchestrator,
+    DigitalOceanOrchestrator, GcpComputeOrchestrator, HetznerCloudOrchestrator,
+    ProviderCloudImageOperationMapper, ProviderImageLookup, ProviderImageSource,
 };
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
@@ -673,6 +674,7 @@ fn cloud_image_native_kind_for_provider(provider: &str) -> Option<CloudImageNati
     match provider {
         "aws-ec2" => Some(CloudImageNativeKind::AwsAmi),
         "gcp-compute" => Some(CloudImageNativeKind::GcpCustomImage),
+        "azure-vm" | "azure-managed-image" => Some(CloudImageNativeKind::AzureManagedImage),
         "hetzner-cloud" => Some(CloudImageNativeKind::HetznerSnapshot),
         "digitalocean" => Some(CloudImageNativeKind::DigitalOceanCustomImage),
         _ => None,
@@ -723,6 +725,35 @@ pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudIma
         debug!(
             "GCP cloud image GC adapter not configured: GOOGLE_CLOUD_PROJECT or GCP_PROJECT not set"
         );
+    }
+
+    let azure_subscription = std::env::var("AZURE_SUBSCRIPTION_ID")
+        .ok()
+        .filter(|subscription| !subscription.is_empty());
+    let azure_token = std::env::var("AZURE_ACCESS_TOKEN").ok().filter(|token| !token.is_empty());
+    match (azure_subscription, azure_token) {
+        (Some(subscription_id), Some(token)) => {
+            let resource_group =
+                std::env::var("AZURE_RESOURCE_GROUP").unwrap_or_else(|_| "ah-rg".to_string());
+            let location = std::env::var("AZURE_LOCATION").unwrap_or_else(|_| "eastus".to_string());
+            let endpoint_override =
+                std::env::var("AZURE_ENDPOINT").ok().filter(|endpoint| !endpoint.is_empty());
+            let mut config = AzureVmConfig::new(subscription_id, resource_group, location);
+            config.endpoint_override = endpoint_override;
+            config.bearer_token = Some(token);
+            match AzureVmOrchestrator::new(config) {
+                Ok(orchestrator) => {
+                    match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
+                        Ok(adapter) => operations.push(Arc::new(adapter)),
+                        Err(err) => warn!("Azure managed image GC adapter unavailable: {err:#}"),
+                    }
+                }
+                Err(err) => warn!("Azure managed image GC adapter unavailable: {err}"),
+            }
+        }
+        _ => debug!(
+            "Azure managed image GC adapter not configured: AZURE_SUBSCRIPTION_ID and AZURE_ACCESS_TOKEN must be set"
+        ),
     }
 
     match std::env::var("HCLOUD_TOKEN").ok().filter(|token| !token.is_empty()) {
