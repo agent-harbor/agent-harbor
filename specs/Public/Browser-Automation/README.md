@@ -49,9 +49,9 @@ Two problems must be kept separate:
 2. **Session acquisition (interactive login)** — obtaining the authenticated session in
    the first place, which must originate from the user's identity/environment.
 
-**Automation (session use) runs only in a single, version-pinned browser Agent Harbor
-ships and tests against** — the Electron-hosted Chromium. Agent Harbor does **not**
-automate the user's arbitrary installed browser for ongoing work:
+**Automation (session use) runs only in the browser engine Agent Harbor controls the
+*choice* of** — the Electron-hosted Chromium. Agent Harbor does **not** automate the
+user's arbitrary installed browser for ongoing work:
 
 - Playwright drives three engines — Chromium, Firefox, WebKit — but only its **own
   bundled builds**. It cannot drive the user's real **Safari** (that requires
@@ -59,11 +59,24 @@ automate the user's arbitrary installed browser for ongoing work:
   user's installed **Firefox with their profile** (Playwright ships a patched Firefox;
   the user's profile needs WebDriver BiDi / geckodriver). Driving the user's real browser
   would also re-expose the same automation-detection signals on that browser.
-- The automation engine surface is therefore **one controlled Chromium**, not an
-  N-browser × N-version matrix, and no additional automation engines (safaridriver /
-  geckodriver) are required. The version-specific logic that *does* remain is about
-  **target-site UI drift** (ChatGPT / Gemini / … composer changes), handled per-adapter
-  with dated observation logs — not about the browser brand or version.
+- Choosing the engine reduces the automation surface to **one engine family (Chromium)
+  with a known desktop-app presentation** — not an N-brand × N-engine matrix — and needs
+  no additional automation engines (safaridriver / geckodriver).
+- **The Chromium *version* is NOT pinnable at runtime outside our own dev/CI.**
+  Agent Harbor builds and tests against a pinned Electron/Chromium, but end-user installs
+  drift: OS/app auto-updates and security patches, Linux distributions **unbundling
+  Electron apps to use system Electron**, and enterprise-managed browser versions all
+  move it out of our control. Automation therefore MUST **detect the runtime
+  Chromium/Electron version, declare and enforce a supported version *range*, and carry
+  version-aware logic where behavior differs** (the same discipline applied to acquired
+  browsers — just narrowed to one engine family instead of all brands). "Controlled"
+  means *we choose the engine and its presentation*, **not** that a single version is
+  frozen everywhere.
+- The remaining version-specific logic is of two kinds: **browser-version** differences
+  (handled by runtime detection + a supported range, above) and **target-site UI drift**
+  (ChatGPT / Gemini / … composer changes), the latter handled per-adapter with dated
+  observation logs. Both are addressed by runtime awareness, not by assuming a fixed
+  environment.
 
 **Session acquisition MUST NOT depend on automating the user's browser.** Two
 mechanisms, in priority order:
@@ -111,13 +124,18 @@ where it matters.
   User-Agent, `navigator.webdriver = false`, working (SwiftShader) WebGL with a spoofed
   hardware renderer, and `chrome.runtime` present — i.e. the fingerprint tells were fixed
   and Google still blocked it. The sanctioned answer is a real browser.
-- **Not controlling the user's browser version is the real operational risk — so confine
-  the uncontrolled surface.** By restricting *automation* to one browser Agent Harbor
-  ships and version-pins, the automation surface stays controlled and testable. The
-  user's arbitrary browser is touched only for *login* (where a real browser is exactly
-  what providers require) or *cookie import* (best-effort). This avoids a combinatorial
-  brand × version × OS automation matrix and the multi-engine stack (CDP + safaridriver +
-  geckodriver) it would demand.
+- **Browser *version* is uncontrollable at runtime — plan for a range, don't assume a
+  pin.** We can pin Electron/Chromium in dev/CI, but not on end-user installs: auto-update
+  and security patches move it, Linux distributions routinely **unbundle Electron apps to
+  use system Electron**, and managed environments impose their own versions. So even our
+  *own* automation browser is a moving version target and must be handled by runtime
+  detection + a declared supported range + version-aware code. What choosing the engine
+  buys is a **smaller, single-engine surface** (one Chromium family, one desktop-app
+  presentation) instead of the full brand × engine × OS matrix and the multi-engine stack
+  (CDP + safaridriver + geckodriver) that automating the user's arbitrary browser would
+  demand — it does **not** buy a frozen version. The user's arbitrary browser is touched
+  only for *login* (where a real browser is exactly what providers require) or *cookie
+  import* (best-effort).
 - **Cookie import is an optimization, not a foundation.** It removes re-login friction
   where it works, but ABE/DBSC make it a declining capability for the highest-value
   provider (Google), so the architecture must not depend on it and must always fall back
