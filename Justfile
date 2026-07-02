@@ -5534,6 +5534,29 @@ build-sandbox-tools-darwin:
         cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
     @echo "Portable sandbox-tools ready in nix-out/sandbox-tools/"
 
+# Build the portable ONNX Runtime dylib closure for the macOS app bundle.
+# `ah` links ONNX Runtime dynamically (fastembed -> ah-semantic-index, plus the
+# voice neural-vad-onnx feature) as @rpath/libonnxruntime.<ver>.dylib. The Nix
+# onnxruntime dylib drags an ~83-dylib /nix/store closure (protobuf + abseil), so
+# a machine without Nix aborts at load. This stages a relocatable copy of that
+# whole closure (all install names @loader_path-relative) into nix-out/onnxruntime/lib,
+# which electron-builder embeds at Contents/Resources/cli/lib and afterPack.cjs
+# signs. See specs/Public/Packaging.md §Voice / §Binary Portability Requirements.
+build-onnxruntime-portable-darwin:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-onnxruntime-portable-darwin requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building portable ONNX Runtime dylib closure for macOS..."
+    @mkdir -p nix-out/onnxruntime
+    @ORT_PORTABLE_PATH=$({{nix}} build .#onnxruntime-portable --print-out-paths --no-link) && \
+        echo "Copying onnxruntime closure from $ORT_PORTABLE_PATH..." && \
+        chmod -R u+w nix-out/onnxruntime 2>/dev/null || true && \
+        rm -rf nix-out/onnxruntime/* && \
+        cp -r "$ORT_PORTABLE_PATH/lib" nix-out/onnxruntime/ && \
+        chmod -R u+w nix-out/onnxruntime/lib
+    @echo "Portable onnxruntime ready in nix-out/onnxruntime/lib ($(ls -1 nix-out/onnxruntime/lib | wc -l | tr -d ' ') dylibs)"
+
 # ============================================================================
 # Electron macOS Desktop Application
 # ============================================================================
@@ -5559,7 +5582,7 @@ build-sandbox-tools-darwin:
 check-macos-codesign:
     ./scripts/check-macos-codesign.sh
 
-build-electron-macos: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
+build-electron-macos: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos requires macOS"; \
         exit 1; \
@@ -5572,7 +5595,7 @@ build-electron-macos: check-macos-codesign electron-build-webui build-cli-darwin
     @echo "macOS packages built in electron-app/release/"
 
 # Build Electron DMG only for macOS (current architecture)
-build-electron-macos-dmg: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
+build-electron-macos-dmg: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-dmg requires macOS"; \
         exit 1; \
@@ -5585,7 +5608,7 @@ build-electron-macos-dmg: check-macos-codesign electron-build-webui build-cli-da
     @echo "DMG built in electron-app/release/"
 
 # Build Electron PKG only for macOS (current architecture)
-build-electron-macos-pkg: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
+build-electron-macos-pkg: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-pkg requires macOS"; \
         exit 1; \
@@ -5613,6 +5636,8 @@ build-electron-macos-skip-cli: check-macos-codesign electron-build-webui
     test -f "target/$TRIPLE/release/codex" || (echo "Missing: AI agent binaries - run 'just build-ai-agents-darwin'" && exit 1)
     @echo "Checking for sandbox-tools..."
     @test -d nix-out/sandbox-tools/bin || (echo "Missing: nix-out/sandbox-tools/bin - run 'just build-sandbox-tools-darwin'" && exit 1)
+    @echo "Checking for portable onnxruntime closure..."
+    @test -f nix-out/onnxruntime/lib/libonnxruntime.1.24.4.dylib || (echo "Missing: nix-out/onnxruntime/lib - run 'just build-onnxruntime-portable-darwin'" && exit 1)
     @echo "Checking for FSKit extension..."
     @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
     @echo "Building Electron app for macOS..."

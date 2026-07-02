@@ -93,3 +93,61 @@ verify_no_nix_refs() {
     return 1
   fi
 }
+
+# List the LC_RPATH entries of a Mach-O binary (one per line).
+list_macho_rpaths() {
+  local binary="$1"
+  [[ -f "$binary" ]] || return 0
+
+  if command -v otool >/dev/null 2>&1; then
+    # Each LC_RPATH load command prints a `path <value> (offset N)` line.
+    otool -l "$binary" 2>/dev/null | awk '
+      /cmd LC_RPATH/ { inrpath = 1; next }
+      inrpath && /path / { print $2; inrpath = 0 }
+    '
+  fi
+}
+
+# Verify that every @rpath/<name> dylib a binary loads is resolvable using the
+# binary's own LC_RPATH entries (with @loader_path / @executable_path expanded to
+# the binary's own directory — the layout we ship, where `ah` and its dylibs are
+# colocated under Contents/Resources/cli). Fails (return 1) if any @rpath dep has
+# no matching file on any rpath. This is the bundle-time guard that catches an
+# onnxruntime (or any) dylib that was linked but never bundled — the exact class
+# of failure that shipped `ah` binaries hit in the field with
+#   dyld: Library not loaded: @rpath/libonnxruntime.<ver>.dylib
+verify_rpath_resolvable() {
+  local binary="$1"
+  local bindir
+  bindir="$(cd "$(dirname "$binary")" && pwd)"
+
+  local -a rpaths=()
+  local rp
+  while IFS= read -r rp; do
+    [[ -n "$rp" ]] || continue
+    # Expand loader-relative anchors to the binary's directory.
+    rp="${rp//@loader_path/$bindir}"
+    rp="${rp//@executable_path/$bindir}"
+    rpaths+=("$rp")
+  done < <(list_macho_rpaths "$binary")
+
+  local dep name resolved unresolved=0
+  while IFS= read -r dep; do
+    [[ "$dep" == @rpath/* ]] || continue
+    name="${dep#@rpath/}"
+    resolved=0
+    for rp in "${rpaths[@]}"; do
+      if [[ -f "$rp/$name" ]]; then
+        resolved=1
+        break
+      fi
+    done
+    if [[ "$resolved" -ne 1 ]]; then
+      printf 'ERROR: %s loads %s but no LC_RPATH resolves it (rpaths: %s)\n' \
+        "$binary" "$dep" "${rpaths[*]:-<none>}" >&2
+      unresolved=1
+    fi
+  done < <(list_macho_dylibs "$binary")
+
+  return "$unresolved"
+}

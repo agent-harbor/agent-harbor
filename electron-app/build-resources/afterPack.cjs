@@ -47,6 +47,13 @@ exports.default = async function afterPack(context) {
 
   const appName = context.packager.appInfo.productFilename;
   const appPath = path.join(context.appOutDir, `${appName}.app`);
+
+  // Bundle-fixup for the ONNX Runtime dylib closure that `ah` loads at launch.
+  // Runs FIRST and independently of FSKit extension signing (it must apply even
+  // to bundles without the extension), and BEFORE electron-builder's own signing
+  // pass so the rpath we add is covered by the final signature.
+  await fixupOnnxRuntimeDylibs(appPath);
+
   const extensionPath = path.join(appPath, 'Contents', 'Extensions', 'AgentFSKitExtension.appex');
 
   if (!fs.existsSync(extensionPath)) {
@@ -74,24 +81,7 @@ exports.default = async function afterPack(context) {
   const keychain = process.env.CODESIGN_KEYCHAIN || '';
   configureKeychain(keychain);
 
-  let identity = process.env.CODESIGN_IDENTITY || process.env.CSC_NAME;
-  if (!identity) {
-    // Auto-discover signing identity from keychain, matching electron-builder behaviour.
-    // Use the SHA-1 hash instead of the name to avoid "ambiguous" errors when
-    // multiple certificates share the same common name.
-    try {
-      const args = ['find-identity', '-v', '-p', 'codesigning'];
-      if (keychain) args.push(keychain);
-      const out = execFileSync('security', args, { encoding: 'utf8' });
-      const match = out.match(/^\s*\d+\)\s+([A-F0-9]+)\s+"(Apple Development:[^"]+)"/m);
-      if (match) {
-        identity = match[1];
-        console.log(`  Auto-discovered signing identity: ${match[2]} (${identity})`);
-      }
-    } catch {
-      // ignore — will fall through to the skip below
-    }
-  }
+  const identity = discoverSigningIdentity(keychain);
   if (!identity) {
     throw new Error(
       'No FSKit signing identity found. Run `just user-setup` or set CODESIGN_IDENTITY/CSC_NAME. ' +
@@ -155,6 +145,131 @@ exports.default = async function afterPack(context) {
   });
   console.log('  FSKit extension signed and verified');
 };
+
+/**
+ * Discover the codesigning identity (env override first, else auto-discover an
+ * "Apple Development" identity from the keychain). Returns the SHA-1 hash (to
+ * avoid "ambiguous" errors when multiple certs share a common name) or undefined.
+ */
+function discoverSigningIdentity(keychain) {
+  const explicit = process.env.CODESIGN_IDENTITY || process.env.CSC_NAME;
+  if (explicit) return explicit;
+  try {
+    const args = ['find-identity', '-v', '-p', 'codesigning'];
+    if (keychain) args.push(keychain);
+    const out = execFileSync('security', args, { encoding: 'utf8' });
+    const match = out.match(/^\s*\d+\)\s+([A-F0-9]+)\s+"(Apple Development:[^"]+)"/m);
+    if (match) {
+      console.log(`  Auto-discovered signing identity: ${match[2]} (${match[1]})`);
+      return match[1];
+    }
+  } catch {
+    // ignore — caller decides whether a missing identity is fatal
+  }
+  return undefined;
+}
+
+/** Return the LC_RPATH entries of a Mach-O binary. */
+function machoRpaths(binary) {
+  try {
+    const lines = execFileSync('otool', ['-l', binary], { encoding: 'utf8' }).split('\n');
+    const rpaths = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].includes('cmd LC_RPATH')) continue;
+      for (let j = i + 1; j < Math.min(i + 4, lines.length); j++) {
+        const m = lines[j].match(/^\s*path (.+?) \(offset/);
+        if (m) {
+          rpaths.push(m[1]);
+          break;
+        }
+      }
+    }
+    return rpaths;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Make the ONNX Runtime dylib closure that `ah` loads self-contained.
+ *
+ * `ah` links ONNX Runtime dynamically (fastembed -> ah-semantic-index, plus the
+ * voice neural-vad-onnx feature) as a load-time `@rpath/libonnxruntime.<ver>.dylib`
+ * dependency, but carries no rpath. electron-builder stages the relocatable dylib
+ * closure at Contents/Resources/cli/lib (see build-onnxruntime-portable-darwin).
+ * Here we add a `@loader_path/lib` rpath to `ah` so `@rpath` resolves to that
+ * colocated closure, sign the dylibs + re-sign `ah` with the app's Team ID
+ * (hardened-runtime Library Validation requires same-Team signatures), and run a
+ * guard that fails the build if any `@rpath` dylib is still unresolved.
+ *
+ * Without this, shipped `ah` aborts at launch on machines with no /nix/store:
+ *   dyld: Library not loaded: @rpath/libonnxruntime.<ver>.dylib
+ */
+async function fixupOnnxRuntimeDylibs(appPath) {
+  const cliDir = path.join(appPath, 'Contents', 'Resources', 'cli');
+  const ahBin = path.join(cliDir, 'ah');
+  const libDir = path.join(cliDir, 'lib');
+
+  if (!fs.existsSync(ahBin)) {
+    console.log('  No cli/ah in bundle, skipping ONNX Runtime dylib fixup');
+    return;
+  }
+
+  // Add the rpath so @rpath/libonnxruntime.<ver>.dylib resolves to cli/lib.
+  const RPATH = '@loader_path/lib';
+  if (machoRpaths(ahBin).includes(RPATH)) {
+    console.log(`  cli/ah already has rpath ${RPATH}`);
+  } else {
+    console.log(`  Adding rpath ${RPATH} to cli/ah for bundled ONNX Runtime...`);
+    execFileSync('install_name_tool', ['-add_rpath', RPATH, ahBin], { stdio: 'inherit' });
+  }
+
+  // Sign the bundled dylibs and re-sign `ah` (the rpath edit invalidated its
+  // signature). electron-builder re-signs `ah` afterward with entitlements; doing
+  // it here keeps the bundle valid regardless and guarantees the dylibs — which
+  // electron-builder's walk may not cover — carry a same-Team signature.
+  if (process.env.SKIP_CODESIGN === '1') {
+    console.log('  SKIP_CODESIGN=1, skipping ONNX Runtime dylib signing');
+  } else {
+    const keychain = process.env.CODESIGN_KEYCHAIN || '';
+    configureKeychain(keychain);
+    const identity = discoverSigningIdentity(keychain);
+    if (!identity) {
+      console.log(
+        '  No signing identity found; skipping ONNX Runtime dylib signing ' +
+          '(a later release step must sign the complete bundle).',
+      );
+    } else {
+      verifySigningIdentity(identity, keychain);
+      if (fs.existsSync(libDir)) {
+        const dylibs = fs.readdirSync(libDir).filter(f => f.endsWith('.dylib'));
+        console.log(`  Signing ${dylibs.length} bundled ONNX Runtime dylibs...`);
+        for (const d of dylibs) {
+          execFileSync(
+            'codesign',
+            codesignArgs(identity, keychain, ['--options', 'runtime', path.join(libDir, d)]),
+            { stdio: 'pipe' },
+          );
+        }
+      } else {
+        console.log(`  WARNING: ${libDir} missing — ONNX Runtime closure not staged?`);
+      }
+      execFileSync('codesign', codesignArgs(identity, keychain, ['--options', 'runtime', ahBin]), {
+        stdio: 'pipe',
+      });
+    }
+  }
+
+  // Guard: fail the build if `ah` still has an unresolved @rpath dylib (i.e. the
+  // closure wasn't staged) or references /nix/store.
+  const verifyScript = path.join(
+    path.resolve(__dirname, '..', '..'),
+    'scripts',
+    'verify-macos-bundle-portable.sh',
+  );
+  console.log('  Verifying ONNX Runtime dylib closure is resolvable...');
+  execFileSync(verifyScript, [ahBin], { stdio: 'inherit' });
+}
 
 function configureKeychain(keychain) {
   if (!keychain) return;

@@ -294,6 +294,94 @@
             echo "All sandbox-tools binaries are portable (no /nix/store references)"
           '';
 
+      # Portable ONNX Runtime dylib closure for the macOS app bundle.
+      #
+      # `ah` links ONNX Runtime dynamically — unconditionally via
+      # fastembed -> ah-semantic-index, and additionally via the voice
+      # `neural-vad-onnx` feature — as a load-time @rpath/libonnxruntime.<ver>.dylib
+      # dependency (ORT_PREFER_DYNAMIC_LINK=1 + ORT_LIB_LOCATION point the `ort`
+      # crate at the Nix onnxruntime). The Nix onnxruntime dylib drags a large
+      # transitive /nix/store closure (protobuf-lite + ~78 abseil dylibs), so on a
+      # machine without Nix the binary aborts at load: `dyld: Library not loaded:
+      # @rpath/libonnxruntime.<ver>.dylib`.
+      #
+      # This derivation collects the FULL transitive closure of non-system dylibs
+      # into one flat directory and rewrites every install name (both each dylib's
+      # own id and its inter-dylib references) to @loader_path/<name>, so the whole
+      # set is relocatable with no /nix/store references. The bundle step
+      # (electron-builder extraResources -> Contents/Resources/cli/lib, then
+      # afterPack.cjs) copies these next to `ah`, adds a @loader_path/lib rpath to
+      # `ah`, and code-signs each dylib with the app's Team ID (hardened-runtime
+      # Library Validation requires same-Team signatures).
+      #
+      # NOTE: unlike sandbox-tools-portable above (a shallow 2-level rewrite), this
+      # walks the closure to a fixpoint — abseil dylibs reference each other several
+      # levels deep, so a fixed depth would miss transitive nodes.
+      #
+      # See: specs/Public/Packaging.md §Binary Portability Requirements
+      onnxruntime-portable =
+        pkgs.runCommand "onnxruntime-portable"
+          {
+            nativeBuildInputs = [ pkgs.darwin.cctools ]; # provides otool + install_name_tool
+          }
+          ''
+            set -euo pipefail
+            mkdir -p $out/lib
+
+            root=$(readlink -f ${pkgs.onnxruntime}/lib/libonnxruntime.dylib)
+            echo "ONNX Runtime root dylib: $root"
+            cp "$root" "$out/lib/$(basename "$root")"
+            chmod +w "$out/lib/$(basename "$root")"
+
+            # Collect the transitive closure of non-system dylibs to a fixpoint.
+            # /nix/store paths contain no spaces, so word-splitting $(...) is safe.
+            while :; do
+              before=$(ls -1 "$out/lib" | wc -l)
+              for lib in "$out/lib"/*.dylib; do
+                for dep in $(otool -L "$lib" | tail -n +2 | awk '{print $1}'); do
+                  case "$dep" in
+                    /usr/lib/*|/System/*|@*) continue ;;
+                  esac
+                  name=$(basename "$dep")
+                  if [ ! -f "$out/lib/$name" ]; then
+                    echo "  + bundling $name"
+                    cp "$dep" "$out/lib/$name"
+                    chmod +w "$out/lib/$name"
+                  fi
+                done
+              done
+              after=$(ls -1 "$out/lib" | wc -l)
+              [ "$before" = "$after" ] && break
+            done
+            echo "Closure size: $(ls -1 "$out/lib" | wc -l) dylibs"
+
+            # Rewrite install names: each dylib's own id and every non-system
+            # reference become @loader_path/<name> (flat, same-directory layout).
+            for lib in "$out/lib"/*.dylib; do
+              name=$(basename "$lib")
+              install_name_tool -id "@loader_path/$name" "$lib"
+              for dep in $(otool -L "$lib" | tail -n +2 | awk '{print $1}'); do
+                case "$dep" in
+                  /usr/lib/*|/System/*|@*) continue ;;
+                esac
+                install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$lib"
+              done
+            done
+
+            # Verify no /nix/store references remain anywhere in the closure.
+            echo "Verifying portability..."
+            fail=0
+            for lib in "$out/lib"/*.dylib; do
+              if otool -L "$lib" | tail -n +2 | grep -q "/nix/store"; then
+                echo "ERROR: $lib still references /nix/store:"
+                otool -L "$lib" | tail -n +2 | grep "/nix/store"
+                fail=1
+              fi
+            done
+            [ "$fail" = 0 ] || exit 1
+            echo "onnxruntime closure is portable (no /nix/store references)"
+          '';
+
       # Build the ah binary from the workspace (unwrapped version for portable builds)
       # This version does not include the wrapper script, making it suitable for
       # portable distributions where the sandbox-tools path is not known at build time.
@@ -1882,6 +1970,9 @@
       # for embedding in the .app bundle at Contents/Resources/sandbox-tools/.
       // lib.optionalAttrs isDarwin {
         sandbox-tools-portable = sandbox-tools-portable;
+        # Full relocatable ONNX Runtime dylib closure embedded next to `ah` in the
+        # macOS app bundle (Contents/Resources/cli/lib). See build-onnxruntime-portable-darwin.
+        onnxruntime-portable = onnxruntime-portable;
       };
 
     };

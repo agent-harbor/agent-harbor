@@ -506,6 +506,17 @@
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
         export ORT_LIB_LOCATION="${pkgs.onnxruntime}/lib"
         export ORT_PREFER_DYNAMIC_LINK=1
+        ${pkgs.lib.optionalString isDarwin ''
+          # ORT_PREFER_DYNAMIC_LINK makes the `ort` crate link `ah` against
+          # `@rpath/libonnxruntime.<ver>.dylib`, but the produced binary carries no
+          # LC_RPATH, so `@rpath` resolves to nothing at load time. Point the macOS
+          # dynamic loader at the Nix onnxruntime lib dir so `cargo run`-launched
+          # binaries (e.g. `just deploy-fskit-extension` → `ah system
+          # enable-extensions`) can find it. (Linux relies on LD_LIBRARY_PATH.)
+          # Preserve macOS's built-in fallback defaults ($HOME/lib:/usr/local/lib:/usr/lib),
+          # which are dropped once this var is set explicitly.
+          export DYLD_FALLBACK_LIBRARY_PATH="${pkgs.onnxruntime}/lib''${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}:$HOME/lib:/usr/local/lib:/usr/lib"
+        ''}
 
         # Enable dev mode for worktree-isolated daemon and database paths.
         # This prevents conflicts when multiple git worktrees have different daemon instances.

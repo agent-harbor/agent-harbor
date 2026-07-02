@@ -154,6 +154,18 @@ mac:
       to: sandbox-tools/lib
       filter:
         - '**/*'
+    # Portable ONNX Runtime dylib closure loaded by `ah` (fastembed ->
+    # ah-semantic-index, and the voice neural-vad-onnx feature). `ah` links it as
+    # a load-time @rpath/libonnxruntime.<ver>.dylib dependency; without these the
+    # binary aborts at load on machines with no /nix/store. Placed next to `ah` in
+    # cli/lib; afterPack.cjs adds a @loader_path/lib rpath to `ah` and signs each
+    # dylib with the app's Team ID (hardened-runtime Library Validation).
+    # Built by: just build-onnxruntime-portable-darwin
+    # See: specs/Public/Packaging.md §Voice / §Binary Portability Requirements
+    - from: ../nix-out/onnxruntime/lib
+      to: cli/lib
+      filter:
+        - '**/*'
   # Bundle FSKit extension for macOS 15.4+ AgentFS support
   # Built by: just build-fskit-extension
   # Goes into Contents/Extensions/ per Apple requirements
