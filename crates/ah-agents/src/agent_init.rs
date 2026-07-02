@@ -233,6 +233,24 @@ pub async fn spawn_and_initialize(
         .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true);
 
+    // SSH-Remote-Sessions: the command-trace passthrough shim rewrites the agent's
+    // exec/posix_spawn to route commands to the REMOTE command-exec service. That is
+    // correct only for agents that SELF-EXEC their tool command (codex). ACP-delegating
+    // agents (claude/goose/opencode) deliver tool commands via ACP terminal/create
+    // (routed by the acp-client) and fork many internal helper subprocesses that must
+    // NOT be forced through the remote — so for them, drop the rewrite-route env,
+    // leaving the shim capture-only. Scoped to remote sessions; local passthrough
+    // recording is unchanged. The env_remove happens AFTER `.envs(...)` above so it
+    // wins even when these vars come from `config.env_vars` (not just the inherited
+    // process env). The acp-client (this process) keeps AH_REMOTE_COMMAND_EXEC_SOCKET
+    // in its OWN env, so delegated commands still route to the remote.
+    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    let remote_session = std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some();
+    if remote_session && !agent_self_execs_commands(&command.binary) {
+        cmd.env_remove("AH_CMDTRACE_PASSTHROUGH");
+        cmd.env_remove("AH_REMOTE_COMMAND_EXEC_SOCKET");
+    }
+
     // Set working directory if configured.
     // This is essential for `in_place` working copy mode where the REST client
     // specifies the workspace directory and file operations use relative paths.
@@ -307,4 +325,40 @@ pub async fn spawn_and_initialize(
         child,
         init_response,
     })
+}
+
+/// Agents that run their tool command via their OWN exec/posix_spawn (rather than
+/// delegating to the ACP client's terminal capability), so the command-trace shim
+/// is the only interception point and must rewrite-route to the remote. codex-acp
+/// is currently the only such agent; ACP-delegating agents (claude/goose/opencode)
+/// route via ACP terminal/create instead and must NOT get the rewrite-route env.
+fn agent_self_execs_commands(binary: &std::path::Path) -> bool {
+    binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("codex"))
+}
+
+#[cfg(test)]
+mod agent_self_execs_tests {
+    use super::agent_self_execs_commands;
+    use std::path::Path;
+
+    #[test]
+    fn codex_agents_self_exec() {
+        assert!(agent_self_execs_commands(Path::new("codex-acp")));
+        assert!(agent_self_execs_commands(Path::new(
+            "/usr/local/bin/codex-acp"
+        )));
+        assert!(agent_self_execs_commands(Path::new(
+            "/nix/store/abc/bin/codex"
+        )));
+    }
+
+    #[test]
+    fn delegating_agents_do_not_self_exec() {
+        assert!(!agent_self_execs_commands(Path::new("claude-agent-acp")));
+        assert!(!agent_self_execs_commands(Path::new(
+            "/usr/local/bin/claude-agent-acp"
+        )));
+        assert!(!agent_self_execs_commands(Path::new("goose")));
+        assert!(!agent_self_execs_commands(Path::new("/opt/bin/opencode")));
+    }
 }
