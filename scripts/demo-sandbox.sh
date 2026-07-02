@@ -11,7 +11,7 @@ echo "=== Sandbox Demo ==="
 echo
 
 # Build the sandbox helper if not already built
-if ! command -v ./target/debug/sbx-helper >/dev/null 2>&1; then
+if ! command -v ${CARGO_TARGET_DIR:-target}/debug/sbx-helper >/dev/null 2>&1; then
   echo "Building sbx-helper..."
   cargo build --bin sbx-helper
   echo
@@ -29,8 +29,8 @@ echo "  --rw-dir DIR         Allow read-write access to directory DIR"
 echo "  -C DIR               Set working directory"
 echo
 echo "Example usage:"
-echo "  ./target/debug/sbx-helper echo 'Hello from sandbox!'"
-echo "  ./target/debug/sbx-helper --debug --rw-dir /tmp /bin/ls -la"
+echo "  ${CARGO_TARGET_DIR:-target}/debug/sbx-helper echo 'Hello from sandbox!'"
+echo "  ${CARGO_TARGET_DIR:-target}/debug/sbx-helper --debug --rw-dir /tmp /bin/ls -la"
 echo
 
 echo "Note: Privilege requirements depend on system configuration:"

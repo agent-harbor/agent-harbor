@@ -43,17 +43,17 @@ set -euo pipefail
 
 readonly DEFAULT_BASE_IMAGE="ghcr.io/cirruslabs/macos-tahoe-base:latest"
 readonly DEFAULT_TARGET_IMAGE="ah-test-runner-macos-v2"
-readonly DEFAULT_AH_BINARY="${AH_BINARY_PATH:-./target/release/ah}"
+readonly DEFAULT_AH_BINARY="${AH_BINARY_PATH:-${CARGO_TARGET_DIR:-target}/release/ah}"
 readonly DEFAULT_BOOTSTRAP_PLIST="${BOOTSTRAP_PLIST_PATH:-./packaging/macos/com.agent-harbor.bootstrap.plist}"
 readonly DEFAULT_ENROLLMENT_PLIST_NEW="${ENROLLMENT_PLIST_PATH:-./scripts/dev-vm/install-ah-enrollment-daemon.plist}"
-readonly DEFAULT_BI4_GUARD_BIN="${BI4_GUARD_BIN:-./target/release/ah-image-credential-guard}"
+readonly DEFAULT_BI4_GUARD_BIN="${BI4_GUARD_BIN:-${CARGO_TARGET_DIR:-target}/release/ah-image-credential-guard}"
 
 # SC17: optional pre-built trace-shim dylib + optional pre-existing MITM
 # dev CA cert. When TRACE_SHIM is empty the in-VM recorder falls back to
 # PTY-only recording. When MITM_CA_CERT is empty the script generates a
 # placeholder CA on the host so the trust store install step still has
 # a cert to import.
-readonly DEFAULT_TRACE_SHIM="${TRACE_SHIM_PATH:-./target/release/libah_command_trace_shim.dylib}"
+readonly DEFAULT_TRACE_SHIM="${TRACE_SHIM_PATH:-${CARGO_TARGET_DIR:-target}/release/libah_command_trace_shim.dylib}"
 readonly DEFAULT_MITM_CA_CERT="${MITM_CA_CERT_PATH:-}"
 
 # SC31: optional pre-built `agentfs-daemon` binary baked at
@@ -61,7 +61,7 @@ readonly DEFAULT_MITM_CA_CERT="${MITM_CA_CERT_PATH:-}"
 # the same in-VM AgentFS control-plane the Linux SC27/SC28 bases
 # install so a macOS guest running `ah server enrollment-agent` can
 # back its sessions with copy-on-write AgentFS branches.
-readonly DEFAULT_AGENTFS_DAEMON="${AGENTFS_DAEMON_PATH:-./target/release/agentfs-daemon}"
+readonly DEFAULT_AGENTFS_DAEMON="${AGENTFS_DAEMON_PATH:-${CARGO_TARGET_DIR:-target}/release/agentfs-daemon}"
 
 DRY_RUN=0
 BASE_IMAGE="${DEFAULT_BASE_IMAGE}"
