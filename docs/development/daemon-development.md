@@ -114,6 +114,7 @@ Only these specific commands are allowed without password:
 
 - `sudo /path/to/target/debug/ah-fs-snapshots-daemon [args]`
 - `sudo /path/to/target/release/ah-fs-snapshots-daemon [args]`
+  (if `$CARGO_TARGET_DIR` is set, the actual build path is under it instead of `target/`)
 - `sudo pkill -f ah-fs-snapshots-daemon`
 - `sudo launchctl [stop|start|list] *agent-harbor*`
 
@@ -168,7 +169,7 @@ cargo build -p ah-fs-snapshots-daemon
 sudo pkill -f ah-fs-snapshots-daemon
 
 # Start
-sudo ./target/debug/ah-fs-snapshots-daemon \
+sudo ./"${CARGO_TARGET_DIR:-target}"/debug/ah-fs-snapshots-daemon \
     --socket-path "$HOME/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock" \
     --log-level debug \
     --log-to-file \

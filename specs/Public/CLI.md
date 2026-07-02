@@ -4508,7 +4508,7 @@ ah agent sandbox \
   --overlay ~/.cargo \
   --mount-rw D:/persistent-build-out \
   --blacklist ~/Documents/secrets \
-  -- bash -c "cargo build && cp -r target/release/* /d/persistent-build-out/"
+  -- bash -c "cargo build && cp -r \"\${CARGO_TARGET_DIR:-target}\"/release/* /d/persistent-build-out/"
 ```
 
 TODO: Verify that these align with everything described in [Sandbox-Profiles.md](Sandbox-Profiles.md)

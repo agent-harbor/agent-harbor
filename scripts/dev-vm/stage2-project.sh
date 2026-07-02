@@ -203,6 +203,7 @@ vm_run_resilient "$IP" "stage2-build-test-bins" \
 # ── 2.9 Verification probe ───────────────────────────────────────────────
 echo ">>> Stage 2 verification..." >&2
 vm_ssh "$IP" 'set -e
+TARGET_ROOT="${CARGO_TARGET_DIR:-$HOME/agent-harbor/target}"
 # 1. Repo is checked out with submodule populated
 test -d ~/agent-harbor/.git || { echo "FAIL: no repo"; exit 1; }
 test -d ~/agent-harbor/platform/.git || test -f ~/agent-harbor/platform/.git || { echo "FAIL: platform submodule not initialised"; exit 1; }
@@ -216,8 +217,8 @@ plutil -convert json -o - "$HOME/Library/Group Containers/group.com.apple.fskit.
 # 4. yarn install populated node_modules
 test -f ~/agent-harbor/node_modules/.yarn-state.yml || { echo "FAIL: yarn install did not populate node_modules"; exit 1; }
 # 5. Helper binaries built
-test -x ~/agent-harbor/target/debug/agentfs-e2e-test-helper || { echo "FAIL: no agentfs-e2e-test-helper"; exit 1; }
-test -x ~/agent-harbor/target/debug/mock-tui-dashboard || { echo "FAIL: no mock-tui-dashboard"; exit 1; }
+test -x "$TARGET_ROOT/debug/agentfs-e2e-test-helper" || { echo "FAIL: no agentfs-e2e-test-helper"; exit 1; }
+test -x "$TARGET_ROOT/debug/mock-tui-dashboard" || { echo "FAIL: no mock-tui-dashboard"; exit 1; }
 # 6. ah-fs-snapshots-daemon is running
 # ah-fs-snapshots-daemon is launched via sudo (not as a launchctl service),
 # so probe for the process directly.

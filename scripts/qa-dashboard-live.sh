@@ -28,6 +28,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 QA_DIR="/tmp/ah-dashboard-qa-${TIMESTAMP}"
@@ -35,7 +36,7 @@ LOG_DIR="${QA_DIR}/logs"
 TRACE_DIR="${QA_DIR}/traces"
 SUMMARY_FILE="${QA_DIR}/summary.txt"
 
-AH_BINARY="${REPO_ROOT}/target/debug/ah"
+AH_BINARY="${TARGET_ROOT}/debug/ah"
 TMUX_SESSION="ah-qa"
 TMUX_SOCKET="ah-qa"
 TERMINAL_WIDTH=200

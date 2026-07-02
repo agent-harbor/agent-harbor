@@ -36,8 +36,8 @@ path.
   tart list | grep ah-test-runner-macos-v2
   ```
   If absent, build it once via
-  `scripts/dev-vm/build-tart-image.sh --ah-binary $PWD/target/debug/ah`.
-- A built `ah` binary at `target/debug/ah` (or `target/release/ah`):
+  `scripts/dev-vm/build-tart-image.sh --ah-binary $PWD/"${CARGO_TARGET_DIR:-target}"/debug/ah`.
+- A built `ah` binary at `target/debug/ah` (or `target/release/ah`; under `$CARGO_TARGET_DIR` if set):
   ```sh
   direnv exec . cargo build -p ah-cli --bin ah
   ```
@@ -57,7 +57,7 @@ path.
 From the repository root:
 
 ```sh
-direnv exec . target/debug/ah vm build --recipe .ah/vm-recipe.toml
+direnv exec . "${CARGO_TARGET_DIR:-target}"/debug/ah vm build --recipe .ah/vm-recipe.toml
 ```
 
 The driver will:
@@ -128,7 +128,7 @@ The recipe's `[base].image` is `ah-test-runner-macos-v2`. If the
 base image is not in your local Tart store you'll see
 `Error: image_digest(ah-test-runner-macos-v2): VM 'ah-test-runner-macos-v2' not found`.
 Build the base first with
-`scripts/dev-vm/build-tart-image.sh --ah-binary $PWD/target/debug/ah`.
+`scripts/dev-vm/build-tart-image.sh --ah-binary $PWD/"${CARGO_TARGET_DIR:-target}"/debug/ah`.
 
 ### Stage script errors
 

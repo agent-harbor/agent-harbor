@@ -24,6 +24,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -43,8 +44,8 @@ echo "Current user: $CURRENT_USER"
 
 # Determine daemon binary path
 # In development, we build to target/debug or target/release
-DAEMON_DEBUG_BIN="$REPO_ROOT/target/debug/ah-fs-snapshots-daemon"
-DAEMON_RELEASE_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemon"
+DAEMON_DEBUG_BIN="$TARGET_ROOT/debug/ah-fs-snapshots-daemon"
+DAEMON_RELEASE_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemon"
 
 # Determine launchctl path (standard on macOS)
 LAUNCHCTL_BIN="/bin/launchctl"

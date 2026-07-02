@@ -34,7 +34,8 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-AH_BINARY="${AH_BINARY:-${REPO_ROOT}/target/debug/ah}"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+AH_BINARY="${AH_BINARY:-${TARGET_ROOT}/debug/ah}"
 MAX_WAIT_SECS=30
 HEALTH_POLL_INTERVAL=0.3
 

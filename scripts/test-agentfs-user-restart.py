@@ -30,6 +30,7 @@ from typing import Dict, Optional
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+TARGET_DIR = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else (REPO_ROOT / "target")
 
 
 @dataclass
@@ -215,10 +216,10 @@ def main() -> int:
     for p in [paths.runtime_dir, paths.mount_point, paths.workspace, paths.log_dir]:
         p.mkdir(parents=True, exist_ok=True)
 
-    daemon_bin = REPO_ROOT / "target" / "debug" / "ah-fs-snapshots-daemon"
-    ctl_bin = REPO_ROOT / "target" / "debug" / "ah-fs-snapshots-daemonctl"
-    host_bin = REPO_ROOT / "target" / "debug" / "agentfs-fuse-host"
-    ah_bin = REPO_ROOT / "target" / "debug" / "ah"
+    daemon_bin = TARGET_DIR / "debug" / "ah-fs-snapshots-daemon"
+    ctl_bin = TARGET_DIR / "debug" / "ah-fs-snapshots-daemonctl"
+    host_bin = TARGET_DIR / "debug" / "agentfs-fuse-host"
+    ah_bin = TARGET_DIR / "debug" / "ah"
 
     ensure_binary(daemon_bin, ["cargo", "build", "--package", "ah-fs-snapshots-daemon", "--bins"])
     ensure_binary(ctl_bin, ["cargo", "build", "--package", "ah-fs-snapshots-daemon", "--bins"])

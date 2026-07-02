@@ -47,7 +47,20 @@ mod fuse_tests {
                 .parent()
                 .and_then(Path::parent)
                 .ok_or_else(|| "crate manifest directory has no workspace root".to_string())?;
-            let directory = workspace_root.join("target/test-logs/agentfs-fuse-host");
+            // Honor CARGO_TARGET_DIR (relative values resolve against the
+            // workspace root) so a relocated build directory still collects logs.
+            let target_root = match std::env::var_os("CARGO_TARGET_DIR") {
+                Some(dir) => {
+                    let path = PathBuf::from(dir);
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        workspace_root.join(path)
+                    }
+                }
+                None => workspace_root.join("target"),
+            };
+            let directory = target_root.join("test-logs/agentfs-fuse-host");
             fs::create_dir_all(&directory).map_err(|error| {
                 format!("create test log directory {}: {error}", directory.display())
             })?;

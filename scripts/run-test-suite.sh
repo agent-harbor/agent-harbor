@@ -77,6 +77,7 @@ if [[ -n "$_wt_root" ]]; then
   _wt_hash=$(printf '%s' "$_wt_root" | md5sum | cut -c1-8)
   _wt_name=$(basename "$_wt_root")
 fi
+TARGET_ROOT="${CARGO_TARGET_DIR:-${_wt_root:-$PWD}/target}"
 
 # ── Worktree-specific tmux test socket ────────────────────────────────────
 # Derive a unique TMUX_TEST_SOCKET per git worktree to prevent cross-fire
@@ -329,7 +330,7 @@ probe_fuse_allow_other_linux() {
     return 0
   fi
 
-  local ah_bin="${_wt_root:-$PWD}/target/debug/ah"
+  local ah_bin="$TARGET_ROOT/debug/ah"
   if [[ -x "$ah_bin" ]]; then
     local out rc=0
     out=$(timeout 15 "$ah_bin" health --fuse-preflight 2>/dev/null) || rc=$?

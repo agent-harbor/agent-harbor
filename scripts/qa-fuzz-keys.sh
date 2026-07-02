@@ -15,13 +15,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 QA_DIR="/tmp/ah-fuzz-keys-${TIMESTAMP}"
 LOG_DIR="${QA_DIR}/logs"
 TRACE_DIR="${QA_DIR}/traces"
 
-AH_BINARY="${REPO_ROOT}/target/debug/ah"
+AH_BINARY="${TARGET_ROOT}/debug/ah"
 TMUX_SESSION="ah-fuzz"
 TMUX_SOCKET="ah-fuzz"
 TERMINAL_WIDTH=200

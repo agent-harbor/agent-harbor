@@ -836,8 +836,19 @@ fn resolve_workspace_binary(
         ensure_executable(&configured, &cargo_env, package_name, binary_name)?;
         return Ok(configured.to_string_lossy().into_owned());
     }
-    let candidate = repo
-        .join("target")
+    // Honor CARGO_TARGET_DIR (relative values resolve against the repo root)
+    // so a relocated build directory is still found.
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                repo.join(path)
+            }
+        })
+        .unwrap_or_else(|| repo.join("target"));
+    let candidate = target_dir
         .join("debug")
         .join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
     ensure_executable(

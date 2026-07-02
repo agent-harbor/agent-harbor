@@ -347,7 +347,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - `just test-networks` - Run E2E network enforcement tests
   - `cargo test -p sandbox-net` - Run unit tests for network functionality
   - `cargo test -p sandbox-core --features net` - Run integration tests with networking
-  - `./target/debug/sbx-helper --allow-network curl 1.1.1.1` - Manual testing of internet access
+  - `./"${CARGO_TARGET_DIR:-target}"/debug/sbx-helper --allow-network curl 1.1.1.1` - Manual testing of internet access
 
 - Integration Points:
   - **M2 namespace isolation**: Network interfaces are isolated within user and mount namespaces
@@ -452,8 +452,8 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - `just build-vm-tests` - Build all VM test binaries
   - `just test-vms` - Run E2E VM enforcement tests (all pass)
   - `cargo test -p sandbox-devices` - Run unit tests for device functionality
-  - `./target/debug/sbx-helper --allow-containers podman run --rm docker.io/library/busybox:latest echo "Hello from container!"` - Manual container testing
-  - `./target/debug/sbx-helper --allow-kvm qemu-system-x86_64 --version` - Manual VM testing
+  - `./"${CARGO_TARGET_DIR:-target}"/debug/sbx-helper --allow-containers podman run --rm docker.io/library/busybox:latest echo "Hello from container!"` - Manual container testing
+  - `./"${CARGO_TARGET_DIR:-target}"/debug/sbx-helper --allow-kvm qemu-system-x86_64 --version` - Manual VM testing
 
 - Integration Points:
   - **M2 namespace isolation**: Device access controlled within user and mount namespaces

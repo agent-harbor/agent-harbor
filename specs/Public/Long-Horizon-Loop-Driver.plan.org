@@ -470,7 +470,7 @@
     cargo build -p loop-driver-poc
 
     # Run a single task in a test filesystem workspace
-    ./target/debug/loop-driver-poc \
+    ./"${CARGO_TARGET_DIR:-target}"/debug/loop-driver-poc \
         --workspace /AH_test_zfs/test_dataset/my-test-repo \
         --task "Create a hello world Python project with src/main.py and README.md"
     #+end_src

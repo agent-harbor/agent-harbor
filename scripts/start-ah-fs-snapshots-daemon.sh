@@ -106,6 +106,9 @@ prepare_mount_point_for_mount() {
 # ── Paths ────────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Cargo build output root. The devshell relocates this out of the worktree via
+# CARGO_TARGET_DIR; fall back to the in-tree $REPO_ROOT/target when unset.
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # ── FUSE availability detection ──────────────────────────────────────────────
 # macOS mounts the AgentFS dev filesystem via *interpose* (a userspace dylib
@@ -141,10 +144,10 @@ fi
 # Restore terminal settings in case a previous daemon corrupted them.
 stty sane 2>/dev/null || true
 
-DAEMON_BIN="$REPO_ROOT/target/$BUILD_MODE/ah-fs-snapshots-daemon"
-CLI_BIN="$REPO_ROOT/target/$BUILD_MODE/ah-fs-snapshots-daemonctl"
-HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/$BUILD_MODE/agentfs-fuse-host}"
-INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$REPO_ROOT/target/$BUILD_MODE/agentfs-daemon}"
+DAEMON_BIN="$TARGET_ROOT/$BUILD_MODE/ah-fs-snapshots-daemon"
+CLI_BIN="$TARGET_ROOT/$BUILD_MODE/ah-fs-snapshots-daemonctl"
+HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$TARGET_ROOT/$BUILD_MODE/agentfs-fuse-host}"
+INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$TARGET_ROOT/$BUILD_MODE/agentfs-daemon}"
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
 
 NEED_SUDO=1
@@ -166,7 +169,7 @@ fi
 # left target/ artefacts owned by root, which would block the user-side cargo
 # build below.  Idempotently restore ownership when running as root via sudo.
 if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
-  TARGET_DIR="$REPO_ROOT/target/$BUILD_MODE"
+  TARGET_DIR="$TARGET_ROOT/$BUILD_MODE"
   if [ -d "$TARGET_DIR" ] && find "$TARGET_DIR" -user 0 -print -quit 2>/dev/null | grep -q .; then
     echo "Reclaiming root-owned artefacts under $TARGET_DIR for $SUDO_USER ..."
     chown -R --from=0 "$SUDO_USER:$SUDO_GID" "$TARGET_DIR" 2>/dev/null || true

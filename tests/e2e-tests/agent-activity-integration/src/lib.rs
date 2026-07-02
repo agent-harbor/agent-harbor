@@ -120,20 +120,35 @@ pub fn test_programs_dir() -> PathBuf {
     let manifest_path = PathBuf::from(manifest_dir);
 
     // The manifest is at tests/e2e-tests/agent-activity-integration/
-    // We need to go up to the workspace root and then into target/
+    // We need to go up to the workspace root and then into the target dir.
     let workspace_root = manifest_path
         .parent() // e2e-tests
         .and_then(|p| p.parent()) // tests
         .and_then(|p| p.parent()); // workspace root
 
-    if let Some(root) = workspace_root {
+    // Honor CARGO_TARGET_DIR (relative values resolve against the workspace
+    // root) so a relocated build directory is still found; fall back to
+    // `<workspace>/target`.
+    let target_base = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                Some(path)
+            } else {
+                workspace_root.map(|root| root.join(path))
+            }
+        }
+        None => workspace_root.map(|root| root.join("target")),
+    };
+
+    if let Some(base) = target_base {
         // Check for release build first, then debug
-        let release_dir = root.join("target/release");
+        let release_dir = base.join("release");
         if release_dir.exists() {
             return release_dir;
         }
 
-        let debug_dir = root.join("target/debug");
+        let debug_dir = base.join("debug");
         if debug_dir.exists() {
             return debug_dir;
         }

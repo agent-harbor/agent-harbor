@@ -19,6 +19,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 ACTION="${1:-}"
 
 if [[ "$ACTION" != "enable" && "$ACTION" != "disable" ]]; then
@@ -29,7 +30,7 @@ fi
 # Locate daemonctl for workspace-identifier derivation.  Built by the
 # Just target before invoking us, so it should exist by now.
 DAEMONCTL=""
-for candidate in "$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl" "$REPO_ROOT/target/debug/ah-fs-snapshots-daemonctl"; do
+for candidate in "$TARGET_ROOT/release/ah-fs-snapshots-daemonctl" "$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl"; do
   if [[ -x "$candidate" ]]; then
     DAEMONCTL="$candidate"
     break

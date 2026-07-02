@@ -36,6 +36,7 @@ script_dir = Path(__file__).parent
 sys.path.insert(0, str(script_dir))
 
 from test_utils import (
+    cargo_target_dir,
     setup_script_logging,
     find_project_root,
     find_zfs_mount_point,
@@ -197,7 +198,7 @@ def determine_core_command(args, repo_dir, user_home_dir, prompt=None):
     else:
         # For real agents, the core command is ah agent start
         ah_bin = "ah.exe" if sys.platform == "win32" else "ah"
-        cmd = [str(project_root / "target" / binary_dir / ah_bin), "agent", "start"]
+        cmd = [str(cargo_target_dir(project_root) / binary_dir / ah_bin), "agent", "start"]
 
         # Handle ACP wrapper agents (claude-code-acp, codex-acp)
         if args.agent_type == "claude-code-acp":
@@ -257,7 +258,7 @@ def wrap_with_record_if_needed(args, core_cmd, user_home_dir):
     # ah agent record accepts COMMAND [ARGS]... so we can always pass the command directly
     # Use -- to separate ah agent record arguments from the command to record
     record_cmd = [
-        str(project_root / "target" / binary_dir / ah_bin),
+        str(cargo_target_dir(project_root) / binary_dir / ah_bin),
         "agent",
         "record",
         "--out-file", str(ahr_file_path),
@@ -846,7 +847,7 @@ def create_process_compose_config(args, working_dir, repo_dir, user_home_dir, ag
     # Build ah agent command (start or record)
     ah_bin = "ah.exe" if sys.platform == "win32" else "ah"
     ah_cmd = [
-        str(project_root / "target" / binary_dir / ah_bin),
+        str(cargo_target_dir(project_root) / binary_dir / ah_bin),
         "agent",
     ]
 

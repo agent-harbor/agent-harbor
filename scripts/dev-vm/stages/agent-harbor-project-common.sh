@@ -25,6 +25,7 @@ ah_project_can_sudo() {
 
 ah_project_find_agentfs_interpose_shim() {
   local source_root="${1:-}"
+  local target_root="${CARGO_TARGET_DIR:-$source_root/target}"
   local candidate
 
   if [[ -n "${AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH:-}" && -f "$AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH" ]]; then
@@ -33,10 +34,10 @@ ah_project_find_agentfs_interpose_shim() {
   fi
 
   for candidate in \
-    "$source_root"/target/debug/libagentfs_interpose_shim.so \
-    "$source_root"/target/debug/deps/libagentfs_interpose_shim*.so \
-    "$source_root"/target/release/libagentfs_interpose_shim.so \
-    "$source_root"/target/release/deps/libagentfs_interpose_shim*.so \
+    "$target_root"/debug/libagentfs_interpose_shim.so \
+    "$target_root"/debug/deps/libagentfs_interpose_shim*.so \
+    "$target_root"/release/libagentfs_interpose_shim.so \
+    "$target_root"/release/deps/libagentfs_interpose_shim*.so \
     /tmp/ah-vm-build/libagentfs_interpose_shim.so \
     /tmp/ah-vm-build/libagentfs_interpose_shim*.so; do
     if [[ -f "$candidate" ]]; then
