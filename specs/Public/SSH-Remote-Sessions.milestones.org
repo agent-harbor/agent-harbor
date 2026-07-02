@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M11 landed; M12 drives the REAL production launch (ah agent record --passthrough -- ah agent start --agent acp -- ah tui acp-client -- <agent>) over an in-place RemoteSession. AH routing now FIXED for BOTH command paths: ACP-delegated (terminal/create + fs/write_text_file route to remote command-exec) AND native self-exec (codex). Codex passes for real — its posix_spawn'd tool command lands on the real remote FS with no local leak (always-on cell remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs). Native-exec fix = two command-trace shim bugs (one-shot AH_CMDTRACE_PASSTHROUGH marker consumed in the spawn PARENT → non-consuming from_env_keep_marker for the posix_spawn(p) hooks; rewrite missing --headless so it bypassed the remote-routing selection hook), both gated on AH_REMOTE_COMMAND_EXEC_SOCKET so local passthrough is byte-for-byte unchanged (ah-command-trace-e2e-tests 61/61). M12 still in-progress: the ALL-AGENTS matrix + determinism cells stay #[ignore]'d host-specifically (NOT AH routing) — claude/goose hang their prompt turn, opencode SIGILLs. Then M13 (cross-OS VM Test B); M5/M6 need mac/Windows hosts
+  :next_steps: M0–M11 landed; M12 drives the REAL production launch (ah agent record --passthrough -- ah agent start --agent acp -- ah tui acp-client -- <agent>) over an in-place RemoteSession. AH routing now FIXED for BOTH command paths: ACP-delegated (terminal/create + fs/write_text_file route to remote command-exec) AND native self-exec (codex). Codex passes for real — its posix_spawn'd tool command lands on the real remote FS with no local leak (always-on cell remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs). Native-exec fix = two command-trace shim bugs (one-shot AH_CMDTRACE_PASSTHROUGH marker consumed in the spawn PARENT → non-consuming from_env_keep_marker for the posix_spawn(p) hooks; rewrite missing --headless so it bypassed the remote-routing selection hook), both gated on AH_REMOTE_COMMAND_EXEC_SOCKET so local passthrough is byte-for-byte unchanged (ah-command-trace-e2e-tests 61/61). The claude/goose "hang" was ROOT-CAUSED to an AH bug (the passthrough shim over-captured the agents' OWN internal helper subprocesses and forced them through the remote command-exec service) and FIXED by scoping rewrite-route to self-exec agents (codex) only — delegating agents get a capture-only shim + route via ACP terminal/create; claude 0.32 + goose now complete a full ACP turn. Agents bumped (claude-agent-acp 0.32→0.52, codex-acp 0.12→0.13, opencode 1.14.31→1.17.9) via a nixpkgs-agents overlay. Also landed: complete ACP terminal/fs handler set + capability advertisement; a decisive daemon-nonce test (kills the loopback false-pass); M13 Linux real-guest-VM cell (decisive); a portable static-musl daemon provisioned by default (ah ssh to non-Nix remotes). M12 stays in-progress only pending a re-run of the all-agents matrix in the bumped nix-develop shell. Remaining: opencode SIGILLs here (needs another host); M13 macOS/Windows guest cells + M5/M6 need mac/Windows hosts; aarch64 portable-daemon bundle
   :last_updated: 2026-06-30
   :current_milestone: M12
   :status: draft
@@ -602,23 +602,55 @@
       lands its self-exec'd edit on the real remote FS with no local leak,
       verified by ~remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs~
       (always-on).
-    - *Claude* (~claude-agent-acp 0.32.0~) / *Goose* (~goose 1.28~): the agent's
-      prompt turn HANGS (~120 s ~AH_ACP_CLIENT_TEST_WATCHDOG_MS~ timeout) without
-      ever issuing a ~terminal/create~ — claude even with
-      ~CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1~ + a pinned compatible
-      ~CLAUDE_CODE_EXECUTABLE~ (≥2.1.119, the SDK's ~session_state_changed: idle~
-      requirement). The agent never reaches the (now-correct) routing on this host,
-      so the cell cannot be un-ignored here. This is an agent/SDK-integration
-      blocker independent of the routing fix.
+    - *Claude* (~claude-agent-acp~) / *Goose* (~goose~): the "hang" was ROOT-CAUSED
+      to an AH bug (NOT agent-side) and FIXED. The command-trace passthrough shim
+      was injected into EVERY ACP agent and rewrote ALL of the agent's
+      exec/posix_spawn — including the agent's OWN internal helper subprocesses
+      (claude-agent-acp's embedded ~claude~ CLI, git, config reads) — forcing them
+      through the remote command-exec service, where they die (embedded claude
+      closes stdout before ~initialize~ → the "zero ACP frames" symptom with 0.32;
+      an internal helper exits 128 with 0.52) and derail the turn. The agents
+      complete the full ACP flow in ISOLATION; only under the shim did they break.
+      Fix (~crates/ah-agents/src/agent_init.rs~ ~spawn_and_initialize~): in a remote
+      session, strip ~AH_CMDTRACE_PASSTHROUGH~ + ~AH_REMOTE_COMMAND_EXEC_SOCKET~ from
+      the spawned agent's env UNLESS it is a known self-exec agent (codex) — so
+      delegating agents get a CAPTURE-ONLY shim (helpers run locally; tool commands
+      route via the acp-client's ACP ~terminal/create~/~fs~ handlers), while codex
+      keeps rewrite-route. Verified: claude 0.32 + goose now COMPLETE a full ACP turn
+      under the production stack (2791 / 9806-byte real-frame recordings) instead of
+      crashing. Full marker-on-remote for claude needs 0.52 (see the agent bump).
+    - *Agent versions bumped* (~chore(nix): nixpkgs-agents~): claude-agent-acp
+      0.32.0→0.52.0, codex-acp 0.12.0→0.13.0, opencode 1.14.31→1.17.9 (goose stays
+      1.28.0 — unchanged upstream in nixpkgs) via a dedicated
+      ~nixpkgs-agents = nixpkgs-unstable~ input + a narrow overlay. The stale agents
+      came from ~nixpkgs.follows = nixos-modules/nixpkgs-unstable~ pinned at 2026-05.
     - *OpenCode*: ~opencode-local~ SIGILLs on this host (CPU-baseline mismatch) —
       genuine environment skip.
-    The all-agents ~remote_agent_matrix_real_agents_over_ssh~ matrix (and the
-    determinism cell) therefore stay ~#[ignore]~'d on this host: that matrix panics
-    on any PRESENT agent that fails, so it cannot pass while claude/goose hang —
-    even though codex now passes (proven independently by the always-on codex
-    cell). The always-on cells prove the AH routing the matrix depends on is
-    correct, so on a host where claude/goose complete a turn the matrix should pass
-    with no further AH change.
+    With the shim-scoping fix + the agent bump, the all-agents
+    ~remote_agent_matrix_real_agents_over_ssh~ matrix should now pass for
+    claude/goose/codex; it stays ~#[ignore]~'d pending a re-run inside the bumped
+    ~nix develop~ shell (claude-agent-acp 0.52.0 on PATH; the bumped agents are not
+    on the current session's PATH) and a host where opencode does not SIGILL.
+
+*** Remaining follow-ups
+    - [ ] Un-ignore ~remote_agent_matrix_real_agents_over_ssh~ after a re-run in the
+      bumped ~nix develop~ shell confirms claude 0.52 + goose land the marker on the
+      remote FS (the shim-scoping fix + bump make this expected).
+    - [ ] Complete ACP capability + handler set already landed (advertise
+      ~terminal~/~fs~; ~terminal/wait_for_exit~ rename + flattened response,
+      ~terminal/release~/~terminal/kill~, ~-32601~ method-not-found fallback,
+      ~env~-array parse) — see ~crates/ah-agents/src/acp_session.rs~. codex-acp
+      (all versions incl. 0.16.0 source) NEVER issues ~terminal/create~ — it
+      self-execs — so the shim (not delegation) is its mechanism; the handler set is
+      for agents that DO delegate.
+    - [ ] Decisive-test hardening already landed: the daemon injects
+      ~AH_REMOTE_EXEC_NONCE~ into every command-exec child; the codex + terminal +
+      mock cells assert the marker carries the nonce (kills the loopback false-pass);
+      permanent negative test ~remote_agent_matrix_codex_native_exec_routing_is_decisive~.
+    - [ ] opencode: needs a host whose CPU baseline runs the binary (SIGILL here).
+    - [ ] Portable daemon: static musl daemon bundled + provisioned by default
+      (~ah ssh~ to non-Nix remotes) — landed; aarch64-linux bundle is a follow-up
+      (other arches use the ~--daemon-url~ Download path).
 
 *** Deliverables
     - [X] Reuse the LLM API Proxy harness pattern (~tests/e2e-tests/acp-client-runs-scenario~: ~proxy_handle.rs~, ~config_gen.rs~, ~agent_types.rs~, ~prerequisites.rs~) — re-implemented minimally in ~crates/ah-cli/tests/remote_agent_matrix.rs~ (~ScriptedProxy~) because that harness crate already depends on ~ah-cli~ (a dev-dep would cycle). Starts ~llm-api-proxy test-server~ on a dynamic port with the agent-type + detected agent-version, and points each agent's provider base URL at it (per-agent env mirroring ~agent_launcher.rs~: OpenCode config file, Codex ~CODEX_HOME/config.toml~ provider + ~sandbox_mode=danger-full-access~, Claude ~ANTHROPIC_BASE_URL~, Goose ~OPENAI_HOST~).
