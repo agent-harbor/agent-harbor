@@ -989,6 +989,36 @@ export function getCurrentMilestone(statusFile) {
     return statusFile.milestones.find(m => m.id === currentId);
 }
 /**
+ * Status values that mean "this milestone still has work to do". Anything not
+ * in this set (notably `completed`) is treated as done and skipped by
+ * milestone selection. The empty string covers milestones with no explicit
+ * `:status:` property.
+ */
+const INCOMPLETE_MILESTONE_STATUSES = ['in_progress', 'partially_completed', 'planned', ''];
+/**
+ * Returns true when a milestone still has outstanding work (i.e. its status is
+ * not `completed` / not one of the terminal states).
+ */
+export function isMilestoneIncomplete(milestone) {
+    return INCOMPLETE_MILESTONE_STATUSES.includes(milestone.status);
+}
+/**
+ * Finds the first milestone (in file order) that still has outstanding work.
+ *
+ * This is the selection the loop driver should use to decide what to implement
+ * next: the document's `:current_milestone:` pointer can be stale (e.g. it
+ * still names an already-`completed` milestone), so relying on it verbatim
+ * would waste an iteration re-implementing finished work. Skipping to the first
+ * incomplete milestone mirrors the selection already used by the wiki-split
+ * parser path.
+ *
+ * @param statusFile - Parsed status file
+ * @returns The first incomplete milestone, or undefined if all are complete
+ */
+export function findFirstIncompleteMilestone(statusFile) {
+    return statusFile.milestones.find(isMilestoneIncomplete);
+}
+/**
  * Gets the next milestone after the current one.
  *
  * @param statusFile - Parsed status file

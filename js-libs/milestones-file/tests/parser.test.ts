@@ -14,6 +14,8 @@ import {
   parseStatusFileFromPath,
   getCurrentMilestone,
   getNextMilestone,
+  findFirstIncompleteMilestone,
+  isMilestoneIncomplete,
   areAllDeliverablesCompleted,
   areAllTestsPassing,
   isMilestoneReady,
@@ -600,6 +602,48 @@ describe('milestone utilities', () => {
       const next = getNextMilestone(statusFile);
 
       expect(next).toBeUndefined();
+    });
+  });
+
+  describe('isMilestoneIncomplete', () => {
+    it('treats planned/in_progress/partially_completed/empty as incomplete', () => {
+      const sf = createTestStatusFile();
+      const byId = (id: string) => sf.milestones.find(m => m.id === id)!;
+      expect(isMilestoneIncomplete(byId('M1'))).toBe(true); // in_progress
+      expect(isMilestoneIncomplete(byId('M2'))).toBe(true); // planned
+    });
+
+    it('treats completed as not incomplete', () => {
+      const sf = createTestStatusFile();
+      const m0 = sf.milestones.find(m => m.id === 'M0')!; // completed
+      expect(isMilestoneIncomplete(m0)).toBe(false);
+    });
+  });
+
+  describe('findFirstIncompleteMilestone', () => {
+    it('skips completed milestones and returns the first incomplete one', () => {
+      // M0 completed, M1 in_progress -> should return M1 even though the
+      // document pointer names M1 already; the key case is a stale pointer.
+      const sf = createTestStatusFile();
+      const first = findFirstIncompleteMilestone(sf);
+      expect(first?.id).toBe('M1');
+    });
+
+    it('returns the first incomplete even when the pointer names a completed milestone', () => {
+      // Regression for the loop-driver defect: :current_milestone: points at a
+      // COMPLETED milestone (M0). Selection must skip to the first incomplete.
+      const sf = createTestStatusFile();
+      sf.document.currentMilestone = 'M0'; // completed, stale pointer
+      // Mark M1 completed too so the first incomplete is M2.
+      sf.milestones[1].status = 'completed';
+      const first = findFirstIncompleteMilestone(sf);
+      expect(first?.id).toBe('M2');
+    });
+
+    it('returns undefined when every milestone is completed', () => {
+      const sf = createTestStatusFile();
+      for (const m of sf.milestones) m.status = 'completed';
+      expect(findFirstIncompleteMilestone(sf)).toBeUndefined();
     });
   });
 

@@ -30,8 +30,13 @@ import { collectSessionEvents } from '@agent-harbor/sse-client';
 import {
   parseStatusFileFromPath,
   getCurrentMilestone,
+  findFirstIncompleteMilestone,
+  isMilestoneIncomplete,
   writeStatusFileToPath,
+  setCurrentMilestoneInFile,
+  setMilestoneStatusInFile,
   advanceToNextMilestone,
+  updateDocumentProperties,
   type StatusFile,
   type Milestone,
 } from '@agent-harbor/milestones-file';
@@ -622,10 +627,42 @@ export class PlanningStrategy implements ExecutionStrategy {
         };
       }
 
-      // Get current milestone
-      const currentMilestone = getCurrentMilestone(currentStatusFile);
-      if (!currentMilestone) {
-        log('No current milestone found, development complete');
+      // Get current milestone. The document's `:current_milestone:` pointer can
+      // be stale — it may still name an already-`completed` milestone (e.g. a
+      // plan where M1 is done but the pointer was never advanced). Implementing
+      // an already-completed milestone wastes an iteration, so when the pointer
+      // resolves to a completed (or missing) milestone, skip forward to the
+      // first milestone that still has outstanding work.
+      let currentMilestone = getCurrentMilestone(currentStatusFile);
+      if (!currentMilestone || !isMilestoneIncomplete(currentMilestone)) {
+        const nextIncomplete = findFirstIncompleteMilestone(currentStatusFile);
+        if (nextIncomplete && nextIncomplete.id !== currentMilestone?.id) {
+          if (currentMilestone) {
+            log(
+              `Current milestone ${currentMilestone.id} is already complete; ` +
+                `skipping to first incomplete milestone ${nextIncomplete.id}`,
+            );
+          }
+          // Advance BOTH the in-memory status file's document pointer and the
+          // context pointer to the first incomplete milestone. Updating
+          // currentStatusFile matters because advanceToNextMilestone() (run on
+          // MILESTONE_COMPLETE) reads document.currentMilestone to decide the
+          // next index — if we only updated the context it would advance from
+          // the stale pointer and loop on this milestone forever.
+          currentStatusFile = updateDocumentProperties(currentStatusFile, {
+            currentMilestone: nextIncomplete.id,
+          });
+          // Surgical write: only the `:current_milestone:` pointer changes on
+          // disk; all other (human-authored) content is preserved byte-for-byte.
+          // A full re-serialization here would strip org emphasis and drop
+          // properties like `:depends_on:` that the ordering logic relies on.
+          await setCurrentMilestoneInFile(statusFilePath, nextIncomplete.id);
+          context.setCurrentMilestone(nextIncomplete.id);
+          currentMilestone = nextIncomplete;
+        }
+      }
+      if (!currentMilestone || !isMilestoneIncomplete(currentMilestone)) {
+        log('No incomplete milestone found, development complete');
         await transitionTo('completed', 'All milestones completed');
         return {
           success: true,
@@ -867,11 +904,24 @@ export class PlanningStrategy implements ExecutionStrategy {
             log(`Synthesizer phase failed (non-fatal): ${synthMsg}`);
           }
 
-          // Advance to next milestone in status file
+          // Advance to next milestone in status file. `advanceToNextMilestone`
+          // updates the in-memory model (marks the finished milestone
+          // `completed` and repoints `:current_milestone:`); we mirror exactly
+          // those two field changes to disk with a SURGICAL edit rather than a
+          // lossy full re-serialization, so the human-authored prose, org
+          // emphasis, and other milestone properties (e.g. `:depends_on:`) are
+          // preserved byte-for-byte.
+          const completedMilestoneId = currentMilestone.id;
           const updated = advanceToNextMilestone(currentStatusFile);
           if (updated) {
             currentStatusFile = updated;
-            await writeStatusFileToPath(statusFilePath, currentStatusFile);
+            const nextMilestoneId = currentStatusFile.document.currentMilestone;
+            await setMilestoneStatusInFile(
+              statusFilePath,
+              completedMilestoneId,
+              'completed',
+              nextMilestoneId,
+            );
             context.setCurrentMilestone(currentStatusFile.document.currentMilestone);
             log(`Advanced to milestone ${currentStatusFile.document.currentMilestone}`);
 

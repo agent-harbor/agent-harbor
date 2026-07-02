@@ -36,6 +36,6 @@
  */
 export type { StatusFile, Milestone, MilestoneStatus, Deliverable, VerificationEntry, VerificationStatus, SourceFileEntry, MilestoneWikiMetadata, MilestoneWikiEntry, } from './types.js';
 export { StatusFileParseError } from './types.js';
-export { parseStatusFile, parseStatusFileFromPath, getCurrentMilestone, getNextMilestone, areAllDeliverablesCompleted, areAllTestsPassing, isMilestoneReady, } from './parser.js';
-export { writeStatusFile, writeStatusFileToPath, updateDocumentProperties, updateLastUpdated, updateMilestone, markDeliverableCompleted, updateVerificationStatus, advanceToNextMilestone, addOutstandingTask, removeOutstandingTask, addKeySourceFile, updateImplementationDetails, appendImplementationDetails, addDeliverable, addVerificationEntry, } from './writer.js';
+export { parseStatusFile, parseStatusFileFromPath, getCurrentMilestone, getNextMilestone, findFirstIncompleteMilestone, isMilestoneIncomplete, areAllDeliverablesCompleted, areAllTestsPassing, isMilestoneReady, } from './parser.js';
+export { writeStatusFile, writeStatusFileToPath, setCurrentMilestoneInText, setMilestoneStatusInText, setCurrentMilestoneInFile, setMilestoneStatusInFile, updateDocumentProperties, updateLastUpdated, updateMilestone, markDeliverableCompleted, updateVerificationStatus, advanceToNextMilestone, addOutstandingTask, removeOutstandingTask, addKeySourceFile, updateImplementationDetails, appendImplementationDetails, addDeliverable, addVerificationEntry, } from './writer.js';
 //# sourceMappingURL=index.d.ts.map

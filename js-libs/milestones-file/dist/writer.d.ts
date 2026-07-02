@@ -36,6 +36,28 @@ export declare function writeStatusFile(statusFile: StatusFile): string;
  */
 export declare function writeStatusFileToPath(filePath: string, statusFile: StatusFile): Promise<void>;
 /**
+ * Surgically set the Document section's `:current_milestone:` pointer in a raw
+ * single-file `.milestones.org`, preserving all other content exactly.
+ */
+export declare function setCurrentMilestoneInText(content: string, milestoneId: string): string;
+/**
+ * Surgically set a milestone heading's `:status:` in a raw single-file
+ * `.milestones.org`, preserving all other content exactly.
+ */
+export declare function setMilestoneStatusInText(content: string, milestoneId: string, status: string): string;
+/**
+ * Read a single-file `.milestones.org`, surgically set `:current_milestone:` to
+ * `milestoneId`, and write it back — without a lossy full re-serialization.
+ */
+export declare function setCurrentMilestoneInFile(filePath: string, milestoneId: string): Promise<void>;
+/**
+ * Read a single-file `.milestones.org`, surgically set the given milestone's
+ * `:status:` (and, when `advanceCurrentTo` is provided, the
+ * `:current_milestone:` pointer) in one read-modify-write, preserving all other
+ * content exactly.
+ */
+export declare function setMilestoneStatusInFile(filePath: string, milestoneId: string, status: string, advanceCurrentTo?: string): Promise<void>;
+/**
  * Updates the document section properties.
  *
  * @param statusFile - Status file to update

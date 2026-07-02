@@ -37,7 +37,7 @@
 // Re-export error types
 export { StatusFileParseError } from './types.js';
 // Re-export parser functions
-export { parseStatusFile, parseStatusFileFromPath, getCurrentMilestone, getNextMilestone, areAllDeliverablesCompleted, areAllTestsPassing, isMilestoneReady, } from './parser.js';
+export { parseStatusFile, parseStatusFileFromPath, getCurrentMilestone, getNextMilestone, findFirstIncompleteMilestone, isMilestoneIncomplete, areAllDeliverablesCompleted, areAllTestsPassing, isMilestoneReady, } from './parser.js';
 // Re-export writer functions
-export { writeStatusFile, writeStatusFileToPath, updateDocumentProperties, updateLastUpdated, updateMilestone, markDeliverableCompleted, updateVerificationStatus, advanceToNextMilestone, addOutstandingTask, removeOutstandingTask, addKeySourceFile, updateImplementationDetails, appendImplementationDetails, addDeliverable, addVerificationEntry, } from './writer.js';
+export { writeStatusFile, writeStatusFileToPath, setCurrentMilestoneInText, setMilestoneStatusInText, setCurrentMilestoneInFile, setMilestoneStatusInFile, updateDocumentProperties, updateLastUpdated, updateMilestone, markDeliverableCompleted, updateVerificationStatus, advanceToNextMilestone, addOutstandingTask, removeOutstandingTask, addKeySourceFile, updateImplementationDetails, appendImplementationDetails, addDeliverable, addVerificationEntry, } from './writer.js';
 //# sourceMappingURL=index.js.map

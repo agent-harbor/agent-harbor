@@ -114,6 +114,55 @@ async function writeMilestoneWikiStatusFile(filePath, statusFile) {
         await fs.writeFile(entry.pagePath, pageContent, 'utf-8');
     }
 }
+// =============================================================================
+// Surgical (non-destructive) single-file updates
+// =============================================================================
+//
+// The full `writeStatusFile` re-serialization is LOSSY: the parsed model does
+// not capture org emphasis markers (`=code=`), free-form prose paragraphs, or
+// milestone properties beyond `status`/`depends_on` (e.g. `:phase:`), so a
+// round-trip through it rewrites and drops human-authored content. Milestone
+// files are simultaneously loop state AND human-authored documentation, so the
+// orchestrator must update only the specific fields it owns — the
+// `:current_milestone:` pointer and a milestone's `:status:` — while leaving the
+// rest of the file byte-for-byte intact. These helpers do that by editing the
+// raw file text with the same surgical primitives the wiki path already uses.
+/**
+ * Surgically set the Document section's `:current_milestone:` pointer in a raw
+ * single-file `.milestones.org`, preserving all other content exactly.
+ */
+export function setCurrentMilestoneInText(content, milestoneId) {
+    return updateTopLevelSectionProperty(content, 'Document', 'current_milestone', milestoneId);
+}
+/**
+ * Surgically set a milestone heading's `:status:` in a raw single-file
+ * `.milestones.org`, preserving all other content exactly.
+ */
+export function setMilestoneStatusInText(content, milestoneId, status) {
+    return updateMilestoneHeadingProperty(content, milestoneId, 'status', status);
+}
+/**
+ * Read a single-file `.milestones.org`, surgically set `:current_milestone:` to
+ * `milestoneId`, and write it back — without a lossy full re-serialization.
+ */
+export async function setCurrentMilestoneInFile(filePath, milestoneId) {
+    const content = await fs.readFile(filePath, 'utf-8');
+    await fs.writeFile(filePath, setCurrentMilestoneInText(content, milestoneId), 'utf-8');
+}
+/**
+ * Read a single-file `.milestones.org`, surgically set the given milestone's
+ * `:status:` (and, when `advanceCurrentTo` is provided, the
+ * `:current_milestone:` pointer) in one read-modify-write, preserving all other
+ * content exactly.
+ */
+export async function setMilestoneStatusInFile(filePath, milestoneId, status, advanceCurrentTo) {
+    let content = await fs.readFile(filePath, 'utf-8');
+    content = setMilestoneStatusInText(content, milestoneId, status);
+    if (advanceCurrentTo !== undefined) {
+        content = setCurrentMilestoneInText(content, advanceCurrentTo);
+    }
+    await fs.writeFile(filePath, content, 'utf-8');
+}
 function updateTopLevelSectionProperty(content, sectionTitle, property, value) {
     const lines = content.split('\n');
     const range = findSectionLineRange(lines, 1, sectionTitle);

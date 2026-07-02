@@ -71,6 +71,16 @@ pub struct ImplementArgs {
     /// isolated and is mapped to the loop driver's `--working-copy-mode`.
     #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
+
+    /// Maximum implement→review iterations per milestone before the loop gives
+    /// up on it.
+    ///
+    /// Threaded to the loop driver's `--max-iterations`: the driver runs at most
+    /// this many implementation/coordination/review cycles per milestone, so a
+    /// milestone that cannot be completed is surfaced as an error rather than
+    /// looping forever. When omitted, the loop driver's own default applies.
+    #[arg(long)]
+    pub max_retries: Option<u32>,
 }
 
 impl ImplementArgs {
@@ -178,6 +188,7 @@ impl ImplementArgs {
             api_url,
             self.working_copy,
             self.no_sandbox,
+            self.max_retries,
         );
 
         // args[0] is the cli.js path; the rest are the loop-driver arguments.
@@ -558,7 +569,7 @@ fn print_dry_run(
             }
         }
 
-        println!("\nAgent prompt that would be sent:");
+        println!("\nMilestone summary (preview):");
         println!("  ----");
         let prompt = build_agent_prompt(ms);
         for line in prompt.lines() {
@@ -568,6 +579,12 @@ fn print_dry_run(
         println!();
     }
 
+    println!(
+        "Note: the preview above summarizes each milestone. At runtime the loop\n\
+         driver (PLANNING strategy) builds the actual implementation-agent prompt\n\
+         from the milestone file itself, per specs/Public/Implementation-Agent.md —\n\
+         the milestone file is the agent's sole channel of milestone content."
+    );
     println!("=== End of dry run (no agents were launched) ===");
     Ok(())
 }
@@ -641,6 +658,32 @@ fn working_copy_mode_to_driver_str(mode: ah_fs_snapshots::WorkingCopyMode) -> &'
     }
 }
 
+/// Build the top-level task prompt handed to the loop driver's `run --prompt`.
+///
+/// Per `specs/Public/Implementation-Agent.md`, the inner implementation agent's
+/// entire task is to read the milestone file and implement the next incomplete
+/// milestone — the milestone content itself lives in the `.milestones.org` file
+/// (which the driver loads via `--status-file`). This prompt is deliberately a
+/// minimal pointer to that file so the milestones file stays the sole channel of
+/// milestone content; it carries no REST/WebUI/campaign context.
+///
+/// When the operator restricted the run to a milestone range (e.g. `M2-M7`), we
+/// name that range so the driver's top-level task description matches the
+/// operator's selection, without adding any content that isn't already in the
+/// milestones file.
+fn build_driver_task_prompt(milestones_path: &Path, selected_milestones: Option<&str>) -> String {
+    let target = match selected_milestones {
+        Some(sel) => format!(" (target milestones: {sel})"),
+        None => String::new(),
+    };
+    format!(
+        "Read the milestone file at `{}` and implement the next incomplete milestone{target}. \
+         The milestone file follows the format described in Milestones-Files.md and is your \
+         primary communication channel with the orchestration system.",
+        milestones_path.display(),
+    )
+}
+
 /// Build the argument list that `invoke_loop_driver_from` passes to `node`.
 ///
 /// Returns the full argv (starting with the `cli.js` path) so tests can
@@ -660,6 +703,7 @@ fn build_loop_driver_args(
     api_url: &str,
     working_copy: ah_fs_snapshots::WorkingCopyMode,
     no_sandbox: bool,
+    max_retries: Option<u32>,
 ) -> Vec<String> {
     // The cli.js path is forwarded verbatim to `node`, which accepts
     // forward-slash paths on every platform. Normalize the separator so the
@@ -674,10 +718,21 @@ fn build_loop_driver_args(
         milestones_path.display().to_string(),
     ];
 
-    if let Some(milestones) = selected_milestones {
-        args.push("--milestones".to_string());
-        args.push(milestones.to_string());
-    }
+    // The loop driver's milestone-execution path is the PLANNING strategy: when
+    // a status file is present it loads it and drives each incomplete milestone
+    // through implementation → coordination → review. This is a required option
+    // on the driver's `run` command, so it must be stated explicitly.
+    args.push("--strategy".to_string());
+    args.push("PLANNING".to_string());
+
+    // The driver's `run` command requires a top-level `--prompt`. Per
+    // `specs/Public/Implementation-Agent.md` the inner agent's task is simply to
+    // read the milestone file and implement the next incomplete milestone; the
+    // milestone context itself is derived from the status file. Keep this prompt
+    // a spec-faithful pointer so the milestones file remains the sole channel of
+    // milestone content — no campaign/monitoring context leaks in here.
+    args.push("--prompt".to_string());
+    args.push(build_driver_task_prompt(milestones_path, selected_milestones));
 
     args.push("--agent".to_string());
     args.push(agent.to_string());
@@ -698,6 +753,13 @@ fn build_loop_driver_args(
     // --no-sandbox as a negation of the (default-true) `sandbox` option.
     if no_sandbox {
         args.push("--no-sandbox".to_string());
+    }
+
+    // `ah implement --max-retries N` caps the per-milestone implement→review
+    // iterations. The loop driver exposes this as `--max-iterations`.
+    if let Some(n) = max_retries {
+        args.push("--max-iterations".to_string());
+        args.push(n.to_string());
     }
 
     args
@@ -939,7 +1001,10 @@ mod tests {
             "http://127.0.0.1:3001",
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
+            None,
         );
+        // No selector: strategy + a spec-pointer prompt are always emitted; no
+        // `--milestones` flag (the driver has no such option).
         assert_eq!(
             args,
             vec![
@@ -949,6 +1014,10 @@ mod tests {
                 ".",
                 "--status-file",
                 "/repo/plan.milestones.org",
+                "--strategy",
+                "PLANNING",
+                "--prompt",
+                &build_driver_task_prompt(milestones_path, None),
                 "--agent",
                 "claude",
                 "--api-url",
@@ -968,6 +1037,7 @@ mod tests {
             "http://127.0.0.1:9090",
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
+            None,
         );
         assert_eq!(
             args,
@@ -978,8 +1048,10 @@ mod tests {
                 ".",
                 "--status-file",
                 "/repo/plan.milestones.org",
-                "--milestones",
-                "M2-M4",
+                "--strategy",
+                "PLANNING",
+                "--prompt",
+                &build_driver_task_prompt(milestones_path, Some("M2-M4")),
                 "--agent",
                 "codex",
                 "--model",
@@ -1008,6 +1080,7 @@ mod tests {
             "http://127.0.0.1:3001",
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
+            None,
         );
         assert_eq!(
             args,
@@ -1018,8 +1091,10 @@ mod tests {
                 ".",
                 "--status-file",
                 "/repo/plan.milestones.org",
-                "--milestones",
-                "M2-M7",
+                "--strategy",
+                "PLANNING",
+                "--prompt",
+                &build_driver_task_prompt(milestones_path, Some("M2-M7")),
                 "--agent",
                 "codex",
                 "--api-url",
@@ -1029,6 +1104,129 @@ mod tests {
                 "--no-sandbox",
             ]
         );
+    }
+
+    #[test]
+    fn test_max_retries_threaded_as_max_iterations() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        // --max-retries 3 should append `--max-iterations 3` to the loop-driver
+        // argv (the driver's iteration cap == the operator's retry budget).
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M2-M7"),
+            "codex",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            true,
+            Some(3),
+        );
+        assert_eq!(
+            args,
+            vec![
+                "/opt/loop-driver/dist/cli.js",
+                "run",
+                "--workspace",
+                ".",
+                "--status-file",
+                "/repo/plan.milestones.org",
+                "--strategy",
+                "PLANNING",
+                "--prompt",
+                &build_driver_task_prompt(milestones_path, Some("M2-M7")),
+                "--agent",
+                "codex",
+                "--api-url",
+                "http://127.0.0.1:3001",
+                "--working-copy-mode",
+                "in_place",
+                "--no-sandbox",
+                "--max-iterations",
+                "3",
+            ]
+        );
+
+        // When omitted, no --max-iterations flag is emitted (driver default applies).
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            None,
+            "codex",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+        );
+        assert!(
+            !args.iter().any(|a| a == "--max-iterations"),
+            "no --max-iterations should be emitted when max_retries is None"
+        );
+    }
+
+    #[test]
+    fn test_driver_required_options_present_and_no_unsupported_milestones_flag() {
+        // Regression: the loop driver's `run` command *requires* --strategy and
+        // --prompt and has NO --milestones option. `ah implement` must emit the
+        // former two and must not emit the latter, or every launch fails with a
+        // commander "required/unknown option" error before any agent starts.
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M2-M7"),
+            "codex",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            true,
+            Some(3),
+        );
+
+        // --strategy PLANNING present
+        let strat = args.iter().position(|a| a == "--strategy");
+        assert!(strat.is_some(), "must emit --strategy");
+        assert_eq!(args[strat.unwrap() + 1], "PLANNING");
+
+        // --prompt present and non-empty
+        let prompt = args.iter().position(|a| a == "--prompt");
+        assert!(prompt.is_some(), "must emit --prompt (required by driver)");
+        assert!(!args[prompt.unwrap() + 1].is_empty(), "prompt must be non-empty");
+
+        // NO --milestones (the driver rejects it as an unknown option)
+        assert!(
+            !args.iter().any(|a| a == "--milestones"),
+            "must not emit --milestones: the loop driver has no such option"
+        );
+    }
+
+    #[test]
+    fn test_driver_task_prompt_is_spec_faithful_pointer() {
+        // The prompt must be a pointer to the milestone file (per
+        // Implementation-Agent.md) and must NOT leak campaign/monitoring context
+        // (REST, WebUI, ah browser, "campaign").
+        let p = build_driver_task_prompt(Path::new("/repo/plan.milestones.org"), Some("M2-M7"));
+        assert!(p.contains("/repo/plan.milestones.org"), "must point at the milestone file");
+        assert!(
+            p.to_lowercase().contains("next incomplete milestone"),
+            "must instruct implementing the next incomplete milestone"
+        );
+        assert!(p.contains("M2-M7"), "should name the operator's target range");
+        for leaked in ["REST", "WebUI", "ah browser", "campaign", "http://"] {
+            assert!(
+                !p.contains(leaked),
+                "prompt must not leak non-milestone context: found {leaked:?}"
+            );
+        }
+
+        // Without a selector, no range clause is added.
+        let p2 = build_driver_task_prompt(Path::new("/repo/plan.milestones.org"), None);
+        assert!(!p2.contains("target milestones"));
     }
 
     #[test]
@@ -1460,6 +1658,7 @@ mod tests {
             remote_server: Some("http://example.com:8080".to_string()),
             no_sandbox: false,
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            max_retries: None,
         };
 
         let (url, child) = args.ensure_server().unwrap();
@@ -1485,6 +1684,7 @@ mod tests {
             api_url,
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
+            None,
         );
 
         // Verify --api-url is present and has the correct value

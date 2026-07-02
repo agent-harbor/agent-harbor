@@ -12,6 +12,10 @@ import * as path from 'node:path';
 import {
   writeStatusFile,
   writeStatusFileToPath,
+  setCurrentMilestoneInText,
+  setMilestoneStatusInText,
+  setCurrentMilestoneInFile,
+  setMilestoneStatusInFile,
   updateDocumentProperties,
   updateLastUpdated,
   updateMilestone,
@@ -423,5 +427,110 @@ describe('writeStatusFileToPath', () => {
 
     expect(await fs.readFile(m0Path, 'utf-8')).toContain(':status: completed');
     expect(await fs.readFile(m1Path, 'utf-8')).toContain(':status: planned');
+  });
+});
+
+describe('surgical single-file updates (non-destructive)', () => {
+  // A representative single-file plan with human-authored content the lossy
+  // full re-serializer would mangle: org =emphasis=, a multi-line prose
+  // paragraph, and milestone properties beyond status (`:phase:`,
+  // `:depends_on:`). These MUST survive a pointer / status update untouched.
+  const RICH_PLAN = `#+TITLE: Rich Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start with =M2=; it unblocks M4.
+  :last_updated: 2026-07-02
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Keep =ah ask= authenticated.
+  :related_specs: [[file:README.md][Browser-Automation/README.md]] (Session Acquisition)
+  :END:
+
+  The =ah ask= flow drives an Electron-hosted Chromium. That works only
+  while the managed profile holds a valid session. Acquiring it is the hard
+  part.
+
+* Milestones
+
+** M1: Foundations
+   :PROPERTIES:
+   :status: completed
+   :phase: 0
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] =ah ask= quiet by default
+
+** M2: Detection
+   :PROPERTIES:
+   :status: planned
+   :phase: 1 (Linux)
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Adopt =rookie= (MIT)
+`;
+
+  it('setCurrentMilestoneInText changes only the pointer, preserving all else', () => {
+    const out = setCurrentMilestoneInText(RICH_PLAN, 'M2');
+    expect(out).toContain(':current_milestone: M2');
+    expect(out).not.toContain(':current_milestone: M1');
+    // Everything else must be byte-for-byte identical.
+    expect(out.replace(':current_milestone: M2', ':current_milestone: M1')).toBe(RICH_PLAN);
+    // Explicitly assert the fields the lossy serializer used to destroy.
+    expect(out).toContain('=ah ask=');
+    expect(out).toContain(':phase: 0');
+    expect(out).toContain(':phase: 1 (Linux)');
+    expect(out).toContain('[[file:README.md][Browser-Automation/README.md]] (Session Acquisition)');
+    expect(out).toContain('while the managed profile holds a valid session. Acquiring it is the hard');
+  });
+
+  it('setMilestoneStatusInText changes only the targeted status', () => {
+    const out = setMilestoneStatusInText(RICH_PLAN, 'M2', 'completed');
+    // M2 flipped
+    expect(out).toMatch(/\*\* M2: Detection\n {3}:PROPERTIES:\n {3}:status: completed/);
+    // M1 untouched (still completed), emphasis + properties intact
+    expect(out).toMatch(/\*\* M1: Foundations\n {3}:PROPERTIES:\n {3}:status: completed/);
+    expect(out).toContain('=rookie= (MIT)');
+    expect(out).toContain(':phase: 1 (Linux)');
+  });
+
+  it('setMilestoneStatusInFile writes status + advances pointer surgically', async () => {
+    const tempDir = path.join(os.tmpdir(), `ms-surgical-${Date.now()}`);
+    const file = path.join(tempDir, 'plan.milestones.org');
+    await fs.mkdir(tempDir, { recursive: true });
+    await fs.writeFile(file, RICH_PLAN, 'utf-8');
+
+    await setMilestoneStatusInFile(file, 'M1', 'completed', 'M2');
+    const out = await fs.readFile(file, 'utf-8');
+
+    expect(out).toContain(':current_milestone: M2');
+    expect(out).toMatch(/\*\* M1: Foundations\n {3}:PROPERTIES:\n {3}:status: completed/);
+    // No human-authored content lost.
+    expect(out).toContain('=ah ask= quiet by default');
+    expect(out).toContain(':phase: 0');
+    expect(out).toContain(':depends_on:');
+    expect(out).toContain('The =ah ask= flow drives an Electron-hosted Chromium.');
+
+    await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('setCurrentMilestoneInFile round-trips without losing content', async () => {
+    const tempDir = path.join(os.tmpdir(), `ms-surgical2-${Date.now()}`);
+    const file = path.join(tempDir, 'plan.milestones.org');
+    await fs.mkdir(tempDir, { recursive: true });
+    await fs.writeFile(file, RICH_PLAN, 'utf-8');
+
+    await setCurrentMilestoneInFile(file, 'M2');
+    const out = await fs.readFile(file, 'utf-8');
+    expect(out).toBe(RICH_PLAN.replace(':current_milestone: M1', ':current_milestone: M2'));
+
+    await fs.rm(tempDir, { recursive: true, force: true });
   });
 });
