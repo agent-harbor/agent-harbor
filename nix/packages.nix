@@ -146,24 +146,37 @@
       # but production packages still need these path dependencies when
       # compiling ah-cli via ah-rest-server.
       rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } ''
-        cp -a ${rustWorkspaceFilesetSource} "$out"
-        chmod -R u+w "$out"
-        mkdir -p "$out/platform/crates"
-        for crate in ah-platform-api ah-auth ah-vault-sync ah-billing; do
-          if [ -d "${inputs.platform}/crates/$crate" ]; then
-            cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
-          else
-            echo "note: platform crate '$crate' absent from inputs.platform; skipping overlay" >&2
-          fi
-        done
+              cp -a ${rustWorkspaceFilesetSource} "$out"
+              chmod -R u+w "$out"
+              mkdir -p "$out/platform/crates"
+              for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point; do
+                if [ -d "${inputs.platform}/crates/$crate" ]; then
+                  cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
+                else
+                  echo "note: platform crate '$crate' absent from inputs.platform; skipping overlay" >&2
+                fi
+              done
 
-        # Overlay the WebUI CSR bundle at the exact path rust-embed reads
-        # (webui/app/dist/client). `webuiClientDir` is either the git-tracked
-        # tree (CI fast path) or the hermetic Nix build (from-source path), so
-        # every rust derivation that uses this source embeds the WebUI.
-        mkdir -p "$out/webui/app/dist/client"
-        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"
-        chmod -R u+w "$out/webui/app/dist/client"
+              # The hosted commercial access point lives in the platform workspace,
+              # but this generated source is built from the product workspace root so
+              # it can share the product lock file and cross-workspace ah-local-db
+              # dependency. Add the overlaid platform binary crate as a generated-only
+              # workspace member without requiring the checked-in product Cargo.toml to
+              # point at an uninitialized submodule path.
+              if ! grep -Fq '"platform/crates/ah-platform-access-point"' "$out/Cargo.toml"; then
+                substituteInPlace "$out/Cargo.toml" \
+                  --replace-fail '  "crates/ah-rest-server",' \
+                  '  "crates/ah-rest-server",
+        "platform/crates/ah-platform-access-point",'
+              fi
+
+              # Overlay the WebUI CSR bundle at the exact path rust-embed reads
+              # (webui/app/dist/client). `webuiClientDir` is either the git-tracked
+              # tree (CI fast path) or the hermetic Nix build (from-source path), so
+              # every rust derivation that uses this source embeds the WebUI.
+              mkdir -p "$out/webui/app/dist/client"
+              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"
+              chmod -R u+w "$out/webui/app/dist/client"
       '';
 
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
@@ -1385,6 +1398,39 @@
         };
       };
 
+      # Build the hosted commercial access-point binary from the platform crate
+      # overlaid into the generated product workspace at
+      # platform/crates/ah-platform-access-point. This is the production hosted
+      # plane entry point; ah-rest-server remains the OSS/readiness harness.
+      ah-platform-access-point-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-platform-access-point";
+        version = "0.0.1";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "-p"
+          "ah-platform-access-point"
+          "--bin"
+          "ah-platform-access-point"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor hosted commercial access-point server";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-platform-access-point";
+          platforms = platforms.linux;
+        };
+      };
+
       # ==========================================================================
       # M14: Admin Dashboard Backend API
       # ==========================================================================
@@ -1945,6 +1991,8 @@
         ah-musl = ah-musl;
         # M8: REST API server for production deployments
         ah-rest-server = ah-rest-server-binary;
+        # Hosted commercial access point for managed Agent Harbor deployments
+        ah-platform-access-point = ah-platform-access-point-binary;
         # M14: Admin Dashboard Backend API for tenant management
         ah-admin-api = ah-admin-api-binary;
         # Platform billing service (Stripe integration) for hosted deployments
