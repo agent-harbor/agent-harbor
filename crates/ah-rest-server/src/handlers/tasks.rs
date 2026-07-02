@@ -1095,6 +1095,7 @@ pub async fn create_task(
             agentfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
+            starting_point_artifact_identity: None,
         };
 
         db_session_store.insert(&session_record).await.map_err(|e| {

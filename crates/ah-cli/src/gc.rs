@@ -46,12 +46,17 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
+use std::sync::Arc;
 
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
     StartingPointRetentionClass,
 };
-use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_local_db::{Database, SessionStore, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_starting_point::{
+    ImageAdapterReconcileOptions, LimaImageAdapter, OciImageAdapter, Qcow2ImageAdapter,
+    StartingPointImageAdapter, SystemImageCommandRunner, TartImageAdapter,
+};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -136,6 +141,47 @@ impl InUseChecker for DefaultInUseChecker {
     }
 }
 
+/// Production in-use checker backed by the local session store.
+pub struct SessionStoreInUseChecker<'a> {
+    sessions: SessionStore<'a>,
+}
+
+impl<'a> SessionStoreInUseChecker<'a> {
+    pub fn new(db: &'a Database, tenant: &'a TenantContext) -> Self {
+        Self {
+            sessions: SessionStore::new(db.pool(), tenant),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl InUseChecker for SessionStoreInUseChecker<'_> {
+    async fn is_in_use(&self, id: &str) -> bool {
+        self.sessions.starting_point_in_use(id).await.unwrap_or_else(|err| {
+            warn!(
+                error = %err,
+                starting_point_id = %id,
+                "failed to query session starting-point references; treating as in use"
+            );
+            true
+        })
+    }
+
+    async fn is_artifact_in_use(&self, artifact_identity: &str) -> bool {
+        self.sessions
+            .starting_point_artifact_in_use(artifact_identity)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(
+                    error = %err,
+                    artifact_identity = %artifact_identity,
+                    "failed to query session artifact references; treating as in use"
+                );
+                true
+            })
+    }
+}
+
 /// Provider-neutral backend for image artifact cleanup.
 #[async_trait::async_trait]
 pub trait ImageGcBackend: Send + Sync {
@@ -186,6 +232,128 @@ impl ImageGcBackend for DefaultImageGcBackend {
             );
         }
         Ok(ImageGcDeleteOutcome::default())
+    }
+}
+
+/// Production image GC backend for local provider-native image adapters.
+pub struct LocalImageGcBackend {
+    adapters: Vec<Arc<dyn StartingPointImageAdapter>>,
+}
+
+impl LocalImageGcBackend {
+    pub fn new(adapters: Vec<Arc<dyn StartingPointImageAdapter>>) -> Self {
+        Self { adapters }
+    }
+
+    pub fn with_default_local_adapters() -> Result<Self> {
+        let runner = Arc::new(SystemImageCommandRunner);
+        let image_root = Database::default_base_dir()
+            .context("resolve AH base directory for local image GC")?
+            .join("images");
+        Ok(Self::new(vec![
+            Arc::new(Qcow2ImageAdapter::new(image_root.join("qcow2"))),
+            Arc::new(OciImageAdapter::new("docker", runner.clone())),
+            Arc::new(TartImageAdapter::new(runner.clone())),
+            Arc::new(LimaImageAdapter::new(runner)),
+        ]))
+    }
+
+    fn adapter_for(
+        &self,
+        artifact: &StartingPointArtifact,
+    ) -> Option<&dyn StartingPointImageAdapter> {
+        self.adapters
+            .iter()
+            .find(|adapter| adapter.provider() == artifact.provider_native_artifact_ref.provider)
+            .map(|adapter| adapter.as_ref())
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageGcBackend for LocalImageGcBackend {
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome> {
+        if dry_run {
+            return Ok(ImageGcReconcileOutcome::default());
+        }
+
+        let mut outcome = ImageGcReconcileOutcome::default();
+        for adapter in &self.adapters {
+            let adapter_active_refs = active_refs
+                .iter()
+                .filter(|reference| reference.provider == adapter.provider())
+                .cloned()
+                .collect();
+            let report = adapter
+                .reconcile(ImageAdapterReconcileOptions {
+                    active_refs: adapter_active_refs,
+                    ..ImageAdapterReconcileOptions::default()
+                })
+                .await
+                .with_context(|| {
+                    format!(
+                        "reconcile local image adapter provider '{}'",
+                        adapter.provider()
+                    )
+                })?;
+            outcome.stale_locks_removed += report.stale_locks_removed.len() as u64;
+            outcome.partial_finalizations_removed +=
+                report.interrupted_finalizations_removed.len() as u64;
+            outcome.stale_create_intents_removed +=
+                report.stale_create_intents_removed.len() as u64;
+        }
+        Ok(outcome)
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        _reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome> {
+        if artifact.kind == StartingPointArtifactKind::FilesystemSnapshot {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+
+        let Some(adapter) = self.adapter_for(artifact) else {
+            bail!(
+                "no provider-native image GC backend configured for {} artifact '{}' (provider '{}', reference '{}')",
+                artifact.kind.as_str(),
+                artifact.id,
+                artifact.provider_native_artifact_ref.provider,
+                artifact.provider_native_artifact_ref.reference,
+            );
+        };
+
+        if dry_run {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+
+        let outcome =
+            adapter.delete(&artifact.provider_native_artifact_ref).await.with_context(|| {
+                format!(
+                    "delete {} image reference '{}:{}'",
+                    artifact.kind.as_str(),
+                    artifact.provider_native_artifact_ref.provider,
+                    artifact.provider_native_artifact_ref.reference,
+                )
+            })?;
+
+        Ok(ImageGcDeleteOutcome {
+            deleted: outcome.deleted,
+            reclaimed_actual_size_bytes: outcome
+                .deleted
+                .then_some(())
+                .and(artifact.actual_size_bytes),
+            reclaimed_logical_size_bytes: outcome
+                .deleted
+                .then_some(())
+                .and(artifact.logical_size_bytes),
+            reclaimed_cloud_storage_cost_micros: None,
+        })
     }
 }
 
@@ -402,8 +570,9 @@ impl GcStartingPointsArgs {
     /// implementations.
     pub async fn run_with_db(&self, db: &Database) -> Result<()> {
         let verifier = DefaultSnapshotVerifier;
-        let checker = DefaultInUseChecker;
-        let image_backend = DefaultImageGcBackend;
+        let tenant = TenantContext::default();
+        let checker = SessionStoreInUseChecker::new(db, &tenant);
+        let image_backend = LocalImageGcBackend::with_default_local_adapters()?;
         self.run_with_db_and_deps(db, &verifier, &checker, &image_backend).await
     }
 
@@ -893,11 +1062,8 @@ pub async fn run_gc_with_image_backend(
     let mut result = GcResult::default();
 
     info!("Phase 0: Reconciling in-flight image builds and stale image artifacts");
-    let active_refs = active_image_refs(store).await?;
-    result.image_reconcile = image_backend
-        .reconcile(&active_refs, config.dry_run)
-        .await
-        .context("Failed to reconcile image artifacts")?;
+    result.image_reconcile =
+        reconcile_image_artifacts(store, image_backend, config.dry_run).await?;
 
     // Phase 1: Reconciliation sweep — verify all active records against
     // their backing snapshots. Tombstone any whose snapshot is missing.
@@ -1342,6 +1508,20 @@ async fn active_image_refs(
         }
     }
     Ok(refs)
+}
+
+/// Run only provider-native image artifact reconciliation for a starting-point
+/// store. Daemon startup uses this narrower hook before admitting new work.
+pub async fn reconcile_image_artifacts(
+    store: &StartingPointStore<'_>,
+    image_backend: &dyn ImageGcBackend,
+    dry_run: bool,
+) -> Result<ImageGcReconcileOutcome> {
+    let active_refs = active_image_refs(store).await?;
+    image_backend
+        .reconcile(&active_refs, dry_run)
+        .await
+        .context("Failed to reconcile image artifacts")
 }
 
 async fn should_skip_for_in_use(record: &StartingPointRecord, checker: &dyn InUseChecker) -> bool {

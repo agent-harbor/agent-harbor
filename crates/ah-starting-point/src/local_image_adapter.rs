@@ -642,6 +642,7 @@ pub struct CommandBackedImageAdapter {
     runner: Arc<dyn ImageCommandRunner>,
     retention: Arc<RetentionIndex>,
     commands: CommandAdapterCommands,
+    intent_dir: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -662,14 +663,21 @@ impl CommandBackedImageAdapter {
         runner: Arc<dyn ImageCommandRunner>,
         commands: CommandAdapterCommands,
     ) -> Self {
+        let provider = provider.into();
         Self {
-            provider: provider.into(),
+            intent_dir: default_command_intent_dir().join(&provider),
+            provider,
             artifact_kind,
             program: program.into(),
             runner,
             retention: Arc::new(RetentionIndex::default()),
             commands,
         }
+    }
+
+    fn with_intent_dir(mut self, intent_dir: impl Into<PathBuf>) -> Self {
+        self.intent_dir = intent_dir.into();
+        self
     }
 
     fn reference(&self, reference: impl Into<String>) -> ProviderNativeArtifactRef {
@@ -694,6 +702,39 @@ impl CommandBackedImageAdapter {
         let output = self.runner.run(&self.program, &args)?;
         output.ensure_success(&self.program, &args)?;
         Ok(output)
+    }
+
+    fn create_intent_path(&self, reference: &ProviderNativeArtifactRef) -> PathBuf {
+        self.intent_dir.join(format!(
+            "{}.ah-create-intent.json",
+            percent_encode_path_component(&reference.reference)
+        ))
+    }
+
+    fn write_create_intent(
+        &self,
+        request: &ImageCreateRequest,
+        staging_reference: &str,
+    ) -> Result<()> {
+        fs::create_dir_all(&self.intent_dir)
+            .with_context(|| format!("create intent dir {}", self.intent_dir.display()))?;
+        let payload = serde_json::to_vec_pretty(&LocalImageCreateIntent {
+            source: request.source.clone(),
+            target: request.target.clone(),
+            retention_class: request.retention_class,
+            recorded_at: Utc::now(),
+            staging_reference: Some(staging_reference.to_string()),
+        })?;
+        fs::write(self.create_intent_path(&request.target), payload).with_context(|| {
+            format!(
+                "write command-backed image create intent for {}:{}",
+                request.target.provider, request.target.reference
+            )
+        })
+    }
+
+    fn remove_create_intent(&self, reference: &ProviderNativeArtifactRef) {
+        let _ = fs::remove_file(self.create_intent_path(reference));
     }
 }
 
@@ -760,6 +801,7 @@ impl StartingPointImageAdapter for CommandBackedImageAdapter {
             std::process::id(),
             now_nanos()
         );
+        self.write_create_intent(&request, &staging_name)?;
         self.run_template(
             &self.commands.tag_or_clone,
             &[
@@ -781,6 +823,7 @@ impl StartingPointImageAdapter for CommandBackedImageAdapter {
         {
             self.set_retention(&request.pending.target_ref, request.pending.retention_class)
                 .await?;
+            self.remove_create_intent(&request.pending.target_ref);
             return self
                 .resolve(&request.pending.target_ref)
                 .await?
@@ -799,20 +842,22 @@ impl StartingPointImageAdapter for CommandBackedImageAdapter {
         }
         self.set_retention(&request.pending.target_ref, request.pending.retention_class)
             .await?;
+        self.remove_create_intent(&request.pending.target_ref);
         self.resolve(&request.pending.target_ref)
             .await?
             .ok_or_else(|| anyhow!("finalized image is not resolvable"))
     }
 
     async fn delete(&self, reference: &ProviderNativeArtifactRef) -> Result<ImageDeleteOutcome> {
-        let args: Vec<String> = self
-            .commands
-            .delete
-            .iter()
-            .map(|part| part.replace("{image}", &reference.reference))
-            .collect();
-        let output = self.runner.run(&self.program, &args)?;
+        if self.resolve(reference).await?.is_none() {
+            self.retention.remove(reference);
+            self.remove_create_intent(reference);
+            return Ok(ImageDeleteOutcome { deleted: false });
+        }
+        let output =
+            self.run_template(&self.commands.delete, &[("image", &reference.reference)])?;
         self.retention.remove(reference);
+        self.remove_create_intent(reference);
         Ok(ImageDeleteOutcome {
             deleted: output.status_code == 0,
         })
@@ -840,9 +885,59 @@ impl StartingPointImageAdapter for CommandBackedImageAdapter {
 
     async fn reconcile(
         &self,
-        _options: ImageAdapterReconcileOptions,
+        options: ImageAdapterReconcileOptions,
     ) -> Result<ImageAdapterReconcileReport> {
-        Ok(ImageAdapterReconcileReport::default())
+        let mut report = ImageAdapterReconcileReport::default();
+        if !self.intent_dir.is_dir() {
+            return Ok(report);
+        }
+
+        let active_targets: BTreeSet<String> = options
+            .active_refs
+            .iter()
+            .filter(|reference| reference.provider == self.provider)
+            .map(|reference| reference.reference.clone())
+            .collect();
+
+        for entry in fs::read_dir(&self.intent_dir)
+            .with_context(|| format!("read intent dir {}", self.intent_dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file()
+                || path.extension().and_then(OsStr::to_str) != Some("json")
+                || !is_stale(&path, options.stale_after)?
+            {
+                continue;
+            }
+            let intent = fs::read(&path).ok().and_then(|payload| {
+                serde_json::from_slice::<LocalImageCreateIntent>(&payload).ok()
+            });
+            if intent
+                .as_ref()
+                .is_some_and(|intent| active_targets.contains(&intent.target.reference))
+            {
+                continue;
+            }
+
+            if let Some(staging_reference) = intent.as_ref().and_then(|intent| {
+                intent.staging_reference.as_deref().filter(|reference| !reference.is_empty())
+            }) {
+                self.delete(&self.reference(staging_reference)).await.with_context(|| {
+                    format!(
+                        "remove stale staging image {} for create intent {}",
+                        staging_reference,
+                        path.display()
+                    )
+                })?;
+            }
+
+            fs::remove_file(&path)
+                .with_context(|| format!("remove stale create intent {}", path.display()))?;
+            report.stale_create_intents_removed.push(path);
+        }
+
+        Ok(report)
     }
 }
 
@@ -878,6 +973,16 @@ impl OciImageAdapter {
                 },
             ),
         }
+    }
+
+    pub fn new_with_intent_dir(
+        runtime: impl Into<String>,
+        runner: Arc<dyn ImageCommandRunner>,
+        intent_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let mut adapter = Self::new(runtime, runner);
+        adapter.inner = adapter.inner.with_intent_dir(intent_dir);
+        adapter
     }
 }
 
@@ -951,6 +1056,15 @@ impl TartImageAdapter {
                 },
             ),
         }
+    }
+
+    pub fn new_with_intent_dir(
+        runner: Arc<dyn ImageCommandRunner>,
+        intent_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let mut adapter = Self::new(runner);
+        adapter.inner = adapter.inner.with_intent_dir(intent_dir);
+        adapter
     }
 }
 
@@ -1063,6 +1177,15 @@ impl LimaImageAdapter {
             ),
         }
     }
+
+    pub fn new_with_intent_dir(
+        runner: Arc<dyn ImageCommandRunner>,
+        intent_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let mut adapter = Self::new(runner);
+        adapter.inner = adapter.inner.with_intent_dir(intent_dir);
+        adapter
+    }
 }
 
 #[async_trait]
@@ -1145,6 +1268,45 @@ fn parse_size_pair(raw: &str) -> Option<ImageArtifactSize> {
     }
 }
 
+fn default_command_intent_dir() -> PathBuf {
+    if let Some(dir) =
+        std::env::var_os("AH_LOCAL_IMAGE_INTENT_DIR").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(ah_home) = std::env::var_os("AH_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(ah_home).join("image-create-intents");
+    }
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(state_home).join("agent-harbor").join("image-create-intents");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("agent-harbor")
+            .join("image-create-intents");
+    }
+    std::env::temp_dir().join("agent-harbor").join("image-create-intents")
+}
+
+fn percent_encode_path_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    if encoded.is_empty() {
+        "%00".to_string()
+    } else {
+        encoded
+    }
+}
+
 fn image_alias_file_name(alias: &str) -> Result<String> {
     if alias.is_empty() || alias == "." || alias == ".." {
         bail!("QCOW2 image alias must not be empty or relative-directory syntax");
@@ -1187,6 +1349,88 @@ fn is_stale(path: &Path, stale_after: Duration) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct RecordingImageCommandRunner {
+        images: Mutex<BTreeSet<String>>,
+        commands: Mutex<Vec<Vec<String>>>,
+        intent_dir: Mutex<Option<PathBuf>>,
+    }
+
+    impl RecordingImageCommandRunner {
+        fn seed_image(&self, image: &str) {
+            self.images.lock().expect("images mutex poisoned").insert(image.to_string());
+        }
+
+        fn set_intent_dir(&self, dir: PathBuf) {
+            *self.intent_dir.lock().expect("intent dir mutex poisoned") = Some(dir);
+        }
+
+        fn commands(&self) -> Vec<Vec<String>> {
+            self.commands.lock().expect("commands mutex poisoned").clone()
+        }
+
+        fn has_image(&self, image: &str) -> bool {
+            self.images.lock().expect("images mutex poisoned").contains(image)
+        }
+
+        fn intent_exists(&self) -> bool {
+            let Some(dir) = self.intent_dir.lock().expect("intent dir mutex poisoned").clone()
+            else {
+                return false;
+            };
+            fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|entry| entry.path().extension().and_then(OsStr::to_str) == Some("json"))
+        }
+    }
+
+    impl ImageCommandRunner for RecordingImageCommandRunner {
+        fn run(&self, _program: &str, args: &[String]) -> Result<ImageCommandOutput> {
+            self.commands.lock().expect("commands mutex poisoned").push(args.to_vec());
+            match args {
+                [cmd, source, target] if cmd == "tag" => {
+                    assert!(
+                        self.intent_exists(),
+                        "create intent must be durable before native tag/clone mutation"
+                    );
+                    let mut images = self.images.lock().expect("images mutex poisoned");
+                    if !images.contains(source) {
+                        return Ok(ImageCommandOutput {
+                            status_code: 1,
+                            stdout: String::new(),
+                            stderr: format!("missing source {source}"),
+                        });
+                    }
+                    images.insert(target.clone());
+                    Ok(ImageCommandOutput::success(""))
+                }
+                [cmd, subcmd, image] if cmd == "image" && subcmd == "inspect" => {
+                    if self.images.lock().expect("images mutex poisoned").contains(image) {
+                        Ok(ImageCommandOutput::success("{}"))
+                    } else {
+                        Ok(ImageCommandOutput {
+                            status_code: 1,
+                            stdout: String::new(),
+                            stderr: format!("missing image {image}"),
+                        })
+                    }
+                }
+                [cmd, image] if cmd == "rmi" => {
+                    let removed = self.images.lock().expect("images mutex poisoned").remove(image);
+                    Ok(ImageCommandOutput {
+                        status_code: if removed { 0 } else { 1 },
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                }
+                _ => Ok(ImageCommandOutput::success("")),
+            }
+        }
+    }
 
     #[derive(Default)]
     struct MockLocalImageAdapter {
@@ -1434,6 +1678,117 @@ mod tests {
         assert!(
             adapter.resolve(&active_ref).await.expect("resolve active image").is_some(),
             "cleanup must not delete active image refs"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_backed_adapter_persists_create_intent_before_native_mutation() {
+        let temp = tempfile::tempdir().expect("temp intent dir");
+        let runner = Arc::new(RecordingImageCommandRunner::default());
+        runner.seed_image("base:latest");
+        runner.set_intent_dir(temp.path().to_path_buf());
+        let adapter = OciImageAdapter::new_with_intent_dir("docker", runner.clone(), temp.path());
+        let target = provider_ref("oci", "repo/app:startingpoint");
+
+        let pending = adapter
+            .create(ImageCreateRequest {
+                source: provider_ref("oci", "base:latest"),
+                target: target.clone(),
+                retention_class: StartingPointRetentionClass::Cache,
+            })
+            .await
+            .expect("create command-backed image");
+        let intent_path = adapter.inner.create_intent_path(&target);
+        assert!(
+            intent_path.exists(),
+            "command-backed adapter must persist a create intent before finalization"
+        );
+
+        adapter
+            .finalize(ImageFinalizeRequest { pending })
+            .await
+            .expect("finalize command-backed image");
+
+        assert!(
+            !intent_path.exists(),
+            "finalization should remove completed create intent"
+        );
+        assert!(
+            runner.commands().iter().any(|command| {
+                command.first().is_some_and(|part| part == "tag")
+                    && command.get(2).is_some_and(|part| part == "repo/app:startingpoint")
+            }),
+            "native tag command should publish the requested target image"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_backed_adapter_reconciles_stale_create_intent_staging_reference() {
+        let temp = tempfile::tempdir().expect("temp intent dir");
+        let runner = Arc::new(RecordingImageCommandRunner::default());
+        runner.seed_image("repo/app:stale-staging");
+        runner.seed_image("repo/app:active-staging");
+        runner.set_intent_dir(temp.path().to_path_buf());
+        let adapter = OciImageAdapter::new_with_intent_dir("docker", runner.clone(), temp.path());
+        let stale_target = provider_ref("oci", "repo/app:stale-target");
+        let active_target = provider_ref("oci", "repo/app:active-target");
+
+        adapter
+            .inner
+            .write_create_intent(
+                &ImageCreateRequest {
+                    source: provider_ref("oci", "repo/app:base"),
+                    target: stale_target.clone(),
+                    retention_class: StartingPointRetentionClass::Cache,
+                },
+                "repo/app:stale-staging",
+            )
+            .expect("write stale create intent");
+        adapter
+            .inner
+            .write_create_intent(
+                &ImageCreateRequest {
+                    source: provider_ref("oci", "repo/app:base"),
+                    target: active_target.clone(),
+                    retention_class: StartingPointRetentionClass::Cache,
+                },
+                "repo/app:active-staging",
+            )
+            .expect("write active create intent");
+        let stale_intent_path = adapter.inner.create_intent_path(&stale_target);
+        let active_intent_path = adapter.inner.create_intent_path(&active_target);
+
+        let report = adapter
+            .reconcile(ImageAdapterReconcileOptions {
+                active_refs: vec![active_target],
+                stale_after: Duration::ZERO,
+            })
+            .await
+            .expect("reconcile command-backed stale create intents");
+
+        assert!(
+            !runner.has_image("repo/app:stale-staging"),
+            "stale staging provider image must be deleted before intent removal"
+        );
+        assert!(
+            !stale_intent_path.exists(),
+            "stale create intent should be removed after staging cleanup"
+        );
+        assert!(
+            runner.has_image("repo/app:active-staging"),
+            "active create intent staging image must be preserved"
+        );
+        assert!(
+            active_intent_path.exists(),
+            "active create intent must be preserved"
+        );
+        assert_eq!(report.stale_create_intents_removed, vec![stale_intent_path]);
+        assert!(
+            runner.commands().iter().any(|command| {
+                command.first().is_some_and(|part| part == "rmi")
+                    && command.get(1).is_some_and(|part| part == "repo/app:stale-staging")
+            }),
+            "reconcile should call provider-native delete for stale staging image"
         );
     }
 

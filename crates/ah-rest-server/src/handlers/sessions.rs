@@ -2254,6 +2254,7 @@ pub async fn create_session(
         agentfs_branch_id: None,
         base_snapshot_id: None,
         head_snapshot_id: None,
+        starting_point_artifact_identity: None,
     };
 
     session_store.insert(&session_record).await.map_err(|e| {

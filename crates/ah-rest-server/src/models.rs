@@ -1038,6 +1038,13 @@ impl DatabaseSessionStore {
                 .head_snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.id.clone()),
+            starting_point_artifact_identity: session
+                .session
+                .base_snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.kind == "starting-point-image")
+                .map(|snapshot| snapshot.content_id.clone())
+                .filter(|content_id| !content_id.is_empty()),
         }
     }
 
@@ -1090,10 +1097,20 @@ impl DatabaseSessionStore {
             }),
             _ => None,
         };
-        let base_snapshot = record.base_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
-            kind: "snapshot".to_string(),
-            id: snapshot_id.clone(),
-            content_id: String::new(),
+        let base_snapshot = record.base_snapshot_id.as_ref().map(|snapshot_id| {
+            if let Some(artifact_identity) = record.starting_point_artifact_identity.as_ref() {
+                SnapshotReference {
+                    kind: "starting-point-image".to_string(),
+                    id: snapshot_id.clone(),
+                    content_id: artifact_identity.clone(),
+                }
+            } else {
+                SnapshotReference {
+                    kind: "snapshot".to_string(),
+                    id: snapshot_id.clone(),
+                    content_id: String::new(),
+                }
+            }
         });
         let head_snapshot = record.head_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
             kind: "snapshot".to_string(),
@@ -1434,6 +1451,7 @@ impl SessionStore for DatabaseSessionStore {
                         agentfs_branch_id: None,
                         base_snapshot_id: request.from_snapshot.clone(),
                         head_snapshot_id: None,
+                        starting_point_artifact_identity: None,
                     };
                     session_store.insert(&session_record).await?;
 
@@ -1661,6 +1679,10 @@ impl SessionStore for DatabaseSessionStore {
                 }
                 if record.head_snapshot_id.is_none() {
                     record.head_snapshot_id = existing.head_snapshot_id;
+                }
+                if record.starting_point_artifact_identity.is_none() {
+                    record.starting_point_artifact_identity =
+                        existing.starting_point_artifact_identity;
                 }
             }
             session_store.update(&record).await?;

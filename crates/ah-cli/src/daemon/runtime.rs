@@ -427,6 +427,49 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     .context("marking stale persisted running sessions stopped")?;
                 (failed_vm_sessions, stopped_sessions)
             };
+            {
+                let tenant = ah_local_db::TenantContext::default();
+                let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+                match crate::gc::LocalImageGcBackend::with_default_local_adapters() {
+                    Ok(backend) => {
+                        match crate::gc::reconcile_image_artifacts(
+                            &starting_point_store,
+                            &backend,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                if outcome.stale_locks_removed > 0
+                                    || outcome.partial_finalizations_removed > 0
+                                    || outcome.stale_create_intents_removed > 0
+                                {
+                                    info!(
+                                        stale_locks_removed = outcome.stale_locks_removed,
+                                        partial_finalizations_removed =
+                                            outcome.partial_finalizations_removed,
+                                        stale_create_intents_removed =
+                                            outcome.stale_create_intents_removed,
+                                        "reconciled local image artifacts before publishing daemon REST endpoint"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "local image artifact startup reconciliation failed; continuing with fail-closed GC"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "local image artifact startup reconciliation failed; continuing with fail-closed GC"
+                        );
+                    }
+                }
+            }
             db.close().await;
             if failed_vm_sessions > 0 {
                 info!(

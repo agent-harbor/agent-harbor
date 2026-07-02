@@ -23,13 +23,13 @@
 //! 9. `test_gc_removes_corrupted_starting_points` — removes entries with corrupt metadata
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_cli::gc::{
     DefaultInUseChecker, DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, ImageGcBackend,
-    ImageGcDeleteOutcome, ImageGcReconcileOutcome, InUseChecker, SnapshotVerifier, run_gc,
-    run_gc_with_image_backend,
+    ImageGcDeleteOutcome, ImageGcReconcileOutcome, InUseChecker, LocalImageGcBackend,
+    SessionStoreInUseChecker, SnapshotVerifier, run_gc, run_gc_with_image_backend,
 };
 use ah_cli::starting_points::{
     ImageArtifactSizeSummary, format_status_json_with_image_sizes,
@@ -42,8 +42,13 @@ use ah_domain_types::starting_point::{
     StartingPointRetentionClass, StorageStats,
 };
 use ah_local_db::{
-    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
-    StartingPointStore, TenantContext,
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, SessionStore,
+    StartingPointRecord, StartingPointStore, TenantContext, test_insert_minimal_session_row,
+};
+use ah_starting_point::{
+    ImageAdapterReconcileOptions, ImageAdapterReconcileReport, ImageArtifactSize,
+    ImageCreateRequest, ImageDeleteOutcome as LocalImageDeleteOutcome, ImageFinalizeRequest,
+    LocalImageArtifact, PendingLocalImage, StartingPointImageAdapter,
 };
 
 // ---------------------------------------------------------------------------
@@ -78,35 +83,37 @@ fn fixture_params(
     }
 }
 
-fn image_fixture_params(
-    id: &str,
-    repo_url: &str,
-    commit: &str,
-    provider: &str,
-    reference: &str,
+struct ImageFixtureParams<'a> {
+    id: &'a str,
+    repo_url: &'a str,
+    commit: &'a str,
+    provider: &'a str,
+    reference: &'a str,
     kind: StartingPointArtifactKind,
     actual_size_bytes: Option<u64>,
     logical_size_bytes: Option<u64>,
     cloud_cost_micros: Option<u64>,
-) -> CreateStartingPointParams {
+}
+
+fn image_fixture_params(params: ImageFixtureParams<'_>) -> CreateStartingPointParams {
     let provider_native_artifact_ref = ProviderNativeArtifactRef {
-        provider: provider.to_string(),
-        reference: reference.to_string(),
+        provider: params.provider.to_string(),
+        reference: params.reference.to_string(),
         metadata: BTreeMap::from([("layer".to_string(), "4".to_string())]),
     };
     let artifact = StartingPointArtifact::new(StartingPointArtifactInit {
-        kind,
+        kind: params.kind,
         parent_layer: None,
-        recipe_cache_key: Some(format!("recipe-{id}")),
-        resolved_source_commit: commit.to_string(),
+        recipe_cache_key: Some(format!("recipe-{}", params.id)),
+        resolved_source_commit: params.commit.to_string(),
         source_ref: Some("refs/heads/main".to_string()),
         execution_environment: StartingPointExecutionEnvironment {
-            kind: if kind == StartingPointArtifactKind::CloudVmImage {
+            kind: if params.kind == StartingPointArtifactKind::CloudVmImage {
                 StartingPointExecutionEnvironmentKind::CloudVm
             } else {
                 StartingPointExecutionEnvironmentKind::LocalVm
             },
-            name: provider.to_string(),
+            name: params.provider.to_string(),
         },
         architecture: StartingPointArchitecture {
             os: "linux".to_string(),
@@ -114,10 +121,10 @@ fn image_fixture_params(
             variant: None,
         },
         provider_native_artifact_ref,
-        size_bytes: actual_size_bytes.or(logical_size_bytes).unwrap_or(0),
-        actual_size_bytes,
-        logical_size_bytes,
-        cloud_storage_cost: cloud_cost_micros.map(|value| StartingPointCloudStorageCost {
+        size_bytes: params.actual_size_bytes.or(params.logical_size_bytes).unwrap_or(0),
+        actual_size_bytes: params.actual_size_bytes,
+        logical_size_bytes: params.logical_size_bytes,
+        cloud_storage_cost: params.cloud_cost_micros.map(|value| StartingPointCloudStorageCost {
             currency: Some("USD".to_string()),
             estimated_monthly_storage_cost_micros: Some(value),
             storage_gib_month: Some(42),
@@ -131,17 +138,17 @@ fn image_fixture_params(
     });
 
     CreateStartingPointParams {
-        id: Some(id.to_string()),
+        id: Some(params.id.to_string()),
         kind: "clean-build".to_string(),
-        repo_url: repo_url.to_string(),
-        base_commit: commit.to_string(),
+        repo_url: params.repo_url.to_string(),
+        base_commit: params.commit.to_string(),
         working_copy_patch: None,
         storage_json: serde_json::json!({
             "type": "image-artifact",
             "layer": 4,
             "artifact_identity": artifact.id.as_str(),
-            "provider": provider,
-            "reference": reference,
+            "provider": params.provider,
+            "reference": params.reference,
         })
         .to_string(),
         disk_usage_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
@@ -212,6 +219,113 @@ impl InUseChecker for MockInUseChecker {
 
 struct MockArtifactInUseChecker {
     in_use_artifact_ids: HashSet<String>,
+}
+
+#[derive(Default)]
+struct MockLocalImageAdapter {
+    images: Mutex<HashMap<String, LocalImageArtifact>>,
+    deleted_refs: Mutex<Vec<String>>,
+}
+
+impl MockLocalImageAdapter {
+    fn seed_from_record(&self, record: &StartingPointRecord) -> StartingPointArtifact {
+        let artifact: StartingPointArtifact =
+            serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+        self.images.lock().expect("images mutex poisoned").insert(
+            artifact.provider_native_artifact_ref.reference.clone(),
+            LocalImageArtifact {
+                kind: artifact.kind,
+                provider_native_ref: artifact.provider_native_artifact_ref.clone(),
+                size: ImageArtifactSize {
+                    actual_bytes: artifact.actual_size_bytes,
+                    logical_bytes: artifact.logical_size_bytes,
+                },
+                created_at: None,
+                retention_class: artifact.retention_class,
+            },
+        );
+        artifact
+    }
+
+    fn deleted_refs(&self) -> Vec<String> {
+        self.deleted_refs.lock().expect("deleted refs mutex poisoned").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl StartingPointImageAdapter for MockLocalImageAdapter {
+    fn provider(&self) -> &str {
+        "mock-local-vm"
+    }
+
+    fn artifact_kind(&self) -> StartingPointArtifactKind {
+        StartingPointArtifactKind::LocalVmImage
+    }
+
+    async fn list(&self) -> anyhow::Result<Vec<LocalImageArtifact>> {
+        Ok(self.images.lock().expect("images mutex poisoned").values().cloned().collect())
+    }
+
+    async fn resolve(
+        &self,
+        reference: &ProviderNativeArtifactRef,
+    ) -> anyhow::Result<Option<LocalImageArtifact>> {
+        Ok(self
+            .images
+            .lock()
+            .expect("images mutex poisoned")
+            .get(&reference.reference)
+            .cloned())
+    }
+
+    async fn create(&self, _request: ImageCreateRequest) -> anyhow::Result<PendingLocalImage> {
+        anyhow::bail!("mock local image adapter does not implement create")
+    }
+
+    async fn finalize(&self, _request: ImageFinalizeRequest) -> anyhow::Result<LocalImageArtifact> {
+        anyhow::bail!("mock local image adapter does not implement finalize")
+    }
+
+    async fn delete(
+        &self,
+        reference: &ProviderNativeArtifactRef,
+    ) -> anyhow::Result<LocalImageDeleteOutcome> {
+        let deleted = self
+            .images
+            .lock()
+            .expect("images mutex poisoned")
+            .remove(&reference.reference)
+            .is_some();
+        if deleted {
+            self.deleted_refs
+                .lock()
+                .expect("deleted refs mutex poisoned")
+                .push(reference.reference.clone());
+        }
+        Ok(LocalImageDeleteOutcome { deleted })
+    }
+
+    async fn size(
+        &self,
+        reference: &ProviderNativeArtifactRef,
+    ) -> anyhow::Result<Option<ImageArtifactSize>> {
+        Ok(self.resolve(reference).await?.map(|artifact| artifact.size))
+    }
+
+    async fn set_retention(
+        &self,
+        _reference: &ProviderNativeArtifactRef,
+        _retention_class: StartingPointRetentionClass,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn reconcile(
+        &self,
+        _options: ImageAdapterReconcileOptions,
+    ) -> anyhow::Result<ImageAdapterReconcileReport> {
+        Ok(ImageAdapterReconcileReport::default())
+    }
 }
 
 #[async_trait::async_trait]
@@ -1053,17 +1167,17 @@ async fn test_image_gc_does_not_delete_active_session_artifact() {
     let repo = "https://github.com/test/image-active.git";
 
     store
-        .insert(&image_fixture_params(
-            "sp-image-active",
-            repo,
-            "commit-active",
-            "mock-local-vm",
-            "local-image-active",
-            StartingPointArtifactKind::LocalVmImage,
-            Some(4096),
-            Some(8192),
-            None,
-        ))
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-image-active",
+            repo_url: repo,
+            commit: "commit-active",
+            provider: "mock-local-vm",
+            reference: "local-image-active",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
         .await
         .unwrap();
     backdate_created_at(&store, "sp-image-active", 90).await;
@@ -1114,6 +1228,143 @@ async fn test_image_gc_does_not_delete_active_session_artifact() {
 }
 
 #[tokio::test]
+async fn test_image_gc_session_store_checker_protects_active_and_resumable_artifacts() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let session_store = SessionStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/session-store-image-active.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-image-session-store-running",
+            repo_url: repo,
+            commit: "commit-session-store-running",
+            provider: "mock-local-vm",
+            reference: "local-image-session-store-running",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-image-session-store-paused",
+            repo_url: repo,
+            commit: "commit-session-store-paused",
+            provider: "mock-local-vm",
+            reference: "local-image-session-store-paused",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-image-session-store-running", 90).await;
+    backdate_created_at(&store, "sp-image-session-store-paused", 90).await;
+    let running_record = store.get("sp-image-session-store-running").await.unwrap().unwrap();
+    let paused_record = store.get("sp-image-session-store-paused").await.unwrap().unwrap();
+    let running_artifact: StartingPointArtifact =
+        serde_json::from_str(running_record.artifact_json.as_deref().unwrap()).unwrap();
+    let paused_artifact: StartingPointArtifact =
+        serde_json::from_str(paused_record.artifact_json.as_deref().unwrap()).unwrap();
+
+    test_insert_minimal_session_row(
+        db.pool(),
+        "session-store-running-image",
+        tenant.tenant_id().as_str(),
+    )
+    .await
+    .unwrap();
+    let mut running_session =
+        session_store.get("session-store-running-image").await.unwrap().unwrap();
+    running_session.status = "running".to_string();
+    running_session.base_snapshot_id = Some(running_record.id.clone());
+    running_session.starting_point_artifact_identity =
+        Some(running_artifact.id.as_str().to_string());
+    session_store.update(&running_session).await.unwrap();
+
+    test_insert_minimal_session_row(
+        db.pool(),
+        "session-store-paused-image",
+        tenant.tenant_id().as_str(),
+    )
+    .await
+    .unwrap();
+    let mut session = session_store.get("session-store-paused-image").await.unwrap().unwrap();
+    session.status = "paused".to_string();
+    session.base_snapshot_id = Some(paused_record.id.clone());
+    session.starting_point_artifact_identity = Some(paused_artifact.id.as_str().to_string());
+    session_store.update(&session).await.unwrap();
+
+    let backend = MockImageGcBackend::default();
+    backend.seed_from_record(&running_record);
+    backend.seed_from_record(&paused_record);
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+    let checker = SessionStoreInUseChecker::new(&db, &tenant);
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &checker,
+        &backend,
+    )
+    .await
+    .unwrap();
+    let log_path = write_m65_log(
+        "test_image_gc_session_store_checker_protects_active_and_resumable_artifacts",
+        format!(
+            "result={result:#?}\nrunning_artifact_id={}\npaused_artifact_id={}\ndeleted={:?}\n",
+            running_artifact.id,
+            paused_artifact.id,
+            backend.deleted_refs()
+        ),
+    );
+
+    assert!(
+        store.get("sp-image-session-store-running").await.unwrap().is_some(),
+        "DB-backed checker must keep the running starting point record; log={}",
+        log_path.display()
+    );
+    assert!(
+        store.get("sp-image-session-store-paused").await.unwrap().is_some(),
+        "DB-backed checker must keep the paused starting point record; log={}",
+        log_path.display()
+    );
+    assert!(
+        backend.has_image("local-image-session-store-running"),
+        "DB-backed checker must keep the running provider image; log={}",
+        log_path.display()
+    );
+    assert!(
+        backend.has_image("local-image-session-store-paused"),
+        "DB-backed checker must keep the paused provider image; log={}",
+        log_path.display()
+    );
+    assert!(
+        result.skipped_in_use.contains(&"sp-image-session-store-running".to_string()),
+        "running session should be reported as skipped; log={}",
+        log_path.display()
+    );
+    assert!(
+        result.skipped_in_use.contains(&"sp-image-session-store-paused".to_string()),
+        "resumable session should be reported as skipped; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
 async fn test_image_gc_reclaims_stale_cloud_images() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1121,17 +1372,17 @@ async fn test_image_gc_reclaims_stale_cloud_images() {
     let repo = "https://github.com/test/cloud-image.git";
 
     store
-        .insert(&image_fixture_params(
-            "sp-cloud-stale",
-            repo,
-            "commit-cloud",
-            "aws-ec2",
-            "ami-stale-m65",
-            StartingPointArtifactKind::CloudVmImage,
-            Some(5 * 1024),
-            Some(10 * 1024),
-            Some(2_500_000),
-        ))
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-cloud-stale",
+            repo_url: repo,
+            commit: "commit-cloud",
+            provider: "aws-ec2",
+            reference: "ami-stale-m65",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(5 * 1024),
+            logical_size_bytes: Some(10 * 1024),
+            cloud_cost_micros: Some(2_500_000),
+        }))
         .await
         .unwrap();
     backdate_created_at(&store, "sp-cloud-stale", 120).await;
@@ -1193,6 +1444,78 @@ async fn test_image_gc_reclaims_stale_cloud_images() {
 }
 
 #[tokio::test]
+async fn test_local_image_gc_backend_deletes_provider_image_before_db_row() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/local-image-backend.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-local-image-backend-stale",
+            repo_url: repo,
+            commit: "commit-local-backend",
+            provider: "mock-local-vm",
+            reference: "local-image-backend-stale",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-local-image-backend-stale", 90).await;
+    let record = store.get("sp-local-image-backend-stale").await.unwrap().unwrap();
+    let adapter = Arc::new(MockLocalImageAdapter::default());
+    adapter.seed_from_record(&record);
+    let backend = LocalImageGcBackend::new(vec![adapter.clone()]);
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .unwrap();
+    let record_after = store.get("sp-local-image-backend-stale").await.unwrap();
+    let deleted_refs = adapter.deleted_refs();
+    let log_path = write_m65_log(
+        "test_local_image_gc_backend_deletes_provider_image_before_db_row",
+        format!(
+            "result={result:#?}\ndeleted_refs={deleted_refs:#?}\nrecord_after={record_after:#?}\n"
+        ),
+    );
+
+    assert_eq!(
+        deleted_refs,
+        vec!["local-image-backend-stale".to_string()],
+        "provider-native delete must run for local image artifacts; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_none(),
+        "DB row should be removed only after provider delete succeeds; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.deleted_image_artifacts.len(),
+        1,
+        "GC result should report local provider image deletion; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
 async fn test_image_gc_default_backend_fails_closed_without_deleting_record() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1200,17 +1523,17 @@ async fn test_image_gc_default_backend_fails_closed_without_deleting_record() {
     let repo = "https://github.com/test/default-backend-image.git";
 
     store
-        .insert(&image_fixture_params(
-            "sp-image-no-backend",
-            repo,
-            "commit-no-backend",
-            "aws-ec2",
-            "ami-no-backend-m65",
-            StartingPointArtifactKind::CloudVmImage,
-            Some(4096),
-            Some(8192),
-            None,
-        ))
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-image-no-backend",
+            repo_url: repo,
+            commit: "commit-no-backend",
+            provider: "aws-ec2",
+            reference: "ami-no-backend-m65",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
         .await
         .unwrap();
     backdate_created_at(&store, "sp-image-no-backend", 120).await;
@@ -1324,17 +1647,17 @@ async fn test_image_gc_reconcile_receives_all_owned_image_refs() {
     let repo = "https://github.com/test/reconcile-owned-image.git";
 
     store
-        .insert(&image_fixture_params(
-            "sp-image-owned-not-in-use",
-            repo,
-            "commit-owned-image",
-            "mock-local-vm",
-            "local-owned-not-in-use",
-            StartingPointArtifactKind::LocalVmImage,
-            Some(4096),
-            Some(8192),
-            None,
-        ))
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-image-owned-not-in-use",
+            repo_url: repo,
+            commit: "commit-owned-image",
+            provider: "mock-local-vm",
+            reference: "local-owned-not-in-use",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
         .await
         .unwrap();
 
@@ -1386,31 +1709,31 @@ async fn test_image_status_reports_actual_and_logical_sizes() {
     let repo = "https://github.com/test/status-image.git";
 
     store
-        .insert(&image_fixture_params(
-            "sp-status-local",
-            repo,
-            "commit-local",
-            "mock-local-vm",
-            "local-status",
-            StartingPointArtifactKind::LocalVmImage,
-            Some(1_000),
-            Some(10_000),
-            None,
-        ))
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-status-local",
+            repo_url: repo,
+            commit: "commit-local",
+            provider: "mock-local-vm",
+            reference: "local-status",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(1_000),
+            logical_size_bytes: Some(10_000),
+            cloud_cost_micros: None,
+        }))
         .await
         .unwrap();
     store
-        .insert(&image_fixture_params(
-            "sp-status-cloud",
-            repo,
-            "commit-cloud",
-            "aws-ec2",
-            "ami-status",
-            StartingPointArtifactKind::CloudVmImage,
-            Some(2_000),
-            Some(20_000),
-            Some(3_000_000),
-        ))
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-status-cloud",
+            repo_url: repo,
+            commit: "commit-cloud",
+            provider: "aws-ec2",
+            reference: "ami-status",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(2_000),
+            logical_size_bytes: Some(20_000),
+            cloud_cost_micros: Some(3_000_000),
+        }))
         .await
         .unwrap();
 

@@ -1520,6 +1520,7 @@ impl TaskCreateArgs {
                 agentfs_branch_id: None,
                 base_snapshot_id: None,
                 head_snapshot_id: None,
+                starting_point_artifact_identity: None,
             };
 
             let tenant_ctx = ah_local_db::TenantContext::default();

@@ -497,6 +497,7 @@ mod integration_tests {
             agentfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
+            starting_point_artifact_identity: None,
         };
         session_store.insert(&session).await.unwrap();
 

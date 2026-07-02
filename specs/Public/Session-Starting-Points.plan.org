@@ -3752,32 +3752,38 @@
      - [ ] Persist image creation intent before local or cloud image mutations
        - Partial: cloud adapter already records durable intent before remote
          create; QCOW2 local adapter now writes a create-intent sidecar before
-         copy/finalize mutation. Command-backed local adapters still need a
-         durable intent store.
+         copy/finalize mutation; command-backed local adapters now persist a
+         local create-intent file before tag/clone mutations. Production cloud
+         intent DB registration remains outstanding.
      - [ ] Reconcile in-flight image builds after daemon/server restart
        - Partial: GC now has a provider-neutral image reconciler hook and the
-         cloud adapter retains unfinished-intent reconciliation. The default
-         production backend is fail-closed for real image deletion until local
-         and cloud adapters are wired into server startup.
-     - [ ] Delete stale local images according to retention policy
-       - Partial: GC deletes image-backed records through an injected image
-         backend before dropping DB ownership rows, honors protected retention,
-         and fails closed without a provider-native backend. Production local
-         adapters are not yet registered with the GC backend.
+         cloud adapter retains unfinished-intent reconciliation. Daemon startup
+         now runs local image reconciliation against the production starting
+         point store. Local command-backed reconciliation removes stale
+         staging images recorded in create intents before removing stale intent
+         files. Production cloud restart reconciliation remains outstanding.
+     - [X] Delete stale local images according to retention policy
+       - GC deletes image-backed records through provider-native local image
+         adapters before dropping DB ownership rows, honors protected retention,
+         and fails closed when no matching provider-native backend is
+         registered.
      - [ ] Delete stale cloud images and replicas according to retention policy
        - Partial: same provider-neutral delete path reports reclaimed
          cost/size and is tested with a mock cloud image backend. Provider
-         native cloud adapters still need production GC registration.
-     - [ ] Never delete images currently referenced by active or resumable sessions
-       - Partial: GC now checks both starting-point IDs and artifact identities
-         through `InUseChecker`, with regression coverage. The default
-         production checker still needs to query the real active/resumable
-         session store.
+         native cloud adapters still need concrete production
+         `CloudImageOperations` registration and replica cleanup.
+     - [X] Never delete images currently referenced by active or resumable sessions
+       - GC now checks both starting-point IDs and persisted image artifact
+         identities through the production session store. SQLite-backed tests
+         cover both running and paused/resumable sessions. Query failures fail
+         closed and treat the artifact as in use.
      - [X] Report logical size, actual disk size, and cloud storage cost where available
      - [X] Add `ah starting-points status` and REST fields for image-backed artifact sizes
      - [X] Add cleanup for stale lock files and partial image finalization artifacts
        - Implemented for QCOW2 lock files, interrupted temp finalizations, and
-         stale local create-intent sidecars.
+         stale local create-intent sidecars. Command-backed local adapters also
+         delete persisted stale staging references before removing stale
+         create-intent JSON.
 
 *** Verification
      - test_name: test_image_gc_does_not_delete_active_session_artifact
@@ -3810,10 +3816,34 @@
        mocks: none
        status: passing
 
-     - test_name: test_qcow2_adapter_reconciles_interrupted_finalize
-       description: QCOW2 reconciliation removes stale create-intent sidecars, preserves active-image sidecars, and reports stale_create_intents_removed
+     - test_name: command_backed_adapter_persists_create_intent_before_native_mutation
+       description: Command-backed local image adapters persist a create intent before native tag/clone mutation and remove it after successful finalize
        test_type: async unit test
-       mocks: tempfile image store
+       mocks: recording command runner
+       status: passing
+
+     - test_name: command_backed_adapter_reconciles_stale_create_intent_staging_reference
+       description: Command-backed reconciliation deletes stale provider-native staging images recorded in create-intent JSON before removing stale intent files, while preserving active intents
+       test_type: async unit test
+       mocks: recording command runner
+       status: passing
+
+     - test_name: session_store_detects_active_starting_point_artifact_references
+       description: Session store reports persisted image artifact identities as in use for running and paused/resumable sessions and not after terminal status
+       test_type: SQLite integration test
+       mocks: temporary SQLite database
+       status: passing
+
+     - test_name: test_image_gc_session_store_checker_protects_active_and_resumable_artifacts
+       description: Production GC in-use checker protects image artifact identities referenced by running and paused/resumable session metadata
+       test_type: CLI integration test
+       mocks: temporary SQLite database
+       status: passing
+
+     - test_name: test_local_image_gc_backend_deletes_provider_image_before_db_row
+       description: Local production image GC backend calls the matching provider-native adapter before DB row deletion and fails closed on delete errors
+       test_type: CLI integration test
+       mocks: mock local image adapter
        status: passing
 
 *** Key Source Files
@@ -3823,14 +3853,13 @@
      - crates/ah-vm-lifecycle/src/
 
 *** Outstanding Tasks
-     - Wire `ImageGcBackend` to production local image adapters and cloud image
-       adapters so the fail-closed default is only a safety fallback.
-     - Persist local image creation intent for command-backed local image
-       adapters, not only QCOW2.
-     - Connect the production `InUseChecker` to active and resumable session
-       metadata so artifact identities protect real sessions, not only tests.
-     - Register cloud intent persistence in the daemon/server DB and run image
-       reconciliation during daemon/server restart.
+     - Wire production cloud image adapters into `ImageGcBackend` with concrete
+       provider `CloudImageOperations`; the current production GC has
+       provider-native local adapters and still fails closed for cloud
+       providers without registered operations.
+     - Register cloud intent persistence in the daemon/server DB and run cloud
+       image reconciliation during daemon/server restart. The daemon now runs
+       restart-time local image reconciliation only.
      - Extend provider-native cloud delete implementations to explicitly
        remove provider replicas where the cloud backend requires per-replica
        deletion.

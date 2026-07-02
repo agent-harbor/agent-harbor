@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS idx_sessions_starting_point_artifact_identity;
+ALTER TABLE sessions DROP COLUMN starting_point_artifact_identity;

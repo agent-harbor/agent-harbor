@@ -459,6 +459,7 @@ pub struct SessionRecord {
     pub agentfs_branch_id: Option<String>,
     pub base_snapshot_id: Option<String>,
     pub head_snapshot_id: Option<String>,
+    pub starting_point_artifact_identity: Option<String>,
 }
 
 /// Database model for task launch parameters (legacy).
@@ -821,9 +822,10 @@ impl<'a> SessionStore<'a> {
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                starting_point_artifact_identity
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&record.id)
@@ -854,6 +856,7 @@ impl<'a> SessionStore<'a> {
         .bind(&record.agentfs_branch_id)
         .bind(&record.base_snapshot_id)
         .bind(&record.head_snapshot_id)
+        .bind(&record.starting_point_artifact_identity)
         .execute(self.pool)
         .await?;
         Ok(())
@@ -869,7 +872,8 @@ impl<'a> SessionStore<'a> {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_artifact_identity
             FROM sessions WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -894,7 +898,8 @@ impl<'a> SessionStore<'a> {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_artifact_identity
             FROM sessions WHERE task_id = ? AND tenant_id = ?
             ORDER BY started_at ASC
             "#,
@@ -941,6 +946,7 @@ impl<'a> SessionStore<'a> {
             agentfs_branch_id: row.try_get(24)?,
             base_snapshot_id: row.try_get(25)?,
             head_snapshot_id: row.try_get(26)?,
+            starting_point_artifact_identity: row.try_get(27)?,
         })
     }
 
@@ -1027,7 +1033,8 @@ impl<'a> SessionStore<'a> {
                 started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?,
                 parent_session_ids = ?, continues_from = ?, forked_from_session_id = ?,
                 forked_from_moment_id = ?, forked_from_snapshot_id = ?, agentfs_branch_id = ?,
-                base_snapshot_id = ?, head_snapshot_id = ?
+                base_snapshot_id = ?, head_snapshot_id = ?,
+                starting_point_artifact_identity = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -1057,6 +1064,7 @@ impl<'a> SessionStore<'a> {
         .bind(&record.agentfs_branch_id)
         .bind(&record.base_snapshot_id)
         .bind(&record.head_snapshot_id)
+        .bind(&record.starting_point_artifact_identity)
         .bind(&record.id)
         .bind(self.tenant.tenant_id().as_str())
         .execute(self.pool)
@@ -1086,7 +1094,8 @@ impl<'a> SessionStore<'a> {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_artifact_identity
             FROM sessions
             WHERE tenant_id = ?
             ORDER BY started_at DESC
@@ -1115,7 +1124,8 @@ impl<'a> SessionStore<'a> {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_artifact_identity
             FROM sessions
             WHERE tenant_id = ? AND status = ?
             ORDER BY started_at DESC
@@ -1131,6 +1141,47 @@ impl<'a> SessionStore<'a> {
             result.push(Self::map_row(&row)?);
         }
         Ok(result)
+    }
+
+    /// Return true when an active or resumable session references the
+    /// starting-point record id.
+    pub async fn starting_point_in_use(&self, starting_point_id: &str) -> crate::Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM sessions
+            WHERE tenant_id = ?
+              AND base_snapshot_id = ?
+              AND status IN ('queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming', 'stopping')
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(starting_point_id)
+        .fetch_one(self.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
+    /// Return true when an active or resumable session references an immutable
+    /// image artifact identity.
+    pub async fn starting_point_artifact_in_use(
+        &self,
+        artifact_identity: &str,
+    ) -> crate::Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM sessions
+            WHERE tenant_id = ?
+              AND starting_point_artifact_identity = ?
+              AND status IN ('queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming', 'stopping')
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(artifact_identity)
+        .fetch_one(self.pool)
+        .await?;
+        Ok(count > 0)
     }
 }
 
@@ -3338,6 +3389,130 @@ mod tests {
         assert_eq!(
             tenant_b_running.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
             vec!["tenant-b-running"]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_store_detects_active_starting_point_artifact_references() {
+        let mut log = TestLog::new("session-store-active-starting-point-artifact");
+        let db = setup_test_db().await;
+        let tenant_a = TenantContext::default();
+        let tenant_b =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        let store_a = SessionStore::new(db.pool(), &tenant_a);
+        let store_b = SessionStore::new(db.pool(), &tenant_b);
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-a-running-image",
+            tenant_a.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant a running image session");
+        let mut running = store_a
+            .get("tenant-a-running-image")
+            .await
+            .expect("get tenant a running session")
+            .expect("tenant a running session exists");
+        running.status = "running".to_string();
+        running.base_snapshot_id = Some("sp-image-running".to_string());
+        running.starting_point_artifact_identity = Some("sp-artifact-running".to_string());
+        store_a.update(&running).await.expect("persist running image session");
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-a-paused-image",
+            tenant_a.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant a paused image session");
+        let mut active = store_a
+            .get("tenant-a-paused-image")
+            .await
+            .expect("get tenant a session")
+            .expect("tenant a session exists");
+        active.status = "paused".to_string();
+        active.base_snapshot_id = Some("sp-image-paused".to_string());
+        active.starting_point_artifact_identity = Some("sp-artifact-paused".to_string());
+        store_a.update(&active).await.expect("persist active image session");
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-a-completed-image",
+            tenant_a.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert completed image session");
+        let mut completed = store_a
+            .get("tenant-a-completed-image")
+            .await
+            .expect("get completed session")
+            .expect("completed session exists");
+        completed.status = "completed".to_string();
+        completed.base_snapshot_id = Some("sp-image-completed".to_string());
+        completed.starting_point_artifact_identity = Some("sp-artifact-completed".to_string());
+        store_a.update(&completed).await.expect("persist completed image session");
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-b-paused-image",
+            tenant_b.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant b paused image session");
+        let mut tenant_b_session = store_b
+            .get("tenant-b-paused-image")
+            .await
+            .expect("get tenant b session")
+            .expect("tenant b session exists");
+        tenant_b_session.status = "paused".to_string();
+        tenant_b_session.base_snapshot_id = Some("sp-image-active".to_string());
+        tenant_b_session.starting_point_artifact_identity =
+            Some("sp-artifact-tenant-b".to_string());
+        store_b.update(&tenant_b_session).await.expect("persist tenant b image session");
+        log.record("inserted active, terminal, and cross-tenant image session references");
+
+        assert!(
+            store_a
+                .starting_point_in_use("sp-image-running")
+                .await
+                .expect("check running starting point active"),
+            "running sessions must protect starting-point ids"
+        );
+        assert!(
+            store_a
+                .starting_point_artifact_in_use("sp-artifact-running")
+                .await
+                .expect("check running artifact active"),
+            "running sessions must protect artifact ids"
+        );
+        assert!(
+            store_a
+                .starting_point_in_use("sp-image-paused")
+                .await
+                .expect("check paused starting point active"),
+            "paused sessions are resumable and must protect starting-point ids"
+        );
+        assert!(
+            store_a
+                .starting_point_artifact_in_use("sp-artifact-paused")
+                .await
+                .expect("check paused artifact active"),
+            "paused sessions are resumable and must protect artifact ids"
+        );
+        assert!(
+            !store_a
+                .starting_point_artifact_in_use("sp-artifact-completed")
+                .await
+                .expect("check terminal artifact"),
+            "terminal sessions must not pin image artifacts"
+        );
+        assert!(
+            !store_a
+                .starting_point_artifact_in_use("sp-artifact-tenant-b")
+                .await
+                .expect("check cross-tenant artifact"),
+            "tenant scoping must prevent cross-tenant artifact pins"
         );
     }
 
