@@ -24,9 +24,9 @@
 //! - Scenario `read_file` → Claude: native `read_file` tool → Other agents: `run_terminal_cmd` with `cat` command
 //!
 //! TOOL CHANGES TRACKING: When tool validation fails in strict mode (--strict-tools-validation)
-//! with FORCE_TOOLS_VALIDATION_FAILURE=1 set in the environment, the server automatically saves the complete
-//! API request to agent-requests/{agent_name}/{version}/request.json. This creates a historical record
-//! of how third-party coding agents' tool definitions change over time, maintained in git.
+//! with FORCE_TOOLS_VALIDATION_FAILURE=1 set in the environment, the server automatically saves the
+//! canonicalized tool definitions to agent-requests/{agent_name}/{version}/tools.json. This creates a
+//! historical record of how third-party coding agents' tool definitions change over time, maintained in git.
 //!
 //! The FORCE_TOOLS_VALIDATION_FAILURE environment variable forces all tool validation to fail, ensuring that
 //! real agent requests get captured even when their tools are normally considered valid.
@@ -93,7 +93,7 @@
 //!
 //! ## TOOL CHANGES TRACKING:
 //! When tool validation fails in strict mode, the request's tool definitions are
-//! saved to: agent-requests/{agent_name}/{version}/request.json
+//! saved to: agent-requests/{agent_name}/{version}/tools.json
 //!
 //! The saved artifact is the CANONICALIZED tool definitions ONLY: the tools
 //! array with each tool's name/description/schema kept, `cache_control`
@@ -472,6 +472,82 @@ pub fn write_tool_definitions_fixture(
     })?;
 
     Ok(true)
+}
+
+/// The file name of every agent-request fixture.
+///
+/// The fixture is the canonicalized tool-definition set (see
+/// [`canonical_tool_definitions`]), so it is named for what it is — `tools.json`
+/// — rather than the volatile request it was extracted from.
+pub const AGENT_REQUEST_FIXTURE_FILE: &str = "tools.json";
+
+/// Resolve the single canonical root under which agent-request fixtures live.
+///
+/// Every consumer resolves the fixture location through this one function, so
+/// there is exactly one canonical root:
+///
+/// 1. `LLM_API_PROXY_AGENT_REQUESTS_DIR`, when set and non-empty — this is how
+///    test harnesses (and scratch captures) redirect the archive to a throwaway
+///    temp directory so runs never mutate the git-tracked fixtures.
+/// 2. Otherwise the repository's canonical `agent-requests/` directory, located
+///    by walking up from the current directory for a `.git` marker. This keeps
+///    the default stable regardless of which sub-directory the process happens
+///    to run from.
+/// 3. Otherwise `<cwd>/agent-requests` as a last resort (e.g. when running
+///    outside a git checkout).
+pub fn agent_requests_base_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR") {
+        if !dir.is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+
+    let cwd = std::env::current_dir().map_err(|e| Error::Scenario {
+        message: format!("Failed to get current directory: {}", e),
+    })?;
+
+    // Walk up for the repository root (the directory containing `.git`) and
+    // anchor the canonical `agent-requests/` there.
+    let mut cursor = cwd.as_path();
+    loop {
+        if cursor.join(".git").exists() {
+            return Ok(cursor.join("agent-requests"));
+        }
+        match cursor.parent() {
+            Some(parent) => cursor = parent,
+            None => break,
+        }
+    }
+
+    Ok(cwd.join("agent-requests"))
+}
+
+/// Capture (record/refresh) an agent-request fixture in the canonical layout.
+///
+/// This is the single capture entrypoint shared by the runtime save path
+/// ([`ScenarioPlayer::save_agent_request`]) and the offline capture command
+/// (the `capture-agent-request-fixtures` binary + `just` target). It resolves
+/// the fixture path as `<base_dir>/{agent}/{version}/tools.json`, creates the
+/// directory tree, and writes the canonicalized tool definitions IFF they
+/// materially differ from what is already recorded (see
+/// [`write_tool_definitions_fixture`]).
+///
+/// Returns `Ok(true)` when the fixture was (re)written, `Ok(false)` when it was
+/// left untouched (tool definitions unchanged, or the request declares no
+/// tools).
+pub fn capture_agent_request(
+    base_dir: &std::path::Path,
+    agent: &str,
+    version: &str,
+    request_body: &JsonValue,
+) -> Result<bool> {
+    let version_dir = base_dir.join(agent).join(version);
+    std::fs::create_dir_all(&version_dir).map_err(|e| Error::Scenario {
+        message: format!("Failed to create agent-requests directory: {}", e),
+    })?;
+
+    let fixture_file = version_dir.join(AGENT_REQUEST_FIXTURE_FILE);
+    write_tool_definitions_fixture(&fixture_file, request_body)
 }
 
 impl ScenarioPlayer {
@@ -1057,14 +1133,14 @@ impl ScenarioPlayer {
     /// 2. User-Agent header (e.g. `claude-cli/2.1.2`)
     /// 3. `"unknown"`
     ///
-    /// The archive base directory is resolved from the
-    /// `LLM_API_PROXY_AGENT_REQUESTS_DIR` environment variable when set, and
-    /// otherwise falls back to `<cwd>/agent-requests`. E2E test harnesses
-    /// (`launcher-commands`, `acp-client-runs-scenario`) set this variable to a
-    /// throwaway temp directory so test runs never create or mutate
-    /// git-tracked request fixtures. Developers who *want* to refresh the
-    /// committed archive simply leave the variable unset (or point it at the
-    /// repo path).
+    /// The archive base directory is resolved through
+    /// [`agent_requests_base_dir`] — `LLM_API_PROXY_AGENT_REQUESTS_DIR` when set,
+    /// otherwise the repository's single canonical `agent-requests/` directory.
+    /// E2E test harnesses (`launcher-commands`, `acp-client-runs-scenario`) set
+    /// this variable to a throwaway temp directory so test runs never create or
+    /// mutate git-tracked fixtures. Developers who *want* to refresh the
+    /// committed archive simply leave the variable unset. The fixture file is
+    /// named [`AGENT_REQUEST_FIXTURE_FILE`] (`tools.json`).
     fn save_agent_request(
         &self,
         request_body: &serde_json::Value,
@@ -1081,20 +1157,10 @@ impl ScenarioPlayer {
                 .unwrap_or_else(|| config_agent_version.to_string())
         };
 
-        // Create directory structure: <base>/{agent_name}/{version}/
-        //
-        // `LLM_API_PROXY_AGENT_REQUESTS_DIR` overrides the base directory; this
-        // is how test harnesses redirect the archive away from the git-tracked
-        // repo location. Only fall back to `<cwd>/agent-requests` when it is
-        // unset.
-        let base_dir = match std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR") {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => std::env::current_dir()
-                .map_err(|e| Error::Scenario {
-                    message: format!("Failed to get current directory: {}", e),
-                })?
-                .join("agent-requests"),
-        };
+        // Resolve the single canonical fixture root (env override for scratch
+        // captures, else the repo's `agent-requests/`); see
+        // [`agent_requests_base_dir`].
+        let base_dir = agent_requests_base_dir()?;
 
         // Get agent type from config for directory structure
         let agent_type = {
@@ -1104,17 +1170,10 @@ impl ScenarioPlayer {
                 .unwrap_or_else(|| "claude".to_string())
         };
 
-        let agent_dir = base_dir.join(&agent_type);
-        let version_dir = agent_dir.join(&agent_version);
-
-        std::fs::create_dir_all(&version_dir).map_err(|e| Error::Scenario {
-            message: format!("Failed to create agent-requests directory: {}", e),
-        })?;
-
-        let request_file = version_dir.join("request.json");
-
-        if write_tool_definitions_fixture(&request_file, request_body)? {
-            tracing::info!("SAVED AGENT REQUEST: {}", request_file.display());
+        if capture_agent_request(&base_dir, &agent_type, &agent_version, request_body)? {
+            let fixture_file =
+                base_dir.join(&agent_type).join(&agent_version).join(AGENT_REQUEST_FIXTURE_FILE);
+            tracing::info!("SAVED AGENT REQUEST: {}", fixture_file.display());
         }
         Ok(())
     }

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — make the captured fixture and its staleness check a function of the canonicalized tool definitions only, so it refreshes iff tool definitions materially change.
-  :last_updated: 2026-06-30
-  :current_milestone: M0
+  :next_steps: Implement M2 — capture and track the third-party question tools (Claude AskUserQuestion, Codex request_user_input, …) as fixtures and surface a diff when a tracked question tool's schema changes.
+  :last_updated: 2026-07-02
+  :current_milestone: M2
   :executive_summary: Planned: fix the spurious-refresh bug in agent-request fixtures (compare canonicalized tool definitions only), consolidate the scattered agent-requests directories, and use the fixtures to track third-party agents' question tools.
   :END:
 
@@ -45,23 +45,24 @@
 
 ** M1: Consolidate Storage, Capture Command & Commit Guidance
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Consolidate the scattered =agent-requests/= directories (=crates/llm-api-proxy/=, =crates/ah-tui/=, top-level, =tests/e2e-tests/...=) into one canonical root keyed by ={agent}/{version}/tools.json=; migrate existing fixtures
-    - [ ] A single capture =just= target that runs the scenario mock backend in capture mode and updates the canonical fixtures; live-agent capture stays manual/opt-in (no provider calls in CI)
-    - [ ] A README in the fixture root stating the commit rule: commit a fixture change only when it is a real tool-definition change; any unexpected diff is a signal (genuine change to record, or a canonicalization bug to fix) — never churn to ignore
+    - [X] Consolidate the scattered =agent-requests/= directories (=crates/llm-api-proxy/=, =crates/ah-tui/=, top-level, =tests/e2e-tests/...=) into one canonical root keyed by ={agent}/{version}/tools.json=; migrate existing fixtures — the single root is the repo-level =agent-requests/=, resolved by =agent_requests_base_dir= in =crates/llm-api-proxy/src/scenario/mod.rs=; every recorded request was consolidated into the corpus =crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/{agent}/{version}/request.json= and canonicalized into 17 =tools.json= fixtures (synthetic =InvalidTool= unit-test artifacts and byte-identical duplicates dropped)
+    - [X] A single capture =just= target that runs the scenario mock backend in capture mode and updates the canonical fixtures; live-agent capture stays manual/opt-in (no provider calls in CI) — =just capture-agent-request-fixtures= runs the =capture-agent-request-fixtures= binary (=crates/llm-api-proxy/src/bin/=), which replays the recorded corpus through the runtime capture path (=capture_agent_request=) with no provider calls; live-agent capture writes into the corpus via the strict/=FORCE_TOOLS_VALIDATION_FAILURE= path
+    - [X] A README in the fixture root stating the commit rule: commit a fixture change only when it is a real tool-definition change; any unexpected diff is a signal (genuine change to record, or a canonicalization bug to fix) — never churn to ignore — =agent-requests/README.md=
 
 *** Verification
     - test_name: test_single_canonical_fixture_root
       description: Fixtures resolve to one canonical root; scratch captures honor LLM_API_PROXY_AGENT_REQUESTS_DIR without touching committed fixtures
-      status: pending
+      status: passing
 
     - test_name: e2e_capture_command_updates_canonical_fixtures
       description: The capture target records/refreshes fixtures in the canonical root and is a no-op when tool definitions are unchanged
-      status: pending
+      status: passing
+      notes: Drives the capture entrypoint binary directly (the exact program the =just capture-agent-request-fixtures= target invokes) for deterministic, network-free execution in the sandbox, rather than shelling out to =just=.
 
 ** M2: Track Third-Party Question Tools
    :PROPERTIES:

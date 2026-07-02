@@ -1,3 +1,0 @@
-# This file ensures the agent-requests directory is tracked in git
-# It contains captured API requests from third-party coding agents
-# to track how their tool definitions change over time

@@ -770,9 +770,24 @@ class MockAPIServer(HTTPServer):
                     print(f"WARNING: {error_msg} (continuing due to non-strict mode)", file=sys.stderr)
 
     def _save_agent_request(self, request_body, unknown_tool, error_msg):
-        """Save the raw agent request JSON to track tool definition changes over time."""
-        # Create directory structure: agent-requests/{agent_name}/{version_range}/
-        agent_requests_dir = Path(__file__).parent.parent / "agent-requests"
+        """Save the raw agent request JSON to track tool definition changes over time.
+
+        The raw request is written into the single recorded-request corpus
+        (`crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/`); the
+        `just capture-agent-request-fixtures` target then replays the corpus to
+        refresh the canonical `agent-requests/{agent}/{version}/tools.json`
+        fixtures. This keeps every capture path feeding one canonical root.
+        """
+        # repo_root/tests/tools/mock-agent/src/server.py -> repo_root
+        repo_root = Path(__file__).resolve().parents[4]
+        agent_requests_dir = (
+            repo_root
+            / "crates"
+            / "llm-api-proxy"
+            / "tests"
+            / "fixtures"
+            / "recorded-agent-requests"
+        )
         agent_dir = agent_requests_dir / self.tools_profile
         version_dir = agent_dir / self.agent_version
 

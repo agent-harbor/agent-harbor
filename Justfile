@@ -1097,6 +1097,19 @@ test-installed-version-real-adapter-activation:
 test-llm-proxy-all:
     cargo nextest run -p acp-client-runs-scenario
 
+# Refresh the canonical agent-request fixtures (agent-requests/{agent}/{version}/tools.json).
+#
+# Replays the recorded-request corpus
+# (crates/llm-api-proxy/tests/fixtures/recorded-agent-requests) through the same
+# canonicalization the runtime capture path uses, rewriting each tools.json ONLY
+# when its tool definitions materially changed. No provider calls — safe in CI;
+# a clean tree afterwards means every fixture is up to date. Capturing new
+# requests from a live agent stays manual/opt-in (see agent-requests/README.md).
+capture-agent-request-fixtures:
+    {{CARGO_DEBUG_ENV}} cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
+        --corpus "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests" \
+        --out "{{root-dir}}/agent-requests"
+
 # ── Windows Sandbox Test Targets ──────────────────────────────────────
 # These targets exercise the Windows sandbox stack specifically.
 # They can run on any Windows dev machine — no admin/elevation required.

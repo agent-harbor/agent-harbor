@@ -713,6 +713,14 @@ expect:
 
     let mut player = ScenarioPlayer::new(config).await.unwrap();
 
+    // Redirect the fixture archive to a scratch temp dir so this scratch
+    // capture never touches the committed `agent-requests/` fixtures.
+    let capture_dir = TempDir::new().unwrap();
+    std::env::set_var(
+        "LLM_API_PROXY_AGENT_REQUESTS_DIR",
+        capture_dir.path().join("agent-requests"),
+    );
+
     // Create a test request with tool definitions
     let request = ProxyRequest {
         client_format: ApiFormat::Anthropic,
@@ -737,11 +745,11 @@ expect:
     let result = player.play_request(&request).await;
     assert!(result.is_ok(), "Normal validation should pass");
 
-    // Clean up any existing request file first
-    let agent_requests_dir = std::env::current_dir().unwrap().join("agent-requests");
+    // The scratch fixture path lives entirely inside the temp dir.
+    let agent_requests_dir = capture_dir.path().join("agent-requests");
     let claude_dir = agent_requests_dir.join("claude");
     let version_dir = claude_dir.join("test");
-    let request_file = version_dir.join("request.json");
+    let request_file = version_dir.join("tools.json");
     std::fs::remove_file(&request_file).ok(); // Remove if it exists
 
     // Test 2: Force validation failure enabled
@@ -774,7 +782,8 @@ expect:
 
     // Clean up
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
-    std::fs::remove_dir_all(&agent_requests_dir).ok(); // Ignore errors if directory doesn't exist
+    std::env::remove_var("LLM_API_PROXY_AGENT_REQUESTS_DIR");
+    // `capture_dir` (a TempDir) is dropped here, removing the scratch archive.
 }
 
 /// Tests request logging to stdout and file outputs correct format.
