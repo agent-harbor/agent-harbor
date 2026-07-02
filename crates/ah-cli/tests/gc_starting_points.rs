@@ -2077,6 +2077,94 @@ fn test_default_cloud_operations_do_not_register_gcp_without_credentials() {
     );
 }
 
+#[test]
+#[serial_test::serial]
+fn test_default_cloud_operations_register_hetzner_with_credentials() {
+    let _token = EnvVarGuard::set("HCLOUD_TOKEN", "m65-hcloud-registration-token");
+    let _location = EnvVarGuard::set("HCLOUD_LOCATION", "fsn1");
+    let _endpoint = EnvVarGuard::set("HCLOUD_ENDPOINT", "http://127.0.0.1:1");
+
+    let operations = default_provider_cloud_image_operations();
+    let providers: Vec<String> =
+        operations.iter().map(|operation| operation.provider().to_string()).collect();
+    let log_path = write_m65_log(
+        "test_default_cloud_operations_register_hetzner_with_credentials",
+        format!("providers={providers:#?}\n"),
+    );
+
+    assert!(
+        providers.iter().any(|provider| provider == "hetzner-cloud"),
+        "Hetzner Cloud operations should register when HCLOUD_TOKEN is configured; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_default_cloud_operations_do_not_register_hetzner_without_credentials() {
+    let _token = EnvVarGuard::remove("HCLOUD_TOKEN");
+    let _location = EnvVarGuard::set("HCLOUD_LOCATION", "fsn1");
+    let _endpoint = EnvVarGuard::set("HCLOUD_ENDPOINT", "http://127.0.0.1:1");
+
+    let operations = default_provider_cloud_image_operations();
+    let providers: Vec<String> =
+        operations.iter().map(|operation| operation.provider().to_string()).collect();
+    let log_path = write_m65_log(
+        "test_default_cloud_operations_do_not_register_hetzner_without_credentials",
+        format!("providers={providers:#?}\n"),
+    );
+
+    assert!(
+        !providers.iter().any(|provider| provider == "hetzner-cloud"),
+        "Hetzner Cloud operations must not register without HCLOUD_TOKEN; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_default_cloud_operations_register_digitalocean_with_credentials() {
+    let _token = EnvVarGuard::set("DIGITALOCEAN_TOKEN", "m65-do-registration-token");
+    let _region = EnvVarGuard::set("DO_REGION", "nyc3");
+    let _endpoint = EnvVarGuard::set("DO_ENDPOINT", "http://127.0.0.1:1");
+
+    let operations = default_provider_cloud_image_operations();
+    let providers: Vec<String> =
+        operations.iter().map(|operation| operation.provider().to_string()).collect();
+    let log_path = write_m65_log(
+        "test_default_cloud_operations_register_digitalocean_with_credentials",
+        format!("providers={providers:#?}\n"),
+    );
+
+    assert!(
+        providers.iter().any(|provider| provider == "digitalocean"),
+        "DigitalOcean operations should register when DIGITALOCEAN_TOKEN is configured; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_default_cloud_operations_do_not_register_digitalocean_without_credentials() {
+    let _token = EnvVarGuard::remove("DIGITALOCEAN_TOKEN");
+    let _region = EnvVarGuard::set("DO_REGION", "nyc3");
+    let _endpoint = EnvVarGuard::set("DO_ENDPOINT", "http://127.0.0.1:1");
+
+    let operations = default_provider_cloud_image_operations();
+    let providers: Vec<String> =
+        operations.iter().map(|operation| operation.provider().to_string()).collect();
+    let log_path = write_m65_log(
+        "test_default_cloud_operations_do_not_register_digitalocean_without_credentials",
+        format!("providers={providers:#?}\n"),
+    );
+
+    assert!(
+        !providers.iter().any(|provider| provider == "digitalocean"),
+        "DigitalOcean operations must not register without DIGITALOCEAN_TOKEN; log={}",
+        log_path.display()
+    );
+}
+
 #[tokio::test]
 async fn test_production_image_gc_backend_accepts_injected_live_cloud_operations() {
     let db = Database::open_in_memory().await.unwrap();

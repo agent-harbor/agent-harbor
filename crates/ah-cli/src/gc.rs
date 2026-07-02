@@ -50,8 +50,9 @@ use std::sync::Arc;
 
 use ah_cloud_vm::gcp::GcpComputeConfig;
 use ah_cloud_vm::{
-    AwsEc2Orchestrator, CloudImageOperationMapper, CloudOrchestrator, GcpComputeOrchestrator,
-    ProviderCloudImageOperationMapper, ProviderImageLookup, ProviderImageSource,
+    AwsEc2Orchestrator, CloudImageOperationMapper, CloudOrchestrator, DigitalOceanOrchestrator,
+    GcpComputeOrchestrator, HetznerCloudOrchestrator, ProviderCloudImageOperationMapper,
+    ProviderImageLookup, ProviderImageSource,
 };
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
@@ -672,6 +673,8 @@ fn cloud_image_native_kind_for_provider(provider: &str) -> Option<CloudImageNati
     match provider {
         "aws-ec2" => Some(CloudImageNativeKind::AwsAmi),
         "gcp-compute" => Some(CloudImageNativeKind::GcpCustomImage),
+        "hetzner-cloud" => Some(CloudImageNativeKind::HetznerSnapshot),
+        "digitalocean" => Some(CloudImageNativeKind::DigitalOceanCustomImage),
         _ => None,
     }
 }
@@ -720,6 +723,43 @@ pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudIma
         debug!(
             "GCP cloud image GC adapter not configured: GOOGLE_CLOUD_PROJECT or GCP_PROJECT not set"
         );
+    }
+
+    match std::env::var("HCLOUD_TOKEN").ok().filter(|token| !token.is_empty()) {
+        Some(token) => {
+            let location = std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
+            let orchestrator =
+                match std::env::var("HCLOUD_ENDPOINT").ok().filter(|endpoint| !endpoint.is_empty())
+                {
+                    Some(endpoint) => {
+                        HetznerCloudOrchestrator::with_endpoint(token, location, endpoint)
+                    }
+                    None => HetznerCloudOrchestrator::new(token, location),
+                };
+            match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
+                Ok(adapter) => operations.push(Arc::new(adapter)),
+                Err(err) => warn!("Hetzner Cloud image GC adapter unavailable: {err:#}"),
+            }
+        }
+        None => debug!("Hetzner Cloud image GC adapter not configured: HCLOUD_TOKEN not set"),
+    }
+
+    match std::env::var("DIGITALOCEAN_TOKEN").ok().filter(|token| !token.is_empty()) {
+        Some(token) => {
+            let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
+            let orchestrator = match std::env::var("DO_ENDPOINT")
+                .ok()
+                .filter(|endpoint| !endpoint.is_empty())
+            {
+                Some(endpoint) => DigitalOceanOrchestrator::with_endpoint(token, region, endpoint),
+                None => DigitalOceanOrchestrator::new(token, region),
+            };
+            match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
+                Ok(adapter) => operations.push(Arc::new(adapter)),
+                Err(err) => warn!("DigitalOcean image GC adapter unavailable: {err:#}"),
+            }
+        }
+        None => debug!("DigitalOcean image GC adapter not configured: DIGITALOCEAN_TOKEN not set"),
     }
 
     operations

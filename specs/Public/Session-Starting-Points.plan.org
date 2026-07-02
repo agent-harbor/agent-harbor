@@ -3768,9 +3768,11 @@
          production local+cloud backend and can reconcile tenant-scoped cloud
          image intents when matching `CloudImageOperations` are registered.
          The production backend now auto-registers conservative AWS EC2 image
-         operations from the AWS default credential chain and GCP Compute image
-         operations when project plus bearer token are configured, and still
-         fails closed with no provider mutation when a cloud provider is not
+         operations from the AWS default credential chain, GCP Compute image
+         operations when project plus bearer token are configured, Hetzner
+         Cloud operations when `HCLOUD_TOKEN` is configured, and DigitalOcean
+         operations when `DIGITALOCEAN_TOKEN` is configured. It still fails
+         closed with no provider mutation when a cloud provider is not
          configured.
      - [X] Delete stale local images according to retention policy
        - GC deletes image-backed records through provider-native local image
@@ -3787,8 +3789,10 @@
          replica metadata is present. The production backend now has a live
          `CloudOrchestrator`-backed adapter for AWS EC2/GCP create-from-VM and
          resolve paths using the existing `finalize_as_image`/`image_digest`
-         surface, and live AWS EC2 AMI / GCP Compute custom image deletion is
-         wired through the provider-native delete APIs. Broader
+         surface, and live AWS EC2 AMI, GCP Compute custom image, Hetzner
+         snapshot, and DigitalOcean custom image deletion is wired through the
+         provider-native delete APIs. Hetzner and DigitalOcean also provide
+         conservative live resolve via provider image GET endpoints. Broader
          import/replication flows still fail closed until concrete live
          executors are wired.
      - [X] Never delete images currently referenced by active or resumable sessions
@@ -3901,6 +3905,30 @@
        mocks: configured loopback GCP endpoint without bearer token
        status: passing
 
+     - test_name: test_default_cloud_operations_register_hetzner_with_credentials
+       description: Default cloud image operation discovery registers Hetzner Cloud only when HCLOUD_TOKEN is configured
+       test_type: CLI integration test
+       mocks: configured loopback Hetzner endpoint with dummy bearer token
+       status: passing
+
+     - test_name: test_default_cloud_operations_do_not_register_hetzner_without_credentials
+       description: Default cloud image operation discovery does not register Hetzner Cloud from endpoint/location config when HCLOUD_TOKEN is absent
+       test_type: CLI integration test
+       mocks: configured loopback Hetzner endpoint without bearer token
+       status: passing
+
+     - test_name: test_default_cloud_operations_register_digitalocean_with_credentials
+       description: Default cloud image operation discovery registers DigitalOcean only when DIGITALOCEAN_TOKEN is configured
+       test_type: CLI integration test
+       mocks: configured loopback DigitalOcean endpoint with dummy bearer token
+       status: passing
+
+     - test_name: test_default_cloud_operations_do_not_register_digitalocean_without_credentials
+       description: Default cloud image operation discovery does not register DigitalOcean from endpoint/region config when DIGITALOCEAN_TOKEN is absent
+       test_type: CLI integration test
+       mocks: configured loopback DigitalOcean endpoint without bearer token
+       status: passing
+
      - test_name: test_production_image_gc_backend_accepts_injected_live_cloud_operations
        description: Production image GC retains injected live cloud image operations instead of leaving the cloud provider registration vector empty
        test_type: CLI integration test
@@ -3967,6 +3995,78 @@
        mocks: mock GCP HTTP server
        status: passing
 
+     - test_name: hetzner::tests::image_digest_gets_snapshot_with_bearer_auth
+       description: Hetzner Cloud resolve uses GET /images/{id}, requires the returned snapshot id to match, and sends bearer authorization
+       test_type: adapter unit test
+       mocks: mock Hetzner HTTP server
+       status: passing
+
+     - test_name: hetzner::tests::image_digest_maps_404_to_not_found
+       description: Hetzner Cloud resolve maps provider 404 responses to `VmError::NotFound`
+       test_type: adapter unit test
+       mocks: mock Hetzner HTTP server
+       status: passing
+
+     - test_name: hetzner::tests::delete_image_deletes_snapshot_with_bearer_auth
+       description: Hetzner Cloud image deletion issues DELETE /images/{id} with bearer authorization
+       test_type: adapter unit test
+       mocks: mock Hetzner HTTP server
+       status: passing
+
+     - test_name: hetzner::tests::delete_image_maps_404_to_not_found
+       description: Hetzner Cloud image deletion maps provider 404 responses to `VmError::NotFound`
+       test_type: adapter unit test
+       mocks: mock Hetzner HTTP server
+       status: passing
+
+     - test_name: hetzner::tests::delete_image_in_region_allows_configured_location_only
+       description: Hetzner Cloud image deletion allows omitted/configured location scope and fails closed for unrelated explicit scopes
+       test_type: adapter unit test
+       mocks: mock Hetzner HTTP server
+       status: passing
+
+     - test_name: digitalocean::tests::image_digest_gets_custom_image_with_bearer_auth
+       description: DigitalOcean resolve uses GET /v2/images/{id}, requires the returned custom image id/type to match, and sends bearer authorization
+       test_type: adapter unit test
+       mocks: mock DigitalOcean HTTP server
+       status: passing
+
+     - test_name: digitalocean::tests::image_digest_falls_back_to_id_without_checksum
+       description: DigitalOcean resolve returns the provider checksum when present and falls back to the custom image id when no checksum is available
+       test_type: adapter unit test
+       mocks: mock DigitalOcean HTTP server
+       status: passing
+
+     - test_name: digitalocean::tests::image_digest_rejects_non_custom_image_type
+       description: DigitalOcean resolve fails closed when GET /v2/images/{id} returns a non-custom image type
+       test_type: adapter unit test
+       mocks: mock DigitalOcean HTTP server
+       status: passing
+
+     - test_name: digitalocean::tests::image_digest_maps_404_to_not_found
+       description: DigitalOcean resolve maps provider 404 responses to `VmError::NotFound`
+       test_type: adapter unit test
+       mocks: mock DigitalOcean HTTP server
+       status: passing
+
+     - test_name: digitalocean::tests::delete_image_deletes_custom_image_with_bearer_auth
+       description: DigitalOcean image deletion issues DELETE /v2/images/{id} with bearer authorization
+       test_type: adapter unit test
+       mocks: mock DigitalOcean HTTP server
+       status: passing
+
+     - test_name: digitalocean::tests::delete_image_maps_404_to_not_found
+       description: DigitalOcean image deletion maps provider 404 responses to `VmError::NotFound`
+       test_type: adapter unit test
+       mocks: mock DigitalOcean HTTP server
+       status: passing
+
+     - test_name: digitalocean::tests::delete_image_in_region_allows_configured_region_only
+       description: DigitalOcean image deletion allows omitted/configured region scope and fails closed for unrelated explicit scopes
+       test_type: adapter unit test
+       mocks: mock DigitalOcean HTTP server
+       status: passing
+
      - test_name: cloud_image_replica_metadata_round_trips
        description: Provider-neutral cloud image replica metadata encodes and decodes through artifact metadata for GC consumers
        test_type: unit test
@@ -3987,12 +4087,14 @@
 
 *** Outstanding Tasks
      - Implement live provider delete/import/replication executors for the
-       mapped cloud image APIs in `ah-cloud-vm`/`ah-cli`; AWS EC2 and GCP
-       Compute now have conservative production registration and live
-       create-from-VM/resolve/delete coverage. AWS EC2 replica deletion is
-       region-aware for explicit replica refs; GCP Compute custom images are
-       project-global and deletion fails closed for unrelated explicit scopes.
-       Broader import/replication executors still fail closed.
+       mapped cloud image APIs in `ah-cloud-vm`/`ah-cli`; AWS EC2, GCP
+       Compute, Hetzner Cloud, and DigitalOcean now have conservative
+       production registration and live resolve/delete coverage where their
+       existing orchestrator surfaces can support it. AWS EC2 replica deletion
+       is region-aware for explicit replica refs; GCP Compute custom images are
+       project-global, while Hetzner snapshots and DigitalOcean custom images
+       are account-scoped and deletion fails closed for unrelated explicit
+       scopes. Broader import/replication executors still fail closed.
      - Wire future production cloud image create/import paths to
        `SqliteCloudImageIntentStore` before any live provider mutation.
      - Extend live provider delete implementations for non-AWS providers where
