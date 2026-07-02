@@ -4,16 +4,15 @@ Milestone reference: **M33** in
 `reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org` —
 "AH Test-Suite Resource-Pressure Triage — Inside a VM".
 
-> **Safety reminder.** The full AH test suite (`just test-all`,
-> `just test-rust` invoked workspace-wide, and any other "everything"
-> target) is known to lock up macOS hosts under current conditions. The
-> triage that informs this document is executed exclusively inside a
-> VM. Do **not** rerun the methodology below on a host you care about
-> — see "Process discipline" at the bottom of this document.
+> **Scope reminder.** This document records a VM-isolated resource
+> characterisation pass. For day-to-day issue fixing, start Rust triage with
+> `just test-rust`, then narrow with focused `just test-*` targets. Use
+> `just test-in-vm` when validating the VM harness or reproducing behavior that
+> specifically requires guest isolation.
 
 ## Scope
 
-This document characterises the _resource peaks_ the AH test suite
+This document characterizes the _resource peaks_ the AH test suite
 provokes during a workspace-wide run, so downstream consumers can size
 their isolation environments appropriately and contributors can spot
 new offenders before they land. It serves three downstream readers:
@@ -218,27 +217,21 @@ the right scheduling automatically.
 
 ## Process discipline
 
-This triage was performed inside a virtualised guest. Every command
-that touched the AH test suite ran inside the M34
-`nixos-ah-test-guest` (or, as a transitional fallback during the
-campaign's bring-up, inside an equivalent Tart-cloned Ubuntu guest
-with the AH devshell installed). At no point was `just test-all`,
-`just test-rust`, `cargo nextest run --workspace`, or any equivalent
-invoked on the macOS host.
+This triage was performed inside a virtualized guest because the purpose of the
+M33/M34 work was to characterize VM resource ceilings. Every measurement
+command ran inside the M34 `nixos-ah-test-guest` or, during bring-up, inside an
+equivalent Tart-cloned Ubuntu guest with the AH devshell installed.
 
-This is the canonical "process discipline" check enforced by the M33
-verification test `verify_triage_was_executed_in_vm`: a documentation
-audit of this section is what the test verifies.
+That historical methodology is distinct from current issue-fixing guidance:
+contributors should use `just test-rust` for the Rust workspace baseline and
+then focus with `just test-rust-single` or `just test-rust-package`. VM runs are
+reserved for validating the VM isolation harness, reproducing VM-specific
+behavior, or collecting fresh resource-profile measurements.
 
-The motivation for the discipline is documented in the
-[Multi-OS-VM-Automation-Campaign milestone
-file](../../../../reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org)
-under "CRITICAL SAFETY WARNING": the AH test suite is known to hang
-the macOS host machine under current conditions (heavy parallel-cargo
-load, FUSE-heavy AgentFS tests, electron-app e2e load, runaway
-resource exhaustion). Building this VM-isolation infrastructure is
-precisely the work that allows the suite to be safely re-baselined
-and characterised.
+This remains the canonical process-discipline check for the M33 verification
+test `verify_triage_was_executed_in_vm`: the resource-profile measurement pass
+is documented as guest-executed because it is specifically about sizing and
+validating guest isolation.
 
 ## Resource caps + host-starvation guard (M37)
 

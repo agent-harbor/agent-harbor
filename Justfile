@@ -597,24 +597,20 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
 # ============================================================================
-# Test-In-VM — the ONLY safe way to run heavy AH tests on a developer machine
+# Test-In-VM — guest-isolated test execution
 # ============================================================================
 # M36 of the Multi-OS VM Automation Campaign. See
 # `reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org`
 # for the full rationale.
 #
-# THE PROBLEM. The AH test suite (just test-all and any equivalent
-# workspace-wide nextest invocation) is known to lock up macOS hosts.
-# Heavy parallel cargo + FUSE-heavy AgentFS tests + electron e2e load
-# collectively exhaust host resources to the point of unresponsiveness.
-#
-# THE FIX. Run the suite inside a NixOS aarch64 guest (the M34
-# `nixos-ah-test-guest` image). The `just test-in-vm` target wraps the
-# M35 test-isolation harness (clone golden → mutagen-sync source →
-# exec inside guest → pull JUnit XML back → tear down).
+# Use this when the VM isolation harness itself is under test, or when a
+# known issue specifically requires guest execution. The `just test-in-vm`
+# target wraps the M35 test-isolation harness (clone golden →
+# mutagen-sync source → exec inside guest → pull JUnit XML back → tear
+# down).
 #
 # USAGE:
-#   just test-in-vm            # full heavy suite, inside the guest
+#   just test-in-vm            # Rust workspace suite, inside the guest
 #   just test-in-vm agentfs    # one crate, inside the guest
 #
 # OUTPUT. The harness pulls the guest's JUnit XML back to
@@ -641,7 +637,6 @@ test-in-vm *args:
     junit_path="$junit_dir/junit.xml"
     echo "[just test-in-vm] backend=$backend junit=$junit_path"
     echo "[just test-in-vm] NOTE: the AH test suite runs INSIDE the guest VM."
-    echo "[just test-in-vm] NEVER invoke 'just test-all' on the host — it hangs the machine."
     cd "{{root-dir}}"
     cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm \
         --workspace "{{root-dir}}" \
@@ -700,32 +695,18 @@ prepare-dev-vm *args:
 test-in-vm-dry-run *args:
     cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm --dry-run {{args}}
 
-# DANGEROUS — running the AH workspace-wide test suite ON THE HOST is
-# known to lock up macOS machines. This recipe is preserved for
-# CI runners that *already* execute inside an isolated container or
-# VM, but on a developer workstation you almost certainly want
-# `just test-in-vm` instead. We print a warning + give the operator a
-# 5-second window to abort.
+# Broad compatibility alias. Prefer invoking the concrete suite target
+# directly during development (`just test-rust`, `just webui-test-all`,
+# `just electron-test-all`, etc.) so the command's scope is explicit.
 test-all *args:
     #!/usr/bin/env bash
     set -euo pipefail
     cat >&2 <<'WARN'
     =======================================================================
-    WARNING: 'just test-all' runs the FULL AH workspace test suite on the
-    HOST. This has been known to lock up macOS developer machines (heavy
-    parallel cargo + FUSE-heavy AgentFS tests + electron e2e load).
-    The recommended way to run the heavy suite is:
-        just test-in-vm-tart       (working today, Tart-based escape hatch)
-        just test-in-vm            (NixOS-backed harness — mock backend
-                                    until M37 wires real backends in)
-    Both execute the suite INSIDE a guest VM so a runaway linker or
-    leaked FUSE mount cannot OOM-kill the host. The Tart path streams
-    output to target/vm-tests/<timestamp>.log; the harness path drops
-    JUnit XML at target/nextest/test-in-vm/junit.xml.
-    If you are running this from a CI worker that ALREADY isolates the
-    test run (its own container, VM, or runner sandbox), set
-    AH_TEST_ALL_ACK=1 in the environment to skip this warning.
-    Otherwise, press Ctrl-C in the next 5 seconds to abort.
+    NOTE: 'just test-all' is a broad compatibility alias and currently
+    delegates to 'just test-rust'. For issue fixing, prefer calling the
+    concrete suite target directly so the scope is explicit.
+    Set AH_TEST_ALL_ACK=1 to skip this notice.
     =======================================================================
     WARN
     if [ "${AH_TEST_ALL_ACK:-0}" != "1" ]; then sleep 5; fi

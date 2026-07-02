@@ -21,28 +21,17 @@ Top-level `ah` subcommands relevant to agent-driven work:
 # Testing your changes
 
 > [!CAUTION]
-> **NEVER run `just test-all` on the host.** Workspace-wide AH test
-> invocations are known to lock up macOS developer machines (heavy
-> parallel cargo + FUSE-heavy AgentFS tests + electron e2e load).
-> Implementation agents must use **`just test-in-vm`** to exercise the
-> heavy suite — this runs the tests inside a NixOS aarch64 guest VM
-> via the M35 test-isolation harness and pulls the JUnit XML back to
-> the host at `target/nextest/test-in-vm/junit.xml`.
->
-> The same applies to any equivalent invocation that triggers a full
-> workspace `cargo nextest run --workspace`. If you find yourself
-> tempted to run the whole suite "to be safe," that's exactly the
-> moment to use `just test-in-vm` instead.
+> **Do not run `just test-all` as a reflex on the host.** It chains broad
+> Rust, WebUI, Electron, and benchmark work and is rarely the right first
+> diagnostic command. Start Rust triage with `just test-rust`, then use
+> focused `just test-*` targets while iterating.
 
-- For the heavy / workspace-wide suite: **`just test-in-vm`** (full
-  suite) or **`just test-in-vm <crate>`** (one crate, e.g.
-  `just test-in-vm agentfs`). This is the ONLY safe way to run the
-  full suite on a developer machine.
-- For a single small library crate you've already proven safe on the
-  host: `just test-rust-package <name>` runs on the host inside the
-  Nix devshell.
-- For a single test by name (inside the host-safe surface):
-  `just test-rust-single test_name`.
+- For the Rust workspace baseline: `just test-rust`.
+- For a single crate: `just test-rust-package <name>`.
+- For a single test by name: `just test-rust-single test_name`.
+- Use `just test-in-vm` when specifically validating the VM isolation
+  harness, reproducing VM-only behavior, or when a host-side run needs
+  guest isolation for a known reason.
 - Lint the codebase with `just lint-rust`. Don't disable lints just to
   make the linter happy. ALWAYS try to fix the code first.
 - Once tests and lints pass, run `prek run` to catch any remaining
@@ -55,7 +44,7 @@ tests firsts, one by one:
 
 `just test-rust-single test_name`
 
-ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts. For anything workspace-wide use `just test-in-vm` — never `just test-all` on the host.
+ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts. Use `just test-rust` for the Rust workspace baseline, then narrow with `just test-rust-single` or `just test-rust-package`.
 
 After test failures, use `just test-results-output <test_name>` to retrieve captured failure output from the JUnit XML report. Run `just test-results` for a summary, or `just test-results-failures` for all failure logs at once.
 
