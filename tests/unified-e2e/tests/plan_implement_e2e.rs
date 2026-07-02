@@ -21,17 +21,39 @@ use tempfile::TempDir;
 // ---------------------------------------------------------------------------
 
 fn ah_binary_path() -> Option<PathBuf> {
-    // Look in target/debug first (built by `cargo build -p ah-cli`)
+    // Cargo sets CARGO_BIN_EXE_ah when `ah` is a dependency bin of this test
+    // package; honor it first because it already tracks CARGO_TARGET_DIR.
+    if let Some(bin) = option_env!("CARGO_BIN_EXE_ah") {
+        let p = PathBuf::from(bin);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+
+    // Otherwise look under the Cargo target directory, honoring
+    // CARGO_TARGET_DIR (relative values resolve against the workspace root)
+    // so a relocated build directory is still found.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                repo_root.join(path)
+            }
+        }
+        None => repo_root.join("target"),
+    };
 
-    let debug_path = repo_root.join("target/debug/ah");
+    let debug_path = target_dir.join("debug/ah");
     if debug_path.exists() {
         return Some(debug_path);
     }
 
     // Try release build
-    let release_path = repo_root.join("target/release/ah");
+    let release_path = target_dir.join("release/ah");
     if release_path.exists() {
         return Some(release_path);
     }

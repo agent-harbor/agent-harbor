@@ -12,6 +12,7 @@ echo "Building AgentFS FSKit Extension dependencies..."
 # Get the project root (assuming this script is in apps/macos/AgentHarbor/)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../" && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
 LIBS_DIR="$SCRIPT_DIR/libs"
 
 echo "Script dir: $SCRIPT_DIR"
@@ -35,9 +36,9 @@ cargo build --release -p agentfs-fskit-sys -p agentfs-fskit-bridge -p agentfs-co
 # Copy the built libraries to the Swift project
 echo "Copying Rust libraries to Swift project..."
 mkdir -p "$LIBS_DIR"
-cp "$PROJECT_ROOT/target/release/libagentfs_fskit_sys.a" "$LIBS_DIR/"
-cp "$PROJECT_ROOT/target/release/libagentfs_fskit_bridge.a" "$LIBS_DIR/"
-cp "$PROJECT_ROOT/target/release/libagentfs_ffi.a" "$LIBS_DIR/"
+cp "$TARGET_ROOT/release/libagentfs_fskit_sys.a" "$LIBS_DIR/"
+cp "$TARGET_ROOT/release/libagentfs_fskit_bridge.a" "$LIBS_DIR/"
+cp "$TARGET_ROOT/release/libagentfs_ffi.a" "$LIBS_DIR/"
 
 echo "Rust build complete. Libraries are ready for Swift linking."
 echo "You can now build the Swift extension with: xcodebuild"

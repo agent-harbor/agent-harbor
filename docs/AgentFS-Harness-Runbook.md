@@ -28,7 +28,7 @@ cargo build -p fs-snapshots-test-harness \
     --features git,zfs,btrfs,agentfs
 ```
 
-The binary is written to `target/debug/fs-snapshots-harness-driver`.
+The binary is written to `target/debug/fs-snapshots-harness-driver` (or under `$CARGO_TARGET_DIR` if set).
 
 ## 3. Running the provider matrix via `cargo test`
 
@@ -53,7 +53,7 @@ When debugging a single provider it is often faster to invoke the driver
 manually:
 
 ```bash
-target/debug/fs-snapshots-harness-driver provider-matrix --provider git
+"${CARGO_TARGET_DIR:-target}"/debug/fs-snapshots-harness-driver provider-matrix --provider git
 ```
 
 Replace `git` with `zfs`, `btrfs`, or `agentfs` as needed. The driver emits a
@@ -73,7 +73,7 @@ just start-ah-fs-snapshots-daemon
 # per-run socket/runtime directory so every workspace/matrix shard is isolated
 SOCKET_DIR="$(mktemp -d /tmp/agentfs-interpose.XXXXXX)"
 SOCKET_PATH="$SOCKET_DIR/agentfs.sock"
-target/debug/ah-fs-snapshots-daemonctl \
+"${CARGO_TARGET_DIR:-target}"/debug/ah-fs-snapshots-daemonctl \
   interpose mount \
   --repo-root "$(pwd)/tests/fixtures/repos/provider-agentfs" \
   --socket-path "$SOCKET_PATH" \
@@ -84,9 +84,9 @@ target/debug/ah-fs-snapshots-daemonctl \
 # the hint passed above)
 export AGENTFS_INTERPOSE_SOCKET="$SOCKET_PATH"
 export AH_ENABLE_AGENTFS_PROVIDER=1
-export DYLD_INSERT_LIBRARIES="$(pwd)/target/debug/libagentfs_interpose_shim.dylib"
+export DYLD_INSERT_LIBRARIES="$(pwd)/${CARGO_TARGET_DIR:-target}/debug/libagentfs_interpose_shim.dylib"
 
-target/debug/fs-snapshots-harness-driver provider-matrix --provider agentfs
+"${CARGO_TARGET_DIR:-target}"/debug/fs-snapshots-harness-driver provider-matrix --provider agentfs
 ```
 
 Use `ah-fs-snapshots-daemonctl interpose status --json` to verify PID/socket

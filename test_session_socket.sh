@@ -6,12 +6,14 @@
 
 set -e
 
+TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+
 echo "Building ah-cli..."
 cargo build --package ah-cli --release
 
 echo "Testing session socket server..."
 echo "Terminal 1: Starting sandbox with session socket"
-timeout 10 target/release/ah agent sandbox -- bash -c 'for i in {1..5}; do echo "Line $i"; sleep 1; done' &
+timeout 10 "$TARGET_ROOT/release/ah" agent sandbox -- bash -c 'for i in {1..5}; do echo "Line $i"; sleep 1; done' &
 SANDBOX_PID=$!
 
 # Wait a moment for session socket to be created
@@ -29,7 +31,7 @@ echo "Found session socket: $SESSION_SOCK"
 
 # Test follower connection
 echo "Terminal 2: Connecting as follower..."
-timeout 5 target/release/ah show-sandbox-execution test-cmd --session-socket "$SESSION_SOCK" &
+timeout 5 "$TARGET_ROOT/release/ah" show-sandbox-execution test-cmd --session-socket "$SESSION_SOCK" &
 FOLLOWER_PID=$!
 
 # Wait for sandbox to complete

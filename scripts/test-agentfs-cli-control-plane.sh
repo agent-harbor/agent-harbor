@@ -25,6 +25,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
 
 # Configuration
 AGENTFS_MOUNT="${AGENTFS_MOUNT:-/tmp/agentfs}"
@@ -50,8 +51,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Binaries
-AH_CLI="${PROJECT_ROOT}/target/release/ah"
-CONTROL_CLI="${PROJECT_ROOT}/target/release/agentfs-control-cli"
+AH_CLI="${TARGET_ROOT}/release/ah"
+CONTROL_CLI="${TARGET_ROOT}/release/agentfs-control-cli"
 
 # Colors
 RED='\033[0;31m'

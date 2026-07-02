@@ -57,6 +57,7 @@ script_dir = Path(__file__).parent
 sys.path.insert(0, str(script_dir))
 
 from test_utils import (
+    cargo_target_dir,
     find_project_root,
     find_zfs_mount_point,
     print_command_info,
@@ -448,7 +449,7 @@ def build_ah_command(
     project_root = find_project_root()
     binary_dir = "release" if args.release else "debug"
     ah_name = "ah.exe" if sys.platform == "win32" else "ah"
-    ah_binary = project_root / "target" / binary_dir / ah_name
+    ah_binary = cargo_target_dir(project_root) / binary_dir / ah_name
 
     if args.use_ah_task:
         # Use ah task for full task management (branches, tracking)

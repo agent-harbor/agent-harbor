@@ -7,7 +7,8 @@ set -euo pipefail
 OS_NAME="$(uname -s)"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+CLI_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
 MODE="${AGENTFS_CHECK_MODE:-}"
 
 if [ -z "$MODE" ]; then

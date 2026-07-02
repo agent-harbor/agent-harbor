@@ -56,8 +56,15 @@ fn run_enforcement_test(
 
     let start_time = Instant::now();
 
-    // Build the full path to the test binary
-    let binary_path = format!("./target/debug/{}", test_type.binary_name());
+    // Build the full path to the test binary. It is built alongside
+    // sbx-helper in `<target>/debug`, so resolve it from that directory
+    // instead of a CWD-relative `./target/debug` path (which breaks when
+    // CARGO_TARGET_DIR relocates the build output).
+    let binary_path = sbx_helper_path
+        .parent()
+        .map(|dir| dir.join(test_type.binary_name()))
+        .unwrap_or_else(|| std::path::PathBuf::from(test_type.binary_name()));
+    let binary_path = binary_path.to_string_lossy().to_string();
 
     // Build the command to run sbx-helper with the test binary
     let mut cmd = Command::new(sbx_helper_path);
@@ -142,15 +149,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("cgroup enforcement test orchestrator starting");
 
-    // Get the directory where this executable is located
+    // Get the directory where this executable is located. This orchestrator is
+    // built into `<target>/debug`, so its sibling binaries (sbx-helper and the
+    // per-test binaries) live in the same directory regardless of where
+    // CARGO_TARGET_DIR relocates the build output.
     let exe_path = std::env::current_exe()?;
-    let exe_dir = exe_path.parent().unwrap_or(exe_path.as_path());
-    let project_root = exe_dir
-        .parent() // target/debug
-        .and_then(|p| p.parent()) // target
-        .unwrap_or(exe_dir); // fallback to exe dir
+    let exe_dir = exe_path.parent().unwrap_or(exe_path.as_path()).to_path_buf();
 
-    let sbx_helper_path = project_root.join("target/debug/sbx-helper");
+    let sbx_helper_path = exe_dir.join("sbx-helper");
 
     // Check if sbx-helper exists
     if !sbx_helper_path.exists() {

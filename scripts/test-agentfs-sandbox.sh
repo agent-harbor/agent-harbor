@@ -25,10 +25,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # Binaries
-AH_BINARY="${AH_BINARY:-$REPO_ROOT/target/debug/ah}"
-DAEMONCTL_BIN="${DAEMONCTL_BIN:-$REPO_ROOT/target/debug/ah-fs-snapshots-daemonctl}"
+AH_BINARY="${AH_BINARY:-$TARGET_ROOT/debug/ah}"
+DAEMONCTL_BIN="${DAEMONCTL_BIN:-$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl}"
 LOG_DIR="${LOG_DIR:-$REPO_ROOT/logs/agentfs-sandbox-$(date +%Y%m%d-%H%M%S)}"
 
 # Configuration - worktree-isolated mount point (must match daemon startup)
@@ -351,7 +352,7 @@ PY
   # is missing. This keeps `cargo test` workflows green on developer machines without
   # requiring a manual pre-step.
   if [[ "$(uname -s)" == "Linux" && $AGENTFS_MOUNT_AVAILABLE -eq 0 && $AGENTFS_SOCKET_LIVE -eq 1 ]]; then
-    local daemonctl="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
+    local daemonctl="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
     local mount_log="$LOG_DIR/auto-mount.log"
 
     if [[ -x "$daemonctl" ]] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then

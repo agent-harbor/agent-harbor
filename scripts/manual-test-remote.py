@@ -39,6 +39,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from test_utils import (  # noqa: E402
+    cargo_target_dir,
     create_timestamped_run_id,
     ensure_ah_binary,
     find_project_root,
@@ -504,8 +505,7 @@ def start_rest_mode(
     db_path = run_dir / "rest-server.sqlite"
     if args.no_build:
         binary = (
-            project_root
-            / "target"
+            cargo_target_dir(project_root)
             / ("release" if os.environ.get("AH_BUILD_RELEASE") else "debug")
             / ("ah-rest-server.exe" if sys.platform == "win32" else "ah-rest-server")
         )
@@ -636,8 +636,7 @@ def start_rust_mock_mode(
 
     if args.no_build:
         binary = (
-            project_root
-            / "target"
+            cargo_target_dir(project_root)
             / ("release" if os.environ.get("AH_BUILD_RELEASE") else "debug")
             / ("mock_server.exe" if sys.platform == "win32" else "mock_server")
         )

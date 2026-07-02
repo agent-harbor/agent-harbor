@@ -56,10 +56,22 @@ mod fuse_tests {
     impl DaemonMount {
         fn new() -> Result<Self, String> {
             // Locate daemonctl binary — release/debug under the workspace target dir.
+            // Honor CARGO_TARGET_DIR (relative values resolve against the
+            // workspace root) so a relocated build directory is still found.
             let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let workspace_root =
                 crate_dir.parent().and_then(|p| p.parent()).expect("workspace root");
-            let target = workspace_root.join("target");
+            let target = match std::env::var_os("CARGO_TARGET_DIR") {
+                Some(dir) => {
+                    let path = PathBuf::from(dir);
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        workspace_root.join(path)
+                    }
+                }
+                None => workspace_root.join("target"),
+            };
             let daemonctl = ["release", "debug"]
                 .iter()
                 .map(|p| target.join(p).join("ah-fs-snapshots-daemonctl"))

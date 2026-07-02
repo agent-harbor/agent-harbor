@@ -39,8 +39,8 @@ If you prefer to build manually:
 cargo build --release -p agentfs-fskit-sys -p agentfs-fskit-bridge
 
 # Copy libraries (adjust paths as needed)
-cp ../../../target/release/libagentfs_fskit_sys.a libs/
-cp ../../../target/release/libagentfs_fskit_bridge.a libs/
+cp "${CARGO_TARGET_DIR:-../../../target}"/release/libagentfs_fskit_sys.a libs/
+cp "${CARGO_TARGET_DIR:-../../../target}"/release/libagentfs_fskit_bridge.a libs/
 
 # Then build in Xcode
 ```

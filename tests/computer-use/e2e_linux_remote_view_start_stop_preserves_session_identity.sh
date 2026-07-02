@@ -12,6 +12,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 echo "=== e2e_linux_remote_view_start_stop_preserves_session_identity ==="
 
@@ -46,7 +47,7 @@ fi
 # -----------------------------------------------------------------------
 echo "==> Building ah CLI..."
 cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
-AH="$REPO_ROOT/target/debug/ah"
+AH="$TARGET_ROOT/debug/ah"
 
 # -----------------------------------------------------------------------
 # Step 1: Capture initial session state

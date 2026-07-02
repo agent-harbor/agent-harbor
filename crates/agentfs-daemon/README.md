@@ -36,7 +36,7 @@ Or build and run:
 
 ```bash
 cargo build --release --bin agentfs-daemon
-./target/release/agentfs-daemon /tmp/agentfs.sock
+./"${CARGO_TARGET_DIR:-target}"/release/agentfs-daemon /tmp/agentfs.sock
 ```
 
 ## Configuration

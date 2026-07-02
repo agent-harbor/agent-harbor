@@ -114,7 +114,7 @@ direnv allow  # or: nix develop
 cargo build --bin ah
 ```
 
-The binary will be at `./target/debug/ah`.
+The binary will be at `./target/debug/ah` (or under `$CARGO_TARGET_DIR` if set).
 
 For a release build:
 
@@ -122,7 +122,7 @@ For a release build:
 cargo build --release --bin ah
 ```
 
-The release binary will be at `./target/release/ah`.
+The release binary will be at `./target/release/ah` (or under `$CARGO_TARGET_DIR` if set).
 
 ## Verify Installation
 

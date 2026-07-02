@@ -10,6 +10,7 @@ to reduce code duplication and maintain consistency.
 """
 
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,12 @@ def find_project_root():
         current = current.parent
     # Fallback to parent of script if Cargo.toml not found
     return Path(__file__).resolve().parent
+
+
+def cargo_target_dir(project_root):
+    """Return Cargo's build output dir, honoring CARGO_TARGET_DIR."""
+    override = os.environ.get("CARGO_TARGET_DIR")
+    return Path(override) if override else (Path(project_root) / "target")
 
 
 def find_zfs_mount_point():
@@ -139,7 +146,7 @@ def _exe(name: str) -> str:
 def ensure_ah_binary(project_root: Path, *, release: bool = False) -> Path:
     """Ensure the `ah` CLI binary is built and return its path."""
     profile = "release" if release else "debug"
-    binary = project_root / "target" / profile / _exe("ah")
+    binary = cargo_target_dir(project_root) / profile / _exe("ah")
     if binary.exists():
         return binary
 

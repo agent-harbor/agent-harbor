@@ -2377,7 +2377,7 @@ ssh user@192.168.1.10 'systemctl status ah-followerd'
 # Success: active (running)
 
 # Test deployment works (will be used in M20)
-scp -P 22 ./target/release/ah-followerd user@192.168.1.10:/tmp/
+scp -P 22 ./"${CARGO_TARGET_DIR:-target}"/release/ah-followerd user@192.168.1.10:/tmp/
 ssh user@192.168.1.10 'sudo systemctl stop ah-followerd && sudo cp /tmp/ah-followerd /usr/local/bin/ && sudo systemctl start ah-followerd'
 ssh user@192.168.1.10 '/usr/local/bin/ah-followerd --version'
 # Success: new version deployed

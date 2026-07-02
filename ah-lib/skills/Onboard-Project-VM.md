@@ -237,7 +237,7 @@ tart_ssh "$VM_NAME" 'security find-identity -v -p codesigning | grep -q '"$CERT_
 
 # Stage 2 verification
 tart_ssh "$VM_NAME" 'pluginkit -m -p com.apple.fskit.fsmodule | grep -q "'"$EXTENSION_BUNDLE_ID"'" && \
-                     ls ~/agent-harbor/target/debug/agentfs-e2e-test-helper'
+                     ls ~/agent-harbor/"${CARGO_TARGET_DIR:-target}"/debug/agentfs-e2e-test-helper'
 
 # Stage 3 verification (just confirms cargo can find everything)
 tart_ssh "$VM_NAME" 'cd ~/agent-harbor && nix develop --command cargo check --workspace 2>&1 | tail -3'

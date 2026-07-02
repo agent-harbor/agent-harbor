@@ -7,6 +7,8 @@
 
 set -euo pipefail
 
+TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+
 cd "$(dirname "$0")/../.."
 
 echo "🎯 Creating interactive demo..."
@@ -121,13 +123,13 @@ RUST
 
 echo "📦 Compiling demo..."
 rustc --edition 2021 \
-  -L target/debug/deps \
-  --extern ah_core=target/debug/libah_core.rlib \
-  --extern ah_repo=target/debug/libah_repo.rlib \
-  --extern ah_repo_providers=target/debug/libah_repo_providers.rlib \
-  --extern tokio=target/debug/deps/libtokio-*.rlib \
-  --extern anyhow=target/debug/deps/libanyhow-*.rlib \
-  --extern serde_json=target/debug/deps/libserde_json-*.rlib \
+  -L $TARGET_ROOT/debug/deps \
+  --extern ah_core=$TARGET_ROOT/debug/libah_core.rlib \
+  --extern ah_repo=$TARGET_ROOT/debug/libah_repo.rlib \
+  --extern ah_repo_providers=$TARGET_ROOT/debug/libah_repo_providers.rlib \
+  --extern tokio=$TARGET_ROOT/debug/deps/libtokio-*.rlib \
+  --extern anyhow=$TARGET_ROOT/debug/deps/libanyhow-*.rlib \
+  --extern serde_json=$TARGET_ROOT/debug/deps/libserde_json-*.rlib \
   /tmp/repo_catalog_demo.rs \
   -o /tmp/repo_catalog_demo 2>/dev/null || {
 

@@ -43,7 +43,8 @@ from typing import List, Optional
 # Relative to the repository root (the directory containing this script's
 # parent ``scripts/`` directory).
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_NEXTEST_DIR = _REPO_ROOT / "target" / "nextest"
+_TARGET_DIR = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else (_REPO_ROOT / "target")
+_NEXTEST_DIR = _TARGET_DIR / "nextest"
 _KNOWN_PROFILES = ("default", "single")
 
 

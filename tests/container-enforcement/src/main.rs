@@ -78,11 +78,12 @@ async fn main() -> anyhow::Result<()> {
         if in_exe_dir.exists() {
             return in_exe_dir;
         }
-        let project_root = exe_dir
-            .parent() // target/debug -> target
-            .and_then(|p| p.parent()) // target -> project root
-            .unwrap_or(exe_dir);
-        project_root.join(format!("target/debug/{}", name))
+        // Fallback: honor CARGO_TARGET_DIR so a relocated build directory is
+        // still searched under `<target>/debug`.
+        if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            return std::path::PathBuf::from(target_dir).join("debug").join(name);
+        }
+        in_exe_dir
     };
 
     let podman_tester_path = find_binary("podman_container_tester");

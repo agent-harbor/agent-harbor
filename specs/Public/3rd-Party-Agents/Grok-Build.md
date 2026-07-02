@@ -933,7 +933,7 @@ EOF
 
 ```bash
 cargo build -p llm-api-proxy
-./target/debug/llm-api-proxy test-server \
+./"${CARGO_TARGET_DIR:-target}"/debug/llm-api-proxy test-server \
   --port 18091 \
   --scenario-file tests/scenarios/basic/simple_text_short.yaml \
   --agent-type codex \
@@ -1052,10 +1052,10 @@ headless mode (M7 retest with Grok tool profile).
 `just test-mitm-grok` does not exist yet (M17). Ad-hoc prototype:
 
 ```bash
-SHIM=target/debug/libah_command_trace_shim.so
+SHIM="${CARGO_TARGET_DIR:-target}"/debug/libah_command_trace_shim.so
 cargo build -p ah-command-trace-shim -p llm-api-proxy
 
-./target/debug/llm-api-proxy raw-tls-mitm-launch \
+./"${CARGO_TARGET_DIR:-target}"/debug/llm-api-proxy raw-tls-mitm-launch \
   --origin 104.18.29.234:443 \
   --out-dir /tmp/grok-mitm-out \
   --route cli-chat-proxy.grok.com=https://cli-chat-proxy.grok.com \

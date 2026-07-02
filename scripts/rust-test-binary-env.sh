@@ -18,7 +18,8 @@ if [[ $# -eq 0 ]]; then
 fi
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-target_debug="$repo_root/target/debug"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$repo_root/target}"
+target_debug="$TARGET_ROOT/debug"
 
 exec env \
   "AH_CLI_BINARY=$target_debug/ah" \

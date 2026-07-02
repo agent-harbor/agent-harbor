@@ -19,17 +19,17 @@ The Loop Driver supports three operation modes:
 cargo build -p loop-driver-poc
 
 # M0: Simple task
-./target/debug/loop-driver-poc \
+./"${CARGO_TARGET_DIR:-target}"/debug/loop-driver-poc \
   --workspace /tmp/my-project \
   --task "Create a hello world Python script"
 
 # M1: Execute a milestone from status file
-./target/debug/loop-driver-poc \
+./"${CARGO_TARGET_DIR:-target}"/debug/loop-driver-poc \
   --workspace /tmp/my-project \
   --status-file /tmp/my-project/project.status.org
 
 # M2: Full autonomous loop
-./target/debug/loop-driver-poc \
+./"${CARGO_TARGET_DIR:-target}"/debug/loop-driver-poc \
   --workspace /tmp/my-project \
   --status-file /tmp/my-project/project.status.org \
   --run-loop

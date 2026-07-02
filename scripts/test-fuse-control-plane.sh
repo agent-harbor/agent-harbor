@@ -6,6 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 LOG_ROOT="$REPO_ROOT/logs"
 TS="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/fuse-control-plane-$TS"
@@ -50,7 +51,7 @@ trap cleanup EXIT
 
 run_control() {
   local output
-  output=$(RUST_LOG=info sudo -E "$REPO_ROOT/target/debug/agentfs-control-cli" --mount "$MOUNTPOINT" "$@" 2>&1)
+  output=$(RUST_LOG=info sudo -E "$TARGET_ROOT/debug/agentfs-control-cli" --mount "$MOUNTPOINT" "$@" 2>&1)
   local status=$?
   echo "[$(date +%H:%M:%S)] [control] $* (status=$status)" >>"$LOG_FILE"
   echo "$output" >>"$LOG_FILE"

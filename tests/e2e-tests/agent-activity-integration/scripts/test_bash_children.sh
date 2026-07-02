@@ -31,6 +31,7 @@ set -euo pipefail
 
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$SCRIPT_DIR/../target}"
 TEST_BINARY="${1:-test-output}"
 PASSED=0
 FAILED=0
@@ -73,7 +74,7 @@ find_test_binary() {
   fi
 
   # Try local build directory
-  local local_path="$SCRIPT_DIR/../target/debug/$name"
+  local local_path="$TARGET_ROOT/debug/$name"
   if [ -x "$local_path" ]; then
     echo "$local_path"
     return

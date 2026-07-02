@@ -274,12 +274,13 @@ baked `/usr/local/bin/ah` matches the host build:
 
 ```sh
 CODEX_HOST_PATH=$HOME/.cache/ah-vm-deps/codex \
-  direnv exec . target/debug/ah vm rebuild --orchestrator tart .ah/vm-recipe.toml
+  direnv exec . "${CARGO_TARGET_DIR:-target}"/debug/ah vm rebuild --orchestrator tart .ah/vm-recipe.toml
 ```
 
 The SC5 bootstrap script (`scripts/dev-vm/stages/agent-harbor-bootstrap.sh`)
 now refreshes the in-VM `ah` binary from the host's `target/debug/ah`
-via the `host-ah` share on every rebuild, so a `cargo build -p ah-cli`
+(or `$CARGO_TARGET_DIR` if set) via the `host-ah` share on every rebuild,
+so a `cargo build -p ah-cli`
 
 - `ah vm rebuild` cycle reliably rolls the in-VM daemon forward. The
   script also rewrites the binary's libiconv `install_name` to
@@ -431,7 +432,8 @@ on every `ah vm rebuild`:
   serves only as the marker `probe_mitm_ca()` requires before the
   recorder lights up the MITM env-var injection path.
 - **Command-trace shim.** The host's
-  `target/release/libah_command_trace_shim.dylib` (built by
+  `target/release/libah_command_trace_shim.dylib` (or `$CARGO_TARGET_DIR` if
+  set; built by
   `cargo build -p ah-command-trace-shim --release`) ships into
   `/usr/local/lib/ah-trace-shim.dylib`. The libiconv `install_name`
   gets rewritten to the dyld-shared-cache path and the dylib is

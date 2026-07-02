@@ -38,13 +38,24 @@ pub fn ah_binary_path() -> PathBuf {
     }
     // `tests/e2e-tests/review-harness` → walk up 3 levels to the workspace root.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
+    let workspace_root = manifest_dir
         .ancestors()
         .nth(3)
-        .expect("manifest dir should have at least 3 ancestors")
-        .join("target")
-        .join("debug")
-        .join("ah")
+        .expect("manifest dir should have at least 3 ancestors");
+    // Honor CARGO_TARGET_DIR (relative values resolve against the workspace
+    // root) so a relocated build directory is still found.
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        }
+        None => workspace_root.join("target"),
+    };
+    target_dir.join("debug").join("ah")
 }
 
 /// Behaviour the shim should adopt for a single invocation. Encoded into the

@@ -6,7 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
-AH_BIN=${AH_NIXOS_SWITCH_AH_BIN:-"$REPO_ROOT/target/debug/ah"}
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+AH_BIN=${AH_NIXOS_SWITCH_AH_BIN:-"$TARGET_ROOT/debug/ah"}
 NIX_BUILD=(nix-build --option experimental-features "nix-command flakes")
 
 die() {

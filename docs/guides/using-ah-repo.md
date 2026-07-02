@@ -16,7 +16,7 @@ Scan your code directories:
 
 ```bash
 # Using the built binary
-./target/debug/ah repo scan
+"${CARGO_TARGET_DIR:-target}"/debug/ah repo scan
 
 # Or if installed
 ah repo scan

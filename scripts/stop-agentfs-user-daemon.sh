@@ -9,6 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 SESSION_DIR="${AGENTFS_USER_SESSION_DIR:-$REPO_ROOT/logs/agentfs-user-latest}"
 METADATA_FILE="$SESSION_DIR/metadata.json"
@@ -63,7 +64,7 @@ PY
   "$METADATA_FILE"
 )
 
-CTL_BIN="${AGENTFS_DAEMONCTL_BIN:-$REPO_ROOT/target/debug/ah-fs-snapshots-daemonctl}"
+CTL_BIN="${AGENTFS_DAEMONCTL_BIN:-$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl}"
 
 echo "Stopping user-mode AgentFS daemon (session: $SESSION_DIR)"
 

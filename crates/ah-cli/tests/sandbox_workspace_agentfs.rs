@@ -57,6 +57,28 @@ fn init_tracing() {
     });
 }
 
+/// Resolve a workspace binary path for tests.
+///
+/// Prefers Cargo's compile-time `CARGO_BIN_EXE_<name>` (set for binaries that
+/// are targets/dependencies of this test package and already honoring
+/// `CARGO_TARGET_DIR`). Falls back to `$CARGO_TARGET_DIR/debug/<name>` (with
+/// `target` as the default) so the path tracks a relocated build directory.
+fn workspace_bin(name: &str) -> std::path::PathBuf {
+    let var = format!("CARGO_BIN_EXE_{name}");
+    if let Ok(path) = std::env::var(&var) {
+        return std::path::PathBuf::from(path);
+    }
+    let target_dir = std::path::PathBuf::from(
+        std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()),
+    )
+    .join("debug");
+    let mut path = target_dir.join(name);
+    if cfg!(windows) {
+        path.set_extension("exe");
+    }
+    path
+}
+
 /// Tests sandbox with git snapshot provider on macOS.
 #[test]
 fn test_sandbox_workspace_git() {
@@ -69,12 +91,7 @@ fn test_sandbox_workspace_git() {
     // Skip in CI
     skip_in_ci!("macOS sandbox test not available in CI environment");
 
-    let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let binary_path = if cargo_manifest_dir.contains("/crates/") {
-        std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
-    } else {
-        std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
-    };
+    let binary_path = workspace_bin("ah");
 
     // Test 1: Git snapshot provider explicitly requested
     let mut cmd = Command::new(&binary_path);
@@ -162,12 +179,7 @@ fn test_sandbox_git_snapshot_isolation() {
     // Skip in CI
     skip_in_ci!("macOS git snapshot test not available in CI environment");
 
-    let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let binary_path = if cargo_manifest_dir.contains("/crates/") {
-        std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
-    } else {
-        std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
-    };
+    let binary_path = workspace_bin("ah");
 
     let host_marker = std::path::Path::new("git_sandbox_isolation_marker.txt");
     if host_marker.exists() {
@@ -244,12 +256,7 @@ fn test_macos_sandbox_integration() {
     info!("Testing macOS sandbox integration with Seatbelt profiles");
 
     // Build path to the ah binary
-    let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let binary_path = if cargo_manifest_dir.contains("/crates/") {
-        std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
-    } else {
-        std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
-    };
+    let binary_path = workspace_bin("ah");
 
     // Test 1: Basic sandbox execution with default settings
     info!("Test 1: Basic sandbox execution");
@@ -471,12 +478,7 @@ fn test_ah_macos_launcher_binary_wrapper() {
     info!("Testing ah-macos-launcher binary wrapper functionality");
 
     // Build path to the ah-macos-launcher binary
-    let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let binary_path = if cargo_manifest_dir.contains("/crates/") {
-        std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah-macos-launcher")
-    } else {
-        std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah-macos-launcher")
-    };
+    let binary_path = workspace_bin("ah-macos-launcher");
 
     // Check if binary exists
     if !binary_path.exists() {
@@ -670,12 +672,7 @@ fn test_sandbox_agentfs_daemon_reuse() {
         info!("Testing AgentFS daemon reuse functionality");
 
         // Build path to the ah binary
-        let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let binary_path = if cargo_manifest_dir.contains("/crates/") {
-            std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
-        } else {
-            std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
-        };
+        let binary_path = workspace_bin("ah");
 
         // Create a temporary directory for the daemon socket
         let temp_dir = std::env::temp_dir().join("ah-agentfs-test");
@@ -689,11 +686,7 @@ fn test_sandbox_agentfs_daemon_reuse() {
 
         // Start AgentFS daemon manually
         info!("Starting AgentFS daemon");
-        let daemon_binary = if cargo_manifest_dir.contains("/crates/") {
-            std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/agentfs-daemon")
-        } else {
-            std::path::Path::new(&cargo_manifest_dir).join("target/debug/agentfs-daemon")
-        };
+        let daemon_binary = workspace_bin("agentfs-daemon");
 
         // Only try to start daemon if binary exists
         if !daemon_binary.exists() {
@@ -960,12 +953,7 @@ fn test_sandbox_workspace_agentfs_managed() {
     {
         use std::process::Command;
 
-        let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let binary_path = if cargo_manifest_dir.contains("/crates/") {
-            std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
-        } else {
-            std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
-        };
+        let binary_path = workspace_bin("ah");
 
         // Test 1: AgentFS provider explicitly requested (should start its own daemon)
         let mut cmd = Command::new(&binary_path);

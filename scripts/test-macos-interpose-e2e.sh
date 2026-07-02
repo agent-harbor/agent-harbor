@@ -22,6 +22,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -36,7 +37,7 @@ TESTS_PASSED=0
 TESTS_FAILED=0
 
 # CLI binary
-AH_CLI="$REPO_ROOT/target/debug/ah"
+AH_CLI="$TARGET_ROOT/debug/ah"
 
 # Daemon socket
 DAEMON_SOCKET="${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-$HOME/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock}"

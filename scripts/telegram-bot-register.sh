@@ -25,14 +25,15 @@ fi
 # Find the `ah` binary.  Prefer the workspace's debug build if it's around
 # (matches the contributors' usual loop); fall back to the system PATH.
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 AH_BIN=""
-if [ -x "${ROOT_DIR}/target/debug/ah" ]; then
-  AH_BIN="${ROOT_DIR}/target/debug/ah"
+if [ -x "${TARGET_ROOT}/debug/ah" ]; then
+  AH_BIN="${TARGET_ROOT}/debug/ah"
 elif command -v ah >/dev/null 2>&1; then
   AH_BIN="$(command -v ah)"
 else
   echo "Couldn't find the 'ah' binary on PATH and no debug build at"
-  echo "  ${ROOT_DIR}/target/debug/ah"
+  echo "  ${TARGET_ROOT}/debug/ah"
   echo "Build one with:  cargo build --bin ah -p ah-cli"
   exit 1
 fi
