@@ -78,22 +78,16 @@ user's arbitrary installed browser for ongoing work:
   observation logs. Both are addressed by runtime awareness, not by assuming a fixed
   environment.
 
-**Session acquisition MUST NOT depend on automating the user's browser.** Two
-mechanisms, in priority order:
+**Session acquisition MUST NOT depend on automating the user's browser.** There are two
+mechanisms; the **operational order tries the low-friction one first and falls back to the
+reliable one** (the end-to-end sequence — check status → survey → import → interactive
+login → import result — is specified in
+[Agent Browser Profiles → Login Acquisition Workflow](../Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow)):
 
-1. **Controlled real-browser login — the reliable path.** [normative] For providers that
-   block embedded frameworks (Google OAuth) or when no importable session exists, Agent
-   Harbor launches a **real, non-Electron browser** (the user's installed
-   Chrome/Chromium, resolved at runtime via the browser-detection module below) pointed
-   at the **same profile directory** the automation reads, surfaced through the
-   remote-display. Because it is a genuine browser it is accepted by identity providers,
-   and it presents **real browser chrome** (address bar, back/forward/reload) so the user
-   can navigate the login and verify the login origin. Cookie-store encryption MUST be
-   pinned consistently (`--password-store=basic` on Linux) so the Electron automation can
-   read the session the login establishes.
-2. **Best-effort session import from the user's browser — the convenience path.** When
-   the user already has a session in an installed browser, Agent Harbor MAY import it to
-   avoid re-login. This is **best-effort, with graceful fallback to path 1**, because:
+1. **Best-effort session import from the user's browser — tried first (zero friction).**
+   When the user already has a session in an installed browser, Agent Harbor imports it to
+   avoid re-login. It is **best-effort and MUST fall back to interactive login** (mechanism
+   2) when no importable session exists or the store is unreadable, because:
    - Cookie encryption is a per-browser / per-OS / per-version matrix (Firefox
      `cookies.sqlite` is plaintext; Chromium uses OS keystores; Safari's store is
      sandboxed behind Full Disk Access).
@@ -106,6 +100,20 @@ mechanisms, in priority order:
    The most durable form of import is a **user-installed browser extension** that reads
    the session via the legitimate extension API (survives App-Bound Encryption; works on
    Chromium/Firefox, not Safari), rather than raw cookie-DB extraction.
+2. **Controlled interactive login — the reliable fallback.** [normative] When nothing is
+   importable, Agent Harbor walks the user through login in a browser it can drive. For
+   providers that block embedded frameworks (Google OAuth) this MUST be a **real,
+   non-Electron browser** (the user's installed Chrome/Chromium, resolved at runtime via
+   the browser-detection module below) pointed at the **same profile directory** the
+   automation reads; other providers' native flows may use the Electron host. Because a
+   real browser is a genuine browser it is accepted by identity providers and presents
+   **real browser chrome** (address bar, back/forward/reload) so the user can navigate the
+   login and verify the origin. How the viewport is surfaced depends on where the AH server
+   runs — a **real top-level window** in the user's own desktop session when AH runs on the
+   user's machine, or AH's **hidden session + WebUI remote view** when it is remote/headless
+   (see the workflow doc and [User Intervention — Remote Display](#user-intervention--remote-display)).
+   Cookie-store encryption MUST be pinned consistently (`--password-store=basic` on Linux)
+   so the Electron automation can read the session the login establishes.
 
 A **browser-detection / discovery module** underpins both paths — enumerate installed
 browsers, versions, the default browser, profile paths, and per-OS cookie-store locations
@@ -165,7 +173,21 @@ Each agent gets its own desktop environment with independent clipboard, focus st
 
 ### User Intervention — Remote Display
 
-When the agent detects that user intervention is needed (expired login, CAPTCHA, UI drift), it must surface the browser viewport for interactive use. Since the agent's browser runs in an isolated display session (nested compositor on Linux, separate desktop session on Windows/macOS), **windows cannot be moved to the user's session** — a remote display protocol is required.
+When the agent detects that user intervention is needed on an **already-running
+automation session** (CAPTCHA, mid-run UI drift), it must surface that browser's viewport
+for interactive use. Because the *automation* browser runs in an isolated display session
+(nested compositor on Linux, separate desktop session on Windows/macOS) for concurrency
+and isolation, **its windows cannot be moved to the user's session** — a remote display
+protocol is required, as described below.
+
+> **Interactive *login acquisition* is a separate flow with a local shortcut.** Login
+> acquisition (see
+> [Agent Browser Profiles → Login Acquisition Workflow](../Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow))
+> launches its **own** login browser, so when the AH server runs **on the user's own
+> machine** it can open that as a **real top-level window in the user's desktop session** and
+> skip the remote-display path entirely. The remote display below is required for login
+> only when the AH server is **remote/headless**, and always for intervening on an
+> isolated, already-running automation session.
 
 #### Primary: CDP Screencast (cross-platform)
 
@@ -176,7 +198,15 @@ The simplest and most portable approach uses Chrome DevTools Protocol, which is 
 
 Agent Harbor serves these through a lightweight WebSocket-based control page that the user opens in their own browser. This works identically on Linux, Windows, and macOS — no OS-level display manipulation needed. The user sees the browser viewport in a `<canvas>` element and can click/type to complete logins or solve CAPTCHAs.
 
-**Limitations**: CDP screencast shows only the page viewport (not browser chrome like the address bar). Frame rate is limited (~10–30 fps). There is no audio. For login flows, where the user interacts with page content, this is sufficient.
+**Limitations**: CDP screencast shows only the page viewport (**not** browser chrome like
+the address bar, back/forward, or reload). Frame rate is limited (~10–30 fps). There is no
+audio. This is fine for **CAPTCHA / mid-run intervention** on an existing session, but it
+is **not** sufficient for a full interactive **login**: the user often needs to navigate
+(pick an OAuth provider, recover from a wrong turn such as a password page on an
+OAuth-only account) and to verify the login origin against phishing — all of which need
+real navigation chrome. Login therefore uses either a **real top-level browser window**
+(AH on the user's machine) or the **full-desktop VNC path** below (remote/headless AH),
+per [Login Acquisition Workflow](../Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow) — not viewport-only screencast.
 
 #### Fallback: VNC + noVNC (full desktop access)
 
@@ -192,11 +222,13 @@ When full-desktop visibility is needed (e.g., for debugging window management is
 
 #### Choosing the right approach
 
-| Scenario                       | Protocol           | Reason                                                             |
-| ------------------------------ | ------------------ | ------------------------------------------------------------------ |
-| Login / CAPTCHA intervention   | CDP Screencast     | Lightweight, cross-platform, shows the page content the user needs |
-| Debugging automation issues    | VNC + noVNC        | Full desktop view including compositor, window positioning, etc.   |
-| Recording / streaming sessions | VNC or wf-recorder | Full-fidelity capture of the compositor output                     |
+| Scenario                                    | Protocol                          | Reason                                                                                     |
+| ------------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------ |
+| Interactive login (AH on user's machine)    | Real top-level window             | No isolation to bridge; full native browser chrome for navigation/origin-verification      |
+| Interactive login (AH remote/headless)      | VNC + noVNC                       | Login needs navigation chrome (OAuth choice, recovery, origin check) that screencast lacks |
+| CAPTCHA / mid-run intervention              | CDP Screencast                    | Lightweight, cross-platform; viewport-only is enough to click/solve within one page        |
+| Debugging automation issues                 | VNC + noVNC                       | Full desktop view including compositor, window positioning, etc.                           |
+| Recording / streaming sessions              | VNC or wf-recorder                | Full-fidelity capture of the compositor output                                             |
 
 ### Provider Re-authentication Automation
 

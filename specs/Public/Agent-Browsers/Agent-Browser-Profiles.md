@@ -168,6 +168,52 @@ the migration is idempotent.
 - Profile contents may include cookies and tokens protected by OS keychains. Profiles generally do not port across different machines/OSes. Treat them as per‑user, per‑machine.
 - Never commit profile directories to source control.
 
+### Login Acquisition Workflow
+
+When an operation needs an authenticated provider session (e.g. `ah ask`, usage capture),
+Agent Harbor does **not** assume the managed profile is logged in. It follows this
+sequence:
+
+1. **Check the managed profile's login status.** Drive the automation browser at the
+   provider and run the adapter's `verifyLogin`. If authenticated, proceed — done.
+2. **Survey the user's installed browsers.** If not authenticated, enumerate the browsers
+   installed on the user's system — brand, version, default browser, profile paths, and
+   per-OS cookie-store location + encryption scheme — via the browser-detection module
+   (see [Session Acquisition and Browser Strategy](../Browser-Automation/README.md#session-acquisition-and-browser-strategy)).
+3. **Try importing an existing session (zero-friction).** For each candidate, check whether
+   it holds a valid, unexpired session for the target provider that AH can import; if one
+   imports cleanly and `verifyLogin` then passes, done — no interactive login. Import is
+   **best-effort** and subject to the encryption/robustness limits in the strategy doc and
+   the OSCrypt/re-encoding rules below (it fails closed for App-Bound-Encrypted Chrome,
+   Device-Bound sessions, or sandboxed Safari stores).
+4. **Otherwise, pick a browser AH can drive for interactive login.** For **OAuth-gated
+   providers** (e.g. any account signing in through `accounts.google.com`) this MUST be a
+   **real, non-Electron browser** — Google blocks embedded frameworks; other providers'
+   native flows may use the Electron host. (See the strategy doc.)
+5. **Surface the login to the user — locally or via remote view, decided at runtime by
+   *where the AH server runs*:**
+   - **AH server on the user's own machine (local):** a real desktop session exists, so
+     **skip the nested compositor / VNC entirely** and open the login browser as a **real
+     top-level window in the user's desktop session**. The user drives it directly, with
+     full native browser chrome.
+   - **AH server remote / headless (not the user's machine):** there is no user-visible
+     desktop, so drive the login window inside AH's **hidden desktop session** (nested
+     compositor) and ask the user to complete the login through the **WebUI remote view**
+     (wayvnc → noVNC), per
+     [User Intervention — Remote Display](../Browser-Automation/README.md#user-intervention--remote-display).
+
+   This choice affects **only how the viewport is surfaced**; the acquisition logic is
+   identical either way.
+6. **Import the confirmed session into the managed profile.** Once `verifyLogin` confirms
+   success, persist the resulting cookies into the managed profile the automation drives,
+   using the same-store or re-encoding rules in
+   [Cookie Encryption and the OSCrypt Password Store](#cookie-encryption-and-the-oscrypt-password-store-linux)
+   below. If the login browser *is* the managed profile's browser on the *same* profile
+   directory, no transfer is needed.
+
+Steps 2–3 are the zero-friction fast path; steps 4–6 are the reliable fallback. The whole
+sequence re-runs on demand whenever a session later expires.
+
 ### Cookie Encryption and the OSCrypt Password Store (Linux)
 
 A profile may be **created or logged into** by one Chromium-family process and
