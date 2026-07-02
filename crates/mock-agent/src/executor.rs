@@ -85,6 +85,11 @@ pub enum AcpAction {
     },
     PermissionRequest(AgentPermissionRequestData),
     FileReads(AgentFileReadsData),
+    /// The agent asks the user one or more questions. Translated to the
+    /// reference agent's concrete question mechanism (Claude `AskUserQuestion`
+    /// tool call) via `ah_scenario_format::agent_question::translate`
+    /// (Agent-Question-Automation M1). No real agent is launched.
+    AgentQuestion(ah_scenario_format::AgentQuestionData),
     ModeChange(ah_scenario_format::SetModeData),
     ModelChange(ah_scenario_format::SetModelData),
     Cancel,
@@ -1519,10 +1524,19 @@ fn push_actions_for_event(
                 meta: meta.clone(),
             });
         }
-        // agentQuestion translation into a concrete ACP action is
-        // Agent-Question-Automation M1; the M0 event schedules no action.
-        TimelineEvent::AgentQuestion { .. }
-        | TimelineEvent::AdvanceMs { .. }
+        // agentQuestion is translated to the reference agent's concrete question
+        // mechanism (Agent-Question-Automation M1) at emit time.
+        TimelineEvent::AgentQuestion {
+            agent_question,
+            meta,
+        } => {
+            bucket.push(ScheduledAcpAction {
+                at_ms: timeline_ms,
+                action: AcpAction::AgentQuestion(agent_question.clone()),
+                meta: meta.clone(),
+            });
+        }
+        TimelineEvent::AdvanceMs { .. }
         | TimelineEvent::Complete { .. }
         | TimelineEvent::Merge { .. }
         | TimelineEvent::Assert { .. }
@@ -1881,6 +1895,44 @@ fn actions_to_notifications(
             }),
             AcpAction::PermissionRequest(req) => {
                 permission_requests.push(req.clone());
+                None
+            }
+            AcpAction::AgentQuestion(question) => {
+                // Translate the agent-agnostic question to the reference agent's
+                // concrete mechanism (Claude `AskUserQuestion`) and surface it as
+                // a real ACP tool call carrying the capability-degraded input, so
+                // downstream consumers see the structured question rather than a
+                // silent no-op. Per-agent translation for other agents is exercised
+                // by the pure-function tests (Agent-Question-Automation M1); no
+                // real agent is launched here.
+                use ah_scenario_format::agent_question::{
+                    QuestionAgent, QuestionMechanism, translate,
+                };
+                let translation = translate(QuestionAgent::Claude, question);
+                let (tool_name, raw_input) = match &translation.mechanism {
+                    QuestionMechanism::ToolCall { tool_name, input } => {
+                        (tool_name.to_string(), Some(input.clone()))
+                    }
+                    _ => ("AskUserQuestion".to_string(), None),
+                };
+                let key = format!("agent_question_{}", tool_seq);
+                let id = agent_client_protocol_schema::ToolCallId(Arc::from(key));
+                tool_seq += 1;
+                notifications.push(SessionNotification {
+                    session_id: session_id.clone(),
+                    update: SessionUpdate::ToolCall(ToolCall {
+                        id,
+                        title: tool_name,
+                        kind: ToolKind::Other,
+                        status: agent_client_protocol_schema::ToolCallStatus::InProgress,
+                        content: vec![],
+                        locations: vec![],
+                        raw_input,
+                        raw_output: None,
+                        meta: action.meta.as_ref().map(yaml_to_json),
+                    }),
+                    meta: action.meta.as_ref().map(yaml_to_json),
+                });
                 None
             }
             AcpAction::FileReads(reads) => {

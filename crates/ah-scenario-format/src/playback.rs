@@ -5,9 +5,9 @@ use crate::{
     Result, ScenarioError,
     model::{
         AgentEditsData, AgentFileReadsData, AgentPermissionRequestData, AgentPlanData,
-        AssertionData, ChannelInboundData, ErrorData, PresenceChangeData, ResponseElement,
-        Scenario, SetModeData, SetModelData, TimelineEvent, ToolUseData, UserInputEntry,
-        extract_prompt_from_input_content, extract_text_from_content_block,
+        AgentQuestionData, AssertionData, ChannelInboundData, ErrorData, PresenceChangeData,
+        ResponseElement, Scenario, SetModeData, SetModelData, TimelineEvent, ToolUseData,
+        UserInputEntry, extract_prompt_from_input_content, extract_text_from_content_block,
     },
 };
 use serde_yaml::Value;
@@ -137,6 +137,13 @@ pub enum PlaybackEventKind {
         data: AgentPermissionRequestData,
         meta: Option<serde_yaml::Value>,
     },
+    /// The agent asks one or more questions (Agent-Question-Automation M1). The
+    /// consumer translates this to the concrete per-agent mechanism via
+    /// [`crate::agent_question::translate`].
+    AgentQuestion {
+        data: AgentQuestionData,
+        meta: Option<serde_yaml::Value>,
+    },
     ChannelInbound {
         data: ChannelInboundData,
     },
@@ -245,10 +252,17 @@ impl TimelineBuilder {
                     meta: meta.clone(),
                 });
             }
-            TimelineEvent::AgentQuestion { .. } => {
-                // Per-agent translation of agentQuestion into a concrete question
-                // mechanism is Agent-Question-Automation M1; the M0 event does not
-                // yet emit a playback event.
+            TimelineEvent::AgentQuestion {
+                agent_question,
+                meta,
+            } => {
+                // Emit the agent-agnostic question event. Consumers translate it
+                // to the concrete per-agent mechanism via
+                // `agent_question::translate` (Agent-Question-Automation M1).
+                self.push_event(PlaybackEventKind::AgentQuestion {
+                    data: agent_question.clone(),
+                    meta: meta.clone(),
+                });
             }
             TimelineEvent::ChannelInbound { channel_inbound } => {
                 self.push_event(PlaybackEventKind::ChannelInbound {

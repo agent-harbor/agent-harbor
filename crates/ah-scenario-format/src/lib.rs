@@ -3,6 +3,7 @@
 
 //! Scenario-Format parser and playback utilities shared across Agent Harbor components.
 
+pub mod agent_question;
 mod error;
 mod loader;
 mod matching;

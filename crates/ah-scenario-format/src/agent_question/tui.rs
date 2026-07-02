@@ -1,0 +1,629 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The third-party-agent **TUI question model**: a per-agent recognizer that
+//! detects an on-screen question from a vt100 screen model, plus a driver that
+//! computes the keystrokes to answer it.
+//!
+//! This is the reusable primitive that makes "automate the answer in each
+//! supported agent" testable for agents that only render their question in the
+//! terminal UI (Aider, and the TUI-driven fallback for any agent). It operates
+//! purely on a captured [`vt100::Screen`] — no live agent is launched.
+//!
+//! Design (spec §Third-Party-Agent TUI Question Model):
+//! - **Detection** recognizes the agent's question layout (prompt, option list,
+//!   selection cursor, input field) from the *settled* screen.
+//! - **Driving** computes the exact keystrokes for the `expectedAnswer`
+//!   (arrow/enter for choice lists, typed text + enter for free-form, y/n for
+//!   confirmation). The driver re-reads the screen after each keystroke batch to
+//!   confirm progress rather than firing a blind sequence — see
+//!   [`QuestionDriver::confirm_landed`].
+
+use vt100::Screen;
+
+use super::translation::QuestionAgent;
+use crate::model::{ExpectedAnswer, QuestionKind, QuestionSpec};
+
+/// One recognized selectable option on a question screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecognizedOption {
+    /// The row index (0-based) the option occupies on screen.
+    pub row: usize,
+    /// The option's visible label (list marker and cursor stripped).
+    pub label: String,
+    /// Whether the input focus cursor is currently on this option (the row the
+    /// arrow keys move relative to). For single-select radio lists focus and
+    /// selection coincide; for multi-select checkbox lists they are distinct.
+    pub focused: bool,
+    /// Whether this option is currently *chosen* (radio selected / checkbox
+    /// checked). For a fresh single-select list this matches `focused`.
+    pub selected: bool,
+}
+
+/// The shape of a recognized question on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecognizedKind {
+    /// A choice list (single or multi select). Options carry the cursor state.
+    Choice {
+        /// The presented options, in screen order.
+        options: Vec<RecognizedOption>,
+        /// Whether the UI indicated multi-select (e.g. checkboxes).
+        multi_select: bool,
+    },
+    /// A free-form text prompt with an input field.
+    FreeForm,
+    /// A yes/no confirmation prompt.
+    Confirmation,
+}
+
+/// A question detected on the settled screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecognizedQuestion {
+    /// The agent whose recognizer matched.
+    pub agent: QuestionAgent,
+    /// The recognized prompt text.
+    pub prompt: String,
+    /// The recognized question shape.
+    pub kind: RecognizedKind,
+}
+
+impl RecognizedQuestion {
+    /// The index of the currently-focused option (the row the arrow keys move
+    /// relative to), if this is a choice list.
+    pub fn focused_index(&self) -> Option<usize> {
+        match &self.kind {
+            RecognizedKind::Choice { options, .. } => options.iter().position(|o| o.focused),
+            _ => None,
+        }
+    }
+
+    /// The indices of the currently-chosen options (radio selection / checked
+    /// checkboxes), if this is a choice list.
+    pub fn selected_indices(&self) -> Vec<usize> {
+        match &self.kind {
+            RecognizedKind::Choice { options, .. } => {
+                options.iter().enumerate().filter(|(_, o)| o.selected).map(|(i, _)| i).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A single keystroke the driver injects via the recorder `inject_message`
+/// channel. Rendered to the byte sequence a PTY expects by [`Keystroke::bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keystroke {
+    /// Move the selection cursor down one option.
+    Down,
+    /// Move the selection cursor up one option.
+    Up,
+    /// Confirm / submit (Enter / carriage return).
+    Enter,
+    /// Toggle the current option (Space) — multi-select.
+    Space,
+    /// Type a literal string (free-form answers, y/n letters).
+    Type(String),
+}
+
+impl Keystroke {
+    /// The byte sequence a PTY expects for this keystroke.
+    pub fn bytes(&self) -> Vec<u8> {
+        match self {
+            // ANSI cursor keys, matching what a real terminal sends.
+            Keystroke::Down => b"\x1b[B".to_vec(),
+            Keystroke::Up => b"\x1b[A".to_vec(),
+            Keystroke::Enter => b"\r".to_vec(),
+            Keystroke::Space => b" ".to_vec(),
+            Keystroke::Type(text) => text.as_bytes().to_vec(),
+        }
+    }
+}
+
+/// Render a keystroke sequence to the single byte string the recorder's
+/// `inject_message` channel injects into the agent PTY.
+pub fn keystrokes_to_bytes(keystrokes: &[Keystroke]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for k in keystrokes {
+        out.extend(k.bytes());
+    }
+    out
+}
+
+/// Recognize a question on `screen` for `agent`, if present.
+///
+/// Returns `None` when no question layout for that agent is detected on the
+/// settled screen (so detection is never faked — a screen without the agent's
+/// question UI yields no match).
+pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQuestion> {
+    let lines = screen_lines(screen);
+    match agent {
+        QuestionAgent::Codex => recognize_codex(&lines),
+        QuestionAgent::Claude => recognize_claude(&lines),
+        QuestionAgent::Cline => recognize_cline(&lines),
+        QuestionAgent::Aider => recognize_aider(&lines),
+        QuestionAgent::Gemini => recognize_gemini(&lines),
+        // Goose/Continue/OpenCode ask structurally (no TUI question layout).
+        QuestionAgent::Goose | QuestionAgent::Continue | QuestionAgent::OpenCode => None,
+    }
+}
+
+/// The visible screen rows, in top-to-bottom order, with any surrounding
+/// box-drawing gutter stripped so a bordered dialog (e.g. Claude Code's
+/// `AskUserQuestion` panel) parses the same as an unbordered one. This is the
+/// redraw/partial-repaint tolerance the model requires (spec §Robustness): the
+/// content is recognized regardless of the chrome around it.
+fn screen_lines(screen: &Screen) -> Vec<String> {
+    let (_, cols) = screen.size();
+    screen.rows(0, cols).map(|row| strip_border(row.trim_end())).collect()
+}
+
+/// Strip a leading/trailing vertical box-drawing border (`│`, `|`) plus the one
+/// space of padding a TUI panel adds inside it, leaving the content column.
+fn strip_border(line: &str) -> String {
+    let mut s = line;
+    // Leading border + optional single padding space.
+    if let Some(rest) = s.strip_prefix('│').or_else(|| s.strip_prefix('|')) {
+        s = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+    // Trailing border + optional single padding space.
+    let mut owned = s.to_string();
+    if owned.ends_with('│') || owned.ends_with('|') {
+        owned.pop();
+        owned = owned.trim_end().to_string();
+    }
+    owned
+}
+
+/// Compute the keystrokes that answer a recognized question given the source
+/// question spec's `expectedAnswer`.
+///
+/// The recognized cursor position is honored so the arrow presses are relative
+/// to where the agent's UI currently is (no blind absolute sequence).
+pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Keystroke> {
+    match (&recognized.kind, question.kind) {
+        (RecognizedKind::Confirmation, QuestionKind::Confirmation) => {
+            let yes = question.expected_answer.confirm.unwrap_or(false);
+            vec![
+                Keystroke::Type(if yes { "y".into() } else { "n".into() }),
+                Keystroke::Enter,
+            ]
+        }
+        (RecognizedKind::FreeForm, QuestionKind::FreeForm) => {
+            let text = question.expected_answer.text.clone().unwrap_or_default();
+            vec![Keystroke::Type(text), Keystroke::Enter]
+        }
+        (
+            RecognizedKind::Choice {
+                options,
+                multi_select,
+            },
+            _,
+        ) => drive_choice(options, *multi_select, question),
+        // A confirmation asked as a choice list (allow/reject), or a free-form
+        // asked via a choice screen — resolve against the recognized options.
+        (RecognizedKind::FreeForm, QuestionKind::Confirmation) => {
+            let yes = question.expected_answer.confirm.unwrap_or(false);
+            vec![
+                Keystroke::Type(if yes { "y".into() } else { "n".into() }),
+                Keystroke::Enter,
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Compute the arrow/enter (and space, for multi-select) keystrokes to select
+/// the expected option(s) from a recognized choice list.
+fn drive_choice(
+    options: &[RecognizedOption],
+    multi_select: bool,
+    question: &QuestionSpec,
+) -> Vec<Keystroke> {
+    let targets = target_labels(question);
+    let cursor = options.iter().position(|o| o.focused).unwrap_or(0);
+
+    let mut keystrokes = Vec::new();
+
+    if multi_select {
+        // Visit each target in screen order, toggling with Space, then submit.
+        let mut positions: Vec<usize> =
+            targets.iter().filter_map(|label| option_position(options, label)).collect();
+        positions.sort_unstable();
+        let mut current = cursor;
+        for pos in positions {
+            keystrokes.extend(move_cursor(current, pos));
+            keystrokes.push(Keystroke::Space);
+            current = pos;
+        }
+        keystrokes.push(Keystroke::Enter);
+    } else {
+        // Single-select: move to the (single) target and Enter.
+        if let Some(label) = targets.first() {
+            if let Some(pos) = option_position(options, label) {
+                keystrokes.extend(move_cursor(cursor, pos));
+            }
+        }
+        keystrokes.push(Keystroke::Enter);
+    }
+
+    keystrokes
+}
+
+/// The expected option labels for a choice question, mapping ids → labels.
+fn target_labels(question: &QuestionSpec) -> Vec<String> {
+    let answer: &ExpectedAnswer = &question.expected_answer;
+    if let Some(labels) = &answer.option_labels {
+        return labels.clone();
+    }
+    if let Some(ids) = &answer.option_ids {
+        if let Some(options) = &question.options {
+            return ids
+                .iter()
+                .filter_map(|id| {
+                    options
+                        .iter()
+                        .find(|o| o.id.as_deref() == Some(id.as_str()))
+                        .map(|o| o.label.clone())
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The screen position of the option whose recognized label matches `label`,
+/// tolerating the `(Recommended)` suffix the translation may append.
+fn option_position(options: &[RecognizedOption], label: &str) -> Option<usize> {
+    options.iter().position(|o| labels_match(&o.label, label))
+}
+
+/// Whether a recognized on-screen label matches a target label, ignoring a
+/// trailing `(Recommended)` marker and surrounding whitespace.
+fn labels_match(on_screen: &str, target: &str) -> bool {
+    let strip = |s: &str| s.trim().trim_end_matches("(Recommended)").trim().to_string();
+    strip(on_screen) == strip(target)
+}
+
+/// The up/down arrow presses to move the selection cursor from `from` to `to`.
+fn move_cursor(from: usize, to: usize) -> Vec<Keystroke> {
+    let mut out = Vec::new();
+    if to > from {
+        for _ in 0..(to - from) {
+            out.push(Keystroke::Down);
+        }
+    } else {
+        for _ in 0..(from - to) {
+            out.push(Keystroke::Up);
+        }
+    }
+    out
+}
+
+/// A driver bound to an agent, used to re-read the screen after injecting a
+/// keystroke batch and confirm the input landed (spec: no blind sequences).
+pub struct QuestionDriver {
+    agent: QuestionAgent,
+}
+
+impl QuestionDriver {
+    /// Create a driver for `agent`.
+    pub fn new(agent: QuestionAgent) -> Self {
+        Self { agent }
+    }
+
+    /// Detect the question on the settled screen.
+    pub fn detect(&self, screen: &Screen) -> Option<RecognizedQuestion> {
+        recognize(self.agent, screen)
+    }
+
+    /// Compute the keystrokes to answer the detected question.
+    pub fn keystrokes(
+        &self,
+        recognized: &RecognizedQuestion,
+        question: &QuestionSpec,
+    ) -> Vec<Keystroke> {
+        drive(recognized, question)
+    }
+
+    /// Confirm, from the updated screen after one keystroke, that the focus
+    /// cursor advanced to `expected_index` (choice lists). This is the re-read
+    /// step the driver runs between injections instead of firing blind.
+    pub fn confirm_landed(&self, screen: &Screen, expected_index: usize) -> bool {
+        match self.detect(screen) {
+            Some(q) => q.focused_index() == Some(expected_index),
+            None => false,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------
+// Per-agent recognizers.
+//
+// Each recognizer describes one agent's on-screen question layout. They match
+// on the *settled* screen and tolerate leading/trailing blank rows and redraws.
+// ------------------------------------------------------------------------
+
+/// Codex `request_user_input`: a prompt line followed by numbered options; the
+/// selected option is prefixed with `›` (U+203A), unselected with two spaces.
+/// (Faithful to `codex-rs/tui/src/selection_list.rs::selection_option_row`.)
+fn recognize_codex(lines: &[String]) -> Option<RecognizedQuestion> {
+    let mut options = Vec::new();
+    let mut prompt = None;
+    for (row, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some((focused, label)) = parse_numbered_option(trimmed, '›') {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: focused,
+            });
+        } else if !trimmed.is_empty() && options.is_empty() && !is_chrome(trimmed) {
+            // The most recent non-empty, non-chrome line before the options is the prompt.
+            prompt = Some(trimmed.to_string());
+        }
+    }
+    if options.is_empty() {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Codex,
+        prompt: prompt.unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+    })
+}
+
+/// Claude Code `AskUserQuestion`: a header chip + prompt, an arrow-cursor option
+/// list (`❯` on the selected option), and a `multiSelect` hint line. Free-form
+/// via the auto-"Other" row. Faithful to the documented on-screen format.
+fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
+    let multi_select =
+        lines.iter().any(|l| l.contains("Space to select") || l.contains("multiple"));
+
+    // The option block is the contiguous run of indented / cursor-marked lines
+    // that contains the `❯` cursor. Locate the cursor row, then extend up and
+    // down over sibling option rows (lines that start with the cursor or with an
+    // option indent) — this tolerates the surrounding chrome/blank rows.
+    let cursor_row = lines.iter().position(|l| l.trim_start().starts_with('❯'))?;
+    let is_option_row = |l: &str| {
+        let stripped = l.trim_start();
+        stripped.starts_with('❯')
+            || (l.starts_with("  ")
+                && !stripped.is_empty()
+                && !stripped.ends_with('?')
+                && !is_chrome(stripped))
+    };
+
+    let mut start = cursor_row;
+    while start > 0 && is_option_row(&lines[start - 1]) {
+        start -= 1;
+    }
+    let mut end = cursor_row;
+    while end + 1 < lines.len() && is_option_row(&lines[end + 1]) {
+        end += 1;
+    }
+
+    let mut options = Vec::new();
+    for (row, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+        let (focused, rest) = strip_cursor(line.trim_start(), '❯');
+        let label = rest.trim().to_string();
+        if label.is_empty() {
+            continue;
+        }
+        options.push(RecognizedOption {
+            row,
+            label,
+            focused,
+            selected: focused,
+        });
+    }
+    if options.is_empty() {
+        return None;
+    }
+
+    // The prompt is the last question-marked line above the option block.
+    let prompt = lines[..start]
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .find(|l| l.ends_with('?'))
+        .unwrap_or("")
+        .to_string();
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Claude,
+        prompt,
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select,
+        },
+    })
+}
+
+/// Gemini CLI `ask_user`: a prompt line and a `●`/`○` (selected/unselected)
+/// radio option list, or a `[x]`/`[ ]` checkbox list for multi-select.
+fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
+    let mut options = Vec::new();
+    let mut prompt = None;
+    let mut multi_select = false;
+    for (row, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some((focused, checked, label)) = parse_checkbox_option(trimmed) {
+            multi_select = true;
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: checked,
+            });
+        } else if let Some((selected, label)) = parse_radio_option(trimmed) {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused: selected,
+                selected,
+            });
+        } else if trimmed.ends_with('?') && prompt.is_none() {
+            prompt = Some(trimmed.to_string());
+        }
+    }
+    if options.is_empty() {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Gemini,
+        prompt: prompt.unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select,
+        },
+    })
+}
+
+/// Cline `ask_followup_question`: a question line and numbered bare-string
+/// options prefixed with a `❯` cursor on the selected one.
+fn recognize_cline(lines: &[String]) -> Option<RecognizedQuestion> {
+    let mut options = Vec::new();
+    let mut prompt = None;
+    for (row, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some((focused, label)) = parse_numbered_option(trimmed, '❯') {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: focused,
+            });
+        } else if trimmed.ends_with('?') && prompt.is_none() {
+            prompt = Some(trimmed.to_string());
+        }
+    }
+    if options.is_empty() {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Cline,
+        prompt: prompt.unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+    })
+}
+
+/// Aider `confirm_ask` / `prompt_ask`: a single inline prompt line. Confirmation
+/// carries the `(Y)es/(N)o [Yes]:` suffix; free-form ends with a bare `:`
+/// input field. Faithful to `aider/io.py::confirm_ask`/`prompt_ask`.
+fn recognize_aider(lines: &[String]) -> Option<RecognizedQuestion> {
+    // The prompt is the last non-empty line (Aider prints inline at the cursor).
+    let line = lines.iter().rev().find(|l| !l.trim().is_empty())?;
+    let trimmed = line.trim();
+    if trimmed.contains("(Y)es/(N)o") {
+        Some(RecognizedQuestion {
+            agent: QuestionAgent::Aider,
+            prompt: trimmed.to_string(),
+            kind: RecognizedKind::Confirmation,
+        })
+    } else if trimmed.ends_with(':') {
+        Some(RecognizedQuestion {
+            agent: QuestionAgent::Aider,
+            prompt: trimmed.to_string(),
+            kind: RecognizedKind::FreeForm,
+        })
+    } else {
+        None
+    }
+}
+
+// ------------------------------------------------------------------------
+// Line-parsing helpers shared by the recognizers.
+// ------------------------------------------------------------------------
+
+/// Parse a numbered option line of the form `<cursor> N. Label` or `  N. Label`,
+/// where `cursor` is the agent's selection marker. Returns `(selected, label)`.
+fn parse_numbered_option(line: &str, cursor: char) -> Option<(bool, String)> {
+    let (selected, rest) = strip_cursor(line, cursor);
+    let rest = rest.trim_start();
+    // Require `N.` or `N)` at the start.
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    // consume remaining digits
+    let mut idx = 1;
+    for (i, c) in rest.char_indices().skip(1) {
+        if c.is_ascii_digit() {
+            idx = i + 1;
+        } else {
+            break;
+        }
+    }
+    let after = &rest[idx..];
+    let after = after.strip_prefix('.').or_else(|| after.strip_prefix(')'))?;
+    let label = after.trim().to_string();
+    if label.is_empty() {
+        return None;
+    }
+    Some((selected, label))
+}
+
+/// Parse a radio option `● Label` (selected) / `○ Label` (unselected).
+fn parse_radio_option(line: &str) -> Option<(bool, String)> {
+    if let Some(rest) = line.strip_prefix('●') {
+        return Some((true, rest.trim().to_string())).filter(|(_, l)| !l.is_empty());
+    }
+    if let Some(rest) = line.strip_prefix('○') {
+        return Some((false, rest.trim().to_string())).filter(|(_, l)| !l.is_empty());
+    }
+    None
+}
+
+/// Parse a checkbox option `[x] Label` (checked) / `[ ] Label` (unchecked),
+/// optionally with a leading `❯` focus cursor. Returns `(focused, checked, label)`.
+fn parse_checkbox_option(line: &str) -> Option<(bool, bool, String)> {
+    let focused = line.starts_with('❯');
+    let line = line.trim_start_matches('❯').trim_start();
+    if let Some(rest) = line.strip_prefix("[x]").or_else(|| line.strip_prefix("[X]")) {
+        let label = rest.trim().to_string();
+        return if label.is_empty() {
+            None
+        } else {
+            Some((focused, true, label))
+        };
+    }
+    if let Some(rest) = line.strip_prefix("[ ]") {
+        let label = rest.trim().to_string();
+        return if label.is_empty() {
+            None
+        } else {
+            Some((focused, false, label))
+        };
+    }
+    None
+}
+
+/// Strip a leading selection cursor `<cursor>` (with optional following space),
+/// returning `(was_present, remainder)`.
+fn strip_cursor(line: &str, cursor: char) -> (bool, &str) {
+    if let Some(rest) = line.strip_prefix(cursor) {
+        (true, rest.strip_prefix(' ').unwrap_or(rest))
+    } else {
+        (false, line)
+    }
+}
+
+/// Whether a line is UI chrome (hint/footer text) rather than a prompt/option.
+fn is_chrome(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    l.contains("↑")
+        || l.contains("↓")
+        || l.contains("enter to")
+        || l.contains("esc to")
+        || l.contains("space to select")
+        || l.contains("to submit")
+        || l.contains("use arrow")
+}

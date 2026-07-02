@@ -2832,6 +2832,7 @@ dependencies = [
  "strsim",
  "tempfile",
  "thiserror 1.0.69",
+ "vt100",
 ]
 
 [[package]]

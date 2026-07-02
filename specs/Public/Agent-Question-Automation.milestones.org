@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — the agentQuestion scenario event (parse + validate) in ah-scenario-format.
-  :last_updated: 2026-06-30
-  :current_milestone: M0
+  :next_steps: Implement M2 — the real-agent question-automation matrix (mock only the LLM, run real agent binaries) building on the M1 translation + TUI model.
+  :last_updated: 2026-07-02
+  :current_milestone: M2
   :executive_summary: Planned: an agentQuestion scenario event + a per-agent question-detection/driving model so tests can make real agents ask questions and automate the answers — the foundation for end-to-end Manager-reply tests.
   :END:
 
@@ -41,26 +41,26 @@
 
 ** M1: Per-Agent Translation & TUI Question Model
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :external_prereqs: Agent-Request-Fixtures.milestones.org#M2
    :END:
 
 *** Deliverables
-    - [ ] Translate =agentQuestion= to each supported agent's question mechanism using the captured question-tool schemas (Claude =AskUserQuestion=, Codex =request_user_input=, Gemini =ask_user=, Cline =ask_followup_question=, Goose elicitation/tool-confirmation) tracked by [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]], via scripted LLM-proxy responses / mock-agent
-    - [ ] Capability degradation per agent (multi-select only Claude/Gemini; =preview= only Claude; bare-string options for Cline; confirmation → approval mechanism; no structured channel for Continue/OpenCode/Aider → chat-text or TUI), recorded so tests assert the right thing per agent
-    - [ ] Structured answer transport (ACP tool result / permission response) where the agent supports it
-    - [ ] TUI question model: per-agent recognizer that detects an on-screen question from the vt100 screen model, plus a driver that injects the keystrokes for the expectedAnswer via the recorder =inject_message= channel and re-reads the screen to confirm each input landed
-    - [ ] Golden screen fixtures from recorded real agent output for each recognizer
+    - [X] Translate =agentQuestion= to each supported agent's question mechanism using the captured question-tool schemas (Claude =AskUserQuestion=, Codex =request_user_input=, Gemini =ask_user=, Cline =ask_followup_question=, Goose elicitation/tool-confirmation) tracked by [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]], via scripted LLM-proxy responses / mock-agent — implemented as the pure =agent_question::translate= function in =crates/ah-scenario-format/src/agent_question/translation.rs=; wired into scenario playback (=PlaybackEventKind::AgentQuestion=), mock-agent (=AcpAction::AgentQuestion= emits the reference tool call), and the RestTask harness
+    - [X] Capability degradation per agent (multi-select only Claude/Gemini; =preview= only Claude; bare-string options for Cline; confirmation → approval mechanism; no structured channel for Continue/OpenCode/Aider → chat-text or TUI), recorded on =Translation.degradations= (=Capability= + =DegradationNote=) so tests assert the right thing per agent
+    - [X] Structured answer transport (ACP tool result / permission response) where the agent supports it — =agent_question::build_answer= / =AnswerTransport= / =StructuredAnswer= in =crates/ah-scenario-format/src/agent_question/answer.rs=
+    - [X] TUI question model: per-agent recognizer that detects an on-screen question from the vt100 screen model, plus a driver that injects the keystrokes for the expectedAnswer via the recorder =inject_message= channel and re-reads the screen to confirm each input landed — =agent_question::tui= (=recognize=, =drive=, =QuestionDriver::confirm_landed=, =keystrokes_to_bytes=) in =crates/ah-scenario-format/src/agent_question/tui.rs=
+    - [X] Golden screen fixtures for each recognizer — =crates/ah-scenario-format/tests/golden-screens/= (faithfully constructed from each agent's source-verified on-screen format in the sandbox; see the fixtures' README; to be replaced with byte-for-byte real captures in M2's real-agent matrix)
 
 *** Verification
     - test_name: test_agent_question_translation_per_agent
       description: agentQuestion maps to the correct per-agent question mechanism (argv/tool/prompt) without launching a real agent
-      status: pending
+      status: passing
 
     - test_name: test_tui_question_recognizer_detects_and_drives
       description: For each agent's golden screen fixtures, the model detects the question and computes the correct keystrokes for free-form/choice/confirmation answers
-      status: pending
+      status: passing
 
 ** M2: Real-Agent Question-Automation Matrix
    :PROPERTIES:

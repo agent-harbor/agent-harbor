@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 serde_yaml = "0.9"
 strsim = "0.11"
 thiserror = { workspace = true }
+vt100 = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = "1.4"

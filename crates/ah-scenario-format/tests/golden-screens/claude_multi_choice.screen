@@ -1,0 +1,9 @@
+┌─ Languages ──────────────────────────────────────────────┐
+│ Which languages should we support?                         │
+│                                                            │
+│ ❯ Rust                                                     │
+│   TypeScript                                               │
+│   Python                                                   │
+│                                                            │
+│ Space to select multiple · Enter to submit · Esc to cancel │
+└────────────────────────────────────────────────────────────┘

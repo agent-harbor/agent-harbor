@@ -1159,6 +1159,32 @@ impl ScenarioSessionStore {
                     ),
                 )?;
             }
+            PlaybackEventKind::AgentQuestion { data, meta } => {
+                // Translate the agent-agnostic question to the reference agent's
+                // concrete mechanism (Claude `AskUserQuestion`) so the RestTask
+                // harness surfaces the structured question rather than dropping it
+                // (Agent-Question-Automation M1). No real agent is launched.
+                use ah_scenario_format::agent_question::{QuestionAgent, translate};
+                let translation = translate(QuestionAgent::Claude, &data);
+                let meta_str = meta
+                    .as_ref()
+                    .and_then(|m| serde_yaml::to_string(m).ok())
+                    .map(|s| s.replace('\n', " "));
+                self.push_event(
+                    session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!(
+                            "agent question ({}): mechanism={:?}{}",
+                            translation.agent.label(),
+                            translation.mechanism,
+                            meta_str.map(|m| format!(" meta={}", m.trim())).unwrap_or_default()
+                        ),
+                        None,
+                        timestamp_ms,
+                    ),
+                )?;
+            }
             PlaybackEventKind::ChannelInbound { data } => {
                 self.push_event(
                     session_id,

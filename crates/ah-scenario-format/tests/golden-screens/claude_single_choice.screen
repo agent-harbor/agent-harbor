@@ -1,0 +1,9 @@
+┌─ Auth method ────────────────────────────────────────────┐
+│ Which auth method?                                         │
+│                                                            │
+│ ❯ JWT (Recommended)                                        │
+│   Session cookies                                          │
+│   Other                                                    │
+│                                                            │
+│ ↑/↓ to move · Enter to submit · Esc to cancel              │
+└────────────────────────────────────────────────────────────┘
