@@ -53,6 +53,24 @@ pub struct ImplementArgs {
     /// Remote REST API server URL (skips auto-start of local server)
     #[arg(long)]
     pub remote_server: Option<String>,
+
+    /// Disable the sandbox (sandbox is enabled by default).
+    ///
+    /// Without sandbox, the agent runs directly on the host with full access
+    /// to the filesystem and network. Use with caution. This is threaded
+    /// explicitly through the loop driver to REST task creation so the
+    /// no-sandbox execution mode is stated by the operator rather than relied
+    /// upon as an accidental default.
+    #[arg(long)]
+    pub no_sandbox: bool,
+
+    /// Working copy mode for filesystem isolation.
+    ///
+    /// Accepted values: `auto|cow-overlay|worktree|in-place` (the legacy alias
+    /// `isolated` decodes to `auto`). Selects how the agent's workspace is
+    /// isolated and is mapped to the loop driver's `--working-copy-mode`.
+    #[arg(long, value_enum, default_value = "in-place")]
+    pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 }
 
 impl ImplementArgs {
@@ -75,7 +93,14 @@ impl ImplementArgs {
 
         // 3. Dry-run: show the execution plan
         if self.dry_run {
-            return print_dry_run(&selected, &path, &self.agent, self.model.as_deref());
+            return print_dry_run(
+                &selected,
+                &path,
+                &self.agent,
+                self.model.as_deref(),
+                self.working_copy,
+                self.no_sandbox,
+            );
         }
 
         // 4. Real execution -- delegate to the TypeScript loop driver
@@ -144,23 +169,20 @@ impl ImplementArgs {
             );
         }
 
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            selected_milestones,
+            &self.agent,
+            self.model.as_deref(),
+            api_url,
+            self.working_copy,
+            self.no_sandbox,
+        );
+
+        // args[0] is the cli.js path; the rest are the loop-driver arguments.
         let mut cmd = std::process::Command::new("node");
-        cmd.arg(&cli_js);
-        cmd.arg("run");
-        cmd.arg("--workspace").arg(".");
-        cmd.arg("--status-file").arg(milestones_path);
-
-        if let Some(milestones) = selected_milestones {
-            cmd.arg("--milestones").arg(milestones);
-        }
-
-        cmd.arg("--agent").arg(&self.agent);
-
-        if let Some(ref model) = self.model {
-            cmd.arg("--model").arg(model);
-        }
-
-        cmd.arg("--api-url").arg(api_url);
+        cmd.args(&args);
 
         println!("Running loop driver: node {}", cli_js.display());
         let status =
@@ -485,6 +507,8 @@ fn print_dry_run(
     file: &Path,
     agent: &str,
     model: Option<&str>,
+    working_copy: ah_fs_snapshots::WorkingCopyMode,
+    no_sandbox: bool,
 ) -> anyhow::Result<()> {
     println!("=== Dry Run: Implementation Plan ===\n");
     println!("Milestones file: {}", file.display());
@@ -492,6 +516,19 @@ fn print_dry_run(
     if let Some(m) = model {
         println!("Model: {m}");
     }
+    println!(
+        "Working copy mode: {} (loop driver: {})",
+        working_copy.as_str(),
+        working_copy_mode_to_driver_str(working_copy)
+    );
+    println!(
+        "Sandbox: {}",
+        if no_sandbox {
+            "disabled (--no-sandbox)"
+        } else {
+            "default"
+        }
+    );
     println!("Milestones to implement: {}\n", milestones.len());
 
     for (i, ms) in milestones.iter().enumerate() {
@@ -576,11 +613,44 @@ fn build_agent_prompt(ms: &Milestone) -> String {
 // Argument assembly (extracted for testability)
 // ---------------------------------------------------------------------------
 
-/// Build the argument list that `invoke_loop_driver_from` would pass to `node`.
+/// Map the CLI-facing [`ah_fs_snapshots::WorkingCopyMode`] to the loop driver's
+/// `--working-copy-mode` string.
+///
+/// The loop driver accepts `in_place | git_worktree | overlay | snapshot`
+/// (see `packages/loop-driver/src/cli.ts`), while `ah implement` exposes the
+/// spec-mandated `auto|cow-overlay|worktree|in-place` names.
+///
+/// - `in-place`    -> `in_place`
+/// - `cow-overlay` -> `overlay`
+/// - `worktree`    -> `git_worktree`
+/// - `auto`/`isolated` -> `in_place`
+///
+/// `auto` resolves to `in_place` for this local-driver path: `ah implement`
+/// runs the loop driver against the current working directory (`--workspace .`),
+/// which is the in-place execution model. Higher-fidelity isolation modes are
+/// selected explicitly.
+fn working_copy_mode_to_driver_str(mode: ah_fs_snapshots::WorkingCopyMode) -> &'static str {
+    use ah_fs_snapshots::WorkingCopyMode;
+    match mode {
+        WorkingCopyMode::InPlace => "in_place",
+        WorkingCopyMode::CowOverlay => "overlay",
+        WorkingCopyMode::Worktree => "git_worktree",
+        // `auto` (serialized `isolated`) resolves to in-place for the local
+        // driver path — see the doc comment above.
+        WorkingCopyMode::Isolated => "in_place",
+    }
+}
+
+/// Build the argument list that `invoke_loop_driver_from` passes to `node`.
 ///
 /// Returns the full argv (starting with the `cli.js` path) so tests can
 /// inspect the command line without spawning a subprocess.
-#[cfg(test)]
+///
+/// The working-copy mode is *always* emitted explicitly via
+/// `--working-copy-mode`, and `--no-sandbox` is emitted when the operator
+/// requested it, so the execution mode is stated end-to-end rather than
+/// relied upon as a default.
+#[allow(clippy::too_many_arguments)]
 fn build_loop_driver_args(
     driver_dir: &Path,
     milestones_path: &Path,
@@ -588,6 +658,8 @@ fn build_loop_driver_args(
     agent: &str,
     model: Option<&str>,
     api_url: &str,
+    working_copy: ah_fs_snapshots::WorkingCopyMode,
+    no_sandbox: bool,
 ) -> Vec<String> {
     // The cli.js path is forwarded verbatim to `node`, which accepts
     // forward-slash paths on every platform. Normalize the separator so the
@@ -617,6 +689,16 @@ fn build_loop_driver_args(
 
     args.push("--api-url".to_string());
     args.push(api_url.to_string());
+
+    // Always pass the working-copy mode explicitly.
+    args.push("--working-copy-mode".to_string());
+    args.push(working_copy_mode_to_driver_str(working_copy).to_string());
+
+    // Only pass --no-sandbox when the operator requested it. Commander treats
+    // --no-sandbox as a negation of the (default-true) `sandbox` option.
+    if no_sandbox {
+        args.push("--no-sandbox".to_string());
+    }
 
     args
 }
@@ -846,7 +928,8 @@ mod tests {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
 
-        // Basic invocation without optional fields
+        // Basic invocation without optional fields. Working-copy mode defaults
+        // to in-place and no --no-sandbox flag is emitted.
         let args = build_loop_driver_args(
             driver_dir,
             milestones_path,
@@ -854,6 +937,8 @@ mod tests {
             "claude",
             None,
             "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
         );
         assert_eq!(
             args,
@@ -868,6 +953,8 @@ mod tests {
                 "claude",
                 "--api-url",
                 "http://127.0.0.1:3001",
+                "--working-copy-mode",
+                "in_place",
             ]
         );
 
@@ -879,6 +966,8 @@ mod tests {
             "codex",
             Some("gpt-4o"),
             "http://127.0.0.1:9090",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
         );
         assert_eq!(
             args,
@@ -897,7 +986,70 @@ mod tests {
                 "gpt-4o",
                 "--api-url",
                 "http://127.0.0.1:9090",
+                "--working-copy-mode",
+                "in_place",
             ]
+        );
+    }
+
+    #[test]
+    fn test_no_sandbox_and_working_copy_flags_threaded_to_driver() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        // --no-sandbox --working-copy in-place should produce
+        // `--working-copy-mode in_place` and a trailing `--no-sandbox`.
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M2-M7"),
+            "codex",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            true,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "/opt/loop-driver/dist/cli.js",
+                "run",
+                "--workspace",
+                ".",
+                "--status-file",
+                "/repo/plan.milestones.org",
+                "--milestones",
+                "M2-M7",
+                "--agent",
+                "codex",
+                "--api-url",
+                "http://127.0.0.1:3001",
+                "--working-copy-mode",
+                "in_place",
+                "--no-sandbox",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_working_copy_mode_maps_to_driver_strings() {
+        use ah_fs_snapshots::WorkingCopyMode;
+        assert_eq!(
+            working_copy_mode_to_driver_str(WorkingCopyMode::InPlace),
+            "in_place"
+        );
+        assert_eq!(
+            working_copy_mode_to_driver_str(WorkingCopyMode::CowOverlay),
+            "overlay"
+        );
+        assert_eq!(
+            working_copy_mode_to_driver_str(WorkingCopyMode::Worktree),
+            "git_worktree"
+        );
+        // `auto` (aka isolated) resolves to in_place for the local driver path.
+        assert_eq!(
+            working_copy_mode_to_driver_str(WorkingCopyMode::Isolated),
+            "in_place"
         );
     }
 
@@ -1306,6 +1458,8 @@ mod tests {
             mode: "opaque".to_string(),
             non_interactive: false,
             remote_server: Some("http://example.com:8080".to_string()),
+            no_sandbox: false,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
         };
 
         let (url, child) = args.ensure_server().unwrap();
@@ -1322,8 +1476,16 @@ mod tests {
         let milestones_path = Path::new("/repo/plan.milestones.org");
         let api_url = "http://127.0.0.1:5555";
 
-        let args =
-            build_loop_driver_args(driver_dir, milestones_path, None, "claude", None, api_url);
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            None,
+            "claude",
+            None,
+            api_url,
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+        );
 
         // Verify --api-url is present and has the correct value
         let pos = args.iter().position(|a| a == "--api-url");

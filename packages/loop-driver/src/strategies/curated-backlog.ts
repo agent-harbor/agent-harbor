@@ -40,7 +40,7 @@ import type {
   StrategyResult,
   CustomLoopConfig,
 } from '../types.js';
-import { parseAcpCmd } from './utils.js';
+import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
 import { renderCuratedBacklogPrompt } from '../prompts/curated-backlog-prompt.js';
 import { appendProcessObservation, computeMetrics, type TranscriptEvent } from '../meta-review.js';
 
@@ -1010,7 +1010,10 @@ Leverage: high (unblocks the rest of the campaign).
         },
       ],
       workspace_path: config.workspace,
-      working_copy_mode: config.workingCopyMode,
+      ...buildExecutionModeFields({
+        workingCopyMode: config.workingCopyMode,
+        noSandbox: config.noSandbox,
+      }),
       output: {
         format: 'stream-json' as const,
         flavor: 'ah' as const,

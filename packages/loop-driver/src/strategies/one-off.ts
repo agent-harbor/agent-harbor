@@ -23,7 +23,7 @@
 
 import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';
-import { parseAcpCmd } from './utils.js';
+import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
 
 // =============================================================================
 // ONE_OFF Strategy Implementation
@@ -232,7 +232,10 @@ export class OneOffStrategy implements ExecutionStrategy {
         },
       ],
       workspace_path: config.workspace,
-      working_copy_mode: config.workingCopyMode,
+      ...buildExecutionModeFields({
+        workingCopyMode: config.workingCopyMode,
+        noSandbox: config.noSandbox,
+      }),
       output: {
         format: 'stream-json' as const,
         flavor: 'ah' as const,

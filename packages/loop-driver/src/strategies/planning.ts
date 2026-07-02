@@ -53,7 +53,7 @@ import type {
   SessionRole,
   CreateTaskRequest,
 } from '../types.js';
-import { parseAcpCmd } from './utils.js';
+import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -1506,7 +1506,10 @@ export class PlanningStrategy implements ExecutionStrategy {
         },
       ],
       workspace_path: config.workspace,
-      working_copy_mode: config.workingCopyMode,
+      ...buildExecutionModeFields({
+        workingCopyMode: config.workingCopyMode,
+        noSandbox: config.noSandbox,
+      }),
       output: {
         format: 'stream-json' as const,
         flavor: 'ah' as const,

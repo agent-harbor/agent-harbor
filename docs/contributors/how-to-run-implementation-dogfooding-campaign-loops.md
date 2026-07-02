@@ -45,9 +45,36 @@ whose first shippable slice is **Phase 1 (Linux), milestones M2–M7**.
 - If a blocking technical challenge cannot be resolved, document it in the
   milestone file as a concrete open item (failing command + evidence) and
   proceed with what can be completed — do not fake completion.
-- Use in-place working copy mode and no sandbox for this dogfooding campaign. The
-  point is to validate `ah implement`'s prompt engineering and loop
-  orchestration, not workspace isolation.
+- **Use the codex agent as the implementer** (`--agent codex`). This campaign
+  dogfoods `ah implement` driving codex over the plan.
+- **In-place, no-sandbox execution is mandatory — and it MUST be set explicitly,
+  not relied on as a default.** The campaign runs with `--no-sandbox` and
+  `--working-copy in-place`. The point is to validate `ah implement`'s prompt
+  engineering and loop orchestration, not workspace isolation — a sandbox or a
+  worktree/overlay would hide the very behavior under test.
+  - **Prerequisite infra fix:** at time of writing `ah implement` exposes **no**
+    execution-mode flag (it shells out to the loop driver with no
+    sandbox/working-copy option), so the outer agent's *first* task is to add
+    explicit `--no-sandbox` and `--working-copy <auto|cow-overlay|worktree|in-place>`
+    to `ah implement` and thread them through the loop driver to session creation,
+    with tests. The `WorkingCopyMode` enum and `--no-sandbox` already exist in
+    `crates/ah-cli/src/common_agent_flags.rs`; this is a wiring job.
+  - **Verify, don't assume:** after launch, confirm via `ah session show` / the
+    REST session record that each implementation/review session is actually
+    running **in-place, no sandbox**. If a session is sandboxed or in a worktree,
+    that is a defect to fix (add a regression test), not a default to accept.
+- **The inner implementation agent receives *nothing but the milestones file*.**
+  Its entire input is the Implementation-Agent prompt ("read the milestone file
+  and implement the next incomplete milestone") — see
+  `specs/Public/Implementation-Agent.md`. It is deliberately not told about REST,
+  the WebUI, `ah browser`, or that a campaign is running. Everything the inner
+  agent needs to know must live in the `.milestones.org` file itself.
+- **The outer supervising agent — the one reading this guide — owns all of the
+  Agent Harbor infrastructure validation.** Its job is to prove that the loop
+  driver, `ah implement`, the REST API, `ah session`, the WebUI, and `ah browser`
+  all work as expected while codex does the milestone work, and to fix any
+  infrastructure defect it uncovers (with regression coverage) so the campaign
+  reaches its end.
 
 ## What The Campaign Must Prove
 
@@ -185,18 +212,27 @@ directly — that is the command under test.
 ```bash
 target/debug/ah implement M2-M7 \
   --file "$PLAN" \
-  --agent claude \
+  --agent codex \
+  --no-sandbox \
+  --working-copy in-place \
   --mode opaque \
   --max-retries 3
 ```
 
 Notes:
 
+- **`--agent codex`** is required for this campaign (the implementer under test).
+- **`--no-sandbox --working-copy in-place` are mandatory and explicit** (see
+  Ground Rules). Do not rely on the loop driver's default — state the mode. If the
+  binary rejects these flags, that is the prerequisite infra fix to land first
+  (thread them through `ah implement` → loop driver → session creation, with
+  tests), before the campaign proper begins.
 - Use only flags the current binary documents (`--file`, `--agent`, `--dry-run`,
   `--max-retries`, `--parallel`, `--mode`, `--non-interactive`,
-  `--remote-server`). Do **not** invent conveniences such as `--follow` or
-  `--sandbox` for `ah implement`; if a needed convenience is missing, that is a
-  candidate issue to file and fix, exactly as in the issue-fixing runbook.
+  `--remote-server`, plus the newly-added `--no-sandbox` / `--working-copy`). Do
+  **not** invent conveniences such as `--follow` for `ah implement`; if a needed
+  convenience is missing, that is a candidate issue to file and fix, exactly as in
+  the issue-fixing runbook.
 - `--parallel` may be added once dependency-correct ordering is proven, to run
   independent milestones (e.g. M7) alongside others.
 - `--mode transparent` copies the loop driver for editing when you are

@@ -189,6 +189,20 @@ export const LoopConfigSchema = z.object({
   /** Working copy mode: how workspace isolation is handled */
   workingCopyMode: z.enum(['in_place', 'git_worktree', 'overlay', 'snapshot']).default('in_place'),
 
+  /**
+   * Operator's explicit sandbox choice.
+   *
+   * When `true`, task requests omit the `sandbox` field entirely. Per the REST
+   * contract + executor semantics (`crates/ah-core/src/agent_executor.rs`),
+   * launcher/ACP agents are launched with `--no-sandbox` by default and only
+   * enable the sandbox when an explicit `sandbox` config is present. Omitting
+   * `sandbox` is therefore the canonical "no sandbox" representation the
+   * contract accepts (there is no `disabled` profile / mode in the schema).
+   *
+   * Defaults to `false` (leave sandbox handling to the daemon defaults).
+   */
+  noSandbox: z.boolean().default(false),
+
   /** Maximum iterations before forced termination */
   maxIterations: z.number().int().positive().default(10),
 

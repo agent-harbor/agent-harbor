@@ -60,6 +60,11 @@ program
     'Working copy mode (in_place, git_worktree, overlay, snapshot)',
     'in_place',
   )
+  .option(
+    '--no-sandbox',
+    'Run the agent without a sandbox (task requests omit the sandbox config, ' +
+      'so launcher/ACP agents run with --no-sandbox).',
+  )
   .option('--parallel-reviews', 'Enable parallel review execution')
   .option(
     '--acp-agent-cmd <cmd>',
@@ -202,6 +207,12 @@ interface RunOptions {
   maxIterations: string;
   timeout: string;
   workingCopyMode: string;
+  /**
+   * Set to `false` by `--no-sandbox`. Commander stores `--no-<name>` flags
+   * under the positive name and defaults them to `true`, so `sandbox === false`
+   * means the operator explicitly requested no sandbox.
+   */
+  sandbox?: boolean;
   parallelReviews?: boolean;
   acpAgentCmd?: string;
   llmApiStyle?: string;
@@ -275,6 +286,9 @@ async function runCommand(options: RunOptions): Promise<void> {
     maxIterations: parseInt(options.maxIterations, 10),
     sessionTimeoutMs: parseInt(options.timeout, 10),
     workingCopyMode: options.workingCopyMode as LoopConfig['workingCopyMode'],
+    // `--no-sandbox` sets options.sandbox to false (default true). Record the
+    // operator's explicit choice so it is threaded through to task creation.
+    noSandbox: options.sandbox === false,
     parallelReviews: options.parallelReviews ?? false,
     acpAgentCmd: options.acpAgentCmd ?? defaultAcpAgentCmd(),
     llmProvider,
@@ -299,6 +313,8 @@ async function runCommand(options: RunOptions): Promise<void> {
   console.log(`  API URL: ${config.apiBaseUrl}`);
   console.log(`  Agent: ${config.agentType}`);
   console.log(`  Model: ${config.model}`);
+  console.log(`  Working Copy Mode: ${config.workingCopyMode}`);
+  console.log(`  Sandbox: ${config.noSandbox ? 'disabled (--no-sandbox)' : 'default'}`);
   if (config.dumpDir) {
     console.log(`  Dump Directory: ${config.dumpDir}`);
   }

@@ -1307,6 +1307,89 @@ mod tests {
         );
     }
 
+    /// Regression guard for the `ah implement --no-sandbox` guarantee.
+    ///
+    /// The REST `CreateTaskRequest` contract cannot *explicitly* say "disabled"
+    /// (there is no `profile` field on `SandboxConfig` and no `disabled` variant
+    /// on `SandboxMode`). The contract-accepted representation of "no sandbox"
+    /// is therefore an omitted `sandbox` field, which flows down to
+    /// `TaskLaunchParams::sandbox_profile()` returning `None`.
+    ///
+    /// This test locks the invariant that a launcher agent (codex) launched with
+    /// `sandbox_profile: None` keeps the `--no-sandbox` flag that
+    /// `get_agent_command` adds by default (i.e. the sandbox is *not* enabled),
+    /// so `ah implement --no-sandbox` is honored end-to-end.
+    #[test]
+    fn launcher_agent_without_sandbox_profile_keeps_no_sandbox_flag() {
+        use crate::task_manager::TaskLaunchParams;
+        use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let params = TaskLaunchParams::builder()
+            .repository("https://github.com/test/repo".to_string())
+            .branch("main".to_string())
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("no-sandbox regression".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .task_id("test-task-id".to_string())
+            .record(false)
+            // NOTE: sandbox_profile intentionally NOT set -> None.
+            .build()
+            .expect("params build");
+
+        // Sanity: the "no sandbox" state is represented by an absent profile.
+        assert_eq!(
+            params.sandbox_profile(),
+            None,
+            "no-sandbox is represented by an omitted sandbox profile"
+        );
+
+        let model = params.models()[0].clone();
+        let args = executor
+            .get_agent_command_with_options(
+                &params,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: None,
+                    session_socket_path: None,
+                },
+            )
+            .expect("command args");
+
+        assert!(
+            args.iter().any(|a| a == "--no-sandbox"),
+            "launcher agent with no sandbox profile must keep --no-sandbox, got args={args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--sandbox"),
+            "no --sandbox flag should be present when sandbox is not requested, got args={args:?}"
+        );
+    }
+
     #[test]
     fn recording_command_includes_session_socket_once_for_acp_agents() {
         let _env_guard = ENV_LOCK.lock().expect("env lock");
