@@ -81,6 +81,18 @@ pub struct ImplementArgs {
     /// looping forever. When omitted, the loop driver's own default applies.
     #[arg(long)]
     pub max_retries: Option<u32>,
+
+    /// Per-session timeout in milliseconds.
+    ///
+    /// Threaded to the loop driver's `--timeout`, this bounds how long the driver
+    /// waits for a single agent session (implementation, coordination, review, or
+    /// supervision) to finish before treating it as timed out. The loop driver's
+    /// own default is only 10 minutes (600000 ms), which is far too short for
+    /// real milestone implementation — a milestone that builds a crate with tests
+    /// routinely runs longer — so `ah implement` defaults this to 2 hours. Raise
+    /// it further for very large milestones.
+    #[arg(long, default_value_t = 7_200_000)]
+    pub timeout: u64,
 }
 
 impl ImplementArgs {
@@ -189,6 +201,7 @@ impl ImplementArgs {
             self.working_copy,
             self.no_sandbox,
             self.max_retries,
+            self.timeout,
         );
 
         // args[0] is the cli.js path; the rest are the loop-driver arguments.
@@ -744,6 +757,7 @@ fn build_loop_driver_args(
     working_copy: ah_fs_snapshots::WorkingCopyMode,
     no_sandbox: bool,
     max_retries: Option<u32>,
+    timeout_ms: u64,
 ) -> Vec<String> {
     // The cli.js path is forwarded verbatim to `node`, which accepts
     // forward-slash paths on every platform. Normalize the separator so the
@@ -805,6 +819,13 @@ fn build_loop_driver_args(
     // Always pass the working-copy mode explicitly.
     args.push("--working-copy-mode".to_string());
     args.push(working_copy_mode_to_driver_str(working_copy).to_string());
+
+    // Per-session timeout. The loop driver's own default (600000 ms / 10 min) is
+    // too short for real milestone implementation, so `ah implement` always
+    // states an explicit, generous timeout (defaulting to 2 hours) to avoid the
+    // driver abandoning a session that is legitimately still working.
+    args.push("--timeout".to_string());
+    args.push(timeout_ms.to_string());
 
     // Only pass --no-sandbox when the operator requested it. Commander treats
     // --no-sandbox as a negation of the (default-true) `sandbox` option.
@@ -1059,6 +1080,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
+            600_000,
         );
         // No selector: strategy + a spec-pointer prompt are always emitted; no
         // `--milestones` flag (the driver has no such option).
@@ -1084,6 +1106,8 @@ mod tests {
                 "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
                 "in_place",
+                "--timeout",
+                "600000",
             ]
         );
 
@@ -1098,6 +1122,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
+            600_000,
         );
         assert_eq!(
             args,
@@ -1120,6 +1145,8 @@ mod tests {
                 "http://127.0.0.1:9090/api/v1",
                 "--working-copy-mode",
                 "in_place",
+                "--timeout",
+                "600000",
             ]
         );
     }
@@ -1141,6 +1168,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             None,
+            600_000,
         );
         assert_eq!(
             args,
@@ -1165,9 +1193,31 @@ mod tests {
                 "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
                 "in_place",
+                "--timeout",
+                "600000",
                 "--no-sandbox",
             ]
         );
+    }
+
+    #[test]
+    fn test_timeout_threaded_to_driver() {
+        // The per-session timeout must always be emitted explicitly (the driver's
+        // 10-minute default is too short for real milestone work).
+        let args = build_loop_driver_args(
+            Path::new("/opt/loop-driver"),
+            Path::new("/repo/plan.milestones.org"),
+            Some("M2-M7"),
+            "codex",
+            None,
+            "http://127.0.0.1:8891",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            true,
+            Some(3),
+            7_200_000,
+        );
+        let pos = args.iter().position(|a| a == "--timeout").expect("must emit --timeout");
+        assert_eq!(args[pos + 1], "7200000");
     }
 
     #[test]
@@ -1187,6 +1237,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             Some(3),
+            600_000,
         );
         assert_eq!(
             args,
@@ -1209,6 +1260,8 @@ mod tests {
                 "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
                 "in_place",
+                "--timeout",
+                "600000",
                 "--no-sandbox",
                 "--max-iterations",
                 "3",
@@ -1226,6 +1279,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
+            600_000,
         );
         assert!(
             !args.iter().any(|a| a == "--max-iterations"),
@@ -1252,6 +1306,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             Some(3),
+            600_000,
         );
 
         // --strategy PLANNING present
@@ -1725,6 +1780,7 @@ mod tests {
             no_sandbox: false,
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
             max_retries: None,
+            timeout: 7_200_000,
         };
 
         let (url, child) = args.ensure_server().unwrap();
@@ -1751,6 +1807,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
+            600_000,
         );
 
         // Verify --api-url is present and carries the /api/v1-normalized base
@@ -1791,6 +1848,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             Some(3),
+            600_000,
         );
         let pos = args.iter().position(|a| a == "--model").expect("must emit --model");
         assert_eq!(args[pos + 1], "gpt-5.4");
