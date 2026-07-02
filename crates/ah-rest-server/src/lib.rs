@@ -68,6 +68,9 @@ pub mod sudo_approvals;
 /// provisioning via the durable-lease + orchestrator path, source-lease
 /// retirement, and the leadership-migration event.
 pub mod switch_os;
+/// Session-Leadership-Migration M2 — content-addressed working-tree
+/// materialization on the target executor and session continuation.
+pub mod switch_os_materialize;
 pub mod task_socket;
 pub mod tray_metrics;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`

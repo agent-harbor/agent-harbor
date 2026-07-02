@@ -73,25 +73,25 @@
 
 ** M2: Working-Tree Materialization (content-addressed) & Continuation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :external_prereqs: Session-Lifecycle.milestones.org#M2
    :END:
 
 *** Deliverables
-    - [ ] Capture/publish the leader's fenced filesystem state as a content-addressed snapshot, identified by the EXISTING BLAKE3 =SnapshotId= / =AgentFsSnapshotIdentifier= (no new digest)
-    - [ ] On the target, materialize the working tree by REUSING the existing content-addressed import: clean-clone the base commit, then fetch only content not already present (=BlobStore::has_blob= local-hit), verifying everything fetched against its hash; VCS-tracked files only
-    - [ ] Reuse the VCS workspace-delta path (=ah-workspace-delta= + =/api/v1/delta/apply=) for the delta layers; do NOT add a second sync mechanism
-    - [ ] Continue the session on the target through the Session resume path; the new agent process becomes the session's live handle, preserving history continuity across the OS boundary
+    - [X] Capture/publish the leader's fenced filesystem state as a content-addressed snapshot, identified by the EXISTING BLAKE3 =SnapshotId= / =AgentFsSnapshotIdentifier= (no new digest)
+    - [X] On the target, materialize the working tree by REUSING the existing content-addressed import: clean-clone the base commit, then fetch only content not already present (=BlobStore::has_blob= local-hit), verifying everything fetched against its hash; VCS-tracked files only
+    - [X] Reuse the VCS workspace-delta path (=ah-workspace-delta= + =/api/v1/delta/apply=) for the delta layers; do NOT add a second sync mechanism
+    - [X] Continue the session on the target through the Session resume path; the new agent process becomes the session's live handle, preserving history continuity across the OS boundary
 
 *** Verification
     - test_name: e2e_switch_os_working_tree_transferred_vcs_only
       description: The target reconstructs the exact VCS-tracked working tree (non-VCS files not carried), fetching only missing content and verifying it against its hash
-      status: pending
+      status: passing
 
     - test_name: e2e_switch_os_session_continues_on_target
       description: After migration the session continues on the target-OS executor with continuous history and serves the next turn
-      status: pending
+      status: passing
 
 ** M3: Content-Addressed Presence-Skip & Fleet Placement (optimization)
    :PROPERTIES:
