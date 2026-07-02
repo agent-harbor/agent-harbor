@@ -476,6 +476,11 @@ pub async fn create_task(
         id: Some(ah_local_db::TaskId(task_id.clone())),
         prompt: request.prompt.clone(),
         workspace_path,
+        // This OSS handler is scoped only by `TenantContext`; it carries no
+        // authenticated per-user identity (that flows in the commercial platform
+        // layer, which stamps the owning user for Platform-Analytics PM0). Leave
+        // the attribution unset here.
+        created_by_user_id: None,
     };
     task_store_db.create(&task_params).await.map_err(|e| {
         tracing::error!(error = %e, task_id = %task_id, "Failed to create task record");

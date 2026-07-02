@@ -796,7 +796,9 @@ pub async fn respond_to_feedback(
 
     let response_payload = request.response.clone();
     let comment = request.comment.clone();
-    let record = store.respond(fid, response_payload.clone(), comment.clone()).await?;
+    // No authenticated per-user identity in this OSS handler (tenant-scoped
+    // only); the commercial platform stamps the responder for PM0 attribution.
+    let record = store.respond(fid, response_payload.clone(), comment.clone(), None).await?;
     record_feedback_response_event(&state, &record, &response_payload, comment.as_deref()).await;
 
     // Session-Lifecycle M1: route the human's reply through the unified

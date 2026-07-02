@@ -487,6 +487,7 @@ fn test_average_human_response_time_to_feedback() {
                 created_at: *c,
                 updated_at: *u,
                 status: *status,
+                responder_user_id: None,
             })
             .collect()
     };

@@ -80,6 +80,12 @@ pub struct TaskRecord {
     pub created_at: String,
     /// Timestamp when this task was last updated (ISO 8601 format)
     pub updated_at: String,
+    /// The authenticated platform user that created (and therefore owns) this
+    /// task. `None` for tasks created outside an authenticated platform context
+    /// (OSS/local use). This is the session → user attribution join key that the
+    /// Platform-Analytics per-user metrics (PM0) are built on: a task's sessions
+    /// inherit their owning user from here.
+    pub created_by_user_id: Option<String>,
 }
 
 /// Parameters for creating a new task.
@@ -92,6 +98,9 @@ pub struct CreateTaskParams {
     pub prompt: String,
     /// Path to workspace directory for this task
     pub workspace_path: Option<String>,
+    /// The authenticated platform user that owns this task (session → user
+    /// attribution). `None` outside an authenticated platform context.
+    pub created_by_user_id: Option<String>,
 }
 
 /// Parameters for updating a task.
@@ -148,8 +157,8 @@ impl<'a> TaskStore<'a> {
 
         sqlx::query(
             r#"
-            INSERT INTO tasks (id, tenant_id, prompt, workspace_path, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            INSERT INTO tasks (id, tenant_id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
             "#,
         )
         .bind(&id.0)
@@ -158,6 +167,7 @@ impl<'a> TaskStore<'a> {
         .bind(&params.workspace_path)
         .bind(&now)
         .bind(&now)
+        .bind(&params.created_by_user_id)
         .execute(self.pool)
         .await?;
 
@@ -173,7 +183,7 @@ impl<'a> TaskStore<'a> {
     pub async fn get(&self, id: &TaskId) -> crate::Result<Option<TaskRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, prompt, workspace_path, status, created_at, updated_at
+            SELECT id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id
             FROM tasks WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -232,7 +242,7 @@ impl<'a> TaskStore<'a> {
     /// Only returns tasks belonging to the current tenant.
     pub async fn list(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
         let mut sql = String::from(
-            "SELECT id, prompt, workspace_path, status, created_at, updated_at \
+            "SELECT id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id \
              FROM tasks WHERE tenant_id = ?",
         );
 
@@ -342,6 +352,7 @@ impl<'a> TaskStore<'a> {
             status: row.try_get(3)?,
             created_at: row.try_get(4)?,
             updated_at: row.try_get(5)?,
+            created_by_user_id: row.try_get(6)?,
         })
     }
 }
@@ -1798,6 +1809,11 @@ pub struct FeedbackRequestRecord {
     pub updated_at: String,
     /// Optional expiration timestamp (ISO 8601 format)
     pub expires_at: Option<String>,
+    /// The authenticated platform user that answered this request. `None` until
+    /// answered, and for Manager-resolved / expired / withdrawn requests that no
+    /// human answered. Platform-Analytics PM0 attributes human-response latency
+    /// to the RESPONDER via this column (not the task owner).
+    pub responder_user_id: Option<String>,
 }
 
 impl FeedbackRequestRecord {
@@ -1849,6 +1865,10 @@ pub struct UpdateFeedbackRequestParams {
     pub response: Option<serde_json::Value>,
     /// Optional user comment submitted with the response.
     pub response_comment: Option<String>,
+    /// The platform user answering the request. `None` leaves the stored value
+    /// unchanged (so non-response transitions — expiry/withdrawal — never stamp a
+    /// responder). Set on a human `respond()` to attribute the response latency.
+    pub responder_user_id: Option<String>,
 }
 
 /// Filter options for listing feedback requests.
@@ -1912,7 +1932,8 @@ impl<'a> FeedbackRequestStore<'a> {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
             RETURNING id, task_id, feedback_type, question, options,
                       attachments, context, session_id, content_dir, timeout,
-                      status, response, response_comment, created_at, updated_at, expires_at
+                      status, response, response_comment, created_at, updated_at, expires_at,
+                      responder_user_id
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
@@ -1942,7 +1963,8 @@ impl<'a> FeedbackRequestStore<'a> {
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at
+                   status, response, response_comment, created_at, updated_at, expires_at,
+                   responder_user_id
             FROM feedback_requests WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -1982,11 +2004,15 @@ impl<'a> FeedbackRequestStore<'a> {
         };
         let response_json = response.as_ref().map(serde_json::to_string).transpose()?;
         let response_comment = params.response_comment.clone().or(current.response_comment);
+        // A `None` responder leaves the stored value intact, so a later
+        // expiry/withdrawal transition (which carries no responder) never erases
+        // a previously stamped human responder.
+        let responder_user_id = params.responder_user_id.clone().or(current.responder_user_id);
 
         sqlx::query(
             r#"
             UPDATE feedback_requests
-            SET status = ?, response = ?, response_comment = ?, updated_at = ?
+            SET status = ?, response = ?, response_comment = ?, updated_at = ?, responder_user_id = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -1994,6 +2020,7 @@ impl<'a> FeedbackRequestStore<'a> {
         .bind(&response_json)
         .bind(&response_comment)
         .bind(&now)
+        .bind(&responder_user_id)
         .bind(id.0)
         .bind(self.tenant.tenant_id().as_str())
         .execute(self.pool)
@@ -2012,7 +2039,8 @@ impl<'a> FeedbackRequestStore<'a> {
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at
+                   status, response, response_comment, created_at, updated_at, expires_at,
+                   responder_user_id
             FROM feedback_requests
             WHERE task_id = ? AND tenant_id = ?
             ORDER BY created_at DESC
@@ -2042,7 +2070,8 @@ impl<'a> FeedbackRequestStore<'a> {
         let mut sql = String::from(
             "SELECT id, task_id, feedback_type, question, options, \
              attachments, context, session_id, content_dir, timeout, \
-             status, response, response_comment, created_at, updated_at, expires_at \
+             status, response, response_comment, created_at, updated_at, expires_at, \
+             responder_user_id \
              FROM feedback_requests WHERE tenant_id = ?",
         );
 
@@ -2121,7 +2150,8 @@ impl<'a> FeedbackRequestStore<'a> {
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at
+                   status, response, response_comment, created_at, updated_at, expires_at,
+                   responder_user_id
             FROM feedback_requests
             WHERE task_id = ? AND status = 'pending' AND tenant_id = ?
             ORDER BY created_at ASC
@@ -2164,11 +2194,17 @@ impl<'a> FeedbackRequestStore<'a> {
     }
 
     /// Submit a response to a feedback request.
+    ///
+    /// `responder_user_id` is the authenticated platform user answering the
+    /// request; it is stamped onto the row so Platform-Analytics PM0 can
+    /// attribute the human-response latency to the responder (not the task
+    /// owner). Pass `None` outside an authenticated platform context.
     pub async fn respond(
         &self,
         id: FeedbackRequestId,
         response: serde_json::Value,
         response_comment: Option<String>,
+        responder_user_id: Option<String>,
     ) -> crate::Result<FeedbackRequestRecord> {
         // Verify the request is pending
         let request = self
@@ -2189,6 +2225,7 @@ impl<'a> FeedbackRequestStore<'a> {
                 status: Some(FeedbackStatus::Answered),
                 response: Some(response),
                 response_comment,
+                responder_user_id,
             },
         )
         .await
@@ -2222,7 +2259,7 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Expected column order:
     /// id, task_id, feedback_type, question, options, attachments, context,
     /// session_id, content_dir, timeout, status, response, response_comment,
-    /// created_at, updated_at, expires_at
+    /// created_at, updated_at, expires_at, responder_user_id
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -2249,6 +2286,7 @@ impl<'a> FeedbackRequestStore<'a> {
             created_at: row.try_get(13)?,
             updated_at: row.try_get(14)?,
             expires_at: row.try_get(15)?,
+            responder_user_id: row.try_get(16)?,
         })
     }
 }
@@ -2958,6 +2996,7 @@ mod tests {
                 id: Some(TaskId(id.to_string())),
                 prompt: format!("Test prompt for task {}", id),
                 workspace_path: Some("/test/workspace".to_string()),
+                created_by_user_id: None,
             })
             .await
             .expect("Failed to insert test task");
@@ -3433,7 +3472,12 @@ mod tests {
         // Respond to the feedback
         let response = serde_json::json!(true);
         let updated = feedback_store
-            .respond(feedback.id, response.clone(), Some("approved".to_string()))
+            .respond(
+                feedback.id,
+                response.clone(),
+                Some("approved".to_string()),
+                None,
+            )
             .await
             .unwrap();
 
@@ -3471,13 +3515,13 @@ mod tests {
 
         // First response succeeds
         feedback_store
-            .respond(feedback.id, serde_json::json!("First answer"), None)
+            .respond(feedback.id, serde_json::json!("First answer"), None, None)
             .await
             .unwrap();
 
         // Second response should fail
         let result = feedback_store
-            .respond(feedback.id, serde_json::json!("Second answer"), None)
+            .respond(feedback.id, serde_json::json!("Second answer"), None, None)
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Cannot respond"));
@@ -3640,7 +3684,10 @@ mod tests {
             .unwrap();
 
         // Respond to fb1 and withdraw fb2
-        feedback_store.respond(fb1.id, serde_json::json!("answer"), None).await.unwrap();
+        feedback_store
+            .respond(fb1.id, serde_json::json!("answer"), None, None)
+            .await
+            .unwrap();
         feedback_store.withdraw(fb2.id).await.unwrap();
 
         // List pending - should only get 1
@@ -3691,7 +3738,10 @@ mod tests {
             })
             .await
             .unwrap();
-        feedback_store.respond(fb2.id, serde_json::json!("a"), None).await.unwrap();
+        feedback_store
+            .respond(fb2.id, serde_json::json!("a"), None, None)
+            .await
+            .unwrap();
 
         // Filter by task_id
         let filter = FeedbackRequestFilter {
@@ -3775,6 +3825,7 @@ mod tests {
             created_at: "2025-01-01".to_string(),
             updated_at: "2025-01-01".to_string(),
             expires_at: None,
+            responder_user_id: None,
         };
 
         assert!(!record.is_terminal());
@@ -4656,6 +4707,7 @@ mod tests {
                 id: Some(TaskId("test-task-default-tenant".to_string())),
                 prompt: "Test with default tenant".to_string(),
                 workspace_path: None,
+                created_by_user_id: None,
             })
             .await
             .expect("Should be able to create task with default tenant");

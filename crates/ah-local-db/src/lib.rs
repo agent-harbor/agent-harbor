@@ -359,6 +359,7 @@ mod integration_tests {
             id: Some(TaskId("test-task-1".to_string())),
             prompt: "Test task prompt".to_string(),
             workspace_path: Some("/tmp/test".to_string()),
+            created_by_user_id: None,
         };
         let created_task = task_store.create(&create_params).await.unwrap();
         assert_eq!(created_task.id.0, "test-task-1");
@@ -440,6 +441,7 @@ mod integration_tests {
             id: Some(TaskId("test-task-1".to_string())),
             prompt: "Test task".to_string(),
             workspace_path: None,
+            created_by_user_id: None,
         };
         task_store.create(&task_params).await.unwrap();
 

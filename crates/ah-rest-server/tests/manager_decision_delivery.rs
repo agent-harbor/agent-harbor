@@ -158,6 +158,7 @@ async fn seed_session(db: &Database, store: &DatabaseSessionStore) -> String {
             id: Some(TaskId(session_id.clone())),
             prompt: "do the work".into(),
             workspace_path: None,
+            created_by_user_id: None,
         })
         .await
         .expect("create task row");

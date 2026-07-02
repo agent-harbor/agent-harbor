@@ -472,6 +472,7 @@ async fn create_task_with_sessions(
             id: Some(ah_local_db::TaskId(task_id.clone())),
             prompt: "complete REST M2 lifecycle test".into(),
             workspace_path: None,
+            created_by_user_id: None,
         })
         .await?;
 

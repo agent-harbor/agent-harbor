@@ -52,6 +52,12 @@ pub struct FeedbackRecord {
     /// still pending.
     pub updated_at: u64,
     pub status: FeedbackStatus,
+    /// The platform user that answered this request, when known. `None` for
+    /// non-responses (Manager-resolved / expired / withdrawn / pending) and in
+    /// OSS contexts with no authenticated identity. Platform-Analytics PM0 groups
+    /// human-response latency by this responder (not the task owner) so a user's
+    /// average response time reflects the questions *they* actually answered.
+    pub responder_user_id: Option<String>,
 }
 
 impl FeedbackRecord {
@@ -129,6 +135,7 @@ mod tests {
             created_at: created,
             updated_at: updated,
             status,
+            responder_user_id: None,
         }
     }
 

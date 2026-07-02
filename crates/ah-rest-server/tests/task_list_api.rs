@@ -210,6 +210,7 @@ async fn seed_task(
             id: Some(task_id.clone()),
             prompt: prompt.to_string(),
             workspace_path: workspace_path.map(ToOwned::to_owned),
+            created_by_user_id: None,
         })
         .await
         .expect("create seeded task");

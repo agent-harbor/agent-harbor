@@ -42,11 +42,13 @@ async fn test_task_store_tenant_isolation() {
         id: Some(TaskId::from_string("task-a1")),
         prompt: "Tenant A task 1".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     let task_a2 = CreateTaskParams {
         id: Some(TaskId::from_string("task-a2")),
         prompt: "Tenant A task 2".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     store_a.create(&task_a1).await.unwrap();
     store_a.create(&task_a2).await.unwrap();
@@ -56,11 +58,13 @@ async fn test_task_store_tenant_isolation() {
         id: Some(TaskId::from_string("task-b1")),
         prompt: "Tenant B task 1".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     let task_b2 = CreateTaskParams {
         id: Some(TaskId::from_string("task-b2")),
         prompt: "Tenant B task 2".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     store_b.create(&task_b1).await.unwrap();
     store_b.create(&task_b2).await.unwrap();
@@ -108,6 +112,7 @@ async fn test_cross_tenant_get_by_id_returns_none() {
         id: Some(TaskId::from_string("task-a-secret")),
         prompt: "Secret tenant A task".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     store_a.create(&task).await.unwrap();
 
@@ -146,6 +151,7 @@ async fn test_cross_tenant_update_fails() {
         id: Some(TaskId::from_string("task-a1")),
         prompt: "Original prompt".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     store_a.create(&task).await.unwrap();
 
@@ -192,6 +198,7 @@ async fn test_cross_tenant_delete_fails() {
         id: Some(TaskId::from_string("task-a1")),
         prompt: "Important task".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     store_a.create(&task).await.unwrap();
 
@@ -228,6 +235,7 @@ async fn test_insert_uses_tenant_from_context() {
         id: Some(TaskId::from_string("task-1")),
         prompt: "Test task".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     store.create(&task).await.unwrap();
 
@@ -266,6 +274,7 @@ async fn test_default_tenant_context() {
         id: Some(TaskId::from_string("default-task")),
         prompt: "Task in default tenant".to_string(),
         workspace_path: None,
+        created_by_user_id: None,
     };
     store.create(&task).await.unwrap();
 

@@ -268,6 +268,7 @@ async fn seed_session(db: &Database, store: &DatabaseSessionStore) -> String {
             id: Some(TaskId(session_id.clone())),
             prompt: "delete the scratch file".into(),
             workspace_path: None,
+            created_by_user_id: None,
         })
         .await
         .expect("create task row");
