@@ -1035,6 +1035,9 @@ mod electron_rpc_timeout_tests {
 }
 
 /// Result of the interactive `awaitLogin` handoff.
+// Consumed only by the Linux-only desktop `login_session` path (call_await_login);
+// dead in the non-Linux build.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AwaitLoginResponse {
@@ -1304,7 +1307,10 @@ impl ElectronRpcClient {
     /// completed the login (`verifyLogin` → authenticated) or the timeout elapses.
     /// The login persists to the same `browsers/chromium` profile the automation
     /// drives, so no cookie transfer is needed.
-    #[allow(clippy::disallowed_methods)] // Interactive login status output to stderr
+    #[allow(clippy::disallowed_methods)]
+    // Interactive login status output to stderr
+    // Called only from the Linux-only desktop login_session command; dead elsewhere.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn call_await_login(
         &mut self,
         provider: &str,

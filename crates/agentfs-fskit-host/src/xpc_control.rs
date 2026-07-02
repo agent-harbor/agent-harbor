@@ -223,6 +223,15 @@ impl XpcControlService {
             }
             Request::CloseSession(_) => todo!("CloseSession not implemented for XPC control"),
             Request::SnapshotInfo(_) => todo!("SnapshotInfo not implemented for XPC control"),
+            // Handle-based FS verbs (remote / interpose mode) are served by the
+            // AgentFS daemon and the filesystem itself, not the FSKit host's
+            // snapshot/branch control service.
+            Request::Fs(_) => Ok(Response::error(
+                "Handle-based FS requests are not supported by the FSKit host control service"
+                    .into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
         }
     }
 

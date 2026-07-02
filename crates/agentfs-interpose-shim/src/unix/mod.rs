@@ -627,6 +627,9 @@ const ENV_BRANCH_ID: &str = "AGENTFS_BRANCH_ID";
 /// are forwarded as `FsRequest::{Read,Write,Close}`.  Metadata ops
 /// (stat/lstat/readlink/dir enumeration/xattrs) keep their existing FD-less
 /// path-based round-trips.
+// Only read by the Linux-only `remote_mode_enabled` (FD-less remote mode); the
+// non-Linux stub returns false without consulting it.
+#[cfg(target_os = "linux")]
 const ENV_REMOTE: &str = "AGENTFS_INTERPOSE_REMOTE";
 const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
 
@@ -657,6 +660,14 @@ fn remote_mode_enabled() -> bool {
             on
         }
     }
+}
+
+// FD-less remote mode is a Linux-only facility (SSH-Remote-Sessions), but the
+// client-config builder that queries it is compiled on every unix. Provide a
+// non-Linux stub so the shim builds on macOS, where remote mode is never active.
+#[cfg(not(target_os = "linux"))]
+fn remote_mode_enabled() -> bool {
+    false
 }
 
 /// A daemon-side filesystem handle that the shim tracks behind a local
@@ -4240,7 +4251,12 @@ mod interpose {
         unsafe {
             (*pglob).gl_pathc = matches.len();
             (*pglob).gl_pathv = pathv;
-            (*pglob).gl_flags = flags;
+            // `gl_flags` is a GNU extension present on glibc's `glob_t` but absent
+            // from macOS/BSD `glob_t` (which exposes only gl_pathc/gl_offs/gl_pathv).
+            #[cfg(target_os = "linux")]
+            {
+                (*pglob).gl_flags = flags;
+            }
         }
         0
     }

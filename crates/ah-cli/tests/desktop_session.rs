@@ -1,7 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![allow(clippy::disallowed_methods)] // tests write compact diagnostics and logs
+#![allow(clippy::disallowed_methods)]
+// tests write compact diagnostics and logs
+// Every test in this file is `#[cfg(target_os = "linux")]` (desktop sessions —
+// sway / wayvnc / at-spi — are Linux-only), so gate the whole file to Linux;
+// otherwise its shared imports and helpers are unused on macOS.
+#![cfg(target_os = "linux")]
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};

@@ -257,7 +257,7 @@ impl Vault {
     /// Enroll the **TPM** backend (feature `tpm`): seal a fresh RUK to this
     /// host's TPM, wrap the live UMK under it, and persist the entry. Requires an
     /// unlocked session and a reachable TPM.
-    #[cfg(feature = "tpm")]
+    #[cfg(tpm_backend)]
     pub fn enroll_tpm(&mut self) -> Result<()> {
         let umk = {
             let unlocked = self.unlocked()?;

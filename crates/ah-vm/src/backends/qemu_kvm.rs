@@ -2419,6 +2419,9 @@ fn linux_proc_cmdline(_pid: u32) -> Option<Vec<String>> {
     None
 }
 
+// Called by the Linux `linux_proc_cmdline` wrapper and by unit tests (which pass
+// literal /proc bytes, so they run on any platform); dead in the non-Linux lib build.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_linux_proc_cmdline(bytes: &[u8]) -> Option<Vec<String>> {
     let args: Vec<String> = bytes
         .split(|byte| *byte == 0)
@@ -2460,6 +2463,9 @@ fn linux_proc_stat_state(_pid: u32) -> Option<char> {
     None
 }
 
+// Called by the Linux `linux_proc_stat_state` wrapper and by unit tests (which pass
+// literal /proc/stat text, so they run on any platform); dead in the non-Linux lib build.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_linux_proc_stat_state(stat: &str) -> Option<char> {
     let after_comm = stat.rsplit_once(')')?.1.trim_start();
     after_comm.chars().next()

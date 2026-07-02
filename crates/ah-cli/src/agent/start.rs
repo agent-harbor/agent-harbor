@@ -1001,6 +1001,9 @@ fn default_allow_kvm() -> bool {
     Path::new("/dev/kvm").exists()
 }
 
+// Used by the Linux-only sandbox execution path (and unit tests); dead in the
+// non-Linux lib build.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn sandbox_agent_execution_context(allow_network: bool) -> &'static str {
     if allow_network {
         "Failed to execute agent in sandbox"

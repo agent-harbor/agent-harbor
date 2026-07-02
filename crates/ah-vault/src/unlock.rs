@@ -51,7 +51,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-#[cfg(feature = "tpm")]
+#[cfg(tpm_backend)]
 pub mod tpm;
 
 /// The Root Unlock Key an unlock backend produces (same type the passphrase
@@ -244,11 +244,11 @@ pub fn os_keychain_available() -> bool {
 /// Whether a usable TPM 2.0 is present. Without the `tpm` feature this is always
 /// `false` (the backend is not compiled in).
 pub fn tpm_available() -> bool {
-    #[cfg(feature = "tpm")]
+    #[cfg(tpm_backend)]
     {
         tpm::probe_available()
     }
-    #[cfg(not(feature = "tpm"))]
+    #[cfg(not(tpm_backend))]
     {
         false
     }
@@ -395,7 +395,7 @@ impl TpmBackend {
     /// Seal a fresh RUK to the host TPM and return both the live RUK and a
     /// backend bound to the resulting blob. Used at enrollment / rotation.
     /// Requires the `tpm` feature and a reachable TPM.
-    #[cfg(feature = "tpm")]
+    #[cfg(tpm_backend)]
     pub fn provision(ruk: &RootUnlockKey) -> Result<(Self, tpm::SealedRuk)> {
         let sealed = tpm::seal(ruk)?;
         Ok((
@@ -406,7 +406,7 @@ impl TpmBackend {
 
     /// Recover the RUK by unsealing the blob on this host's TPM.
     pub fn root_unlock_key(&self) -> Result<RootUnlockKey> {
-        #[cfg(feature = "tpm")]
+        #[cfg(tpm_backend)]
         {
             let sealed = tpm::SealedRuk {
                 public: self.sealed_public.clone(),
@@ -414,7 +414,7 @@ impl TpmBackend {
             };
             tpm::unseal(&sealed)
         }
-        #[cfg(not(feature = "tpm"))]
+        #[cfg(not(tpm_backend))]
         {
             let _ = (&self.sealed_public, &self.sealed_private);
             Err(VaultError::BackendUnavailable(

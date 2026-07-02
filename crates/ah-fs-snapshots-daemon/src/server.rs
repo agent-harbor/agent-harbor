@@ -1847,9 +1847,10 @@ impl DaemonState {
         }
 
         let mut cmd = Command::new(&argv[0]);
+        // tokio::process::Command exposes arg0 as an inherent method (no CommandExt
+        // import needed); mirrors the handle_run_elevated path below.
         #[cfg(unix)]
         if let Some(arg0) = arg0_override.as_deref() {
-            use std::os::unix::process::CommandExt;
             cmd.arg0(arg0);
         }
         if argv.len() > 1 {

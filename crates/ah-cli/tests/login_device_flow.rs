@@ -587,8 +587,11 @@ fn which_curl() -> Option<std::path::PathBuf> {
 /// ```
 ///
 /// The test is compiled only with the `vault-tpm` feature (the ah-cli passthrough
-/// to `ah-vault/tpm`); without it there is no TPM backend to exercise.
-#[cfg(feature = "vault-tpm")]
+/// to `ah-vault/tpm`); without it there is no TPM backend to exercise. It is
+/// further gated to Linux because the TPM backend itself is Linux-only (tpm2-tss
+/// is a Linux facility; see ah-vault's `tpm_backend` cfg), so `enroll_tpm` does
+/// not exist on macOS even when `--all-features` turns `vault-tpm` on.
+#[cfg(all(feature = "vault-tpm", target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_headless_device_flow_enrolls_and_unlocks_via_tpm() {
     use ah_vault::Vault;
