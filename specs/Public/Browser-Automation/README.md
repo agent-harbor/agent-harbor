@@ -31,6 +31,103 @@ Electron is the required browser host for all automations — standalone Playwri
 - **Electron as a regular browser**: Electron embeds a stock Chromium engine and presents as a normal desktop application. It does not trigger the automation-detection heuristics that flag standalone Playwright browsers.
 - **Cookie encryption compatibility**: Chromium encrypts cookies using OS-specific keystores (GNOME Keyring on Linux, Keychain on macOS, DPAPI on Windows). A standalone Playwright Chromium uses a different password store context and cannot decrypt cookies created by Electron or the user's regular browser. By using Electron consistently, all sessions share the same encryption context.
 
+> **Caveat — interactive OAuth login is a different problem from ongoing automation.**
+> Electron evades *site* anti-bot systems (Cloudflare Turnstile, `navigator.webdriver`
+> checks) well enough to **drive an already-authenticated session**. It does **not** pass
+> identity providers' **interactive login** checks: Google — and others — block OAuth
+> sign-in from **embedded browser frameworks** (Electron/CEF/WebView) *by policy* (an
+> anti-MITM control), which UA/fingerprint spoofing cannot reliably defeat. Session
+> *acquisition* therefore follows a different path than session *use*; see
+> [Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy).
+
+### Session Acquisition and Browser Strategy
+
+Two problems must be kept separate:
+
+1. **Session use (ongoing automation)** — driving an already-authenticated chat session
+   (`ah ask`, usage capture, research briefs). Runs in a browser Agent Harbor controls.
+2. **Session acquisition (interactive login)** — obtaining the authenticated session in
+   the first place, which must originate from the user's identity/environment.
+
+**Automation (session use) runs only in a single, version-pinned browser Agent Harbor
+ships and tests against** — the Electron-hosted Chromium. Agent Harbor does **not**
+automate the user's arbitrary installed browser for ongoing work:
+
+- Playwright drives three engines — Chromium, Firefox, WebKit — but only its **own
+  bundled builds**. It cannot drive the user's real **Safari** (that requires
+  `safaridriver`/WebDriver, macOS-only, and Playwright does not support it), nor the
+  user's installed **Firefox with their profile** (Playwright ships a patched Firefox;
+  the user's profile needs WebDriver BiDi / geckodriver). Driving the user's real browser
+  would also re-expose the same automation-detection signals on that browser.
+- The automation engine surface is therefore **one controlled Chromium**, not an
+  N-browser × N-version matrix, and no additional automation engines (safaridriver /
+  geckodriver) are required. The version-specific logic that *does* remain is about
+  **target-site UI drift** (ChatGPT / Gemini / … composer changes), handled per-adapter
+  with dated observation logs — not about the browser brand or version.
+
+**Session acquisition MUST NOT depend on automating the user's browser.** Two
+mechanisms, in priority order:
+
+1. **Controlled real-browser login — the reliable path.** [normative] For providers that
+   block embedded frameworks (Google OAuth) or when no importable session exists, Agent
+   Harbor launches a **real, non-Electron browser** (the user's installed
+   Chrome/Chromium, resolved at runtime via the browser-detection module below) pointed
+   at the **same profile directory** the automation reads, surfaced through the
+   remote-display. Because it is a genuine browser it is accepted by identity providers,
+   and it presents **real browser chrome** (address bar, back/forward/reload) so the user
+   can navigate the login and verify the login origin. Cookie-store encryption MUST be
+   pinned consistently (`--password-store=basic` on Linux) so the Electron automation can
+   read the session the login establishes.
+2. **Best-effort session import from the user's browser — the convenience path.** When
+   the user already has a session in an installed browser, Agent Harbor MAY import it to
+   avoid re-login. This is **best-effort, with graceful fallback to path 1**, because:
+   - Cookie encryption is a per-browser / per-OS / per-version matrix (Firefox
+     `cookies.sqlite` is plaintext; Chromium uses OS keystores; Safari's store is
+     sandboxed behind Full Disk Access).
+   - **Chrome App-Bound Encryption** (Windows, ~Chrome 127+) and **Device-Bound Session
+     Credentials (DBSC)** are being deployed *specifically* to defeat cookie extraction,
+     so for Google in particular this capability is **declining by design**.
+   - A session is sometimes more than cookies (localStorage / IndexedDB tokens, device
+     binding), which raw cookie copy will not capture.
+
+   The most durable form of import is a **user-installed browser extension** that reads
+   the session via the legitimate extension API (survives App-Bound Encryption; works on
+   Chromium/Firefox, not Safari), rather than raw cookie-DB extraction.
+
+A **browser-detection / discovery module** underpins both paths — enumerate installed
+browsers, versions, the default browser, profile paths, and per-OS cookie-store locations
+and encryption schemes. Adopt a mature implementation rather than hand-rolling per-OS
+logic, and make the automation adapters **aware of the acquired browser's brand/version**
+where it matters.
+
+#### Rationale
+
+- **Google's block is policy, not a bug to route around.** Since 2021 Google prohibits
+  OAuth in embedded browser frameworks (an anti-MITM measure — an embedding app could
+  inject scripts, log keystrokes, or steal session cookies), enforced via User-Agent +
+  UA-Client-Hints + client-side JavaScript that is *designed* to resist spoofing. Chasing
+  a spoof is an arms race the provider intends to win. Direct testing (2026-07) confirmed
+  the Electron browser is rejected at `accounts.google.com` even with a clean stock-Chrome
+  User-Agent, `navigator.webdriver = false`, working (SwiftShader) WebGL with a spoofed
+  hardware renderer, and `chrome.runtime` present — i.e. the fingerprint tells were fixed
+  and Google still blocked it. The sanctioned answer is a real browser.
+- **Not controlling the user's browser version is the real operational risk — so confine
+  the uncontrolled surface.** By restricting *automation* to one browser Agent Harbor
+  ships and version-pins, the automation surface stays controlled and testable. The
+  user's arbitrary browser is touched only for *login* (where a real browser is exactly
+  what providers require) or *cookie import* (best-effort). This avoids a combinatorial
+  brand × version × OS automation matrix and the multi-engine stack (CDP + safaridriver +
+  geckodriver) it would demand.
+- **Cookie import is an optimization, not a foundation.** It removes re-login friction
+  where it works, but ABE/DBSC make it a declining capability for the highest-value
+  provider (Google), so the architecture must not depend on it and must always fall back
+  to interactive login.
+- **Interactive login needs real browser chrome.** A chromeless automation frame is
+  unusable for real login flows — no way to pick an OAuth provider, recover from a wrong
+  turn (e.g. a password page when the account is OAuth-only), or verify the login origin
+  against phishing. A real browser provides this natively; an Electron login window would
+  otherwise require building custom navigation UI, and would still fail Google's block.
+
 ### Headless Operation — Nested Compositors
 
 When no desktop display is available (SSH sessions, CI, headless servers), Agent Harbor launches a **nested Wayland compositor** to provide a fully-functional display environment for Electron:
@@ -107,8 +204,18 @@ Provider mapping:
 
 The current CLI bridge uses the repository's `BrowserLauncher` Playwright helper so the feature is
 easy to run from the Nix development shell. Production packaging must keep the same external
-contract but should route the wrapper to the Electron browser host described above, because the
-Electron host is the long-term anti-bot and cookie-encryption-compatible browser runtime.
+contract but should route the wrapper to the Electron browser host described above for
+**session use**, because the Electron host is the long-term anti-bot and
+cookie-encryption-compatible *automation* runtime.
+
+**Interactive login for OAuth-gated providers is the exception, not the Electron host.**
+Providers whose login origins include an identity provider that blocks embedded frameworks —
+notably Google (`accounts.google.com`), so Gemini CLI and any Codex/ChatGPT account using
+"Continue with Google" — MUST perform the *interactive login* in a **real, non-Electron browser**
+per [Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy), pointed
+at the same profile directory. The Electron host then *uses* the acquired session for automation.
+`claude.ai` / `cursor.com` native flows that do not route through an embedded-framework-blocking
+identity provider can still acquire directly in the Electron host.
 
 ### Human-like Interaction Primitives
 
