@@ -52,6 +52,26 @@ fn main() {
     // Build timestamp (ISO 8601)
     let timestamp = chrono_lite_timestamp();
     println!("cargo:rustc-env=BUILD_TIMESTAMP={}", timestamp);
+
+    // AgentFS import-mount FUSE gate.
+    //
+    // The `fuser` crate's build script links macFUSE UNCONDITIONALLY on macOS
+    // (pkg-config `-lfuse`), so any macOS build that compiles `fuser` produces a
+    // hard `LC_LOAD_DYLIB /usr/local/lib/libfuse.2.dylib`. In the shipped,
+    // hardened-runtime app that dylib is absent on most machines and, when
+    // present, is rejected by Library Validation (different Team ID). So on macOS
+    // `fuser` is an OPT-IN dependency behind the `agentfs-import-fuse` feature and
+    // the shipped build omits it, falling back to static materialization. On Linux
+    // `fuser` uses the pure-Rust mount path (no external dylib) and is always on.
+    //
+    // Expose a single `agentfs_fuse` cfg so the source gates all fuser-using code
+    // in one consistent way instead of repeating the platform+feature predicate.
+    println!("cargo:rustc-check-cfg=cfg(agentfs_fuse)");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let fuse_feature = std::env::var("CARGO_FEATURE_AGENTFS_IMPORT_FUSE").is_ok();
+    if target_os == "linux" || (target_os == "macos" && fuse_feature) {
+        println!("cargo:rustc-cfg=agentfs_fuse");
+    }
 }
 
 /// Run a git command and return trimmed stdout, or None if it fails.

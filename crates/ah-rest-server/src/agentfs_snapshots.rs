@@ -413,6 +413,7 @@ struct ImportedBranch {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 enum ImportMountSession {
+    #[cfg(agentfs_fuse)]
     Fuse(fuser::BackgroundSession),
     MaterializedDirectory,
 }
@@ -430,6 +431,9 @@ struct ImportedBranchRuntime {
     proxy_mode: Option<String>,
     manifest: AgentFsManifestResponse,
     cas: DiskBlobStore,
+    // Read only by the FUSE ImportedBranchFs (lookup/getattr); the materialization
+    // fallback works off `manifest` directly, so this is dead when FUSE is off.
+    #[cfg_attr(not(agentfs_fuse), allow(dead_code))]
     nodes: BTreeMap<u64, ImportedNode>,
     blob_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     evidence: Mutex<ImportEvidenceState>,
@@ -437,7 +441,11 @@ struct ImportedBranchRuntime {
 
 #[derive(Clone)]
 struct ImportedNode {
+    // `ino`/`parent` are read only by the FUSE ImportedBranchFs; dead when FUSE
+    // is compiled out (macOS default). See build.rs `agentfs_fuse`.
+    #[cfg_attr(not(agentfs_fuse), allow(dead_code))]
     ino: u64,
+    #[cfg_attr(not(agentfs_fuse), allow(dead_code))]
     parent: u64,
     entry: Option<AgentFsManifestEntry>,
     children: BTreeMap<String, u64>,
@@ -3077,34 +3085,44 @@ fn spawn_import_mount_platform(
     runtime: Arc<ImportedBranchRuntime>,
     mount_path: &Path,
 ) -> ServerResult<ImportMountSession> {
-    if !agentfs_import_mounts_available() {
-        if runtime.can_materialize_static_tree()? {
-            materialize_static_import_tree(runtime, mount_path)?;
-            return Ok(ImportMountSession::MaterializedDirectory);
-        }
-        return Err(ServerError::Internal(
-            "AgentFS lazy import mounts require a loaded macFUSE system extension on macOS"
-                .to_string(),
-        ));
+    // Prefer a real FUSE mount when `fuser` is compiled in and a FUSE host is
+    // available. On macOS this whole branch is compiled out unless the
+    // `agentfs-import-fuse` feature is enabled (see build.rs `agentfs_fuse`), so
+    // the shipped app never links macFUSE and always takes the fallback below.
+    #[cfg(agentfs_fuse)]
+    if agentfs_import_mounts_available() {
+        let options = [
+            fuser::MountOption::FSName("agentfs-import".to_string()),
+            // ImportedBranchFs enforces read-only opens itself. Avoid AutoUnmount
+            // here because this fuser fork injects allow_other for auto-unmount
+            // mounts, and macFUSE/libfuse2 can block indefinitely in
+            // fuse_kern_mount before the filesystem starts serving requests. Import
+            // mounts are explicitly unmounted when an import is deleted or when the
+            // snapshot service is dropped.
+        ];
+        return fuser::spawn_mount2(ImportedBranchFs { runtime }, mount_path, &options)
+            .map(ImportMountSession::Fuse)
+            .map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to mount AgentFS import at '{}': {err}",
+                    mount_path.display()
+                ))
+            });
     }
 
-    let options = [
-        fuser::MountOption::FSName("agentfs-import".to_string()),
-        // ImportedBranchFs enforces read-only opens itself. Avoid AutoUnmount
-        // here because this fuser fork injects allow_other for auto-unmount
-        // mounts, and macFUSE/libfuse2 can block indefinitely in
-        // fuse_kern_mount before the filesystem starts serving requests. Import
-        // mounts are explicitly unmounted when an import is deleted or when the
-        // snapshot service is dropped.
-    ];
-    fuser::spawn_mount2(ImportedBranchFs { runtime }, mount_path, &options)
-        .map(ImportMountSession::Fuse)
-        .map_err(|err| {
-            ServerError::Internal(format!(
-                "failed to mount AgentFS import at '{}': {err}",
-                mount_path.display()
-            ))
-        })
+    // Fallback: FUSE is unavailable (macFUSE not loaded) or not compiled in (the
+    // default on macOS). Materialize a static directory tree when the manifest
+    // allows it.
+    if runtime.can_materialize_static_tree()? {
+        materialize_static_import_tree(runtime, mount_path)?;
+        return Ok(ImportMountSession::MaterializedDirectory);
+    }
+    Err(ServerError::Internal(
+        "AgentFS lazy import mounts require FUSE (a loaded macFUSE system extension on macOS, \
+         or the agentfs-import-fuse build feature) and this manifest is not eligible for the \
+         static materialization fallback"
+            .to_string(),
+    ))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3223,13 +3241,20 @@ fn readonly_dir_mode(mode: u32) -> u32 {
     mode & !0o222
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", agentfs_fuse))]
 fn agentfs_import_mounts_available_platform() -> bool {
     macos_command_output_contains_macfuse("kmutil", &["showloaded"])
         || macos_command_output_contains_macfuse("kextstat", &[])
 }
 
-#[cfg(target_os = "macos")]
+// macOS without the agentfs-import-fuse feature: FUSE is not compiled in, so
+// lazy import mounts are never available (callers fall back to materialization).
+#[cfg(all(target_os = "macos", not(agentfs_fuse)))]
+fn agentfs_import_mounts_available_platform() -> bool {
+    false
+}
+
+#[cfg(all(target_os = "macos", agentfs_fuse))]
 fn macos_command_output_contains_macfuse(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)
@@ -3240,7 +3265,7 @@ fn macos_command_output_contains_macfuse(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", agentfs_fuse))]
 fn macos_loaded_extensions_include_macfuse(output: &str) -> bool {
     let output = output.to_ascii_lowercase();
     output.contains("macfuse") || output.contains("osxfuse")
@@ -3254,12 +3279,16 @@ fn agentfs_import_mounts_available_platform() -> bool {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn stop_import_mount_platform(session: ImportMountSession, mount_path: &Path) {
     match session {
+        #[cfg(agentfs_fuse)]
         ImportMountSession::Fuse(session) => {
             unmount_import_path(mount_path);
             drop(session);
         }
         ImportMountSession::MaterializedDirectory => {}
     }
+    // `mount_path` is only read on the FUSE unmount path.
+    #[cfg(not(agentfs_fuse))]
+    let _ = mount_path;
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3300,7 +3329,7 @@ fn unmount_import_path(mount_path: &Path) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", agentfs_fuse))]
 fn unmount_import_path(mount_path: &Path) {
     match Command::new("umount").arg(mount_path).status() {
         Ok(status) if status.success() => {}
@@ -3903,12 +3932,12 @@ fn simple_glob_match(pattern: &str, value: &str) -> bool {
     value.starts_with(head) && value.ends_with(tail)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(agentfs_fuse)]
 struct ImportedBranchFs {
     runtime: Arc<ImportedBranchRuntime>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(agentfs_fuse)]
 impl ImportedBranchFs {
     const TTL: Duration = Duration::from_secs(1);
 
@@ -3949,7 +3978,7 @@ impl ImportedBranchFs {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(agentfs_fuse)]
 impl fuser::Filesystem for ImportedBranchFs {
     fn lookup(
         &mut self,
@@ -4107,6 +4136,8 @@ impl fuser::Filesystem for ImportedBranchFs {
     }
 }
 
+// Used only by the FUSE ImportedBranchFs::attr_for_node; dead when FUSE is off.
+#[cfg_attr(not(agentfs_fuse), allow(dead_code))]
 fn system_time_from_nanos(nanos: i128) -> Option<SystemTime> {
     if nanos < 0 {
         return None;
