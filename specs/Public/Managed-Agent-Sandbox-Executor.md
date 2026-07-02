@@ -291,7 +291,7 @@ falls back. Implementation order:
    **itself**. Accordingly, when `ptrace` is unavailable
    `inject-into-parent` **prints `export …` lines to stdout** and
    the preamble invokes it as `eval "$(ah agent inject-into-parent
-   --task "$AH_TASK_ID")"`, so the agent's own shell applies
+--task "$AH_TASK_ID")"`, so the agent's own shell applies
    `LD_PRELOAD=ah-shim.so` (and the `PATH` shim below) to itself for
    all subsequent commands. This catches child commands the agent
    spawns; it still cannot instrument work the already-running agent

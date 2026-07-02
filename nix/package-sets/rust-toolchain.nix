@@ -26,7 +26,8 @@
           #   codex-acp        0.12.0 -> 0.13.0
           #   opencode         1.14.31 -> 1.17.9
           #   goose-cli        1.28.0 -> 1.28.0 (unchanged upstream in nixpkgs)
-          (final: prev:
+          (
+            final: prev:
             let
               agentsPkgs = import inputs.nixpkgs-agents {
                 inherit system;
@@ -40,7 +41,8 @@
                 goose-cli
                 opencode
                 ;
-            })
+            }
+          )
         ];
         config.allowUnfree = true; # Allow unfree packages like claude-code
       };

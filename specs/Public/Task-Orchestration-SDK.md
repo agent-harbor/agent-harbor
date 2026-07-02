@@ -411,7 +411,7 @@ if the SDK token's tenant claim is the one bound into the transaction.
 
 Tenant isolation is **not** task isolation: org-scoped RLS still exposes
 **every task in the org**, so an `AhSdkToken` alone must not be able to
-read or mutate a *different* task's session/milestones/memory/loop-state.
+read or mutate a _different_ task's session/milestones/memory/loop-state.
 The SDK endpoints operate on path ids (`/sessions/{id}/branch`,
 `/tasks/{tid}/loop-state`, `memory.*`), so a prompt-injected Manager Agent
 could otherwise perform an **IDOR** against a sibling task in the same

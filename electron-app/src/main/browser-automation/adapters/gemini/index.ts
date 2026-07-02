@@ -420,8 +420,7 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
           const pro = items.find(e => {
             const t = norm(e);
             return (
-              /\bpro\b/i.test(t) &&
-              !/flash|thinking level|deep think|standard|extended/i.test(t)
+              /\bpro\b/i.test(t) && !/flash|thinking level|deep think|standard|extended/i.test(t)
             );
           });
           if (!pro) return false;
@@ -434,7 +433,10 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
           return true;
         }, geminiModeSelectors.menuItemRole);
         if (pickedPro === 'disabled') {
-          await frame.page().keyboard.press('Escape').catch(() => undefined);
+          await frame
+            .page()
+            .keyboard.press('Escape')
+            .catch(() => undefined);
           throw new ChatError(
             'ServiceError',
             'Gemini Deep Think requires the Pro model, which is currently rate-limited ' +

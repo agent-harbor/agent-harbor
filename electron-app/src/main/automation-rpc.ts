@@ -210,7 +210,10 @@ const STEALTH_INIT_SCRIPT = () => {
   // Page Visibility spoofed visible — the window is offscreen/hidden and some sites
   // pause work for backgrounded tabs.
   try {
-    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (document as any).hasFocus = () => true;
@@ -882,7 +885,9 @@ export class AutomationRpcServer {
       // checks run (Google's OAuth "secure browsers" check especially), then reload
       // so the initial navigation is re-fetched with the stealth script in place.
       await page.addInitScript(STEALTH_INIT_SCRIPT);
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => undefined);
+      await page
+        .reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs })
+        .catch(() => undefined);
       await page
         .waitForLoadState('domcontentloaded', { timeout: timeoutMs })
         .catch(() => undefined);
