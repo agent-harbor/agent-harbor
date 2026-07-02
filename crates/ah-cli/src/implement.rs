@@ -684,6 +684,23 @@ fn build_driver_task_prompt(milestones_path: &Path, selected_milestones: Option<
     )
 }
 
+/// Normalize a REST base URL for the loop driver's `--api-url`.
+///
+/// The loop driver appends endpoint paths (e.g. `/tasks`) directly to this
+/// value and expects it to already include the API version prefix `/api/v1`
+/// (its built-in default is `http://127.0.0.1:<port>/api/v1`). Our REST base
+/// URLs — both the auto-started server and an operator-supplied
+/// `--remote-server` — are bare origins, so append `/api/v1` when it is not
+/// already present. Any trailing slash on the origin is trimmed first so we do
+/// not produce a double slash.
+fn normalize_driver_api_url(api_url: &str) -> String {
+    let trimmed = api_url.trim_end_matches('/');
+    if trimmed.ends_with("/api/v1") || trimmed.contains("/api/v1/") {
+        return trimmed.to_string();
+    }
+    format!("{trimmed}/api/v1")
+}
+
 /// Build the argument list that `invoke_loop_driver_from` passes to `node`.
 ///
 /// Returns the full argv (starting with the `cli.js` path) so tests can
@@ -742,8 +759,15 @@ fn build_loop_driver_args(
         args.push(m.to_string());
     }
 
+    // The loop driver treats `--api-url` as a full REST *base* URL that already
+    // includes the `/api/v1` prefix (its own default is
+    // `http://127.0.0.1:<port>/api/v1`) and appends endpoint paths like
+    // `/tasks` directly. Both our auto-started server and an operator-supplied
+    // `--remote-server` are bare origins (`http://host:port`), so we must append
+    // the `/api/v1` prefix here — otherwise task creation POSTs to
+    // `<origin>/tasks` and the server returns 404.
     args.push("--api-url".to_string());
-    args.push(api_url.to_string());
+    args.push(normalize_driver_api_url(api_url));
 
     // Always pass the working-copy mode explicitly.
     args.push("--working-copy-mode".to_string());
@@ -1021,7 +1045,7 @@ mod tests {
                 "--agent",
                 "claude",
                 "--api-url",
-                "http://127.0.0.1:3001",
+                "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
                 "in_place",
             ]
@@ -1057,7 +1081,7 @@ mod tests {
                 "--model",
                 "gpt-4o",
                 "--api-url",
-                "http://127.0.0.1:9090",
+                "http://127.0.0.1:9090/api/v1",
                 "--working-copy-mode",
                 "in_place",
             ]
@@ -1098,7 +1122,7 @@ mod tests {
                 "--agent",
                 "codex",
                 "--api-url",
-                "http://127.0.0.1:3001",
+                "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
                 "in_place",
                 "--no-sandbox",
@@ -1140,7 +1164,7 @@ mod tests {
                 "--agent",
                 "codex",
                 "--api-url",
-                "http://127.0.0.1:3001",
+                "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
                 "in_place",
                 "--no-sandbox",
@@ -1687,13 +1711,38 @@ mod tests {
             None,
         );
 
-        // Verify --api-url is present and has the correct value
+        // Verify --api-url is present and carries the /api/v1-normalized base
+        // (the driver appends endpoint paths like /tasks directly).
         let pos = args.iter().position(|a| a == "--api-url");
         assert!(pos.is_some(), "args should contain --api-url");
         assert_eq!(
             args[pos.unwrap() + 1],
-            api_url,
-            "--api-url value should match the provided URL"
+            "http://127.0.0.1:5555/api/v1",
+            "--api-url value should be the /api/v1-normalized base"
+        );
+    }
+
+    #[test]
+    fn test_normalize_driver_api_url_appends_api_v1() {
+        // Bare origins get /api/v1 appended (this is the defect that made task
+        // creation 404 against <origin>/tasks).
+        assert_eq!(
+            normalize_driver_api_url("http://127.0.0.1:8891"),
+            "http://127.0.0.1:8891/api/v1"
+        );
+        // Trailing slash is trimmed before appending (no double slash).
+        assert_eq!(
+            normalize_driver_api_url("http://127.0.0.1:8891/"),
+            "http://127.0.0.1:8891/api/v1"
+        );
+        // Already-prefixed base URLs are left as-is (aside from trailing slash).
+        assert_eq!(
+            normalize_driver_api_url("http://127.0.0.1:8891/api/v1"),
+            "http://127.0.0.1:8891/api/v1"
+        );
+        assert_eq!(
+            normalize_driver_api_url("http://127.0.0.1:8891/api/v1/"),
+            "http://127.0.0.1:8891/api/v1"
         );
     }
 
