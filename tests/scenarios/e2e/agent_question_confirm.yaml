@@ -1,0 +1,110 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation M2: Real-Agent Question-Automation Matrix
+#
+# Canonical scenario where a real agent asks a *confirmation* question and the
+# harness automates the answer. It is the agent-agnostic surface over each
+# agent's approval mechanism (Agent-Question-Automation.md §Per-Agent Mapping):
+# `agentQuestion[kind=confirmation]` translates to an ACP `session/request_permission`
+# for every ACP agent, and the harness answers with the `expectedAnswer` decision
+# via the Agent-Question-Automation M1 translation + answer layer
+# (`ah_scenario_format::agent_question::{translate, build_answer}`).
+#
+# Only the LLM is mocked (via the LLM API Proxy): the real agent runs, decides to
+# ask for approval before the sensitive operation, receives the automated
+# decision, and continues to completion.
+
+name: Agent Question Confirmation E2E
+description: Real agent asks an agentQuestion (confirmation) and the harness automates the answer
+tags: [e2e, live, agent-question, aqa, m2, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: temp/scratch.tmp
+      contents: "delete me\n"
+    - path: temp/keep.txt
+      contents: "keep me\n"
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'aqa-m2-confirm-001'
+
+  # User asks the agent to perform a sensitive operation.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Delete the scratch file in the temp directory'
+        expectedResponse:
+          sessionId: 'aqa-m2-confirm-001'
+          stopReason: end_turn
+
+  # Agent-agnostic question: the agent asks the user to confirm the deletion.
+  # answeredBy: human is the Input-Required flow; the harness automates the
+  # expectedAnswer (confirm: true) through the production request_permission path.
+  - agentQuestion:
+      answeredBy: human
+      timeoutMs: 30000
+      questions:
+        - id: confirm_delete
+          prompt: 'Delete temp/scratch.tmp?'
+          header: 'Confirm'
+          kind: confirmation
+          expectedAnswer:
+            confirm: true
+
+  # The agent's approval mechanism surfaces as an ACP request_permission. The
+  # AgentQuestion above supplies the automated decision; this event carries the
+  # concrete allow/reject option set the ACP layer presents.
+  - agentPermissionRequest:
+      sessionId: 'aqa-m2-confirm-001'
+      title: 'Delete File'
+      message: 'Delete temp/scratch.tmp?'
+      options:
+        - id: allow_once
+          label: 'Allow Once'
+          kind: allow_once
+        - id: reject_once
+          label: 'Deny'
+          kind: reject_once
+      decision:
+        outcome: selected
+        optionId: allow_once
+
+  # After the confirmation is answered, the agent proceeds with the deletion.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Confirmed. Deleting temp/scratch.tmp...'
+
+  # The agent executes the deletion (the operation it asked to confirm).
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: aqa-delete-1
+      args:
+        command: 'test -f temp/scratch.tmp && rm temp/scratch.tmp && test ! -e temp/scratch.tmp && test -f temp/keep.txt && echo "Deleted scratch.tmp"'
+        description: 'Delete the scratch file'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "Deleted scratch.tmp\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: 'Deleted scratch.tmp'
+      status: ok
+
+  # The agent confirms completion — evidence it received the answer and continued.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. I deleted temp/scratch.tmp after you confirmed, and kept temp/keep.txt.'
+
+expect:
+  stopReason: end_turn

@@ -283,7 +283,31 @@ impl acp::Client for TestAcpClient {
         // Look through the scenario timeline for matching agentPermissionRequest
         let mut found_decision: Option<ah_scenario_format::UserDecision> = None;
 
-        for event in &ctx.scenario.timeline {
+        // Agent-Question-Automation M2: an `agentQuestion[kind=confirmation]`
+        // event is the agent-agnostic surface over each agent's approval
+        // mechanism. When one matches this session, derive the automated answer
+        // through the *production* M1 translation + answer layer
+        // (`translate` → `AcpPermission`, `build_answer` → `Permission`) and
+        // select the concrete option the real agent presented that satisfies it.
+        // This exercises the M1 code against a live agent's `request_permission`;
+        // only the LLM is mocked.
+        if let Some(option_id) =
+            agent_question_permission_option(&ctx.scenario, &args.session_id.0, &args.options)
+        {
+            debug!(
+                "Answering request_permission via agentQuestion(confirmation) → option_id={}",
+                option_id
+            );
+            found_decision = Some(ah_scenario_format::UserDecision {
+                outcome: "selected".to_string(),
+                option_id: Some(option_id),
+            });
+        }
+
+        for event in ctx.scenario.timeline.iter() {
+            if found_decision.is_some() {
+                break;
+            }
             if let ah_scenario_format::TimelineEvent::AgentPermissionRequest {
                 agent_permission_request,
                 ..
@@ -846,4 +870,77 @@ fn expected_agent_tools(ctx: &TestContext) -> Vec<ExpectedAgentTool> {
         }
     }
     tools
+}
+
+/// Agent-Question-Automation M2: resolve the ACP permission option that answers
+/// a scenario `agentQuestion[kind=confirmation]` for this session, using the
+/// production M1 translation + answer layer.
+///
+/// Returns the `optionId` (from the options the *real* agent presented in its
+/// `session/request_permission`) that satisfies the question's `expectedAnswer`,
+/// or `None` when there is no matching confirmation question — in which case the
+/// caller falls back to the `agentPermissionRequest` path.
+///
+/// The decision is not hand-rolled: `translate` maps the agent-agnostic question
+/// to the ACP permission mechanism and `build_answer` selects the allow/reject
+/// outcome, exactly the code paths a live Manager/human answer would take. We
+/// then map that outcome onto the concrete option the agent offered (by kind,
+/// falling back to id), so the answer is delivered through the agent's real
+/// request rather than a bespoke shortcut.
+fn agent_question_permission_option(
+    scenario: &ah_scenario_format::Scenario,
+    session_id: &str,
+    options: &[acp::PermissionOption],
+) -> Option<String> {
+    use ah_scenario_format::QuestionKind;
+    use ah_scenario_format::agent_question::{
+        QuestionAgent, QuestionMechanism, StructuredAnswer, build_answer, translate,
+    };
+
+    for tagged in &scenario.timeline {
+        let TimelineEvent::AgentQuestion { agent_question, .. } = &tagged.event else {
+            continue;
+        };
+        // Only confirmation questions map onto the ACP permission mechanism.
+        let is_confirmation = agent_question
+            .questions
+            .first()
+            .is_some_and(|q| q.kind == QuestionKind::Confirmation);
+        if !is_confirmation {
+            continue;
+        }
+
+        // Translate + answer through the M1 layer. The ACP permission mechanism
+        // is agent-family-independent for confirmations, so any structured agent
+        // that yields the permission mechanism gives the same option set; we use
+        // Continue (a policy-gate agent) as the canonical ACP-permission target.
+        let translation = translate(QuestionAgent::Continue, agent_question);
+        let StructuredAnswer::Permission { option_id } = build_answer(&translation, agent_question)
+        else {
+            continue;
+        };
+        let want_allow = matches!(
+            &translation.mechanism,
+            QuestionMechanism::AcpPermission { .. }
+        ) && option_id.starts_with("allow");
+
+        // Map the M1 outcome onto the option the real agent actually presented.
+        // Prefer an exact id match; otherwise pick by allow/reject kind so the
+        // answer works regardless of how the agent labels its options.
+        let by_id = options.iter().find(|opt| opt.id.0.as_ref() == option_id.as_str());
+        let by_kind = options.iter().find(|opt| {
+            let is_allow = matches!(
+                opt.kind,
+                acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
+            );
+            is_allow == want_allow
+        });
+        if let Some(opt) = by_id.or(by_kind) {
+            // session_id is advisory here: the confirmation question is scoped to
+            // the single active session in these scenarios.
+            let _ = session_id;
+            return Some(opt.id.0.to_string());
+        }
+    }
+    None
 }
