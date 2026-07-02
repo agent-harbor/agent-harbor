@@ -19,7 +19,10 @@ use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
-use crate::{binary_resolver, credential_acquisition::CredentialAcquirer};
+use crate::{
+    binary_resolver,
+    credential_acquisition::{CredentialAcquirer, apply_login_env_overrides},
+};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -136,6 +139,95 @@ impl GrokAgent {
 
     fn grok_auth_path() -> Option<PathBuf> {
         Self::grok_auth_home().map(|home| home.join("auth.json"))
+    }
+
+    fn process_env_api_key_with_source() -> Option<(&'static str, String)> {
+        Self::process_env("XAI_API_KEY")
+            .map(|api_key| ("XAI_API_KEY", api_key))
+            .or_else(|| {
+                Self::process_env("GROK_CODE_XAI_API_KEY")
+                    .map(|api_key| ("GROK_CODE_XAI_API_KEY", api_key))
+            })
+    }
+
+    async fn read_auth_json_at(auth_path: &Path) -> AgentResult<serde_json::Value> {
+        let content = tokio::fs::read_to_string(auth_path).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to read Grok auth.json at {:?}: {e}",
+                auth_path
+            ))
+        })?;
+
+        serde_json::from_str(&content).map_err(|e| {
+            AgentError::CredentialCopyFailed(format!("Failed to parse Grok auth.json: {e}"))
+        })
+    }
+
+    fn api_key_credentials(api_key: &str, source_env: &str) -> serde_json::Value {
+        serde_json::json!({
+            "api_key": api_key,
+            "credential_source": source_env,
+        })
+    }
+
+    async fn write_env_api_key_auth(
+        grok_home: &Path,
+        source_env: &str,
+        api_key: &str,
+    ) -> AgentResult<()> {
+        tokio::fs::create_dir_all(grok_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Grok home {:?}: {e}",
+                grok_home
+            ))
+        })?;
+        Self::write_minimal_config(grok_home).await?;
+
+        let auth_path = grok_home.join("auth.json");
+        let bytes = serde_json::to_vec_pretty(&Self::api_key_credentials(api_key, source_env))
+            .map_err(|e| {
+                AgentError::CredentialCopyFailed(format!(
+                    "Failed to serialize Grok API key credentials: {e}"
+                ))
+            })?;
+        tokio::fs::write(&auth_path, bytes).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to write Grok auth.json at {:?}: {e}",
+                auth_path
+            ))
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|e| {
+                    AgentError::CredentialCopyFailed(format!(
+                        "Failed to set permissions on Grok auth.json {:?}: {e}",
+                        auth_path
+                    ))
+                })?;
+        }
+
+        Ok(())
+    }
+
+    fn spawn_success_child() -> AgentResult<Child> {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg("exit").arg("/B").arg("0");
+            cmd
+        };
+
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("true");
+
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+        cmd.spawn().map_err(AgentError::ProcessSpawnFailed)
     }
 
     /// Extract a bearer/API credential from Grok `auth.json` content.
@@ -563,8 +655,8 @@ impl AgentExecutor for GrokAgent {
     }
 
     async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
-        if let Some(api_key) = Self::process_env("XAI_API_KEY") {
-            debug!("Found Grok API key in XAI_API_KEY environment variable");
+        if let Some((source, api_key)) = Self::process_env_api_key_with_source() {
+            debug!("Found Grok API key in {source} environment variable");
             return Ok(Some(api_key));
         }
 
@@ -642,53 +734,102 @@ impl AgentExecutor for GrokAgent {
 
 /// Credential acquisition for Grok Build CLI.
 ///
-/// Interactive OAuth/device login flows are deferred to M18. This stub supports
-/// credential extraction/import from existing `~/.grok/auth.json` payloads.
+/// Native and web re-authentication both run `grok login` in an isolated HOME.
+/// When no browser override is being applied, `XAI_API_KEY` or the legacy
+/// `GROK_CODE_XAI_API_KEY` can seed deterministic API-key credentials without
+/// launching an interactive browser.
 #[async_trait::async_trait]
 impl CredentialAcquirer for GrokAgent {
     fn agent_kind(&self) -> &'static str {
         "grok"
     }
 
-    async fn launch_for_login(&self, _home_dir: &Path) -> AgentResult<Child> {
-        Err(AgentError::ConfigurationError(
-            "Grok interactive credential acquisition is deferred to M18; use \
-             `ah credentials import grok` with an existing ~/.grok/auth.json"
-                .to_string(),
-        ))
+    async fn launch_for_login(&self, home_dir: &Path) -> AgentResult<Child> {
+        self.launch_for_login_with_env(home_dir, &[]).await
+    }
+
+    async fn launch_for_login_with_env(
+        &self,
+        home_dir: &Path,
+        env_overrides: &[(String, String)],
+    ) -> AgentResult<Child> {
+        if env_overrides.is_empty() {
+            if let Some((source, api_key)) = Self::process_env_api_key_with_source() {
+                let grok_home = home_dir.join(".grok");
+                Self::write_env_api_key_auth(&grok_home, source, &api_key).await?;
+                return Self::spawn_success_child();
+            }
+        }
+
+        info!(
+            "Launching Grok Build login flow with isolated HOME: {:?}",
+            home_dir
+        );
+
+        let grok_home = home_dir.join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Grok home {:?}: {e}",
+                grok_home
+            ))
+        })?;
+        Self::write_minimal_config(&grok_home).await?;
+
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("login");
+        cmd.env("HOME", home_dir);
+        cmd.env("USERPROFILE", home_dir);
+        cmd.env("GROK_HOME", &grok_home);
+        apply_login_env_overrides(&mut cmd, env_overrides);
+        cmd.current_dir(home_dir);
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
+
+        cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AgentError::AgentNotFound(self.binary_path.clone())
+            } else {
+                AgentError::ProcessSpawnFailed(e)
+            }
+        })
     }
 
     async fn extract_credentials(&self, home_dir: &Path) -> AgentResult<serde_json::Value> {
         let auth_path = home_dir.join(".grok/auth.json");
-        let content = tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to read Grok auth.json at {:?}: {e}",
-                auth_path
-            ))
-        })?;
-
-        serde_json::from_str(&content).map_err(|e| {
-            AgentError::CredentialCopyFailed(format!("Failed to parse Grok auth.json: {e}"))
-        })
+        match Self::read_auth_json_at(&auth_path).await {
+            Ok(credentials) => Ok(credentials),
+            Err(error) => {
+                if let Some((source, api_key)) = Self::process_env_api_key_with_source() {
+                    Ok(Self::api_key_credentials(&api_key, source))
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     async fn read_system_credentials(&self) -> AgentResult<serde_json::Value> {
-        let auth_path = Self::grok_auth_path().ok_or_else(|| {
-            AgentError::CredentialCopyFailed(
-                "Could not resolve Grok auth.json from GROK_HOME or user home".to_string(),
-            )
-        })?;
+        if let Some(auth_path) = Self::grok_auth_path() {
+            match Self::read_auth_json_at(&auth_path).await {
+                Ok(credentials) => return Ok(credentials),
+                Err(error) => {
+                    if Self::process_env_api_key_with_source().is_none() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
 
-        let content = tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to read Grok auth.json at {:?}: {e}",
-                auth_path
-            ))
-        })?;
+        if let Some((source, api_key)) = Self::process_env_api_key_with_source() {
+            return Ok(Self::api_key_credentials(&api_key, source));
+        }
 
-        serde_json::from_str(&content).map_err(|e| {
-            AgentError::CredentialCopyFailed(format!("Failed to parse Grok auth.json: {e}"))
-        })
+        Err(AgentError::CredentialCopyFailed(
+            "Could not read Grok credentials from GROK_HOME/auth.json, ~/.grok/auth.json, \
+             XAI_API_KEY, or GROK_CODE_XAI_API_KEY"
+                .to_string(),
+        ))
     }
 }
 
@@ -819,6 +960,86 @@ mod tests {
         let auth_json = r#"{"api_key": "xai-fixture-api-key"}"#;
         let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
         assert_eq!(token.as_deref(), Some("xai-fixture-api-key"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_acquirer_env_api_key_seeds_auth_json() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let home = TempDir::new().unwrap();
+        let _xai_guard = EnvVarGuard::set("XAI_API_KEY", "xai-acquisition-env-key");
+        let _legacy_xai_guard = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+
+        let mut child = agent.launch_for_login(home.path()).await.unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+
+        let credentials = agent.extract_credentials(home.path()).await.unwrap();
+        assert_eq!(
+            credentials.get("api_key").and_then(serde_json::Value::as_str),
+            Some("xai-acquisition-env-key")
+        );
+        assert_eq!(
+            credentials.get("credential_source").and_then(serde_json::Value::as_str),
+            Some("XAI_API_KEY")
+        );
+        assert!(home.path().join(".grok/auth.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_login_env_overrides_are_applied() {
+        use crate::test_support::EnvVarGuard;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let fake_grok = temp.path().join("grok-fixture");
+        let capture_path = temp.path().join("login-capture.txt");
+        std::fs::write(
+            &fake_grok,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$1" "$BROWSER" "$GROK_HOME" > '{}'
+mkdir -p "$GROK_HOME"
+printf '%s\n' '{{"key":"grok-web-login-token"}}' > "$GROK_HOME/auth.json"
+exit 0
+"#,
+                capture_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_grok).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&fake_grok, perms).unwrap();
+
+        let _binary_guard = EnvVarGuard::set("AH_GROK_BINARY", fake_grok.to_str().unwrap());
+        let _xai_guard = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_guard = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+        let agent = GrokAgent::new();
+        let home = TempDir::new().unwrap();
+        let mut child = agent
+            .launch_for_login_with_env(
+                home.path(),
+                &[("BROWSER".to_string(), "agent-harbor-browser".to_string())],
+            )
+            .await
+            .unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+
+        let capture = std::fs::read_to_string(&capture_path).unwrap();
+        assert!(capture.lines().any(|line| line == "login"));
+        assert!(capture.lines().any(|line| line == "agent-harbor-browser"));
+        assert!(capture.lines().any(|line| line == home.path().join(".grok").to_str().unwrap()));
+
+        let credentials = agent.extract_credentials(home.path()).await.unwrap();
+        assert_eq!(
+            credentials.get("key").and_then(serde_json::Value::as_str),
+            Some("grok-web-login-token")
+        );
     }
 
     #[tokio::test]

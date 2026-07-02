@@ -16,7 +16,7 @@
 
 use ah_credentials::{
     config::CredentialsConfig,
-    storage::{load_registry, save_registry, write_account_credentials},
+    storage::{load_registry, read_account_credentials, save_registry, write_account_credentials},
     types::{Account, AccountRegistry, AccountStatus, AgentSoftware},
 };
 use assert_cmd::prelude::*;
@@ -155,6 +155,56 @@ fn help_credentials_import_contains_agent_and_options() {
             );
         }
     }
+}
+
+#[test]
+fn test_credentials_add_grok_imports_auth_json() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let grok_home = TempDir::new()?;
+    let auth_path = grok_home.path().join("auth.json");
+    std::fs::write(
+        &auth_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "https://auth.x.ai::agent-harbor": {
+                "key": "grok-oauth-access-token",
+                "refresh_token": "grok-oauth-refresh-token"
+            }
+        }))?,
+    )?;
+
+    let mut cmd = ah_bin();
+    cmd.env("AH_HOME", home.path())
+        .env("GROK_HOME", grok_home.path())
+        .env_remove("XAI_API_KEY")
+        .env_remove("GROK_CODE_XAI_API_KEY")
+        .args(["credentials", "--json", "import", "grok", "grok-work"]);
+    let output = cmd.assert().success().get_output().clone();
+    write_test_log("credentials_import_grok_auth_json_stdout", &output.stdout);
+    write_test_log("credentials_import_grok_auth_json_stderr", &output.stderr);
+
+    let cfg = config_for(&home);
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        let registry = load_registry(&cfg).await?;
+        let account = registry
+            .find_account_by_name_and_agent("grok-work", &AgentSoftware::Grok)
+            .cloned()
+            .expect("imported Grok account should be registered");
+        assert_eq!(account.status, AccountStatus::Active);
+
+        let stored = read_account_credentials(&cfg, &account, None).await?;
+        assert_eq!(
+            stored
+                .get("https://auth.x.ai::agent-harbor")
+                .and_then(|entry| entry.get("key"))
+                .and_then(serde_json::Value::as_str),
+            Some("grok-oauth-access-token")
+        );
+
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+
+    Ok(())
 }
 
 /// Tests help output for credentials remove subcommand.

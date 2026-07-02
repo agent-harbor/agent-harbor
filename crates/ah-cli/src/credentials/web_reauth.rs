@@ -54,6 +54,12 @@ pub fn provider_login_for_agent(agent: AgentSoftware) -> Option<ProviderLogin> {
             login_url: "https://gemini.google.com",
             login_origins: &["https://gemini.google.com", "https://accounts.google.com"],
         }),
+        AgentSoftware::Grok => Some(ProviderLogin {
+            service: "grok",
+            display_name: "Grok",
+            login_url: "https://grok.com",
+            login_origins: &["https://grok.com", "https://auth.x.ai", "https://x.ai"],
+        }),
         _ => None,
     }
 }
@@ -265,6 +271,10 @@ mod tests {
         let gemini = provider_login_for_agent(AgentSoftware::Gemini).unwrap();
         assert_eq!(gemini.service, "gemini");
         assert!(gemini.login_origins.contains(&"https://accounts.google.com"));
+
+        let grok = provider_login_for_agent(AgentSoftware::Grok).unwrap();
+        assert_eq!(grok.service, "grok");
+        assert!(grok.login_origins.contains(&"https://auth.x.ai"));
     }
 
     #[test]

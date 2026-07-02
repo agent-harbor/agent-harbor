@@ -465,6 +465,12 @@ struct StoredAccountCredentialMaterial {
     credential_path: PathBuf,
 }
 
+#[derive(Debug, Clone)]
+struct StoredAccountProjection {
+    credential_path: PathBuf,
+    credentials: serde_json::Value,
+}
+
 struct AgentHomeCredentialCandidate<'a> {
     registry_credentials: &'a serde_json::Value,
     agent_home_credentials: &'a serde_json::Value,
@@ -1522,6 +1528,7 @@ impl AgentStartArgs {
             ],
             AgentSoftware::Grok => &[
                 "XAI_API_KEY",
+                "GROK_CODE_XAI_API_KEY",
                 "GROK_HOME",
                 "GROK_CLI_CHAT_PROXY_BASE_URL",
                 "GROK_API_BASE_URL",
@@ -1771,6 +1778,7 @@ impl AgentStartArgs {
             ],
             AgentSoftware::Grok => &[
                 "XAI_API_KEY",
+                "GROK_CODE_XAI_API_KEY",
                 "GROK_HOME",
                 "GROK_CLI_CHAT_PROXY_BASE_URL",
                 "GROK_API_BASE_URL",
@@ -3467,6 +3475,7 @@ impl AgentStartArgs {
 
     fn grok_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
         if let Some(key) = Self::json_string_at(credentials, &["XAI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["GROK_CODE_XAI_API_KEY"]))
             .or_else(|| Self::json_string_at(credentials, &["api_key"]))
             .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
         {
@@ -3482,7 +3491,15 @@ impl AgentStartArgs {
 
         if let Some(entries) = credentials.as_object() {
             for entry in entries.values() {
-                for field in ["api_key", "key", "access_token"] {
+                for field in ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"] {
+                    if let Some(key) = entry.get(field).and_then(|value| value.as_str()) {
+                        if !key.trim().is_empty() {
+                            return Some(AgentCredentialInfo::api_key(key.to_string()));
+                        }
+                    }
+                }
+
+                for field in ["key", "access_token", "accessToken"] {
                     if let Some(token) = entry.get(field).and_then(|value| value.as_str()) {
                         if !token.trim().is_empty() {
                             return Some(AgentCredentialInfo::oauth_subscription(
@@ -3915,8 +3932,9 @@ impl AgentStartArgs {
             match resolved_credentials {
                 ResolvedCredentials::Account(account) => {
                     // Copy credentials from registry to agent home directory.
-                    let credential_path =
+                    let projection =
                         self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
+                    let credential_path = projection.credential_path.clone();
 
                     // Disable default credential copying since we've already set them up
                     config = config.copy_credentials(false);
@@ -3925,6 +3943,14 @@ impl AgentStartArgs {
                             "AH_CLAUDE_CREDENTIALS_JSON_FILE",
                             credential_path.to_string_lossy().to_string(),
                         );
+                    }
+                    if account.agent == AgentSoftware::Grok {
+                        if let Some(credential) =
+                            Self::grok_proxy_credential_info(&projection.credentials)
+                                .filter(|credential| credential.auth_mode == AgentAuthMode::ApiKey)
+                        {
+                            config = config.env("XAI_API_KEY", credential.token);
+                        }
                     }
 
                     tracing::info!(
@@ -4224,6 +4250,7 @@ impl AgentStartArgs {
             AgentSoftware::Codex => PathBuf::from(".codex/auth.json"),
             AgentSoftware::CursorCli => PathBuf::from(".cursor/credentials.json"),
             AgentSoftware::Copilot => PathBuf::from(".config/github-copilot/hosts.json"),
+            AgentSoftware::Grok => PathBuf::from(".grok/auth.json"),
             _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
         }
     }
@@ -4361,6 +4388,15 @@ impl AgentStartArgs {
             }
         }
 
+        if agent == AgentSoftware::Grok {
+            if let Ok(grok_home) = std::env::var("GROK_HOME") {
+                let grok_home = grok_home.trim();
+                if !grok_home.is_empty() {
+                    paths.push(PathBuf::from(grok_home).join("auth.json"));
+                }
+            }
+        }
+
         if let Some(real_home) = ah_core::user_home::resolve_real_user_home() {
             match agent {
                 AgentSoftware::Claude => {
@@ -4382,6 +4418,9 @@ impl AgentStartArgs {
                 AgentSoftware::Gemini => {
                     paths.push(real_home.join(".gemini/oauth_creds.json"));
                     paths.push(real_home.join(".gemini/settings.json"));
+                }
+                AgentSoftware::Grok => {
+                    paths.push(real_home.join(".grok/auth.json"));
                 }
                 _ => {
                     paths.push(real_home.join(Self::agent_home_credential_relative_path(agent)));
@@ -5074,7 +5113,7 @@ impl AgentStartArgs {
         &self,
         account: &ah_credentials::Account,
         agent_home: &Path,
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<StoredAccountProjection> {
         use tokio::fs;
 
         let credentials_config = self.load_credentials_config()?;
@@ -5087,15 +5126,30 @@ impl AgentStartArgs {
             fs::create_dir_all(parent).await?;
         }
 
+        let credentials_for_agent_home = if account.agent == AgentSoftware::Grok {
+            match Self::grok_proxy_credential_info(&material.credentials) {
+                Some(credential) if credential.auth_mode == AgentAuthMode::ApiKey => {
+                    serde_json::json!({})
+                }
+                _ => material.credentials.clone(),
+            }
+        } else {
+            material.credentials.clone()
+        };
+
         match material.origin {
-            StoredAccountCredentialOrigin::AgentHome(path) if path == target_path => {
+            StoredAccountCredentialOrigin::AgentHome(path)
+                if path == target_path && credentials_for_agent_home == material.credentials =>
+            {
                 Self::set_owner_read_write_permissions(&target_path).await?;
             }
-            StoredAccountCredentialOrigin::HostHome(path) if path == target_path => {
+            StoredAccountCredentialOrigin::HostHome(path)
+                if path == target_path && credentials_for_agent_home == material.credentials =>
+            {
                 Self::set_owner_read_write_permissions(&target_path).await?;
             }
             _ => {
-                let credentials_json = serde_json::to_string_pretty(&material.credentials)
+                let credentials_json = serde_json::to_string_pretty(&credentials_for_agent_home)
                     .context("Failed to serialize credentials")?;
 
                 fs::write(&target_path, credentials_json)
@@ -5114,7 +5168,10 @@ impl AgentStartArgs {
             "Projected stored account credentials to AH-managed agent home"
         );
 
-        Ok(target_path)
+        Ok(StoredAccountProjection {
+            credential_path: target_path,
+            credentials: material.credentials,
+        })
     }
 
     fn agent_home_session_cleanup_target(
@@ -8855,6 +8912,49 @@ mod tests {
     }
 
     #[test]
+    fn proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers() {
+        let _log = create_test_log("grok-proxy-credential-auth-modes");
+
+        let cases = [
+            (
+                serde_json::json!({"GROK_CODE_XAI_API_KEY": "xai-legacy-env-key"}),
+                AgentAuthMode::ApiKey,
+                "xai-legacy-env-key",
+            ),
+            (
+                serde_json::json!({
+                    "https://auth.x.ai::client": {
+                        "api_key": "xai-nested-api-key"
+                    }
+                }),
+                AgentAuthMode::ApiKey,
+                "xai-nested-api-key",
+            ),
+            (
+                serde_json::json!({
+                    "https://auth.x.ai::client": {
+                        "key": "grok-oauth-bearer"
+                    }
+                }),
+                AgentAuthMode::OAuthSubscription,
+                "grok-oauth-bearer",
+            ),
+        ];
+
+        for (credentials, expected_mode, expected_token) in cases {
+            let (provider_kind, credential) =
+                AgentStartArgs::proxy_credential_from_stored_credentials(
+                    AgentSoftware::Grok,
+                    &credentials,
+                )
+                .expect("Grok credential should be extracted");
+            assert_eq!(provider_kind, ProxyProviderKind::OpenAi);
+            assert_eq!(credential.auth_mode, expected_mode);
+            assert_eq!(credential.token, expected_token);
+        }
+    }
+
+    #[test]
     fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
         let cursor_credentials = serde_json::json!({
             "cursorAuth/accessToken": "cursor-access-token",
@@ -9350,6 +9450,175 @@ mod tests {
         assert_eq!(copied_credentials, stored_credentials);
     }
 
+    #[tokio::test]
+    #[serial_test::serial(grok_credentials_env)]
+    async fn test_grok_managed_home_projection() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("grok-managed-home-projection");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        let _grok_home = EnvVarGuard::remove("GROK_HOME");
+        let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_key = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Grok);
+        let stored_credentials = serde_json::json!({
+            "https://auth.x.ai::agent-harbor": {
+                "key": "grok-oauth-stored-token",
+                "auth_mode": "oidc",
+                "refresh_token": "grok-oauth-refresh-token",
+                "expires_at": "2099-01-01T00:00:00.000Z"
+            }
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &stored_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("stored Grok account credentials should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "grok",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Grok,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect("config builds and stored Grok credentials are projected");
+
+        let env_map: std::collections::HashMap<String, String> =
+            config.env_vars.iter().cloned().collect();
+        assert!(
+            !env_map.contains_key("XAI_API_KEY"),
+            "OAuth/session Grok credentials should project through auth.json, not API-key env"
+        );
+
+        let projected_path = config.home_dir.join(".grok/auth.json");
+        let projected_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&projected_path)
+                .await
+                .expect("projected Grok credentials should exist"),
+        )
+        .expect("projected Grok credentials should be valid JSON");
+        assert_eq!(projected_credentials, stored_credentials);
+        assert!(
+            !config.home_dir.join(".credentials/grok.json").exists(),
+            "Grok stored accounts must project to the native ~/.grok/auth.json path"
+        );
+
+        let marker_path = AgentStartArgs::agent_home_projection_marker_path(&config.home_dir);
+        let marker: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&marker_path).await.expect("projection marker should exist"),
+        )
+        .expect("projection marker should be valid JSON");
+        assert_eq!(
+            marker.get("credential_path").and_then(serde_json::Value::as_str),
+            Some(".grok/auth.json")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(grok_credentials_env)]
+    async fn test_grok_api_key_managed_home_sets_xai_env() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("grok-api-key-managed-home-env");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        let _grok_home = EnvVarGuard::remove("GROK_HOME");
+        let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_key = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+
+        let account = ah_credentials::Account::new(
+            "api-key".to_string(),
+            ah_credentials::AgentSoftware::Grok,
+        );
+        let stored_credentials = serde_json::json!({
+            "api_key": "xai-stored-grok-key"
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &stored_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("stored Grok API-key account credentials should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "grok",
+            "--account",
+            "api-key",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Grok,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect("config builds and stored Grok API key is projected");
+
+        let env_map: std::collections::HashMap<String, String> =
+            config.env_vars.iter().cloned().collect();
+        assert_eq!(
+            env_map.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-stored-grok-key")
+        );
+
+        let projected_path = config.home_dir.join(".grok/auth.json");
+        let projected_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&projected_path)
+                .await
+                .expect("projected Grok auth file should exist"),
+        )
+        .expect("projected Grok auth file should be valid JSON");
+        assert_eq!(
+            projected_credentials,
+            serde_json::json!({}),
+            "Grok API-key accounts launch via XAI_API_KEY; flat api_key auth.json is not native Grok syntax"
+        );
+    }
+
     /// Verifies remote VM/devcontainer launches serialize only scoped
     /// credential material for the selected agent.
     #[tokio::test]
@@ -9407,6 +9676,44 @@ mod tests {
             !format!("{:?}", env).contains("sk-config-key"),
             "Debug output must redact credential env values"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(grok_credentials_env)]
+    async fn remote_credentials_for_config_allows_grok_legacy_api_key_env() {
+        let _log = create_test_log("remote-credentials-grok-legacy-env");
+        let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
+        let _grok_home = EnvVarGuard::remove("GROK_HOME");
+        let _chat_proxy = EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
+        let _api_base = EnvVarGuard::remove("GROK_API_BASE_URL");
+        let _models_base = EnvVarGuard::remove("GROK_MODELS_BASE_URL");
+        let _legacy_xai_key = EnvVarGuard::set("GROK_CODE_XAI_API_KEY", "xai-legacy-remote-key");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let config = AgentLaunchConfig::new(home.path()).copy_credentials(false);
+
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Grok, &config)
+                .await
+                .expect("remote Grok credentials should build");
+
+        assert!(
+            files.is_empty(),
+            "test must prove env auth path without host credential-file fallback"
+        );
+        assert!(
+            env.iter().all(|entry| entry.name != "XAI_API_KEY"),
+            "legacy-env coverage should not be masked by primary XAI_API_KEY"
+        );
+        assert!(env.iter().any(|entry| {
+            entry.name == "GROK_CODE_XAI_API_KEY" && entry.value == "xai-legacy-remote-key"
+        }));
+        AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Grok,
+            &config,
+            &files,
+            &env,
+        )
+        .expect("legacy GROK_CODE_XAI_API_KEY should satisfy noninteractive remote auth gate");
     }
 
     #[tokio::test]

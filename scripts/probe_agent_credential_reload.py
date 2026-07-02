@@ -77,8 +77,8 @@ PRIMARY_CURSOR_TOKEN = jwt_like_token("agent-harbor-cursor-primary")
 ALTERNATE_CURSOR_TOKEN = jwt_like_token("agent-harbor-cursor-alternate")
 PRIMARY_COPILOT_TOKEN = "github_pat_agent_harbor_copilot_primary"
 ALTERNATE_COPILOT_TOKEN = "github_pat_agent_harbor_copilot_alternate"
-PRIMARY_GROK_KEY = "xai-primary-agent-harbor-grok-reload-probe"
-ALTERNATE_GROK_KEY = "xai-alternate-agent-harbor-grok-reload-probe"
+PRIMARY_GROK_TOKEN = "grok-primary-agent-harbor-reload-probe"
+ALTERNATE_GROK_TOKEN = "grok-alternate-agent-harbor-reload-probe"
 
 SENSITIVE_PROVIDER_ENV = {
     "ANTHROPIC_API_KEY",
@@ -972,9 +972,27 @@ def write_goose_config(path: Path) -> None:
     )
 
 
-def write_grok_auth(path: Path, api_key: str) -> None:
+def write_grok_auth(path: Path, access_token: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"api_key": api_key}, indent=2) + "\n")
+    path.write_text(
+        json.dumps(
+            {
+                "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+                    "key": access_token,
+                    "auth_mode": "oidc",
+                    "refresh_token": f"{access_token}-refresh",
+                    "expires_at": "2099-01-01T00:00:00.000Z",
+                    "create_time": "2026-01-01T00:00:00.000Z",
+                    "user_id": "agent-harbor-reload-probe",
+                    "email": "reload-probe@example.invalid",
+                    "oidc_issuer": "https://auth.x.ai",
+                    "oidc_client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+                }
+            },
+            indent=2,
+        )
+        + "\n"
+    )
     path.chmod(0o600)
 
 
@@ -1409,23 +1427,42 @@ def grok_spec(work_dir: Path, grok_bin: str) -> ProbeSpec:
     project_dir.mkdir(parents=True, exist_ok=True)
     grok_home = home / ".grok"
     credential_path = grok_home / "auth.json"
-    write_grok_auth(credential_path, PRIMARY_GROK_KEY)
+    write_grok_auth(credential_path, PRIMARY_GROK_TOKEN)
     write_grok_config(grok_home / "config.toml")
     return ProbeSpec(
         agent="grok",
         binary_name=grok_bin,
-        auth_scenario="xai-api-key",
-        billing_model="metered-api-key",
-        subscription_protocol="xai-oauth-or-api-key",
+        auth_scenario="xai-auth-json-bearer",
+        billing_model="subscription-or-api-key",
+        subscription_protocol="xai-oauth-bearer",
         origin_hosts=["cli-chat-proxy.grok.com", "api.x.ai"],
         route_hosts=["cli-chat-proxy.grok.com", "api.x.ai"],
         credential_path=credential_path,
         credential_writer=write_grok_auth,
-        primary_secret=PRIMARY_GROK_KEY,
-        alternate_secret=ALTERNATE_GROK_KEY,
+        primary_secret=PRIMARY_GROK_TOKEN,
+        alternate_secret=ALTERNATE_GROK_TOKEN,
         is_inference_path=grok_inference_path,
         success_response=openai_compatible_success_response,
-        inject_ca_args=["--inject-node-extra-ca", "--inject-curl-ca"],
+        inject_ca_args=[
+            "--inject-curl-ca",
+            "--disable-http2",
+            "--child-env-template",
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "--child-env-template",
+            "HTTP_PROXY=http://{mitm_addr}",
+            "--child-env-template",
+            "ALL_PROXY=http://{mitm_addr}",
+            "--child-env-template",
+            "https_proxy=http://{mitm_addr}",
+            "--child-env-template",
+            "http_proxy=http://{mitm_addr}",
+            "--child-env-template",
+            "all_proxy=http://{mitm_addr}",
+            "--child-env-template",
+            "NO_PROXY=localhost,127.0.0.1,::1",
+            "--child-env-template",
+            "no_proxy=localhost,127.0.0.1,::1",
+        ],
         use_node_connect_shim=False,
         env={
             "HOME": str(home),
@@ -1907,7 +1944,7 @@ def main() -> int:
                         "gemini": ["gemini-api-key"],
                         "opencode": ["openai-api-key"],
                         "goose": ["openai-api-key"],
-                        "grok": ["xai-api-key"],
+                        "grok": ["xai-auth-json-bearer"],
                         "cursor": ["browser-login-bearer"],
                         "copilot": ["github-copilot-bearer"],
                     },

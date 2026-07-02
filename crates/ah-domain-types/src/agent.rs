@@ -120,6 +120,7 @@ impl AgentSoftware {
                 | AgentSoftware::Claude
                 | AgentSoftware::CursorCli
                 | AgentSoftware::Gemini
+                | AgentSoftware::Grok
         )
     }
 
@@ -130,6 +131,7 @@ impl AgentSoftware {
             AgentSoftware::Claude,
             AgentSoftware::CursorCli,
             AgentSoftware::Gemini,
+            AgentSoftware::Grok,
         ]
     }
 
@@ -1431,6 +1433,13 @@ mod tests {
 
     #[test]
     fn grok_agent_software_helpers() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-domain-grok-supports-credentials-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, "checking Grok AgentSoftware helpers\n")
+            .expect("test log should be written");
+
         let grok = AgentSoftware::Grok;
         assert_eq!(grok.cli_arg(), "grok");
         assert_eq!(grok.display_name(), "Grok Build");
@@ -1452,6 +1461,19 @@ mod tests {
         );
         assert!(AgentSoftware::all().contains(&AgentSoftware::Grok));
         assert!(AgentSoftware::acp_capable_variants().contains(&AgentSoftware::Grok));
+    }
+
+    #[test]
+    fn test_grok_supports_credentials() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-domain-grok-credential-capability-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, "checking Grok credential capability\n")
+            .expect("test log should be written");
+
+        assert!(AgentSoftware::Grok.supports_credentials());
+        assert!(AgentSoftware::credential_capable_variants().contains(&AgentSoftware::Grok));
     }
 
     #[test]

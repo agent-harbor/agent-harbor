@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Proceed to M18
+  :next_steps: Proceed to M19
   :last_updated: 2026-07-02
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M18
+  :current_milestone: M19
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -801,7 +801,7 @@
 
 ** M18: Full Credentials Management Parity
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3 M5 M6 M17
    :END:
 
@@ -810,32 +810,51 @@
    projection, refresh-usage, and documented fault-switching behavior.
 
 *** Deliverables
-    - [ ] Add Grok to =AgentSoftware::supports_credentials()= and =credential_capable_variants()= (or document explicit tier-2 deferral with rationale in agent spec — *not* acceptable for full-parity goal unless OAuth protocol is truly un-acquirable)
-    - [ ] Implement =ah credentials add grok [name]= with acquisition flow (=CredentialAcquirer= in =grok.rs=): support =--method web= for xAI OAuth (=grok login=), =XAI_API_KEY= env path, and =--device-auth= for headless CI
-    - [ ] Implement =ah credentials import grok [name]= from =~/.grok/auth.json= (respect =GROK_HOME=)
-    - [ ] Implement =ah credentials reauth grok-work --method web --browser-profile …= via =web_reauth.rs= adapter for xAI OAuth at =auth.x.ai=
-    - [ ] Wire AH-managed agent home projection: import stored account → synthetic =~/.grok/auth.json= before launch (mirror Claude/Codex paths in =start.rs= / proxy-session prep)
-    - [ ] Implement proxy-side stored-credential extraction for transparent MITM (subscription OAuth bearer vs =XAI_API_KEY= API-key mode — classify billing model)
-    - [ ] Document per-agent capability row in [[file:Credentials-Management.md][Credentials Management]] §agent matrix (reload behavior, subscription strategy, proxy switching)
-    - [ ] Complete Grok row in [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] with empirical =just probe-agent-credential-reload grok= results
-    - [ ] Add =ah credentials verify grok-<name>= and =refresh-usage= support if xAI exposes usage metadata
+    - [X] Add Grok to =AgentSoftware::supports_credentials()= and =credential_capable_variants()=.
+    - [X] Implement =ah credentials add grok [name]= with =CredentialAcquirer= in =grok.rs=: native =grok login= acquisition, deterministic =XAI_API_KEY= / =GROK_CODE_XAI_API_KEY= API-key import path, and browser environment override support for web re-auth. AH does not expose a Grok-specific =--device-auth= method flag; upstream =grok login --device-auth= exists, but the current AH credentials command surface has no safe per-agent device method, so this is documented instead of faked.
+    - [X] Implement =ah credentials import grok [name]= from =$GROK_HOME/auth.json= or =~/.grok/auth.json=, with =XAI_API_KEY= / =GROK_CODE_XAI_API_KEY= fallback when no auth file exists.
+    - [X] Implement =ah credentials reauth grok-work --method web --browser-profile …= via =web_reauth.rs= adapter for xAI/Grok login origins (=grok.com=, =auth.x.ai=, =x.ai=).
+    - [X] Wire AH-managed agent home projection: OAuth/session accounts project to synthetic =~/.grok/auth.json=; API-key accounts launch with =XAI_API_KEY= because flat API keys are not native Grok =auth.json= syntax.
+    - [X] Implement proxy-side stored-credential extraction for transparent MITM, preserving subscription OAuth bearer vs =XAI_API_KEY= / =GROK_CODE_XAI_API_KEY= API-key billing modes.
+    - [X] Document per-agent capability row in [[file:Credentials-Management.md][Credentials Management]] §agent matrix (reload behavior, subscription strategy, proxy switching).
+    - [X] Complete Grok row in [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] with empirical =just probe-agent-credential-reload grok 90= result: installed Grok =0.2.73= cached the xAI OAuth bearer across post-fault retries after =auth.json= rewrite, so active-run recovery must use proxy-side auth switching.
+    - [X] Do not add fake Grok =verify= or =refresh-usage= support: no stable xAI/Grok usage metadata surface is exposed for AH to consume. This limitation is documented in [[file:Credentials-Management.md][Credentials Management]].
 
 *** Verification
     - test_name: test_grok_supports_credentials
       description: AgentSoftware::supports_credentials includes Grok when acquisition is implemented
-      status: pending
+      status: passed — =just test-rust-single test_grok_supports_credentials=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-domain-types/src/agent.rs
 
     - test_name: test_credentials_add_grok_imports_auth_json
       description: ah credentials import grok extracts tokens from synthetic auth.json fixture
-      status: pending
+      status: passed — =just test-rust-single test_credentials_add_grok_imports_auth_json=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/tests/credentials_commands.rs
 
     - test_name: test_grok_managed_home_projection
       description: Stored credential account projects to synthetic ~/.grok/auth.json before agent launch
-      status: pending
+      status: passed — =just test-rust-single test_grok_managed_home_projection=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/agent/start.rs
 
     - test_name: verify_probe_agent_credential_reload_grok
       description: just probe-agent-credential-reload grok completes and documents reload behavior
-      status: pending
+      status: passed — =just test-rust-single verify_probe_agent_credential_reload_grok=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory. Live command =just probe-agent-credential-reload grok 90= completed with classification =cached-in-memory=, 17 backend hits, and seven post-fault inference retries reusing the primary bearer.
+      file: crates/ah-cli/tests/milestone_lint_grok_session_format_docs.rs
+
+    - test_name: test_grok_api_key_managed_home_sets_xai_env
+      description: Stored Grok API-key account launches with XAI_API_KEY and does not write flat API keys as native auth.json
+      status: passed — =just test-rust-single test_grok_api_key_managed_home_sets_xai_env=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: remote_credentials_for_config_allows_grok_legacy_api_key_env
+      description: Remote credential serialization preserves the legacy GROK_CODE_XAI_API_KEY fallback path
+      status: passed — =just test-rust-single remote_credentials_for_config_allows_grok_legacy_api_key_env=; 1 passed, 0 failed, 0 ignored; nextest skipped 17716 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers
+      description: Proxy credential extraction preserves Grok API-key vs OAuth bearer auth modes
+      status: passed — =just test-rust-single proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/agent/start.rs
 
 ** M19: REST, Task Executor, and Production Wiring
    :PROPERTIES:
