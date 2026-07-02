@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2 — capture and track the third-party question tools (Claude AskUserQuestion, Codex request_user_input, …) as fixtures and surface a diff when a tracked question tool's schema changes.
+  :next_steps: Initiative complete. Downstream: the Agent-Question-Automation initiative consumes the tracked question-tool fixtures and mapping to design the agentQuestion translation/capability table.
   :last_updated: 2026-07-02
   :current_milestone: M2
-  :executive_summary: Planned: fix the spurious-refresh bug in agent-request fixtures (compare canonicalized tool definitions only), consolidate the scattered agent-requests directories, and use the fixtures to track third-party agents' question tools.
+  :executive_summary: Complete: fixed the spurious-refresh bug in agent-request fixtures (compare canonicalized tool definitions only), consolidated the scattered agent-requests directories into one canonical root with a single capture command, and use the fixtures to track third-party agents' question tools with a schema-change check.
   :END:
 
 * Introduction
@@ -66,15 +66,16 @@
 
 ** M2: Track Third-Party Question Tools
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Capture and track the question tools across supported agents (Claude =AskUserQuestion=, Codex =request_user_input=, Gemini =ask_user=, Cline =ask_followup_question=, …) as fixtures
-    - [ ] A check that surfaces when a tracked question tool's schema changes, prompting a revisit of the [[file:Agent-Question-Automation.md][Agent Question Automation]] translation/capability table
+    - [X] Capture and track the question tools across supported agents (Claude =AskUserQuestion=, Codex =request_user_input=, Gemini =ask_user=, Cline =ask_followup_question=, …) as fixtures — the ={agent → question-tool name}= mapping is =TRACKED_QUESTION_TOOLS= in =crates/llm-api-proxy/src/scenario/question_tools.rs=, keyed on the fixture directory; =present_question_tools= locates each tool in the canonical =agent-requests/= corpus. Claude =AskUserQuestion= (=agent-requests/claude-code/{2.1.77,2.1.137}/tools.json=) and Codex =request_user_input= (all =agent-requests/codex/*/tools.json=) are captured; Gemini =ask_user= and Cline =ask_followup_question= have no recorded request yet, so they are tracked-but-absent and reported explicitly (Continue/OpenCode/Aider have no structured question tool and are intentionally not in the mapping). The mapping + tracked tools are also documented in =agent-requests/README.md=
+    - [X] A check that surfaces when a tracked question tool's schema changes, prompting a revisit of the [[file:Agent-Question-Automation.md][Agent Question Automation]] translation/capability table — =extract_question_tool= pulls a tracked tool's canonicalized definition out of a fixture's tool set, and the verification test drives a schema mutation through the ARF-M0 material-change path (=write_tool_definitions_fixture=), asserting a schema change rewrites the fixture while volatile system-prompt/sampling/ordering/=cache_control= churn does not
 
 *** Verification
     - test_name: test_question_tool_schema_tracked_per_agent
       description: Each supported agent's question-tool schema is captured as a fixture and a schema change surfaces as a fixture diff
-      status: pending
+      status: passing
+      notes: =crates/llm-api-proxy/tests/question_tool_tracking.rs=. Part 1 asserts each captured agent's (Claude, Codex) question tool is found in a committed fixture carrying a schema, and that not-yet-captured agents (Gemini, Cline) are surfaced as absent rather than silently passing. Part 2 seeds a temp fixture from the committed Claude =AskUserQuestion= tools and drives it through the real capture path: a volatile envelope/ordering/=cache_control= change is a no-op, while an injected schema property rewrites the fixture. Backed by lib unit tests in =scenario::question_tools= (mapping + both tool-array shapes).

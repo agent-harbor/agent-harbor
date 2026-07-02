@@ -1,0 +1,238 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Tracked third-party *question tools* (Agent-Request-Fixtures M2).
+//!
+//! Several Agent Harbor features — most importantly the Manager Agent replying
+//! to an agent's question and the human Input-Required flow — depend on a
+//! third-party agent **asking the user a question**. The agent-agnostic
+//! [`agentQuestion`](../../../../specs/Public/Agent-Question-Automation.md) event
+//! is translated to each supported agent's *concrete* question mechanism, and
+//! that translation table is only honest if we watch the underlying tool
+//! schemas for drift.
+//!
+//! This module names, per agent, the **question tool** whose schema the
+//! [Agent-Request-Fixtures](../../../../specs/Public/Agent-Request-Fixtures.md)
+//! corpus tracks, and provides the extraction used by the schema-change check:
+//! pull just that tool's canonicalized definition out of a fixture's tool set so
+//! a change to it surfaces as a fixture diff and prompts a revisit of the
+//! Agent-Question-Automation translation/capability table.
+//!
+//! Only the LLM/network boundary is mocked elsewhere; this module is a pure
+//! function over the committed tool-definition fixtures produced by
+//! [`canonical_tool_definitions`](super::canonical_tool_definitions).
+
+use serde_json::Value as JsonValue;
+
+use crate::scenario::tool_profiles::DeclaredTools;
+
+/// A supported agent's tracked question tool.
+///
+/// `agent` is the fixture directory key under the canonical `agent-requests/`
+/// root (see [`agent_requests_base_dir`](super::agent_requests_base_dir)); the
+/// same agent software may be recorded under more than one key (for example the
+/// TUI build `claude-code` and the raw-model capture `claude`), so the mapping
+/// keys on the fixture directory that actually carries the tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuestionTool {
+    /// Fixture directory key (`agent-requests/<agent>/<version>/tools.json`).
+    pub agent: &'static str,
+    /// Human-facing agent/product label (for diagnostics and reports).
+    pub label: &'static str,
+    /// The exact tool name the agent declares for its structured question
+    /// mechanism, as it appears in the captured tool definitions.
+    pub tool_name: &'static str,
+}
+
+/// The canonical `{agent → question-tool name}` mapping.
+///
+/// Grounded in the survey in
+/// [`Agent-Question-Automation.md`](../../../../specs/Public/Agent-Question-Automation.md):
+///
+/// - Claude Code — `AskUserQuestion`
+/// - OpenAI Codex — `request_user_input`
+/// - Gemini CLI — `ask_user`
+/// - Cline — `ask_followup_question`
+///
+/// Continue, OpenCode(Go), and Aider have **no structured question tool** and are
+/// deliberately absent (their question flows are policy gates / plain assistant
+/// text / TUI-only), so there is nothing to track here for them.
+///
+/// An agent listed here does not require a fixture to *exist* yet (Gemini and
+/// Cline are not in the corpus); [`present_question_tools`] reports which of
+/// these are actually captured, so absence is explicit rather than silent.
+pub const TRACKED_QUESTION_TOOLS: &[QuestionTool] = &[
+    QuestionTool {
+        agent: "claude-code",
+        label: "Claude Code",
+        tool_name: "AskUserQuestion",
+    },
+    QuestionTool {
+        agent: "codex",
+        label: "OpenAI Codex",
+        tool_name: "request_user_input",
+    },
+    QuestionTool {
+        agent: "gemini-cli",
+        label: "Gemini CLI",
+        tool_name: "ask_user",
+    },
+    QuestionTool {
+        agent: "cline",
+        label: "Cline",
+        tool_name: "ask_followup_question",
+    },
+];
+
+/// Look up the tracked question tool for a fixture-directory agent key, if any.
+pub fn question_tool_for_agent(agent: &str) -> Option<&'static QuestionTool> {
+    TRACKED_QUESTION_TOOLS.iter().find(|q| q.agent == agent)
+}
+
+/// Extract the definition of `tool_name` from a fixture's canonicalized tool
+/// definitions (the JSON array stored in `tools.json`, i.e. the output of
+/// [`canonical_tool_definitions`](super::canonical_tool_definitions)).
+///
+/// Handles both tool-array shapes via [`DeclaredTools::tool_entry_name`], so it
+/// works whether the fixture used the Anthropic/Responses `name` shape or the
+/// chat-completions `function.name` shape. Returns the tool entry as it appears
+/// in the fixture (already canonicalized) — the value whose change *is* the
+/// schema change we want to surface. `None` when the tool is not present.
+pub fn extract_question_tool<'a>(
+    tool_definitions: &'a JsonValue,
+    tool_name: &str,
+) -> Option<&'a JsonValue> {
+    tool_definitions
+        .as_array()?
+        .iter()
+        .find(|tool| DeclaredTools::tool_entry_name(tool) == Some(tool_name))
+}
+
+/// Whether a fixture's tool definitions contain the given tracked question tool.
+pub fn fixture_declares_question_tool(tool_definitions: &JsonValue, tool_name: &str) -> bool {
+    extract_question_tool(tool_definitions, tool_name).is_some()
+}
+
+/// The tracked question tools that are actually present in `base_dir`, together
+/// with the fixture path (`{agent}/{version}/tools.json`) each was found in.
+///
+/// Walks every version directory for each tracked agent and reports the first
+/// fixture that declares the agent's question tool. This is how the M2 check
+/// distinguishes "tracked and captured" from "tracked but not yet in the corpus"
+/// (Gemini/Cline) — absence is surfaced, not swallowed.
+pub fn present_question_tools(base_dir: &std::path::Path) -> Vec<QuestionToolPresence> {
+    TRACKED_QUESTION_TOOLS
+        .iter()
+        .map(|tracked| {
+            let fixture_path = find_fixture_with_tool(base_dir, tracked.agent, tracked.tool_name);
+            QuestionToolPresence {
+                tool: *tracked,
+                fixture_path,
+            }
+        })
+        .collect()
+}
+
+/// The presence (or absence) of one tracked question tool in a fixture root.
+#[derive(Debug, Clone)]
+pub struct QuestionToolPresence {
+    /// The tracked question tool this record is about.
+    pub tool: QuestionTool,
+    /// The fixture that declares the tool, if any was found.
+    pub fixture_path: Option<std::path::PathBuf>,
+}
+
+impl QuestionToolPresence {
+    /// Whether the tracked question tool was found in the corpus.
+    pub fn is_present(&self) -> bool {
+        self.fixture_path.is_some()
+    }
+}
+
+/// Find the first `tools.json` under `<base_dir>/<agent>/*/` whose tool
+/// definitions declare `tool_name`.
+fn find_fixture_with_tool(
+    base_dir: &std::path::Path,
+    agent: &str,
+    tool_name: &str,
+) -> Option<std::path::PathBuf> {
+    let agent_dir = base_dir.join(agent);
+    let mut versions: Vec<std::path::PathBuf> = std::fs::read_dir(&agent_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    // Deterministic order so the reported fixture is stable across runs.
+    versions.sort();
+
+    for version_dir in versions {
+        let fixture = version_dir.join(super::AGENT_REQUEST_FIXTURE_FILE);
+        let Ok(contents) = std::fs::read_to_string(&fixture) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<JsonValue>(&contents) else {
+            continue;
+        };
+        if fixture_declares_question_tool(&value, tool_name) {
+            return Some(fixture);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mapping_is_the_canonical_agent_question_set() {
+        // The mapping matches the Agent-Question-Automation survey exactly.
+        assert_eq!(
+            question_tool_for_agent("claude-code").map(|q| q.tool_name),
+            Some("AskUserQuestion")
+        );
+        assert_eq!(
+            question_tool_for_agent("codex").map(|q| q.tool_name),
+            Some("request_user_input")
+        );
+        assert_eq!(
+            question_tool_for_agent("gemini-cli").map(|q| q.tool_name),
+            Some("ask_user")
+        );
+        assert_eq!(
+            question_tool_for_agent("cline").map(|q| q.tool_name),
+            Some("ask_followup_question")
+        );
+        // Agents with no structured question tool are intentionally absent.
+        assert!(question_tool_for_agent("opencode").is_none());
+        assert!(question_tool_for_agent("aider").is_none());
+        assert!(question_tool_for_agent("continue").is_none());
+    }
+
+    #[test]
+    fn extracts_named_tool_from_both_array_shapes() {
+        // Anthropic/Responses shape.
+        let anthropic = json!([
+            {"name": "Bash", "description": "shell"},
+            {"name": "AskUserQuestion", "input_schema": {"type": "object"}},
+        ]);
+        assert!(fixture_declares_question_tool(
+            &anthropic,
+            "AskUserQuestion"
+        ));
+        assert_eq!(
+            extract_question_tool(&anthropic, "AskUserQuestion")
+                .and_then(|t| t.get("input_schema")),
+            Some(&json!({"type": "object"}))
+        );
+
+        // Chat-completions `function.name` shape.
+        let chat = json!([
+            {"type": "function", "function": {"name": "request_user_input", "parameters": {}}},
+        ]);
+        assert!(fixture_declares_question_tool(&chat, "request_user_input"));
+        assert!(!fixture_declares_question_tool(&chat, "AskUserQuestion"));
+    }
+}

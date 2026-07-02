@@ -60,6 +60,33 @@ unexpected diff is itself a signal — never churn to ignore:
   change, treat it as a **canonicalization bug** to fix — do not commit the
   churn.
 
+## Tracked question tools
+
+A specific reason these fixtures exist is to track each supported agent's
+**question tool** — the structured mechanism it uses to ask the user a question
+— because a change to one of those schemas must prompt a revisit of the
+[Agent Question Automation](../specs/Public/Agent-Question-Automation.md)
+translation/capability table. The `{agent → question-tool name}` mapping is:
+
+| Agent        | Fixture dir   | Question tool           |
+| ------------ | ------------- | ----------------------- |
+| Claude Code  | `claude-code` | `AskUserQuestion`       |
+| OpenAI Codex | `codex`       | `request_user_input`    |
+| Gemini CLI   | `gemini-cli`  | `ask_user`              |
+| Cline        | `cline`       | `ask_followup_question` |
+
+Continue, OpenCode(Go), and Aider have **no structured question tool** (policy
+gates / plain assistant text / TUI-only), so nothing is tracked for them here.
+
+The mapping and the schema-change check live in
+`crates/llm-api-proxy/src/scenario/question_tools.rs`; the verification test
+`test_question_tool_schema_tracked_per_agent`
+(`crates/llm-api-proxy/tests/question_tool_tracking.rs`) asserts each captured
+agent's question tool is present with a schema and that a schema change to a
+tracked question tool surfaces as a fixture diff while volatile churn does not.
+Agents whose question tool is not yet in the corpus (currently Gemini and Cline)
+are reported as absent rather than silently passing.
+
 ## Refreshing fixtures
 
 Fixtures are regenerated from a corpus of recorded agent requests under

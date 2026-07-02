@@ -115,6 +115,7 @@
 //! This design enables deterministic, replayable testing of agent workflows with realistic LLM response patterns.
 //!
 
+pub mod question_tools;
 pub mod tool_profiles;
 
 use std::collections::HashMap;
