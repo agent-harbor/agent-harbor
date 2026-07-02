@@ -75,6 +75,81 @@ fn write_fake_required_review_devshell_tools_except(dir: &Path, missing: Option<
     }
 }
 
+fn write_fake_cached_devshell_exec(dir: &Path) {
+    let path = dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &path,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+bash_path="${BASH:-}"
+if [[ "$bash_path" != /* ]]; then
+  bash_path="$(command -v bash)"
+fi
+
+if [[ "${1:-}" == "bash" ]]; then
+  shift
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$bash_path" "$@"
+fi
+
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
+"#,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "failed to write fake cached devshell wrapper {}: {error}",
+            path.display()
+        )
+    });
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap_or_else(|error| {
+        panic!(
+            "failed to chmod fake cached devshell wrapper {}: {error}",
+            path.display()
+        )
+    });
+}
+
+#[test]
+fn fake_cached_devshell_exec_preserves_bash_c_semantics() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+    write_fake_cached_devshell_exec(&bin_dir);
+
+    let output = Command::new(bin_dir.join("ah-agent-devshell-exec"))
+        .args([
+            "bash",
+            "-c",
+            r#"set -euo pipefail
+[[ "${AH_TEST_BASH_SEMANTICS:-}" == "ok" ]]
+printf 'bash-c-ok\n'
+"#,
+        ])
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .env("AH_TEST_BASH_SEMANTICS", "ok")
+        .output()
+        .expect("run fake cached devshell wrapper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "fake_cached_devshell_exec_preserves_bash_c_semantics",
+            &output,
+        );
+        panic!(
+            "fake cached devshell wrapper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout, "bash-c-ok\n",
+        "fake cached wrapper must run bash -c payloads with bash semantics"
+    );
+}
+
 fn assert_cached_devshell_missing_tool_is_reported(missing: &str) {
     let repo = repo_root();
     let common_script = repo
@@ -88,22 +163,7 @@ fn assert_cached_devshell_missing_tool_is_reported(missing: &str) {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some(missing));
 
     let output = Command::new("bash")
@@ -1386,22 +1446,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_codex() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("codex"));
 
     let output = Command::new("bash")
@@ -1476,22 +1521,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_cargo_nextest() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("cargo-nextest"));
 
     let output = Command::new("bash")
@@ -1572,22 +1602,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_just() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("just"));
 
     let output = Command::new("bash")
@@ -1653,22 +1668,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_rg() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("rg"));
 
     let output = Command::new("bash")
@@ -1734,22 +1734,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_prek() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("prek"));
 
     let output = Command::new("bash")
@@ -1941,22 +1926,7 @@ fn agent_harbor_project_common_rejects_missing_codex_sanitized_path_shims() {
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
     fs::create_dir_all(&sanitized_bin_dir).expect("create fake sanitized bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
 
     let sanitized_path = format!("{}:/bin:/usr/bin", sanitized_bin_dir.display());
