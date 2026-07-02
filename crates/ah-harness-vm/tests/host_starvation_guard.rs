@@ -23,7 +23,7 @@ use ah_harness_vm::test_isolation::{
     HostFsExposure, M34_MAX_DISK_GIB, M34_MAX_RAM_MIB, M34_MAX_VCPUS, ResourceCaps,
     TestIsolationConfig, TestIsolationError, TestIsolationPlan,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -31,6 +31,25 @@ fn workspace_root() -> PathBuf {
         .join("..")
         .canonicalize()
         .expect("workspace root canonicalises")
+}
+
+fn attr_block<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source
+        .find(&format!("{name} = vmImages.linux.makeLinuxVM {{"))
+        .unwrap_or_else(|| panic!("missing VM recipe block for {name}"));
+    let rest = &source[start..];
+    let end = rest
+        .find("\n      };")
+        .unwrap_or_else(|| panic!("unterminated VM recipe block for {name}"));
+    &rest[..end]
+}
+
+fn assert_block_contains(block: &str, needle: &str, context: &Path) {
+    assert!(
+        block.contains(needle),
+        "expected VM recipe block in {} to contain {needle:?}; block was:\n{block}",
+        context.display()
+    );
 }
 
 /// Per-host-class cap profiles, mirrored from
@@ -229,4 +248,209 @@ fn host_class_profiles_sit_at_or_below_m34_ceiling() {
             M34_MAX_DISK_GIB
         );
     }
+}
+
+#[test]
+fn ubuntu_with_nix_recipe_matches_test_vm_resource_profile() {
+    let recipe_path = workspace_root().join("nix").join("vm-recipes").join("default.nix");
+    let recipe = std::fs::read_to_string(&recipe_path)
+        .unwrap_or_else(|e| panic!("read {}: {}", recipe_path.display(), e));
+    let block = attr_block(&recipe, "ubuntu-2404-vm-with-nix-base");
+
+    assert_block_contains(block, "memory = ahTestVmMemoryMiB;", &recipe_path);
+    assert_block_contains(block, "cpus = ahTestVmCpus;", &recipe_path);
+    assert_block_contains(block, "diskSize = ahTestVmDiskSize;", &recipe_path);
+    assert_block_contains(block, "installNix = false;", &recipe_path);
+
+    assert!(
+        recipe.contains("ahTestVmCpus = 8;"),
+        "{} must keep the x86_64 test-in-vm fallback at the measured workstation vCPU profile",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("ahTestVmMemoryMiB = 16384;"),
+        "{} must keep the x86_64 test-in-vm fallback at the measured workstation RAM profile",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("ahTestVmDiskSize = \"160G\";"),
+        "{} must keep enough guest disk for the full AH devshell and test artifacts",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("trusted-users = root agent"),
+        "{} must make the SSH test user a trusted Nix user",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("https://agent-harbor.cachix.org")
+            && recipe.contains("https://nix-community.cachix.org"),
+        "{} must trust the project-selected binary caches in the VM seed",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("- - bash")
+            && recipe.contains("- -lc")
+            && recipe.contains("set -euo pipefail"),
+        "{} must run the cache bootstrap script through bash; cloud-init executes plain block runcmd entries with /bin/sh",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("touch /etc/ah-nix-cache-configured"),
+        "{} must write a sentinel after Nix cache configuration so the harness does not race cloud-init",
+        recipe_path.display()
+    );
+}
+
+#[test]
+fn ci_primed_ubuntu_recipe_embeds_concrete_devshell_closure_layer() {
+    let recipe_path = workspace_root().join("nix").join("vm-recipes").join("default.nix");
+    let recipe = std::fs::read_to_string(&recipe_path)
+        .unwrap_or_else(|e| panic!("read {}: {}", recipe_path.display(), e));
+
+    assert!(
+        recipe.contains("ahCiDevshell = config.devShells.ci;")
+            && recipe.contains("ahCiDevshellClosure = pkgs.closureInfo")
+            && recipe.contains("rootPaths = [ ahCiDevshell ];"),
+        "{} must derive the primed layer from the concrete devShells.ci closure",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("ahCiDevshellImageClosure = pkgs.closureInfo")
+            && recipe.contains("pkgs.nix")
+            && recipe.contains("ciDevshellImageClosure = ahCiDevshellImageClosure;"),
+        "{} must include enough image-build tooling in the baked closure to register the CI store offline",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("pkgs.guestfs-tools")
+            && recipe.contains("pkgs.libguestfs-with-appliance")
+            && recipe.contains("pkgs.qemu_kvm")
+            && recipe.contains("cp ${ubuntu-2404-vm-with-nix-base}/disk.qcow2 \"$out/disk.qcow2\"")
+            && recipe.contains("qemu-img resize -f qcow2 \"$out/disk.qcow2\" ${ahTestVmDiskSize}")
+            && recipe.contains("$4 == \"cloudimg-rootfs\"")
+            && recipe.contains("virt-filesystems -a \"$out/disk.qcow2\" --filesystems --long")
+            && recipe.contains("part-expand-gpt $root_device")
+            && recipe.contains("part-resize $root_device $part_number -34")
+            && recipe.contains("blockdev-rereadpt $root_device")
+            && recipe.contains("e2fsck-f $root_partition")
+            && recipe.contains("resize2fs $root_partition")
+            && recipe.contains("guestfish --rw -a \"$out/disk.qcow2\" -m \"$root_partition\" tar-in - /")
+            && recipe.contains("virt-customize -a \"$out/disk.qcow2\"")
+            && recipe.contains("--upload ${ahCiDevshellImageClosure}/registration:/tmp/ah-ci-devshell-image-registration")
+            && recipe.contains("--upload ${ahCiDevshellClosure}/store-paths:/etc/ah-ci-devshell-store-paths")
+            && recipe.contains("touch /etc/ah-ci-devshell-store-baked"),
+        "{} must grow the copied base disk in place, then bake the CI devshell store payload and Nix DB registration into disk.qcow2 at image build time",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("cat > \"$user_data\" <<'EOF'")
+            && recipe.contains("sed -i \"s|@SSH_PUBLIC_KEY@|$ssh_public_key|\" \"$user_data\""),
+        "{} must quote the cloud-init user-data heredoc so guest shell substitutions do not run during the Nix build",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("indentGuestScript")
+            && recipe.contains("lib.optionalString ciDevshellPrimed (indentGuestScript"),
+        "{} must explicitly indent optional cloud-init script fragments after Nix string interpolation",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("if [ ! -f /etc/ah-ci-devshell-store-baked ] || [ ! -s /etc/ah-ci-devshell-store-paths ]; then")
+            && recipe.contains("touch /etc/ah-ci-devshell-primed"),
+        "{} must make the boot-time priming sentinel mean lightweight readiness after the baked store payload is present",
+        recipe_path.display()
+    );
+    for forbidden in [
+        "ci-devshell-store.tar.parts",
+        "seed_mount=/mnt/ah-ci-devshell-seed",
+        "cat \"$seed_mount\"/ci-devshell-store.tar.parts",
+        "tar -C / -xf -",
+        "/nix/var/nix/profiles/default/bin/nix-store --load-db < \"$seed_mount",
+        "$TMPDIR/${name}-expanded.qcow2",
+        "expanded.qcow2",
+        "ci-devshell-image-store.tar",
+        "/build/",
+        "/build/ci-devshell",
+        "genisoimage",
+        "-graft-points",
+        "qemu-img create -f qcow2",
+        "virt-resize",
+    ] {
+        assert!(
+            !recipe.contains(forbidden),
+            "{} must not import the CI devshell closure from seed.iso/cloud-init; found forbidden fragment {forbidden:?}",
+            recipe_path.display()
+        );
+    }
+    assert!(
+        recipe.contains("ubuntu-2404-vm-with-nix-ci = mkUbuntu2404VmWithNix")
+            && recipe.contains("ciDevshellPrimed = true;")
+            && recipe.contains("inherit ubuntu-2404-vm-with-nix-ci;"),
+        "{} must expose a distinct x86_64 CI-primed VM package",
+        recipe_path.display()
+    );
+}
+
+#[test]
+fn ci_devshell_remains_full_default_package_set() {
+    let devshell_path = workspace_root().join("nix").join("devshell.nix");
+    let devshell = std::fs::read_to_string(&devshell_path)
+        .unwrap_or_else(|e| panic!("read {}: {}", devshell_path.display(), e));
+
+    assert!(
+        devshell.contains("ciPackages = allPackages;"),
+        "{} must keep ciPackages equivalent to the full/default package set",
+        devshell_path.display()
+    );
+    assert!(
+        devshell.contains("buildInputs = ciPackages;")
+            && devshell.contains("devShells.default = pkgs.mkShell")
+            && devshell.contains("buildInputs = allPackages;")
+            && devshell.contains("devShells.ci = ciShell;"),
+        "{} must wire devShells.ci through the full CI package set",
+        devshell_path.display()
+    );
+}
+
+#[test]
+fn ah_test_guest_recipe_matches_test_vm_disk_profile() {
+    let recipe_path = workspace_root()
+        .join("nix")
+        .join("vm-recipes")
+        .join("ah-test-guest")
+        .join("default.nix");
+    let recipe = std::fs::read_to_string(&recipe_path)
+        .unwrap_or_else(|e| panic!("read {}: {}", recipe_path.display(), e));
+    let readme_path = workspace_root()
+        .join("nix")
+        .join("vm-recipes")
+        .join("ah-test-guest")
+        .join("README.md");
+    let readme = std::fs::read_to_string(&readme_path)
+        .unwrap_or_else(|e| panic!("read {}: {}", readme_path.display(), e));
+
+    assert!(
+        recipe.contains("diskSizeMiB ? 163840"),
+        "{} must default the aarch64 AH test guest disk to the current 160 GiB profile",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("export AH_TEST_GUEST_DISK_MIB=163840"),
+        "{} must expose the same disk profile inside the guest",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=")
+            && recipe.contains(
+                "mcl-public-cache.cachix.org-1:OcUzMeoSAwNEd3YCaEbNjLV5/Gd+U5VFxdN2WGHfpCI="
+            ),
+        "{} must use the current project-selected Cachix keys",
+        recipe_path.display()
+    );
+    assert!(
+        readme.contains("| Disk     | 160 GiB"),
+        "{} must document the current disk profile",
+        readme_path.display()
+    );
 }

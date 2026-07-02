@@ -604,11 +604,18 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
 # `reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org`
 # for the full rationale.
 #
-# Use this when the VM isolation harness itself is under test, or when a
-# known issue specifically requires guest execution. The `just test-in-vm`
-# target wraps the M35 test-isolation harness (clone golden →
-# mutagen-sync source → exec inside guest → pull JUnit XML back → tear
-# down).
+# THE PROBLEM. The AH test suite (just test-all and any equivalent
+# workspace-wide nextest invocation) is known to lock up macOS hosts.
+# Heavy parallel cargo + FUSE-heavy AgentFS tests + electron e2e load
+# collectively exhaust host resources to the point of unresponsiveness.
+#
+# THE FIX. Run the suite inside a guest VM. The `just test-in-vm` target
+# wraps the M35 test-isolation harness (start a VM recipe → copy source
+# over SSH without a writable host mount → exec inside guest → pull JUnit
+# XML back → tear down). On Linux, AH_TEST_IN_VM_BACKEND=libvirt uses the
+# local QEMU `bin/run-vm` recipe path; AH_TEST_IN_VM_PACKAGE can override
+# the default package (`ah-test-guest` on aarch64 Linux,
+# `ubuntu-2404-vm-with-nix-ci` on x86_64 Linux).
 #
 # USAGE:
 #   just test-in-vm            # Rust workspace suite, inside the guest

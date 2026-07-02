@@ -47,11 +47,11 @@ provisions:
 Resource caps baked in by default (declared as constants in
 `configuration.nix` and as builder-argument defaults in `default.nix`):
 
-| Resource | Default | Rationale                                                     |
-| -------- | ------- | ------------------------------------------------------------- |
-| vCPUs    | 8       | half of a 16-core M-series host                               |
-| RAM      | 16 GiB  | observed cargo LTO peak ≈ 12 GiB + headroom                   |
-| Disk     | 100 GiB | cargo `target/` ≈ 40 GiB, `/nix/store` ≈ 20 GiB, slack 40 GiB |
+| Resource | Default | Rationale                                                                                 |
+| -------- | ------- | ----------------------------------------------------------------------------------------- |
+| vCPUs    | 8       | half of a 16-core M-series host                                                           |
+| RAM      | 16 GiB  | observed cargo LTO peak ≈ 12 GiB + headroom                                               |
+| Disk     | 160 GiB | cargo `target/` ≈ 40 GiB, `/nix/store` and devshell closure growth, test artifacts, slack |
 
 These are _measurement defaults_ sized to let M33 observe true peaks
 without throttling. M37 (the host-starvation guard milestone) will tune

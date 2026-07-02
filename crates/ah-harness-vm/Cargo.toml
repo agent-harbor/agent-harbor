@@ -24,7 +24,15 @@ serde_json.workspace = true
 # Temporary directories for test artifacts
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process", "time", "net", "io-util"] }
+tokio = { workspace = true, features = [
+  "process",
+  "time",
+  "net",
+  "io-util",
+  "sync",
+  "signal",
+  "macros",
+] }
 
 # Logging and tracing
 tracing.workspace = true

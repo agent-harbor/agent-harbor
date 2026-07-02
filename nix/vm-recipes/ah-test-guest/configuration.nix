@@ -58,12 +58,13 @@ let
   #     around 12 GB during link-time codegen with nextest's default
   #     concurrency.  16 GB leaves a 4 GB headroom for the OS + FUSE caches +
   #     the synced source tree.
-  #   - 100 GB disk: cargo target/ for the full AH workspace lands around
+  #   - 160 GB disk: cargo target/ for the full AH workspace lands around
   #     40 GB; Nix /nix/store with the AH devshell closures adds another 20 GB;
-  #     leave 40 GB free for test artefacts, mutagen state, agentfs scratch.
+  #     leave headroom for browser/electron closures, test artefacts, mutagen
+  #     state, and agentfs scratch.
   defaultVcpus = 8;
   defaultMemoryMiB = 16384;
-  defaultDiskSizeMiB = 102400;
+  defaultDiskSizeMiB = 163840;
 
 in
 {

@@ -27,9 +27,13 @@
 //! ah-harness-vm --bin ah-harness-vm-test` succeeds regardless of
 //! sibling crates' state.
 
+use ah_harness_vm::test_isolation::local_vm::{
+    LocalVmLifecycle, LocalVmLifecycleConfig, default_vm_package_for_host,
+};
 use ah_harness_vm::test_isolation::mock::MockLifecycle;
 use ah_harness_vm::test_isolation::{
-    HostFsExposure, ResourceCaps, TestIsolationConfig, TestIsolationPlan, run_test_isolation,
+    HostFsExposure, ResourceCaps, TestIsolationConfig, TestIsolationPlan,
+    run_test_isolation_until_cancelled,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -47,6 +51,7 @@ OPTIONS:
     --ram-mib <N>        Override RAM cap in MiB
     --disk-gib <N>       Override disk cap in GiB
     --backend <NAME>     Backend to use: 'mock' | 'tart' | 'libvirt'
+    --vm-package <NAME>  Nix flake VM package for --backend libvirt
     --allow-mock-smoke   Permit --backend mock as a harness smoke test only
     --dry-run            Validate the plan + print it; do not invoke backend
     --help               Print this help
@@ -175,7 +180,11 @@ fn main() -> ExitCode {
                 }
             };
             let hooks = MockLifecycle::passing();
-            let outcome = match runtime.block_on(run_test_isolation(plan, &hooks)) {
+            let outcome = match runtime.block_on(run_test_isolation_until_cancelled(
+                plan,
+                &hooks,
+                ctrl_c_signal(),
+            )) {
                 Ok(o) => o,
                 Err(e) => {
                     eprintln!("test-isolation run failed: {e}");
@@ -194,11 +203,60 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        Some("tart" | "libvirt") => {
+        Some("libvirt") => {
+            let vm_package =
+                match parsed.vm_package.or_else(|| std::env::var("AH_TEST_IN_VM_PACKAGE").ok()) {
+                    Some(package) => package,
+                    None => match default_vm_package_for_host() {
+                        Ok(package) => package.to_string(),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(6);
+                        }
+                    },
+                };
             eprintln!(
-                "backend {:?} requires the M34 NixOS guest image. \
-                 See nixos-modules/vm-images/nixos-ah-test-guest/README.md for \
-                 the operator steps. Falling back to the mock backend would \
+                "using local QEMU VM backend (requested as libvirt) with package {vm_package:?}; \
+                 override with AH_TEST_IN_VM_PACKAGE or --vm-package. \
+                 See nix/vm-recipes/ah-test-guest/README.md for operator notes."
+            );
+            let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("failed to build tokio runtime: {e}");
+                    return ExitCode::from(4);
+                }
+            };
+            let hooks = LocalVmLifecycle::new(LocalVmLifecycleConfig::with_package(vm_package));
+            let outcome = match runtime.block_on(run_test_isolation_until_cancelled(
+                plan,
+                &hooks,
+                ctrl_c_signal(),
+            )) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("test-isolation run failed: {e}");
+                    return ExitCode::from(5);
+                }
+            };
+            print_outcome(&outcome);
+            if let Some(summary) = &outcome.summary {
+                if summary.is_pass() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            } else {
+                eprintln!("warning: no JUnit summary was captured");
+                ExitCode::from(1)
+            }
+        }
+        Some("tart") => {
+            eprintln!(
+                "backend {:?} is not wired in this binary yet. \
+                 On Linux, use AH_TEST_IN_VM_BACKEND=libvirt for the local \
+                 QEMU VM recipe path. See nix/vm-recipes/ah-test-guest/README.md \
+                 for the operator steps. Falling back to the mock backend would \
                  give a misleading PASS, so this binary refuses to proceed.",
                 parsed.backend.as_deref().unwrap_or("<unset>")
             );
@@ -211,6 +269,12 @@ fn main() -> ExitCode {
     }
 }
 
+async fn ctrl_c_signal() {
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        eprintln!("failed to install Ctrl-C handler; cancelling test-in-vm run: {e}");
+    }
+}
+
 #[derive(Debug)]
 struct ParsedArgs {
     workspace: PathBuf,
@@ -220,6 +284,7 @@ struct ParsedArgs {
     ram_mib: Option<u32>,
     disk_gib: Option<u32>,
     backend: Option<String>,
+    vm_package: Option<String>,
     allow_mock_smoke: bool,
     dry_run: bool,
 }
@@ -231,6 +296,7 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut ram_mib: Option<u32> = None;
     let mut disk_gib: Option<u32> = None;
     let mut backend: Option<String> = None;
+    let mut vm_package: Option<String> = None;
     let mut allow_mock_smoke = false;
     let mut dry_run = false;
     let mut crate_selector: Option<String> = None;
@@ -279,6 +345,10 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
                 i += 1;
                 backend = Some(args.get(i).ok_or("--backend needs a value")?.clone());
             }
+            "--vm-package" => {
+                i += 1;
+                vm_package = Some(args.get(i).ok_or("--vm-package needs a value")?.clone());
+            }
             "--allow-mock-smoke" => {
                 allow_mock_smoke = true;
             }
@@ -310,6 +380,7 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
         ram_mib,
         disk_gib,
         backend,
+        vm_package,
         allow_mock_smoke,
         dry_run,
     })

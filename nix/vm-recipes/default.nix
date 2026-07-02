@@ -25,6 +25,28 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
       isAarch64Linux = pkgs.stdenv.hostPlatform.system == "aarch64-linux";
+      isX86_64Linux = pkgs.stdenv.hostPlatform.system == "x86_64-linux";
+      ahTestVmCpus = 8;
+      ahTestVmMemoryMiB = 16384;
+      ahTestVmDiskSize = "160G";
+      indentGuestScript =
+        text:
+        lib.concatMapStringsSep "\n" (line: if line == "" then "" else "      ${line}") (
+          lib.splitString "\n" text
+        );
+      ahCiDevshell = config.devShells.ci;
+      ahCiDevshellClosure = pkgs.closureInfo {
+        rootPaths = [ ahCiDevshell ];
+      };
+      ahCiDevshellImageClosure = pkgs.closureInfo {
+        # The disk image needs the CI shell payload plus the Nix CLI used to
+        # register that payload into the guest store database at image-build
+        # time.  The public full-shell contract remains ahCiDevshellClosure.
+        rootPaths = [
+          ahCiDevshell
+          pkgs.nix
+        ];
+      };
 
       # Import the unified VM images module from nixos-modules
       # This provides all VM building functionality: fetchers, linux/darwin/windows builders
@@ -362,22 +384,296 @@
         diskSize = "20G";
       };
 
-      # Ubuntu 24.04 VM with Nix pre-installed via cloud-init
-      # This VM extends ubuntu-2404-vm with automatic Nix installation
-      # during first boot via cloud-init. Nix is installed in multi-user
-      # mode with nix-daemon service running.
-      # User: agent (key-based auth only)
-      # Boot time: <90 seconds (includes Nix installation)
-      ubuntu-2404-vm-with-nix = vmImages.linux.makeLinuxVM {
-        name = "ubuntu-2404-vm-with-nix";
+      # Ubuntu 24.04 VM base used by the AH test-suite wrapper below.
+      #
+      # Keep this as a plain upstream VM recipe and replace the seed in
+      # `ubuntu-2404-vm-with-nix`. The upstream `installNix` path installs Nix,
+      # but it does not trust the AH binary caches or mark the `agent` user as a
+      # trusted Nix user, which makes `nix develop` inside the guest either
+      # rebuild too much or fail on store permissions.
+      ubuntu-2404-vm-with-nix-base = vmImages.linux.makeLinuxVM {
+        name = "ubuntu-2404-vm-with-nix-base";
         cloudImage = ubuntu-cloud-image-2404;
         hostname = "ubuntu-follower";
         username = "agent";
         sshPort = 2224;
-        memory = 2048;
-        cpus = 2;
-        diskSize = "20G";
-        installNix = true;
+        memory = ahTestVmMemoryMiB;
+        cpus = ahTestVmCpus;
+        diskSize = ahTestVmDiskSize;
+        installNix = false;
+      };
+
+      # Ubuntu 24.04 VM with AH's Nix test environment installed via
+      # cloud-init. The unprimed `ubuntu-2404-vm-with-nix` package remains
+      # available as an explicit debugging fallback; x86_64 `just test-in-vm`
+      # defaults to `ubuntu-2404-vm-with-nix-ci`, whose disk image already
+      # contains the full CI devshell closure and its Nix DB registration before
+      # first boot instead of importing that payload from seed.iso or running a
+      # per-session host-side `nix copy`.
+      #
+      # The seed intentionally configures known project caches in /etc/nix
+      # instead of passing `--accept-flake-config` to arbitrary worktrees: the
+      # guest may run unreviewed diffs, but it should only trust caches selected
+      # by this repository.
+      #
+      # User: agent (key-based auth only)
+      # Boot time: <90 seconds for cloud-init + lightweight Nix readiness.
+      mkUbuntu2404VmWithNix =
+        {
+          name,
+          ciDevshellPrimed ? false,
+        }:
+        pkgs.runCommand name
+          {
+            nativeBuildInputs = [
+              pkgs.cloud-utils
+              pkgs.coreutils
+            ]
+            ++ lib.optionals ciDevshellPrimed [
+              pkgs.gawk
+              pkgs.gnutar
+              pkgs.guestfs-tools
+              pkgs.libguestfs-with-appliance
+              pkgs.qemu_kvm
+            ];
+            passthru = lib.optionalAttrs ciDevshellPrimed {
+              ciDevshell = ahCiDevshell;
+              ciDevshellClosure = ahCiDevshellClosure;
+              ciDevshellImageClosure = ahCiDevshellImageClosure;
+            };
+            meta = {
+              description = "${name} - AH test VM with trusted Nix caches${lib.optionalString ciDevshellPrimed " and primed CI devshell closure"}";
+              platforms = [
+                "x86_64-linux"
+                "aarch64-linux"
+              ];
+            };
+          }
+          ''
+            mkdir -p "$out/bin" "$out/ssh-key" "$TMPDIR/cloud-init"
+
+            cp ${ubuntu-2404-vm-with-nix-base}/disk.qcow2 "$out/disk.qcow2"
+            chmod 644 "$out/disk.qcow2"
+            ${lib.optionalString ciDevshellPrimed ''
+              echo "Baking Agent Harbor CI devshell closure into disk.qcow2..."
+              qemu-img resize -f qcow2 "$out/disk.qcow2" ${ahTestVmDiskSize}
+              root_partition="$(
+                virt-filesystems -a "$out/disk.qcow2" --filesystems --long \
+                  | awk '$2 == "filesystem" && $3 == "ext4" && $4 == "cloudimg-rootfs" { print $1; exit }'
+              )"
+              if [ -z "$root_partition" ]; then
+                echo "ERROR: unable to find cloudimg-rootfs ext4 root filesystem in resized disk.qcow2" >&2
+                virt-filesystems -a "$out/disk.qcow2" --filesystems --long >&2
+                exit 1
+              fi
+              part_number="$(printf '%s\n' "$root_partition" | sed -E 's#^.*[^0-9]([0-9]+)$#\1#')"
+              root_device="''${root_partition%"$part_number"}"
+              root_device="''${root_device%p}"
+              if [ -z "$part_number" ] || [ "$part_number" = "$root_partition" ] || [ -z "$root_device" ]; then
+                echo "ERROR: unable to derive disk device and partition number from root partition: $root_partition" >&2
+                exit 1
+              fi
+              guestfish --rw -a "$out/disk.qcow2" <<EOF
+              run
+              part-expand-gpt $root_device
+              part-resize $root_device $part_number -34
+              blockdev-rereadpt $root_device
+              e2fsck-f $root_partition
+              resize2fs $root_partition
+              EOF
+
+              mkdir -p "$TMPDIR/closure" "$TMPDIR/image-files/etc/systemd/system" \
+                "$TMPDIR/image-files/etc/profile.d"
+              sed 's#^/##' ${ahCiDevshellImageClosure}/store-paths > "$TMPDIR/closure/store-paths-relative"
+              tar \
+                --sort=name \
+                --mtime='@1' \
+                --owner=0 \
+                --group=0 \
+                --numeric-owner \
+                -C / \
+                -cf - \
+                --files-from "$TMPDIR/closure/store-paths-relative" \
+                | guestfish --rw -a "$out/disk.qcow2" -m "$root_partition" tar-in - /
+
+              cat > "$TMPDIR/image-files/etc/profile.d/nix.sh" <<'PROFILE'
+              if [ -e /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
+                . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+              else
+                export PATH=/nix/var/nix/profiles/default/bin:$PATH
+              fi
+              PROFILE
+
+              cat > "$TMPDIR/image-files/etc/systemd/system/nix-daemon.service" <<'SERVICE'
+              [Unit]
+              Description=Nix Daemon
+              Wants=network-online.target
+              After=network-online.target
+
+              [Service]
+              ExecStart=/nix/var/nix/profiles/default/bin/nix-daemon --daemon
+              KillMode=process
+
+              [Install]
+              WantedBy=multi-user.target
+              SERVICE
+
+              virt-customize -a "$out/disk.qcow2" \
+                --mkdir /etc/nix \
+                --mkdir /nix/var/nix/db \
+                --mkdir /nix/var/nix/profiles/per-user/root \
+                --mkdir /etc/systemd/system/multi-user.target.wants \
+                --upload ${ahCiDevshellImageClosure}/registration:/tmp/ah-ci-devshell-image-registration \
+                --upload ${ahCiDevshellClosure}/store-paths:/etc/ah-ci-devshell-store-paths \
+                --copy-in "$TMPDIR/image-files/etc/profile.d/nix.sh":/etc/profile.d \
+                --copy-in "$TMPDIR/image-files/etc/systemd/system/nix-daemon.service":/etc/systemd/system \
+                --run-command "${pkgs.nix}/bin/nix-store --load-db --option build-users-group \"\" < /tmp/ah-ci-devshell-image-registration" \
+                --run-command "${pkgs.nix}/bin/nix-env -p /nix/var/nix/profiles/default --set ${pkgs.nix} --option build-users-group \"\"" \
+                --run-command "ln -sfn ../nix-daemon.service /etc/systemd/system/multi-user.target.wants/nix-daemon.service" \
+                --run-command "rm -f /tmp/ah-ci-devshell-image-registration && touch /etc/ah-ci-devshell-store-baked"
+            ''}
+
+            cp ${ubuntu-2404-vm-with-nix-base}/ssh-key/id_ed25519 "$out/ssh-key/id_ed25519"
+            cp ${ubuntu-2404-vm-with-nix-base}/ssh-key/id_ed25519.pub "$out/ssh-key/id_ed25519.pub"
+            chmod 600 "$out/ssh-key/id_ed25519"
+            chmod 644 "$out/ssh-key/id_ed25519.pub"
+
+            cp ${ubuntu-2404-vm-with-nix-base}/bin/run-vm "$out/bin/run-vm"
+            chmod +x "$out/bin/run-vm"
+
+            ssh_public_key="$(cat "$out/ssh-key/id_ed25519.pub")"
+            user_data="$TMPDIR/cloud-init/user-data"
+            meta_data="$TMPDIR/cloud-init/meta-data"
+
+            cat > "$user_data" <<'EOF'
+            #cloud-config
+
+            hostname: ubuntu-follower
+
+            users:
+              - name: agent
+                sudo: ALL=(ALL) NOPASSWD:ALL
+                groups: [sudo, docker, users]
+                lock_passwd: true
+                ssh_authorized_keys:
+                  - @SSH_PUBLIC_KEY@
+                shell: /bin/bash
+
+            ssh_pwauth: false
+            disable_root: true
+
+            package_update: true
+            package_upgrade: false
+
+            packages:
+              - curl
+              - xz-utils
+              - ca-certificates
+
+            runcmd:
+              - - bash
+                - -lc
+                - |
+                  set -euo pipefail
+                  export HOME=/root
+
+                  if ! getent group nixbld >/dev/null; then
+                    groupadd -r nixbld
+                  fi
+                  for n in $(seq 1 32); do
+                    if ! id "nixbld$n" >/dev/null 2>&1; then
+                      useradd -r -g nixbld -G nixbld -d /var/empty -s /usr/sbin/nologin "nixbld$n"
+                    fi
+                  done
+
+                  echo "Preparing Nix package manager for AH test VM..."
+                  if [ ! -x /nix/var/nix/profiles/default/bin/nix ]; then
+                    curl -L https://nixos.org/nix/install | sh -s -- --daemon --yes
+                  fi
+
+                  if [ ! -d /nix/store ]; then
+                    echo "ERROR: Nix installation failed - /nix/store does not exist" >&2
+                    exit 1
+                  fi
+
+                  mkdir -p /etc/nix
+                  cat > /etc/nix/nix.conf <<'NIXCONF'
+                  experimental-features = nix-command flakes
+                  trusted-users = root agent
+                  substituters = https://cache.nixos.org https://agent-harbor.cachix.org https://mcl-public-cache.cachix.org https://nix-community.cachix.org
+                  trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA= mcl-public-cache.cachix.org-1:OcUzMeoSAwNEd3YCaEbNjLV5/Gd+U5VFxdN2WGHfpCI= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
+                  NIXCONF
+
+                  cat > /etc/profile.d/ah-test-guest.sh <<'PROFILE'
+                  export AH_TEST_GUEST_VCPUS=${toString ahTestVmCpus}
+                  export AH_TEST_GUEST_MEMORY_MIB=${toString ahTestVmMemoryMiB}
+                  export AH_TEST_GUEST_DISK_MIB=163840
+                  export AH_TEST_RECOMMENDED_TEST_THREADS=4
+                  PROFILE
+                  chmod 0644 /etc/profile.d/ah-test-guest.sh
+
+                  systemctl daemon-reload
+                  if systemctl is-active --quiet nix-daemon; then
+                    systemctl restart nix-daemon
+                  else
+                    systemctl start nix-daemon
+                  fi
+                  systemctl is-active --quiet nix-daemon
+                  ${lib.optionalString ciDevshellPrimed (indentGuestScript ''
+
+                    if [ ! -f /etc/ah-ci-devshell-store-baked ] || [ ! -s /etc/ah-ci-devshell-store-paths ]; then
+                      echo "ERROR: CI devshell store payload was not baked into disk.qcow2" >&2
+                      exit 1
+                    fi
+                    touch /etc/ah-ci-devshell-primed
+                  '')}
+
+                  touch /etc/ah-nix-cache-configured
+                  echo "AH test VM Nix configuration complete"
+
+            final_message: "Cloud-init configuration complete. AH Nix test environment is ready."
+            EOF
+            sed -i "s|@SSH_PUBLIC_KEY@|$ssh_public_key|" "$user_data"
+
+            cat > "$meta_data" <<'EOF'
+            instance-id: ubuntu-follower
+            local-hostname: ubuntu-follower
+            EOF
+
+            cloud-localds "$out/seed.iso" "$user_data" "$meta_data"
+            chmod 644 "$out/seed.iso"
+
+            cat > "$out/README.txt" <<'EOF'
+            ${name} - AH test VM
+            ====================
+
+            This package contains an Ubuntu VM configured for Agent Harbor
+            test-in-vm runs. Cloud-init installs multi-user Nix, trusts the
+            AH-selected binary caches, marks agent as a trusted Nix user, and
+            exposes the AH_TEST_GUEST_* resource profile.${lib.optionalString ciDevshellPrimed "
+            This CI-primed Layer-3 package also embeds the devShells.x86_64-linux.ci
+            store closure and Nix DB registration in disk.qcow2 before first boot.
+            Cloud-init only verifies /etc/ah-ci-devshell-store-baked before writing
+            /etc/ah-ci-devshell-primed."}
+
+            Quick Start:
+            -----------
+            ./bin/run-vm
+            ./bin/run-vm -daemonize &
+
+            SSH Access:
+            ----------
+            ssh -p 2224 -i ssh-key/id_ed25519 agent@localhost
+            EOF
+          '';
+
+      ubuntu-2404-vm-with-nix = mkUbuntu2404VmWithNix {
+        name = "ubuntu-2404-vm-with-nix";
+      };
+
+      ubuntu-2404-vm-with-nix-ci = mkUbuntu2404VmWithNix {
+        name = "ubuntu-2404-vm-with-nix-ci";
+        ciDevshellPrimed = true;
       };
 
       # Ubuntu 24.04 VM with Nix and ah-followerd pre-installed
@@ -574,6 +870,9 @@
           ubuntu-2404-vm-with-followerd
           virtio-win-drivers
           ;
+      }
+      // lib.optionalAttrs isX86_64Linux {
+        inherit ubuntu-2404-vm-with-nix-ci;
       }
       // lib.optionalAttrs isAarch64Linux {
         inherit ah-test-guest;

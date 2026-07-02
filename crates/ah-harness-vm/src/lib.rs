@@ -478,15 +478,11 @@ impl VMInstance {
 
         info!("QEMU process daemonized, searching for VM process");
 
-        // After daemonization, find the actual QEMU process.
-        // We search for processes matching "qemu-system-x86_64" that are associated
-        // with our VM (e.g., by checking command line arguments).
-        // We need to wait a moment for the daemon to fully initialize.
-        sleep(Duration::from_secs(2)).await;
-
-        // Find the QEMU process by searching for qemu-system-x86_64.
-        // This is a heuristic approach since the daemonized process is not a direct child.
-        let qemu_pid = self.find_qemu_process().await?;
+        // After daemonization, find the actual QEMU process. QEMU can return
+        // from the short-lived launcher before the daemonized process has a
+        // stable command line visible in `ps`, especially immediately after a
+        // failed host-forward retry, so poll briefly before declaring failure.
+        let qemu_pid = self.find_qemu_process_with_retry(Duration::from_secs(10)).await?;
         self.qemu_pid = Some(qemu_pid);
 
         info!(
@@ -536,6 +532,22 @@ impl VMInstance {
         cleanup_notes.join("; ")
     }
 
+    async fn find_qemu_process_with_retry(&self, wait: Duration) -> Result<i32, VMError> {
+        let started = Instant::now();
+
+        loop {
+            match self.find_qemu_process().await {
+                Ok(pid) => return Ok(pid),
+                Err(err) => {
+                    if started.elapsed() >= wait {
+                        return Err(err);
+                    }
+                    sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+
     /// Find the QEMU process PID owned by this VM instance.
     ///
     /// This method searches process command lines for both this VM's Nix build
@@ -560,8 +572,7 @@ impl VMInstance {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let pids =
-            owned_qemu_pids_from_ps_for_paths(&stdout, &vm_result_path_refs, self.config.ssh_port);
+        let pids = owned_qemu_pids_from_ps(&stdout, &vm_result_path_refs, self.config.ssh_port);
         if pids.is_empty() {
             return Err(VMError::StartFailed(format!(
                 "No QEMU process found for VM result candidates {:?} and forwarded SSH port {} after daemonization",
@@ -1153,12 +1164,8 @@ impl VMInstance {
         match output {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                !owned_qemu_pids_from_ps_for_paths(
-                    &stdout,
-                    &vm_result_path_refs,
-                    self.config.ssh_port,
-                )
-                .is_empty()
+                !owned_qemu_pids_from_ps(&stdout, &vm_result_path_refs, self.config.ssh_port)
+                    .is_empty()
             }
             _ => false,
         }
@@ -1217,23 +1224,24 @@ fn qemu_start_failed_due_to_hostfwd_port_conflict(message: &str) -> bool {
     message.contains("hostfwd=") && message.contains("Could not set up host forwarding rule")
 }
 
-fn owned_qemu_pids_from_ps_for_paths(
-    ps_output: &str,
-    vm_result_paths: &[&str],
-    ssh_port: u16,
-) -> Vec<i32> {
+fn owned_qemu_pids_from_ps(ps_output: &str, vm_result_paths: &[&str], ssh_port: u16) -> Vec<i32> {
     ps_output
         .lines()
         .filter_map(|line| {
             let line = line.trim_start();
             let (pid, args) = line.split_once(char::is_whitespace)?;
             let pid = pid.parse::<i32>().ok()?;
-            vm_result_paths
-                .iter()
-                .any(|vm_result_path| qemu_args_match_vm(args, vm_result_path, ssh_port))
-                .then_some(pid)
+            qemu_args_match_vm(args, vm_result_paths, ssh_port).then_some(pid)
         })
         .collect()
+}
+
+fn owned_qemu_pids_from_ps_for_paths(
+    ps_output: &str,
+    vm_result_paths: &[&str],
+    ssh_port: u16,
+) -> Vec<i32> {
+    owned_qemu_pids_from_ps(ps_output, vm_result_paths, ssh_port)
 }
 
 fn vm_result_path_candidates(vm_result_path: &Path) -> Vec<String> {
@@ -1260,9 +1268,9 @@ fn vm_result_path_candidates(vm_result_path: &Path) -> Vec<String> {
     candidates
 }
 
-fn qemu_args_match_vm(args: &str, vm_result_path: &str, ssh_port: u16) -> bool {
-    args.contains("qemu-system-x86_64")
-        && args.contains(vm_result_path)
+fn qemu_args_match_vm(args: &str, vm_result_paths: &[&str], ssh_port: u16) -> bool {
+    args.contains("qemu-system-")
+        && vm_result_paths.iter().any(|path| args.contains(path))
         && qemu_args_match_host_forward(args, ssh_port)
 }
 
@@ -1383,7 +1391,7 @@ mod tests {
         ";
 
         assert_eq!(
-            owned_qemu_pids_from_ps_for_paths(ps, &["/nix/store/owned-vm"], 41001),
+            owned_qemu_pids_from_ps(ps, &["/nix/store/owned-vm"], 41001),
             vec![101]
         );
     }
@@ -1396,11 +1404,11 @@ mod tests {
         ";
 
         assert_eq!(
-            owned_qemu_pids_from_ps_for_paths(ps, &["/nix/store/owned-vm"], 41002),
+            owned_qemu_pids_from_ps(ps, &["/nix/store/owned-vm"], 41002),
             vec![202]
         );
         assert!(
-            owned_qemu_pids_from_ps_for_paths(ps, &["/nix/store/owned-vm"], 41003).is_empty(),
+            owned_qemu_pids_from_ps(ps, &["/nix/store/owned-vm"], 41003).is_empty(),
             "QEMU process ownership must include the forwarded SSH port"
         );
     }
@@ -1477,6 +1485,46 @@ mod tests {
             ),
             vec![1048686],
             "daemonize-timeout cleanup must find only the QEMU process for this VM result path and SSH port"
+        );
+    }
+
+    #[test]
+    fn qemu_pid_selection_accepts_short_result_symlink_path() {
+        let ps = "\
+          101 qemu-system-x86_64 -drive file=/work/crates/ah-harness-vm/result-owned-vm/disk.qcow2,if=virtio -netdev user,id=net0,hostfwd=tcp::41001-:22
+        ";
+
+        assert_eq!(
+            owned_qemu_pids_from_ps(
+                ps,
+                &["result-owned-vm", "/nix/store/canonical-owned-vm"],
+                41001,
+            ),
+            vec![101]
+        );
+    }
+
+    #[test]
+    fn qemu_pid_selection_parses_host_forward_before_trailing_args() {
+        let ps = "\
+          101 qemu-system-x86_64 -drive file=/work/result-test-ubuntu-exec/disk.qcow2,if=virtio,format=qcow2 -netdev user,id=net0,hostfwd=tcp::41001-:22 -device virtio-net-pci,netdev=net0 -daemonize
+        ";
+
+        assert_eq!(
+            owned_qemu_pids_from_ps(ps, &["result-test-ubuntu-exec"], 41001),
+            vec![101]
+        );
+    }
+
+    #[test]
+    fn qemu_pid_selection_accepts_aarch64_qemu_binary() {
+        let ps = "\
+          101 qemu-system-aarch64 -drive file=/nix/store/owned-vm/disk.qcow2,if=virtio -netdev user,id=net0,hostfwd=tcp::41001-:22
+        ";
+
+        assert_eq!(
+            owned_qemu_pids_from_ps(ps, &["/nix/store/owned-vm"], 41001),
+            vec![101]
         );
     }
 }

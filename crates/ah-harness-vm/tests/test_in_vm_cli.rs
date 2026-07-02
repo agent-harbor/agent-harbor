@@ -47,6 +47,22 @@ where
         .expect("run ah-harness-vm-test")
 }
 
+fn run_harness_with_env<I, S>(args: I, envs: &[(&str, &str)]) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new(harness_bin());
+    command
+        .args(args)
+        .env_remove("AH_TEST_IN_VM_ALLOW_MOCK")
+        .env_remove("AH_TEST_IN_VM_PACKAGE");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run ah-harness-vm-test")
+}
+
 fn run_just_test_in_vm_with_env(envs: &[(&str, &str)]) -> Output {
     let mut command = Command::new("just");
     command
@@ -362,31 +378,47 @@ fn test_in_vm_dry_run_still_succeeds_without_backend() {
 }
 
 #[test]
-fn test_in_vm_real_backend_error_remains_clear() {
+fn test_in_vm_libvirt_reaches_real_vm_lifecycle_instead_of_hardcoded_refusal() {
     let ws = tempfile::tempdir().expect("workspace");
     let junit = ws.path().join("junit.xml");
 
-    let output = run_harness([
-        OsStr::new("test-in-vm"),
-        OsStr::new("--workspace"),
-        ws.path().as_os_str(),
-        OsStr::new("--junit"),
-        junit.as_os_str(),
-        OsStr::new("--backend"),
-        OsStr::new("libvirt"),
-    ]);
-    let log_path = write_command_log("real-backend-error", &output);
+    let output = run_harness_with_env(
+        [
+            OsStr::new("test-in-vm"),
+            OsStr::new("--workspace"),
+            ws.path().as_os_str(),
+            OsStr::new("--junit"),
+            junit.as_os_str(),
+            OsStr::new("--backend"),
+            OsStr::new("libvirt"),
+        ],
+        &[(
+            "AH_TEST_IN_VM_PACKAGE",
+            "__ah_harness_vm_missing_test_package__",
+        )],
+    );
+    let log_path = write_command_log("libvirt-real-lifecycle", &output);
 
-    assert_status(&output, 6, &log_path);
+    assert_status(&output, 5, &log_path);
     let err = stderr(&output);
     assert!(
-        err.contains("backend \"libvirt\" requires the M34 NixOS guest image"),
-        "stderr should identify the unavailable real backend; full command log: {}",
+        err.contains("using local QEMU VM backend"),
+        "stderr should identify the local VM backend; full command log: {}",
         log_path.display(),
     );
     assert!(
-        err.contains("Falling back to the mock backend would"),
-        "stderr should reject implicit mock fallback; full command log: {}",
+        err.contains("test-isolation stage Clone failed") || err.contains("stage Clone"),
+        "stderr should fail from the real clone/build lifecycle, not a preflight refusal; full command log: {}",
         log_path.display(),
+    );
+    assert!(
+        !err.contains("requires the M34 NixOS guest image"),
+        "stderr must not contain the removed hard-coded libvirt refusal; full command log: {}",
+        log_path.display(),
+    );
+    assert!(
+        !junit.exists(),
+        "failed real-backend startup must not create a JUnit file at {}",
+        junit.display(),
     );
 }
