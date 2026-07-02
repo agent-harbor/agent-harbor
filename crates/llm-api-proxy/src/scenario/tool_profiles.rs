@@ -2418,7 +2418,17 @@ impl DeclaredTools {
         Self { names }
     }
 
-    fn tool_entry_name(tool: &serde_json::Value) -> Option<&str> {
+    /// Extract the declared name of a single tool entry.
+    ///
+    /// Handles both tool-array shapes the proxy serves:
+    /// - Anthropic / OpenAI Responses: `{ "name": "Bash", ... }`
+    /// - OpenAI chat-completions:      `{ "type": "function",
+    ///   "function": { "name": "Bash", ... } }`
+    ///
+    /// Public so fixture canonicalization (agent-request tool-definition
+    /// tracking) can key/sort tools by their declared name without duplicating
+    /// the shape handling.
+    pub fn tool_entry_name(tool: &serde_json::Value) -> Option<&str> {
         tool.get("name")
             .and_then(|n| n.as_str())
             .or_else(|| tool.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))

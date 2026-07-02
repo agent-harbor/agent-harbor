@@ -26,23 +26,22 @@
 
 ** M0: Tool-Definitions-Only Fixtures & Material-Change Detection
    :PROPERTIES:
-   :status: planned
-   :depends_on:
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Make the fixture content the CANONICALIZED tool definitions only: extract tool entries (reuse =DeclaredTools::from_request_payload= / =tool_entry_name=), keeping each tool's name + description + schema, discarding the request envelope (=system=, =messages=, sampling/beta/cache, metadata, stream)
-    - [ ] Canonicalize deterministically: sort tools by =canonical_capability_name=, recursively sort object keys, strip per-tool =cache_control= markers
-    - [ ] Compare the canonicalized tool definitions (not the whole body) and rewrite the fixture IFF they differ — replacing the 4-field denylist + full-body equality in =save_agent_request= (=crates/llm-api-proxy/src/scenario/mod.rs=)
+    - [X] Make the fixture content the CANONICALIZED tool definitions only: extract tool entries (reuse =DeclaredTools::from_request_payload= / =tool_entry_name=), keeping each tool's name + description + schema, discarding the request envelope (=system=, =messages=, sampling/beta/cache, metadata, stream) — =canonical_tool_definitions= in =crates/llm-api-proxy/src/scenario/mod.rs=
+    - [X] Canonicalize deterministically: sort tools by =canonical_capability_name=, recursively sort object keys, strip per-tool =cache_control= markers — =canonicalize_json_value= + =canonical_tool_definitions=
+    - [X] Compare the canonicalized tool definitions (not the whole body) and rewrite the fixture IFF they differ — replacing the 4-field denylist + full-body equality in =save_agent_request= (=crates/llm-api-proxy/src/scenario/mod.rs=)
 
 *** Verification
     - test_name: test_fixture_stable_under_volatile_request_changes
       description: A captured request whose system prompt / sampling params / key-and-tool ordering differ but whose tool definitions are identical does NOT rewrite the fixture
-      status: pending
+      status: passing
 
     - test_name: test_fixture_refreshes_on_tool_definition_change
       description: A change to a tool's name, description, or schema rewrites the fixture; no other change does
-      status: pending
+      status: passing
 
 ** M1: Consolidate Storage, Capture Command & Commit Guidance
    :PROPERTIES:

@@ -92,19 +92,25 @@
 //! - Anthropic: {"content": [{"type": "thinking", "thinking": "thinking_content"}, {"type": "text", "text": "text_content"}, {"type": "tool_use", ...}]} - thinking is exposed as separate content blocks
 //!
 //! ## TOOL CHANGES TRACKING:
-//! When tool validation fails in strict mode, the API request is saved (with volatile
-//! fields masked out) to: agent-requests/{agent_name}/{version}/request.json
+//! When tool validation fails in strict mode, the request's tool definitions are
+//! saved to: agent-requests/{agent_name}/{version}/request.json
 //!
-//! Volatile fields (messages, metadata, max_tokens, stream) are removed before saving.
-//! Stable fields (tools, system prompt, model, temperature) are preserved.
-//! Files are only written when their content actually changes.
+//! The saved artifact is the CANONICALIZED tool definitions ONLY: the tools
+//! array with each tool's name/description/schema kept, `cache_control`
+//! decorations stripped, object keys recursively sorted, and tools sorted by
+//! canonical capability name. The whole request envelope (system prompt,
+//! messages, sampling params, beta/cache/metadata/stream) is discarded, so the
+//! fixture is a pure function of the tool definitions. The file is (re)written
+//! IFF the canonicalized tool definitions actually change — volatile
+//! system-prompt/sampling/ordering churn never produces a diff.
 //! Agent version is detected from the User-Agent header when available.
 //!
-//! This creates a git-tracked historical record of third-party agent API evolution:
-//! - Captures tool definitions and system prompts agents send
+//! This creates a git-tracked historical record of third-party agent tool
+//! definitions:
+//! - Captures the tool definitions agents send
 //! - Enables updating tool profiles as agents change
 //! - Provides evidence for tool mapping decisions
-//! - Tracks API schema evolution over time
+//! - Surfaces a diff exactly when a tool's name/description/schema changes
 //!
 //! This design enables deterministic, replayable testing of agent workflows with realistic LLM response patterns.
 //!
@@ -335,6 +341,137 @@ fn user_input_text_matches(actual: &str, expected: &str) -> bool {
 
 fn normalize_user_input_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Per-tool decoration fields that are volatile / provider bookkeeping and are
+/// NOT part of a tool's material definition. Stripped (recursively) before a
+/// tool is serialized into a fixture so caching hints never cause churn.
+const STRIPPED_TOOL_FIELDS: &[&str] = &["cache_control"];
+
+/// Recursively rewrite a JSON value into a canonical form:
+/// - object keys sorted (a `serde_json::Map` with the `preserve_order` feature
+///   keeps insertion order, so we rebuild it deterministically);
+/// - `cache_control` (and any other [`STRIPPED_TOOL_FIELDS`]) decorations
+///   removed at every level;
+/// - arrays canonicalized element-wise but order preserved (a tool's schema —
+///   `required`, `enum`, `oneOf`, … — is order-significant).
+fn canonicalize_json_value(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(map) => {
+            let mut entries: Vec<(&String, &JsonValue)> = map
+                .iter()
+                .filter(|(k, _)| !STRIPPED_TOOL_FIELDS.contains(&k.as_str()))
+                .collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let mut out = JsonMap::new();
+            for (k, v) in entries {
+                out.insert(k.clone(), canonicalize_json_value(v));
+            }
+            JsonValue::Object(out)
+        }
+        JsonValue::Array(items) => {
+            JsonValue::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Extract and canonicalize the *tool definitions* from a captured request
+/// body — the sole material content of an agent-request fixture.
+///
+/// The request envelope (`system` prompt, `messages`, sampling params,
+/// `anthropic_beta`, `metadata`, `stream`, …) is discarded entirely; only the
+/// `tools`/`functions` array survives, keeping each tool's name + description +
+/// schema (`input_schema`/`parameters`). Each tool is canonicalized
+/// ([`canonicalize_json_value`]: keys sorted, `cache_control` stripped) and the
+/// tools are sorted by [`ToolProfiles::canonical_capability_name`] so alias
+/// renames (`exec_command` ↔ `shell_command`, `Bash` ↔ `PowerShell`) do not
+/// reorder the fixture.
+///
+/// Returns `None` when the request declares no tools (nothing worth recording).
+pub fn canonical_tool_definitions(request_body: &JsonValue) -> Option<JsonValue> {
+    use crate::scenario::tool_profiles::{DeclaredTools, ToolProfiles};
+
+    let tools = request_body.get("tools").and_then(|t| t.as_array())?;
+    if tools.is_empty() {
+        return None;
+    }
+
+    let mut canonical: Vec<(String, JsonValue)> = tools
+        .iter()
+        .map(|tool| {
+            // Sort key: canonical capability name (falls back to the raw name,
+            // then to empty for nameless entries) so alias renames stay put.
+            let name = DeclaredTools::tool_entry_name(tool).unwrap_or("");
+            let sort_key = ToolProfiles::canonical_capability_name(name).to_string();
+            (sort_key, canonicalize_json_value(tool))
+        })
+        .collect();
+
+    // Stable sort by canonical name; ties keep declared order deterministically.
+    canonical.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    Some(JsonValue::Array(
+        canonical.into_iter().map(|(_, v)| v).collect(),
+    ))
+}
+
+/// Write the canonicalized tool definitions of `request_body` to `request_file`,
+/// but ONLY when they materially differ from what is already recorded there.
+///
+/// This is the core of agent-request fixture staleness detection, factored out
+/// of [`ScenarioPlayer::save_agent_request`] so it can be tested at the lowest
+/// layer against an explicit path (no process-global env var, no races):
+///
+/// - Extracts + canonicalizes the tool definitions ([`canonical_tool_definitions`]).
+///   If the request declares no tools, nothing is written.
+/// - Re-canonicalizes any existing fixture and compares; the fixture is
+///   rewritten IFF the canonicalized tool definitions differ. Volatile
+///   system-prompt / sampling / ordering churn therefore never produces a diff.
+///
+/// Returns `Ok(true)` when the fixture was (re)written, `Ok(false)` when it was
+/// left untouched (unchanged, or no tools to record).
+pub fn write_tool_definitions_fixture(
+    request_file: &std::path::Path,
+    request_body: &JsonValue,
+) -> Result<bool> {
+    // The fixture content is the canonicalized tool definitions ONLY —
+    // extracted, key-sorted, cache_control-stripped, and tool-sorted by
+    // canonical capability name. Everything else (system prompt, messages,
+    // sampling params, beta/cache/metadata/stream) is discarded here.
+    let Some(tool_definitions) = canonical_tool_definitions(request_body) else {
+        tracing::debug!("Request declares no tools, skipping agent-request save");
+        return Ok(false);
+    };
+
+    let new_json =
+        serde_json::to_string_pretty(&tool_definitions).map_err(|e| Error::Scenario {
+            message: format!("Failed to serialize tool definitions: {}", e),
+        })?;
+
+    // Compare the CANONICALIZED tool definitions (not the whole body): rewrite
+    // the fixture IFF they differ. Re-canonicalize the existing file so a
+    // fixture written by an older format still compares equal when the tool
+    // definitions are unchanged.
+    if request_file.exists() {
+        if let Ok(existing) = std::fs::read_to_string(request_file) {
+            if let Ok(existing_value) = serde_json::from_str::<JsonValue>(&existing) {
+                if canonicalize_json_value(&existing_value) == tool_definitions {
+                    tracing::debug!(
+                        "Tool definitions unchanged, skipping write: {}",
+                        request_file.display()
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    std::fs::write(request_file, &new_json).map_err(|e| Error::Scenario {
+        message: format!("Failed to write agent request: {}", e),
+    })?;
+
+    Ok(true)
 }
 
 impl ScenarioPlayer {
@@ -900,21 +1037,20 @@ impl ScenarioPlayer {
         }
     }
 
-    /// Fields to mask (remove) from the request body before saving.
-    /// These are volatile fields that change on every request and would cause
-    /// spurious git modifications.
-    const MASKED_REQUEST_FIELDS: &'static [&'static str] = &[
-        "messages",   // conversation content changes every request
-        "metadata",   // session-specific user IDs, session tokens
-        "max_tokens", // may vary between requests
-        "stream",     // streaming preference, not a material change
-    ];
-
-    /// Save agent request for tracking tool and system prompt changes.
+    /// Save agent request for tracking tool-definition changes.
     ///
-    /// Saves the full request body with volatile fields masked out.
-    /// The file is only written when its content would actually change, to avoid
-    /// spurious git modifications.
+    /// The saved artifact is the CANONICALIZED tool definitions only (see
+    /// [`canonical_tool_definitions`]): the tools array extracted from the
+    /// request, with each tool's name/description/schema kept, `cache_control`
+    /// decorations stripped, object keys sorted, and the tools sorted by
+    /// canonical capability name. The entire request envelope (`system`,
+    /// `messages`, sampling params, `anthropic_beta`, `metadata`, `stream`, …)
+    /// is discarded, so the fixture is a pure function of the tool definitions.
+    ///
+    /// The file is only (re)written when the canonicalized tool definitions
+    /// actually differ from the recorded fixture — a captured request whose
+    /// system prompt, sampling params, or key/tool ordering change but whose
+    /// tool definitions are identical produces NO diff.
     ///
     /// Version is resolved in priority order:
     /// 1. Global config `agent_version` (explicit override, when not "unknown")
@@ -977,48 +1113,9 @@ impl ScenarioPlayer {
 
         let request_file = version_dir.join("request.json");
 
-        // Clone the request and remove volatile fields
-        let mut stable_content = request_body.clone();
-        if let Some(obj) = stable_content.as_object_mut() {
-            for field in Self::MASKED_REQUEST_FIELDS {
-                obj.remove(*field);
-            }
+        if write_tool_definitions_fixture(&request_file, request_body)? {
+            tracing::info!("SAVED AGENT REQUEST: {}", request_file.display());
         }
-
-        // Skip saving if there's nothing interesting left
-        if stable_content.as_object().is_some_and(|o| o.is_empty()) {
-            tracing::debug!("No stable fields in request body after masking, skipping save");
-            return Ok(());
-        }
-
-        let new_json =
-            serde_json::to_string_pretty(&stable_content).map_err(|e| Error::Scenario {
-                message: format!("Failed to serialize request: {}", e),
-            })?;
-
-        // Compare with existing file — only write if content actually changed
-        if request_file.exists() {
-            if let Ok(existing) = std::fs::read_to_string(&request_file) {
-                // Parse both as Values to compare semantically (ignore formatting differences)
-                let existing_value: std::result::Result<serde_json::Value, _> =
-                    serde_json::from_str(&existing);
-                if let Ok(existing_value) = existing_value {
-                    if existing_value == stable_content {
-                        tracing::debug!(
-                            "Agent request unchanged, skipping write: {}",
-                            request_file.display()
-                        );
-                        return Ok(());
-                    }
-                }
-            }
-        }
-
-        std::fs::write(&request_file, &new_json).map_err(|e| Error::Scenario {
-            message: format!("Failed to write agent request: {}", e),
-        })?;
-
-        tracing::info!("SAVED AGENT REQUEST: {}", request_file.display());
         Ok(())
     }
 
@@ -5199,6 +5296,215 @@ timeline:
             active_sessions: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
         }
+    }
+
+    /// The canonical Anthropic-style request envelope used by the fixture tests:
+    /// a `tools` array plus lots of volatile envelope fields the fixture must
+    /// discard. `system`/sampling/beta values are parameterized so a "volatile
+    /// change" variant can differ in everything BUT the tool definitions.
+    fn request_with_tools(
+        tools: serde_json::Value,
+        system: &str,
+        temperature: f64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "model": "claude-sonnet-4",
+            "system": system,
+            "messages": [{"role": "user", "content": "hello"}],
+            "temperature": temperature,
+            "top_p": 0.9,
+            "max_tokens": 4096,
+            "stream": true,
+            "anthropic_beta": ["prompt-caching-2024-07-31"],
+            "metadata": {"user_id": "abc123"},
+            "tools": tools,
+        })
+    }
+
+    fn bash_tool() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Bash",
+            "description": "Run a shell command",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "the command"},
+                    "timeout": {"type": "number"}
+                },
+                "required": ["command"]
+            },
+            "cache_control": {"type": "ephemeral"}
+        })
+    }
+
+    fn read_tool() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Read",
+            "description": "Read a file",
+            "input_schema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }
+        })
+    }
+
+    /// Verifies a captured request whose system prompt, sampling params, and
+    /// key/tool ordering all differ — but whose tool definitions are identical —
+    /// does NOT rewrite the fixture.
+    ///
+    /// @tag agent-request-fixtures
+    /// @spec specs/Public/Agent-Request-Fixtures.md
+    #[test]
+    fn test_fixture_stable_under_volatile_request_changes() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let fixture = dir.path().join("request.json");
+
+        // First capture: two tools in [Bash, Read] order, system prompt A.
+        let first = request_with_tools(
+            serde_json::json!([bash_tool(), read_tool()]),
+            "You are Claude. Date: 2026-07-01. cwd: /home/a. git: clean.",
+            0.0,
+        );
+        assert!(
+            write_tool_definitions_fixture(&fixture, &first).expect("first save"),
+            "fixture should be written on first capture"
+        );
+        assert!(fixture.exists(), "fixture should exist after first capture");
+        let recorded = std::fs::read_to_string(&fixture).expect("read fixture");
+        let mtime_before = std::fs::metadata(&fixture).unwrap().modified().unwrap();
+
+        // Second capture: DIFFERENT system prompt (date/cwd/git), DIFFERENT
+        // sampling params, and the two tools declared in REVERSED order and
+        // with their object keys reordered — but the same tool definitions.
+        let reordered_bash = serde_json::json!({
+            "cache_control": {"type": "ephemeral"},
+            "input_schema": {
+                "required": ["command"],
+                "properties": {
+                    "timeout": {"type": "number"},
+                    "command": {"description": "the command", "type": "string"}
+                },
+                "type": "object"
+            },
+            "description": "Run a shell command",
+            "name": "Bash"
+        });
+        let second = request_with_tools(
+            serde_json::json!([read_tool(), reordered_bash]),
+            "You are Claude. Date: 2026-12-25. cwd: /tmp/x. git: 3 files changed.",
+            0.7,
+        );
+        assert!(
+            !write_tool_definitions_fixture(&fixture, &second).expect("second save"),
+            "a volatile-only change must not rewrite the fixture"
+        );
+
+        let recorded_after = std::fs::read_to_string(&fixture).expect("re-read fixture");
+        assert_eq!(
+            recorded, recorded_after,
+            "fixture content must be byte-identical after a volatile-only change"
+        );
+        let mtime_after = std::fs::metadata(&fixture).unwrap().modified().unwrap();
+        assert_eq!(
+            mtime_before, mtime_after,
+            "fixture file must not be rewritten when tool definitions are unchanged"
+        );
+    }
+
+    /// Verifies a change to a tool's name, description, or schema rewrites the
+    /// fixture — and that a change to nothing (re-save of the same tools) does
+    /// not.
+    ///
+    /// @tag agent-request-fixtures
+    /// @spec specs/Public/Agent-Request-Fixtures.md
+    #[test]
+    fn test_fixture_refreshes_on_tool_definition_change() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let fixture = dir.path().join("request.json");
+
+        let base = request_with_tools(serde_json::json!([bash_tool()]), "system A", 0.0);
+        assert!(
+            write_tool_definitions_fixture(&fixture, &base).expect("base save"),
+            "first capture must write the fixture"
+        );
+        let v0 = std::fs::read_to_string(&fixture).expect("read v0");
+
+        // Re-saving the identical tool definition must NOT rewrite.
+        assert!(
+            !write_tool_definitions_fixture(&fixture, &base).expect("re-save identical"),
+            "re-saving identical tool definitions must not rewrite the fixture"
+        );
+        assert_eq!(
+            v0,
+            std::fs::read_to_string(&fixture).expect("read v0 again"),
+            "fixture bytes must be unchanged after an identical re-save"
+        );
+
+        // (1) Name change → rewrite.
+        let mut renamed = bash_tool();
+        renamed["name"] = serde_json::json!("Shell");
+        let req = request_with_tools(serde_json::json!([renamed]), "system A", 0.0);
+        assert!(
+            write_tool_definitions_fixture(&fixture, &req).expect("name-change save"),
+            "a tool NAME change must rewrite the fixture"
+        );
+        let v_name = std::fs::read_to_string(&fixture).expect("read v_name");
+        assert_ne!(v0, v_name, "a tool NAME change must alter fixture content");
+
+        // (2) Description change → rewrite.
+        let mut redescribed = bash_tool();
+        redescribed["name"] = serde_json::json!("Shell");
+        redescribed["description"] = serde_json::json!("Run a shell command (updated)");
+        let req = request_with_tools(serde_json::json!([redescribed]), "system A", 0.0);
+        assert!(
+            write_tool_definitions_fixture(&fixture, &req).expect("desc-change save"),
+            "a tool DESCRIPTION change must rewrite the fixture"
+        );
+        let v_desc = std::fs::read_to_string(&fixture).expect("read v_desc");
+        assert_ne!(
+            v_name, v_desc,
+            "a tool DESCRIPTION change must alter fixture content"
+        );
+
+        // (3) Schema change → rewrite.
+        let mut reschema = bash_tool();
+        reschema["name"] = serde_json::json!("Shell");
+        reschema["description"] = serde_json::json!("Run a shell command (updated)");
+        reschema["input_schema"]["properties"]["cwd"] = serde_json::json!({"type": "string"});
+        let req = request_with_tools(serde_json::json!([reschema]), "system A", 0.0);
+        assert!(
+            write_tool_definitions_fixture(&fixture, &req).expect("schema-change save"),
+            "a tool SCHEMA change must rewrite the fixture"
+        );
+        let v_schema = std::fs::read_to_string(&fixture).expect("read v_schema");
+        assert_ne!(
+            v_desc, v_schema,
+            "a tool SCHEMA change must alter fixture content"
+        );
+
+        // (4) A pure envelope change (system + sampling only) after all the
+        // real changes → NO rewrite.
+        let envelope_only = request_with_tools(
+            {
+                let mut t = bash_tool();
+                t["name"] = serde_json::json!("Shell");
+                t["description"] = serde_json::json!("Run a shell command (updated)");
+                t["input_schema"]["properties"]["cwd"] = serde_json::json!({"type": "string"});
+                serde_json::json!([t])
+            },
+            "COMPLETELY DIFFERENT SYSTEM PROMPT",
+            0.42,
+        );
+        assert!(
+            !write_tool_definitions_fixture(&fixture, &envelope_only).expect("envelope-only save"),
+            "an envelope-only change must NOT rewrite the fixture"
+        );
+        assert_eq!(
+            v_schema,
+            std::fs::read_to_string(&fixture).expect("read after envelope-only"),
+            "fixture bytes must be unchanged after an envelope-only change"
+        );
     }
 
     #[tokio::test]
