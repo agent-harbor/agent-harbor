@@ -44,6 +44,20 @@
 //!   [`DecisionPoint`], assemble the prompt, ask the [`ManagerLlm`] boundary,
 //!   parse the response into a [`ManagerAction`], and clamp it to the consent
 //!   boundary.
+//! - [`ChannelClassification`] / [`ChannelDecisionFramework`] (MDM M5) — the
+//!   *decide* half for inbound channel messages: from the dispatcher's existing
+//!   classification (conversation unit, shaped context, platform, sender +
+//!   RBAC scope, outbound affordance, pinned workspace / reachable workspaces),
+//!   select the parametric [`ChannelMessage`](ManagerSituation::ChannelMessage)
+//!   template for workspace-pinned messages or
+//!   [`PersonalAssistantMessage`](ManagerSituation::PersonalAssistantMessage)
+//!   for private DMs, inject the parametric `{{VARS}}`, and yield a
+//!   [`ManagerAction`]. No new per-platform prompt forks.
+//! - [`PersonalAssistantRole`] (MDM M5) — the distinct DM handler
+//!   (list-workspaces + dispatch-sub-prompt + persistent pinned-workspace) that
+//!   disambiguates which workspace a private DM concerns and then acts in it,
+//!   per `External-Conversation-Routing.md` (it "can't be the same handler" as
+//!   the workspace-pinned path).
 //! - [`RecommendationEngine`] / [`WebResearch`] (MDM M3) — a heavy-web-research
 //!   recommendation for a user-feedback question, produced on a configurable
 //!   [`RecommendationTiming`] (immediate / on UI gesture / after elapsed time,
@@ -64,9 +78,11 @@ mod action;
 mod authoritative;
 pub(crate) mod autonomy;
 mod boundary;
+mod channel;
 mod context;
 mod framework;
 mod llm;
+mod personal_assistant;
 mod prompt;
 mod recommendation;
 mod situation;
@@ -75,9 +91,19 @@ pub use action::{ManagerAction, ManagerActionKind, ParseActionError};
 pub use authoritative::{AuthoritativeRequirements, AuthoritativeRequirementsError};
 pub use autonomy::AutonomyCurve;
 pub use boundary::{ConsentBoundary, ConsentDecision};
+pub use channel::{
+    AuthorizationScope, ChannelClassification, ChannelDecisionError, ChannelDecisionFramework,
+    ChannelDecisionOutcome, ChannelRouting, ChannelSharedContext, ConversationUnit,
+    OutboundAffordance, ReachableWorkspace, RelatedSession, WorkspacePin,
+};
 pub use context::{DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest};
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};
 pub use llm::{HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
+pub use personal_assistant::{
+    DmResolution, DmWorkspacePinStore, InMemoryDmWorkspacePinStore, InMemoryWorkspaceDirectory,
+    PersonalAssistantError, PersonalAssistantRole, RecordingSubPromptDispatcher,
+    SubPromptDispatcher, WorkspaceDirectory,
+};
 pub use prompt::{AssembledPrompt, PromptAssembler, PromptError};
 pub use recommendation::{
     Recommendation, RecommendationEngine, RecommendationOutcome, RecommendationTiming,

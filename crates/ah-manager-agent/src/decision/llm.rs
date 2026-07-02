@@ -95,6 +95,21 @@ impl ManagerLlm for ScriptedManagerLlm {
     }
 }
 
+/// Blanket forwarding so a shared [`Arc`]-wrapped boundary satisfies
+/// [`ManagerLlm`]. Lets callers keep a handle to a [`ScriptedManagerLlm`] (to
+/// read its [`recorded_prompts`](ScriptedManagerLlm::recorded_prompts)) while
+/// also handing an owning value to a framework that takes `L` by value.
+#[async_trait]
+impl<T: ManagerLlm + ?Sized> ManagerLlm for std::sync::Arc<T> {
+    async fn respond(
+        &self,
+        situation: ManagerSituation,
+        prompt: &str,
+    ) -> Result<String, ManagerLlmError> {
+        (**self).respond(situation, prompt).await
+    }
+}
+
 /// A production [`ManagerLlm`] that speaks the OpenAI-style
 /// `POST {base_url}/chat/completions` chat API and returns the assistant
 /// message text.

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M5 — channel prompt wiring & Personal-Assistant role: route workspace-pinned channel messages to the parametric Channel-Message template and private DMs to Personal-Assistant-Message, implement the Personal-Assistant role, and extend the per-platform/cross-network chat tests.
+  :next_steps: Initiative complete (M0-M5). M5 wired the channel-message prompts into the inbound dispatcher (parametric Channel-Message for workspace-pinned messages, Personal-Assistant-Message for private DMs), implemented the Personal-Assistant role, and added cross-network chat-matrix + DM-disambiguation tests. No further milestones planned.
   :last_updated: 2026-07-02
   :current_milestone: M5
   :executive_summary: Planned: prompt-driven Manager decision-making — on each heartbeat the Manager reviews the implementer and decides how to keep the campaign moving, governed by a time-varying autonomy bias and optional research-backed recommendations; relatively stateless, with minimal per-request state.
@@ -140,7 +140,7 @@
 
 ** M5: Channel Prompt Wiring & Personal-Assistant Role (code + tests)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :external_prereqs: External-Conversation-Routing.md
    :END:
@@ -150,16 +150,16 @@
    Channel-Message + a separate Personal-Assistant DM role; voice stays separate).
 
 *** Deliverables
-    - [ ] Prompt selection in the dispatcher/manager handler: route workspace-pinned channel messages (group chat / issue-tracker thread / email) to the parametric =Channel-Message= template, and private 1:1 DMs to =Personal-Assistant-Message=
-    - [ ] Inject the parametric variables from the dispatcher's existing classification (conversation unit SlidingWindow|BoundedThread, conversation context, outbound affordance, sender identity + RBAC authorization scope, pinned workspace, related sessions) — no new per-platform prompt forks
-    - [ ] Implement the Personal-Assistant agent role (list-workspaces + dispatch-sub-prompt + persistent pinned-workspace), which per [[file:External-Conversation-Routing.md][External Conversation Routing]] "can't be the same handler" as the workspace-pinned path
-    - [ ] Update/extend tests: the per-platform chat adapter integration tests (=crates/ah-rest-server/tests/<platform>_*.rs=) and cross-network parity (=chat_matrix_*.rs=) to cover the Manager handling inbound messages via the new prompts, and a DM test covering workspace disambiguation; mock ONLY the LLM and the platform, per the contributor testing guide
+    - [X] Prompt selection in the dispatcher/manager handler: route workspace-pinned channel messages (group chat / issue-tracker thread / email) to the parametric =Channel-Message= template, and private 1:1 DMs to =Personal-Assistant-Message= — =ChannelClassification::situation= maps =WorkspacePinned= → =ManagerSituation::ChannelMessage= and =PersonalAssistantDm= → =ManagerSituation::PersonalAssistantMessage= (=ah-manager-agent::decision::channel=); wired into the inbound dispatcher by =ah-rest-server::manager_channel_handler::ManagerChannelHandler= (a =MessageHandler=), which selects the DM path only for an explicit =ChatKind::Private=
+    - [X] Inject the parametric variables from the dispatcher's existing classification (conversation unit SlidingWindow|BoundedThread, conversation context, outbound affordance, sender identity + RBAC authorization scope, pinned workspace, related sessions) — no new per-platform prompt forks — =PromptAssembler::assemble_channel= fills the =Channel-Message=/=Personal-Assistant-Message= ={{VARS}}= from =ChannelClassification= + =ChannelSharedContext= (one parametric template; conversation unit / outbound affordance derived per network by =manager_channel_handler::classify_channel_shape=, RBAC scope + related sessions + shaped context by the =ChannelClassificationSource= seam)
+    - [X] Implement the Personal-Assistant agent role (list-workspaces + dispatch-sub-prompt + persistent pinned-workspace), which per [[file:External-Conversation-Routing.md][External Conversation Routing]] "can't be the same handler" as the workspace-pinned path — =ah-manager-agent::decision::personal_assistant::PersonalAssistantRole= over three seams (=WorkspaceDirectory=, =DmWorkspacePinStore=, =SubPromptDispatcher=): =resolve= uses an existing DM pin (no re-ask), auto-pins a lone reachable workspace, else returns =NeedsDisambiguation=; =select_workspace= enforces tenant isolation before pinning; =dispatch_sub_prompt= acts in the pinned workspace
+    - [X] Update/extend tests: the per-platform chat adapter integration tests (=crates/ah-rest-server/tests/<platform>_*.rs=) and cross-network parity (=chat_matrix_*.rs=) to cover the Manager handling inbound messages via the new prompts, and a DM test covering workspace disambiguation; mock ONLY the LLM and the platform, per the contributor testing guide — =crates/ah-rest-server/tests/manager_channel_prompts.rs= drives the real =ChannelInboundDispatcher= + =ManagerChannelHandler= across a chat matrix (telegram/slack = SlidingWindow, github/email = BoundedThread), mocking only the platform (=FakeChannel=) and the LLM (=ScriptedManagerLlm=, asserted via =recorded_prompts=)
 
 *** Verification
     - test_name: e2e_channel_message_routed_to_parametric_prompt
       description: A workspace-pinned inbound message (group/thread/email) is handled via the parametric Channel-Message prompt with the correct injected variables, across the chat matrix
-      status: pending
+      status: passing
 
     - test_name: e2e_personal_assistant_dm_disambiguates_workspace
       description: A private DM with no pinned workspace drives the Personal-Assistant role to disambiguate/select a workspace, then act in it
-      status: pending
+      status: passing

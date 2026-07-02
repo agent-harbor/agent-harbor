@@ -27,6 +27,7 @@
 use ah_lib_loader::{AhLib, AhLibError};
 
 use crate::decision::boundary::ConsentBoundary;
+use crate::decision::channel::{ChannelClassification, ChannelRouting, ChannelSharedContext};
 use crate::decision::context::{DecisionContext, DecisionPoint, ImplementerState};
 use crate::decision::situation::ManagerSituation;
 
@@ -95,6 +96,157 @@ impl PromptAssembler {
         let cache_prefix = self.raw_template(situation)?;
         let full = self.substitute(&cache_prefix, decision_point, context, consent)?;
         Ok(AssembledPrompt { cache_prefix, full })
+    }
+
+    /// Assemble the prompt for an inbound channel message (MDM M5).
+    ///
+    /// The situation is selected from the dispatcher's classification
+    /// ([`ChannelClassification::situation`]): a workspace-pinned message uses
+    /// the parametric `Channel-Message` template, a private DM uses
+    /// `Personal-Assistant-Message`. The parametric variables are injected from
+    /// the classification (the dispatcher's *existing* classification — no new
+    /// per-platform prompt forks), and the shared context supplies the spec
+    /// root / user preferences / instructions inbox / available CLI tools.
+    ///
+    /// Cache-efficient just like [`Self::assemble`]: the static instruction
+    /// body forms the `cache_prefix`; only the trailing `{{VARS}}` are
+    /// substituted.
+    pub fn assemble_channel(
+        &self,
+        classification: &ChannelClassification,
+        shared: &ChannelSharedContext,
+    ) -> Result<AssembledPrompt, PromptError> {
+        let situation = classification.situation();
+        let cache_prefix = self.raw_template(situation)?;
+        let full = self.substitute_channel(&cache_prefix, classification, shared)?;
+        Ok(AssembledPrompt { cache_prefix, full })
+    }
+
+    /// Substitute the channel/personal-assistant `{{VARS}}` from the
+    /// classification + shared context.
+    fn substitute_channel(
+        &self,
+        template: &str,
+        c: &ChannelClassification,
+        shared: &ChannelSharedContext,
+    ) -> Result<String, PromptError> {
+        let empty = "(none provided)".to_string();
+
+        let conversation_context = if c.conversation_context.trim().is_empty() {
+            empty.clone()
+        } else {
+            c.conversation_context.clone()
+        };
+
+        let related = if c.related_sessions.is_empty() {
+            "(none)".to_string()
+        } else {
+            c.related_sessions
+                .iter()
+                .map(|r| format!("- session={} state={}", r.session_id, r.state))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let tools = if shared.available_cli_tools.is_empty() {
+            "(none)".to_string()
+        } else {
+            shared.available_cli_tools.join(", ")
+        };
+
+        // Routing-dependent variables. The workspace-pinned path fills the
+        // single-workspace pin; the personal-assistant path fills the
+        // reachable-workspaces set + the (possibly empty) DM pin.
+        let (tenant_id, workspace_id, workspace_summary, user_tenants_workspaces, pinned_workspace) =
+            match &c.routing {
+                ChannelRouting::WorkspacePinned {
+                    tenant_id,
+                    workspace_id,
+                    workspace_project_summary,
+                } => (
+                    tenant_id.clone(),
+                    workspace_id.clone(),
+                    workspace_project_summary.clone().unwrap_or_else(|| empty.clone()),
+                    "(workspace-pinned — not applicable)".to_string(),
+                    format!("{tenant_id}/{workspace_id}"),
+                ),
+                ChannelRouting::PersonalAssistantDm {
+                    reachable_workspaces,
+                    pinned_workspace,
+                } => {
+                    let list = if reachable_workspaces.is_empty() {
+                        "(none reachable)".to_string()
+                    } else {
+                        reachable_workspaces
+                            .iter()
+                            .map(|w| {
+                                let activity = w
+                                    .recent_activity
+                                    .as_deref()
+                                    .map(|a| format!(" ({a})"))
+                                    .unwrap_or_default();
+                                format!("- {}/{}{}", w.tenant_id, w.workspace_id, activity)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let pin = pinned_workspace
+                        .as_ref()
+                        .map(|p| format!("{}/{}", p.tenant_id, p.workspace_id))
+                        .unwrap_or_else(|| "(none — disambiguate)".to_string());
+                    (String::new(), String::new(), empty.clone(), list, pin)
+                }
+            };
+
+        let subs: &[(&str, String)] = &[
+            ("INBOUND_MESSAGE", c.inbound_message.clone()),
+            ("CONVERSATION_UNIT", c.conversation_unit.tag().to_string()),
+            ("CONVERSATION_CONTEXT", conversation_context),
+            ("PLATFORM", c.channel_type.clone()),
+            ("CHANNEL_TYPE", c.channel_type.clone()),
+            ("SENDER_IDENTITY", c.sender_identity.clone()),
+            (
+                "AUTHORIZATION_SCOPE",
+                c.authorization_scope.tag().to_string(),
+            ),
+            ("TENANT_ID", tenant_id),
+            ("WORKSPACE_ID", workspace_id),
+            ("WORKSPACE_PROJECT_SUMMARY", workspace_summary),
+            ("RELATED_TASKS_SESSIONS", related),
+            (
+                "OUTBOUND_AFFORDANCE",
+                c.outbound_affordance.tag().to_string(),
+            ),
+            ("USER_TENANTS_WORKSPACES", user_tenants_workspaces),
+            ("PINNED_WORKSPACE", pinned_workspace),
+            (
+                "USER_PREFERENCES",
+                shared.user_preferences.clone().unwrap_or_else(|| empty.clone()),
+            ),
+            (
+                "INSTRUCTIONS_INBOX",
+                shared.instructions_inbox.clone().unwrap_or_else(|| empty.clone()),
+            ),
+            ("AVAILABLE_CLI_TOOLS", tools),
+            (
+                "SPEC_ROOT",
+                shared.spec_root.clone().unwrap_or_else(|| empty.clone()),
+            ),
+        ];
+
+        let mut out = template.to_string();
+        for (name, value) in subs {
+            let placeholder = format!("{{{{{name}}}}}");
+            out = out.replace(&placeholder, value);
+        }
+
+        // Both channel situations must have every placeholder filled — the
+        // dispatcher's classification supplies all of them (deliverable 2).
+        if let Some(leftover) = find_unfilled_placeholder(&out) {
+            return Err(PromptError::UnfilledPlaceholder(leftover));
+        }
+
+        Ok(out)
     }
 
     /// Substitute the `{{VARS}}` in `template` from the assembled context.

@@ -39,6 +39,7 @@ pub mod group_attention;
 pub mod handlers;
 pub mod irc_inbound;
 pub mod linear_inbound;
+pub mod manager_channel_handler;
 pub mod matrix_inbound;
 pub mod middleware;
 pub mod milestone_parser;
