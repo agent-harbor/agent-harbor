@@ -124,6 +124,12 @@ name = "matrix_advanced"
 path = "tests/matrix_advanced.rs"
 harness = true
 
+# Agent-Question-Automation M3 — multi-session Manager-reply capstone.
+[[test]]
+name = "manager_reply_multi_session_e2e"
+path = "tests/manager_reply_multi_session_e2e.rs"
+harness = true
+
 [[test]]
 name = "matrix_thinking"
 path = "tests/matrix_thinking.rs"
@@ -276,6 +282,10 @@ agent-client-protocol-schema = { workspace = true }
 
 # Agent session watchers (for native TUI mode testing)
 ah-agents = { workspace = true }
+
+# Session analytics (Agent-Question-Automation M3 capstone counts prevented
+# halts via the real ah_analytics processor + PreventedHaltsDerivation).
+ah-analytics = { workspace = true }
 
 # AgentFS transport library (for FSKit detection)
 agentfs = { workspace = true }

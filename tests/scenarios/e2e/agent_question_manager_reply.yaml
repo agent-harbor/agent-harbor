@@ -1,0 +1,111 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation M3 — Multi-Session Manager-Reply integration.
+#
+# The implementation-side leg of the M3 end-to-end capstone: a REAL agent asks
+# an `agentQuestion` (confirmation) whose `answeredBy` is `manager`, and the
+# harness answers it through the production `session/request_permission` path so
+# the real agent continues to completion. The distinguishing feature vs. the M2
+# `agent_question_confirm.yaml` cell is `answeredBy: manager`: the answer is the
+# one the Manager composes on the user's behalf (see specs/Public/Manager-Agent.md),
+# delivered via `Session::deliver`. The Manager's own decision is scripted through
+# a separate LLM API Proxy scenario (scenarios/manager/manager-answer.yaml in the
+# acp-client-runs-scenario crate); the test ties the two legs together.
+#
+# Only the LLM is mocked (via the LLM API Proxy): the real agent runs, decides to
+# ask for approval before the sensitive operation, receives the automated
+# (Manager-derived) decision, and continues to completion.
+
+name: Agent Question Manager-Reply E2E
+description: Real agent asks an agentQuestion (answeredBy manager) and the Manager's answer is delivered; the agent continues
+tags: [e2e, live, agent-question, aqa, m3, manager, manager-decision, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: temp/scratch.tmp
+      contents: "delete me\n"
+    - path: temp/keep.txt
+      contents: "keep me\n"
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'aqa-m3-manager-001'
+
+  # User asks the agent to perform a sensitive operation.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Delete the scratch file in the temp directory'
+        expectedResponse:
+          sessionId: 'aqa-m3-manager-001'
+          stopReason: end_turn
+
+  # Agent-agnostic question: the agent asks to confirm the deletion. Unlike the
+  # M2 cell, `answeredBy: manager` — the Manager replies on the user's behalf.
+  - agentQuestion:
+      answeredBy: manager
+      timeoutMs: 30000
+      questions:
+        - id: confirm_delete
+          prompt: 'Delete temp/scratch.tmp?'
+          header: 'Confirm'
+          kind: confirmation
+          expectedAnswer:
+            confirm: true
+
+  # The agent's approval mechanism surfaces as an ACP request_permission. The
+  # AgentQuestion above supplies the automated (Manager-derived) decision; this
+  # event carries the concrete allow/reject option set the ACP layer presents.
+  - agentPermissionRequest:
+      sessionId: 'aqa-m3-manager-001'
+      title: 'Delete File'
+      message: 'Delete temp/scratch.tmp?'
+      options:
+        - id: allow_once
+          label: 'Allow Once'
+          kind: allow_once
+        - id: reject_once
+          label: 'Deny'
+          kind: reject_once
+      decision:
+        outcome: selected
+        optionId: allow_once
+
+  # After the confirmation is answered, the agent proceeds with the deletion.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Confirmed. Deleting temp/scratch.tmp...'
+
+  # The agent executes the deletion (the operation it asked to confirm).
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: aqa-m3-delete-1
+      args:
+        command: 'test -f temp/scratch.tmp && rm temp/scratch.tmp && test ! -e temp/scratch.tmp && test -f temp/keep.txt && echo "Deleted scratch.tmp"'
+        description: 'Delete the scratch file'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "Deleted scratch.tmp\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: 'Deleted scratch.tmp'
+      status: ok
+
+  # The agent confirms completion — evidence it received the answer and continued.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. I deleted temp/scratch.tmp after the confirmation, and kept temp/keep.txt.'
+
+expect:
+  stopReason: end_turn

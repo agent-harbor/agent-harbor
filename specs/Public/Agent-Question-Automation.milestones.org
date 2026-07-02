@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 is complete (real-agent question-automation matrix passing for Codex/Claude, OpenCode tracked-skip). Next is M3 — the multi-session Manager-reply integration tests that build on M2.
+  :next_steps: Initiative complete. M3 (multi-session Manager-reply integration tests) is passing with real agents (Codex/ClaudeCode; OpenCode tracked-skip). The whole AQA campaign — agentQuestion event, per-agent translation + TUI model, real-agent question-automation matrix, and the Manager-reply capstone — is landed.
   :last_updated: 2026-07-02
   :current_milestone: M3
-  :executive_summary: Planned: an agentQuestion scenario event + a per-agent question-detection/driving model so tests can make real agents ask questions and automate the answers — the foundation for end-to-end Manager-reply tests.
+  :executive_summary: Complete: an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone in which a real agent asks an agentQuestion (answeredBy: manager) and parks, the real Manager composes and delivers the answer via Session::deliver (resuming if dormant), the agent continues, and exactly one prevented halt is counted.
   :END:
 
 * Introduction
@@ -91,21 +91,49 @@
 
 ** M3: Multi-Session Manager-Reply Integration Tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :external_prereqs: Manager-Decision-Making.milestones.org#M1
    :END:
 
 *** Deliverables
-    - [ ] Multi-session scenario files driving the whole interaction with real agent software: a real implementation agent asks an =agentQuestion= (answeredBy: manager) and parks; the real Manager composes and delivers the answer via [[file:Session-Lifecycle.md][Session::deliver]] (resuming if dormant); the agent continues
-    - [ ] Assertions: agent received the Manager's answer; originating question reaches Answered; =SessionResumed= records deliverer = Manager; the prevented-halts processor counts exactly one prevented halt
-    - [ ] Reuse the multi-session scenario support + LocalTask/AcpClient delivery harnesses; mock ONLY the LLM
+    - [X] Multi-session scenario files driving the whole interaction with real agent software: a real implementation agent asks an =agentQuestion= (answeredBy: manager) and parks; the real Manager composes and delivers the answer via [[file:Session-Lifecycle.md][Session::deliver]] (resuming if dormant); the agent continues — the implementation-side leg is =tests/scenarios/e2e/agent_question_manager_reply.yaml= (a confirmation =agentQuestion= with =answeredBy: manager=, driven by the real agent via ACP =session/request_permission=), and the Manager's scripted decision is =tests/e2e-tests/acp-client-runs-scenario/scenarios/manager/manager-answer-confirm-delete.yaml= (served by the LLM API Proxy to the production =HttpManagerLlm=). The capstone test =tests/e2e-tests/acp-client-runs-scenario/tests/manager_reply_multi_session_e2e.rs= ties the two legs together.
+    - [X] Assertions: agent received the Manager's answer (the gated deletion tool reaches =Completed=: scratch.tmp deleted, keep.txt preserved, EndTurn); originating question reaches =Answered= (=FeedbackStatus::Answered= via the =RestFeedbackAnswerSink=); =SessionResumed= records deliverer = Manager (exactly one =SessionResumed{deliverer=Manager}= in the recorded event stream); the prevented-halts processor counts EXACTLY ONE prevented halt (the real =ah_analytics= M0 =MetricProcessor= + =PreventedHaltsDerivation=, =kind = manager_resume=, total == 1) — all four asserted in =manager_reply_multi_session_e2e.rs::run_manager_leg=.
+    - [X] Reuse the multi-session scenario support + LocalTask/AcpClient delivery harnesses; mock ONLY the LLM — the real-agent leg reuses =run_agent_scenario_test= (the AcpClient harness that drives the real agent binary via the LLM API Proxy, the AQA-M2 path); the Manager leg reuses the production =deliver_manager_decision= → =Session::deliver= seam and the =ProductionResumeMachinery= for the dormant path. Both the implementation agent's LLM and the Manager's LLM are scripted through the LLM API Proxy; the agent binary is real.
 
 *** Verification
     - test_name: e2e_manager_reply_multi_session_real_agent
       description: A real agent asks a question, the real Manager answers it on the user's behalf via Session::deliver, the session resumes and continues, and exactly one prevented halt is counted
-      status: pending
+      status: passing
+      notes: >-
+        Ran real agents via `scripts/run-test-suite.sh cargo nextest run -p
+        acp-client-runs-scenario --test manager_reply_multi_session_e2e`. Codex and
+        ClaudeCode ran the real binaries against the LLM API Proxy (only the LLM
+        mocked): each asked the scripted confirmation agentQuestion (answeredBy:
+        manager), and — after the Manager-composed answer landed through the
+        production request_permission path — continued to completion (gated
+        deletion reached Completed: scratch.tmp deleted, keep.txt preserved,
+        EndTurn). The real-Manager leg (production HttpManagerLlm → scripted proxy
+        → deliver_manager_decision → Session::deliver on the LIVE-push path) marked
+        the originating feedback request Answered, emitted exactly one
+        SessionResumed{deliverer=Manager}, and the real ah_analytics processor +
+        PreventedHaltsDerivation counted exactly one prevented halt
+        (kind=manager_resume, total==1). OpenCode is the established tracked-skip
+        (opencode-local SIGILLs on this host without AVX2; env-explained via
+        AH_TEST_OPENCODE_INCOMPATIBLE and recorded through ci_skip_tracker). Matrix
+        result: Passed: 2, Failed: 0, Skipped: 1 (tracked).
 
     - test_name: e2e_manager_reply_resume_dormant_real_agent
       description: When the asking session has gone dormant while parked, the Manager's answer resumes it and the resumed real agent consumes the answer
-      status: pending
+      status: passing
+      notes: >-
+        Same command/matrix as above. This variant seeds the asking session as
+        Paused (dormant while parked); the real-Manager leg then drives
+        Session::deliver on the DORMANT-resume path (running the
+        ProductionResumeMachinery), which resumes the session (resume_task issued,
+        DeliveredDecision::resumed_dormant() true), marks the originating request
+        Answered, emits exactly one SessionResumed{deliverer=Manager}, and the real
+        prevented-halts processor counts exactly one prevented halt. The real-agent
+        leg proves a real agent (Codex/ClaudeCode) asks the question and, once the
+        answer lands, the resumed agent consumes it and continues to completion.
+        Matrix result: Passed: 2, Failed: 0, Skipped: 1 (OpenCode tracked-skip).
