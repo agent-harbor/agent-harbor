@@ -1956,6 +1956,132 @@ async fn test_cloud_image_gc_uses_configured_cloud_backend() {
 }
 
 #[tokio::test]
+async fn e2e_image_backed_starting_points_cloud_mock() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let intent_store = SqliteCloudImageIntentStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/m66-cloud-mock.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-m66-cloud-stale",
+            repo_url: repo,
+            commit: "commit-m66-cloud",
+            provider: "aws-ec2",
+            reference: "ami-m66-cloud-launch",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(8 * 1024),
+            logical_size_bytes: Some(16 * 1024),
+            cloud_cost_micros: Some(4_000_000),
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-m66-cloud-stale", 90).await;
+
+    let mut interrupted_intent = CloudImageIntent::new(
+        CloudImageCreateRequest {
+            logical_artifact_id: "sp-m66-cloud-interrupted".to_string(),
+            provider: "aws-ec2".to_string(),
+            source: CloudImageSource::Vm {
+                vm_id: "i-m66-build".to_string(),
+            },
+            target_name: "ah-m66-interrupted-image".to_string(),
+            primary_region: "us-east-1".to_string(),
+            replica_regions: Vec::new(),
+            architecture: "x86_64".to_string(),
+            idempotency_token: "idem-m66-interrupted-image".to_string(),
+            tags: BTreeMap::from([("ah-owner".to_string(), "m66".to_string())]),
+            retention_class: StartingPointRetentionClass::Cache,
+        },
+        chrono::Utc::now(),
+    );
+    interrupted_intent.status = CloudImageIntentStatus::RemoteCreateInFlight;
+    intent_store.put_intent(interrupted_intent).await.unwrap();
+
+    let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
+    cloud_ops.seed_ref("ami-m66-cloud-launch");
+    cloud_ops.seed_image(
+        "ah-m66-interrupted-image",
+        mock_cloud_artifact(
+            "aws-ec2",
+            "ami-m66-cloud-interrupted",
+            "ah-m66-interrupted-image",
+            "us-east-1",
+            Vec::new(),
+        ),
+    );
+    let backend = CloudImageGcBackend::new(intent_store.clone(), vec![cloud_ops.clone()]);
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .expect("cloud mock image-backed starting-point GC should complete");
+    let stale_after = store.get("sp-m66-cloud-stale").await.unwrap();
+    let interrupted_after =
+        intent_store.get_intent("sp-m66-cloud-interrupted").await.unwrap().unwrap();
+    let deleted_refs = cloud_ops.deleted_refs();
+    let log_path = write_m65_log(
+        "e2e_image_backed_starting_points_cloud_mock",
+        format!(
+            "result={result:#?}\nstale_after={stale_after:#?}\ninterrupted_after={interrupted_after:#?}\ndeleted_refs={deleted_refs:#?}\n"
+        ),
+    );
+
+    assert_eq!(
+        interrupted_after.status,
+        CloudImageIntentStatus::Deleted,
+        "reconcile must mark the interrupted cloud image intent deleted; log={}",
+        log_path.display()
+    );
+    assert!(
+        stale_after.is_none(),
+        "stale cloud image-backed starting point row should be removed after provider delete; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        deleted_refs,
+        vec![
+            "ami-m66-cloud-interrupted".to_string(),
+            "ami-m66-cloud-launch".to_string()
+        ],
+        "cloud mock backend should delete the interrupted build image before the stale launch image; log={}",
+        log_path.display()
+    );
+    assert!(
+        !cloud_ops.has_ref("ami-m66-cloud-interrupted")
+            && !cloud_ops.has_ref("ami-m66-cloud-launch"),
+        "provider-native mock images should be gone after successful GC; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.total_cloud_storage_cost_reclaimed_micros,
+        Some(4_000_000),
+        "cloud status accounting should report reclaimed storage cost; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.deleted_image_artifacts.len(),
+        1,
+        "stale launch artifact deletion should be reported separately from interrupted intent reconciliation; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
 async fn test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();

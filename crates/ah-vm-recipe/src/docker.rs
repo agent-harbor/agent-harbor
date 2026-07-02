@@ -1533,25 +1533,33 @@ struct DockerImageInspect {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct DockerImageConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     env: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     user: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     working_dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     entrypoint: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cmd: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct DockerRootFs {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     layers: Vec<String>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn flatten_image_if_layer_chain_is_deep(
@@ -2397,6 +2405,33 @@ tags = ["latest"]
             parsed[0].config.env,
             vec!["NIX_CONFIG=experimental-features = nix-command flakes"]
         );
+    }
+
+    #[test]
+    fn docker_image_inspect_accepts_nullable_config_fields() {
+        let parsed: Vec<DockerImageInspect> = serde_json::from_str(
+            r#"[{
+              "Config": {
+                "Env": null,
+                "User": "",
+                "WorkingDir": "/workspaces/demo",
+                "Entrypoint": null,
+                "Cmd": null,
+                "Labels": null
+              },
+              "RootFS": {
+                "Layers": null
+              }
+            }]"#,
+        )
+        .expect("Docker inspect JSON with nullable config fields should parse");
+
+        assert!(parsed[0].config.env.is_empty());
+        assert_eq!(parsed[0].config.working_dir, "/workspaces/demo");
+        assert!(parsed[0].config.entrypoint.is_none());
+        assert!(parsed[0].config.cmd.is_none());
+        assert!(parsed[0].config.labels.is_empty());
+        assert!(parsed[0].root_fs.layers.is_empty());
     }
 
     #[test]

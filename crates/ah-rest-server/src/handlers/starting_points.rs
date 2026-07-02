@@ -646,9 +646,9 @@ mod tests {
         StartingPointConfig, TrackedExecutionEnvironmentConfig, TrackedRefConfig,
     };
     use ah_starting_point::branch_maintenance::{
-        BranchMaintenanceError, BranchMaintenanceKey, BranchMaintenanceService, BranchRefResolver,
-        Layer4ArtifactBuilder, Layer4ArtifactCatalog, Layer4ArtifactSummary, Layer4BuildRequest,
-        RefreshTrigger,
+        BranchMaintenanceError, BranchMaintenanceKey, BranchMaintenanceOutcome,
+        BranchMaintenanceService, BranchRefResolver, Layer4ArtifactBuilder, Layer4ArtifactCatalog,
+        Layer4ArtifactSummary, Layer4BuildRequest, RefreshTrigger,
     };
     use async_trait::async_trait;
     use axum::{Json, extract::State};
@@ -780,6 +780,48 @@ mod tests {
         assert_eq!(response.configured_tracked_refs, vec![configured]);
         assert_eq!(response.count, 0);
         assert!(response.statuses.is_empty());
+    }
+
+    #[tokio::test]
+    async fn m66_branch_maintenance_status_exposes_build_progress_and_artifact() {
+        let configured = tracked_ref("configured", "memory://configured", "refs/heads/main");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let state = branch_maintenance_state(
+            vec![configured.clone()],
+            Arc::new(test_branch_maintenance_service(Arc::clone(&captured))),
+        )
+        .await;
+
+        let Json(refresh) = trigger_branch_maintenance_refresh(State(state.clone()), None)
+            .await
+            .expect("manual refresh should build a Layer-4 artifact");
+        assert_eq!(refresh.count, 1);
+        assert_eq!(
+            refresh.refreshes[0]
+                .status
+                .last_result
+                .as_ref()
+                .expect("refresh result")
+                .outcome,
+            BranchMaintenanceOutcome::Built
+        );
+
+        let Json(status) = branch_maintenance_status(State(state))
+            .await
+            .expect("status should expose last build result");
+        assert_eq!(status.configured_tracked_refs, vec![configured]);
+        assert_eq!(status.count, 1);
+        let result = status.statuses[0].last_result.as_ref().expect("status last result");
+        assert_eq!(result.outcome, BranchMaintenanceOutcome::Built);
+        assert_eq!(result.resolved_source_commit.as_deref(), Some("commit-1"));
+        assert_eq!(
+            result.artifact.as_ref().expect("status artifact").artifact_identity,
+            "artifact:configured"
+        );
+        assert!(
+            status.statuses[0].in_flight.is_none(),
+            "completed refresh should clear in-flight status while retaining the build result"
+        );
     }
 
     #[tokio::test]

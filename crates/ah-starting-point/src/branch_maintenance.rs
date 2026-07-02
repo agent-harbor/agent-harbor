@@ -1151,6 +1151,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_image_backed_starting_points_tracked_branch_refresh_after_new_commit() {
+        let resolver = Arc::new(MockResolver {
+            commit: Mutex::new("commit-a".to_string()),
+        });
+        let catalog = Arc::new(MockCatalog::default());
+        let builder = Arc::new(MockBuilder {
+            catalog: Arc::clone(&catalog),
+            calls: AtomicUsize::new(0),
+            fail: Mutex::new(None),
+        });
+        let service = BranchMaintenanceService::new(
+            resolver.clone(),
+            catalog,
+            builder.clone() as Arc<dyn Layer4ArtifactBuilder>,
+        );
+        let key = test_key();
+        let policy = BranchMaintenancePolicy::default();
+
+        let first = service.refresh(key.clone(), policy.clone(), RefreshTrigger::Scheduled).await;
+        assert_eq!(
+            first.resolved_source_commit.as_deref(),
+            Some("commit-a"),
+            "initial refresh must resolve and build the original tracked tip"
+        );
+        assert_eq!(
+            first.status.last_result.as_ref().expect("first result").outcome,
+            BranchMaintenanceOutcome::Built
+        );
+
+        *resolver.commit.lock().await = "commit-b".to_string();
+        let second = service.refresh(key.clone(), policy.clone(), RefreshTrigger::Webhook).await;
+        let second_result = second.status.last_result.as_ref().expect("second result");
+        assert_eq!(second.resolved_source_commit.as_deref(), Some("commit-b"));
+        assert_eq!(second_result.outcome, BranchMaintenanceOutcome::Built);
+        assert_eq!(
+            second_result
+                .previous_valid_artifact
+                .as_ref()
+                .expect("previous artifact")
+                .resolved_source_commit,
+            "commit-a",
+            "refreshing a new branch tip must retain the previously valid artifact for fallback"
+        );
+        assert_eq!(
+            second_result.artifact.as_ref().expect("new artifact").resolved_source_commit,
+            "commit-b"
+        );
+        assert_eq!(builder.calls.load(Ordering::SeqCst), 2);
+
+        let repeated = service.refresh(key, policy, RefreshTrigger::Manual).await;
+        assert_eq!(
+            repeated.status.last_result.as_ref().expect("repeat result").outcome,
+            BranchMaintenanceOutcome::AlreadyCurrent,
+            "a repeated refresh at the same tip must use the cached Layer-4 artifact"
+        );
+        assert_eq!(
+            builder.calls.load(Ordering::SeqCst),
+            2,
+            "already-current refresh must not invoke the Layer-4 builder again"
+        );
+    }
+
+    #[tokio::test]
     async fn test_branch_maintenance_uses_previous_valid_artifact_on_failure() {
         let key = test_key();
         let resolver = Arc::new(MockResolver {

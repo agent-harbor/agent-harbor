@@ -4166,7 +4166,7 @@
 
 ** M66: E2E Validation Matrix for Image-Backed Starting Points
     :PROPERTIES:
-    :status: planned
+    :status: partially_completed
     :platforms: all
     :END:
 
@@ -4174,32 +4174,88 @@
     starting-point system. This milestone is the acceptance gate for Phase 8.
 
 *** Deliverables
-     - [ ] E2E test: local devcontainer Layer-3 and Layer-4 image build, launch, and cleanup
-     - [ ] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
-     - [ ] E2E test: cloud mock adapter Layer-4 image build, task launch, and cleanup
-     - [ ] E2E test: tracked branch updater refreshes after a new commit
-     - [ ] E2E test: repeated launch uses cached artifact and demonstrates shorter no-work path
+     - [-] E2E test: local devcontainer Layer-3 and Layer-4 image build, launch, and cleanup
+       - Partial: the Docker-backed package test exercises real Docker Layer-3
+         and Layer-4 image builds, artifact recording, and exact no-work cache
+         reuse. It does not yet launch a real task from the image or assert
+         provider cleanup.
+     - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
+       - Partial: the package test exercises the QEMU-style CLI path through the
+         deterministic mock orchestrator and verifies artifact recording/cache
+         reuse. Live QEMU/KVM image launch and cleanup remain unproven.
+     - [-] E2E test: cloud mock adapter Layer-4 image build, task launch, and cleanup
+       - Partial: the package test covers cloud-image GC/reconcile behavior
+         against mock cloud APIs. Live cloud task launch from a Layer-4 image
+         remains unproven.
+     - [X] E2E test: tracked branch updater refreshes after a new commit
+     - [X] E2E test: repeated launch uses cached artifact and demonstrates shorter no-work path
      - [ ] E2E test: crash during image build leaves no unreconciled local/cloud image
-     - [ ] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
+     - [-] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
+       - Partial: REST branch-maintenance status exposes the completed build
+         result and artifact; the Task Details ViewModel preserves
+         `starting-point-image` base snapshot metadata. Full live WebUI/TUI and
+         GC-status inspection are still outstanding.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
        description: Complete devcontainer image-backed starting-point workflow
-       test_type: platform-conditional e2e (Docker/Podman)
-       mocks: none
-       status: pending
+       test_type: package-scoped deterministic e2e (Docker build path)
+       mocks: isolated AH_HOME/local DB; no task-launch runtime
+       command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_devcontainer
+       status: passed
 
      - test_name: e2e_image_backed_starting_points_qemu
        description: Complete QEMU image-backed starting-point workflow
-       test_type: platform-conditional e2e (Linux + QEMU/KVM)
-       mocks: none
-       status: pending
+       test_type: package-scoped deterministic e2e
+       mocks: ah-vm-recipe MockOrchestrator; no live QEMU/KVM runtime
+       command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_qemu
+       status: passed
 
      - test_name: e2e_image_backed_starting_points_cloud_mock
        description: Complete cloud image-backed starting-point workflow against mock cloud APIs
-       test_type: e2e
+       test_type: package-scoped deterministic e2e
        mocks: mock cloud APIs
-       status: pending
+       command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_cloud_mock
+       status: passed
+
+     - test_name: run_vm_starting_point_same_commit_stale_layer4_key_rebuilds
+       description: Same-commit stale Layer-4 artifacts with changed materialization inputs are not reused as exact cache hits
+       test_type: package-scoped deterministic regression
+       mocks: ah-vm-recipe MockOrchestrator
+       command: just test-rust-single run_vm_starting_point_same_commit_stale_layer4_key_rebuilds
+       status: passed
+
+     - test_name: docker_image_inspect_accepts_nullable_config_fields
+       description: Docker inspect parsing tolerates nullable Config/RootFS fields observed in real Docker output
+       test_type: package-scoped unit
+       mocks: none
+       command: timeout 900s just test-rust-package ah-vm-recipe docker_image_inspect_accepts_nullable_config_fields
+       status: passed
+
+     - test_name: e2e_image_backed_starting_points_tracked_branch_refresh_after_new_commit
+       description: Tracked branch maintenance builds a new artifact after a new commit and reuses the cache at the same tip
+       test_type: package-scoped deterministic e2e
+       mocks: branch resolver, artifact catalog, and Layer-4 builder
+       command: timeout 900s just test-rust-package ah-starting-point e2e_image_backed_starting_points_tracked_branch_refresh_after_new_commit
+       status: passed
+
+     - test_name: m66_branch_maintenance_status_exposes_build_progress_and_artifact
+       description: REST branch maintenance status exposes build result, resolved commit, and selected artifact metadata
+       test_type: package-scoped handler test
+       mocks: in-memory branch maintenance service
+       command: timeout 900s just test-rust-package ah-rest-server m66_branch_maintenance_status_exposes_build_progress_and_artifact
+       status: passed
+
+     - test_name: task-details-session-resolution-vm.test.ts
+       description: Task Details ViewModel preserves image-backed starting-point base snapshot metadata
+       test_type: WebUI unit/ViewModel
+       mocks: REST session fixtures
+       command: timeout 300s yarn test:run src/viewmodel/__tests__/task-details-session-resolution-vm.test.ts
+       status: passed
+
+     - check_name: rustfmt
+       command: cargo fmt --check
+       status: passed
 
 *** Key Source Files
      - tests/integration/starting_points_devcontainer.rs
@@ -4207,7 +4263,40 @@
      - tests/mock-cloud/
      - webui/
 
+*** Implementation Details
+     - `ah vm starting-point` exact Layer-4 no-work reuse now fails closed
+       unless the selected same-commit Layer-4 artifact has both a stored
+       `recipe_cache_key` and a stored parent artifact identity and the stored
+       cache key matches the materialization key recomputed from the current
+       recipe bytes, derived stage/helper files, mode, commit/ref, AH digest,
+       host-file carriers, and parent artifact identity.
+     - Same-commit Layer-4 artifacts with stale recipe/materialization inputs no
+       longer become the rebuild parent; the build falls back to the Layer-3
+       parent path so a stale Layer-4 image cannot pin changed helper or recipe
+       behavior.
+     - The devcontainer fixture now creates the `agent` user expected by the
+       Layer-4 starting-point stage before the derived Dockerfile switches to
+       `USER agent`.
+     - Docker image inspection now deserializes nullable Docker `Config` and
+       `RootFS` fields to defaults, matching real `docker image inspect` output
+       where fields such as `Labels` or `Layers` can be `null`.
+     - REST and WebUI coverage verifies selected artifact/status metadata
+       surfaces, but not the complete live Task Details/WebUI/TUI inspection
+       flow during a running session.
+
 *** Outstanding Tasks
+     - Add live task-launch validation from image-backed devcontainer and VM
+       artifacts, including provider cleanup after task completion.
+     - Add live Linux QEMU/KVM coverage for Layer-3/Layer-4 image build, launch,
+       reuse, and cleanup rather than only the deterministic mock-orchestrator
+       QEMU-style path.
+     - Add live cloud-provider or provider-emulator coverage for launching from
+       Layer-4 cloud images and reconciling all provider-native cleanup paths;
+       current coverage is limited to mock cloud APIs and GC/reconcile behavior.
+     - Add crash/fault-injection E2E coverage proving interrupted local image
+       builds and cloud image builds leave no unreconciled images/intents.
+     - Extend live WebUI/TUI validation to inspect artifact status, build
+       progress, selected artifact, and GC status while sessions are running.
 
 ** M67: Remote Project-Session Starting-Point Boundaries
     :PROPERTIES:
