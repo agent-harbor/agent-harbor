@@ -65,12 +65,10 @@ Key environment flags:
   locally so that environment-gated tests actually attempt to run (and you
   discover what's missing) rather than silently recording a skip.
 
-> ⚠️ **macOS host warning.** `just test-all` runs the _entire_ workspace
-> suite on the host and is known to lock up macOS machines (parallel cargo +
-> FUSE-heavy AgentFS tests + Electron e2e). Prefer the per-suite targets
-> below, or `just test-in-vm-tart` / `just test-in-vm` for the heavy
-> end-to-end matrix. Run the individual `just test-rust`, `just webui-*`, and
-> `just electron-*` targets directly during day-to-day fixing.
+> ⚠️ **Host-side scope warning.** `just test-all` runs the _entire_ workspace
+> validation stack. Prefer the per-suite targets below for issue fixing. Start
+> Rust triage with `just test-rust`, then use focused `just test-rust-single`
+> and `just test-rust-package` commands while iterating.
 
 ## The Suites
 
