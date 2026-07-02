@@ -987,7 +987,7 @@ mod tests {
             let db = Database::open_in_memory().await?;
             sqlx::query(
                 r#"
-                CREATE TABLE cloud_image_intents (
+                CREATE TABLE test_cloud_image_intents (
                     logical_artifact_id TEXT PRIMARY KEY,
                     intent_json TEXT NOT NULL
                 )
@@ -1007,7 +1007,7 @@ mod tests {
             let intent_json = serde_json::to_string(&intent)?;
             sqlx::query(
                 r#"
-                INSERT INTO cloud_image_intents (logical_artifact_id, intent_json)
+                INSERT INTO test_cloud_image_intents (logical_artifact_id, intent_json)
                 VALUES (?, ?)
                 ON CONFLICT(logical_artifact_id)
                 DO UPDATE SET intent_json = excluded.intent_json
@@ -1022,7 +1022,7 @@ mod tests {
 
         async fn get_intent(&self, logical_artifact_id: &str) -> Result<Option<CloudImageIntent>> {
             let row = sqlx::query(
-                "SELECT intent_json FROM cloud_image_intents WHERE logical_artifact_id = ?",
+                "SELECT intent_json FROM test_cloud_image_intents WHERE logical_artifact_id = ?",
             )
             .bind(logical_artifact_id)
             .fetch_optional(&self.pool)
@@ -1035,7 +1035,7 @@ mod tests {
         }
 
         async fn list_unfinished_intents(&self) -> Result<Vec<CloudImageIntent>> {
-            let rows = sqlx::query("SELECT intent_json FROM cloud_image_intents")
+            let rows = sqlx::query("SELECT intent_json FROM test_cloud_image_intents")
                 .fetch_all(&self.pool)
                 .await?;
             let mut intents = Vec::new();

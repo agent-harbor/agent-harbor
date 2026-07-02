@@ -48,17 +48,25 @@ use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 
+use ah_cloud_vm::gcp::GcpComputeConfig;
+use ah_cloud_vm::{
+    AwsEc2Orchestrator, CloudImageOperationMapper, CloudOrchestrator, GcpComputeOrchestrator,
+    ProviderCloudImageOperationMapper, ProviderImageLookup, ProviderImageSource,
+};
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
     StartingPointRetentionClass,
 };
 use ah_local_db::{Database, SessionStore, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_starting_point::{
-    CloudImageArtifact, CloudImageIntent, CloudImageIntentStatus, CloudImageIntentStore,
-    CloudImageOperationStatus, CloudImageOperations, CloudImageOrphanPolicy,
-    CloudImageResolveRequest, ImageAdapterReconcileOptions, LimaImageAdapter, OciImageAdapter,
-    Qcow2ImageAdapter, StartingPointImageAdapter, SystemImageCommandRunner, TartImageAdapter,
-    decode_cloud_image_replicas_metadata,
+    CloudImageArtifact, CloudImageCreateRequest, CloudImageCreateResult, CloudImageDeleteOutcome,
+    CloudImageIntent, CloudImageIntentStatus, CloudImageIntentStore, CloudImageNativeKind,
+    CloudImageOperationStatus, CloudImageOperations, CloudImageOrphanPolicy, CloudImageQuota,
+    CloudImageReplicaState, CloudImageReplicaStatus, CloudImageResolveRequest,
+    ImageAdapterReconcileOptions, LimaImageAdapter, OciImageAdapter, Qcow2ImageAdapter,
+    StartingPointImageAdapter, SystemImageCommandRunner, TartImageAdapter,
+    cloud_vm_create_mapping_request, cloud_vm_delete_mapping_request,
+    cloud_vm_resolve_mapping_request, decode_cloud_image_replicas_metadata,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
@@ -461,6 +469,260 @@ pub trait ProviderCloudImageOperations: CloudImageOperations {
     fn provider(&self) -> &str;
 }
 
+/// Provider-native cloud image operations backed by an `ah-cloud-vm`
+/// orchestrator.
+///
+/// This adapter deliberately exposes only the operations that the live
+/// orchestrator surface can execute safely today. Create-from-VM and direct
+/// resolution use `finalize_as_image` / `image_digest`; unsupported creation
+/// flows, async operation handles, and provider image deletion fail closed so
+/// GC does not drop durable ownership rows before a provider delete is proven.
+pub struct CloudOrchestratorImageOperations {
+    provider: &'static str,
+    native_kind: CloudImageNativeKind,
+    orchestrator: Arc<dyn CloudOrchestrator + Send + Sync>,
+    mapper: ProviderCloudImageOperationMapper,
+}
+
+impl CloudOrchestratorImageOperations {
+    pub fn new(orchestrator: Arc<dyn CloudOrchestrator + Send + Sync>) -> Result<Self> {
+        let provider = orchestrator.cloud_id();
+        let native_kind = cloud_image_native_kind_for_provider(provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "cloud provider '{provider}' has no production cloud image operations adapter"
+            )
+        })?;
+        Ok(Self {
+            provider,
+            native_kind,
+            orchestrator,
+            mapper: ProviderCloudImageOperationMapper,
+        })
+    }
+
+    fn artifact(
+        &self,
+        reference: String,
+        target_name: String,
+        primary_region: String,
+        digest: Option<String>,
+    ) -> CloudImageArtifact {
+        let mut metadata = std::collections::BTreeMap::from([
+            ("name".to_string(), target_name.clone()),
+            ("region".to_string(), primary_region.clone()),
+        ]);
+        if let Some(digest) = digest {
+            metadata.insert("digest".to_string(), digest);
+        }
+        CloudImageArtifact {
+            kind: StartingPointArtifactKind::CloudVmImage,
+            provider_native_ref: ProviderNativeArtifactRef {
+                provider: self.provider.to_string(),
+                reference: reference.clone(),
+                metadata,
+            },
+            native_kind: self.native_kind,
+            primary_region: primary_region.clone(),
+            replicas: vec![CloudImageReplicaStatus {
+                region: primary_region.clone(),
+                state: CloudImageReplicaState::Available,
+                provider_native_id: Some(reference.clone()),
+                message: None,
+            }],
+            provider_native_ids: std::collections::BTreeMap::from([(primary_region, reference)]),
+            cost: Default::default(),
+            size_bytes: None,
+            created_at: None,
+        }
+    }
+
+    fn unsupported_delete_message(&self, reference: &ProviderNativeArtifactRef) -> String {
+        format!(
+            "provider {} cloud image delete is not wired to a live API yet for reference '{}'; refusing to remove DB ownership row",
+            self.provider, reference.reference
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl CloudImageOperations for CloudOrchestratorImageOperations {
+    async fn check_quota(&self, _request: &CloudImageCreateRequest) -> Result<CloudImageQuota> {
+        Ok(CloudImageQuota::default())
+    }
+
+    async fn create_image(&self, intent: &CloudImageIntent) -> Result<CloudImageCreateResult> {
+        let operation = self
+            .mapper
+            .map_create_image(&cloud_vm_create_mapping_request(&intent.request))
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let request = operation.request();
+        if request.replica_regions.is_empty() {
+            match &request.source {
+                ProviderImageSource::VmId(vm_id) => {
+                    let image_id = self
+                        .orchestrator
+                        .finalize_as_image(vm_id, &request.image_name)
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    let digest = self.orchestrator.image_digest(&image_id).ok();
+                    let artifact = self.artifact(
+                        image_id,
+                        request.image_name.clone(),
+                        request.region.clone(),
+                        digest,
+                    );
+                    return Ok(CloudImageCreateResult::Ready(Box::new(artifact)));
+                }
+                ProviderImageSource::NativeReference(native_id) => {
+                    let resolve_request = CloudImageResolveRequest {
+                        provider: intent.request.provider.clone(),
+                        target_name: request.image_name.clone(),
+                        primary_region: request.region.clone(),
+                        reference: Some(ProviderNativeArtifactRef {
+                            provider: intent.request.provider.clone(),
+                            reference: native_id.clone(),
+                            metadata: std::collections::BTreeMap::from([
+                                ("name".to_string(), request.image_name.clone()),
+                                ("region".to_string(), request.region.clone()),
+                            ]),
+                        }),
+                    };
+                    if let Some(artifact) = self.resolve_image(&resolve_request).await? {
+                        return Ok(CloudImageCreateResult::Ready(Box::new(artifact)));
+                    }
+                    bail!(
+                        "provider {} could not resolve existing cloud image reference '{}'",
+                        self.provider,
+                        native_id
+                    );
+                }
+                ProviderImageSource::Url { .. }
+                | ProviderImageSource::VolumeSnapshotId(_)
+                | ProviderImageSource::ContainerDiskPullSpec(_) => {}
+            }
+        }
+        bail!(
+            "provider {} cloud image create operation '{}' is not wired to a live API for source {:?}",
+            self.provider,
+            request.operation,
+            request.source
+        )
+    }
+
+    async fn resolve_image(
+        &self,
+        request: &CloudImageResolveRequest,
+    ) -> Result<Option<CloudImageArtifact>> {
+        let operation = self
+            .mapper
+            .map_resolve_image(&cloud_vm_resolve_mapping_request(request))
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let provider_request = operation.request();
+        let lookup = match &provider_request.lookup {
+            ProviderImageLookup::ByName(name)
+            | ProviderImageLookup::ByNativeId(name)
+            | ProviderImageLookup::ByFamily(name) => name,
+        };
+        match self.orchestrator.image_digest(lookup) {
+            Ok(digest) => {
+                let reference = request
+                    .reference
+                    .as_ref()
+                    .map(|reference| reference.reference.clone())
+                    .unwrap_or_else(|| lookup.clone());
+                Ok(Some(self.artifact(
+                    reference,
+                    request.target_name.clone(),
+                    request.primary_region.clone(),
+                    Some(digest),
+                )))
+            }
+            Err(ah_vm::VmError::NotFound(_)) => Ok(None),
+            Err(err) => Err(anyhow::anyhow!("{err}")),
+        }
+    }
+
+    async fn wait_operation(&self, operation_handle: &str) -> Result<CloudImageOperationStatus> {
+        bail!(
+            "provider {} cloud image async operation wait is not wired for handle '{}'",
+            self.provider,
+            operation_handle
+        )
+    }
+
+    async fn delete_image(
+        &self,
+        reference: &ProviderNativeArtifactRef,
+    ) -> Result<CloudImageDeleteOutcome> {
+        self.mapper
+            .map_delete_image(&cloud_vm_delete_mapping_request(reference))
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        bail!("{}", self.unsupported_delete_message(reference))
+    }
+}
+
+impl ProviderCloudImageOperations for CloudOrchestratorImageOperations {
+    fn provider(&self) -> &str {
+        self.provider
+    }
+}
+
+fn cloud_image_native_kind_for_provider(provider: &str) -> Option<CloudImageNativeKind> {
+    match provider {
+        "aws-ec2" => Some(CloudImageNativeKind::AwsAmi),
+        "gcp-compute" => Some(CloudImageNativeKind::GcpCustomImage),
+        _ => None,
+    }
+}
+
+pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudImageOperations>> {
+    let mut operations: Vec<Arc<dyn ProviderCloudImageOperations>> = Vec::new();
+
+    match AwsEc2Orchestrator::from_default_chain() {
+        Ok(orchestrator) => match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
+            Ok(adapter) => operations.push(Arc::new(adapter)),
+            Err(err) => warn!("AWS cloud image GC adapter unavailable: {err:#}"),
+        },
+        Err(err) => debug!("AWS cloud image GC adapter not configured: {err}"),
+    }
+
+    if let Ok(project) =
+        std::env::var("GOOGLE_CLOUD_PROJECT").or_else(|_| std::env::var("GCP_PROJECT"))
+    {
+        let bearer_token = std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GCP_BEARER_TOKEN").ok())
+            .filter(|token| !token.is_empty());
+        let endpoint_override = std::env::var("GCP_COMPUTE_ENDPOINT")
+            .ok()
+            .filter(|endpoint| !endpoint.is_empty());
+        if bearer_token.is_some() {
+            let zone = std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
+            let mut config = GcpComputeConfig::new(project, zone);
+            config.bearer_token = bearer_token;
+            config.endpoint_override = endpoint_override;
+            match GcpComputeOrchestrator::new(config) {
+                Ok(orchestrator) => {
+                    match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
+                        Ok(adapter) => operations.push(Arc::new(adapter)),
+                        Err(err) => warn!("GCP cloud image GC adapter unavailable: {err:#}"),
+                    }
+                }
+                Err(err) => warn!("GCP cloud image GC adapter unavailable: {err}"),
+            }
+        } else {
+            debug!(
+                "GCP cloud image GC adapter not configured: GOOGLE_OAUTH_ACCESS_TOKEN or GCP_BEARER_TOKEN not set"
+            );
+        }
+    } else {
+        debug!(
+            "GCP cloud image GC adapter not configured: GOOGLE_CLOUD_PROJECT or GCP_PROJECT not set"
+        );
+    }
+
+    operations
+}
+
 /// Production cloud image GC and restart reconciliation backend.
 pub struct CloudImageGcBackend<S> {
     store: S,
@@ -487,6 +749,10 @@ impl<S> CloudImageGcBackend<S> {
     pub fn with_max_reconcile_intents(mut self, max_reconcile_intents: usize) -> Self {
         self.max_reconcile_intents = max_reconcile_intents.max(1);
         self
+    }
+
+    pub fn configured_provider_count(&self) -> usize {
+        self.operations.len()
     }
 
     fn operation_for(&self, provider: &str) -> Option<&dyn ProviderCloudImageOperations> {
@@ -601,6 +867,10 @@ impl<S> ProductionImageGcBackend<S> {
     pub fn new(local: LocalImageGcBackend, cloud: CloudImageGcBackend<S>) -> Self {
         Self { local, cloud }
     }
+
+    pub fn configured_cloud_provider_count(&self) -> usize {
+        self.cloud.configured_provider_count()
+    }
 }
 
 impl ProductionImageGcBackend<SqliteCloudImageIntentStore> {
@@ -609,7 +879,7 @@ impl ProductionImageGcBackend<SqliteCloudImageIntentStore> {
             LocalImageGcBackend::with_default_local_adapters()?,
             CloudImageGcBackend::new(
                 SqliteCloudImageIntentStore::new(db.pool(), tenant),
-                Vec::new(),
+                default_provider_cloud_image_operations(),
             ),
         ))
     }

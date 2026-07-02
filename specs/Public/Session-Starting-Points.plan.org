@@ -3756,8 +3756,8 @@
          local create-intent file before tag/clone mutations. The daemon DB now
          has tenant-scoped `cloud_image_intents` persistence wired to the
          provider-neutral cloud adapter store. Production cloud image creation
-         paths still need to instantiate and use that store when live provider
-         image creation is added.
+         paths still need to instantiate and use that store when broader live
+         provider image creation flows are added.
      - [ ] Reconcile in-flight image builds after daemon/server restart
        - Partial: GC now has a provider-neutral image reconciler hook and the
          cloud adapter retains unfinished-intent reconciliation. Daemon startup
@@ -3766,9 +3766,12 @@
          staging images recorded in create intents before removing stale intent
          files. Daemon startup now routes image reconciliation through the
          production local+cloud backend and can reconcile tenant-scoped cloud
-         image intents when matching `CloudImageOperations` are registered; it
-         fails closed and performs no provider mutation when a cloud provider is
-         not configured.
+         image intents when matching `CloudImageOperations` are registered.
+         The production backend now auto-registers conservative AWS EC2 image
+         operations from the AWS default credential chain and GCP Compute image
+         operations when project plus bearer token are configured, and still
+         fails closed with no provider mutation when a cloud provider is not
+         configured.
      - [X] Delete stale local images according to retention policy
        - GC deletes image-backed records through provider-native local image
          adapters before dropping DB ownership rows, honors protected retention,
@@ -3781,8 +3784,12 @@
          `CloudImageOperations`, deletes provider images before DB ownership
          rows, preserves DB rows on provider delete failure, and explicitly
          deletes provider-neutral replica refs before the primary image when
-         replica metadata is present. Live cloud adapters still need concrete
-         production `CloudImageOperations` implementations/registration.
+         replica metadata is present. The production backend now has a live
+         `CloudOrchestrator`-backed adapter for AWS EC2/GCP create-from-VM and
+         resolve paths using the existing `finalize_as_image`/`image_digest`
+         surface. Provider image delete and broader import/replication flows
+         still fail closed until concrete live delete/import API executors are
+         wired.
      - [X] Never delete images currently referenced by active or resumable sessions
        - GC now checks both starting-point IDs and persisted image artifact
          identities through the production session store. SQLite-backed tests
@@ -3881,6 +3888,36 @@
        mocks: mock cloud image operations
        status: passing
 
+     - test_name: test_default_production_image_gc_backend_registers_configured_gcp_cloud_operations
+       description: Default production image GC registers cloud image operations when supported GCP configuration is present
+       test_type: CLI integration test
+       mocks: configured loopback GCP endpoint with dummy bearer token
+       status: passing
+
+     - test_name: test_default_cloud_operations_do_not_register_gcp_without_credentials
+       description: Default cloud image operation discovery does not register GCP from project plus endpoint when bearer credentials are absent
+       test_type: CLI integration test
+       mocks: configured loopback GCP endpoint without bearer token
+       status: passing
+
+     - test_name: test_production_image_gc_backend_accepts_injected_live_cloud_operations
+       description: Production image GC retains injected live cloud image operations instead of leaving the cloud provider registration vector empty
+       test_type: CLI integration test
+       mocks: fake CloudOrchestrator
+       status: passing
+
+     - test_name: test_cloud_orchestrator_image_operations_create_and_resolve_from_vm
+       description: CloudOrchestrator-backed cloud image operations create from a VM through finalize_as_image and resolve through image_digest
+       test_type: CLI integration test
+       mocks: fake CloudOrchestrator
+       status: passing
+
+     - test_name: test_live_cloud_operations_unsupported_delete_preserves_db_row
+       description: Production cloud image GC fails closed and preserves the DB ownership row when a live provider adapter has no safe delete API wired
+       test_type: CLI integration test
+       mocks: fake CloudOrchestrator
+       status: passing
+
      - test_name: cloud_image_replica_metadata_round_trips
        description: Provider-neutral cloud image replica metadata encodes and decodes through artifact metadata for GC consumers
        test_type: unit test
@@ -3900,10 +3937,10 @@
      - crates/ah-vm-lifecycle/src/
 
 *** Outstanding Tasks
-     - Implement live provider `CloudImageOperations` executors for the mapped
-       cloud image APIs in `ah-cloud-vm` and register them with
-       `ProductionImageGcBackend`; until then real cloud providers without a
-       configured operations backend fail closed.
+     - Implement live provider delete/import/replication executors for the
+       mapped cloud image APIs in `ah-cloud-vm`/`ah-cli`; AWS EC2 and GCP
+       Compute now have conservative production registration and live
+       create-from-VM/resolve coverage, but delete still fails closed.
      - Wire future production cloud image create/import paths to
        `SqliteCloudImageIntentStore` before any live provider mutation.
      - Extend live provider delete implementations where one primary delete

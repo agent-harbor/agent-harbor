@@ -23,19 +23,23 @@
 //! 9. `test_gc_removes_corrupted_starting_points` — removes entries with corrupt metadata
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_cli::gc::{
-    CloudImageGcBackend, DefaultInUseChecker, DefaultSnapshotVerifier, GcConfig,
-    GcStartingPointsArgs, ImageGcBackend, ImageGcDeleteOutcome, ImageGcReconcileOutcome,
-    InUseChecker, LocalImageGcBackend, ProviderCloudImageOperations, SessionStoreInUseChecker,
-    SnapshotVerifier, SqliteCloudImageIntentStore, run_gc, run_gc_with_image_backend,
+    CloudImageGcBackend, CloudOrchestratorImageOperations, DefaultInUseChecker,
+    DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, ImageGcBackend, ImageGcDeleteOutcome,
+    ImageGcReconcileOutcome, InUseChecker, LocalImageGcBackend, ProductionImageGcBackend,
+    ProviderCloudImageOperations, SessionStoreInUseChecker, SnapshotVerifier,
+    SqliteCloudImageIntentStore, default_provider_cloud_image_operations, run_gc,
+    run_gc_with_image_backend,
 };
 use ah_cli::starting_points::{
     ImageArtifactSizeSummary, format_status_json_with_image_sizes,
     format_status_text_with_image_sizes,
 };
+use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
     StartingPointArtifactInit, StartingPointArtifactKind, StartingPointCloudStorageCost,
@@ -55,6 +59,10 @@ use ah_starting_point::{
     ImageCreateRequest, ImageDeleteOutcome as LocalImageDeleteOutcome, ImageFinalizeRequest,
     LocalImageArtifact, PendingLocalImage, StartingPointImageAdapter,
     encode_cloud_image_replicas_metadata,
+};
+use ah_vm::{
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -210,6 +218,34 @@ fn write_m65_log(name: &str, body: impl AsRef<str>) -> std::path::PathBuf {
     let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
     std::fs::write(&path, body.as_ref()).expect("write M65 test log");
     path
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
 }
 
 /// Snapshot verifier that reports specific starting-point IDs as having
@@ -554,6 +590,141 @@ impl CloudImageOperations for MockCloudImageOperations {
 impl ProviderCloudImageOperations for MockCloudImageOperations {
     fn provider(&self) -> &str {
         &self.provider
+    }
+}
+
+#[derive(Default)]
+struct FakeCloudOrchestrator {
+    created_images: Mutex<HashMap<String, String>>,
+    digests: Mutex<HashMap<String, String>>,
+}
+
+impl FakeCloudOrchestrator {
+    fn seed_digest(&self, image: &str, digest: &str) {
+        self.digests
+            .lock()
+            .expect("digests mutex poisoned")
+            .insert(image.to_string(), digest.to_string());
+    }
+}
+
+impl VmOrchestrator for FakeCloudOrchestrator {
+    fn id(&self) -> &'static str {
+        "aws-ec2"
+    }
+
+    fn name(&self) -> &'static str {
+        "fake aws ec2"
+    }
+
+    fn supported_platforms(&self) -> &'static [&'static str] {
+        &["linux"]
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn list_images(&self) -> Result<Vec<String>, VmError> {
+        Ok(Vec::new())
+    }
+
+    fn create_vm(&self, _opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn start_vm(&self, _vm: &VmId) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn stop_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn delete_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        Ok(VmInfo {
+            id: vm.clone(),
+            name: vm.clone(),
+            state: VmState::Stopped,
+            arch: None,
+            os: Some("linux".to_string()),
+            ssh_endpoint: None,
+        })
+    }
+
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+        Ok(Vec::new())
+    }
+
+    fn exec(&self, _vm: &VmId, _cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn copy_to_vm(&self, _vm: &VmId, _host_path: &Path, _guest_path: &str) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn copy_from_vm(
+        &self,
+        _vm: &VmId,
+        _guest_path: &str,
+        _host_path: &Path,
+    ) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn collect_diagnostics(
+        &self,
+        _vm: &VmId,
+        _dest_dir: &Path,
+    ) -> Result<Option<PathBuf>, VmError> {
+        Ok(None)
+    }
+
+    fn finalize_as_image(&self, vm: &VmId, image_name: &str) -> Result<String, VmError> {
+        let image_id = format!("ami-{image_name}");
+        self.created_images
+            .lock()
+            .expect("created images mutex poisoned")
+            .insert(vm.clone(), image_id.clone());
+        self.seed_digest(&image_id, &format!("digest-{image_id}"));
+        Ok(image_id)
+    }
+
+    fn image_digest(&self, image: &str) -> Result<String, VmError> {
+        self.digests
+            .lock()
+            .expect("digests mutex poisoned")
+            .get(image)
+            .cloned()
+            .ok_or_else(|| VmError::NotFound(image.to_string()))
+    }
+}
+
+impl CloudOrchestrator for FakeCloudOrchestrator {
+    fn cloud_id(&self) -> &'static str {
+        "aws-ec2"
+    }
+
+    fn create_vm_with_bootstrap(
+        &self,
+        _opts: &VmCreateOptions,
+        _bootstrap: &ah_cloud_bootstrap::BootstrapPayload,
+        _tags: &BTreeMap<String, String>,
+    ) -> Result<VmId, VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn list_tagged(&self, _filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        Ok(Vec::new())
     }
 }
 
@@ -1765,6 +1936,221 @@ async fn test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails() {
     assert!(
         cloud_ops.has_ref("ami-delete-fails"),
         "provider image should remain after simulated delete failure; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_default_production_image_gc_backend_registers_configured_gcp_cloud_operations() {
+    let _project = EnvVarGuard::set("GCP_PROJECT", "m65-gc-registration-project");
+    let _token = EnvVarGuard::set("GCP_BEARER_TOKEN", "m65-gc-registration-token");
+    let _endpoint = EnvVarGuard::set("GCP_COMPUTE_ENDPOINT", "http://127.0.0.1:1/compute/v1");
+    let configured_cloud_provider_count = {
+        let runtime = tokio::runtime::Runtime::new().expect("create tokio runtime");
+        let db = runtime.block_on(Database::open_in_memory()).unwrap();
+        let tenant = TenantContext::default();
+        let backend = ProductionImageGcBackend::with_default_backends(&db, &tenant)
+            .expect("default production image GC backend should construct");
+        backend.configured_cloud_provider_count()
+    };
+    let log_path = write_m65_log(
+        "test_default_production_image_gc_backend_registers_configured_gcp_cloud_operations",
+        format!("configured_cloud_provider_count={configured_cloud_provider_count}\n"),
+    );
+
+    assert!(
+        configured_cloud_provider_count >= 1,
+        "configured GCP environment should register a default cloud image operations backend; log={}",
+        log_path.display()
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_default_cloud_operations_do_not_register_gcp_without_credentials() {
+    let _project = EnvVarGuard::set("GCP_PROJECT", "m65-gc-registration-project");
+    let _endpoint = EnvVarGuard::set("GCP_COMPUTE_ENDPOINT", "http://127.0.0.1:1/compute/v1");
+    let _google_token = EnvVarGuard::remove("GOOGLE_OAUTH_ACCESS_TOKEN");
+    let _gcp_token = EnvVarGuard::remove("GCP_BEARER_TOKEN");
+
+    let operations = default_provider_cloud_image_operations();
+    let providers: Vec<String> =
+        operations.iter().map(|operation| operation.provider().to_string()).collect();
+    let log_path = write_m65_log(
+        "test_default_cloud_operations_do_not_register_gcp_without_credentials",
+        format!("providers={providers:#?}\n"),
+    );
+
+    assert!(
+        !providers.iter().any(|provider| provider == "gcp-compute"),
+        "GCP cloud operations must not register from endpoint-only config; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_production_image_gc_backend_accepts_injected_live_cloud_operations() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
+    let cloud_ops = Arc::new(
+        CloudOrchestratorImageOperations::new(fake_orchestrator)
+            .expect("fake cloud orchestrator should produce live image operations"),
+    );
+    let backend = ProductionImageGcBackend::new(
+        LocalImageGcBackend::new(Vec::new()),
+        CloudImageGcBackend::new(
+            SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+            vec![cloud_ops],
+        ),
+    );
+    let log_path = write_m65_log(
+        "test_production_image_gc_backend_accepts_injected_live_cloud_operations",
+        format!(
+            "configured_cloud_provider_count={}\n",
+            backend.configured_cloud_provider_count()
+        ),
+    );
+
+    assert_eq!(
+        backend.configured_cloud_provider_count(),
+        1,
+        "production backend should retain injected cloud image operations; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_cloud_orchestrator_image_operations_create_and_resolve_from_vm() {
+    let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
+    let operations = CloudOrchestratorImageOperations::new(fake_orchestrator.clone())
+        .expect("fake cloud orchestrator should produce live image operations");
+    let intent = CloudImageIntent::new(
+        CloudImageCreateRequest {
+            logical_artifact_id: "sp-live-cloud-create".to_string(),
+            provider: "aws-ec2".to_string(),
+            source: CloudImageSource::Vm {
+                vm_id: "i-live-source".to_string(),
+            },
+            target_name: "ah-live-cloud-image".to_string(),
+            primary_region: "us-east-1".to_string(),
+            replica_regions: Vec::new(),
+            architecture: "x86_64".to_string(),
+            idempotency_token: "idem-live-cloud-image".to_string(),
+            tags: BTreeMap::from([("ah-owner".to_string(), "test".to_string())]),
+            retention_class: StartingPointRetentionClass::Cache,
+        },
+        chrono::Utc::now(),
+    );
+
+    let created = operations
+        .create_image(&intent)
+        .await
+        .expect("create-from-VM should use finalize_as_image");
+    let artifact = match created {
+        CloudImageCreateResult::Ready(artifact) => *artifact,
+        CloudImageCreateResult::Operation { handle } => {
+            panic!("create-from-VM should be ready, got operation handle {handle}")
+        }
+    };
+    let resolved = operations
+        .resolve_image(&CloudImageResolveRequest {
+            provider: "aws-ec2".to_string(),
+            target_name: "ah-live-cloud-image".to_string(),
+            primary_region: "us-east-1".to_string(),
+            reference: Some(artifact.provider_native_ref.clone()),
+        })
+        .await
+        .expect("resolve should use image_digest")
+        .expect("created image should resolve");
+    let log_path = write_m65_log(
+        "test_cloud_orchestrator_image_operations_create_and_resolve_from_vm",
+        format!("artifact={artifact:#?}\nresolved={resolved:#?}\n"),
+    );
+
+    assert_eq!(
+        artifact.provider_native_ref.provider,
+        "aws-ec2",
+        "artifact should retain provider id; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        resolved.provider_native_ref.reference,
+        artifact.provider_native_ref.reference,
+        "resolve should return the same provider-native reference; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_live_cloud_operations_unsupported_delete_preserves_db_row() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/cloud-live-delete-fail-closed.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-cloud-live-delete-fail-closed",
+            repo_url: repo,
+            commit: "commit-cloud-live-delete-fail-closed",
+            provider: "aws-ec2",
+            reference: "ami-live-delete-fail-closed",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-cloud-live-delete-fail-closed", 90).await;
+
+    let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
+    fake_orchestrator.seed_digest("ami-live-delete-fail-closed", "digest-live-delete");
+    let cloud_ops = Arc::new(
+        CloudOrchestratorImageOperations::new(fake_orchestrator)
+            .expect("fake cloud orchestrator should produce live image operations"),
+    );
+    let backend = ProductionImageGcBackend::new(
+        LocalImageGcBackend::new(Vec::new()),
+        CloudImageGcBackend::new(
+            SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+            vec![cloud_ops],
+        ),
+    );
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let err = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .expect_err("unsupported provider delete must fail closed");
+    let record_after = store.get("sp-cloud-live-delete-fail-closed").await.unwrap();
+    let log_path = write_m65_log(
+        "test_live_cloud_operations_unsupported_delete_preserves_db_row",
+        format!("error={err:#}\nrecord_after={record_after:#?}\n"),
+    );
+
+    assert!(
+        format!("{err:#}").contains("cloud image delete is not wired to a live API yet"),
+        "error should identify unsupported live delete; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_some(),
+        "DB ownership row must remain when live delete is unsupported; log={}",
         log_path.display()
     );
 }
