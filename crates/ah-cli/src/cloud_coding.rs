@@ -1069,10 +1069,10 @@ impl ElectronRpcClient {
         display_session.apply_env(&mut cmd);
 
         // On headless / GPU-less hosts, pass software-rendering and
-        // headless-safe Chromium flags (e.g. --disable-gpu, --no-zygote) so
-        // Electron's startup does not hang before `app.whenReady()`. This is a
-        // no-op on hardware-accelerated desktops. See
-        // `DisplaySession::chromium_flags`.
+        // headless-safe Chromium flags (SwiftShader software GL + --no-zygote) so
+        // Electron's startup does not hang before `app.whenReady()` while still
+        // providing a working WebGL context. This is a no-op on hardware-accelerated
+        // desktops. See `DisplaySession::chromium_flags`.
         for flag in display_session.chromium_flags() {
             cmd.arg(flag);
         }

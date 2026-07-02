@@ -61,6 +61,9 @@ export const geminiSelectors = {
   responseContainer: selector('model-response')
     .withFallback('.model-response')
     .withFallback('.markdown-main-panel')
+    // Legacy/alternate UI incarnation (kept as a fallback so the adapter tolerates
+    // UI variance across Gemini versions).
+    .withFallback('[data-message-role="model"]')
     .withDescription('Model response container'),
 
   /**
@@ -171,7 +174,11 @@ export const geminiModeSelectors = {
    * Mode picker button (shows current model, e.g. "Pro"). Opens a menu listing
    * the models (3.x Flash-Lite / Flash / Pro) plus a "Thinking level" submenu.
    */
-  modeButton: '[data-test-id="bard-mode-menu-button"]',
+  // Comma-joined so a single querySelector matches the current UI or a legacy/alternate
+  // incarnation (the trailing `[data-testid="mode-selector"]` covers the older
+  // quality-mode picker still used by getQualityMode/setQualityMode).
+  modeButton:
+    '[data-test-id="bard-mode-menu-button"], button.gds-mode-switch-button, [data-testid="mode-selector"]',
 
   /**
    * Fallback mode picker button (class-based).

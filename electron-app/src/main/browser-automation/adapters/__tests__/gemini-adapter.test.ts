@@ -907,7 +907,9 @@ test.describe('GeminiAdapter - Selectors', () => {
     const adapter = new GeminiAdapter();
     const selector = adapter.inputSelector();
 
-    expect(selector.primary).toBe('div[role="textbox"][aria-label="Enter a prompt here"]');
+    // Current Gemini UI: the composer is a Quill contenteditable; the older
+    // role=textbox input remains a fallback (see selectors.ts).
+    expect(selector.primary).toBe('div.ql-editor[contenteditable="true"]');
     expect(selector.fallbacks).toContain('[contenteditable="true"]');
   });
 
@@ -924,14 +926,18 @@ test.describe('GeminiAdapter - Selectors', () => {
     const selector = adapter.stopSelector();
 
     expect(selector).not.toBeNull();
-    expect(selector!.primary).toBe('button[aria-label="Stop"]');
+    // Current Gemini UI labels the stop control "Stop response"; "Stop" remains a fallback.
+    expect(selector!.primary).toBe('button[aria-label="Stop response"]');
   });
 
   test('responseContainerSelector returns valid selector', () => {
     const adapter = new GeminiAdapter();
     const selector = adapter.responseContainerSelector();
 
-    expect(selector.primary).toBe('[data-message-role="model"]');
+    // Current Gemini UI renders each model turn as a <model-response> element; the
+    // legacy [data-message-role="model"] remains a fallback.
+    expect(selector.primary).toBe('model-response');
+    expect(selector.fallbacks).toContain('[data-message-role="model"]');
   });
 
   test('sidebarSelector returns valid selector', () => {
@@ -968,11 +974,11 @@ test.describe('GeminiAdapter - verifyLogin with mock Frame', () => {
     expect(status.status).toBe('authenticated');
   });
 
-  test('returns authenticated when Google Account button is present', async () => {
+  test('returns authenticated when Google Account control is present', async () => {
     const mockElement = createMockElement('account-btn', 'TestUser');
-    const mockFrame = createMockFrame(
-      new Map([['button[aria-label*="Google Account"]', mockElement]]),
-    );
+    // The current Gemini UI carries the "Google Account" aria-label on a link, not a
+    // <button>, so verifyLogin matches the tag-agnostic [aria-label*="Google Account"].
+    const mockFrame = createMockFrame(new Map([['[aria-label*="Google Account"]', mockElement]]));
 
     const adapter = new GeminiAdapter();
     const status = await adapter.verifyLogin(mockFrame);

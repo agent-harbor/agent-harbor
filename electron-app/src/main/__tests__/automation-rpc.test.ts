@@ -593,6 +593,11 @@ test.describe('modern browser automation path', () => {
         $: async () => null,
         waitForNavigation: async () => undefined,
         mainFrame: () => ({ url: () => 'https://claude.ai/chat' }),
+        // The submit path presents the page as an ordinary browser (stealth init
+        // script) and reloads once so it is in place before page scripts run.
+        addInitScript: async () => undefined,
+        reload: async () => undefined,
+        evaluate: async () => undefined,
       });
 
       const realSetTimeout = globalThis.setTimeout;

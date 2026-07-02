@@ -853,16 +853,28 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       // Scope every query to the last <model-response>; if none exists yet the
       // answer hasn't started, so return '' and let the caller keep polling.
       const responses = document.querySelectorAll('model-response, .model-response');
-      if (responses.length === 0) return '';
-      const last = responses[responses.length - 1];
+      if (responses.length > 0) {
+        const last = responses[responses.length - 1];
+        const inner =
+          last.querySelector('.markdown-main-panel') ||
+          last.querySelector('[class*="markdown"]') ||
+          last.querySelector('message-content') ||
+          last;
+        const text = inner.textContent?.replace(/\s+\n/g, '\n').trim();
+        if (text) return text;
+      }
 
-      const inner =
-        last.querySelector('.markdown-main-panel') ||
-        last.querySelector('[class*="markdown"]') ||
-        last.querySelector('message-content') ||
-        last;
-      const text = inner.textContent?.replace(/\s+\n/g, '\n').trim();
-      return text ?? '';
+      // Fallback for a legacy/alternate UI incarnation that marks the model turn with
+      // `[data-message-role="model"]` rather than a `<model-response>` element. Scoped
+      // to that attribute (never a broad markdown/paragraph sweep) so it still cannot
+      // pick up the composer footer disclaimer or the echoed user prompt.
+      const roleTurns = document.querySelectorAll('[data-message-role="model"]');
+      if (roleTurns.length > 0) {
+        const last = roleTurns[roleTurns.length - 1];
+        const text = last.textContent?.replace(/\s+\n/g, '\n').trim();
+        if (text) return text;
+      }
+      return '';
     });
   }
 
