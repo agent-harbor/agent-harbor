@@ -684,6 +684,29 @@ fn build_driver_task_prompt(milestones_path: &Path, selected_milestones: Option<
     )
 }
 
+/// Resolve a sensible default model for an implementation agent when the
+/// operator did not pass `--model`.
+///
+/// The loop driver defaults `--model` to `opencode/grok-code`; forwarding that
+/// to a non-opencode agent is a defect (codex rejects it with an HTTP 400
+/// "model is not supported when using Codex with a ChatGPT account", which makes
+/// every session fail instantly while the loop spins on empty iterations). We
+/// return the agent's own default so the opencode default never leaks:
+///
+/// - `codex` -> `gpt-5.4` (the top codex model in `ah-core`'s agent catalog;
+///   a valid ChatGPT-account codex model)
+/// - `claude` / `claude-code` -> `sonnet`
+/// - `opencode` (or anything unknown) -> `None`, i.e. keep the driver default
+///   (`opencode/grok-code`), which is correct for opencode and the safest
+///   fallback when we cannot map the agent.
+fn default_model_for_agent(agent: &str) -> Option<&'static str> {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "codex" => Some("gpt-5.4"),
+        "claude" | "claude-code" | "claudecode" => Some("sonnet"),
+        _ => None,
+    }
+}
+
 /// Normalize a REST base URL for the loop driver's `--api-url`.
 ///
 /// The loop driver appends endpoint paths (e.g. `/tasks`) directly to this
@@ -754,9 +777,19 @@ fn build_loop_driver_args(
     args.push("--agent".to_string());
     args.push(agent.to_string());
 
-    if let Some(m) = model {
+    // Model selection. The loop driver's built-in `--model` default is
+    // `opencode/grok-code`, which is only valid for the opencode agent — passing
+    // it to codex/claude makes the agent fail immediately (codex rejects it with
+    // a 400: "model is not supported when using Codex with a ChatGPT account").
+    // So when the operator did not specify `--model`, resolve an agent-
+    // appropriate default and pass it explicitly; only fall back to the driver's
+    // default for opencode (or unknown agents, where we cannot do better).
+    let effective_model = model
+        .map(str::to_string)
+        .or_else(|| default_model_for_agent(agent).map(str::to_string));
+    if let Some(m) = effective_model {
         args.push("--model".to_string());
-        args.push(m.to_string());
+        args.push(m);
     }
 
     // The loop driver treats `--api-url` as a full REST *base* URL that already
@@ -1044,6 +1077,9 @@ mod tests {
                 &build_driver_task_prompt(milestones_path, None),
                 "--agent",
                 "claude",
+                // No operator --model, so ah implement supplies claude's default.
+                "--model",
+                "sonnet",
                 "--api-url",
                 "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
@@ -1121,6 +1157,10 @@ mod tests {
                 &build_driver_task_prompt(milestones_path, Some("M2-M7")),
                 "--agent",
                 "codex",
+                // No operator --model, so ah implement supplies codex's default
+                // (never the driver's opencode/grok-code default).
+                "--model",
+                "gpt-5.4",
                 "--api-url",
                 "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
@@ -1163,6 +1203,8 @@ mod tests {
                 &build_driver_task_prompt(milestones_path, Some("M2-M7")),
                 "--agent",
                 "codex",
+                "--model",
+                "gpt-5.4",
                 "--api-url",
                 "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
@@ -1719,6 +1761,42 @@ mod tests {
             args[pos.unwrap() + 1],
             "http://127.0.0.1:5555/api/v1",
             "--api-url value should be the /api/v1-normalized base"
+        );
+    }
+
+    #[test]
+    fn test_default_model_for_agent() {
+        // codex/claude get an agent-appropriate default so the driver's
+        // opencode/grok-code default never reaches them (which 400s codex).
+        assert_eq!(default_model_for_agent("codex"), Some("gpt-5.4"));
+        assert_eq!(default_model_for_agent("Codex"), Some("gpt-5.4"));
+        assert_eq!(default_model_for_agent("claude"), Some("sonnet"));
+        assert_eq!(default_model_for_agent("claude-code"), Some("sonnet"));
+        // opencode and unknown agents fall back to the driver default (None).
+        assert_eq!(default_model_for_agent("opencode"), None);
+        assert_eq!(default_model_for_agent("something-else"), None);
+    }
+
+    #[test]
+    fn test_codex_without_model_gets_codex_default_not_opencode() {
+        // Regression: `ah implement --agent codex` (no --model) must NOT let the
+        // loop driver's opencode/grok-code default reach codex.
+        let args = build_loop_driver_args(
+            Path::new("/opt/loop-driver"),
+            Path::new("/repo/plan.milestones.org"),
+            Some("M2-M7"),
+            "codex",
+            None,
+            "http://127.0.0.1:8891",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            true,
+            Some(3),
+        );
+        let pos = args.iter().position(|a| a == "--model").expect("must emit --model");
+        assert_eq!(args[pos + 1], "gpt-5.4");
+        assert!(
+            !args.iter().any(|a| a == "opencode/grok-code"),
+            "the opencode default must never be forwarded to codex"
         );
     }
 
