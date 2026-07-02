@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Proceed to M15
-  :last_updated: 2026-06-30
+  :next_steps: Proceed to M18
+  :last_updated: 2026-07-02
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M15
+  :current_milestone: M18
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -747,7 +747,7 @@
 
 ** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5 M6 M8
    :END:
 
@@ -758,46 +758,46 @@
    with the five existing =just test-mitm-*= agents.
 
 *** Deliverables
-    - [ ] Add =AgentSoftware::Grok= branch to =request_capture_default_routes()= in =crates/ah-cli/src/agent_launchers.rs= with xAI/cli-chat-proxy production hosts (and separate forward-only routes for =auth.x.ai= OAuth traffic)
-    - [ ] Select per-agent CA/shim policy in =request_capture_ca_injection()= and =request_capture_node_connect_shim()= for Grok (Rust binary — validate native connect redirection + =SSL_CERT_FILE=/=CURL_CA_BUNDLE= vs Node shim)
-    - [ ] Extend =is_known_llm_inference_endpoint()= and MITM usage parsers in =crates/llm-api-proxy/src/mitm.rs= for xAI/Grok inference paths (chat-completions, responses, or cli-chat-proxy RPC shapes observed in M1)
-    - [ ] Emit semantic LLM proxy notifications (=ExpectedEvent= with =tool_use_id=) consumable by =EventFusionBuffer= in =crates/ah-recorder/src/event_fusion.rs=
-    - [ ] Add Grok case to =TRANSPARENT_AHR_CASES= in =crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs= with provider-shaped local TLS upstream (no live xAI calls)
-    - [ ] Add Grok agent shape to =crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs=
-    - [ ] Add transparent-capture snapshot-indicator variant for Grok in =crates/ah-tui/tests/snapshot_indicator_integration.rs= (or sibling matrix) requiring =monitoring.event_fusion == "full"= and token-bearing =LlmRequest=
-    - [ ] Add =just test-mitm-grok [mode]= to =Justfile= and =scripts/test_mitm_agent.py= =AGENT_SPECS["grok"]= entry
-    - [ ] Document transport findings in [[file:3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]]
-    - [ ] Verify =ah agent record -- ah grok ...= and =ah agent record -- ah agent start --agent grok ...= produce AHR with correlated =LlmRequest=, =RecSnapshot=, and session-file events where tool IDs align
-    - [ ] Verify =ah grok --no-monitoring= records explicit degraded profile (=event_fusion: session-files-only=, =llm_request_capture: false=) per [[file:AHR-Event-Fusion.md][AHR Event Fusion]] §Monitoring Modes
-    - [ ] Update =request_capture_default_routes_cover_supported_agent_hosts= unit test for Grok routes
+    - [X] Add =AgentSoftware::Grok= branch to =request_capture_default_routes()= in =crates/ah-cli/src/agent_launchers.rs= with xAI/cli-chat-proxy production hosts (and separate forward-only routes for =auth.x.ai= OAuth traffic)
+    - [X] Select per-agent CA/shim policy in =request_capture_ca_injection()= and =request_capture_node_connect_shim()= for Grok (Rust binary — validate native connect redirection + =SSL_CERT_FILE=/=CURL_CA_BUNDLE= vs Node shim)
+    - [X] Extend =is_known_llm_inference_endpoint()= and MITM usage parsers in =crates/llm-api-proxy/src/mitm.rs= for xAI/Grok inference paths (chat-completions, responses, or cli-chat-proxy RPC shapes observed in M1)
+    - [X] Emit semantic LLM proxy notifications (=ExpectedEvent= with =tool_use_id=) consumable by =EventFusionBuffer= in =crates/ah-recorder/src/event_fusion.rs=
+    - [X] Add Grok case to =TRANSPARENT_AHR_CASES= in =crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs= with provider-shaped local TLS upstream (no live xAI calls)
+    - [X] Add Grok agent shape to =crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs=
+    - [X] Add transparent-capture snapshot-indicator variant for Grok in =crates/ah-tui/tests/snapshot_indicator_integration.rs= (or sibling matrix) requiring =monitoring.event_fusion == "full"= and token-bearing =LlmRequest=
+    - [X] Add =just test-mitm-grok [mode]= to =Justfile= and =scripts/test_mitm_agent.py= =AGENT_SPECS["grok"]= entry
+    - [X] Document transport findings in [[file:3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]]
+    - [X] Verify =ah agent record -- ah grok ...= and =ah agent record -- ah agent start --agent grok ...= produce AHR with correlated =LlmRequest=, =RecSnapshot=, and session-file events where tool IDs align
+    - [X] Verify =ah grok --no-monitoring= records explicit degraded profile (=event_fusion: session-files-only=, =llm_request_capture: false=) per [[file:AHR-Event-Fusion.md][AHR Event Fusion]] §Monitoring Modes
+    - [X] Update =request_capture_default_routes_cover_supported_agent_hosts= unit test for Grok routes
 
 *** Verification
     - test_name: transparent_request_capture_ahr_matrix_records_llm_requests
       description: Transparent-capture AHR matrix includes grok shape and persists LlmRequest with token usage
-      status: pending
+      status: passed 2026-07-02 — =just test-rust-single transparent_request_capture_ahr_matrix_records_llm_requests= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
       file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
 
     - test_name: e2e_secret_shield_matrix_agent_sees_real_value
       description: Secret-shield MITM matrix includes grok shape; agent receives rehydrated secrets
-      status: pending
+      status: passed 2026-07-02 — =just test-rust-single e2e_secret_shield_matrix_agent_sees_real_value= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
       file: crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs
 
     - test_name: request_capture_default_routes_cover_supported_agent_hosts
       description: request_capture_default_routes returns xAI/cli-chat-proxy hosts for AgentSoftware::Grok
-      status: pending
+      status: passed 2026-07-02 — =just test-rust-single request_capture_default_routes_cover_supported_agent_hosts= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
       file: crates/ah-cli/src/agent_launchers.rs
 
     - test_name: test_grok_monitoring_capability_full
       description: ah agent record + ah grok records monitoring.event_fusion full when monitoring enabled
-      status: pending
+      status: passed 2026-07-02 — =just test-rust-single test_grok_monitoring_capability_full= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
 
     - test_name: test_grok_monitoring_capability_degraded
       description: ah grok --no-monitoring records event_fusion session-files-only without claiming LlmRequest capture
-      status: pending
+      status: passed 2026-07-02 — =just test-rust-single test_grok_monitoring_capability_degraded= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
 
     - test_name: verify_just_test_mitm_grok_documented
       description: just test-mitm-grok target exists and Monitoring Transport doc lists Grok findings
-      status: pending
+      status: passed 2026-07-02 — =just test-rust-single verify_just_test_mitm_grok_documented= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
 
 ** M18: Full Credentials Management Parity
    :PROPERTIES:

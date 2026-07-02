@@ -5,7 +5,7 @@
 //
 // Uses portable-pty for cross-platform PTY support and vt100 for terminal state tracking
 
-use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput};
+use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 use crate::format::{RecData, RecResize, RecSnapshot, Record};
 use crate::writer::{AhrWriter, now_ns};
 use anyhow::{Context, Result};
@@ -1023,6 +1023,26 @@ impl RecordingSession {
         tool_use_id: Option<&str>,
         observed_event_idx: u32,
     ) -> Result<()> {
+        self.process_snapshot_event_with_event_indices(
+            snapshot_id,
+            label,
+            ts_ns,
+            tool_use_id,
+            None,
+            observed_event_idx,
+        )
+    }
+
+    /// Process a snapshot event with explicit expected/observed event indices.
+    pub fn process_snapshot_event_with_event_indices(
+        &mut self,
+        snapshot_id: u64,
+        label: Option<&str>,
+        ts_ns: u64,
+        tool_use_id: Option<&str>,
+        expected_event_idx: Option<u32>,
+        observed_event_idx: u32,
+    ) -> Result<()> {
         // Get current byte offset from the session
         let current_offset = self.current_byte_offset();
 
@@ -1037,12 +1057,25 @@ impl RecordingSession {
             rts.borrow_mut().record_snapshot(snapshot);
         }
 
+        if let (Some(id), Some(buf)) = (tool_use_id, self.fusion_buffer.as_mut()) {
+            let output =
+                buf.register_snapshot(id, snapshot_id, current_offset, SnapshotTriggerSource::Shim);
+            self.write_fusion_output(output)?;
+            debug!(
+                snapshot_id = snapshot_id,
+                tool_use_id = %id,
+                observed_event_idx = observed_event_idx,
+                "Recorded snapshot through event fusion buffer"
+            );
+            return Ok(());
+        }
+
         // Write snapshot record to AHR file with event correlation
         let snapshot_record = RecSnapshot::new(
             ts_ns,
             snapshot_id,
             current_offset,
-            None, // expected_event_idx: filled by FilteredSnapshotPolicy if available
+            expected_event_idx,
             observed_event_idx,
             label.unwrap_or_default().to_string(),
         );
@@ -1221,6 +1254,72 @@ mod tests {
             }
             other => panic!("First event should be a resize record, got {:?}", other),
         }
+
+        Ok(())
+    }
+
+    /// Verifies tool-tagged IPC snapshots are persisted with their expected event index.
+    #[tokio::test]
+    async fn test_tool_snapshot_uses_fusion_expected_event_index() -> Result<()> {
+        use crate::format::EVENT_TAG_TOOL_EXECUTION;
+        use crate::reader::AhrReader;
+        use crate::writer::WriterConfig;
+        use tempfile::NamedTempFile;
+
+        #[derive(Debug)]
+        struct MockChildKiller;
+        impl portable_pty::ChildKiller for MockChildKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(MockChildKiller)
+            }
+        }
+
+        let temp = NamedTempFile::new()?;
+        let path = temp.path().to_path_buf();
+        let writer = AhrWriter::create(&path, WriterConfig::default())?;
+        let recorder_handle = thread::spawn(|| Ok(()));
+        let (_tx, rx) = mpsc::unbounded_channel::<PtyEvent>();
+        let child_killer =
+            Box::new(MockChildKiller) as Box<dyn portable_pty::ChildKiller + Send + Sync>;
+
+        let mut session =
+            RecordingSession::new(None, recorder_handle, child_killer, rx, Some(writer), None);
+        session.enable_fusion_buffer(FusionConfig::default());
+        session.register_expected_event("grok-write-strings", "write", 7);
+        session.feed_session_event(
+            Some("grok-write-strings"),
+            EVENT_TAG_TOOL_EXECUTION,
+            br#"{"type":"tool_result","tool_call_id":"grok-write-strings"}"#.to_vec(),
+            true,
+        )?;
+        session.process_snapshot_event_with_correlation(
+            42,
+            Some("shim-tool-result-write:grok-write-strings"),
+            now_ns(),
+            Some("grok-write-strings"),
+            0,
+        )?;
+        session.finalize().await?;
+
+        let mut reader = AhrReader::new(&path)?;
+        let events = reader.read_all_events()?;
+        let snapshot = events
+            .iter()
+            .find_map(|event| match event {
+                crate::AhrEvent::Snapshot(snapshot) if snapshot.snapshot_id == Some(42) => {
+                    Some(snapshot)
+                }
+                _ => None,
+            })
+            .expect("tool snapshot should be persisted");
+
+        assert_eq!(snapshot.expected_event_index, Some(7));
+        assert_eq!(snapshot.observed_event_index, Some(0));
+        assert_eq!(snapshot.label.as_deref(), Some("write"));
 
         Ok(())
     }

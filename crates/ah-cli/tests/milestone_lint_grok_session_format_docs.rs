@@ -103,3 +103,52 @@ fn verify_grok_session_format_documented() {
     assert_contains(&fusion, "Grok Build", "AHR-Event-Fusion.md agent table");
     assert_contains(&fusion, "toolCallId", "AHR-Event-Fusion.md Grok row");
 }
+
+/// Grok Build manual MITM smoke harness is documented and routable (M17).
+#[test]
+fn verify_just_test_mitm_grok_documented() {
+    let root = repo_root();
+    let justfile = read(&root.join("Justfile"));
+    let harness = read(&root.join("scripts/test_mitm_agent.py"));
+    let transport = read(
+        &root
+            .join("specs/Public/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md"),
+    );
+
+    assert_contains(&justfile, "test-mitm-grok mode=\"ah\":", "Justfile");
+    assert_contains(
+        &justfile,
+        "just test-mitm-agent grok \"{{mode}}\"",
+        "Justfile grok target",
+    );
+
+    assert_contains(&harness, "AGENT_SPECS = AGENTS", "test_mitm_agent.py");
+    assert_contains(&harness, "\"grok\": AgentSpec(", "test_mitm_agent.py");
+    assert_contains(
+        &harness,
+        "default_host=\"cli-chat-proxy.grok.com\"",
+        "test_mitm_agent.py grok host",
+    );
+    assert_contains(
+        &harness,
+        "redirector=\"native\"",
+        "test_mitm_agent.py grok redirector",
+    );
+
+    assert_contains(&transport, "Grok Build", "Monitoring Transport Research");
+    assert_contains(
+        &transport,
+        "cli-chat-proxy.grok.com",
+        "Monitoring Transport Research Grok inference host",
+    );
+    assert_contains(
+        &transport,
+        "auth.x.ai",
+        "Monitoring Transport Research Grok forward-only auth host",
+    );
+    assert_contains(
+        &transport,
+        "just test-mitm-grok [ah|mitmproxy-local|mitmproxy-connect]",
+        "Monitoring Transport Research Grok smoke target",
+    );
+}

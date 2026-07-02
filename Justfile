@@ -3726,6 +3726,10 @@ test-mitm-cursor mode="ah":
 test-mitm-gemini mode="ah":
     just test-mitm-agent gemini "{{mode}}"
 
+# Manual Grok Build MITM smoke test.
+test-mitm-grok mode="ah":
+    just test-mitm-agent grok "{{mode}}"
+
 # Manual Outbound Secret Shielding placeholder-format bake-off (needs a live model).
 # Compares candidate placeholder formats (neutral [AH_TKN_<hex>] vs typed vs
 # Unicode-delimited) for safety-filter refusal rate and placeholder-mangling

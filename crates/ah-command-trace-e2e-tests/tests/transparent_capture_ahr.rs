@@ -112,6 +112,15 @@ const TRANSPARENT_AHR_CASES: &[AhrCaptureCase] = &[
         expected_output_tokens: 9,
         expected_total_tokens: 32,
     },
+    AhrCaptureCase {
+        agent: "grok",
+        origin_host: "cli-chat-proxy.grok.com",
+        request_path: "/v1/responses",
+        response_body: r#"{"id":"resp_grok","object":"response","model":"grok-build","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"prompt_tokens":29,"completion_tokens":11,"total_tokens":40}}"#,
+        expected_input_tokens: 29,
+        expected_output_tokens: 11,
+        expected_total_tokens: 40,
+    },
 ];
 
 // Genuinely platform-incompatible: this test depends on the command-trace

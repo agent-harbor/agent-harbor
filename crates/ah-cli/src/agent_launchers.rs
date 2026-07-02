@@ -167,10 +167,12 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
         ],
         AgentSoftware::Grok => &[
             "XAI_API_KEY",
+            "GROK_CODE_XAI_API_KEY",
             "GROK_HOME",
             "GROK_CLI_CHAT_PROXY_BASE_URL",
             "GROK_API_BASE_URL",
             "GROK_MODELS_BASE_URL",
+            "AH_GROK_MAX_TURNS",
         ],
         _ => &[],
     };
@@ -282,6 +284,7 @@ pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String
         AgentSoftware::Grok => vec![
             with_backend("cli-chat-proxy.grok.com=https://cli-chat-proxy.grok.com"),
             with_backend("api.x.ai=https://api.x.ai"),
+            "auth.x.ai=https://auth.x.ai".to_string(),
         ],
         _ => Vec::new(),
     }
@@ -574,7 +577,7 @@ fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
         AgentSoftware::CursorCli | AgentSoftware::Opencode | AgentSoftware::Qwen => {
             (true, true, false)
         }
-        AgentSoftware::Goose => (false, true, false),
+        AgentSoftware::Goose | AgentSoftware::Grok => (false, true, false),
         _ => (true, true, false),
     }
 }
@@ -774,6 +777,30 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     if matches!(agent, AgentSoftware::Claude) {
         wrapper_args.push("--child-env-template".to_string());
         wrapper_args.push("ANTHROPIC_BASE_URL={mitm_url}".to_string());
+    }
+    if matches!(agent, AgentSoftware::Grok) {
+        // The packaged Grok Build binary is static-pie linked, so Linux
+        // LD_PRELOAD cannot interpose its own connect(2) calls. It does honor
+        // proxy env vars, so route the static network path through the same
+        // raw MITM listener while retaining the native shim for dynamic wrapper
+        // processes and command tracing.
+        //
+        // Its CONNECT+HTTP/2 streaming path currently wedges the raw MITM before
+        // the /v1/responses capture is published, so keep only Grok on HTTP/1.1.
+        wrapper_args.push("--disable-http2".to_string());
+        for assignment in [
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "HTTP_PROXY=http://{mitm_addr}",
+            "ALL_PROXY=http://{mitm_addr}",
+            "https_proxy=http://{mitm_addr}",
+            "http_proxy=http://{mitm_addr}",
+            "all_proxy=http://{mitm_addr}",
+            "NO_PROXY=localhost,127.0.0.1,::1",
+            "no_proxy=localhost,127.0.0.1,::1",
+        ] {
+            wrapper_args.push("--child-env-template".to_string());
+            wrapper_args.push(assignment.to_string());
+        }
     }
     if let Some(upstream_ca_cert) = std::env::var_os("AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT")
         .map(PathBuf::from)
@@ -1564,6 +1591,35 @@ mod tests {
         assert!(opencode.iter().any(|route| route.starts_with("opencode.ai=")));
         assert!(grok.iter().any(|route| route.starts_with("cli-chat-proxy.grok.com=")));
         assert!(grok.iter().any(|route| route.starts_with("api.x.ai=")));
+        assert!(grok.iter().any(|route| route == "auth.x.ai=https://auth.x.ai"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_default_routes_keep_grok_oauth_forward_only_with_backend() {
+        let _backend = EnvGuard::set("AH_REQUEST_CAPTURE_BACKEND", "http://127.0.0.1:18080");
+
+        let grok = request_capture_default_routes(AgentSoftware::Grok);
+        let chat_proxy = grok
+            .iter()
+            .find(|route| route.starts_with("cli-chat-proxy.grok.com="))
+            .expect("chat proxy route");
+        let xai_api = grok.iter().find(|route| route.starts_with("api.x.ai=")).expect("xAI route");
+        let auth = grok.iter().find(|route| route.starts_with("auth.x.ai=")).expect("auth route");
+
+        assert!(
+            chat_proxy.contains(",backend=http://127.0.0.1:18080"),
+            "Grok inference route should use the local backend: {chat_proxy}"
+        );
+        assert!(
+            xai_api.contains(",backend=http://127.0.0.1:18080"),
+            "xAI inference route should use the local backend: {xai_api}"
+        );
+        assert_eq!(
+            auth.as_str(),
+            "auth.x.ai=https://auth.x.ai",
+            "OAuth route must remain forward-only: {auth}"
+        );
     }
 
     // Transparent request capture wraps agents with the raw-TLS MITM proxy,
@@ -1882,6 +1938,78 @@ mod tests {
 
         assert!(args.iter().any(|arg| arg == "--node-connect-shim"));
         assert!(!args.iter().any(|arg| arg == "--shim"));
+    }
+
+    // Unix-only: Grok Build is a Rust/native binary. Its transparent capture
+    // path must use native connect redirection plus SSL_CERT_FILE/CURL_CA_BUNDLE
+    // injection, not the Node connect shim or NODE_EXTRA_CA_CERTS policy.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_uses_grok_native_redirect_and_curl_ca() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTES",
+            "cli-chat-proxy.grok.com=https://cli-chat-proxy.grok.com;\
+             api.x.ai=https://api.x.ai;\
+             auth.x.ai=https://auth.x.ai",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Grok,
+            "grok".to_string(),
+            vec!["-p".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        assert!(
+            args.iter().any(|arg| arg == "--shim"),
+            "native shim missing: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--node-connect-shim"),
+            "Grok must not use the Node connect shim: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--inject-curl-ca"),
+            "Grok must receive SSL_CERT_FILE/CURL_CA_BUNDLE injection: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--disable-http2"),
+            "Grok must force raw MITM HTTP/1.1-only mode: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--inject-node-extra-ca"),
+            "Grok must not receive NODE_EXTRA_CA_CERTS injection: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--inject-codex-ca"),
+            "Grok must not receive Codex-specific CA injection: {args:?}"
+        );
+        for template in [
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "HTTP_PROXY=http://{mitm_addr}",
+            "ALL_PROXY=http://{mitm_addr}",
+            "https_proxy=http://{mitm_addr}",
+            "http_proxy=http://{mitm_addr}",
+            "all_proxy=http://{mitm_addr}",
+            "NO_PROXY=localhost,127.0.0.1,::1",
+            "no_proxy=localhost,127.0.0.1,::1",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--child-env-template" && pair[1] == template),
+                "Grok proxy child env template missing {template}: {args:?}"
+            );
+        }
     }
 
     // wrap_command_with_transparent_request_capture short-circuits to

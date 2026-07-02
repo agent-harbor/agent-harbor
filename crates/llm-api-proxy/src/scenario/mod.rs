@@ -4089,12 +4089,13 @@ impl ScenarioSession {
                      mut event: serde_json::Value| {
                         if let Some(object) = event.as_object_mut() {
                             object.insert("sequence_number".to_string(), json!(sequence_number));
+                            object.entry("response_id").or_insert_with(|| json!(&response_id));
                         }
                         sse_events.push(format!("event: {event_name}\ndata: {event}\n\n"));
                         sequence_number += 1;
                     };
 
-                // 1. response.created - Initial response creation event
+                // 1. response.created / response.in_progress - Initial response lifecycle events.
                 let created_event = serde_json::json!({
                     "type": "response.created",
                     "response": {
@@ -4107,6 +4108,18 @@ impl ScenarioSession {
                     }
                 });
                 push_event(&mut sse_events, "response.created", created_event);
+                let in_progress_event = serde_json::json!({
+                    "type": "response.in_progress",
+                    "response": {
+                        "id": &response_id,
+                        "object": "response",
+                        "created_at": created_at,
+                        "model": "gpt-4o",
+                        "status": "in_progress",
+                        "output": []
+                    }
+                });
+                push_event(&mut sse_events, "response.in_progress", in_progress_event);
 
                 // 2. Stream text deltas if there's assistant text.
                 // The Responses API streaming protocol requires the following
@@ -4224,6 +4237,8 @@ impl ScenarioSession {
 
                     if is_freeform {
                         // Freeform tool: emit as custom_tool_call
+                        let item_id = format!("ctc_{}", uuid::Uuid::new_v4().simple());
+                        let call_id = &tool_call.id;
                         let input_str = tool_call
                             .args
                             .get("patch")
@@ -4241,9 +4256,9 @@ impl ScenarioSession {
 
                         let item = serde_json::json!({
                             "type": "custom_tool_call",
-                            "id": tool_call.id,
+                            "id": &item_id,
                             "name": tool_call.name,
-                            "call_id": tool_call.id,
+                            "call_id": call_id,
                             "status": "completed",
                             "input": input_str
                         });
@@ -4252,9 +4267,9 @@ impl ScenarioSession {
                             "output_index": output_index,
                             "item": {
                                 "type": "custom_tool_call",
-                                "id": tool_call.id,
+                                "id": &item_id,
                                 "name": tool_call.name,
-                                "call_id": tool_call.id,
+                                "call_id": call_id,
                                 "status": "in_progress",
                                 "input": ""
                             }
@@ -4269,12 +4284,14 @@ impl ScenarioSession {
                         push_event(&mut sse_events, "response.output_item.done", done);
                     } else {
                         // Regular function call
+                        let item_id = format!("fc_{}", uuid::Uuid::new_v4().simple());
+                        let call_id = &tool_call.id;
                         let args_str = serde_json::to_string(&tool_call.args).unwrap_or_default();
                         let call_item = serde_json::json!({
                             "type": "function_call",
-                            "id": tool_call.id,
+                            "id": &item_id,
                             "name": tool_call.name,
-                            "call_id": tool_call.id,
+                            "call_id": call_id,
                             "status": "in_progress",
                             "arguments": ""
                         });
@@ -4292,7 +4309,8 @@ impl ScenarioSession {
                             "response.function_call_arguments.delta",
                             serde_json::json!({
                                 "type": "response.function_call_arguments.delta",
-                                "item_id": tool_call.id,
+                                "item_id": &item_id,
+                                "call_id": call_id,
                                 "output_index": output_index,
                                 "delta": args_str
                             }),
@@ -4302,16 +4320,17 @@ impl ScenarioSession {
                             "response.function_call_arguments.done",
                             serde_json::json!({
                                 "type": "response.function_call_arguments.done",
-                                "item_id": tool_call.id,
+                                "item_id": &item_id,
+                                "call_id": call_id,
                                 "output_index": output_index,
                                 "arguments": args_str
                             }),
                         );
                         let item = serde_json::json!({
                             "type": "function_call",
-                            "id": tool_call.id,
+                            "id": &item_id,
                             "name": tool_call.name,
-                            "call_id": tool_call.id,
+                            "call_id": call_id,
                             "status": "completed",
                             "arguments": args_str
                         });
@@ -4325,30 +4344,35 @@ impl ScenarioSession {
                     }
                 }
 
-                // 5. response.completed - Final completion event with usage stats
-                let completed_event = serde_json::json!({
-                    "type": "response.completed",
-                    "response": {
-                        "id": &response_id,
-                        "object": "response",
-                        "created_at": created_at,
-                        "model": "gpt-4o",
-                        "status": "completed",
-                        "output": completed_output_items,
-                        "usage": {
-                            "input_tokens": 100,
-                            "input_tokens_details": {
-                                "cached_tokens": 0
-                            },
-                            "output_tokens": 50,
-                            "output_tokens_details": {
-                                "reasoning_tokens": 0
-                            },
-                            "total_tokens": 150
-                        }
+                // 5. response.completed - Final completion event with usage stats.
+                // The terminal transport marker is `data: [DONE]`. Grok Build's
+                // embedded Responses client rejects the non-standard
+                // `response.done` event variant, so do not emit it.
+                let completed_response = serde_json::json!({
+                    "id": &response_id,
+                    "object": "response",
+                    "created_at": created_at,
+                    "model": "gpt-4o",
+                    "status": "completed",
+                    "output": completed_output_items,
+                    "usage": {
+                        "input_tokens": 100,
+                        "input_tokens_details": {
+                            "cached_tokens": 0
+                        },
+                        "output_tokens": 50,
+                        "output_tokens_details": {
+                            "reasoning_tokens": 0
+                        },
+                        "total_tokens": 150
                     }
                 });
+                let completed_event = serde_json::json!({
+                    "type": "response.completed",
+                    "response": completed_response.clone()
+                });
                 push_event(&mut sse_events, "response.completed", completed_event);
+                sse_events.push("data: [DONE]\n\n".to_string());
             }
         }
 
@@ -4733,6 +4757,9 @@ timeline:
     fn collect_openai_responses_sse_text(sse: &str) -> String {
         let mut text = String::new();
         for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
             let event: serde_json::Value =
                 serde_json::from_str(line).expect("SSE data line should be JSON");
             if event.get("type").and_then(|value| value.as_str())
@@ -4752,8 +4779,18 @@ timeline:
     fn collect_openai_responses_sse_events(sse: &str) -> Vec<serde_json::Value> {
         sse.lines()
             .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|line| *line != "[DONE]")
             .map(|line| serde_json::from_str(line).expect("SSE data line should be JSON"))
             .collect()
+    }
+
+    fn assert_openai_responses_sse_done_marker(sse: &str) {
+        assert!(
+            sse.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .any(|line| line == "[DONE]"),
+            "Responses SSE stream should terminate with data: [DONE]"
+        );
     }
 
     fn assert_openai_responses_sse_sequence_numbers(events: &[serde_json::Value]) {
@@ -4783,6 +4820,21 @@ timeline:
                     }
                 }
                 Some("response.output_item.done") => {
+                    if event["item"]["type"].as_str() == Some("function_call") {
+                        assert!(
+                            event["item"]["id"].as_str().is_some_and(|id| id.starts_with("fc_")),
+                            "Grok requires function call output item ids to use the item namespace: {event:#?}"
+                        );
+                        let call_id =
+                            event["item"].get("call_id").and_then(|value| value.as_str()).expect(
+                                "Grok requires completed function call items to preserve call_id",
+                            );
+                        assert_ne!(
+                            event["item"].get("id").and_then(|value| value.as_str()),
+                            Some(call_id),
+                            "Grok requires function call item id to stay distinct from call_id: {event:#?}"
+                        );
+                    }
                     if let Some(content) = event["item"]["content"].as_array() {
                         for part in content {
                             if part.get("type").and_then(|value| value.as_str())
@@ -4798,21 +4850,45 @@ timeline:
                         }
                     }
                 }
-                Some("response.completed") => {
-                    let response =
-                        event.get("response").expect("completed event should include response");
+                Some("response.done") => {
+                    panic!("Grok rejects unsupported response.done streaming events: {event:#?}");
+                }
+                Some("response.created" | "response.in_progress" | "response.completed") => {
+                    let response = event
+                        .get("response")
+                        .expect("response lifecycle event should include response");
                     assert!(
                         response.get("created_at").and_then(|value| value.as_i64()).is_some(),
-                        "Grok requires response.completed.response.created_at: {event:#?}"
+                        "Grok requires lifecycle response.created_at: {event:#?}"
                     );
                     assert_eq!(
                         response.get("object").and_then(|value| value.as_str()),
                         Some("response"),
-                        "Grok requires response.completed.response.object: {event:#?}"
+                        "Grok requires lifecycle response.object: {event:#?}"
                     );
                     assert!(
                         response.get("output").and_then(|value| value.as_array()).is_some(),
-                        "Grok requires response.completed.response.output: {event:#?}"
+                        "Grok requires lifecycle response.output: {event:#?}"
+                    );
+                }
+                Some(
+                    "response.function_call_arguments.delta"
+                    | "response.function_call_arguments.done",
+                ) => {
+                    assert!(
+                        event
+                            .get("item_id")
+                            .and_then(|value| value.as_str())
+                            .is_some_and(|id| id.starts_with("fc_")),
+                        "Grok requires function call argument events to carry the stable item id: {event:#?}"
+                    );
+                    assert!(
+                        event.get("call_id").and_then(|value| value.as_str()).is_some(),
+                        "Grok requires function call argument events to preserve call_id: {event:#?}"
+                    );
+                    assert!(
+                        event.get("output_index").and_then(|value| value.as_u64()).is_some(),
+                        "Grok requires function call argument events to carry output_index: {event:#?}"
                     );
                 }
                 _ => {}
@@ -6020,6 +6096,7 @@ timeline:
             .expect("OpenAI Responses stream should be generated");
 
         let sse_data = response.sse_data.expect("streaming response should include SSE data");
+        assert_openai_responses_sse_done_marker(&sse_data);
         let events = collect_openai_responses_sse_events(&sse_data);
         assert_openai_responses_sse_sequence_numbers(&events);
         assert_openai_responses_sse_grok_required_fields(&events);
@@ -6055,6 +6132,9 @@ timeline:
         let mut saw_commentary_message = false;
         let mut saw_tool_call = false;
         for line in sse_data.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
             let event: serde_json::Value =
                 serde_json::from_str(line).expect("SSE data line should be JSON");
             if event.get("type").and_then(|value| value.as_str())
@@ -6077,9 +6157,29 @@ timeline:
                         item.get("name").and_then(|value| value.as_str()),
                         Some("exec_command")
                     );
+                    assert_eq!(
+                        item.get("call_id").and_then(|value| value.as_str()),
+                        Some("call_exec"),
+                        "Responses function calls must preserve the agent-facing call_id"
+                    );
+                    assert!(
+                        item.get("id")
+                            .and_then(|value| value.as_str())
+                            .is_some_and(|id| id.starts_with("fc_")),
+                        "Responses function call output item id should use the item id namespace: {item}"
+                    );
+                    assert_ne!(
+                        item.get("id").and_then(|value| value.as_str()),
+                        item.get("call_id").and_then(|value| value.as_str()),
+                        "Responses function call item id must remain distinct from call_id"
+                    );
                 }
                 _ => {}
             }
+            assert!(
+                event.get("response_id").and_then(|value| value.as_str()).is_some(),
+                "Responses streaming events should include top-level response_id: {event}"
+            );
         }
 
         assert!(
@@ -6089,6 +6189,12 @@ timeline:
         assert!(
             saw_tool_call,
             "stream should include the tool call after commentary"
+        );
+        assert!(
+            !events.iter().any(|event| {
+                event.get("type").and_then(|value| value.as_str()) == Some("response.done")
+            }),
+            "Responses streams must not include unsupported response.done"
         );
     }
 
@@ -6107,6 +6213,7 @@ timeline:
             .expect("OpenAI Responses empty stream should be generated");
 
         let sse_data = response.sse_data.expect("streaming response should include SSE data");
+        assert_openai_responses_sse_done_marker(&sse_data);
         let events = collect_openai_responses_sse_events(&sse_data);
         assert_openai_responses_sse_sequence_numbers(&events);
         assert_openai_responses_sse_grok_required_fields(&events);
@@ -7104,6 +7211,7 @@ timeline:
             .expect("Grok session-title utility should receive synthetic tool call");
 
         let sse = title_response.sse_data.expect("title response should stream SSE");
+        assert_openai_responses_sse_done_marker(&sse);
         let _ = writeln!(log.file, "title_sse={sse}");
         let events = collect_openai_responses_sse_events(&sse);
         assert_openai_responses_sse_sequence_numbers(&events);
@@ -7117,6 +7225,16 @@ timeline:
         assert!(
             created["response"]["output"].as_array().is_some_and(|output| output.is_empty()),
             "Grok requires response.created.response.output to be present as []"
+        );
+        let in_progress = events
+            .iter()
+            .find(|event| {
+                event.get("type").and_then(|value| value.as_str()) == Some("response.in_progress")
+            })
+            .expect("title response should include response.in_progress");
+        assert_eq!(
+            created["response"]["id"], in_progress["response"]["id"],
+            "response.in_progress must preserve the response id"
         );
 
         let done = events
@@ -7134,6 +7252,34 @@ timeline:
         )
         .expect("session_title arguments should parse as JSON");
         assert_eq!(args["session_title"], "Test session");
+        assert!(
+            done["item"]["id"].as_str().is_some_and(|id| id.starts_with("fc_")),
+            "session_title output item should use an OpenAI Responses item id: {done}"
+        );
+        assert_ne!(
+            done["item"]["id"].as_str(),
+            done["item"]["call_id"].as_str(),
+            "session_title output item id should be distinct from call_id"
+        );
+        for event_type in [
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        ] {
+            let argument_event = events
+                .iter()
+                .find(|event| {
+                    event.get("type").and_then(|value| value.as_str()) == Some(event_type)
+                })
+                .unwrap_or_else(|| panic!("title response should include {event_type}"));
+            assert_eq!(
+                argument_event["item_id"], done["item"]["id"],
+                "{event_type} should target the completed session_title item"
+            );
+            assert_eq!(
+                argument_event["call_id"], done["item"]["call_id"],
+                "{event_type} should preserve the session_title call_id"
+            );
+        }
         assert_eq!(
             session.current_event_index, 0,
             "session-title request must not consume the first scenario event"
@@ -7146,19 +7292,40 @@ timeline:
             !session.scenario_started,
             "session-title request should not start scenario playback"
         );
+        let completed = events
+            .iter()
+            .find(|event| {
+                event.get("type").and_then(|value| value.as_str()) == Some("response.completed")
+            })
+            .expect("Grok session-title response should include response.completed");
+        assert_eq!(
+            completed["response"]["output"][0]["call_id"], done["item"]["call_id"],
+            "response.completed should preserve the completed session_title function call"
+        );
+        assert!(
+            !events.iter().any(|event| {
+                event.get("type").and_then(|value| value.as_str()) == Some("response.done")
+            }),
+            "Grok rejects response.done; response.completed plus data: [DONE] is terminal"
+        );
 
         let prompt_response = session
             .process_request(
-                &openai_chat_user_request(
+                &openai_responses_user_request(
                     "Reply with exactly: matcher-ok. Do not use any tools.",
-                    false,
+                    true,
                 ),
                 &scenario,
             )
             .await
             .expect("real prompt should still receive scripted response");
         assert_eq!(
-            prompt_response.payload["choices"][0]["message"]["content"],
+            collect_openai_responses_sse_text(
+                prompt_response
+                    .sse_data
+                    .as_deref()
+                    .expect("Grok Responses prompt should stream SSE")
+            ),
             "matcher-ok"
         );
         assert_eq!(session.current_event_index, 2);

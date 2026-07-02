@@ -5100,6 +5100,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         ca_key_path: ca_key_path.clone(),
         routes,
         upstream_ca_cert_path: None,
+        enable_http2: true,
         capture_tx: None,
         event_tx: None,
         request_shield_runtime: None,

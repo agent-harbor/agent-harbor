@@ -9080,6 +9080,69 @@ mod tests {
         assert_eq!(launch.args, vec!["--flag-a", "foo"]);
     }
 
+    /// Direct `ah grok --non-interactive` goes through `AgentStartArgs`, then
+    /// `GrokAgent::prepare_launch()`, before transparent capture wraps the
+    /// child command. Keep the memory-disabling flag on that direct path so
+    /// Grok does not perform background memory work between title generation
+    /// and the main inference request.
+    #[tokio::test]
+    async fn direct_grok_launcher_prepares_no_memory_headless_command() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let home = tempfile::tempdir().expect("temp HOME");
+        let work = tempfile::tempdir().expect("temp cwd");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "grok",
+            "--home-isolation",
+            "isolated",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            work.path().to_str().expect("utf-8 cwd"),
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Grok,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .expect("direct grok config builds");
+
+        let cmd = ah_agents::grok()
+            .prepare_launch(config)
+            .await
+            .expect("direct grok launch prepares");
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.windows(2).any(|pair| pair == ["-p", "hello"]),
+            "direct Grok launcher must pass the prompt in headless mode: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--no-memory"),
+            "direct Grok launcher must disable Grok memory before MITM wrapping: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--no-subagents"),
+            "direct Grok launcher should keep deterministic headless execution: {args:?}"
+        );
+    }
+
     /// Verifies host home-isolation preserves the real HOME and disables
     /// fallback credential copying.
     #[tokio::test]

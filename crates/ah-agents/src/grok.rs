@@ -32,6 +32,7 @@ const DEFAULT_GROK_MODEL_ID: &str = "grok-build";
 const GROK_COMPOSER_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
 const DEFAULT_NONINTERACTIVE_MAX_TURNS: u32 = 2;
 const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
+const PRODUCTION_CLI_CHAT_PROXY_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 
 /// Minimal `config.toml` for non-interactive synthetic HOME launches (M2 fixture).
 pub const MINIMAL_CONFIG_TOML: &str = r#"[ui]
@@ -114,6 +115,13 @@ impl GrokAgent {
         Self::config_env(config, key).or_else(|| Self::process_env(key))
     }
 
+    fn env_flag_enabled(value: &str) -> bool {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "required"
+        )
+    }
+
     /// Resolve the Grok state directory used for credential discovery.
     ///
     /// Honors `GROK_HOME` when set; otherwise falls back to `~/.grok` under the
@@ -173,6 +181,7 @@ impl GrokAgent {
             .or_else(|| Self::config_or_process_env(config, "GROK_CLI_CHAT_PROXY_BASE_URL"))
             .or_else(|| Self::config_or_process_env(config, "GROK_MODELS_BASE_URL"))
             .or_else(|| Self::config_or_process_env(config, "GROK_API_BASE_URL"))
+            .or_else(|| Self::transparent_capture_api_key_base_url(config))
     }
 
     pub(crate) fn xai_api_key(config: &AgentLaunchConfig) -> Option<String> {
@@ -181,6 +190,18 @@ impl GrokAgent {
             .clone()
             .filter(|value| !value.trim().is_empty())
             .or_else(|| Self::config_or_process_env(config, "XAI_API_KEY"))
+            .or_else(|| Self::config_or_process_env(config, "GROK_CODE_XAI_API_KEY"))
+    }
+
+    fn transparent_capture_api_key_base_url(config: &AgentLaunchConfig) -> Option<String> {
+        let capture_enabled = Self::config_or_process_env(config, "AH_REQUEST_CAPTURE")
+            .as_deref()
+            .is_some_and(Self::env_flag_enabled);
+        if capture_enabled && Self::xai_api_key(config).is_some() {
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL.to_string())
+        } else {
+            None
+        }
     }
 
     async fn write_minimal_config(grok_home: &Path) -> AgentResult<()> {
@@ -393,17 +414,8 @@ impl GrokAgent {
     }
 
     fn noninteractive_max_turns(config: &AgentLaunchConfig) -> u32 {
-        config
-            .env_vars
-            .iter()
-            .rev()
-            .find_map(|(key, value)| {
-                if key == GROK_MAX_TURNS_ENV {
-                    value.parse::<u32>().ok().filter(|turns| *turns > 0)
-                } else {
-                    None
-                }
-            })
+        Self::config_or_process_env(config, GROK_MAX_TURNS_ENV)
+            .and_then(|value| value.parse::<u32>().ok().filter(|turns| *turns > 0))
             .unwrap_or(DEFAULT_NONINTERACTIVE_MAX_TURNS)
     }
 
@@ -500,6 +512,7 @@ impl AgentExecutor for GrokAgent {
 
             cmd.arg("-p").arg(prompt);
             cmd.arg("--cwd").arg(&config.working_dir);
+            cmd.arg("--no-memory");
             cmd.arg("--no-subagents");
             cmd.arg("--max-turns").arg(Self::noninteractive_max_turns(&config).to_string());
             cmd.arg("--output-format")
@@ -935,6 +948,7 @@ mod tests {
 
         assert!(args.windows(2).any(|w| w == ["-p", "Reply with exactly: adapter-ok"]));
         assert!(args.contains(&"--always-approve".to_string()));
+        assert!(args.contains(&"--no-memory".to_string()));
         assert!(args.contains(&"--no-subagents".to_string()));
         assert!(args.windows(2).any(|w| w == ["--max-turns", "2"]));
         assert!(args.windows(2).any(|w| w == ["--output-format", "plain"]));
@@ -1022,6 +1036,95 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_prepare_launch_transparent_capture_api_key_uses_production_proxy_env() {
+        use crate::test_support::EnvVarGuard;
+
+        let _capture_guard = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _xai_guard = EnvVarGuard::set("XAI_API_KEY", "xai-test-key");
+        let _legacy_xai_guard = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+        let _cli_proxy_guard = EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
+        let _models_proxy_guard = EnvVarGuard::remove("GROK_MODELS_BASE_URL");
+        let _api_proxy_guard = EnvVarGuard::remove("GROK_API_BASE_URL");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let envs = command_envs(&cmd);
+
+        assert_eq!(
+            envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL)
+        );
+        assert_eq!(
+            envs.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL)
+        );
+        assert_eq!(
+            envs.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL)
+        );
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
+
+        let grok_config = home.path().join(".grok/config.toml");
+        let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
+        let parsed: toml::Value = toml::from_str(&config_content).unwrap();
+        assert_eq!(
+            parsed
+                .get("endpoints")
+                .and_then(|value| value.get("models_base_url"))
+                .and_then(toml::Value::as_str),
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL)
+        );
+        assert_eq!(
+            parsed
+                .get("model")
+                .and_then(|value| value.get(DEFAULT_GROK_MODEL_ID))
+                .and_then(|value| value.get("api_backend"))
+                .and_then(toml::Value::as_str),
+            Some("responses")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_prepare_launch_transparent_capture_without_api_key_keeps_default_endpoints()
+    {
+        use crate::test_support::EnvVarGuard;
+
+        let _capture_guard = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _xai_guard = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_guard = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+        let _cli_proxy_guard = EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
+        let _models_proxy_guard = EnvVarGuard::remove("GROK_MODELS_BASE_URL");
+        let _api_proxy_guard = EnvVarGuard::remove("GROK_API_BASE_URL");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let envs = command_envs(&cmd);
+
+        assert!(
+            !envs.contains_key("GROK_CLI_CHAT_PROXY_BASE_URL"),
+            "OAuth/session-token transparent capture must not be forced into API-key endpoint mode"
+        );
+        assert!(!envs.contains_key("GROK_API_BASE_URL"));
+        assert!(!envs.contains_key("GROK_MODELS_BASE_URL"));
+
+        let grok_config = home.path().join(".grok/config.toml");
+        let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
+        assert!(
+            !config_content.contains("[endpoints]"),
+            "default Grok endpoint config should stay untouched without an API key"
+        );
+    }
+
+    #[tokio::test]
     async fn test_grok_prepare_launch_headless_honors_max_turns_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1029,6 +1132,22 @@ mod tests {
         let config = test_config(home.path(), work.path()).env(GROK_MAX_TURNS_ENV, "12");
 
         let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["--max-turns", "12"]));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_prepare_launch_headless_honors_max_turns_process_env() {
+        use crate::test_support::EnvVarGuard;
+
+        let _max_turns_guard = EnvVarGuard::set(GROK_MAX_TURNS_ENV, "12");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
         let args = command_args(&cmd);
 
         assert!(args.windows(2).any(|w| w == ["--max-turns", "12"]));

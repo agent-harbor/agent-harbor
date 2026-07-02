@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ah_recorder::format::EVENT_TAG_TOOL_EXECUTION;
 use ah_recorder::{AhrEvent, LineIndex, TerminalState, replay_ahr_file};
 use ah_rest_api_contract::types::SessionEvent;
 use anyhow::Context;
@@ -66,6 +67,7 @@ const CODEX_ALL_EVENTS_PROMPT: &str = "Create a data validation module for the p
 const CURSOR_ALL_EVENTS_PROMPT: &str =
     "Create a file named test.txt with content hello, then update it to hello cursor";
 const OPENCODE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
+const GROK_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
 // Keep this below the nextest snapshot-indicator-heavy slow-timeout budget
 // (8 × 60s = 480s) so headless validation failures return artifact paths and
 // cleanup instead of being killed by the test harness. Under full-workspace
@@ -700,6 +702,24 @@ fn provider_passthrough_response(agent_cmd: &str, target: &str) -> (&'static str
         }
     }
 
+    if agent_cmd == "grok" {
+        if path.ends_with("/v1/models") || path.ends_with("/models") {
+            return ("application/json", grok_models_response("grok-build"));
+        }
+        if path.ends_with("/v1/settings") || path.ends_with("/settings") {
+            return ("application/json", br#"{"settings":{}}"#.to_vec());
+        }
+        if path.ends_with("/v1/user") || path.ends_with("/user") {
+            return (
+                "application/json",
+                br#"{"id":"agent-harbor-test","email":"agent-harbor@example.invalid"}"#.to_vec(),
+            );
+        }
+        if path.ends_with("/v1/feedback/config") || path.ends_with("/feedback/config") {
+            return ("application/json", br#"{"enabled":false}"#.to_vec());
+        }
+    }
+
     if agent_cmd == "codex" {
         // Bootstrap responses for chatgpt.com backend-api. The smoke test
         // showed real `plugins/featured` returns 403, but codex tolerates it;
@@ -813,6 +833,27 @@ fn codex_models_response(default_model: &str) -> Vec<u8> {
     body.into_bytes()
 }
 
+fn grok_models_response(default_model: &str) -> Vec<u8> {
+    let body = format!(
+        r#"{{
+  "object": "list",
+  "data": [
+    {{
+      "id": "{default_model}",
+      "object": "model",
+      "owned_by": "xai"
+    }},
+    {{
+      "id": "grok-composer-2.5-fast",
+      "object": "model",
+      "owned_by": "xai"
+    }}
+  ]
+}}"#
+    );
+    body.as_bytes().to_vec()
+}
+
 fn encode_cursor_test_get_me_response() -> Vec<u8> {
     let mut out = Vec::new();
     proto_encode_string(&mut out, 1, "test-auth-id");
@@ -881,6 +922,7 @@ fn transparent_capture_route_hosts(agent_cmd: &str) -> &'static [&'static str] {
             "generativelanguage.googleapis.com",
         ],
         "opencode" => &["opencode.ai", "api.openai.com", "api.anthropic.com"],
+        "grok" => &["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"],
         _ => &[],
     }
 }
@@ -888,7 +930,13 @@ fn transparent_capture_route_hosts(agent_cmd: &str) -> &'static [&'static str] {
 fn transparent_capture_routes(agent_cmd: &str, upstream: &str, backend: &str) -> String {
     transparent_capture_route_hosts(agent_cmd)
         .iter()
-        .map(|host| format!("{host}={upstream},backend={backend}"))
+        .map(|host| {
+            if *host == "auth.x.ai" {
+                format!("{host}={upstream}")
+            } else {
+                format!("{host}={upstream},backend={backend}")
+            }
+        })
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -1159,6 +1207,9 @@ struct AgentTestConfig {
     /// Force `ah <agent> --non-interactive`, even for agents whose default
     /// integration test exercises the interactive TUI.
     force_non_interactive: bool,
+    /// Launch the agent through `--no-monitoring` and validate the degraded
+    /// AHR monitoring profile instead of request-capture/fusion events.
+    no_monitoring: bool,
     /// If set, the test is skipped with this message before starting any
     /// infrastructure. Used for agents that fundamentally cannot work with
     /// mock LLM servers (e.g. require real authentication, don't support
@@ -1261,7 +1312,7 @@ pub struct Config {
         return Ok(());
     }
 
-    if agent_name != "opencode" {
+    if agent_name != "opencode" && agent_name != "grok" {
         return Ok(());
     }
 
@@ -1612,6 +1663,39 @@ fn generic_provider_passthrough_remains_json_for_non_cursor_agents() {
 }
 
 #[test]
+fn grok_provider_passthrough_returns_model_list() {
+    let (content_type, body) = provider_passthrough_response("grok", "/v1/models");
+
+    assert_eq!(content_type, "application/json");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("Grok models JSON");
+    assert_eq!(value["object"], "list");
+    assert!(
+        value["data"]
+            .as_array()
+            .expect("models")
+            .iter()
+            .any(|model| model["id"] == "grok-build"),
+        "Grok model list must include grok-build: {value}"
+    );
+}
+
+#[test]
+fn transparent_capture_routes_keeps_grok_auth_forward_only() {
+    let routes =
+        transparent_capture_routes("grok", "http://127.0.0.1:19000", "http://127.0.0.1:19001");
+    let parts = routes.split(';').collect::<Vec<_>>();
+
+    assert!(parts.contains(
+        &"cli-chat-proxy.grok.com=http://127.0.0.1:19000,backend=http://127.0.0.1:19001"
+    ));
+    assert!(parts.contains(&"api.x.ai=http://127.0.0.1:19000,backend=http://127.0.0.1:19001"));
+    assert!(
+        parts.contains(&"auth.x.ai=http://127.0.0.1:19000"),
+        "auth.x.ai must be forward-only in transparent Grok routes: {routes}"
+    );
+}
+
+#[test]
 fn seed_codex_workspace_trust_writes_project_entry() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let agent_home = temp_dir.path().join(".agent-harbor/agents/codex");
@@ -1944,6 +2028,7 @@ impl TestHarness {
         let recording_path = if transparent_request_capture
             || config.recording_position_validation.is_some()
             || config.shim_trace_validation.is_some()
+            || config.no_monitoring
         {
             let unique = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2019,6 +2104,11 @@ impl TestHarness {
                 "agent".to_string(),
                 "record".to_string(),
                 "--headless".to_string(),
+            ]);
+            if config.no_monitoring {
+                args_vec.push("--no-monitoring".to_string());
+            }
+            args_vec.extend([
                 "--out-file".to_string(),
                 recording_path.to_string_lossy().to_string(),
                 "--notification-socket".to_string(),
@@ -2036,6 +2126,9 @@ impl TestHarness {
             ]);
         } else {
             args_vec.push(config.agent_cmd.to_string());
+        }
+        if config.no_monitoring && !launch_via_agent_start {
+            args_vec.push("--no-monitoring".to_string());
         }
         if !launch_via_agent_start {
             args_vec.push("--no-sandbox".to_string());
@@ -2644,10 +2737,30 @@ fn validate_recording_request_capture_events(
     let mut monitoring = None;
     let mut llm_request_count = 0usize;
     let mut llm_request_with_usage = 0usize;
+    let mut correlated_snapshot_count = 0usize;
+    let mut tool_execution_event_count = 0usize;
 
     for event in replay.events {
-        let AhrEvent::AgentEvent { payload, .. } = event else {
-            continue;
+        let payload = match event {
+            AhrEvent::Snapshot(snapshot) => {
+                if snapshot.expected_event_index.is_some()
+                    && snapshot.label.as_deref().is_some_and(|label| !label.trim().is_empty())
+                {
+                    correlated_snapshot_count += 1;
+                }
+                continue;
+            }
+            AhrEvent::AgentEvent {
+                event_kind_tag,
+                payload,
+                ..
+            } => {
+                if event_kind_tag == EVENT_TAG_TOOL_EXECUTION {
+                    tool_execution_event_count += 1;
+                }
+                payload
+            }
+            _ => continue,
         };
         let Ok(session_event) = serde_json::from_slice::<SessionEvent>(&payload) else {
             continue;
@@ -2679,6 +2792,16 @@ fn validate_recording_request_capture_events(
                     recording_path.display()
                 );
             }
+            SessionEvent::ToolUse(event) => {
+                if event.tool_execution_id.starts_with(b"grok-") {
+                    tool_execution_event_count += 1;
+                }
+            }
+            SessionEvent::ToolResult(event) => {
+                if event.tool_execution_id.starts_with(b"grok-") {
+                    tool_execution_event_count += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -2705,6 +2828,73 @@ fn validate_recording_request_capture_events(
     anyhow::ensure!(
         llm_request_with_usage > 0,
         "transparent {agent_name} recording {} did not persist token usage on any LlmRequest",
+        recording_path.display()
+    );
+    if agent_name.contains("grok") {
+        anyhow::ensure!(
+            correlated_snapshot_count > 0,
+            "transparent {agent_name} recording {} did not persist any snapshots correlated to ExpectedEvent tool IDs",
+            recording_path.display()
+        );
+        anyhow::ensure!(
+            tool_execution_event_count > 0,
+            "transparent {agent_name} recording {} did not persist any session-file tool execution events",
+            recording_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_recording_degraded_monitoring_events(
+    recording_path: &Path,
+    agent_name: &str,
+) -> anyhow::Result<()> {
+    let replay = replay_ahr_file(recording_path)
+        .with_context(|| format!("replay AHR recording {}", recording_path.display()))?;
+    let mut monitoring = None;
+    let mut llm_request_count = 0usize;
+
+    for event in replay.events {
+        let AhrEvent::AgentEvent { payload, .. } = event else {
+            continue;
+        };
+        let Ok(session_event) = serde_json::from_slice::<SessionEvent>(&payload) else {
+            continue;
+        };
+        match session_event {
+            SessionEvent::Orchestration(event)
+                if event.kind.as_slice() == b"monitoring_capabilities" =>
+            {
+                if let Some(payload) = event.payload {
+                    let value: serde_json::Value = serde_json::from_slice(&payload)
+                        .context("parse monitoring capability payload")?;
+                    monitoring = Some(value["monitoring"].clone());
+                }
+            }
+            SessionEvent::LlmRequest(_) => {
+                llm_request_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let monitoring = monitoring.with_context(|| {
+        format!(
+            "degraded {agent_name} recording {} lacks monitoring capability event",
+            recording_path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        monitoring["enabled"] == false
+            && monitoring["llm_request_capture"] == false
+            && monitoring["event_fusion"] == "session-files-only",
+        "degraded {agent_name} recording {} has incorrect monitoring capabilities: {}",
+        recording_path.display(),
+        monitoring
+    );
+    anyhow::ensure!(
+        llm_request_count == 0,
+        "degraded {agent_name} recording {} persisted {llm_request_count} LlmRequest events",
         recording_path.display()
     );
     Ok(())
@@ -3161,6 +3351,38 @@ fn validate_headless_structural_snapshot(
     }
 
     Ok(())
+}
+
+async fn wait_for_headless_child_exit_with_output_pump(
+    agent_name: &str,
+    h: &mut TestHarness,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Err(err) = h
+            .recorder
+            .drain_output_bounded(HEADLESS_OUTPUT_PUMP_IDLE_MS, HEADLESS_OUTPUT_PUMP_MAX_WAIT)
+            .await
+        {
+            eprintln!("headless child output drain failed: {err:#}");
+        }
+
+        if !h.recorder.child_is_alive() {
+            tokio::time::sleep(HEADLESS_CHILD_EXIT_VALIDATION_GRACE).await;
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "timed out after {:?} waiting for headless {agent_name} child to exit\n{}",
+                timeout,
+                headless_validation_diagnostics(h)
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 fn validate_claude_hook_snapshots(
@@ -4161,6 +4383,7 @@ fn claude_config() -> AgentTestConfig {
         shim_trace_validation: None,
         recording_position_validation: Some(RecordingPositionValidation::ClaudeToolBoundaries),
         force_non_interactive: false,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4194,6 +4417,7 @@ fn claude_print_config() -> AgentTestConfig {
         // transcript has TUI tool boundaries.
         recording_position_validation: Some(RecordingPositionValidation::ClaudeHookSnapshots),
         force_non_interactive: true,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4237,6 +4461,7 @@ fn codex_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: None,
         force_non_interactive: true,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4273,6 +4498,7 @@ fn codex_tui_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: Some(RecordingPositionValidation::CodexTuiToolBoundaries),
         force_non_interactive: false,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4309,6 +4535,7 @@ fn copilot_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
         recording_position_validation: Some(RecordingPositionValidation::CopilotTerminalMarkers),
         force_non_interactive: true,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4339,6 +4566,7 @@ fn gemini_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: None,
         force_non_interactive: true,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4375,6 +4603,7 @@ fn gemini_tui_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: Some(RecordingPositionValidation::GeminiTuiToolBoundaries),
         force_non_interactive: false,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4413,6 +4642,7 @@ fn cursor_config() -> AgentTestConfig {
         // file-operation rows in the terminal transcript for placement checks.
         recording_position_validation: None,
         force_non_interactive: true,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4455,6 +4685,7 @@ fn cursor_tui_config() -> AgentTestConfig {
         // that can support honest placement assertions.
         recording_position_validation: None,
         force_non_interactive: false,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4489,6 +4720,7 @@ fn goose_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
         recording_position_validation: None,
         force_non_interactive: true,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4526,6 +4758,7 @@ fn goose_tui_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
         recording_position_validation: None,
         force_non_interactive: false,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4565,6 +4798,7 @@ fn amp_config() -> AgentTestConfig {
         // AMP_URL, AMP_API_KEY, AMP_LOG_LEVEL, AMP_LOG_FILE, and
         // AMP_SETTINGS_FILE, but no underlying provider base URL for the mock
         // LLM server.
+        no_monitoring: false,
         skip_reason: Some(
             "Amp 0.0.1775693160-g23ecff uses AMP_URL for its own service protocol \
              (execute and stdin-seeded interactive modes both start with \
@@ -4617,6 +4851,7 @@ fn opencode_config() -> AgentTestConfig {
         shim_trace_validation: None,
         recording_position_validation: Some(RecordingPositionValidation::OpenCodeToolBoundaries),
         force_non_interactive: true,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4672,8 +4907,53 @@ fn opencode_tui_config() -> AgentTestConfig {
         shim_trace_validation: None,
         recording_position_validation: Some(RecordingPositionValidation::OpenCodeToolBoundaries),
         force_non_interactive: false,
+        no_monitoring: false,
         skip_reason: None,
     }
+}
+
+fn grok_config() -> AgentTestConfig {
+    AgentTestConfig {
+        agent_cmd: "grok",
+        snapshot_name: "grok",
+        agent_binary: "grok",
+        scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
+                         session_format/grok_all_events.yaml",
+        test_prompt: GROK_ALL_EVENTS_PROMPT,
+        mock_agent_type: "grok",
+        // Grok's Rust-native launcher maps this env to the CLI chat proxy,
+        // models endpoint, and xAI API base in its generated config.
+        api_base_env: "GROK_CLI_CHAT_PROXY_BASE_URL",
+        api_base_path_suffix: "/v1",
+        api_key_env: "XAI_API_KEY",
+        api_key: "test-key-main_agent",
+        extra_env: vec![
+            ("GROK_CODE_XAI_API_KEY", "test-key-main_agent"),
+            ("AH_GROK_MAX_TURNS", "12"),
+        ],
+        model: Some("grok-build"),
+        expected_min_snapshots: 4,
+        capture_initial_screen: false,
+        capture_after_screens: false,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        recording_position_validation: None,
+        force_non_interactive: true,
+        no_monitoring: false,
+        skip_reason: None,
+    }
+}
+
+fn grok_degraded_config() -> AgentTestConfig {
+    let mut config = grok_config();
+    config.snapshot_name = "grok_degraded";
+    config.expected_min_snapshots = 0;
+    config.shim_trace_validation = None;
+    config.no_monitoring = true;
+    config
 }
 
 fn qwen_config() -> AgentTestConfig {
@@ -4703,6 +4983,7 @@ fn qwen_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: None,
         force_non_interactive: true,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4735,6 +5016,7 @@ fn qwen_tui_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: Some(RecordingPositionValidation::QwenTuiToolBoundaries),
         force_non_interactive: false,
+        no_monitoring: false,
         skip_reason: None,
     }
 }
@@ -4775,6 +5057,10 @@ fn opencode_transparent_config() -> AgentTestConfig {
     transparent_config(opencode_config(), "opencode_transparent")
 }
 
+fn grok_transparent_config() -> AgentTestConfig {
+    transparent_config(grok_config(), "grok_transparent")
+}
+
 fn agent_start_transparent_config(
     mut config: AgentTestConfig,
     snapshot_name: &'static str,
@@ -4803,6 +5089,10 @@ fn gemini_agent_start_transparent_config() -> AgentTestConfig {
 
 fn opencode_agent_start_transparent_config() -> AgentTestConfig {
     agent_start_transparent_config(opencode_config(), "opencode_agent_start_transparent")
+}
+
+fn grok_agent_start_transparent_config() -> AgentTestConfig {
+    agent_start_transparent_config(grok_config(), "grok_agent_start_transparent")
 }
 
 struct AcceptedShimSnapshot {
@@ -6433,6 +6723,34 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
     Ok(())
 }
 
+async fn run_degraded_monitoring_test(config: AgentTestConfig) -> anyhow::Result<()> {
+    if let Some(reason) = config.skip_reason {
+        eprintln!("SKIP: {} -- {}", config.agent_cmd, reason);
+        return Ok(());
+    }
+
+    let agent_name = config.snapshot_name.to_string();
+    anyhow::ensure!(
+        config.no_monitoring,
+        "{agent_name} degraded monitoring test must set no_monitoring"
+    );
+    let mut h = TestHarness::start_agent(config, 120, 40).await?;
+    let result = wait_for_headless_child_exit_with_output_pump(
+        &agent_name,
+        &mut h,
+        HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
+    )
+    .await
+    .and_then(|()| {
+        let recording_path = h.recording_path.as_deref().with_context(|| {
+            format!("{agent_name} degraded monitoring test did not produce an AHR recording")
+        })?;
+        validate_recording_degraded_monitoring_events(recording_path, &agent_name)
+    });
+    h.shutdown().await;
+    result
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────
 
 /// Snapshot indicators with Claude Code via mock LLM.
@@ -6678,6 +6996,48 @@ async fn snapshot_indicator_opencode_agent_start_transparent_request_capture() -
     let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(opencode_agent_start_transparent_config()).await
+}
+
+/// Grok Build through direct `ah grok` with transparent request capture.
+#[tokio::test]
+async fn test_grok_monitoring_capability_full() -> anyhow::Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+    let _ah = require_binary!("ah");
+    let _grok = require_binary!("grok");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(grok_transparent_config()).await
+}
+
+/// Grok Build through `ah agent record -- ah agent start --agent grok` with transparent capture.
+#[tokio::test]
+async fn snapshot_indicator_grok_agent_start_transparent_request_capture() -> anyhow::Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+    let _ah = require_binary!("ah");
+    let _grok = require_binary!("grok");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(grok_agent_start_transparent_config()).await
+}
+
+/// Grok Build direct launcher records an explicit degraded monitoring profile.
+#[tokio::test]
+async fn test_grok_monitoring_capability_degraded() -> anyhow::Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+    let _ah = require_binary!("ah");
+    let _grok = require_binary!("grok");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_degraded_monitoring_test(grok_degraded_config()).await
 }
 
 /// Snapshot indicators with the regular interactive OpenCode TUI via mock LLM.
