@@ -58,9 +58,39 @@
 //! [`SwitchOsOutcome::target_executor`] is the handle M2 continues the session
 //! on; this module leaves that seam documented and does not launch the agent
 //! process on the target.
+//!
+//! # M3: fleet placement & teardown snapshot-publish (optimization)
+//!
+//! **M3** layers a *pure performance* optimization onto the M1 handoff and the
+//! M2 materialization — correctness is IDENTICAL with or without it, because both
+//! additions do nothing more than change what M2's [`agentfs_cas::BlobStore::has_blob`]
+//! presence-skip finds already present on the target:
+//!
+//! - **Placement preference.** When migrating within a multi-OS fleet, the server
+//!   asks the pluggable [`FleetPlacement`] seam whether any candidate host already
+//!   holds the fenced [`agentfs_cas::SnapshotId`] (e.g. a synced follower's host).
+//!   If one does, that host becomes the *preferred* target so M2's content-addressed
+//!   import is a cache hit. This preference is passed to
+//!   [`TargetExecutorProvisioner::provision_target`] as `preferred_host`; the
+//!   explicit `--executor` pin still wins, and if no host holds the snapshot the
+//!   server provisions fresh exactly as in M1 — the migration still succeeds and
+//!   M2 fetches+verifies whatever is missing.
+//! - **Teardown snapshot-publish.** When the previous leader is torn down, the
+//!   server flushes/publishes its final fenced snapshot's blobs into the
+//!   content-addressed store via the pluggable [`SnapshotPublisher`] seam, so that
+//!   OTHER hosts subsequently recognize the content via `has_blob`. This is the
+//!   producer side of the very same presence-skip M2 consumes — it writes the
+//!   exact CAS blobs `has_blob` later reports as present. It does NOT add a second
+//!   materialization/promotion path.
+//!
+//! Both seams resolve to the SAME content-addressed `has_blob`/verified-import
+//! machinery M2 already implements: placement only influences *which* host M2 runs
+//! on (and therefore how much `has_blob` already covers), and the publish only
+//! *populates* the CAS the presence-skip reads. There is no parallel fast path.
 
 use std::sync::Arc;
 
+use agentfs_cas::SnapshotId;
 use ah_domain_types::OperatingSystem;
 use ah_local_db::{AnyPool, IntendParams, LeaseKind, LeaseState, LeaseStore, TenantContext};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
@@ -98,11 +128,19 @@ pub trait TargetExecutorProvisioner: Send + Sync {
     /// `pinned_executor` machine when supplied. Returns the enrolled
     /// [`ProvisionedTarget`]. Called only **after** the switch is confirmed
     /// (the flushed history is held) and the session is `Dormant`.
+    ///
+    /// `preferred_host` (M3) is the fleet-placement hint: a host the server
+    /// determined already holds the fenced snapshot, so launching the new leader
+    /// there makes M2's content-addressed import a cache hit. It is a *preference*
+    /// only — an explicit `pinned_executor` still wins, and a provisioner is free
+    /// to ignore it (correctness is identical either way; it only affects how much
+    /// M2 must fetch). When both are `None` the server provisions fresh.
     async fn provision_target(
         &self,
         session_id: &str,
         target_os: OperatingSystem,
         pinned_executor: Option<&str>,
+        preferred_host: Option<&str>,
     ) -> Result<ProvisionedTarget, String>;
 
     /// Tear down the **source** executor once the handoff is complete (its lease
@@ -151,6 +189,96 @@ impl SwitchOsPolicy for AllowAllSwitchOsPolicy {
     }
 }
 
+/// M3 fleet-placement seam: prefer launching the new leader on a host that
+/// already holds the fenced snapshot.
+///
+/// When migrating within a multi-OS fleet, a synced follower's host may already
+/// hold the fenced [`SnapshotId`] (the fleet's continuous sync is exactly what
+/// keeps a follower's content-addressed store populated). Launching the new
+/// leader there makes M2's `has_blob` presence-skip a cache hit, so little or no
+/// content is transferred. This is **only a preference** — it changes how much M2
+/// must fetch, never whether the migration is correct.
+///
+/// Production wires this to the fleet directory (candidate hosts + the
+/// content-addressed store each holds); tests supply an in-memory double. The
+/// contract is deliberately a `has_blob`-style presence query, so the fast case
+/// and M2's import consult the *same* notion of "already present" — there is no
+/// separate promotion path.
+pub trait FleetPlacement: Send + Sync {
+    /// Return the id of a candidate host that already holds the fenced snapshot
+    /// `snapshot_id` for `session_id` on `target_os`, or `None` when no such host
+    /// is known (in which case the server provisions fresh and M2 fetches whatever
+    /// is missing). Implementations resolve this by the same content-addressed
+    /// presence check M2 uses (`has_blob` over the snapshot's blobs); they MUST NOT
+    /// return a host that does not actually hold the content, because M2 verifies
+    /// everything it uses regardless.
+    fn preferred_host(
+        &self,
+        session_id: &str,
+        target_os: OperatingSystem,
+        snapshot_id: &SnapshotId,
+    ) -> Option<String>;
+}
+
+/// A placement seam that never expresses a preference: the server always
+/// provisions fresh (the M1 behavior). Use when there is no fleet directory to
+/// consult; correctness is unaffected (M2 simply fetches everything missing).
+pub struct NoFleetPlacement;
+
+impl FleetPlacement for NoFleetPlacement {
+    fn preferred_host(
+        &self,
+        _session_id: &str,
+        _target_os: OperatingSystem,
+        _snapshot_id: &SnapshotId,
+    ) -> Option<String> {
+        None
+    }
+}
+
+/// M3 teardown snapshot-publish seam: flush/publish the previous leader's final
+/// fenced snapshot into the content-addressed store so OTHER hosts recognize it
+/// via `has_blob`.
+///
+/// This is the **producer** side of the exact presence-skip M2 consumes: it
+/// writes the fenced snapshot's blobs into the shared content-addressed store,
+/// which is precisely what makes a later host's `has_blob` report the content as
+/// present (turning a future M2 import into a cache hit). It does NOT materialize
+/// a working tree and does NOT constitute a second migration path — it only
+/// populates the CAS that the one M2 import reads.
+///
+/// Production wires this to the AgentFS snapshot/blob publish surface; tests
+/// supply an in-memory double backed by a real [`agentfs_cas::DiskBlobStore`], so
+/// the published blobs are the very ones `has_blob` later reports present.
+#[async_trait]
+pub trait SnapshotPublisher: Send + Sync {
+    /// Publish the previous leader's final fenced snapshot (identified by its
+    /// content-addressed [`SnapshotId`]) to the content-addressed store during
+    /// teardown. Returns the number of blobs published (newly written), which may
+    /// be zero when the store already held them. Idempotent.
+    async fn publish_fenced_snapshot(
+        &self,
+        session_id: &str,
+        snapshot_id: &SnapshotId,
+    ) -> Result<usize, String>;
+}
+
+/// A publisher that publishes nothing — the M1 behavior. Use when there is no
+/// content-addressed store to flush into; correctness is unaffected (a future
+/// migration simply fetches+verifies the content as M2 always would).
+pub struct NoSnapshotPublisher;
+
+#[async_trait]
+impl SnapshotPublisher for NoSnapshotPublisher {
+    async fn publish_fenced_snapshot(
+        &self,
+        _session_id: &str,
+        _snapshot_id: &SnapshotId,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
+}
+
 /// A validated switch-os request the server received at the M1 handoff seam.
 #[derive(Debug, Clone)]
 pub struct SwitchOsRequest {
@@ -166,6 +294,13 @@ pub struct SwitchOsRequest {
     /// requesting the handoff (M0). The server confirms only once it holds a
     /// recorded history that reaches this sequence.
     pub flushed_seq: u64,
+    /// The content-addressed identity of the leader's final fenced snapshot
+    /// (captured at the migration fence, M2's `FencedSnapshot::snapshot_id`). M3
+    /// uses it to (a) ask [`FleetPlacement`] whether any candidate host already
+    /// holds it and (b) publish it to the content-addressed store during teardown.
+    /// `None` when the fence identity is not known at request time; M3's
+    /// optimizations are then skipped and the migration behaves exactly as in M1/M2.
+    pub fenced_snapshot_id: Option<SnapshotId>,
 }
 
 /// The outcome of a completed switch-os handoff (M1).
@@ -186,6 +321,15 @@ pub struct SwitchOsOutcome {
     pub target_lease_id: String,
     /// The source lease id that was retired, when the source was lease-backed.
     pub retired_source_lease_id: Option<String>,
+    /// M3 placement: the fleet host the server preferred because it already held
+    /// the fenced snapshot (a synced follower's host), when one was found. `None`
+    /// means no host held the snapshot (or placement was not consulted) and the
+    /// target was provisioned fresh — correctness is identical either way.
+    pub preferred_host: Option<String>,
+    /// M3 teardown: the number of blobs the previous leader's final fenced
+    /// snapshot published into the content-addressed store during teardown, so
+    /// other hosts recognize the content via `has_blob`.
+    pub published_blobs: usize,
 }
 
 /// Failures from carrying out a switch-os handoff.
@@ -228,6 +372,10 @@ pub enum SwitchOsError {
     /// Persisting a lifecycle event / status failed.
     #[error("failed to record switch-os handoff: {0}")]
     Record(String),
+    /// Publishing the previous leader's final fenced snapshot to the
+    /// content-addressed store during teardown failed (M3, post-confirmation).
+    #[error("failed to publish fenced snapshot on teardown: {0}")]
+    Publish(String),
 }
 
 impl From<SwitchOsError> for ServerError {
@@ -252,11 +400,21 @@ pub struct SwitchOsOrchestrator {
     tenant: TenantContext,
     policy: Arc<dyn SwitchOsPolicy>,
     provisioner: Arc<dyn TargetExecutorProvisioner>,
+    /// M3 fleet-placement seam. Defaults to [`NoFleetPlacement`] (always provision
+    /// fresh) so M1/M2 behavior is preserved unless a fleet directory is wired.
+    placement: Arc<dyn FleetPlacement>,
+    /// M3 teardown snapshot-publish seam. Defaults to [`NoSnapshotPublisher`].
+    publisher: Arc<dyn SnapshotPublisher>,
 }
 
 impl SwitchOsOrchestrator {
     /// Build an orchestrator over the durable-lease pool, the session store, an
     /// entitlement policy, and the provisioning boundary.
+    ///
+    /// The M3 fleet-placement and teardown snapshot-publish seams default to the
+    /// no-op implementations ([`NoFleetPlacement`] / [`NoSnapshotPublisher`]), so
+    /// this constructor yields exactly the M1/M2 behavior. Use
+    /// [`Self::with_fleet_optimization`] to wire the M3 optimization.
     pub fn new(
         pool: AnyPool,
         session_store: Arc<dyn SessionStore>,
@@ -270,7 +428,24 @@ impl SwitchOsOrchestrator {
             tenant,
             policy,
             provisioner,
+            placement: Arc::new(NoFleetPlacement),
+            publisher: Arc::new(NoSnapshotPublisher),
         }
+    }
+
+    /// Enable the M3 optimization by wiring the fleet-placement preference and the
+    /// teardown snapshot-publish. Purely a performance path: it changes which host
+    /// M2 runs on (and how much its `has_blob` presence-skip already covers) and
+    /// populates the content-addressed store on teardown; it does not change the
+    /// migration's correctness.
+    pub fn with_fleet_optimization(
+        mut self,
+        placement: Arc<dyn FleetPlacement>,
+        publisher: Arc<dyn SnapshotPublisher>,
+    ) -> Self {
+        self.placement = placement;
+        self.publisher = publisher;
+        self
     }
 
     /// Carry out the full switch-os handoff for `request`.
@@ -324,13 +499,22 @@ impl SwitchOsOrchestrator {
         // --- (2) Local agent exits cleanly; session transitions to Dormant ----
         self.transition_to_dormant(&request.session_id).await?;
 
-        // --- (3) Provision the target-OS executor (fresh, or the pinned one) --
+        // --- (M3) Fleet placement: prefer a host that already holds the fence --
+        // When a pin is present it is authoritative; otherwise ask the placement
+        // seam whether a candidate host (e.g. a synced follower's host) already
+        // holds the fenced snapshot, so M2's content-addressed import is a cache
+        // hit. A `None` result means provision fresh — the migration still
+        // succeeds and M2 fetches+verifies whatever is missing (identical result).
+        let preferred_host = self.resolve_preferred_host(&request);
+
+        // --- (3) Provision the target-OS executor (fresh, pinned, or preferred) -
         let target = self
             .provisioner
             .provision_target(
                 &request.session_id,
                 request.target_os,
                 request.pinned_executor.as_deref(),
+                preferred_host.as_deref(),
             )
             .await
             .map_err(SwitchOsError::Provision)?;
@@ -341,8 +525,12 @@ impl SwitchOsOrchestrator {
         let target_lease_id = format!("switch-os-{}-{}", request.session_id, target.executor_id);
         self.intend_target_lease(&target_lease_id, &request, &target).await?;
 
-        // --- (3) Retire the OLD lease (mark_desired_terminated + teardown) ----
+        // --- (3 / M3) Retire the OLD lease + publish its final fenced snapshot -
+        // Retirement drives the standard teardown; the M3 publish flushes the
+        // previous leader's final fenced snapshot into the content-addressed store
+        // so other hosts recognize it via `has_blob` on a future migration.
         let retired_source_lease_id = self.retire_source_lease(&request).await?;
+        let published_blobs = self.publish_fenced_snapshot_on_teardown(&request).await?;
 
         // --- (4) Emit the session-leadership-migration event ------------------
         self.emit_migration_event(&request, &target).await?;
@@ -355,7 +543,40 @@ impl SwitchOsOrchestrator {
             flushed_seq: request.flushed_seq,
             target_lease_id,
             retired_source_lease_id,
+            preferred_host,
+            published_blobs,
         })
+    }
+
+    /// M3 placement: resolve the preferred target host. An explicit `--executor`
+    /// pin is authoritative and suppresses the preference (the operator asked for a
+    /// specific machine). Otherwise, when the fenced snapshot identity is known,
+    /// ask the [`FleetPlacement`] seam whether a candidate host already holds it.
+    fn resolve_preferred_host(&self, request: &SwitchOsRequest) -> Option<String> {
+        if request.pinned_executor.is_some() {
+            return None;
+        }
+        let snapshot_id = request.fenced_snapshot_id.as_ref()?;
+        self.placement
+            .preferred_host(&request.session_id, request.target_os, snapshot_id)
+    }
+
+    /// M3 teardown: publish the previous leader's final fenced snapshot to the
+    /// content-addressed store so other hosts recognize it via `has_blob`. A no-op
+    /// when the fence identity is unknown or the default [`NoSnapshotPublisher`] is
+    /// wired. This only populates the CAS the M2 presence-skip reads — it is not a
+    /// second materialization path.
+    async fn publish_fenced_snapshot_on_teardown(
+        &self,
+        request: &SwitchOsRequest,
+    ) -> Result<usize, SwitchOsError> {
+        let Some(snapshot_id) = request.fenced_snapshot_id.as_ref() else {
+            return Ok(0);
+        };
+        self.publisher
+            .publish_fenced_snapshot(&request.session_id, snapshot_id)
+            .await
+            .map_err(SwitchOsError::Publish)
     }
 
     /// The highest AHR sequence the server currently holds for the session,

@@ -92,6 +92,7 @@ impl TargetExecutorProvisioner for RecordingProvisioner {
         session_id: &str,
         target_os: OperatingSystem,
         pinned_executor: Option<&str>,
+        preferred_host: Option<&str>,
     ) -> Result<ProvisionedTarget, String> {
         self.provisioned.lock().await.push((
             session_id.to_string(),
@@ -101,8 +102,11 @@ impl TargetExecutorProvisioner for RecordingProvisioner {
         if let Some(msg) = &self.fail_provision {
             return Err(msg.clone());
         }
+        // Precedence mirrors production: an explicit pin wins; otherwise honor the
+        // M3 placement preference; otherwise provision fresh.
         let executor_id = pinned_executor
             .map(str::to_string)
+            .or_else(|| preferred_host.map(str::to_string))
             .or_else(|| self.fixed_target.clone())
             .unwrap_or_else(|| format!("fresh-{}-{:?}", session_id, target_os).to_lowercase());
         Ok(ProvisionedTarget {
@@ -300,6 +304,7 @@ async fn e2e_switch_os_provisions_target_and_retires_source() {
             target_os: OperatingSystem::Windows,
             pinned_executor: None,
             flushed_seq: 5,
+            fenced_snapshot_id: None,
         })
         .await
         .expect("handoff succeeds");
@@ -380,6 +385,7 @@ async fn e2e_switch_os_provisions_pinned_target_and_retires_source() {
             target_os: OperatingSystem::Windows,
             pinned_executor: Some(pinned.to_string()),
             flushed_seq: 3,
+            fenced_snapshot_id: None,
         })
         .await
         .expect("handoff succeeds");
@@ -427,6 +433,7 @@ async fn test_switch_os_preconfirm_failure_keeps_session_local() {
             target_os: OperatingSystem::Macos,
             pinned_executor: None,
             flushed_seq: 4,
+            fenced_snapshot_id: None,
         })
         .await
         .expect_err("denied switch must fail before confirmation");
@@ -489,6 +496,7 @@ async fn test_switch_os_preconfirm_failure_keeps_session_local() {
             target_os: OperatingSystem::Macos,
             pinned_executor: None,
             flushed_seq: 99, // more than the 4 frames the server holds
+            fenced_snapshot_id: None,
         })
         .await
         .expect_err("must refuse to confirm without the full flushed history");
@@ -537,6 +545,7 @@ async fn test_leadership_migration_event_emitted() {
             target_os: OperatingSystem::Linux,
             pinned_executor: Some("linux-target-9".to_string()),
             flushed_seq: 7,
+            fenced_snapshot_id: None,
         })
         .await
         .expect("handoff succeeds");

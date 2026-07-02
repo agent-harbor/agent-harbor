@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — the ah agent command namespace and the switch-os command surface that flushes AHR and requests a handoff.
-  :last_updated: 2026-06-25
-  :current_milestone: M0
+  :next_steps: Initiative complete through M3 — switch-os handoff, content-addressed working-tree materialization, and the fleet-placement/presence-skip optimization are implemented and verified.
+  :last_updated: 2026-07-02
+  :current_milestone: M3
   :executive_summary: Planned: ah agent command switch-os migrates a session's leader by launching a fresh agent on a target-OS executor, carrying recorded history and VCS-tracked state via the existing content-addressed import (content already present is a verified cache hit), continuing the session there.
   :END:
 
@@ -95,22 +95,22 @@
 
 ** M3: Content-Addressed Presence-Skip & Fleet Placement (optimization)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :external_prereqs: Multi-OS-Testing.md
    :END:
 
 *** Deliverables
-    - [ ] Placement: when migrating within a multi-OS fleet, prefer launching the new leader on a host that already holds the fenced snapshot (e.g. a synced follower's host), so the M2 materialization is a cache hit
-    - [ ] Ensure the previous leader's teardown flushes/publishes its final fenced snapshot to the content-addressed store so other hosts can recognize it via =has_blob=
-    - [ ] Verify the optimization is purely a performance path: correctness is identical whether or not the target already holds the snapshot (same content-addressed import, same verification)
-    - [ ] DRY: the fast case resolves to the SAME =has_blob=/verified-import seam as M2 — no parallel "promotion" code path
+    - [X] Placement: when migrating within a multi-OS fleet, prefer launching the new leader on a host that already holds the fenced snapshot (e.g. a synced follower's host), so the M2 materialization is a cache hit
+    - [X] Ensure the previous leader's teardown flushes/publishes its final fenced snapshot to the content-addressed store so other hosts can recognize it via =has_blob=
+    - [X] Verify the optimization is purely a performance path: correctness is identical whether or not the target already holds the snapshot (same content-addressed import, same verification)
+    - [X] DRY: the fast case resolves to the SAME =has_blob=/verified-import seam as M2 — no parallel "promotion" code path
 
 *** Verification
     - test_name: e2e_switch_os_skips_transfer_when_snapshot_present
       description: Launching the new leader on a host that already holds the fenced snapshot performs zero (or minimal) blob fetches while producing an identical, verified working tree
-      status: pending
+      status: passing
 
     - test_name: test_switch_os_correctness_independent_of_presence
       description: The migrated working tree and continued session are identical whether the target started with the snapshot present or absent
-      status: pending
+      status: passing
