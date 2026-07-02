@@ -19,7 +19,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Tests run: `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-proc-inspect test_linux_syscall_sleeping` passed: 1 test run, 1 passed, 73 skipped.
    - Remaining failures: archived baseline drops from 24 to 23 expected failures once the current changes are included; terminal remains active and the next pass should target a high-leverage unresolved cluster.
 1.1 completed - JUnit failure triage:
-   - Commit SHA(s): TBD after commit.
+   - Commit SHA(s): `55952ad`.
    - Closed: open item 1. `target/nextest/default/junit.xml` and `.ah/failed-tests-2026-07-02.txt` were reconciled into concrete clusters; the generic triage item was removed from `# Open Items`.
    - Before/after counts: archived baseline remains 17847 total, 17822 passed, 25 JUnit failed/error entries, 0 errors, 0 skipped. No fresh full baseline was run. Existing completed passes account for 2 entries (`ah-cli::milestone_lint_hot_upgrade_packaging_docs`, `ah-proc-inspect::linux::tests::test_linux_syscall_sleeping`), so expected unresolved remains 23 before a fresh `just test-rust`.
    - Cluster map for the 23 unresolved entries:
