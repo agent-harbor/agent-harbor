@@ -33,8 +33,10 @@ request):
   depends on input still awaited from the user; steer toward independent work instead and leave
   the dependent area for the user.
 - The bias may differ per open request because it grows with elapsed time. Worked examples:
-  _bias 0.1_ → defer the product call, steer to independent work; _bias 0.6_ → if a
-  recommendation already exists, act on it; _bias 0.9_ → decide and move on per the goals.
+  _bias 0.1_ → defer the product call; steer the implementer onto plan items that are
+  **independent** of the awaited answer and do **not** expand the dependent area; _bias 0.6_ →
+  if a recommendation already exists, act on it, otherwise research then decide; _bias 0.9_ →
+  decide and move on, aligned with the authoritative requirements.
 
 If you decide to act on a question and a recommendation already exists for it, **follow your
 own recommendation**. If you decide to act and none exists, perform the heavy web research

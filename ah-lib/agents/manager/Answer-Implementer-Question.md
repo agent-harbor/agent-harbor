@@ -28,6 +28,17 @@ Procedure:
 Pick the answer that best advances the goals while honoring any choice the user has already
 expressed in preferences or the instructions inbox.
 
+Interpret the `AUTONOMY_BIAS` value (computed by the system from the configured curve and the
+time elapsed since this request was created — it grows the longer the user has not responded).
+Worked examples:
+
+- **bias 0.1** (early, still deferring) → do not answer the product question yourself; leave it
+  open for the human and do not expand any work that depends on the awaited answer.
+- **bias 0.6** (curve has ramped) → if a recommendation already exists, answer by following it;
+  otherwise research first, then answer.
+- **bias 0.9** (waited past the ramp) → decide and answer aligned with the authoritative
+  requirements so the session resumes.
+
 ## Injected Context
 
 - The question and its options: {{QUESTION}}

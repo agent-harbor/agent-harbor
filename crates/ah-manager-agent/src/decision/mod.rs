@@ -35,6 +35,11 @@
 //!   features); only the spec-root **location** is injected, never the content.
 //! - [`ConsentBoundary`] — the consent/safety configuration governing which
 //!   decisions/questions the Manager may act on vs. defer to the human.
+//! - [`AutonomyCurve`] — the pure, configurable autonomy-bias curve (MDM M2):
+//!   the effective bias for a decision is a function of the elapsed time since
+//!   its feedback request was created. The system evaluates it per outstanding
+//!   request and injects the result as `{{AUTONOMY_BIAS}}`; the curve never
+//!   reads a wall clock (elapsed time is passed in), keeping it deterministic.
 //! - [`DecisionFramework`] — ties the above together: pick the situation from a
 //!   [`DecisionPoint`], assemble the prompt, ask the [`ManagerLlm`] boundary,
 //!   parse the response into a [`ManagerAction`], and clamp it to the consent
@@ -49,6 +54,7 @@
 
 mod action;
 mod authoritative;
+pub(crate) mod autonomy;
 mod boundary;
 mod context;
 mod framework;
@@ -58,6 +64,7 @@ mod situation;
 
 pub use action::{ManagerAction, ManagerActionKind, ParseActionError};
 pub use authoritative::{AuthoritativeRequirements, AuthoritativeRequirementsError};
+pub use autonomy::AutonomyCurve;
 pub use boundary::{ConsentBoundary, ConsentDecision};
 pub use context::{DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest};
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2 — the autonomy-bias curve: anchor the effective bias to the developer's authoritative requirements, vary it with elapsed time since a feedback request, compute it per outstanding decision, and inject it into the Manager prompt.
-  :last_updated: 2026-07-01
-  :current_milestone: M2
+  :next_steps: Implement M3 — research-backed recommendations: heavy-web-research recommendation for a user-feedback question with configurable timing, follow-own-recommendation-when-acting, and the recommendation-provided flag preventing redone research.
+  :last_updated: 2026-07-02
+  :current_milestone: M3
   :executive_summary: Planned: prompt-driven Manager decision-making — on each heartbeat the Manager reviews the implementer and decides how to keep the campaign moving, governed by a time-varying autonomy bias and optional research-backed recommendations; relatively stateless, with minimal per-request state.
   :END:
 
@@ -74,29 +74,29 @@
 
 ** M2: Autonomy Bias & Time-Curve
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Autonomy-bias configuration anchored to the developer's authoritative requirements (read from the spec files, not injected): high autonomy may make product decisions aligned with those goals; low autonomy still prioritizes not stopping progress but avoids expanding any area that depends on still-awaited developer input
-    - [ ] Autonomy-as-a-curve: configure the effective bias as a function of elapsed time since a feedback request was created (e.g. defer early, then become willing to decide after N hours)
-    - [ ] System computes the current effective bias per outstanding decision and injects it into the Manager prompt as a template variable; the prompt interprets it with worked examples
-    - [ ] Minimal per-request decision state (feedback requested + timestamp; recommendation-provided flag)
-    - [ ] Heartbeat-driven revisiting of outstanding decisions, re-evaluating the curve at each wake
+    - [X] Autonomy-bias configuration anchored to the developer's authoritative requirements (read from the spec files, not injected): high autonomy may make product decisions aligned with those goals; low autonomy still prioritizes not stopping progress but avoids expanding any area that depends on still-awaited developer input — the effective bias is computed by =AutonomyCurve= (=decision::autonomy=) and only the spec-root location is injected (=AuthoritativeRequirements::read= remains the reader); the prompt worked examples (=Heartbeat-Decision.md=, =Answer-Implementer-Question.md=) tell low-autonomy to steer to independent work and NOT expand the dependent area, high-autonomy to decide aligned with the authoritative requirements
+    - [X] Autonomy-as-a-curve: the effective bias is a pure, configurable function of elapsed time since a feedback request was created (defer at =initial= for =defer_for=, ramp to =plateau= over =ramp=) — =AutonomyCurve::bias_at= / =bias_at_ms=, never reading a wall clock
+    - [X] System computes the current effective bias per outstanding decision and injects it into the Manager prompt as a template variable — =DecisionContext::recompute_bias= evaluates the curve per =OutstandingRequest= and stamps both each request's =bias= and the wake's ={{AUTONOMY_BIAS}}=; the prompt interprets it with worked examples
+    - [X] Minimal per-request decision state (feedback requested + timestamp; recommendation-provided flag) — =OutstandingRequest= carries =created_at_ms= (+ derived =elapsed_ms=) and =has_recommendation=, built via =OutstandingRequest::opened=
+    - [X] Heartbeat-driven revisiting of outstanding decisions, re-evaluating the curve at each wake — =OutstandingRequest::refresh= / =DecisionContext::recompute_bias= recompute elapsed time from the recorded timestamp at each heartbeat, so the injected bias climbs the curve deterministically
 
 *** Verification
     - test_name: test_autonomy_curve_bias_computed_and_injected
       description: For a given curve and elapsed time, the system computes the expected bias value and injects it into the Manager prompt template
-      status: pending
+      status: passing
 
     - test_name: test_low_autonomy_avoids_dependent_expansion
       description: Under low autonomy the Manager keeps progress on independent work but does not expand areas dependent on awaited user input; under high autonomy it may decide aligned with authoritative requirements
-      status: pending
+      status: passing
 
     - test_name: test_heartbeat_revisits_outstanding_decisions
       description: Successive heartbeats re-evaluate the autonomy curve for an outstanding feedback request as elapsed time grows
-      status: pending
+      status: passing
 
 ** M3: Research-Backed Recommendations
    :PROPERTIES:

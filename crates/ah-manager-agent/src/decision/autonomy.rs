@@ -1,0 +1,206 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The autonomy-bias **curve** (Manager-Decision-Making M2).
+//!
+//! Per `specs/Public/Manager-Agent.md` §"Autonomy bias", how freely the Manager
+//! acts is governed by a configurable **autonomy bias** that is
+//!
+//! 1. **anchored to the developer's authoritative requirements** — read from the
+//!    project spec files, never injected as content
+//!    ([`AuthoritativeRequirements`](crate::decision::AuthoritativeRequirements));
+//!    and
+//! 2. **a curve over time** — the *effective* bias for a given decision grows
+//!    with the **elapsed time since that feedback request was created** (defer
+//!    early, become willing to decide after N hours).
+//!
+//! # Purity / determinism
+//!
+//! [`AutonomyCurve::bias_at`] is a **pure function** of the elapsed time it is
+//! given — it never reads a wall clock. Callers pass the elapsed duration
+//! explicitly (the system measures it once, from the request's recorded
+//! `created_at`, at each heartbeat), so both the computation and the tests that
+//! assert on it are fully deterministic, exactly as the initiative's
+//! TEST-DETERMINISM note requires.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// The autonomy-bias curve: a pure, configurable mapping from *elapsed time
+/// since a feedback request was created* to an effective autonomy bias in
+/// `0.0..=1.0`.
+///
+/// The curve is a clamped linear ramp with a defer window:
+///
+/// ```text
+/// bias
+///  ^
+///  |                     ______________  plateau
+///  |                    /
+///  |                   /
+///  |__________________/                  <- ramp over `ramp` seconds
+///  | initial (defer)  ^
+///  +------------------|----------------------> elapsed
+///                   defer_for
+/// ```
+///
+/// - For the first `defer_for`, the effective bias stays at `initial` (defer to
+///   the human early).
+/// - Over the next `ramp`, it rises linearly from `initial` to `plateau`.
+/// - After `defer_for + ramp` it stays at `plateau` (willing to decide).
+///
+/// Three knobs (`initial`, `plateau`, `defer_for`+`ramp`) express the whole
+/// spec-described behavior ("defer for the first hours, then become willing to
+/// decide after ~3 hours") while remaining a single closed-form function.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AutonomyCurve {
+    /// The bias while still within the defer window (early, low autonomy).
+    /// Clamped into `0.0..=1.0`.
+    pub initial: f64,
+    /// The bias the curve plateaus at once fully ramped (willing to decide).
+    /// Clamped into `0.0..=1.0`.
+    pub plateau: f64,
+    /// How long to hold at `initial` before the ramp begins.
+    pub defer_for: Duration,
+    /// How long the linear ramp from `initial` to `plateau` takes.
+    pub ramp: Duration,
+}
+
+impl AutonomyCurve {
+    /// The default curve: defer (bias `0.1`) for the first hour, then ramp over
+    /// two hours to a willing-to-decide plateau (bias `0.9`) — i.e. by ~3 hours
+    /// the Manager is willing to make the product decision and move on, matching
+    /// the worked example in `specs/Public/Manager-Agent.md` §Autonomy bias.
+    pub fn default_curve() -> Self {
+        Self {
+            initial: 0.1,
+            plateau: 0.9,
+            defer_for: Duration::from_secs(60 * 60),
+            ramp: Duration::from_secs(2 * 60 * 60),
+        }
+    }
+
+    /// A **flat** curve that always returns `bias` regardless of elapsed time.
+    /// Useful for a fixed-autonomy configuration (and as the neutral `0.5`
+    /// placeholder MDM M0 used, now expressed as a degenerate curve).
+    pub fn flat(bias: f64) -> Self {
+        Self {
+            initial: bias,
+            plateau: bias,
+            defer_for: Duration::ZERO,
+            ramp: Duration::ZERO,
+        }
+    }
+
+    /// The effective autonomy bias for a decision whose feedback request was
+    /// created `elapsed` ago.
+    ///
+    /// Pure: depends only on `self` and `elapsed`. The result is always clamped
+    /// into `0.0..=1.0`.
+    pub fn bias_at(&self, elapsed: Duration) -> f64 {
+        let initial = self.initial.clamp(0.0, 1.0);
+        let plateau = self.plateau.clamp(0.0, 1.0);
+
+        let e = elapsed.as_secs_f64();
+        let defer = self.defer_for.as_secs_f64();
+        let ramp = self.ramp.as_secs_f64();
+
+        let raw = if e <= defer {
+            initial
+        } else if ramp <= 0.0 || e >= defer + ramp {
+            plateau
+        } else {
+            let t = (e - defer) / ramp; // 0.0..1.0 across the ramp
+            initial + (plateau - initial) * t
+        };
+        raw.clamp(0.0, 1.0)
+    }
+
+    /// The effective bias for `elapsed_ms` milliseconds of elapsed time (the
+    /// wire form the per-request decision state carries).
+    pub fn bias_at_ms(&self, elapsed_ms: u64) -> f64 {
+        self.bias_at(Duration::from_millis(elapsed_ms))
+    }
+}
+
+impl Default for AutonomyCurve {
+    fn default() -> Self {
+        Self::default_curve()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "expected {b}, got {a}");
+    }
+
+    #[test]
+    fn defers_early_then_ramps_to_plateau() {
+        let c = AutonomyCurve::default_curve();
+        // Within the defer window → initial.
+        approx(c.bias_at(Duration::ZERO), 0.1);
+        approx(c.bias_at(Duration::from_secs(30 * 60)), 0.1);
+        approx(c.bias_at(Duration::from_secs(60 * 60)), 0.1);
+        // Midway through the 2h ramp (2h total elapsed = 1h into ramp) → halfway
+        // between initial and plateau.
+        approx(c.bias_at(Duration::from_secs(2 * 60 * 60)), 0.5);
+        // After defer + ramp (3h) → plateau, and it stays there.
+        approx(c.bias_at(Duration::from_secs(3 * 60 * 60)), 0.9);
+        approx(c.bias_at(Duration::from_secs(10 * 60 * 60)), 0.9);
+    }
+
+    #[test]
+    fn is_monotonic_non_decreasing() {
+        let c = AutonomyCurve::default_curve();
+        let mut prev = 0.0;
+        for mins in (0..=240).step_by(5) {
+            let b = c.bias_at(Duration::from_secs(mins * 60));
+            assert!(b + 1e-12 >= prev, "curve dipped at {mins}m: {b} < {prev}");
+            prev = b;
+        }
+    }
+
+    #[test]
+    fn flat_curve_is_constant() {
+        let c = AutonomyCurve::flat(0.5);
+        approx(c.bias_at(Duration::ZERO), 0.5);
+        approx(c.bias_at(Duration::from_secs(9_999)), 0.5);
+    }
+
+    #[test]
+    fn clamps_out_of_range_config() {
+        let c = AutonomyCurve {
+            initial: -3.0,
+            plateau: 5.0,
+            defer_for: Duration::ZERO,
+            ramp: Duration::from_secs(100),
+        };
+        approx(c.bias_at(Duration::ZERO), 0.0);
+        approx(c.bias_at(Duration::from_secs(1_000)), 1.0);
+    }
+
+    #[test]
+    fn bias_at_ms_matches_duration() {
+        let c = AutonomyCurve::default_curve();
+        approx(
+            c.bias_at_ms(2 * 60 * 60 * 1000),
+            c.bias_at(Duration::from_secs(2 * 60 * 60)),
+        );
+    }
+
+    #[test]
+    fn zero_ramp_steps_to_plateau_after_defer() {
+        let c = AutonomyCurve {
+            initial: 0.2,
+            plateau: 0.8,
+            defer_for: Duration::from_secs(60),
+            ramp: Duration::ZERO,
+        };
+        approx(c.bias_at(Duration::from_secs(60)), 0.2);
+        approx(c.bias_at(Duration::from_secs(61)), 0.8);
+    }
+}

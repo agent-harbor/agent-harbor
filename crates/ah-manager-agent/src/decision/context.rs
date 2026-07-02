@@ -134,25 +134,87 @@ impl DecisionPoint {
 }
 
 /// One outstanding user-feedback request the Manager should be aware of, with
-/// the per-request state that drives the autonomy decision.
+/// the **minimal per-request decision state** that drives the autonomy decision
+/// (MDM M2 deliverable 4):
 ///
-/// The bias *computation* is M2; here `bias` is a system-injected input (a
-/// neutral placeholder is fine for M0). This models the
-/// `{{OUTSTANDING_REQUESTS}}` template variable.
+/// - *feedback requested + timestamp* — modeled by `created_at_ms` (when the
+///   request was opened) from which `elapsed_ms` is derived at each wake, and
+/// - *recommendation-provided flag* — `has_recommendation` (M3 populates it; M2
+///   only tracks it so the curve can factor it in and M3 avoids redoing work).
+///
+/// The effective autonomy `bias` is **computed** (MDM M2) by evaluating the
+/// configured [`AutonomyCurve`](crate::decision::AutonomyCurve) at `elapsed_ms`
+/// — no longer the neutral placeholder MDM M0 accepted. Use
+/// [`OutstandingRequest::opened`] to build one and
+/// [`OutstandingRequest::refresh`] to re-evaluate the curve at a heartbeat.
+///
+/// This models the `{{OUTSTANDING_REQUESTS}}` template variable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutstandingRequest {
     /// The feedback-request id.
     pub request_id: String,
     /// The question text.
     pub question: String,
-    /// Milliseconds elapsed since the request was created.
+    /// When the feedback request was created, as milliseconds since the
+    /// campaign/session epoch. The per-request timestamp of decision state;
+    /// `elapsed_ms` is `now_ms - created_at_ms` measured by the system (never a
+    /// wall clock inside the pure curve).
+    pub created_at_ms: u64,
+    /// Milliseconds elapsed since the request was created, as of the last
+    /// [`refresh`](OutstandingRequest::refresh) (or construction).
     pub elapsed_ms: u64,
     /// The system-computed effective autonomy bias for this request in
-    /// `0.0..=1.0` (M2 computes the curve; M0 accepts it as an input).
+    /// `0.0..=1.0`, produced by evaluating the autonomy curve at `elapsed_ms`
+    /// (MDM M2).
     pub bias: f64,
     /// Whether a research-backed recommendation already exists for this request
-    /// (the minimal per-request state; M3 produces the recommendation).
+    /// (the recommendation-provided flag of the per-request state; M3 produces
+    /// the recommendation).
     pub has_recommendation: bool,
+}
+
+impl OutstandingRequest {
+    /// Open a new outstanding request created at `created_at_ms` and evaluate
+    /// its effective bias against `curve` as of `now_ms`.
+    ///
+    /// `elapsed_ms` is `now_ms.saturating_sub(created_at_ms)`; the bias is
+    /// `curve.bias_at_ms(elapsed_ms)`. Both timestamps are supplied by the
+    /// caller so the computation stays deterministic and clock-free.
+    pub fn opened(
+        request_id: impl Into<String>,
+        question: impl Into<String>,
+        created_at_ms: u64,
+        now_ms: u64,
+        curve: &crate::decision::autonomy::AutonomyCurve,
+    ) -> Self {
+        let elapsed_ms = now_ms.saturating_sub(created_at_ms);
+        Self {
+            request_id: request_id.into(),
+            question: question.into(),
+            created_at_ms,
+            elapsed_ms,
+            bias: curve.bias_at_ms(elapsed_ms),
+            has_recommendation: false,
+        }
+    }
+
+    /// Re-evaluate the autonomy curve for this request as of `now_ms` (a
+    /// heartbeat wake). Recomputes `elapsed_ms` from the recorded
+    /// `created_at_ms` and updates `bias` from `curve`. Returns the new bias.
+    ///
+    /// This is the per-request half of heartbeat-driven revisiting (MDM M2
+    /// deliverable 5): each wake advances elapsed time, so the curve yields a
+    /// (non-decreasing) effective bias without any state beyond the recorded
+    /// creation timestamp.
+    pub fn refresh(
+        &mut self,
+        now_ms: u64,
+        curve: &crate::decision::autonomy::AutonomyCurve,
+    ) -> f64 {
+        self.elapsed_ms = now_ms.saturating_sub(self.created_at_ms);
+        self.bias = curve.bias_at_ms(self.elapsed_ms);
+        self.bias
+    }
 }
 
 /// The system-assembled context injected into a situation's template
@@ -170,10 +232,18 @@ pub struct DecisionContext {
     /// Outstanding feedback requests with elapsed time + computed bias +
     /// recommendation state (`{{OUTSTANDING_REQUESTS}}`).
     pub outstanding_requests: Vec<OutstandingRequest>,
-    /// The effective autonomy bias for this wake (`{{AUTONOMY_BIAS}}`), a
-    /// system input in `0.0..=1.0`. M2 computes it; M0 takes a fixed/neutral
-    /// value.
+    /// The effective autonomy bias for this wake (`{{AUTONOMY_BIAS}}`), in
+    /// `0.0..=1.0`. Computed by evaluating [`autonomy_curve`] at the most
+    /// pressing outstanding request's elapsed time (MDM M2); a flat curve
+    /// reproduces the MDM M0 fixed value.
+    ///
+    /// [`autonomy_curve`]: DecisionContext::autonomy_curve
     pub autonomy_bias: f64,
+    /// The configured autonomy-bias curve (MDM M2). The system evaluates it per
+    /// outstanding request to compute each request's effective bias and this
+    /// wake's [`autonomy_bias`](Self::autonomy_bias). Defaults to
+    /// [`AutonomyCurve::default_curve`].
+    pub autonomy_curve: crate::decision::autonomy::AutonomyCurve,
     /// The instructions inbox contents (`{{INSTRUCTIONS_INBOX}}`).
     pub instructions_inbox: Option<String>,
     /// User preferences (`{{USER_PREFERENCES}}`).
@@ -188,14 +258,58 @@ pub struct DecisionContext {
 }
 
 impl DecisionContext {
-    /// A neutral-bias context (bias 0.5) with the given spec root. Convenience
-    /// for M0 where the bias computation (M2) is not yet wired.
+    /// A neutral-bias context (bias 0.5) with the given spec root, backed by a
+    /// **flat** curve at 0.5 so the effective bias does not vary with time.
+    /// Convenience for callers/tests that want the pre-M2 fixed behavior.
     pub fn neutral(spec_root: impl Into<String>) -> Self {
         Self {
             autonomy_bias: 0.5,
+            autonomy_curve: crate::decision::autonomy::AutonomyCurve::flat(0.5),
             spec_root: Some(spec_root.into()),
             ..Default::default()
         }
+    }
+
+    /// Build a context anchored to the given spec root and autonomy `curve`
+    /// (MDM M2). The effective `autonomy_bias` is computed by
+    /// [`recompute_bias`](Self::recompute_bias) at `now_ms` from the outstanding
+    /// requests (call it after populating `outstanding_requests`).
+    pub fn with_curve(
+        spec_root: impl Into<String>,
+        curve: crate::decision::autonomy::AutonomyCurve,
+    ) -> Self {
+        Self {
+            autonomy_curve: curve,
+            autonomy_bias: curve.initial.clamp(0.0, 1.0),
+            spec_root: Some(spec_root.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Re-evaluate the autonomy curve for **every** outstanding request as of
+    /// `now_ms`, and recompute this wake's effective [`autonomy_bias`] as the
+    /// **maximum** per-request bias (the most pressing decision — the one whose
+    /// request has waited longest is the one the Manager is most willing to
+    /// act on).
+    ///
+    /// This is the system-side computation of MDM M2 deliverables 3 (compute
+    /// per outstanding decision) and 5 (heartbeat-driven revisiting): the loop
+    /// driver calls this at each heartbeat with the current time; elapsed time
+    /// grows, so each request's bias climbs its curve. With no outstanding
+    /// requests the effective bias falls back to the curve's `initial` value.
+    ///
+    /// [`autonomy_bias`]: Self::autonomy_bias
+    pub fn recompute_bias(&mut self, now_ms: u64) -> f64 {
+        let curve = self.autonomy_curve;
+        let mut effective = curve.initial.clamp(0.0, 1.0);
+        for req in &mut self.outstanding_requests {
+            let b = req.refresh(now_ms, &curve);
+            if b > effective {
+                effective = b;
+            }
+        }
+        self.autonomy_bias = effective;
+        effective
     }
 
     /// Render `outstanding_requests` as a compact, deterministic block for the
@@ -267,6 +381,7 @@ mod tests {
         ctx.outstanding_requests.push(OutstandingRequest {
             request_id: "fr-1".into(),
             question: "Which DB?".into(),
+            created_at_ms: 0,
             elapsed_ms: 1000,
             bias: 0.5,
             has_recommendation: false,
@@ -274,5 +389,38 @@ mod tests {
         let r = ctx.render_outstanding();
         assert!(r.contains("id=fr-1"));
         assert!(r.contains("bias=0.50"));
+    }
+
+    #[test]
+    fn opened_request_computes_bias_from_curve() {
+        use crate::decision::autonomy::AutonomyCurve;
+        let curve = AutonomyCurve::default_curve();
+        // Created at t=0, evaluated at t=2h → midpoint of the ramp → 0.5.
+        let req = OutstandingRequest::opened("fr-9", "Q?", 0, 2 * 60 * 60 * 1000, &curve);
+        assert_eq!(req.elapsed_ms, 2 * 60 * 60 * 1000);
+        assert!((req.bias - 0.5).abs() < 1e-9);
+        assert!(!req.has_recommendation);
+    }
+
+    #[test]
+    fn recompute_bias_takes_the_most_pressing_request() {
+        use crate::decision::autonomy::AutonomyCurve;
+        let curve = AutonomyCurve::default_curve();
+        let mut ctx = DecisionContext::with_curve("/repo/specs", curve);
+        // A fresh request (still deferring, bias 0.1) and an old one (3h → 0.9).
+        ctx.outstanding_requests.push(OutstandingRequest::opened(
+            "fr-new",
+            "New?",
+            3 * 60 * 60 * 1000,
+            3 * 60 * 60 * 1000,
+            &curve,
+        ));
+        ctx.outstanding_requests
+            .push(OutstandingRequest::opened("fr-old", "Old?", 0, 0, &curve));
+        // Evaluate everything at t=3h: fr-new elapsed 0 → 0.1; fr-old elapsed
+        // 3h → 0.9. The effective bias is the max (most pressing).
+        let effective = ctx.recompute_bias(3 * 60 * 60 * 1000);
+        assert!((effective - 0.9).abs() < 1e-9);
+        assert!((ctx.autonomy_bias - 0.9).abs() < 1e-9);
     }
 }

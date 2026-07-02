@@ -76,6 +76,7 @@ async fn test_manager_decision_framework_action_selection() {
         ctx.outstanding_requests.push(OutstandingRequest {
             request_id: "fr-1".into(),
             question: "Confirm the storage engine?".into(),
+            created_at_ms: 0,
             elapsed_ms: 60_000,
             bias: 0.4,
             has_recommendation: false,
