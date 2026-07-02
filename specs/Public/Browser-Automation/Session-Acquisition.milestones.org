@@ -1,0 +1,221 @@
+#+TITLE: Browser Session Acquisition & Login Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 (foundations) has landed. Next is M2 (browser detection/discovery) which unblocks M4 (real-browser OAuth login) and M6 (session import). M4 is the highest-value item — it fixes the Google-OAuth login block and gives users real browser chrome.
+  :last_updated: 2026-07-02
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make Agent Harbor able to acquire and keep an authenticated provider session (ChatGPT/Gemini/Claude/…) for its managed browser profiles on any user machine, without depending on automating the user's arbitrary installed browser, and without being blocked by identity providers that reject embedded browser frameworks (notably Google OAuth).
+  :related_specs: [[file:README.md][Browser-Automation/README.md]] (Session Acquisition and Browser Strategy) ; [[file:../Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] (Login Acquisition Workflow)
+  :END:
+
+  The =ah ask= / usage-capture / research-brief flows drive an Electron-hosted
+  Chromium against a chat provider's web UI. That works only while the managed
+  browser profile holds a valid session. Acquiring that session is the hard part:
+  Google (and other identity providers) block OAuth sign-in from *embedded
+  browser frameworks* (Electron/CEF/WebView) by policy, which user-agent and
+  fingerprint spoofing cannot reliably defeat.
+
+  *Strategy (see the spec):* separate *session use* from *session acquisition*.
+  Automation runs only in the engine Agent Harbor controls the choice of
+  (Electron/Chromium); its runtime *version* is not pinnable outside dev, so
+  automation must detect it and tolerate a range. Acquisition never automates the
+  user's arbitrary browser: it tries a best-effort import of an existing session,
+  and otherwise walks the user through an interactive login in a browser Agent
+  Harbor can drive — a *real* (non-Electron) browser for OAuth-gated providers,
+  surfaced either as a real top-level window (Agent Harbor running on the user's
+  own machine) or through the WebUI remote view (remote/headless server).
+
+  *Library policy:* prefer mature, permissively-licensed libraries. Cross-browser
+  / cross-OS cookie + profile discovery uses =rookie= (MIT).
+
+* Milestones
+
+** M1: Browser-legitimacy & login UX foundations
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] =ah ask= / =ah research= quiet by default (log level Warn even in debug builds); =-v/--verbose= opt-in; explicit =--log-level= still wins
+    - [x] =ah desktop login-session= lifetime bound to the command, not a clock (=AH_LOGIN_TIMEOUT_SECS=, default = no expiry), threaded end-to-end (Rust client + awaitLogin RPC + Electron poll)
+    - [x] Browser presents as an ordinary browser: SwiftShader software WebGL (working =getContext('webgl')= without a hardware GPU / startup hang) + stealth init script (spoofed WebGL renderer/vendor, =chrome.runtime=, de-duped =navigator.languages=, hidden =navigator.webdriver=), applied to both automation and login windows
+    - [x] =verifyLogin= precedence fix (check logged-out wall first) so an expired session reports "not authenticated" instead of a confusing missing-control error; actionable re-login hint
+    - [x] Per-adapter UI-variant tolerance (fallback selectors + dated observation log; landed for ChatGPT + Gemini current UI)
+    - [x] Specs: Session-Acquisition strategy + rationale, Login-Acquisition Workflow, "version not pinnable at runtime — detect + support a range"
+
+*** Verification
+    - test_name: gemini-adapter unit suite
+      description: Adapter selectors/verifyLogin/response-extraction against the mock, incl. UI-variant fallbacks
+      status: passing
+      file: electron-app/src/main/browser-automation/adapters/__tests__/gemini-adapter.test.ts
+    - test_name: automation-rpc unit suite
+      description: awaitLogin params + submit path (stealth init + reload) against mock pages
+      status: passing
+      file: electron-app/src/main/__tests__/automation-rpc.test.ts
+
+** M2: Browser detection & discovery module
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Adopt =rookie= (MIT) and wrap it in an =ah-browser-detect= module (Rust)
+    - [ ] Enumerate installed browsers per OS (Chrome, Chromium, Edge, Brave, Firefox, Safari) with paths
+    - [ ] Detect each browser's version and the OS default browser
+    - [ ] Locate profile directories, cookie-store paths, and the per-OS encryption scheme (Firefox plaintext sqlite; Chromium OS-keystore / basic; Safari sandboxed)
+    - [ ] Per-browser capability flags: can-import? blocked-by (App-Bound-Encryption / DBSC / sandbox / keyring-unavailable)?
+    - [ ] Report a structured survey the orchestrator (M3) and import (M6) consume
+
+*** Verification
+    - test_name: browser_detect_enumerates_fixtures
+      description: Against fixture install trees, enumerate browsers + versions + profile/cookie-store paths on Linux/macOS/Windows
+      status: planned
+      file: crates/ah-browser-detect/tests/detect.rs
+    - test_name: import_capability_flags
+      description: Assert capability flags correctly mark ABE/DBSC/sandboxed stores as not-importable
+      status: planned
+      file: crates/ah-browser-detect/tests/detect.rs
+
+** M3: Login-acquisition workflow orchestrator
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Shared orchestrator implementing the 6-step sequence: status → survey → import → pick browser → surface → import result
+    - [ ] Status check via the adapter =verifyLogin= (reuse the Electron RPC path)
+    - [ ] Provider → OAuth-gated classification registry (which providers route through an embedded-framework-blocking identity provider, e.g. anything via =accounts.google.com=)
+    - [ ] Replace the current "fail with not-authenticated" in =ah ask= with the orchestrated flow; emit typed progress the CLI/WebUI can render
+    - [ ] Re-run on demand when a session later expires
+
+*** Verification
+    - test_name: orchestrator_sequence
+      description: With mocked steps, assert import-first then interactive-fallback ordering and correct branch per provider class
+      status: planned
+      file: crates/ah-cli/src/login_acquisition/tests.rs
+    - test_name: ask_triggers_acquisition_when_logged_out
+      description: ah ask against a logged-out stub provider drives the orchestrator rather than erroring
+      status: planned
+      file: crates/ah-cli/tests/ask_acquisition.rs
+
+** M4: Real-browser interactive login for OAuth-gated providers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :END:
+
+*** Deliverables
+    - [ ] Launch a real (non-Electron) Chromium (=find_chromium_binary=) for OAuth-gated providers, pointed at the managed profile's =browsers/chromium= dir, with =--password-store=basic= (Linux) so the Electron automation can read the resulting session
+    - [ ] Wire this mode into =ah desktop login-session= (real-browser vs Electron-host branch, chosen by provider class from M3)
+    - [ ] Validate cross-store read-consistency: real-Chromium login → Electron automation =verifyLogin= passes (Linux first; macOS Keychain / Windows DPAPI follow)
+    - [ ] Non-OAuth providers (claude.ai / cursor.com) keep acquiring directly in the Electron host
+
+*** Verification
+    - test_name: real_browser_session_readable_by_electron_linux
+      description: Standalone Chromium login into the profile dir; Electron automation reads the session (verifyLogin authenticated) on Linux with pinned password-store
+      status: planned
+      file: electron-app/tests/session-crossread.spec.ts
+    - test_name: manual_google_oauth_accepted
+      description: Manual/live check — Google OAuth completes in the real-browser login window (not rejected as insecure)
+      status: planned
+      file: (manual — live, credentialed)
+
+** M5: Local vs remote surfacing of the login window
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] "Usable local desktop" detector (AH server is local AND =$DISPLAY=/=$WAYLAND_DISPLAY= present AND not headless)
+    - [ ] Local branch: open the login browser as a real top-level window in the user's own desktop session — skip the nested compositor + wayvnc + WebUI remote-view entirely
+    - [ ] Remote/headless branch: existing hidden session (nested compositor) + WebUI remote-view path
+    - [ ] Selection wired into the orchestrator (M3) and login-session (M4)
+
+*** Verification
+    - test_name: local_desktop_detector_matrix
+      description: Unit test the detector across {local/remote} × {display present/absent} × {headless/desktop}
+      status: planned
+      file: crates/ah-cli/src/display_session.rs (tests)
+    - test_name: manual_local_toplevel_window
+      description: Manual — on a local desktop, login opens a real top-level window; on a headless server, it surfaces via /remote-view
+      status: planned
+      file: (manual)
+
+** M6: Best-effort session import (fail-closed)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Generalize import beyond the current Linux Chromium→Electron =copy-cookies --decrypt=: Firefox (plaintext sqlite), Chromium per-OS keystore, per-OS re-encode/same-store rules
+    - [ ] Fail closed (fall back to interactive login) when the store is App-Bound-Encrypted (Chrome ~127+ Windows), Device-Bound (DBSC), or a sandboxed Safari store
+    - [ ] Per-provider "valid session" check (relevant cookies present + unexpired) before attempting import
+    - [ ] Import → =verifyLogin= gate: only accept an import if the managed profile then verifies as authenticated
+    - [ ] Surface clearly when import is skipped and why (so it never reads as "logged in" when it isn't)
+
+*** Verification
+    - test_name: import_firefox_and_chromium_fixtures
+      description: Import a session from fixture Firefox/Chromium stores; managed profile verifies authenticated
+      status: planned
+      file: crates/ah-cli/tests/session_import.rs
+    - test_name: import_fails_closed_on_abe_dbsc
+      description: ABE/DBSC/sandboxed stores are detected and the flow falls back to interactive login rather than a silent partial import
+      status: planned
+      file: crates/ah-cli/tests/session_import.rs
+
+** M7: Runtime browser-version awareness
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Detect the running Chromium/Electron version at runtime (not the dev-pinned version)
+    - [ ] Declare and enforce a supported version range; clear, actionable error when outside it
+    - [ ] Generalize the per-adapter UI-observation-log / fallback pattern so browser-version and target-site-UI drift are both handled by runtime awareness
+
+*** Verification
+    - test_name: version_parse_and_range
+      description: Parse representative Chromium/Electron version strings; in-range accepted, out-of-range produces the typed error
+      status: planned
+      file: crates/ah-core/tests/browser_version.rs
+
+** M8: Browser-legitimacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] User-Agent Client Hints (=Sec-CH-UA= brand list + =navigator.userAgentData=) spoofed to match a real Chrome (Electron leaks "Electron" in Client Hints even with a clean UA string; identity providers read them)
+    - [ ] (Future) Durable session import via a user-installed browser extension that reads the session through the legitimate extension API — survives App-Bound Encryption; Chromium/Firefox, not Safari
+
+*** Verification
+    - test_name: client_hints_match_chrome
+      description: navigator.userAgentData brands / high-entropy values present no "Electron" and match the presented Chrome UA
+      status: planned
+      file: electron-app/src/main/__tests__/automation-rpc.test.ts
+
+* Open decisions (to resolve as milestones start)
+  :PROPERTIES:
+  :notes: The library choice is settled (rookie, MIT). Remaining calls affect M2/M4/M5/M6.
+  :END:
+  - v1 scope matrix: which browsers × OSes first (proposed: Chrome + Firefox on Linux/macOS/Windows; Safari later).
+  - Exact "usable local desktop" heuristic (M5).
+  - Cross-OS cookie-store read-consistency validation approach for macOS Keychain / Windows DPAPI (M4).
+
+* Out of scope (separate initiative)
+  The =platform/specs/Third-Party-Web-Integration.md= BYOS program (relay, embed,
+  executors, verifiable client, vault, connectors) is a distinct implementation
+  track. This milestones file covers only the browser session-acquisition/login
+  workstream for the first-party =ah ask=-style automation.
