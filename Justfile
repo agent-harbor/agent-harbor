@@ -21,6 +21,9 @@ set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypas
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
+# Cargo build output dir. The devshell relocates this per-worktree (out of the
+# tree) via CARGO_TARGET_DIR; fall back to the in-tree `target` when unset.
+target_dir := env('CARGO_TARGET_DIR', 'target')
 PRECOMMIT_CMD := "prek"
 PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre-commit-config.yaml" } else { "" }
 
@@ -2179,7 +2182,7 @@ build-fuse-host:
 # The check itself is read-only — it does not modify anything on the
 # host.  Re-running after a kernel upgrade or `modprobe fuse` is safe.
 user-fuse-setup:
-    {{ if os_family() == "windows" { "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'" } else { "cargo build --quiet --release -p ah-cli && target/release/ah system check-fuse-passthrough" } }}
+    {{ if os_family() == "windows" { "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'" } else { "cargo build --quiet --release -p ah-cli && " + target_dir + "/release/ah system check-fuse-passthrough" } }}
 
 # Install a worktree-scoped sudoers drop-in that lets the current user
 # (or, equivalently, an AI coding agent acting on their behalf) restart
@@ -2292,7 +2295,7 @@ test-fuse-performance:
     ./scripts/test-fuse-performance.sh
 
 test-fuse-performance-release:
-    FUSE_BUILD_PROFILE=release AGENTFS_FUSE_HOST_BIN="target/release/agentfs-fuse-host" ./scripts/test-fuse-performance.sh
+    FUSE_BUILD_PROFILE=release AGENTFS_FUSE_HOST_BIN="{{target_dir}}/release/agentfs-fuse-host" ./scripts/test-fuse-performance.sh
 
 # Stress + fault-injection harness (F7)
 test-fuse-stress-contract:
@@ -3234,7 +3237,7 @@ test-webui-embedded-assets-release: webui-build-csr
     touch crates/ah-rest-server/src/webui_assets.rs
     cargo build -p ah-cli --release
     @echo "Running embedded assets smoke test..."
-    AH_BINARY=target/release/ah ./scripts/test-webui-embedded-assets.sh
+    AH_BINARY={{target_dir}}/release/ah ./scripts/test-webui-embedded-assets.sh
 
 # Validate the explicit, WebUI-only Cloudflare Pages production dispatch.
 test-production-webui-deploy-workflow:
@@ -3267,7 +3270,7 @@ manual-test-electron:
     @# --webui enables serving the embedded static assets
     @# WEBUI_URL tells Electron to use the mock server instead of starting ah webui subprocess
     @trap 'kill %1' EXIT; \
-      target/debug/mock_server --bind 127.0.0.1:3001 --cors --webui & \
+      {{target_dir}}/debug/mock_server --bind 127.0.0.1:3001 --cors --webui & \
       sleep 2 && \
       cd electron-app && WEBUI_URL=http://localhost:3001 yarn node scripts/launch-electron.mjs dist-electron/index.js
 
@@ -4096,7 +4099,7 @@ test-networks:
 test-debugging:
     just build-debugging-tests
     cargo test -p sandbox-integration-tests --verbose
-    ./target/debug/debugging_test_orchestrator
+    {{target_dir}}/debug/debugging_test_orchestrator
 
 # Build VM enforcement test binaries (qemu_vm_tester, kvm_device_tester, vm_test_orchestrator)
 build-vm-test-binaries:
@@ -4108,7 +4111,7 @@ build-vm-tests: build-sbx-helper build-vm-test-binaries
 # Run VM tests with E2E enforcement verification
 test-vms:
     just build-vm-tests
-    ./target/debug/vm_test_orchestrator
+    {{target_dir}}/debug/vm_test_orchestrator
 
 # ==========================================
 # macOS VM Testing (Multi-OS Fleet Infrastructure)
@@ -4201,12 +4204,12 @@ build-container-tests: build-sbx-helper build-container-test-binaries
 # Run container tests with E2E enforcement verification
 test-containers:
     just build-container-tests
-    ./target/debug/container_test_orchestrator
+    {{target_dir}}/debug/container_test_orchestrator
 
 # Run simple mount test to verify CAP_SYS_ADMIN availability in user namespaces
 test-mount-capability:
     just build-debugging-test-binaries
-    ./target/debug/mount_test
+    {{target_dir}}/debug/mount_test
 
 regen-ansi-logo:
     chafa --format=symbols --view-size=80x50 assets/agent-harbor-logo.png | tee assets/agent-harbor-logo-80.ansi
