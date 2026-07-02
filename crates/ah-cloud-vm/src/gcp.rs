@@ -201,6 +201,25 @@ impl GcpComputeOrchestrator {
         }
         serde_json::from_str(&text).or_else(|_| Ok(serde_json::json!({"raw": text})))
     }
+
+    fn delete_json(&self, url: &str) -> Result<serde_json::Value, VmError> {
+        let mut req = self.http.delete(url);
+        if let Some(tok) = &self.bearer_token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let resp = req.send().map_err(|e| VmError::OperationFailed(format!("gcp delete: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().map_err(|e| VmError::OperationFailed(format!("read body: {e}")))?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(VmError::NotFound(url.to_string()));
+        }
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "gcp delete returned HTTP {status}: {text}"
+            )));
+        }
+        serde_json::from_str(&text).or_else(|_| Ok(serde_json::json!({"raw": text})))
+    }
 }
 
 impl VmOrchestrator for GcpComputeOrchestrator {
@@ -255,18 +274,17 @@ impl VmOrchestrator for GcpComputeOrchestrator {
 
     fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
         let url = self.instances_url(&format!("/{vm}"));
-        let mut req = self.http.delete(&url);
-        if let Some(tok) = &self.bearer_token {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
-        let resp = req.send().map_err(|e| VmError::OperationFailed(format!("gcp delete: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(VmError::OperationFailed(format!(
-                "gcp delete returned HTTP {}",
-                resp.status()
-            )));
-        }
+        self.delete_json(&url)?;
         self.cache.lock().unwrap().remove(vm);
+        Ok(())
+    }
+
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        let url = format!(
+            "{}/projects/{}/global/images/{image}",
+            self.endpoint, self.project
+        );
+        self.delete_json(&url)?;
         Ok(())
     }
 
@@ -935,6 +953,35 @@ mod tests {
         assert!(uris.iter().any(|u| u.ends_with("/start")));
         assert!(uris.iter().any(|u| u.ends_with("/stop")));
         assert!(uris.iter().any(|u| u.ends_with("/vm-1")));
+    }
+
+    #[test]
+    fn delete_image_sends_compute_image_delete_with_auth() {
+        let server = MockServer::start();
+        server.route(
+            Method::Delete,
+            "/projects/ah-test/global/images/custom-delete-me",
+            |_| CannedResponse::ok_json(serde_json::json!({"status": "DONE"})),
+        );
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image("custom-delete-me").expect("delete image");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Delete);
+        assert_eq!(
+            captured[0].uri,
+            "/projects/ah-test/global/images/custom-delete-me"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .get("authorization")
+                .map(|s| s == "Bearer TESTTOKEN")
+                .unwrap_or(false),
+            "auth header missing"
+        );
     }
 
     /// S5: GCP `requestId` must be a valid RFC 4122 UUID derived DETERMINISTICALLY

@@ -444,6 +444,16 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         Ok(())
     }
 
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        match self.call("DeregisterImage", &[("ImageId", image.to_string())]) {
+            Ok(_) => Ok(()),
+            Err(VmError::OperationFailed(message)) if message.contains("InvalidAMIID.NotFound") => {
+                Err(VmError::NotFound(image.to_string()))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
         let cache = self.cache.lock().unwrap();
         if let Some(c) = cache.get(vm) {
@@ -1227,6 +1237,35 @@ mod tests {
         assert!(body.contains("Action=CreateImage"));
         assert!(body.contains("InstanceId=i-source"));
         assert!(body.contains("Name=agent-harbor-base-x86_64-2026.06.10"));
+    }
+
+    #[test]
+    fn delete_image_calls_deregister_image() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/", |_req| {
+            CannedResponse::ok_xml(
+                r#"<?xml version="1.0"?>
+                <DeregisterImageResponse>
+                  <return>true</return>
+                </DeregisterImageResponse>"#,
+            )
+        });
+
+        let orch = orchestrator_for(&server.base_url);
+        orch.delete_image("ami-delete-me").expect("delete image");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        let body = String::from_utf8_lossy(&captured[0].body).to_string();
+        assert!(body.contains("Action=DeregisterImage"));
+        assert!(body.contains("ImageId=ami-delete-me"));
+        assert!(
+            captured[0]
+                .headers
+                .get("authorization")
+                .map(|s| s.starts_with("AWS4-Test"))
+                .unwrap_or(false)
+        );
     }
 
     #[test]

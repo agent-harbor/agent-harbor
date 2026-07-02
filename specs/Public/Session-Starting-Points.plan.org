@@ -3787,9 +3787,10 @@
          replica metadata is present. The production backend now has a live
          `CloudOrchestrator`-backed adapter for AWS EC2/GCP create-from-VM and
          resolve paths using the existing `finalize_as_image`/`image_digest`
-         surface. Provider image delete and broader import/replication flows
-         still fail closed until concrete live delete/import API executors are
-         wired.
+         surface, and live AWS EC2 AMI / GCP Compute custom image deletion is
+         wired through the provider-native delete APIs. Broader
+         import/replication flows still fail closed until concrete live
+         executors are wired.
      - [X] Never delete images currently referenced by active or resumable sessions
        - GC now checks both starting-point IDs and persisted image artifact
          identities through the production session store. SQLite-backed tests
@@ -3912,10 +3913,34 @@
        mocks: fake CloudOrchestrator
        status: passing
 
-     - test_name: test_live_cloud_operations_unsupported_delete_preserves_db_row
-       description: Production cloud image GC fails closed and preserves the DB ownership row when a live provider adapter has no safe delete API wired
+     - test_name: test_live_cloud_operations_delete_removes_db_row_after_provider_delete
+       description: Production cloud image GC calls a live CloudOrchestrator-backed delete before removing the stale DB ownership row
        test_type: CLI integration test
        mocks: fake CloudOrchestrator
+       status: passing
+
+     - test_name: test_live_cloud_operations_delete_failure_preserves_db_row
+       description: Production cloud image GC fails closed and preserves the DB ownership row when live provider deletion returns an error
+       test_type: CLI integration test
+       mocks: fake CloudOrchestrator
+       status: passing
+
+     - test_name: test_live_cloud_operations_missing_image_is_idempotent_noop
+       description: CloudOrchestrator-backed image delete treats provider NotFound as an idempotent no-op without reporting a new deletion
+       test_type: CLI integration test
+       mocks: fake CloudOrchestrator
+       status: passing
+
+     - test_name: delete_image_calls_deregister_image
+       description: AWS EC2 image deletion issues a provider-native DeregisterImage request for the AMI id
+       test_type: adapter unit test
+       mocks: mock EC2 HTTP server
+       status: passing
+
+     - test_name: delete_image_sends_compute_image_delete_with_auth
+       description: GCP Compute image deletion sends DELETE to the project custom image endpoint with bearer authorization
+       test_type: adapter unit test
+       mocks: mock GCP HTTP server
        status: passing
 
      - test_name: cloud_image_replica_metadata_round_trips
@@ -3940,7 +3965,8 @@
      - Implement live provider delete/import/replication executors for the
        mapped cloud image APIs in `ah-cloud-vm`/`ah-cli`; AWS EC2 and GCP
        Compute now have conservative production registration and live
-       create-from-VM/resolve coverage, but delete still fails closed.
+       create-from-VM/resolve/delete coverage, but broader import/replication
+       executors still fail closed.
      - Wire future production cloud image create/import paths to
        `SqliteCloudImageIntentStore` before any live provider mutation.
      - Extend live provider delete implementations where one primary delete

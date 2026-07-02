@@ -597,6 +597,8 @@ impl ProviderCloudImageOperations for MockCloudImageOperations {
 struct FakeCloudOrchestrator {
     created_images: Mutex<HashMap<String, String>>,
     digests: Mutex<HashMap<String, String>>,
+    deleted_images: Mutex<Vec<String>>,
+    fail_delete_images: Mutex<HashSet<String>>,
 }
 
 impl FakeCloudOrchestrator {
@@ -605,6 +607,17 @@ impl FakeCloudOrchestrator {
             .lock()
             .expect("digests mutex poisoned")
             .insert(image.to_string(), digest.to_string());
+    }
+
+    fn fail_delete(&self, image: &str) {
+        self.fail_delete_images
+            .lock()
+            .expect("fail delete images mutex poisoned")
+            .insert(image.to_string());
+    }
+
+    fn deleted_images(&self) -> Vec<String> {
+        self.deleted_images.lock().expect("deleted images mutex poisoned").clone()
     }
 }
 
@@ -643,6 +656,29 @@ impl VmOrchestrator for FakeCloudOrchestrator {
 
     fn delete_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
         Err(VmError::NotAvailable(self.id()))
+    }
+
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        self.deleted_images
+            .lock()
+            .expect("deleted images mutex poisoned")
+            .push(image.to_string());
+        if self
+            .fail_delete_images
+            .lock()
+            .expect("fail delete images mutex poisoned")
+            .contains(image)
+        {
+            return Err(VmError::OperationFailed(format!(
+                "simulated cloud image delete failure for {image}"
+            )));
+        }
+        let removed = self.digests.lock().expect("digests mutex poisoned").remove(image);
+        if removed.is_some() {
+            Ok(())
+        } else {
+            Err(VmError::NotFound(image.to_string()))
+        }
     }
 
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
@@ -2084,7 +2120,89 @@ async fn test_cloud_orchestrator_image_operations_create_and_resolve_from_vm() {
 }
 
 #[tokio::test]
-async fn test_live_cloud_operations_unsupported_delete_preserves_db_row() {
+async fn test_live_cloud_operations_delete_removes_db_row_after_provider_delete() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/cloud-live-delete-succeeds.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-cloud-live-delete-succeeds",
+            repo_url: repo,
+            commit: "commit-cloud-live-delete-succeeds",
+            provider: "aws-ec2",
+            reference: "ami-live-delete-succeeds",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-cloud-live-delete-succeeds", 90).await;
+
+    let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
+    fake_orchestrator.seed_digest("ami-live-delete-succeeds", "digest-live-delete");
+    let cloud_ops = Arc::new(
+        CloudOrchestratorImageOperations::new(fake_orchestrator.clone())
+            .expect("fake cloud orchestrator should produce live image operations"),
+    );
+    let backend = ProductionImageGcBackend::new(
+        LocalImageGcBackend::new(Vec::new()),
+        CloudImageGcBackend::new(
+            SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+            vec![cloud_ops],
+        ),
+    );
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .expect("live provider delete should allow stale DB row removal");
+    let record_after = store.get("sp-cloud-live-delete-succeeds").await.unwrap();
+    let log_path = write_m65_log(
+        "test_live_cloud_operations_delete_removes_db_row_after_provider_delete",
+        format!(
+            "result={result:#?}\nrecord_after={record_after:#?}\ndeleted_images={:#?}\n",
+            fake_orchestrator.deleted_images()
+        ),
+    );
+
+    assert_eq!(
+        fake_orchestrator.deleted_images(),
+        vec!["ami-live-delete-succeeds".to_string()],
+        "live GC must call provider delete before dropping the DB row; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_none(),
+        "DB ownership row should be removed after provider delete succeeds; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.deleted_image_artifacts.len(),
+        1,
+        "successful provider delete should be reported as an image artifact deletion; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_live_cloud_operations_delete_failure_preserves_db_row() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
@@ -2108,8 +2226,9 @@ async fn test_live_cloud_operations_unsupported_delete_preserves_db_row() {
 
     let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
     fake_orchestrator.seed_digest("ami-live-delete-fail-closed", "digest-live-delete");
+    fake_orchestrator.fail_delete("ami-live-delete-fail-closed");
     let cloud_ops = Arc::new(
-        CloudOrchestratorImageOperations::new(fake_orchestrator)
+        CloudOrchestratorImageOperations::new(fake_orchestrator.clone())
             .expect("fake cloud orchestrator should produce live image operations"),
     );
     let backend = ProductionImageGcBackend::new(
@@ -2136,21 +2255,61 @@ async fn test_live_cloud_operations_unsupported_delete_preserves_db_row() {
         &backend,
     )
     .await
-    .expect_err("unsupported provider delete must fail closed");
+    .expect_err("provider delete failure must fail closed");
     let record_after = store.get("sp-cloud-live-delete-fail-closed").await.unwrap();
     let log_path = write_m65_log(
-        "test_live_cloud_operations_unsupported_delete_preserves_db_row",
-        format!("error={err:#}\nrecord_after={record_after:#?}\n"),
+        "test_live_cloud_operations_delete_failure_preserves_db_row",
+        format!(
+            "error={err:#}\nrecord_after={record_after:#?}\ndeleted_images={:#?}\n",
+            fake_orchestrator.deleted_images()
+        ),
     );
 
     assert!(
-        format!("{err:#}").contains("cloud image delete is not wired to a live API yet"),
-        "error should identify unsupported live delete; log={}",
+        format!("{err:#}").contains("simulated cloud image delete failure"),
+        "error should identify provider delete failure; log={}",
         log_path.display()
     );
     assert!(
         record_after.is_some(),
-        "DB ownership row must remain when live delete is unsupported; log={}",
+        "DB ownership row must remain when provider delete fails; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_live_cloud_operations_missing_image_is_idempotent_noop() {
+    let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
+    let operations = CloudOrchestratorImageOperations::new(fake_orchestrator.clone())
+        .expect("fake cloud orchestrator should produce live image operations");
+    let reference = ProviderNativeArtifactRef {
+        provider: "aws-ec2".to_string(),
+        reference: "ami-already-missing".to_string(),
+        metadata: BTreeMap::new(),
+    };
+
+    let outcome = operations
+        .delete_image(&reference)
+        .await
+        .expect("missing cloud image should be an idempotent delete no-op");
+    let log_path = write_m65_log(
+        "test_live_cloud_operations_missing_image_is_idempotent_noop",
+        format!(
+            "outcome={outcome:#?}\ndeleted_images={:#?}\n",
+            fake_orchestrator.deleted_images()
+        ),
+    );
+
+    assert_eq!(
+        outcome,
+        CloudImageDeleteOutcome { deleted: false },
+        "NotFound should permit GC progress without reporting a provider deletion; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        fake_orchestrator.deleted_images(),
+        vec!["ami-already-missing".to_string()],
+        "delete should still be attempted against the provider-native reference; log={}",
         log_path.display()
     );
 }

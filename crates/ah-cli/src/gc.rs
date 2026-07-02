@@ -473,10 +473,11 @@ pub trait ProviderCloudImageOperations: CloudImageOperations {
 /// orchestrator.
 ///
 /// This adapter deliberately exposes only the operations that the live
-/// orchestrator surface can execute safely today. Create-from-VM and direct
-/// resolution use `finalize_as_image` / `image_digest`; unsupported creation
-/// flows, async operation handles, and provider image deletion fail closed so
-/// GC does not drop durable ownership rows before a provider delete is proven.
+/// orchestrator surface can execute safely today. Create-from-VM, direct
+/// resolution, and provider image deletion use `finalize_as_image`,
+/// `image_digest`, and `delete_image`; unsupported creation flows and async
+/// operation handles fail closed so GC does not drop durable ownership rows
+/// before a provider mutation is proven.
 pub struct CloudOrchestratorImageOperations {
     provider: &'static str,
     native_kind: CloudImageNativeKind,
@@ -534,13 +535,6 @@ impl CloudOrchestratorImageOperations {
             size_bytes: None,
             created_at: None,
         }
-    }
-
-    fn unsupported_delete_message(&self, reference: &ProviderNativeArtifactRef) -> String {
-        format!(
-            "provider {} cloud image delete is not wired to a live API yet for reference '{}'; refusing to remove DB ownership row",
-            self.provider, reference.reference
-        )
     }
 }
 
@@ -656,7 +650,11 @@ impl CloudImageOperations for CloudOrchestratorImageOperations {
         self.mapper
             .map_delete_image(&cloud_vm_delete_mapping_request(reference))
             .map_err(|err| anyhow::anyhow!("{err}"))?;
-        bail!("{}", self.unsupported_delete_message(reference))
+        match self.orchestrator.delete_image(&reference.reference) {
+            Ok(()) => Ok(CloudImageDeleteOutcome { deleted: true }),
+            Err(ah_vm::VmError::NotFound(_)) => Ok(CloudImageDeleteOutcome { deleted: false }),
+            Err(err) => Err(anyhow::anyhow!("{err}")),
+        }
     }
 }
 
