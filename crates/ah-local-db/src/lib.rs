@@ -428,6 +428,13 @@ mod integration_tests {
         let repo_store = RepoStore::new(db.pool(), &tenant_ctx);
         let repos = repo_store.list().await.unwrap();
         assert_eq!(repos.len(), 0); // Should be empty but queryable
+
+        let cloud_image_intent_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM cloud_image_intents")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(cloud_image_intent_count, 0);
     }
 
     /// Test session CRUD operations.

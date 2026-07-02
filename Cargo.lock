@@ -1209,6 +1209,7 @@ dependencies = [
  "shell-words",
  "signal-hook",
  "spiffe",
+ "sqlx",
  "sysinfo",
  "tempdir",
  "tempfile",

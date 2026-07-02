@@ -366,6 +366,29 @@ pub enum CloudImageReplicaState {
     Failed,
 }
 
+/// Provider-native replica metadata key embedded in
+/// [`ProviderNativeArtifactRef::metadata`].
+///
+/// The value is a JSON array of [`CloudImageReplicaStatus`] entries. GC uses
+/// this provider-neutral metadata to delete explicit regional replicas before
+/// dropping the primary artifact ownership row.
+pub const CLOUD_IMAGE_REPLICAS_METADATA_KEY: &str = "cloud_image_replicas_json";
+
+pub fn encode_cloud_image_replicas_metadata(
+    replicas: &[CloudImageReplicaStatus],
+) -> Result<String> {
+    serde_json::to_string(replicas).context("serialize cloud image replica metadata")
+}
+
+pub fn decode_cloud_image_replicas_metadata(
+    metadata: &BTreeMap<String, String>,
+) -> Result<Vec<CloudImageReplicaStatus>> {
+    let Some(value) = metadata.get(CLOUD_IMAGE_REPLICAS_METADATA_KEY) else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(value).context("decode cloud image replica metadata")
+}
+
 /// Provider-reported or AH-estimated image storage cost metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudImageCostMetadata {
@@ -1219,6 +1242,30 @@ mod tests {
             size_bytes: Some(25 * 1024 * 1024 * 1024),
             created_at: Some(Utc::now()),
         }
+    }
+
+    #[test]
+    fn cloud_image_replica_metadata_round_trips() {
+        let replicas = vec![
+            CloudImageReplicaStatus {
+                region: "us-east-1".to_string(),
+                state: CloudImageReplicaState::Available,
+                provider_native_id: Some("ami-primary".to_string()),
+                message: None,
+            },
+            CloudImageReplicaStatus {
+                region: "us-west-2".to_string(),
+                state: CloudImageReplicaState::Available,
+                provider_native_id: Some("ami-replica".to_string()),
+                message: Some("copy complete".to_string()),
+            },
+        ];
+        let encoded = encode_cloud_image_replicas_metadata(&replicas).unwrap();
+        let metadata = BTreeMap::from([(CLOUD_IMAGE_REPLICAS_METADATA_KEY.to_string(), encoded)]);
+
+        let decoded = decode_cloud_image_replicas_metadata(&metadata).unwrap();
+
+        assert_eq!(decoded, replicas);
     }
 
     fn write_log(path: &Path, body: impl AsRef<str>) {

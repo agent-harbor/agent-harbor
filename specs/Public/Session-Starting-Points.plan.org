@@ -3753,15 +3753,22 @@
        - Partial: cloud adapter already records durable intent before remote
          create; QCOW2 local adapter now writes a create-intent sidecar before
          copy/finalize mutation; command-backed local adapters now persist a
-         local create-intent file before tag/clone mutations. Production cloud
-         intent DB registration remains outstanding.
+         local create-intent file before tag/clone mutations. The daemon DB now
+         has tenant-scoped `cloud_image_intents` persistence wired to the
+         provider-neutral cloud adapter store. Production cloud image creation
+         paths still need to instantiate and use that store when live provider
+         image creation is added.
      - [ ] Reconcile in-flight image builds after daemon/server restart
        - Partial: GC now has a provider-neutral image reconciler hook and the
          cloud adapter retains unfinished-intent reconciliation. Daemon startup
          now runs local image reconciliation against the production starting
          point store. Local command-backed reconciliation removes stale
          staging images recorded in create intents before removing stale intent
-         files. Production cloud restart reconciliation remains outstanding.
+         files. Daemon startup now routes image reconciliation through the
+         production local+cloud backend and can reconcile tenant-scoped cloud
+         image intents when matching `CloudImageOperations` are registered; it
+         fails closed and performs no provider mutation when a cloud provider is
+         not configured.
      - [X] Delete stale local images according to retention policy
        - GC deletes image-backed records through provider-native local image
          adapters before dropping DB ownership rows, honors protected retention,
@@ -3769,9 +3776,13 @@
          registered.
      - [ ] Delete stale cloud images and replicas according to retention policy
        - Partial: same provider-neutral delete path reports reclaimed
-         cost/size and is tested with a mock cloud image backend. Provider
-         native cloud adapters still need concrete production
-         `CloudImageOperations` registration and replica cleanup.
+         cost/size and is tested with a mock cloud image backend. GC now routes
+         cloud image artifacts to configured provider-native
+         `CloudImageOperations`, deletes provider images before DB ownership
+         rows, preserves DB rows on provider delete failure, and explicitly
+         deletes provider-neutral replica refs before the primary image when
+         replica metadata is present. Live cloud adapters still need concrete
+         production `CloudImageOperations` implementations/registration.
      - [X] Never delete images currently referenced by active or resumable sessions
        - GC now checks both starting-point IDs and persisted image artifact
          identities through the production session store. SQLite-backed tests
@@ -3846,6 +3857,42 @@
        mocks: mock local image adapter
        status: passing
 
+     - test_name: test_cloud_image_gc_uses_configured_cloud_backend
+       description: Cloud image GC uses a configured cloud operations backend instead of the fail-closed default and deletes the provider image before dropping the DB ownership row
+       test_type: CLI integration test
+       mocks: mock cloud image operations
+       status: passing
+
+     - test_name: test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails
+       description: Cloud image GC preserves the starting-point DB ownership row when provider-native cloud deletion fails
+       test_type: CLI integration test
+       mocks: mock cloud image operations
+       status: passing
+
+     - test_name: test_cloud_image_reconcile_deletes_unfinished_intent_without_unrelated_images
+       description: Cloud startup/GC reconciliation deletes only the provider image proven by an unfinished AH cloud image intent and leaves unrelated provider images untouched
+       test_type: CLI integration test
+       mocks: mock cloud image operations + SQLite intent store
+       status: passing
+
+     - test_name: test_cloud_image_gc_deletes_replica_refs_before_primary
+       description: Cloud image GC explicitly deletes replica provider refs before deleting the primary image when provider-neutral replica metadata is present
+       test_type: CLI integration test
+       mocks: mock cloud image operations
+       status: passing
+
+     - test_name: cloud_image_replica_metadata_round_trips
+       description: Provider-neutral cloud image replica metadata encodes and decodes through artifact metadata for GC consumers
+       test_type: unit test
+       mocks: none
+       status: passing
+
+     - test_name: test_migration_sqlite
+       description: Fresh SQLite migrations create the tenant-scoped cloud_image_intents table used by production cloud image intent persistence
+       test_type: local DB migration smoke test
+       mocks: in-memory SQLite database
+       status: passing
+
 *** Key Source Files
      - crates/ah-cli/src/gc.rs
      - crates/ah-cli/src/starting_points.rs
@@ -3853,16 +3900,16 @@
      - crates/ah-vm-lifecycle/src/
 
 *** Outstanding Tasks
-     - Wire production cloud image adapters into `ImageGcBackend` with concrete
-       provider `CloudImageOperations`; the current production GC has
-       provider-native local adapters and still fails closed for cloud
-       providers without registered operations.
-     - Register cloud intent persistence in the daemon/server DB and run cloud
-       image reconciliation during daemon/server restart. The daemon now runs
-       restart-time local image reconciliation only.
-     - Extend provider-native cloud delete implementations to explicitly
-       remove provider replicas where the cloud backend requires per-replica
-       deletion.
+     - Implement live provider `CloudImageOperations` executors for the mapped
+       cloud image APIs in `ah-cloud-vm` and register them with
+       `ProductionImageGcBackend`; until then real cloud providers without a
+       configured operations backend fail closed.
+     - Wire future production cloud image create/import paths to
+       `SqliteCloudImageIntentStore` before any live provider mutation.
+     - Extend live provider delete implementations where one primary delete
+       does not remove all replicas. The provider-neutral contract and GC tests
+       now cover replica refs carried in artifact metadata, but each cloud
+       adapter still has to implement the actual per-replica API behavior.
 
 ** M66: E2E Validation Matrix for Image-Backed Starting Points
     :PROPERTIES:

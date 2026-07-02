@@ -19,7 +19,9 @@
 /// Version 14: Added recordings_index table for Dev-VM-Sessions M3 AHR streaming.
 /// Version 15: Added vm_provisioning_attempts + vm_lifecycle_events tables
 ///             for Cloud-VM-Adapters CV14 (lifecycle persistence + crash recovery).
-pub const SCHEMA_VERSION: u32 = 15;
+/// Version 16: Added cloud_image_intents table for tenant-scoped cloud image
+///             create/delete reconciliation.
+pub const SCHEMA_VERSION: u32 = 16;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";

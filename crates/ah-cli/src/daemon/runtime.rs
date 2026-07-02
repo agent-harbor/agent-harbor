@@ -430,7 +430,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             {
                 let tenant = ah_local_db::TenantContext::default();
                 let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
-                match crate::gc::LocalImageGcBackend::with_default_local_adapters() {
+                match crate::gc::ProductionImageGcBackend::with_default_backends(&db, &tenant) {
                     Ok(backend) => {
                         match crate::gc::reconcile_image_artifacts(
                             &starting_point_store,
@@ -450,14 +450,14 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                                             outcome.partial_finalizations_removed,
                                         stale_create_intents_removed =
                                             outcome.stale_create_intents_removed,
-                                        "reconciled local image artifacts before publishing daemon REST endpoint"
+                                        "reconciled image artifacts before publishing daemon REST endpoint"
                                     );
                                 }
                             }
                             Err(err) => {
                                 warn!(
                                     error = %err,
-                                    "local image artifact startup reconciliation failed; continuing with fail-closed GC"
+                                    "image artifact startup reconciliation failed; continuing with fail-closed GC"
                                 );
                             }
                         }
@@ -465,7 +465,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     Err(err) => {
                         warn!(
                             error = %err,
-                            "local image artifact startup reconciliation failed; continuing with fail-closed GC"
+                            "image artifact startup reconciliation failed; continuing with fail-closed GC"
                         );
                     }
                 }

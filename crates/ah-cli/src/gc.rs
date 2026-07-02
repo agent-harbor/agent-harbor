@@ -54,12 +54,16 @@ use ah_domain_types::starting_point::{
 };
 use ah_local_db::{Database, SessionStore, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_starting_point::{
-    ImageAdapterReconcileOptions, LimaImageAdapter, OciImageAdapter, Qcow2ImageAdapter,
-    StartingPointImageAdapter, SystemImageCommandRunner, TartImageAdapter,
+    CloudImageArtifact, CloudImageIntent, CloudImageIntentStatus, CloudImageIntentStore,
+    CloudImageOperationStatus, CloudImageOperations, CloudImageOrphanPolicy,
+    CloudImageResolveRequest, ImageAdapterReconcileOptions, LimaImageAdapter, OciImageAdapter,
+    Qcow2ImageAdapter, StartingPointImageAdapter, SystemImageCommandRunner, TartImageAdapter,
+    decode_cloud_image_replicas_metadata,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde::Serialize;
+use sqlx::Row;
 use tracing::{debug, info, warn};
 
 use crate::starting_points::{format_bytes, format_size};
@@ -357,6 +361,487 @@ impl ImageGcBackend for LocalImageGcBackend {
     }
 }
 
+/// SQLite-backed durable store for cloud image create/delete intents.
+///
+/// This implements the provider-neutral starting-point adapter's intent store
+/// against the daemon DB. The table is tenant-scoped so multi-tenant daemon
+/// deployments do not reconcile another tenant's unfinished image mutations.
+#[derive(Clone)]
+pub struct SqliteCloudImageIntentStore {
+    pool: sqlx::AnyPool,
+    tenant: TenantContext,
+}
+
+impl SqliteCloudImageIntentStore {
+    pub fn new(pool: &sqlx::AnyPool, tenant: &TenantContext) -> Self {
+        Self {
+            pool: pool.clone(),
+            tenant: tenant.clone(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CloudImageIntentStore for SqliteCloudImageIntentStore {
+    async fn put_intent(&self, intent: CloudImageIntent) -> Result<()> {
+        let intent_json = serde_json::to_string(&intent)?;
+        sqlx::query(
+            r#"
+            INSERT INTO cloud_image_intents
+                (tenant_id, logical_artifact_id, intent_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(tenant_id, logical_artifact_id)
+            DO UPDATE SET
+                intent_json = excluded.intent_json,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&intent.logical_artifact_id)
+        .bind(intent_json)
+        .bind(intent.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_intent(&self, logical_artifact_id: &str) -> Result<Option<CloudImageIntent>> {
+        let row = sqlx::query(
+            r#"
+            SELECT intent_json
+            FROM cloud_image_intents
+            WHERE tenant_id = ? AND logical_artifact_id = ?
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(logical_artifact_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(|row| {
+            let json: String = row.try_get(0)?;
+            Ok(serde_json::from_str(&json)?)
+        })
+        .transpose()
+    }
+
+    async fn list_unfinished_intents(&self) -> Result<Vec<CloudImageIntent>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT intent_json
+            FROM cloud_image_intents
+            WHERE tenant_id = ?
+            ORDER BY updated_at ASC, logical_artifact_id ASC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut intents = Vec::new();
+        for row in rows {
+            let json: String = row.try_get(0)?;
+            let intent: CloudImageIntent = serde_json::from_str(&json)?;
+            if !matches!(
+                intent.status,
+                CloudImageIntentStatus::Ready
+                    | CloudImageIntentStatus::Deleted
+                    | CloudImageIntentStatus::Failed
+            ) {
+                intents.push(intent);
+            }
+        }
+        Ok(intents)
+    }
+}
+
+/// Provider-specific cloud image operations registered with image GC.
+#[async_trait::async_trait]
+pub trait ProviderCloudImageOperations: CloudImageOperations {
+    /// Provider id this implementation can safely mutate, such as `aws-ec2`.
+    fn provider(&self) -> &str;
+}
+
+/// Production cloud image GC and restart reconciliation backend.
+pub struct CloudImageGcBackend<S> {
+    store: S,
+    operations: Vec<Arc<dyn ProviderCloudImageOperations>>,
+    orphan_policy: CloudImageOrphanPolicy,
+    max_reconcile_intents: usize,
+}
+
+impl<S> CloudImageGcBackend<S> {
+    pub fn new(store: S, operations: Vec<Arc<dyn ProviderCloudImageOperations>>) -> Self {
+        Self {
+            store,
+            operations,
+            orphan_policy: CloudImageOrphanPolicy::Delete,
+            max_reconcile_intents: 100,
+        }
+    }
+
+    pub fn with_orphan_policy(mut self, orphan_policy: CloudImageOrphanPolicy) -> Self {
+        self.orphan_policy = orphan_policy;
+        self
+    }
+
+    pub fn with_max_reconcile_intents(mut self, max_reconcile_intents: usize) -> Self {
+        self.max_reconcile_intents = max_reconcile_intents.max(1);
+        self
+    }
+
+    fn operation_for(&self, provider: &str) -> Option<&dyn ProviderCloudImageOperations> {
+        self.operations
+            .iter()
+            .find(|operation| operation.provider() == provider)
+            .map(|operation| operation.as_ref())
+    }
+}
+
+#[async_trait::async_trait]
+impl<S> ImageGcBackend for CloudImageGcBackend<S>
+where
+    S: CloudImageIntentStore,
+{
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome> {
+        if dry_run {
+            return Ok(ImageGcReconcileOutcome::default());
+        }
+
+        let mut outcome = ImageGcReconcileOutcome::default();
+        let intents = self.store.list_unfinished_intents().await?;
+        for mut intent in intents.into_iter().take(self.max_reconcile_intents) {
+            let provider = intent.request.provider.clone();
+            let operations = self.operation_for(&provider).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no provider-native cloud image operations configured for unfinished intent '{}' (provider '{}')",
+                    intent.logical_artifact_id,
+                    provider
+                )
+            })?;
+            reconcile_cloud_image_intent(
+                &self.store,
+                operations,
+                active_refs,
+                self.orphan_policy,
+                &mut intent,
+                &mut outcome,
+            )
+            .await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        _reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome> {
+        if artifact.kind == StartingPointArtifactKind::FilesystemSnapshot {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+        if artifact.kind != StartingPointArtifactKind::CloudVmImage {
+            bail!(
+                "cloud image GC backend cannot delete {} artifact '{}' (provider '{}')",
+                artifact.kind.as_str(),
+                artifact.id,
+                artifact.provider_native_artifact_ref.provider,
+            );
+        }
+
+        let provider = &artifact.provider_native_artifact_ref.provider;
+        let operations = self.operation_for(provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no provider-native cloud image operations configured for cloud artifact '{}' (provider '{}', reference '{}')",
+                artifact.id,
+                provider,
+                artifact.provider_native_artifact_ref.reference,
+            )
+        })?;
+
+        if dry_run {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+
+        let deleted =
+            delete_cloud_artifact_refs(operations, artifact).await.with_context(|| {
+                format!(
+                    "delete cloud image reference '{}:{}'",
+                    artifact.provider_native_artifact_ref.provider,
+                    artifact.provider_native_artifact_ref.reference,
+                )
+            })?;
+
+        Ok(ImageGcDeleteOutcome {
+            deleted,
+            reclaimed_actual_size_bytes: deleted.then_some(()).and(artifact.actual_size_bytes),
+            reclaimed_logical_size_bytes: deleted.then_some(()).and(artifact.logical_size_bytes),
+            reclaimed_cloud_storage_cost_micros: deleted.then_some(()).and(
+                artifact
+                    .cloud_storage_cost
+                    .as_ref()
+                    .and_then(|cost| cost.estimated_monthly_storage_cost_micros),
+            ),
+        })
+    }
+}
+
+/// Production image GC backend that routes local and cloud artifacts to their
+/// provider-native operation surfaces.
+pub struct ProductionImageGcBackend<S> {
+    local: LocalImageGcBackend,
+    cloud: CloudImageGcBackend<S>,
+}
+
+impl<S> ProductionImageGcBackend<S> {
+    pub fn new(local: LocalImageGcBackend, cloud: CloudImageGcBackend<S>) -> Self {
+        Self { local, cloud }
+    }
+}
+
+impl ProductionImageGcBackend<SqliteCloudImageIntentStore> {
+    pub fn with_default_backends(db: &Database, tenant: &TenantContext) -> Result<Self> {
+        Ok(Self::new(
+            LocalImageGcBackend::with_default_local_adapters()?,
+            CloudImageGcBackend::new(
+                SqliteCloudImageIntentStore::new(db.pool(), tenant),
+                Vec::new(),
+            ),
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl<S> ImageGcBackend for ProductionImageGcBackend<S>
+where
+    S: CloudImageIntentStore,
+{
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome> {
+        let mut outcome = self.local.reconcile(active_refs, dry_run).await?;
+        merge_reconcile_outcome(
+            &mut outcome,
+            self.cloud.reconcile(active_refs, dry_run).await?,
+        );
+        Ok(outcome)
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome> {
+        match artifact.kind {
+            StartingPointArtifactKind::FilesystemSnapshot => Ok(ImageGcDeleteOutcome::default()),
+            StartingPointArtifactKind::CloudVmImage => {
+                self.cloud.delete_artifact(artifact, reason, dry_run).await
+            }
+            StartingPointArtifactKind::OciImage | StartingPointArtifactKind::LocalVmImage => {
+                self.local.delete_artifact(artifact, reason, dry_run).await
+            }
+        }
+    }
+}
+
+fn merge_reconcile_outcome(into: &mut ImageGcReconcileOutcome, other: ImageGcReconcileOutcome) {
+    into.adopted_in_flight_builds += other.adopted_in_flight_builds;
+    into.deleted_orphaned_cloud_images += other.deleted_orphaned_cloud_images;
+    into.stale_locks_removed += other.stale_locks_removed;
+    into.partial_finalizations_removed += other.partial_finalizations_removed;
+    into.stale_create_intents_removed += other.stale_create_intents_removed;
+    if let Some(cost) = other.reclaimed_cloud_storage_cost_micros {
+        into.reclaimed_cloud_storage_cost_micros =
+            Some(into.reclaimed_cloud_storage_cost_micros.unwrap_or(0) + cost);
+    }
+}
+
+async fn reconcile_cloud_image_intent<S>(
+    store: &S,
+    operations: &dyn ProviderCloudImageOperations,
+    active_refs: &[ProviderNativeArtifactRef],
+    orphan_policy: CloudImageOrphanPolicy,
+    intent: &mut CloudImageIntent,
+    outcome: &mut ImageGcReconcileOutcome,
+) -> Result<()>
+where
+    S: CloudImageIntentStore,
+{
+    if let Some(handle) = intent.operation_handle.clone() {
+        match operations.wait_operation(&handle).await? {
+            CloudImageOperationStatus::InProgress => return Ok(()),
+            CloudImageOperationStatus::Failed(message) => {
+                intent.status = CloudImageIntentStatus::Failed;
+                intent.last_error = Some(message);
+                intent.updated_at = chrono::Utc::now();
+                store.put_intent(intent.clone()).await?;
+                return Ok(());
+            }
+            CloudImageOperationStatus::Ready(artifact) => {
+                return reconcile_resolved_cloud_image(
+                    store,
+                    operations,
+                    active_refs,
+                    orphan_policy,
+                    intent,
+                    *artifact,
+                    outcome,
+                )
+                .await;
+            }
+        }
+    }
+
+    let request = CloudImageResolveRequest {
+        provider: intent.request.provider.clone(),
+        target_name: intent.request.target_name.clone(),
+        primary_region: intent.request.primary_region.clone(),
+        reference: intent.artifact.as_ref().map(|artifact| artifact.provider_native_ref.clone()),
+    };
+    if let Some(artifact) = operations.resolve_image(&request).await? {
+        reconcile_resolved_cloud_image(
+            store,
+            operations,
+            active_refs,
+            orphan_policy,
+            intent,
+            artifact,
+            outcome,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_resolved_cloud_image<S>(
+    store: &S,
+    operations: &dyn ProviderCloudImageOperations,
+    active_refs: &[ProviderNativeArtifactRef],
+    orphan_policy: CloudImageOrphanPolicy,
+    intent: &mut CloudImageIntent,
+    artifact: CloudImageArtifact,
+    outcome: &mut ImageGcReconcileOutcome,
+) -> Result<()>
+where
+    S: CloudImageIntentStore,
+{
+    if active_refs.iter().any(|reference| {
+        reference.provider == artifact.provider_native_ref.provider
+            && reference.reference == artifact.provider_native_ref.reference
+    }) || orphan_policy == CloudImageOrphanPolicy::Adopt
+    {
+        intent.status = CloudImageIntentStatus::Ready;
+        intent.operation_handle = None;
+        intent.artifact = Some(artifact);
+        intent.last_error = None;
+        intent.updated_at = chrono::Utc::now();
+        store.put_intent(intent.clone()).await?;
+        outcome.adopted_in_flight_builds += 1;
+        return Ok(());
+    }
+
+    let deleted = delete_cloud_artifact_refs_from_cloud_artifact(operations, &artifact).await?;
+    intent.status = CloudImageIntentStatus::Deleted;
+    intent.artifact = Some(artifact);
+    intent.updated_at = chrono::Utc::now();
+    store.put_intent(intent.clone()).await?;
+    if deleted {
+        outcome.deleted_orphaned_cloud_images += 1;
+    }
+    Ok(())
+}
+
+async fn delete_cloud_artifact_refs(
+    operations: &dyn ProviderCloudImageOperations,
+    artifact: &StartingPointArtifact,
+) -> Result<bool> {
+    let mut deleted = false;
+    for replica_ref in replica_refs_from_starting_point_artifact(artifact)? {
+        deleted |= operations.delete_image(&replica_ref).await?.deleted;
+    }
+    deleted |= operations.delete_image(&artifact.provider_native_artifact_ref).await?.deleted;
+    Ok(deleted)
+}
+
+async fn delete_cloud_artifact_refs_from_cloud_artifact(
+    operations: &dyn ProviderCloudImageOperations,
+    artifact: &CloudImageArtifact,
+) -> Result<bool> {
+    let mut deleted = false;
+    for replica_ref in replica_refs_from_cloud_image_artifact(artifact)? {
+        deleted |= operations.delete_image(&replica_ref).await?.deleted;
+    }
+    deleted |= operations.delete_image(&artifact.provider_native_ref).await?.deleted;
+    Ok(deleted)
+}
+
+fn replica_refs_from_starting_point_artifact(
+    artifact: &StartingPointArtifact,
+) -> Result<Vec<ProviderNativeArtifactRef>> {
+    let replicas =
+        decode_cloud_image_replicas_metadata(&artifact.provider_native_artifact_ref.metadata)?;
+    replica_refs(
+        &artifact.provider_native_artifact_ref.provider,
+        &artifact.provider_native_artifact_ref.reference,
+        &artifact.provider_native_artifact_ref.metadata,
+        replicas,
+    )
+}
+
+fn replica_refs_from_cloud_image_artifact(
+    artifact: &CloudImageArtifact,
+) -> Result<Vec<ProviderNativeArtifactRef>> {
+    replica_refs(
+        &artifact.provider_native_ref.provider,
+        &artifact.provider_native_ref.reference,
+        &artifact.provider_native_ref.metadata,
+        artifact.replicas.clone(),
+    )
+}
+
+fn replica_refs(
+    provider: &str,
+    primary_reference: &str,
+    primary_metadata: &std::collections::BTreeMap<String, String>,
+    replicas: Vec<ah_starting_point::CloudImageReplicaStatus>,
+) -> Result<Vec<ProviderNativeArtifactRef>> {
+    let mut refs = Vec::new();
+    for replica in replicas {
+        let Some(native_id) = replica.provider_native_id else {
+            if matches!(
+                replica.state,
+                ah_starting_point::CloudImageReplicaState::Available
+                    | ah_starting_point::CloudImageReplicaState::Replicating
+            ) {
+                bail!(
+                    "cloud image replica in region '{}' is {:?} but has no provider-native id",
+                    replica.region,
+                    replica.state
+                );
+            }
+            continue;
+        };
+        if native_id == primary_reference {
+            continue;
+        }
+        let mut metadata = primary_metadata.clone();
+        metadata.insert("region".to_string(), replica.region);
+        refs.push(ProviderNativeArtifactRef {
+            provider: provider.to_string(),
+            reference: native_id,
+            metadata,
+        });
+    }
+    Ok(refs)
+}
+
 /// Provider-native image reconciliation result.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ImageGcReconcileOutcome {
@@ -572,7 +1057,7 @@ impl GcStartingPointsArgs {
         let verifier = DefaultSnapshotVerifier;
         let tenant = TenantContext::default();
         let checker = SessionStoreInUseChecker::new(db, &tenant);
-        let image_backend = LocalImageGcBackend::with_default_local_adapters()?;
+        let image_backend = ProductionImageGcBackend::with_default_backends(db, &tenant)?;
         self.run_with_db_and_deps(db, &verifier, &checker, &image_backend).await
     }
 

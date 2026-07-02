@@ -47,16 +47,17 @@ pub mod vm_provider;
 pub mod test_support;
 
 pub use cloud_image_adapter::{
-    CloudImageAdapter, CloudImageAdapterOptions, CloudImageArtifact, CloudImageConsistencyPolicy,
-    CloudImageCostMetadata, CloudImageCreateRequest, CloudImageCreateResult,
-    CloudImageCreationFlow, CloudImageDeleteOutcome, CloudImageIntent, CloudImageIntentStatus,
-    CloudImageIntentStore, CloudImageLaunchRequest, CloudImageNativeKind,
-    CloudImageOperationStatus, CloudImageOperations, CloudImageOrphanPolicy,
-    CloudImageProviderCapabilities, CloudImageQuota, CloudImageReconcileReport,
-    CloudImageRegionScope, CloudImageReplicaState, CloudImageReplicaStatus,
-    CloudImageResolveRequest, CloudImageSource, cloud_vm_create_mapping_request,
-    cloud_vm_delete_mapping_request, cloud_vm_resolve_mapping_request,
-    supported_cloud_image_provider_capabilities,
+    CLOUD_IMAGE_REPLICAS_METADATA_KEY, CloudImageAdapter, CloudImageAdapterOptions,
+    CloudImageArtifact, CloudImageConsistencyPolicy, CloudImageCostMetadata,
+    CloudImageCreateRequest, CloudImageCreateResult, CloudImageCreationFlow,
+    CloudImageDeleteOutcome, CloudImageIntent, CloudImageIntentStatus, CloudImageIntentStore,
+    CloudImageLaunchRequest, CloudImageNativeKind, CloudImageOperationStatus, CloudImageOperations,
+    CloudImageOrphanPolicy, CloudImageProviderCapabilities, CloudImageQuota,
+    CloudImageReconcileReport, CloudImageRegionScope, CloudImageReplicaState,
+    CloudImageReplicaStatus, CloudImageResolveRequest, CloudImageSource,
+    cloud_vm_create_mapping_request, cloud_vm_delete_mapping_request,
+    cloud_vm_resolve_mapping_request, decode_cloud_image_replicas_metadata,
+    encode_cloud_image_replicas_metadata, supported_cloud_image_provider_capabilities,
 };
 pub use host_fs::HostFsStartingPointProvider;
 pub use local_image_adapter::{

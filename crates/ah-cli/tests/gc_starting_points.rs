@@ -27,9 +27,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_cli::gc::{
-    DefaultInUseChecker, DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, ImageGcBackend,
-    ImageGcDeleteOutcome, ImageGcReconcileOutcome, InUseChecker, LocalImageGcBackend,
-    SessionStoreInUseChecker, SnapshotVerifier, run_gc, run_gc_with_image_backend,
+    CloudImageGcBackend, DefaultInUseChecker, DefaultSnapshotVerifier, GcConfig,
+    GcStartingPointsArgs, ImageGcBackend, ImageGcDeleteOutcome, ImageGcReconcileOutcome,
+    InUseChecker, LocalImageGcBackend, ProviderCloudImageOperations, SessionStoreInUseChecker,
+    SnapshotVerifier, SqliteCloudImageIntentStore, run_gc, run_gc_with_image_backend,
 };
 use ah_cli::starting_points::{
     ImageArtifactSizeSummary, format_status_json_with_image_sizes,
@@ -46,9 +47,14 @@ use ah_local_db::{
     StartingPointRecord, StartingPointStore, TenantContext, test_insert_minimal_session_row,
 };
 use ah_starting_point::{
+    CloudImageArtifact, CloudImageCostMetadata, CloudImageCreateRequest, CloudImageCreateResult,
+    CloudImageDeleteOutcome, CloudImageIntent, CloudImageIntentStatus, CloudImageIntentStore,
+    CloudImageNativeKind, CloudImageOperationStatus, CloudImageOperations, CloudImageQuota,
+    CloudImageReplicaState, CloudImageReplicaStatus, CloudImageResolveRequest, CloudImageSource,
     ImageAdapterReconcileOptions, ImageAdapterReconcileReport, ImageArtifactSize,
     ImageCreateRequest, ImageDeleteOutcome as LocalImageDeleteOutcome, ImageFinalizeRequest,
     LocalImageArtifact, PendingLocalImage, StartingPointImageAdapter,
+    encode_cloud_image_replicas_metadata,
 };
 
 // ---------------------------------------------------------------------------
@@ -176,6 +182,22 @@ fn image_fixture_params(params: ImageFixtureParams<'_>) -> CreateStartingPointPa
             retention_class: artifact.retention_class.as_str().to_string(),
         }),
     }
+}
+
+fn add_cloud_replica_metadata(
+    params: &mut CreateStartingPointParams,
+    replicas: &[CloudImageReplicaStatus],
+) {
+    let artifact_params = params.artifact.as_mut().expect("image fixture has artifact");
+    let mut artifact: StartingPointArtifact =
+        serde_json::from_str(&artifact_params.artifact_json).unwrap();
+    artifact.provider_native_artifact_ref.metadata.insert(
+        ah_starting_point::CLOUD_IMAGE_REPLICAS_METADATA_KEY.to_string(),
+        encode_cloud_image_replicas_metadata(replicas).unwrap(),
+    );
+    artifact_params.artifact_json = serde_json::to_string(&artifact).unwrap();
+    artifact_params.provider_artifact_ref_json =
+        serde_json::to_string(&artifact.provider_native_artifact_ref).unwrap();
 }
 
 fn write_m65_log(name: &str, body: impl AsRef<str>) -> std::path::PathBuf {
@@ -405,6 +427,165 @@ impl ImageGcBackend for MockImageGcBackend {
                 .as_ref()
                 .and_then(|cost| cost.estimated_monthly_storage_cost_micros),
         })
+    }
+}
+
+#[derive(Default)]
+struct MockCloudImageOperations {
+    provider: String,
+    images_by_target: Mutex<HashMap<String, CloudImageArtifact>>,
+    existing_refs: Mutex<HashSet<String>>,
+    deleted_refs: Mutex<Vec<String>>,
+    fail_delete_refs: Mutex<HashSet<String>>,
+}
+
+impl MockCloudImageOperations {
+    fn new(provider: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            ..Self::default()
+        }
+    }
+
+    fn seed_ref(&self, reference: &str) {
+        self.existing_refs
+            .lock()
+            .expect("existing refs mutex poisoned")
+            .insert(reference.to_string());
+    }
+
+    fn seed_image(&self, target_name: &str, artifact: CloudImageArtifact) {
+        self.seed_ref(&artifact.provider_native_ref.reference);
+        for replica in &artifact.replicas {
+            if let Some(provider_native_id) = &replica.provider_native_id {
+                self.seed_ref(provider_native_id);
+            }
+        }
+        self.images_by_target
+            .lock()
+            .expect("images mutex poisoned")
+            .insert(target_name.to_string(), artifact);
+    }
+
+    fn fail_delete(&self, reference: &str) {
+        self.fail_delete_refs
+            .lock()
+            .expect("fail delete refs mutex poisoned")
+            .insert(reference.to_string());
+    }
+
+    fn has_ref(&self, reference: &str) -> bool {
+        self.existing_refs
+            .lock()
+            .expect("existing refs mutex poisoned")
+            .contains(reference)
+    }
+
+    fn deleted_refs(&self) -> Vec<String> {
+        self.deleted_refs.lock().expect("deleted refs mutex poisoned").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl CloudImageOperations for MockCloudImageOperations {
+    async fn check_quota(
+        &self,
+        _request: &CloudImageCreateRequest,
+    ) -> anyhow::Result<CloudImageQuota> {
+        Ok(CloudImageQuota::default())
+    }
+
+    async fn create_image(
+        &self,
+        _intent: &CloudImageIntent,
+    ) -> anyhow::Result<CloudImageCreateResult> {
+        anyhow::bail!("mock cloud image operations does not implement create")
+    }
+
+    async fn resolve_image(
+        &self,
+        request: &CloudImageResolveRequest,
+    ) -> anyhow::Result<Option<CloudImageArtifact>> {
+        let images = self.images_by_target.lock().expect("images mutex poisoned");
+        let existing_refs = self.existing_refs.lock().expect("existing refs mutex poisoned");
+        let by_reference = request.reference.as_ref().and_then(|reference| {
+            images
+                .values()
+                .find(|artifact| artifact.provider_native_ref.reference == reference.reference)
+                .cloned()
+        });
+        let artifact = by_reference.or_else(|| images.get(&request.target_name).cloned());
+        Ok(artifact
+            .filter(|artifact| existing_refs.contains(&artifact.provider_native_ref.reference)))
+    }
+
+    async fn wait_operation(
+        &self,
+        _operation_handle: &str,
+    ) -> anyhow::Result<CloudImageOperationStatus> {
+        Ok(CloudImageOperationStatus::InProgress)
+    }
+
+    async fn delete_image(
+        &self,
+        reference: &ProviderNativeArtifactRef,
+    ) -> anyhow::Result<CloudImageDeleteOutcome> {
+        self.deleted_refs
+            .lock()
+            .expect("deleted refs mutex poisoned")
+            .push(reference.reference.clone());
+        if self
+            .fail_delete_refs
+            .lock()
+            .expect("fail delete refs mutex poisoned")
+            .contains(&reference.reference)
+        {
+            anyhow::bail!("simulated cloud delete failure for {}", reference.reference);
+        }
+        let deleted = self
+            .existing_refs
+            .lock()
+            .expect("existing refs mutex poisoned")
+            .remove(&reference.reference);
+        Ok(CloudImageDeleteOutcome { deleted })
+    }
+}
+
+impl ProviderCloudImageOperations for MockCloudImageOperations {
+    fn provider(&self) -> &str {
+        &self.provider
+    }
+}
+
+fn mock_cloud_artifact(
+    provider: &str,
+    image_id: &str,
+    target_name: &str,
+    primary_region: &str,
+    replicas: Vec<CloudImageReplicaStatus>,
+) -> CloudImageArtifact {
+    CloudImageArtifact {
+        kind: StartingPointArtifactKind::CloudVmImage,
+        provider_native_ref: ProviderNativeArtifactRef {
+            provider: provider.to_string(),
+            reference: image_id.to_string(),
+            metadata: BTreeMap::from([
+                ("name".to_string(), target_name.to_string()),
+                ("region".to_string(), primary_region.to_string()),
+            ]),
+        },
+        native_kind: CloudImageNativeKind::AwsAmi,
+        primary_region: primary_region.to_string(),
+        replicas,
+        provider_native_ids: BTreeMap::from([("image_id".to_string(), image_id.to_string())]),
+        cost: CloudImageCostMetadata {
+            currency: Some("USD".to_string()),
+            estimated_monthly_storage_cost_micros: Some(2_500_000),
+            storage_gib_month: Some(10),
+            source: Some("mock".to_string()),
+        },
+        size_bytes: Some(10 * 1024),
+        created_at: Some(chrono::Utc::now()),
     }
 }
 
@@ -1439,6 +1620,365 @@ async fn test_image_gc_reclaims_stale_cloud_images() {
         result.total_cloud_storage_cost_reclaimed_micros,
         Some(2_500_000),
         "cloud storage cost should be reclaimed; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_cloud_image_gc_uses_configured_cloud_backend() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/configured-cloud-backend.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-configured-cloud-backend",
+            repo_url: repo,
+            commit: "commit-configured-cloud",
+            provider: "aws-ec2",
+            reference: "ami-configured-cloud",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: Some(1_250_000),
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-configured-cloud-backend", 90).await;
+    let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
+    cloud_ops.seed_ref("ami-configured-cloud");
+    let backend = CloudImageGcBackend::new(
+        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        vec![cloud_ops.clone()],
+    );
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .unwrap();
+    let record_after = store.get("sp-configured-cloud-backend").await.unwrap();
+    let deleted_refs = cloud_ops.deleted_refs();
+    let log_path = write_m65_log(
+        "test_cloud_image_gc_uses_configured_cloud_backend",
+        format!("result={result:#?}\ndeleted_refs={deleted_refs:#?}\n"),
+    );
+
+    assert_eq!(
+        deleted_refs,
+        vec!["ami-configured-cloud".to_string()],
+        "configured cloud backend must receive provider-native delete; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_none(),
+        "DB row should be removed after configured cloud delete succeeds; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.total_cloud_storage_cost_reclaimed_micros,
+        Some(1_250_000),
+        "cloud cost should come from the cloud image artifact metadata; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/cloud-delete-fails.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-cloud-delete-fails",
+            repo_url: repo,
+            commit: "commit-cloud-delete-fails",
+            provider: "aws-ec2",
+            reference: "ami-delete-fails",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-cloud-delete-fails", 90).await;
+    let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
+    cloud_ops.seed_ref("ami-delete-fails");
+    cloud_ops.fail_delete("ami-delete-fails");
+    let backend = CloudImageGcBackend::new(
+        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        vec![cloud_ops.clone()],
+    );
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let err = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .expect_err("cloud delete failure must fail closed");
+    let record_after = store.get("sp-cloud-delete-fails").await.unwrap();
+    let log_path = write_m65_log(
+        "test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails",
+        format!(
+            "error={err:#}\nrecord_after={record_after:#?}\ndeleted_refs={:?}\n",
+            cloud_ops.deleted_refs()
+        ),
+    );
+
+    assert!(
+        format!("{err:#}").contains("simulated cloud delete failure"),
+        "error should preserve cloud delete failure context; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_some(),
+        "DB ownership row must remain if provider-native cloud delete fails; log={}",
+        log_path.display()
+    );
+    assert!(
+        cloud_ops.has_ref("ami-delete-fails"),
+        "provider image should remain after simulated delete failure; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_cloud_image_gc_fails_closed_without_matching_cloud_operations() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/cloud-no-matching-ops.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-cloud-no-matching-ops",
+            repo_url: repo,
+            commit: "commit-cloud-no-matching-ops",
+            provider: "aws-ec2",
+            reference: "ami-no-matching-ops",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-cloud-no-matching-ops", 90).await;
+    let backend = CloudImageGcBackend::new(
+        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        Vec::new(),
+    );
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let err = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .expect_err("cloud image GC must fail closed when no provider operations match");
+    let record_after = store.get("sp-cloud-no-matching-ops").await.unwrap();
+    let log_path = write_m65_log(
+        "test_cloud_image_gc_fails_closed_without_matching_cloud_operations",
+        format!("error={err:#}\nrecord_after={record_after:#?}\n"),
+    );
+
+    assert!(
+        format!("{err:#}").contains("no provider-native cloud image operations configured"),
+        "error should identify the missing cloud operations backend; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_some(),
+        "DB ownership row must remain without matching provider operations; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_cloud_image_reconcile_deletes_unfinished_intent_without_unrelated_images() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let intent_store = SqliteCloudImageIntentStore::new(db.pool(), &tenant);
+    let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
+    let mut intent = CloudImageIntent::new(
+        CloudImageCreateRequest {
+            logical_artifact_id: "sp-cloud-intent-owned".to_string(),
+            provider: "aws-ec2".to_string(),
+            source: CloudImageSource::Vm {
+                vm_id: "i-build-owned".to_string(),
+            },
+            target_name: "ah-owned-cloud-image".to_string(),
+            primary_region: "us-east-1".to_string(),
+            replica_regions: Vec::new(),
+            architecture: "x86_64".to_string(),
+            idempotency_token: "idem-owned-cloud-image".to_string(),
+            tags: BTreeMap::from([("ah-owner".to_string(), "test".to_string())]),
+            retention_class: StartingPointRetentionClass::Cache,
+        },
+        chrono::Utc::now(),
+    );
+    intent.status = CloudImageIntentStatus::RemoteCreateInFlight;
+    intent_store.put_intent(intent).await.unwrap();
+    cloud_ops.seed_image(
+        "ah-owned-cloud-image",
+        mock_cloud_artifact(
+            "aws-ec2",
+            "ami-owned-cloud-intent",
+            "ah-owned-cloud-image",
+            "us-east-1",
+            Vec::new(),
+        ),
+    );
+    cloud_ops.seed_image(
+        "ah-unrelated-cloud-image",
+        mock_cloud_artifact(
+            "aws-ec2",
+            "ami-unrelated-cloud",
+            "ah-unrelated-cloud-image",
+            "us-east-1",
+            Vec::new(),
+        ),
+    );
+    let backend = CloudImageGcBackend::new(intent_store.clone(), vec![cloud_ops.clone()]);
+
+    let outcome = backend.reconcile(&[], false).await.unwrap();
+    let persisted = intent_store.get_intent("sp-cloud-intent-owned").await.unwrap().unwrap();
+    let deleted_refs = cloud_ops.deleted_refs();
+    let log_path = write_m65_log(
+        "test_cloud_image_reconcile_deletes_unfinished_intent_without_unrelated_images",
+        format!("outcome={outcome:#?}\ndeleted_refs={deleted_refs:#?}\npersisted={persisted:#?}\n"),
+    );
+
+    assert_eq!(
+        deleted_refs,
+        vec!["ami-owned-cloud-intent".to_string()],
+        "reconcile should delete only the image proven by the unfinished AH intent; log={}",
+        log_path.display()
+    );
+    assert!(
+        cloud_ops.has_ref("ami-unrelated-cloud"),
+        "unrelated cloud images must not be deleted during intent reconciliation; log={}",
+        log_path.display()
+    );
+    assert_eq!(persisted.status, CloudImageIntentStatus::Deleted);
+    assert_eq!(outcome.deleted_orphaned_cloud_images, 1);
+}
+
+#[tokio::test]
+async fn test_cloud_image_gc_deletes_replica_refs_before_primary() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/cloud-replicas.git";
+    let replicas = vec![
+        CloudImageReplicaStatus {
+            region: "us-east-1".to_string(),
+            state: CloudImageReplicaState::Available,
+            provider_native_id: Some("ami-primary-with-replica".to_string()),
+            message: None,
+        },
+        CloudImageReplicaStatus {
+            region: "us-west-2".to_string(),
+            state: CloudImageReplicaState::Available,
+            provider_native_id: Some("ami-replica-us-west-2".to_string()),
+            message: None,
+        },
+    ];
+    let mut params = image_fixture_params(ImageFixtureParams {
+        id: "sp-cloud-with-replica",
+        repo_url: repo,
+        commit: "commit-cloud-replica",
+        provider: "aws-ec2",
+        reference: "ami-primary-with-replica",
+        kind: StartingPointArtifactKind::CloudVmImage,
+        actual_size_bytes: Some(4096),
+        logical_size_bytes: Some(8192),
+        cloud_cost_micros: None,
+    });
+    add_cloud_replica_metadata(&mut params, &replicas);
+    store.insert(&params).await.unwrap();
+    backdate_created_at(&store, "sp-cloud-with-replica", 90).await;
+    let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
+    cloud_ops.seed_ref("ami-primary-with-replica");
+    cloud_ops.seed_ref("ami-replica-us-west-2");
+    let backend = CloudImageGcBackend::new(
+        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        vec![cloud_ops.clone()],
+    );
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .unwrap();
+    let deleted_refs = cloud_ops.deleted_refs();
+    let record_after = store.get("sp-cloud-with-replica").await.unwrap();
+    let log_path = write_m65_log(
+        "test_cloud_image_gc_deletes_replica_refs_before_primary",
+        format!("result={result:#?}\ndeleted_refs={deleted_refs:#?}\n"),
+    );
+
+    assert_eq!(
+        deleted_refs,
+        vec![
+            "ami-replica-us-west-2".to_string(),
+            "ami-primary-with-replica".to_string()
+        ],
+        "replica refs must be deleted explicitly before the primary image; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_none(),
+        "DB ownership row should be removed only after replica and primary deletes succeed; log={}",
         log_path.display()
     );
 }
