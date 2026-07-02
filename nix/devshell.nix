@@ -516,6 +516,23 @@
           # Preserve macOS's built-in fallback defaults ($HOME/lib:/usr/local/lib:/usr/lib),
           # which are dropped once this var is set explicitly.
           export DYLD_FALLBACK_LIBRARY_PATH="${pkgs.onnxruntime}/lib''${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}:$HOME/lib:/usr/local/lib:/usr/lib"
+
+          # DYLD_* alone is not enough on macOS: SIP strips DYLD_* environment
+          # variables when a process is spawned through a SIP-protected binary
+          # (e.g. the system /bin/bash that git / pre-commit hooks and many tools
+          # use), so the fallback path above never reaches `ah` in those contexts
+          # and it aborts at load. Durable fix: bake an LC_RPATH to the Nix
+          # onnxruntime into every binary built here, so @rpath/libonnxruntime.<ver>.dylib
+          # resolves with no env var at all. This makes the raw dev/release `ah`
+          # load on Nix hosts — local tooling (the `milestone-lint` git hook runs
+          # `target/debug/ah lint`) and the CI "Verify macOS ah serves the embedded
+          # WebUI" step. (End-user tarball / Homebrew on non-Nix machines still need
+          # the dylib closure bundled next to the binary — see the Electron .app.)
+          #
+          # NOTE: setting RUSTFLAGS *replaces* .cargo/config.toml's [build].rustflags
+          # (cargo does not merge the two), so its --check-cfg flag is repeated here.
+          # Keep these in sync with .cargo/config.toml.
+          export RUSTFLAGS="--check-cfg=cfg(stackable_hooks_internal_export) -C link-arg=-Wl,-rpath,${pkgs.onnxruntime}/lib''${RUSTFLAGS:+ $RUSTFLAGS}"
         ''}
 
         # Enable dev mode for worktree-isolated daemon and database paths.
