@@ -14,7 +14,34 @@
       # Configure pkgs with rust-overlay and unfree packages
       _module.args.pkgs = import inputs.nixpkgs {
         inherit system;
-        overlays = [ inputs.rust-overlay.overlays.default ];
+        overlays = [
+          inputs.rust-overlay.overlays.default
+          # Targeted agent bump: source the third-party ACP agents from a newer
+          # nixpkgs-unstable (inputs.nixpkgs-agents) instead of the stale rev
+          # nixos-modules pins. This is surgical — only these four attrs change;
+          # every other package still comes from the nixos-modules-pinned
+          # nixpkgs, so the devshell / VM images / rust toolchain don't rebuild.
+          # Version delta (old nixos-modules pin -> nixpkgs-agents HEAD):
+          #   claude-agent-acp 0.32.0 -> 0.52.0
+          #   codex-acp        0.12.0 -> 0.13.0
+          #   opencode         1.14.31 -> 1.17.9
+          #   goose-cli        1.28.0 -> 1.28.0 (unchanged upstream in nixpkgs)
+          (final: prev:
+            let
+              agentsPkgs = import inputs.nixpkgs-agents {
+                inherit system;
+                config.allowUnfree = true;
+              };
+            in
+            {
+              inherit (agentsPkgs)
+                codex-acp
+                claude-agent-acp
+                goose-cli
+                opencode
+                ;
+            })
+        ];
         config.allowUnfree = true; # Allow unfree packages like claude-code
       };
 

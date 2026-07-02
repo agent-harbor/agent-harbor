@@ -111,6 +111,16 @@
     nixos-modules.url = "github:metacraft-labs/nixos-modules";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
+
+    # Newer nixpkgs-unstable used ONLY to source up-to-date third-party ACP
+    # agents (codex-acp, claude-agent-acp, goose-cli, opencode). nixos-modules
+    # pins nixpkgs-unstable at an old rev (549bd84d, 2026-05) that carries stale
+    # agents (claude-agent-acp 0.32.0, codex-acp 0.12.0). Moving the whole
+    # `nixpkgs` off that pin would rebuild the world (devshell, VM images, rust
+    # toolchain). Instead we thread this newer nixpkgs through a targeted overlay
+    # in nix/package-sets/rust-toolchain.nix that overrides ONLY those four agent
+    # attrs, so the rest of the build stays on the nixos-modules pin.
+    nixpkgs-agents.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     # TODO: Replace with fenix
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
