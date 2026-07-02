@@ -652,6 +652,25 @@ Execution model: the `AcpScenarioPlaybackAgent` (`mock-agent`) plays the **agent
     - `outcome`: `selected|cancelled` (matches ACP response outcome)
     - `optionId`: Required when `outcome=selected`; must match one of the provided `options`
   - `granted`: Boolean shorthand for decision (when true, selects the first `allow_once` option; when false, selects the first `reject_once` option). Cannot be used with `decision`.
+- `agentQuestion`: Agent-agnostic event that makes the agent ask the user one or more questions and lets the harness automate the answer. It is translated at playback to each agent's concrete question mechanism (Claude `AskUserQuestion`, Codex `request_user_input`, Gemini `ask_user`, Cline `ask_followup_question`, or an approval/TUI flow), degrading unsupported fields per agent. See [Agent Question Automation](Agent-Question-Automation.md) for the full design and per-agent capability table. Fields:
+  - `answeredBy`: Who answers the question — `human` (Input-Required flow) or `manager` (Manager Agent replying on the user's behalf). Default `human`. Any other value is rejected.
+  - `timeoutMs`: Optional wait budget (ms) for the question to appear.
+  - `questions[]`: 1–4 questions (the richest agents ask several at once; most ask one). Each question:
+    - `id`: Optional stable identifier (Codex/ACP key answers by id; otherwise the prompt is the key).
+    - `prompt`: The question text shown to the user (required).
+    - `header`: Optional very-short chip label (agents that render a header show it; Claude/Codex cap it at ~12 chars).
+    - `kind`: One of `free_form`, `single_choice`, `multi_choice`, `confirmation` (required). Only Claude/Gemini support `multi_choice`.
+    - `placeholder`: Optional free-form input hint (Gemini).
+    - `options[]`: Required for `single_choice`/`multi_choice`; **rejected** for `free_form`/`confirmation`. Each option:
+      - `id`: Optional stable id (used by Codex/ACP; otherwise keyed by label).
+      - `label`: Human-readable label (required, non-empty).
+      - `description`: Optional longer description (Claude/Codex/Gemini render it).
+      - `preview`: Optional example/artifact (Claude single-select only; dropped for other agents).
+      - `recommended`: Optional recommendation hint; rendered per-agent as a label convention (no agent has a dedicated field), e.g. first option suffixed with "(Recommended)".
+    - `expectedAnswer`: The answer the harness automates and asserts. Its shape must match `kind`:
+      - `free_form` → `{ text: "…" }` (non-empty; no choice/confirm fields).
+      - `single_choice`/`multi_choice` → exactly one of `{ optionIds: [...] }` or `{ optionLabels: [...] }` (always a list; `single_choice` selects exactly one; every selected id/label must exist among `options`).
+      - `confirmation` → `{ confirm: true|false }` (no text/choice fields).
 - `merge`: Event indicating that this scenario session should be merged into
   the session list upon completion. When present, the scenario session will be
   marked as completed but remain visible in session listings. When omitted,
@@ -721,6 +740,7 @@ Each event maps to an ACP role. Use this table as the source of truth when wirin
 | `agentEdits`                                                              | Tool call update (file edit content)                 | Agent → Client | Represents edits produced by the agent                                                                          |
 | `agentPlan`                                                               | `session/update` Plan                                | Agent → Client | Plan entries with priority/status                                                                               |
 | `agentPermissionRequest`                                                  | `session/request_permission`                         | Agent → Client | Client replies; unexpected extra requests are errors                                                            |
+| `agentQuestion`                                                           | Per-agent question tool / approval / TUI             | Agent → Client | Agent asks; harness automates the `expectedAnswer` (translation is Agent-Question-Automation M1)                |
 | `agentFileReads`                                                          | `fs/read_text_file`                                  | Agent → Client | Client replies with scripted content                                                                            |
 | `setMode`                                                                 | `session/set_mode`                                   | Client → Agent | Mode changes originate from the client                                                                          |
 | `setModel` (unstable)                                                     | `session/set_model`                                  | Client → Agent | Unstable/opt-in                                                                                                 |
@@ -1209,6 +1229,80 @@ When `session/load` is called with this scenario's name, the `AcpScenarioPlaybac
 
 1. Replay all events before `sessionStart` as historical conversation
 2. Continue streaming events after `sessionStart` as live activity
+
+#### Example: Agent Question (single-choice, answered by the Manager)
+
+```yaml
+name: 'agent_question_single_choice'
+tags: ['agent-question']
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Add authentication to the API.'
+  - agentQuestion:
+      answeredBy: manager
+      timeoutMs: 30000
+      questions:
+        - id: auth_method
+          prompt: 'Which auth method should we use?'
+          header: 'Auth method'
+          kind: single_choice
+          options:
+            - id: jwt
+              label: 'JWT'
+              description: 'Stateless; good for APIs'
+              preview: 'Authorization: Bearer <token>'
+              recommended: true
+            - id: session
+              label: 'Session cookies'
+              description: 'Server-side session state'
+          expectedAnswer:
+            optionIds: [jwt]
+  - complete: true
+```
+
+#### Example: Agent Question (multiple questions: multi-choice + confirmation)
+
+```yaml
+name: 'agent_question_multi'
+tags: ['agent-question']
+
+timeline:
+  - agentQuestion:
+      questions:
+        - prompt: 'Which languages should the SDK target?'
+          kind: multi_choice
+          options:
+            - label: 'Rust'
+            - label: 'TypeScript'
+            - label: 'Python'
+          expectedAnswer:
+            optionLabels: ['Rust', 'TypeScript']
+        - prompt: 'Should we enable anonymous telemetry?'
+          kind: confirmation
+          expectedAnswer:
+            confirm: false
+  - complete: true
+```
+
+#### Example: Agent Question (free-form)
+
+```yaml
+name: 'agent_question_free_form'
+tags: ['agent-question']
+
+timeline:
+  - agentQuestion:
+      answeredBy: human
+      questions:
+        - prompt: 'What should the new service be named?'
+          kind: free_form
+          placeholder: 'e.g. billing-api'
+          expectedAnswer:
+            text: 'billing-api'
+  - complete: true
+```
 
 ### References
 

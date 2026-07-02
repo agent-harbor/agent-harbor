@@ -453,6 +453,7 @@ fn event_type_name(event: &ah_scenario_format::TimelineEvent) -> &'static str {
         TimelineEvent::AgentEdits { .. } => "AgentEdits",
         TimelineEvent::AgentPlan { .. } => "AgentPlan",
         TimelineEvent::AgentPermissionRequest { .. } => "AgentPermissionRequest",
+        TimelineEvent::AgentQuestion { .. } => "AgentQuestion",
         TimelineEvent::AgentFileReads { .. } => "AgentFileReads",
         TimelineEvent::SetMode { .. } => "SetMode",
         TimelineEvent::SetModel { .. } => "SetModel",

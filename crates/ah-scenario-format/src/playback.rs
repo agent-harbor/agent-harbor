@@ -245,6 +245,11 @@ impl TimelineBuilder {
                     meta: meta.clone(),
                 });
             }
+            TimelineEvent::AgentQuestion { .. } => {
+                // Per-agent translation of agentQuestion into a concrete question
+                // mechanism is Agent-Question-Automation M1; the M0 event does not
+                // yet emit a playback event.
+            }
             TimelineEvent::ChannelInbound { channel_inbound } => {
                 self.push_event(PlaybackEventKind::ChannelInbound {
                     data: channel_inbound.clone(),

@@ -153,5 +153,6 @@ fn describe_event(event: &TimelineEvent) -> String {
         TimelineEvent::AdvanceMs { .. } => "advanceMs".to_string(),
         TimelineEvent::Screenshot { .. } => "screenshot".to_string(),
         TimelineEvent::Merge { .. } => "merge".to_string(),
+        TimelineEvent::AgentQuestion { .. } => "agentQuestion".to_string(),
     }
 }

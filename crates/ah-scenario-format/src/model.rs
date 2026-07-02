@@ -291,6 +291,16 @@ impl Scenario {
                         validate_meta_field(meta)?;
                     }
                 }
+                TimelineEvent::AgentQuestion {
+                    agent_question,
+                    meta,
+                } => {
+                    // Validate the agentQuestion event structure.
+                    agent_question.validate()?;
+                    if let Some(meta) = meta {
+                        validate_meta_field(meta)?;
+                    }
+                }
                 TimelineEvent::AgentFileReads {
                     meta: Some(meta), ..
                 } => {
@@ -750,6 +760,15 @@ pub enum TimelineEvent {
     AgentPermissionRequest {
         #[serde(rename = "agentPermissionRequest")]
         agent_permission_request: AgentPermissionRequestData,
+        #[serde(rename = "_meta")]
+        meta: Option<serde_yaml::Value>,
+    },
+    /// Agent asks the user one or more questions (agent-agnostic surface over
+    /// each agent's concrete question mechanism). See
+    /// specs/Public/Agent-Question-Automation.md.
+    AgentQuestion {
+        #[serde(rename = "agentQuestion")]
+        agent_question: AgentQuestionData,
         #[serde(rename = "_meta")]
         meta: Option<serde_yaml::Value>,
     },
@@ -2078,6 +2097,310 @@ pub struct PermissionOption {
     pub id: String,
     pub label: String,
     pub kind: String, // "allow_once", "allow_always", "reject_once", "reject_always"
+}
+
+/// The kind of a single question asked by the agent.
+///
+/// Grounded in the real per-agent question tools tracked by Agent-Request-Fixtures
+/// M2 (`crates/llm-api-proxy/src/scenario/question_tools.rs`) — see
+/// specs/Public/Agent-Question-Automation.md §Question Taxonomy:
+///
+/// - `free_form` — a bare text prompt (Gemini `text`, Aider `prompt_ask`, and the
+///   auto-"Other" fallback of Claude/Codex).
+/// - `single_choice` — pick exactly one option (all four structured tools).
+/// - `multi_choice` — pick one or more options (only Claude `AskUserQuestion`
+///   `multiSelect` and Gemini `ask_user` `choice` support this).
+/// - `confirmation` — a yes/no approval (Gemini `yesno`, Aider `confirm_ask`,
+///   ACP `request_permission`, boolean policy gates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionKind {
+    FreeForm,
+    SingleChoice,
+    MultiChoice,
+    Confirmation,
+}
+
+impl QuestionKind {
+    /// Whether this kind presents a fixed list of `options` to choose from.
+    pub fn is_choice(self) -> bool {
+        matches!(self, QuestionKind::SingleChoice | QuestionKind::MultiChoice)
+    }
+}
+
+/// Who is expected to answer the question the agent asks.
+///
+/// `human` is the Input-Required flow; `manager` is the Manager Agent replying
+/// on the user's behalf (see specs/Public/Manager-Agent.md). Both flow through
+/// the same delivery path (`Session::deliver`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnsweredBy {
+    #[default]
+    Human,
+    Manager,
+}
+
+/// A single selectable option for a choice-kind question.
+///
+/// Field backing (Agent-Request-Fixtures M2): `id` (Codex `request_user_input`,
+/// ACP `request_permission` `optionId`), `label` (all four tools), `description`
+/// (Claude/Codex/Gemini), `preview` (Claude `AskUserQuestion` single-select only),
+/// `recommended` (rendered per-agent as a label convention — no agent has a
+/// dedicated field, see spec §Question Taxonomy).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionOption {
+    /// Optional stable id (used by Codex/ACP; else keyed by label).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Human-readable label (required).
+    pub label: String,
+    /// Optional longer description (Claude/Codex/Gemini).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional example/artifact preview (Claude single-select only).
+    #[serde(default)]
+    pub preview: Option<String>,
+    /// Optional recommendation hint; rendered per-agent as a label convention.
+    #[serde(default)]
+    pub recommended: Option<bool>,
+}
+
+/// The answer the harness automates and asserts for a single question.
+///
+/// The shape must match the question `kind`:
+/// - `free_form` → `{ text: "…" }`
+/// - `single_choice` / `multi_choice` → `{ optionIds: [...] }` or
+///   `{ optionLabels: [...] }` (a list even for single-select)
+/// - `confirmation` → `{ confirm: true|false }`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedAnswer {
+    /// Free-form text answer.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Selected option ids (choice kinds).
+    #[serde(default)]
+    pub option_ids: Option<Vec<String>>,
+    /// Selected option labels (choice kinds).
+    #[serde(default)]
+    pub option_labels: Option<Vec<String>>,
+    /// Confirmation outcome (confirmation kind).
+    #[serde(default)]
+    pub confirm: Option<bool>,
+}
+
+/// A single question within an `agentQuestion` event.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionSpec {
+    /// Optional stable id (Codex/ACP use ids; else keyed by prompt).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The question text shown to the user (required).
+    pub prompt: String,
+    /// Optional short chip label (rendered by agents that show a header).
+    #[serde(default)]
+    pub header: Option<String>,
+    /// The kind of question (required).
+    pub kind: QuestionKind,
+    /// Optional free-form input hint (Gemini `placeholder`).
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    /// Selectable options; required for choice kinds, forbidden otherwise.
+    #[serde(default)]
+    pub options: Option<Vec<QuestionOption>>,
+    /// The answer the harness automates + asserts (required).
+    pub expected_answer: ExpectedAnswer,
+}
+
+impl QuestionSpec {
+    /// Validate one question's structure against its `kind`.
+    fn validate(&self) -> Result<(), String> {
+        if self.prompt.trim().is_empty() {
+            return Err("agentQuestion question 'prompt' cannot be empty".to_string());
+        }
+
+        // options are required for choice kinds and rejected for others.
+        match (&self.options, self.kind.is_choice()) {
+            (Some(options), true) => {
+                if options.is_empty() {
+                    return Err(format!(
+                        "agentQuestion question '{}' is a choice kind but 'options' is empty",
+                        self.prompt
+                    ));
+                }
+                for option in options {
+                    if option.label.trim().is_empty() {
+                        return Err(format!(
+                            "agentQuestion question '{}' has an option with an empty 'label'",
+                            self.prompt
+                        ));
+                    }
+                }
+            }
+            (None, true) => {
+                return Err(format!(
+                    "agentQuestion question '{}' is a choice kind and requires 'options'",
+                    self.prompt
+                ));
+            }
+            (Some(_), false) => {
+                return Err(format!(
+                    "agentQuestion question '{}' has 'options' but kind {:?} does not take options",
+                    self.prompt, self.kind
+                ));
+            }
+            (None, false) => {}
+        }
+
+        // expectedAnswer shape must match the kind.
+        self.validate_expected_answer()
+    }
+
+    /// Validate the `expectedAnswer` shape matches this question's `kind` and,
+    /// for choice kinds, references real options.
+    fn validate_expected_answer(&self) -> Result<(), String> {
+        let answer = &self.expected_answer;
+        let has_text = answer.text.is_some();
+        let has_ids = answer.option_ids.is_some();
+        let has_labels = answer.option_labels.is_some();
+        let has_confirm = answer.confirm.is_some();
+
+        match self.kind {
+            QuestionKind::FreeForm => {
+                if !has_text || has_ids || has_labels || has_confirm {
+                    return Err(format!(
+                        "agentQuestion question '{}' is free_form; expectedAnswer must be {{ text }} only",
+                        self.prompt
+                    ));
+                }
+                if answer.text.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                    return Err(format!(
+                        "agentQuestion question '{}' expectedAnswer.text cannot be empty",
+                        self.prompt
+                    ));
+                }
+            }
+            QuestionKind::SingleChoice | QuestionKind::MultiChoice => {
+                if has_text || has_confirm {
+                    return Err(format!(
+                        "agentQuestion question '{}' is a choice kind; expectedAnswer must use optionIds/optionLabels",
+                        self.prompt
+                    ));
+                }
+                if has_ids == has_labels {
+                    // Both set or both unset are equally invalid: exactly one selector required.
+                    return Err(format!(
+                        "agentQuestion question '{}' choice expectedAnswer must set exactly one of optionIds or optionLabels",
+                        self.prompt
+                    ));
+                }
+                let selected_len = answer
+                    .option_ids
+                    .as_ref()
+                    .map(Vec::len)
+                    .or_else(|| answer.option_labels.as_ref().map(Vec::len))
+                    .unwrap_or(0);
+                if selected_len == 0 {
+                    return Err(format!(
+                        "agentQuestion question '{}' choice expectedAnswer selects no options",
+                        self.prompt
+                    ));
+                }
+                if self.kind == QuestionKind::SingleChoice && selected_len != 1 {
+                    return Err(format!(
+                        "agentQuestion question '{}' is single_choice but expectedAnswer selects {} options",
+                        self.prompt, selected_len
+                    ));
+                }
+                self.validate_selected_options_exist()?;
+            }
+            QuestionKind::Confirmation => {
+                if !has_confirm || has_text || has_ids || has_labels {
+                    return Err(format!(
+                        "agentQuestion question '{}' is confirmation; expectedAnswer must be {{ confirm }} only",
+                        self.prompt
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// For choice kinds, ensure every selected id/label maps to a real option.
+    fn validate_selected_options_exist(&self) -> Result<(), String> {
+        let Some(options) = &self.options else {
+            return Ok(());
+        };
+        if let Some(ids) = &self.expected_answer.option_ids {
+            for id in ids {
+                let exists = options.iter().any(|opt| opt.id.as_deref() == Some(id.as_str()));
+                if !exists {
+                    return Err(format!(
+                        "agentQuestion question '{}' expectedAnswer optionId '{}' is not among the provided options",
+                        self.prompt, id
+                    ));
+                }
+            }
+        }
+        if let Some(labels) = &self.expected_answer.option_labels {
+            for label in labels {
+                let exists = options.iter().any(|opt| &opt.label == label);
+                if !exists {
+                    return Err(format!(
+                        "agentQuestion question '{}' expectedAnswer optionLabel '{}' is not among the provided options",
+                        self.prompt, label
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `agentQuestion` timeline event: the agent asks the user one or more
+/// questions and the harness automates the expected answer(s).
+///
+/// See specs/Public/Agent-Question-Automation.md for the full design and the
+/// per-agent question-tool taxonomy this event abstracts over.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentQuestionData {
+    /// Who answers the question (`human` | `manager`; default `human`).
+    #[serde(default)]
+    pub answered_by: AnsweredBy,
+    /// Optional wait budget (ms) for the question to appear.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// The questions asked at this point (1..=4; richest agents ask several).
+    pub questions: Vec<QuestionSpec>,
+}
+
+impl AgentQuestionData {
+    /// Validate the `agentQuestion` event.
+    ///
+    /// Rules (Agent-Question-Automation M0):
+    /// - at least one question, at most four (matches the richest real tools);
+    /// - `options` required for choice kinds, rejected otherwise;
+    /// - `expectedAnswer` shape matches `kind` and references real options;
+    /// - `answeredBy ∈ {human, manager}` (enforced by the enum during parsing).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.questions.is_empty() {
+            return Err("agentQuestion must contain at least one question".to_string());
+        }
+        if self.questions.len() > 4 {
+            return Err(format!(
+                "agentQuestion supports at most 4 questions, got {}",
+                self.questions.len()
+            ));
+        }
+        for question in &self.questions {
+            question.validate()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

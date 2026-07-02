@@ -1519,7 +1519,10 @@ fn push_actions_for_event(
                 meta: meta.clone(),
             });
         }
-        TimelineEvent::AdvanceMs { .. }
+        // agentQuestion translation into a concrete ACP action is
+        // Agent-Question-Automation M1; the M0 event schedules no action.
+        TimelineEvent::AgentQuestion { .. }
+        | TimelineEvent::AdvanceMs { .. }
         | TimelineEvent::Complete { .. }
         | TimelineEvent::Merge { .. }
         | TimelineEvent::Assert { .. }

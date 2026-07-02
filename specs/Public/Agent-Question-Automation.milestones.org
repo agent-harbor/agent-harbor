@@ -24,21 +24,20 @@
 
 ** M0: agentQuestion Scenario Event
    :PROPERTIES:
-   :status: planned
-   :depends_on:
+   :status: completed
    :external_prereqs: Agent-Request-Fixtures.milestones.org#M2
    :END:
 
 *** Deliverables
-    - [ ] Add the =agentQuestion= timeline event to =ah-scenario-format= (questions[] with id/prompt/header/kind/placeholder/options; options with id/label/description/preview/recommended; expectedAnswer; answeredBy; timeoutMs) per [[file:Agent-Question-Automation.md][Agent Question Automation]]
-    - [ ] Validate the event design against the captured question-tool schemas tracked by [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]] (M2) — confirm every field maps to a real agent tool before building E2E tests
-    - [ ] Validate: options required for choice kinds; expectedAnswer shape matches kind; answeredBy ∈ {human, manager}
-    - [ ] Document the event in [[file:Scenario-Format.md][Scenario Format]] and example scenarios
+    - [X] Add the =agentQuestion= timeline event to =ah-scenario-format= (questions[] with id/prompt/header/kind/placeholder/options; options with id/label/description/preview/recommended; expectedAnswer; answeredBy; timeoutMs) per [[file:Agent-Question-Automation.md][Agent Question Automation]]
+    - [X] Validate the event design against the captured question-tool schemas tracked by [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]] (M2) — confirm every field maps to a real agent tool before building E2E tests
+    - [X] Validate: options required for choice kinds; expectedAnswer shape matches kind; answeredBy ∈ {human, manager}
+    - [X] Document the event in [[file:Scenario-Format.md][Scenario Format]] and example scenarios
 
 *** Verification
     - test_name: test_agent_question_event_parse_validate
       description: agentQuestion parses for each kind and is rejected when options/expectedAnswer are malformed or missing
-      status: pending
+      status: passing
 
 ** M1: Per-Agent Translation & TUI Question Model
    :PROPERTIES:
