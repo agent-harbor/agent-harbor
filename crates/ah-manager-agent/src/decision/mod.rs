@@ -44,6 +44,14 @@
 //!   [`DecisionPoint`], assemble the prompt, ask the [`ManagerLlm`] boundary,
 //!   parse the response into a [`ManagerAction`], and clamp it to the consent
 //!   boundary.
+//! - [`RecommendationEngine`] / [`WebResearch`] (MDM M3) — a heavy-web-research
+//!   recommendation for a user-feedback question, produced on a configurable
+//!   [`RecommendationTiming`] (immediate / on UI gesture / after elapsed time,
+//!   all pure/deterministic). When the Manager later acts it follows its own
+//!   recommendation, else it researches at that point; the M2
+//!   `has_recommendation` flag prevents redoing the research. The web-research
+//!   surface is a mockable seam ([`WebResearch`]), driven by
+//!   [`ScriptedWebResearch`] in tests — never live web.
 //!
 //! # Determinism
 //!
@@ -60,6 +68,7 @@ mod context;
 mod framework;
 mod llm;
 mod prompt;
+mod recommendation;
 mod situation;
 
 pub use action::{ManagerAction, ManagerActionKind, ParseActionError};
@@ -70,4 +79,8 @@ pub use context::{DecisionContext, DecisionPoint, ImplementerState, OutstandingR
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};
 pub use llm::{HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
 pub use prompt::{AssembledPrompt, PromptAssembler, PromptError};
+pub use recommendation::{
+    Recommendation, RecommendationEngine, RecommendationOutcome, RecommendationTiming,
+    ResearchQuery, ScriptedWebResearch, WebResearch, WebResearchError,
+};
 pub use situation::ManagerSituation;

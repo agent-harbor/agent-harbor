@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M3 — research-backed recommendations: heavy-web-research recommendation for a user-feedback question with configurable timing, follow-own-recommendation-when-acting, and the recommendation-provided flag preventing redone research.
+  :next_steps: Implement M5 — channel prompt wiring & Personal-Assistant role: route workspace-pinned channel messages to the parametric Channel-Message template and private DMs to Personal-Assistant-Message, implement the Personal-Assistant role, and extend the per-platform/cross-network chat tests.
   :last_updated: 2026-07-02
-  :current_milestone: M3
+  :current_milestone: M5
   :executive_summary: Planned: prompt-driven Manager decision-making — on each heartbeat the Manager reviews the implementer and decides how to keep the campaign moving, governed by a time-varying autonomy bias and optional research-backed recommendations; relatively stateless, with minimal per-request state.
   :END:
 
@@ -100,23 +100,23 @@
 
 ** M3: Research-Backed Recommendations
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Heavy-web-research recommendation for a user-feedback question; recommendation timing configurable: immediately for every question, on a UI-gesture trigger, or after a configured elapsed time
-    - [ ] If the Manager already produced a recommendation and later decides to act, it follows its own recommendation; if it acts without one, it conducts the same heavy web research at that point
-    - [ ] The recommendation-provided flag (M2 state) prevents redoing the research
+    - [X] Heavy-web-research recommendation for a user-feedback question; recommendation timing configurable: immediately for every question, on a UI-gesture trigger, or after a configured elapsed time — the "heavy web research" surface is a mockable seam =decision::WebResearch= (production wires a real deep-research capability behind it; tests drive =ScriptedWebResearch=, never live web), and the timing is a pure/deterministic policy =decision::RecommendationTiming= (=Immediate= / =OnUiGesture= / =AfterElapsed{after}=) whose =is_due(elapsed, ui_gesture)= takes elapsed time as an input exactly as the MDM M2 =AutonomyCurve= does — never a wall clock. =RecommendationEngine::maybe_recommend= is the scheduled path: at a wake it conducts research (once) via the seam iff the timing fires
+    - [X] If the Manager already produced a recommendation and later decides to act, it follows its own recommendation; if it acts without one, it conducts the same heavy web research at that point — =RecommendationEngine::recommendation_for_action= is the act path: it returns =RecommendationOutcome::AlreadyExists= (follow the prior recommendation, no research) when one exists, else conducts the SAME =WebResearch= over the same =ResearchQuery= (question + spec-root) before the Manager decides
+    - [X] The recommendation-provided flag (M2 state) prevents redoing the research — both paths short-circuit on =OutstandingRequest::has_recommendation= (the MDM M2 per-request flag) before ever touching the seam, so once a recommendation exists the research is never redone; a recording mock counts research invocations to prove it
 
 *** Verification
     - test_name: test_recommendation_timing_modes
       description: Recommendations are produced immediately / on UI gesture / after elapsed time per configuration
-      status: pending
+      status: passing
 
     - test_name: test_act_follows_prior_recommendation_else_researches
       description: When acting, the Manager follows an existing recommendation; if none exists it performs the same web research before deciding
-      status: pending
+      status: passing
 
 ** M4: Manager Continuation Counted as a Prevented Halt
    :PROPERTIES:
