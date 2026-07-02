@@ -303,6 +303,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
+        SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
     }
 }
 
@@ -409,6 +410,12 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::AntiHaltingResumeConfirmed(event) => {
             let stall = String::from_utf8_lossy(&event.stall_type);
             format!("Anti-halting resume confirmed ({stall})")
+        }
+        SessionEvent::SessionLeadershipMigrated(event) => {
+            let source = String::from_utf8_lossy(&event.source_executor);
+            let target = String::from_utf8_lossy(&event.target_executor);
+            let target_os = String::from_utf8_lossy(&event.target_os);
+            format!("Session leadership migrated: {source} -> {target} ({target_os})")
         }
     }
 }

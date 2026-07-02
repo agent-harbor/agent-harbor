@@ -2628,6 +2628,56 @@ pub struct SessionAntiHaltingResumeConfirmedEvent {
     pub timestamp: u64,
 }
 
+/// Session-leadership-migration event: the session's authoritative ("leader")
+/// execution was handed off from one executor to another (typically a different
+/// OS) via `ah agent command switch-os`.
+///
+/// Emitted by the server after it has provisioned the target-OS executor and
+/// retired the source lease (see
+/// `specs/Public/Session-Leadership-Migration.md` step 7). It records the
+/// source/target executors, the target OS, and the flushed-sequence
+/// high-water-mark the server held when it confirmed the switch — so the UI and
+/// analytics can show the handoff and the session graph stays coherent across
+/// the OS boundary.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLeadershipMigratedEvent {
+    /// The source executor the session's leader ran on before the handoff.
+    /// UTF-8 encoded for SSZ compatibility. Empty when the source executor id
+    /// was not resolvable at handoff time.
+    #[serde(
+        rename = "sourceExecutor",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub source_executor: Vec<u8>,
+    /// The target executor the fresh leader is provisioned/launched on. UTF-8
+    /// encoded for SSZ compatibility.
+    #[serde(
+        rename = "targetExecutor",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub target_executor: Vec<u8>,
+    /// The target operating system for the new leader executor (`linux` /
+    /// `macos` / `windows`). UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        rename = "targetOs",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub target_os: Vec<u8>,
+    /// The flushed AHR sequence high-water-mark the server held when it
+    /// confirmed the switch (the server had the complete recorded history up to
+    /// this sequence before any handoff).
+    #[serde(rename = "flushedSeq")]
+    pub flushed_seq: u64,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -2695,6 +2745,9 @@ pub enum SessionEvent {
     /// Objective: an anti-halting intervention resumed forward progress after a
     /// detected stall (Prevented-Halts source).
     AntiHaltingResumeConfirmed(SessionAntiHaltingResumeConfirmedEvent),
+    /// Session-leadership-migration: the session's leader execution was handed
+    /// off to a target-OS executor via `ah agent command switch-os`.
+    SessionLeadershipMigrated(SessionLeadershipMigratedEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -2743,6 +2796,7 @@ impl SessionEvent {
             SessionEvent::ProxyRateLimitAbsorbed(event) => event.timestamp,
             SessionEvent::DispatcherRestarted(event) => event.timestamp,
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
+            SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
         }
     }
 
@@ -3222,6 +3276,25 @@ impl SessionEvent {
         Self::AntiHaltingResumeConfirmed(SessionAntiHaltingResumeConfirmedEvent {
             intervention_id: intervention_id.into().into_bytes(),
             stall_type: stall_type.into().into_bytes(),
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionLeadershipMigrated` event recording a `switch-os`
+    /// handoff (source/target executors, target OS, flushed high-water-mark).
+    /// See `specs/Public/Session-Leadership-Migration.md`.
+    pub fn session_leadership_migrated(
+        source_executor: impl Into<String>,
+        target_executor: impl Into<String>,
+        target_os: impl Into<String>,
+        flushed_seq: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionLeadershipMigrated(SessionLeadershipMigratedEvent {
+            source_executor: source_executor.into().into_bytes(),
+            target_executor: target_executor.into().into_bytes(),
+            target_os: target_os.into().into_bytes(),
+            flushed_seq,
             timestamp,
         })
     }

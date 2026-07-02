@@ -101,6 +101,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
+        SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
     }
 }
 

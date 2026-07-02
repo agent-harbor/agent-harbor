@@ -2289,6 +2289,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::AntiHaltingResumeConfirmed(
                             _,
                         ) => "AntiHaltingResumeConfirmed".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::SessionLeadershipMigrated(_) => {
+                            "SessionLeadershipMigrated".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3582,7 +3585,8 @@ fn convert_api_session_event(
         | ApiSessionEvent::ProxyCredentialRotated(_)
         | ApiSessionEvent::ProxyRateLimitAbsorbed(_)
         | ApiSessionEvent::DispatcherRestarted(_)
-        | ApiSessionEvent::AntiHaltingResumeConfirmed(_) => None,
+        | ApiSessionEvent::AntiHaltingResumeConfirmed(_)
+        | ApiSessionEvent::SessionLeadershipMigrated(_) => None,
     }
 }
 

@@ -160,6 +160,13 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.intervention_id),
             bytes_to_string(&evt.stall_type)
         )),
+        ApiSessionEvent::SessionLeadershipMigrated(evt) => agent_chunk(&format!(
+            "[session leadership migrated] {} -> {} (os {}, flushed seq {})",
+            bytes_to_string(&evt.source_executor),
+            bytes_to_string(&evt.target_executor),
+            bytes_to_string(&evt.target_os),
+            evt.flushed_seq
+        )),
     };
 
     SessionNotification {
@@ -1133,6 +1140,14 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "anti_halting_resume_confirmed",
             "interventionId": bytes_to_string(&evt.intervention_id),
             "stallType": bytes_to_string(&evt.stall_type),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionLeadershipMigrated(evt) => json!({
+            "type": "session_leadership_migrated",
+            "sourceExecutor": bytes_to_string(&evt.source_executor),
+            "targetExecutor": bytes_to_string(&evt.target_executor),
+            "targetOs": bytes_to_string(&evt.target_os),
+            "flushedSeq": evt.flushed_seq,
             "timestamp": evt.timestamp,
         }),
     }

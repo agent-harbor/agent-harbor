@@ -63,6 +63,11 @@ pub mod session_delivery;
 pub mod slack_inbound;
 pub mod state;
 pub mod sudo_approvals;
+/// Session-Leadership-Migration M1 — server-side `switch-os` handoff
+/// orchestration: confirm-after-flush, Dormant transition, target-executor
+/// provisioning via the durable-lease + orchestrator path, source-lease
+/// retirement, and the leadership-migration event.
+pub mod switch_os;
 pub mod task_socket;
 pub mod tray_metrics;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`

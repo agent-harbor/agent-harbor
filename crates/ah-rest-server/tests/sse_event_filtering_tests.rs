@@ -515,6 +515,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyRateLimitAbsorbed(_) => "ProxyRateLimitAbsorbed",
         SessionEvent::DispatcherRestarted(_) => "DispatcherRestarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "AntiHaltingResumeConfirmed",
+        SessionEvent::SessionLeadershipMigrated(_) => "SessionLeadershipMigrated",
     }
 }
 

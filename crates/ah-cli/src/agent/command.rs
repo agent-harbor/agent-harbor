@@ -281,22 +281,27 @@ impl SwitchOsArgs {
 
         // ---- M1 handoff seam ------------------------------------------------
         // At this point the server holds the complete history (and, in M2, the
-        // fenced content-addressed snapshot). The remaining steps are handled
-        // by later milestones and are intentionally NOT implemented in M0:
+        // fenced content-addressed snapshot). The server-side handoff
+        // orchestration itself now lives in M1 —
+        // `ah_rest_server::switch_os::SwitchOsOrchestrator::handle_switch_os`:
         //   * request the switch server-side (validate entitlement/policy,
-        //     accept, confirm the flushed history is held) — M1
-        //   * on confirmation, exit the local agent; session → Dormant — M1
-        //   * provision/select the target executor + retire the source — M1
+        //     accept, confirm the flushed history is held) — M1 (done)
+        //   * on confirmation, exit the local agent; session → Dormant — M1 (done)
+        //   * provision/select the target executor + retire the source — M1 (done)
+        //   * emit the session-leadership-migration handoff event — M1 (done)
         //   * materialize the VCS working tree (content-addressed import) — M2
-        //   * continue the session on the target; emit the handoff event — M1/M2
+        //   * continue the session on the target executor — M2
         //   * presence-skip placement optimization — M3
-        // Until M1 lands, switch-os stops here with the history safely flushed;
-        // the agent continues unaffected on the current executor.
+        // This CLI surface stops here with the history safely flushed and the
+        // handoff target recorded in [`SwitchOsOutcome`]; the client-side call
+        // that hands `SwitchOsOutcome` to the server orchestrator (and the M2
+        // working-tree materialization + continuation) is the remaining seam.
         warn!(
             component = "ah-cli",
             session_id = %ctx.session_id,
-            "switch-os: history flushed; handoff orchestration is not yet available (M1). \
-             The session remains on the current executor."
+            "switch-os: history flushed; the server-side handoff orchestration is available (M1) \
+             but the M2 working-tree materialization + continuation is not yet wired. \
+             The session remains on the current executor until that lands."
         );
 
         Ok(SwitchOsOutcome {

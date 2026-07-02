@@ -48,28 +48,28 @@
 
 ** M1: Handoff Orchestration & Target Provisioning
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Server-side switch request handling: validate entitlement/policy, accept the switch, and confirm to the client only once the flushed history is held
-    - [ ] On confirmation, the local agent exits cleanly and the session transitions to Dormant (per [[file:Session-Lifecycle.md][Session Lifecycle]])
-    - [ ] Provision the target-OS executor via the standard durable-lease + orchestrator path (always fresh, or the =--executor= machine); retire the old lease (=mark_desired_terminated= + teardown)
-    - [ ] Emit a session-leadership-migration event (source executor, target executor + OS, flushed sequence high-water-mark)
+    - [X] Server-side switch request handling: validate entitlement/policy, accept the switch, and confirm to the client only once the flushed history is held
+    - [X] On confirmation, the local agent exits cleanly and the session transitions to Dormant (per [[file:Session-Lifecycle.md][Session Lifecycle]])
+    - [X] Provision the target-OS executor via the standard durable-lease + orchestrator path (always fresh, or the =--executor= machine); retire the old lease (=mark_desired_terminated= + teardown)
+    - [X] Emit a session-leadership-migration event (source executor, target executor + OS, flushed sequence high-water-mark)
 
 *** Verification
     - test_name: e2e_switch_os_provisions_target_and_retires_source
       description: switch-os provisions a fresh target-OS executor (or the pinned one) and tears down the source lease after handoff
-      status: pending
+      status: passing
 
     - test_name: test_switch_os_preconfirm_failure_keeps_session_local
       description: A failure before server confirmation leaves the session on the current executor and the agent continues unaffected
-      status: pending
+      status: passing
 
     - test_name: test_leadership_migration_event_emitted
       description: A handoff event records source/target executors, target OS, and the flushed sequence high-water-mark
-      status: pending
+      status: passing
 
 ** M2: Working-Tree Materialization (content-addressed) & Continuation
    :PROPERTIES:

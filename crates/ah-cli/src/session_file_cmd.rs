@@ -685,7 +685,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
         | SessionEvent::DispatcherRestarted(_)
-        | SessionEvent::AntiHaltingResumeConfirmed(_) => None,
+        | SessionEvent::AntiHaltingResumeConfirmed(_)
+        | SessionEvent::SessionLeadershipMigrated(_) => None,
     }
 }
 

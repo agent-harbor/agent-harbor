@@ -6981,6 +6981,29 @@
               }
             ],
             "description": "Objective: an anti-halting intervention resumed forward progress after a\ndetected stall (Prevented-Halts source)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLeadershipMigratedEvent",
+                "description": "Session-leadership-migration: the session's leader execution was handed\noff to a target-OS executor via `ah agent command switch-os`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_leadership_migrated"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-leadership-migration: the session's leader execution was handed\noff to a target-OS executor via `ah agent command switch-os`."
           }
         ]
       },
@@ -7629,6 +7652,58 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "SessionLeadershipMigratedEvent": {
+        "type": "object",
+        "description": "Session-leadership-migration event: the session's authoritative (\"leader\")\nexecution was handed off from one executor to another (typically a different\nOS) via `ah agent command switch-os`.\n\nEmitted by the server after it has provisioned the target-OS executor and\nretired the source lease (see\n`specs/Public/Session-Leadership-Migration.md` step 7). It records the\nsource/target executors, the target OS, and the flushed-sequence\nhigh-water-mark the server held when it confirmed the switch — so the UI and\nanalytics can show the handoff and the session graph stays coherent across\nthe OS boundary.",
+        "required": [
+          "sourceExecutor",
+          "targetExecutor",
+          "targetOs",
+          "flushedSeq",
+          "timestamp"
+        ],
+        "properties": {
+          "flushedSeq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The flushed AHR sequence high-water-mark the server held when it\nconfirmed the switch (the server had the complete recorded history up to\nthis sequence before any handoff).",
+            "minimum": 0
+          },
+          "sourceExecutor": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The source executor the session's leader ran on before the handoff.\nUTF-8 encoded for SSZ compatibility. Empty when the source executor id\nwas not resolvable at handoff time."
+          },
+          "targetExecutor": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The target executor the fresh leader is provisioned/launched on. UTF-8\nencoded for SSZ compatibility."
+          },
+          "targetOs": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The target operating system for the new leader executor (`linux` /\n`macos` / `windows`). UTF-8 encoded for SSZ compatibility."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
           }
         }
       },

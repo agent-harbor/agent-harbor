@@ -551,6 +551,20 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => {
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!(
+                        "session leadership migrated: {} -> {} (os {}, flushed seq {})",
+                        String::from_utf8_lossy(&event.source_executor),
+                        String::from_utf8_lossy(&event.target_executor),
+                        String::from_utf8_lossy(&event.target_os),
+                        event.flushed_seq
+                    ),
+                    tool_execution_id: None,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }

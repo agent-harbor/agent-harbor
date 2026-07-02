@@ -364,7 +364,8 @@ fn classify(event: &SessionEvent) -> (u64, bool) {
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
         | SessionEvent::DispatcherRestarted(_)
-        | SessionEvent::AntiHaltingResumeConfirmed(_) => (0, true),
+        | SessionEvent::AntiHaltingResumeConfirmed(_)
+        | SessionEvent::SessionLeadershipMigrated(_) => (0, true),
     }
 }
 

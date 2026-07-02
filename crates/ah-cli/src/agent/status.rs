@@ -471,6 +471,16 @@ impl AgentStatusArgs {
                     timestamp, intervention, stall
                 );
             }
+            SessionEvent::SessionLeadershipMigrated(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let source = String::from_utf8_lossy(&e.source_executor);
+                let target = String::from_utf8_lossy(&e.target_executor);
+                let target_os = String::from_utf8_lossy(&e.target_os);
+                println!(
+                    "[{}] SESSION_LEADERSHIP_MIGRATED ({} -> {}, os {}, flushed seq {})",
+                    timestamp, source, target, target_os, e.flushed_seq
+                );
+            }
         }
     }
 }
