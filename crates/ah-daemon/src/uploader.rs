@@ -278,8 +278,17 @@ impl AhrUploader {
                 if let Some(entry) = guard.get_mut(session_id) {
                     entry.acknowledged_seq = entry.acknowledged_seq.max(acknowledged_seq);
                     entry.backoff_step = 0;
-                    let marker = entry.marker_path.clone();
+                    // Re-queue any frame the server did not acknowledge (a
+                    // server may ack less than it was sent), preserving order,
+                    // so the tail is retried rather than dropped. With a server
+                    // that acks everything it persists this is a no-op.
                     let acked = entry.acknowledged_seq;
+                    for frame in batch.into_iter().rev() {
+                        if frame.seq > acked {
+                            entry.pending.push_front(frame);
+                        }
+                    }
+                    let marker = entry.marker_path.clone();
                     drop(guard);
                     if let Err(e) = write_marker_atomic(&marker, acked) {
                         warn!(session_id, error = %e, "uploader: failed to write .uploaded marker");
@@ -335,6 +344,201 @@ impl AhrUploader {
             }
             if start.elapsed() >= deadline {
                 return;
+            }
+        }
+    }
+
+    /// Synchronously force-drain the session's event spool to the upstream
+    /// server and block until the server's `acknowledged_seq` covers every
+    /// frame that has been observed for the session.
+    ///
+    /// This is the synchronous flush trigger used by
+    /// `ah agent command switch-os` (Session-Leadership-Migration M0). Unlike
+    /// the background driver — which batches on an interval and tolerates
+    /// transient failures indefinitely — this call:
+    ///
+    /// 1. Waits (up to `deadline`) for all frames already handed to
+    ///    [`Self::enqueue`] to be drained into the pending queue, so a caller
+    ///    that enqueues-then-flushes never races the ingest task, and pins the
+    ///    high-water-mark that "the full recorded history" means.
+    /// 2. Repeatedly pushes the pending queue to the server, **re-queuing any
+    ///    frame the server has not yet acknowledged**, until
+    ///    `acknowledged_seq >= high_water_mark`. (The background driver drops
+    ///    frames once popped; a synchronous handoff cannot, or it would proceed
+    ///    on a partial flush when a server acks less than it was sent.)
+    /// 3. Returns the acknowledged high-water-mark once the full recorded
+    ///    history is durable on the server.
+    ///
+    /// Returns an error if the session upload was aborted (terminal server
+    /// error) or if `deadline` elapses before the server acknowledges all
+    /// frames — the migration must NOT proceed on a partial flush.
+    ///
+    /// `target_seq` is the highest producer sequence the caller expects to be
+    /// durable (e.g. the recorder's current high-water-mark). Pass `None` to
+    /// flush whatever the uploader has already observed.
+    pub async fn flush_and_block_until_acked(
+        &self,
+        session_id: &str,
+        target_seq: Option<u64>,
+        deadline: Duration,
+    ) -> Result<u64> {
+        let start = std::time::Instant::now();
+
+        // Phase 1: make sure the frames the caller enqueued have actually
+        // landed in the pending queue before we decide what "all frames"
+        // means. Without this a fast enqueue→flush caller could observe an
+        // empty queue and return prematurely.
+        if let Some(target) = target_seq {
+            if !self.wait_until_observed_seq(session_id, target, deadline).await {
+                anyhow::bail!(
+                    "switch-os flush timed out waiting for session {session_id} to observe seq {target} \
+                     (observed {}); refusing to proceed on a partial flush",
+                    self.observed_seq(session_id).await
+                );
+            }
+        }
+
+        // Pin the high-water-mark that must be acknowledged: the caller's
+        // target (if any) OR the highest seq already observed for the session.
+        let high_water_mark = {
+            let guard = self.inner.state.lock().await;
+            let Some(entry) = guard.get(session_id) else {
+                // No frames were ever enqueued for this session: the recorded
+                // history is trivially fully acked.
+                return Ok(0);
+            };
+            let observed = entry
+                .pending
+                .back()
+                .map(|f| f.seq)
+                .unwrap_or(entry.acknowledged_seq)
+                .max(entry.acknowledged_seq);
+            target_seq.unwrap_or(0).max(observed)
+        };
+
+        // Phase 2: drive synchronous flushes until the server has acknowledged
+        // the pinned high-water-mark.
+        loop {
+            // Fast exit when the server is already caught up.
+            {
+                let guard = self.inner.state.lock().await;
+                match guard.get(session_id) {
+                    None => return Ok(0),
+                    Some(entry) => {
+                        if entry.aborted {
+                            anyhow::bail!(
+                                "switch-os flush cannot complete: upstream upload for session \
+                                 {session_id} was aborted by a terminal server error"
+                            );
+                        }
+                        if entry.acknowledged_seq >= high_water_mark {
+                            return Ok(entry.acknowledged_seq);
+                        }
+                    }
+                }
+            }
+
+            if start.elapsed() >= deadline {
+                let acked = self.acknowledged_seq(session_id).await;
+                anyhow::bail!(
+                    "switch-os flush timed out for session {session_id}: acknowledged_seq {acked} \
+                     does not yet cover the recorded high-water-mark {high_water_mark}; \
+                     refusing to proceed on a partial flush"
+                );
+            }
+
+            let made_progress = self.flush_once_requeue_unacked(session_id).await?;
+            if !made_progress {
+                // No frames were pushed this round (e.g. transient failure that
+                // re-queued everything); yield briefly so we don't spin, then
+                // let the deadline check above bound the wait.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// One synchronous flush attempt that, unlike the background driver, pushes
+    /// unacknowledged frames back to the front of the queue so nothing is lost
+    /// when the server acknowledges less than it was sent. Returns `true` if a
+    /// batch was sent (regardless of how much was acked), `false` if there was
+    /// nothing pending to send.
+    async fn flush_once_requeue_unacked(&self, session_id: &str) -> Result<bool> {
+        // Drain a batch under the lock.
+        let batch = {
+            let mut guard = self.inner.state.lock().await;
+            let Some(entry) = guard.get_mut(session_id) else {
+                return Ok(false);
+            };
+            if entry.aborted {
+                anyhow::bail!(
+                    "switch-os flush cannot complete: upstream upload for session {session_id} \
+                     was aborted by a terminal server error"
+                );
+            }
+            if entry.pending.is_empty() {
+                return Ok(false);
+            }
+            let take_n = if self.inner.batch_size == 0 {
+                entry.pending.len()
+            } else {
+                self.inner.batch_size.min(entry.pending.len())
+            };
+            let mut batch = Vec::with_capacity(take_n);
+            for _ in 0..take_n {
+                if let Some(f) = entry.pending.pop_front() {
+                    batch.push(f);
+                }
+            }
+            batch
+        };
+
+        let last_seq = batch.last().map(|f| f.seq).unwrap_or(0);
+        let body = encode_append_body(&batch, last_seq);
+        let result = self.inner.client.recording_append(session_id, &body).await;
+
+        let mut guard = self.inner.state.lock().await;
+        let Some(entry) = guard.get_mut(session_id) else {
+            return Ok(true);
+        };
+        match result {
+            Ok(RecordingAppendResponse { acknowledged_seq }) => {
+                entry.acknowledged_seq = entry.acknowledged_seq.max(acknowledged_seq);
+                entry.backoff_step = 0;
+                // Re-queue any frame the server did not acknowledge, preserving
+                // order, so a partial ack is retried rather than dropped.
+                let acked = entry.acknowledged_seq;
+                for frame in batch.into_iter().rev() {
+                    if frame.seq > acked {
+                        entry.pending.push_front(frame);
+                    }
+                }
+                let marker = entry.marker_path.clone();
+                drop(guard);
+                if let Err(e) = write_marker_atomic(&marker, acked) {
+                    warn!(session_id, error = %e, "uploader: failed to write .uploaded marker");
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                // Push the whole batch back in original order to retry.
+                for frame in batch.into_iter().rev() {
+                    entry.pending.push_front(frame);
+                }
+                if is_terminal_error(&err) {
+                    entry.aborted = true;
+                    entry.pending.clear();
+                    anyhow::bail!(
+                        "switch-os flush cannot complete: upstream upload for session {session_id} \
+                         hit a terminal server error: {err}"
+                    );
+                }
+                entry.backoff_step = (entry.backoff_step + 1).min(BACKOFF_LADDER.len() - 1);
+                debug!(
+                    session_id,
+                    error = %err,
+                    "switch-os flush: transient failure, will retry"
+                );
+                Ok(true)
             }
         }
     }

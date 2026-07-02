@@ -1,0 +1,138 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! CLI parsing/dispatch tests for the `ah agent command` namespace
+//! (Session-Leadership-Migration M0).
+//!
+//! Verifies that `ah agent command switch-os` is registered in the command
+//! tree, is dispatchable, and resolves the active session context from the
+//! environment (`AH_SESSION_ID`). No daemon required.
+
+use ah_cli::agent::command::{AhrFlusher, CommandCommands, SessionContext, SwitchOsArgs};
+use ah_cli::{AgentCommands, Cli, Commands, Parser};
+use ah_domain_types::OperatingSystem;
+use anyhow::Result;
+use async_trait::async_trait;
+use std::sync::Mutex;
+
+/// The `ah agent command switch-os` command is registered in the CLI command
+/// tree and parses its OS argument and `--executor` option.
+#[test]
+fn test_agent_command_namespace_registered() {
+    let args = vec![
+        "ah",
+        "agent",
+        "command",
+        "switch-os",
+        "windows",
+        "--executor",
+        "win-builder-3",
+    ];
+    let cli = Cli::try_parse_from(args).expect("switch-os must be dispatchable");
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Agent { subcommand })
+            if matches!(
+                subcommand.as_ref(),
+                AgentCommands::Command { subcommand: CommandCommands::SwitchOs(ref a) }
+                    if a.os == OperatingSystem::Windows
+                        && a.executor.as_deref() == Some("win-builder-3")
+            )
+    ));
+}
+
+/// `switch-os` without `--executor` parses (server selects the target).
+#[test]
+fn test_agent_command_switch_os_without_executor() {
+    let args = vec!["ah", "agent", "command", "switch-os", "linux"];
+    let cli = Cli::try_parse_from(args).expect("switch-os without executor parses");
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Agent { subcommand })
+            if matches!(
+                subcommand.as_ref(),
+                AgentCommands::Command { subcommand: CommandCommands::SwitchOs(ref a) }
+                    if a.os == OperatingSystem::Linux && a.executor.is_none()
+            )
+    ));
+}
+
+/// An invalid OS is rejected by the value-enum parser.
+#[test]
+fn test_agent_command_switch_os_rejects_unknown_os() {
+    let args = vec!["ah", "agent", "command", "switch-os", "plan9"];
+    assert!(Cli::try_parse_from(args).is_err());
+}
+
+/// A flush double that records what it was asked to flush.
+struct SeenFlusher {
+    seen: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl AhrFlusher for SeenFlusher {
+    async fn flush_and_block_until_acked(&self, session_id: &str) -> Result<u64> {
+        self.seen.lock().unwrap().push(session_id.to_string());
+        Ok(9)
+    }
+}
+
+/// `switch-os` resolves the active session context and drives the synchronous
+/// flush against the resolved session before reaching the (M1) handoff seam.
+#[tokio::test]
+async fn test_switch_os_resolves_active_session_context() {
+    let ctx = SessionContext {
+        session_id: "active-session-7".to_string(),
+        executor_id: Some("src-exec".to_string()),
+        remote_server: Some("http://upstream.example".to_string()),
+    };
+    let args = SwitchOsArgs {
+        os: OperatingSystem::Macos,
+        executor: Some("mac-mini-2".to_string()),
+    };
+    let flusher = SeenFlusher {
+        seen: Mutex::new(Vec::new()),
+    };
+    let outcome = args.run_with_flusher(&ctx, &flusher).await.expect("switch-os flush completes");
+    assert_eq!(
+        flusher.seen.lock().unwrap().as_slice(),
+        &["active-session-7"]
+    );
+    assert_eq!(outcome.session_id, "active-session-7");
+    assert_eq!(outcome.target_os, OperatingSystem::Macos);
+    assert_eq!(outcome.target_executor.as_deref(), Some("mac-mini-2"));
+    assert_eq!(outcome.flushed_seq, 9);
+}
+
+/// Session-context resolution reads `AH_SESSION_ID` from the environment and
+/// fails clearly when it is absent (the command is agent-invoked, in-session).
+#[test]
+fn test_session_context_requires_session_id() {
+    // Serialize env mutation within this test; other tests here don't touch
+    // AH_SESSION_ID so a local save/restore is sufficient.
+    let saved = std::env::var("AH_SESSION_ID").ok();
+    let saved_exec = std::env::var("AH_EXECUTOR_ID").ok();
+
+    std::env::remove_var("AH_SESSION_ID");
+    std::env::remove_var("AH_EXECUTOR_ID");
+    assert!(
+        SessionContext::from_env().is_err(),
+        "resolution must fail when AH_SESSION_ID is unset"
+    );
+
+    std::env::set_var("AH_SESSION_ID", "sess-env-1");
+    std::env::set_var("AH_EXECUTOR_ID", "exec-env-1");
+    let ctx = SessionContext::from_env().expect("resolves when AH_SESSION_ID is set");
+    assert_eq!(ctx.session_id, "sess-env-1");
+    assert_eq!(ctx.executor_id.as_deref(), Some("exec-env-1"));
+
+    // Restore prior environment.
+    match saved {
+        Some(v) => std::env::set_var("AH_SESSION_ID", v),
+        None => std::env::remove_var("AH_SESSION_ID"),
+    }
+    match saved_exec {
+        Some(v) => std::env::set_var("AH_EXECUTOR_ID", v),
+        None => std::env::remove_var("AH_EXECUTOR_ID"),
+    }
+}

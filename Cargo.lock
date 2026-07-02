@@ -1565,6 +1565,7 @@ dependencies = [
  "ah-vault-sync-client",
  "anyhow",
  "async-trait",
+ "axum 0.7.9",
  "chrono",
  "dirs 5.0.1",
  "fs2",
@@ -2289,27 +2290,6 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "ah-platform-access-point"
-version = "0.0.1"
-dependencies = [
- "ah-auth",
- "ah-platform-api",
- "async-trait",
- "axum 0.7.9",
- "chrono",
- "http-body-util",
- "reqwest 0.12.28",
- "serde_json",
- "sqlx",
- "thiserror 1.0.69",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

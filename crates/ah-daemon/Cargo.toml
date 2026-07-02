@@ -41,6 +41,10 @@ tokio = { workspace = true, features = [
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Used to stand up an in-process mock `POST /recording/append` server for the
+# synchronous flush-and-block-until-acked tests (mock only the network boundary).
+axum = { version = "0.7", features = ["tokio"] }
+serde_json = { workspace = true }
 serial_test = "3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [

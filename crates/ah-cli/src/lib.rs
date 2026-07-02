@@ -436,6 +436,15 @@ CONFIGURATION:
         #[command(subcommand)]
         subcommand: agent::followers::FollowersCommands,
     },
+    /// Agent-invoked, in-session commands (e.g. switch-os).
+    ///
+    /// Groups commands that an agent invokes during its own session. Each
+    /// resolves the active session/executor context from the environment.
+    /// See `specs/Public/Session-Leadership-Migration.md`.
+    Command {
+        #[command(subcommand)]
+        subcommand: agent::command::CommandCommands,
+    },
     /// Display session/fleet status
     ///
     /// Shows the current status of a session including fleet information

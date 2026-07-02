@@ -370,6 +370,9 @@ async fn main() -> Result<()> {
                     args.clone().run().await
                 }
             },
+            AgentCommands::Command { ref subcommand } => match subcommand {
+                ah_cli::agent::command::CommandCommands::SwitchOs(args) => args.clone().run().await,
+            },
             AgentCommands::Status(ref args) => args.clone().run().await,
         },
         Some(Commands::Ask(args)) => args.run(&config_result.config).await,
