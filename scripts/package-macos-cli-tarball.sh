@@ -99,6 +99,23 @@ main() {
     verify_no_nix_refs "${out_dir}/${binary}"
   done
 
+  # `ah` links ONNX Runtime as @rpath/libonnxruntime.<ver>.dylib (fastembed ->
+  # ah-semantic-index, plus the voice neural-vad-onnx feature). On a machine
+  # without /nix/store that dylib is unreachable and `ah` aborts at load, so bundle
+  # the relocatable closure next to the binary with a @loader_path/lib rpath — the
+  # same self-contained layout the Electron .app uses. See 0.5.0 M2.
+  local closure_src="${AH_ONNXRUNTIME_CLOSURE_DIR:-nix-out/onnxruntime/lib}"
+  for binary in ah ah-fs-snapshots-daemon; do
+    bundle_onnxruntime_closure "${out_dir}/${binary}" "${out_dir}" "${closure_src}"
+  done
+
+  # Guard: fail if any bundled binary still has an unresolved @rpath dylib
+  # (closure not staged) or a remaining /nix/store reference.
+  for binary in ah ah-fs-snapshots-daemon; do
+    verify_rpath_resolvable "${out_dir}/${binary}"
+    verify_no_nix_refs "${out_dir}/${binary}"
+  done
+
   tar czf "${out_dir}.tar.gz" "$out_dir"
 }
 

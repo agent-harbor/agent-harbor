@@ -151,3 +151,52 @@ verify_rpath_resolvable() {
 
   return "$unresolved"
 }
+
+# List the /nix/store LC_RPATH entries of a Mach-O binary (one per line).
+list_nix_store_rpaths() {
+  local binary="$1"
+  list_macho_rpaths "$binary" | grep '^/nix/store/' || true
+}
+
+# Make a binary's @rpath/libonnxruntime.<ver>.dylib load resolvable on machines
+# without /nix/store, by bundling the relocatable ONNX Runtime dylib closure next
+# to it. `closure_src` is the flat, @loader_path-relative closure produced by the
+# `onnxruntime-portable` Nix derivation (staged at nix-out/onnxruntime/lib). The
+# closure is copied once into `<dest_dir>/lib`; then on `binary` we drop any baked
+# /nix/store rpath (the dev shell's RUSTFLAGS bakes one for local/CI runs, useless
+# and unclean in a shipped artifact), add a @loader_path/lib rpath, and re-sign
+# (install_name_tool invalidates the signature). Ad-hoc signature to match the
+# tarball's other binaries; a hardened/Developer-ID packaging path would pass its
+# identity via AH_MACOS_CODESIGN_IDENTITY instead. No-op for binaries that do not
+# load onnxruntime via @rpath (e.g. ah-fs-snapshots-daemon).
+bundle_onnxruntime_closure() {
+  local binary="$1" dest_dir="$2" closure_src="$3"
+  local install_name_tool_bin="${AH_MACOS_INSTALL_NAME_TOOL_BIN:-/usr/bin/install_name_tool}"
+  local codesign_bin="${AH_MACOS_CODESIGN_BIN:-/usr/bin/codesign}"
+  local identity="${AH_MACOS_CODESIGN_IDENTITY:--}" # ad-hoc unless an identity is given
+
+  list_macho_dylibs "$binary" | grep -q '^@rpath/libonnxruntime' || return 0
+
+  if [[ ! -d "$closure_src" ]]; then
+    printf 'ERROR: onnxruntime closure not found at %s (run: just build-onnxruntime-portable-darwin)\n' \
+      "$closure_src" >&2
+    return 1
+  fi
+
+  # Copy the closure once (subsequent binaries that share it reuse the same lib/).
+  if ! compgen -G "$dest_dir/lib/libonnxruntime.*.dylib" >/dev/null; then
+    mkdir -p "$dest_dir/lib"
+    cp "$closure_src"/*.dylib "$dest_dir/lib/"
+    chmod u+w "$dest_dir/lib/"*.dylib
+    "$codesign_bin" --force --sign "$identity" "$dest_dir/lib/"*.dylib
+  fi
+
+  local rp
+  while IFS= read -r rp; do
+    [[ -n "$rp" ]] || continue
+    "$install_name_tool_bin" -delete_rpath "$rp" "$binary" 2>/dev/null || true
+  done < <(list_nix_store_rpaths "$binary")
+
+  "$install_name_tool_bin" -add_rpath "@loader_path/lib" "$binary"
+  "$codesign_bin" --force --sign "$identity" "$binary"
+}

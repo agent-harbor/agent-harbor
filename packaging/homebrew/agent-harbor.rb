@@ -41,7 +41,15 @@ class AgentHarbor < Formula
   end
 
   def install
-    bin.install "ah"
+    # `ah` loads a bundled ONNX Runtime dylib closure through a `@loader_path/lib`
+    # rpath (the CLI tarball ships `lib/` next to the binary), so install `ah` into
+    # libexec WITH its `lib/` sibling and symlink it into bin. A plain
+    # `bin.install "ah"` would strip the sibling `lib/` and `ah` would abort at load
+    # with `dyld: Library not loaded: @rpath/libonnxruntime.<ver>.dylib`. See 0.5.0 M2.
+    libexec.install "ah"
+    libexec.install "lib" if Dir.exist?("lib")
+    bin.install_symlink libexec/"ah"
+
     bin.install "ah-fs-snapshots-daemon"
     bin.install "llm-api-proxy"
 

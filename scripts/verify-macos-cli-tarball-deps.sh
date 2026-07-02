@@ -49,6 +49,12 @@ main() {
       printf 'Found unexpected /nix/store dylibs in %s:\n%s\n' "${root_dir}/${binary}" "$deps" >&2
       exit 1
     fi
+
+    # Every @rpath dylib the binary loads (e.g. @rpath/libonnxruntime.<ver>.dylib)
+    # must resolve against the tarball's own bundled lib/ — otherwise `ah` aborts at
+    # load on the end-user machine. The /nix/store check above does NOT catch this
+    # (an @rpath dep is not a /nix/store LC_LOAD_DYLIB), so verify it explicitly.
+    verify_rpath_resolvable "${root_dir}/${binary}" || exit 1
   done
 }
 

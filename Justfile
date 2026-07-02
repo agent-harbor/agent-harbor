@@ -4417,7 +4417,9 @@ build-macos-electron-app version:
     ./scripts/build-macos-electron-app.sh {{version}}
 
 # Package the standalone macOS arm64 CLI tarball (release pipeline).
-package-macos-cli-tarball:
+# Depends on the portable onnxruntime closure so `ah`'s @rpath/libonnxruntime
+# dependency is bundled next to the binary (self-contained on non-Nix machines).
+package-macos-cli-tarball: build-onnxruntime-portable-darwin
     ./scripts/package-macos-cli-tarball.sh --triple aarch64-apple-darwin --arch arm64
 
 # Verify the macOS arm64 CLI tarball is portable (release pipeline).

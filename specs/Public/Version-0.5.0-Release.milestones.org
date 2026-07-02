@@ -78,6 +78,7 @@
     - [X] Fix the crash so =ah webui= starts and serves on macOS (aarch64-apple-darwin), then confirm the served page is the real embedded CSR shell.
       - [X] Electron =.app= path: embed the full onnxruntime dylib closure (~83 dylibs: onnxruntime + protobuf + abseil) at =Contents/Resources/cli/lib= with a =@loader_path/lib= rpath on =ah=, code-signed for hardened-runtime Library Validation; gate the =fuser=/macFUSE hard-link out of the shipped build (Linux-only, opt-in feature).
       - [X] RAW-BINARY path (what the CI verification exercises): the dev shell now bakes an =LC_RPATH= to the Nix onnxruntime into every binary it builds (=RUSTFLAGS -C link-arg=-Wl,-rpath,$ORT_LIB_LOCATION=), so =target/*/ah= resolves =@rpath/libonnxruntime.<ver>.dylib= at load with NO env var. This is required because macOS SIP strips =DYLD_*= when spawning through system bash, so a =DYLD_FALLBACK_LIBRARY_PATH= export alone does not reach =ah= under git hooks or the CI =run:= step. The CI macOS build runs in the Nix dev shell (the =ort= build needs =ORT_LIB_LOCATION=), so the shipped release binary carries the rpath and the "Verify macOS ah serves the embedded WebUI" check passes on the nix-darwin runner.
+      - [X] END-USER packaging (non-Nix machines): the standalone CLI tarball now bundles the relocatable onnxruntime closure into =lib/= next to =ah=, strips the baked =/nix/store= rpath, and adds a =@loader_path/lib= rpath (=package-macos-cli-tarball.sh=); =verify-macos-cli-tarball-deps.sh= now also fails on any unresolved =@rpath= dep. The Homebrew formula installs =ah= into =libexec= with its =lib/= sibling and symlinks into =bin= (a plain =bin.install= would strip =lib/=). Verified locally: extracting the tarball and running =ah webui= under a fully clean environment serves the embedded CSR shell.
     - [X] Requires a macOS environment to reproduce/verify (cannot repro on Linux) — verified on aarch64-apple-darwin.
 
 *** Findings (2026-07-02)
@@ -90,10 +91,12 @@
     #+end_example
     See [[file:Packaging.md][Packaging]] (§Binary Portability / §Voice).
 
-    REMAINING (not required for this milestone's verification; tracked for end-user packaging):
-    the baked rpath points into =/nix/store=, which is absent on end-user machines, so the
-    standalone CLI tarball / Homebrew =ah= still needs the onnxruntime dylib closure bundled
-    next to the binary (as the Electron =.app= already does) or ONNX Runtime linked statically.
+    The standalone CLI tarball / Homebrew =ah= now bundle the onnxruntime closure next to the
+    binary (extract + clean-environment =ah webui= verified locally). REMAINING: confirm the
+    "Verify macOS ah serves the embedded WebUI" check is green on the CI nix-darwin runner (the
+    verification below stays =pending= until then); the tarball dylibs are ad-hoc signed, so
+    Developer-ID signing + notarization of the standalone CLI (for Gatekeeper on downloaded
+    tarballs) is separate follow-up if required.
 
 *** Verification
     - test_name: release-dry-run :: Verify macOS ah serves the embedded WebUI

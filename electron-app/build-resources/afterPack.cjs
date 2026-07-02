@@ -215,6 +215,16 @@ async function fixupOnnxRuntimeDylibs(appPath) {
     return;
   }
 
+  // Drop any baked /nix/store rpath — the dev shell's RUSTFLAGS adds one so the
+  // raw dev/CI binary resolves onnxruntime, but it is dead and unclean inside a
+  // shipped bundle (the closure below is the real source).
+  for (const rp of machoRpaths(ahBin)) {
+    if (rp.startsWith('/nix/store/')) {
+      console.log(`  Removing baked /nix/store rpath from cli/ah: ${rp}`);
+      execFileSync('install_name_tool', ['-delete_rpath', rp, ahBin], { stdio: 'inherit' });
+    }
+  }
+
   // Add the rpath so @rpath/libonnxruntime.<ver>.dylib resolves to cli/lib.
   const RPATH = '@loader_path/lib';
   if (machoRpaths(ahBin).includes(RPATH)) {
