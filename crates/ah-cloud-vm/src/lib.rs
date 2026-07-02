@@ -489,6 +489,25 @@ pub trait CloudOrchestrator: VmOrchestrator {
         Ok(serde_json::json!({}))
     }
 
+    /// Delete a provider-native image in an explicit provider scope.
+    ///
+    /// The legacy [`VmOrchestrator::delete_image`] method targets the
+    /// orchestrator's configured default scope. Cloud image GC may need to
+    /// delete provider-native replica refs whose metadata carries a concrete
+    /// region/zone/cluster. The default is therefore deliberately
+    /// fail-closed: callers may omit the scope to use the legacy behavior, but
+    /// an explicit non-empty scope must be handled by a provider override.
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        let requested_region = region.map(str::trim).filter(|region| !region.is_empty());
+        if let Some(region) = requested_region {
+            return Err(VmError::OperationFailed(format!(
+                "{} image deletion does not support explicit region '{region}'; refusing to delete '{image}' in the default region",
+                self.cloud_id()
+            )));
+        }
+        self.delete_image(image)
+    }
+
     /// Upload a local image artifact and return the cloud-native id.
     /// Default: not available.
     ///

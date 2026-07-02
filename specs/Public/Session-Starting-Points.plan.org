@@ -3931,14 +3931,38 @@
        mocks: fake CloudOrchestrator
        status: passing
 
+     - test_name: test_live_cloud_operations_delete_uses_replica_region_before_db_row_removal
+       description: CloudOrchestrator-backed image GC passes replica metadata region to the provider delete hook before DB ownership row removal
+       test_type: CLI integration test
+       mocks: fake CloudOrchestrator
+       status: passing
+
      - test_name: delete_image_calls_deregister_image
        description: AWS EC2 image deletion issues a provider-native DeregisterImage request for the AMI id
        test_type: adapter unit test
        mocks: mock EC2 HTTP server
        status: passing
 
+     - test_name: delete_image_in_region_uses_requested_aws_region
+       description: AWS EC2 image deletion constructs a regional orchestrator and signs DeregisterImage for the explicit replica region
+       test_type: adapter unit test
+       mocks: mock EC2 HTTP server
+       status: passing
+
      - test_name: delete_image_sends_compute_image_delete_with_auth
        description: GCP Compute image deletion sends DELETE to the project custom image endpoint with bearer authorization
+       test_type: adapter unit test
+       mocks: mock GCP HTTP server
+       status: passing
+
+     - test_name: delete_image_in_region_allows_global_image_scope
+       description: GCP Compute accepts configured zone/region or global scope as a guarded project-global image delete
+       test_type: adapter unit test
+       mocks: mock GCP HTTP server
+       status: passing
+
+     - test_name: delete_image_in_region_rejects_unrelated_gcp_scope
+       description: GCP Compute fails closed for unrelated explicit scopes instead of silently issuing a global project image delete
        test_type: adapter unit test
        mocks: mock GCP HTTP server
        status: passing
@@ -3965,14 +3989,17 @@
      - Implement live provider delete/import/replication executors for the
        mapped cloud image APIs in `ah-cloud-vm`/`ah-cli`; AWS EC2 and GCP
        Compute now have conservative production registration and live
-       create-from-VM/resolve/delete coverage, but broader import/replication
-       executors still fail closed.
+       create-from-VM/resolve/delete coverage. AWS EC2 replica deletion is
+       region-aware for explicit replica refs; GCP Compute custom images are
+       project-global and deletion fails closed for unrelated explicit scopes.
+       Broader import/replication executors still fail closed.
      - Wire future production cloud image create/import paths to
        `SqliteCloudImageIntentStore` before any live provider mutation.
-     - Extend live provider delete implementations where one primary delete
-       does not remove all replicas. The provider-neutral contract and GC tests
-       now cover replica refs carried in artifact metadata, but each cloud
-       adapter still has to implement the actual per-replica API behavior.
+     - Extend live provider delete implementations for non-AWS providers where
+       one primary delete does not remove all replicas. The provider-neutral
+       contract and GC tests now cover replica refs carried in artifact
+       metadata, but each regional provider still has to implement the actual
+       per-replica API behavior.
 
 ** M66: E2E Validation Matrix for Image-Backed Starting Points
     :PROPERTIES:

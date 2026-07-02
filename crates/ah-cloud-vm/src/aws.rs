@@ -561,6 +561,20 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         "aws-ec2"
     }
 
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        let Some(region) = region.map(str::trim).filter(|region| !region.is_empty()) else {
+            return self.delete_image(image);
+        };
+        if region == self.creds.region {
+            return self.delete_image(image);
+        }
+
+        let mut regional_creds = self.creds.clone();
+        regional_creds.region = region.to_string();
+        let regional = Self::new(regional_creds, self.config.clone())?;
+        regional.delete_image(image)
+    }
+
     fn create_vm_with_bootstrap(
         &self,
         opts: &VmCreateOptions,
@@ -1265,6 +1279,50 @@ mod tests {
                 .get("authorization")
                 .map(|s| s.starts_with("AWS4-Test"))
                 .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn delete_image_in_region_uses_requested_aws_region() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/", |_req| {
+            CannedResponse::ok_xml(
+                r#"<?xml version="1.0"?>
+                <DeregisterImageResponse>
+                  <return>true</return>
+                </DeregisterImageResponse>"#,
+            )
+        });
+
+        let cfg = AwsEc2Config {
+            endpoint_override: Some(server.base_url.clone()),
+            ..AwsEc2Config::default()
+        };
+        let orch = AwsEc2Orchestrator::new(
+            AwsCredentials {
+                access_key_id: "AKIAFAKEDELETE".to_string(),
+                secret_access_key: "FAKESECRET".to_string(),
+                session_token: None,
+                region: "us-east-1".to_string(),
+            },
+            cfg,
+        )
+        .unwrap();
+        orch.delete_image_in_region("ami-west-replica", Some("us-west-2"))
+            .expect("delete image in requested region");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        let body = String::from_utf8_lossy(&captured[0].body).to_string();
+        assert!(body.contains("Action=DeregisterImage"));
+        assert!(body.contains("ImageId=ami-west-replica"));
+        let authorization = captured[0]
+            .headers
+            .get("authorization")
+            .expect("signed request should include authorization header");
+        assert!(
+            authorization.contains("/us-west-2/ec2/aws4_request"),
+            "delete should be signed for requested region, got {authorization}"
         );
     }
 

@@ -647,10 +647,14 @@ impl CloudImageOperations for CloudOrchestratorImageOperations {
         &self,
         reference: &ProviderNativeArtifactRef,
     ) -> Result<CloudImageDeleteOutcome> {
-        self.mapper
+        let delete_request = self
+            .mapper
             .map_delete_image(&cloud_vm_delete_mapping_request(reference))
             .map_err(|err| anyhow::anyhow!("{err}"))?;
-        match self.orchestrator.delete_image(&reference.reference) {
+        match self.orchestrator.delete_image_in_region(
+            &delete_request.request().native_id,
+            delete_request.request().region.as_deref(),
+        ) {
             Ok(()) => Ok(CloudImageDeleteOutcome { deleted: true }),
             Err(ah_vm::VmError::NotFound(_)) => Ok(CloudImageDeleteOutcome { deleted: false }),
             Err(err) => Err(anyhow::anyhow!("{err}")),

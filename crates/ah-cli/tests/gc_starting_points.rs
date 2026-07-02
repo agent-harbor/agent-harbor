@@ -597,7 +597,9 @@ impl ProviderCloudImageOperations for MockCloudImageOperations {
 struct FakeCloudOrchestrator {
     created_images: Mutex<HashMap<String, String>>,
     digests: Mutex<HashMap<String, String>>,
+    regional_digests: Mutex<HashMap<(String, String), String>>,
     deleted_images: Mutex<Vec<String>>,
+    deleted_image_requests: Mutex<Vec<(String, Option<String>)>>,
     fail_delete_images: Mutex<HashSet<String>>,
 }
 
@@ -609,6 +611,13 @@ impl FakeCloudOrchestrator {
             .insert(image.to_string(), digest.to_string());
     }
 
+    fn seed_digest_in_region(&self, image: &str, region: &str, digest: &str) {
+        self.regional_digests
+            .lock()
+            .expect("regional digests mutex poisoned")
+            .insert((image.to_string(), region.to_string()), digest.to_string());
+    }
+
     fn fail_delete(&self, image: &str) {
         self.fail_delete_images
             .lock()
@@ -618,6 +627,61 @@ impl FakeCloudOrchestrator {
 
     fn deleted_images(&self) -> Vec<String> {
         self.deleted_images.lock().expect("deleted images mutex poisoned").clone()
+    }
+
+    fn deleted_image_requests(&self) -> Vec<(String, Option<String>)> {
+        self.deleted_image_requests
+            .lock()
+            .expect("deleted image requests mutex poisoned")
+            .clone()
+    }
+
+    fn has_regional_image(&self, image: &str, region: &str) -> bool {
+        self.regional_digests
+            .lock()
+            .expect("regional digests mutex poisoned")
+            .contains_key(&(image.to_string(), region.to_string()))
+    }
+
+    fn delete_image_inner(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        self.deleted_images
+            .lock()
+            .expect("deleted images mutex poisoned")
+            .push(image.to_string());
+        self.deleted_image_requests
+            .lock()
+            .expect("deleted image requests mutex poisoned")
+            .push((image.to_string(), region.map(str::to_string)));
+        if self
+            .fail_delete_images
+            .lock()
+            .expect("fail delete images mutex poisoned")
+            .contains(image)
+        {
+            return Err(VmError::OperationFailed(format!(
+                "simulated cloud image delete failure for {image}"
+            )));
+        }
+
+        if let Some(region) = region {
+            let removed = self
+                .regional_digests
+                .lock()
+                .expect("regional digests mutex poisoned")
+                .remove(&(image.to_string(), region.to_string()));
+            return if removed.is_some() {
+                Ok(())
+            } else {
+                Err(VmError::NotFound(format!("{image} in {region}")))
+            };
+        }
+
+        let removed = self.digests.lock().expect("digests mutex poisoned").remove(image);
+        if removed.is_some() {
+            Ok(())
+        } else {
+            Err(VmError::NotFound(image.to_string()))
+        }
     }
 }
 
@@ -659,26 +723,7 @@ impl VmOrchestrator for FakeCloudOrchestrator {
     }
 
     fn delete_image(&self, image: &str) -> Result<(), VmError> {
-        self.deleted_images
-            .lock()
-            .expect("deleted images mutex poisoned")
-            .push(image.to_string());
-        if self
-            .fail_delete_images
-            .lock()
-            .expect("fail delete images mutex poisoned")
-            .contains(image)
-        {
-            return Err(VmError::OperationFailed(format!(
-                "simulated cloud image delete failure for {image}"
-            )));
-        }
-        let removed = self.digests.lock().expect("digests mutex poisoned").remove(image);
-        if removed.is_some() {
-            Ok(())
-        } else {
-            Err(VmError::NotFound(image.to_string()))
-        }
+        self.delete_image_inner(image, None)
     }
 
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
@@ -748,6 +793,13 @@ impl VmOrchestrator for FakeCloudOrchestrator {
 impl CloudOrchestrator for FakeCloudOrchestrator {
     fn cloud_id(&self) -> &'static str {
         "aws-ec2"
+    }
+
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        self.delete_image_inner(
+            image,
+            region.map(str::trim).filter(|region| !region.is_empty()),
+        )
     }
 
     fn create_vm_with_bootstrap(
@@ -2197,6 +2249,110 @@ async fn test_live_cloud_operations_delete_removes_db_row_after_provider_delete(
         result.deleted_image_artifacts.len(),
         1,
         "successful provider delete should be reported as an image artifact deletion; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_live_cloud_operations_delete_uses_replica_region_before_db_row_removal() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/cloud-live-delete-cross-region.git";
+    let replicas = vec![
+        CloudImageReplicaStatus {
+            region: "us-east-1".to_string(),
+            state: CloudImageReplicaState::Available,
+            provider_native_id: Some("ami-live-primary".to_string()),
+            message: None,
+        },
+        CloudImageReplicaStatus {
+            region: "us-west-2".to_string(),
+            state: CloudImageReplicaState::Available,
+            provider_native_id: Some("ami-live-west-replica".to_string()),
+            message: None,
+        },
+    ];
+
+    let mut params = image_fixture_params(ImageFixtureParams {
+        id: "sp-cloud-live-cross-region",
+        repo_url: repo,
+        commit: "commit-cloud-live-cross-region",
+        provider: "aws-ec2",
+        reference: "ami-live-primary",
+        kind: StartingPointArtifactKind::CloudVmImage,
+        actual_size_bytes: Some(4096),
+        logical_size_bytes: Some(8192),
+        cloud_cost_micros: None,
+    });
+    add_cloud_replica_metadata(&mut params, &replicas);
+    store.insert(&params).await.unwrap();
+    backdate_created_at(&store, "sp-cloud-live-cross-region", 90).await;
+
+    let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
+    fake_orchestrator.seed_digest("ami-live-primary", "digest-live-primary");
+    fake_orchestrator.seed_digest_in_region(
+        "ami-live-west-replica",
+        "us-west-2",
+        "digest-live-west-replica",
+    );
+    let cloud_ops = Arc::new(
+        CloudOrchestratorImageOperations::new(fake_orchestrator.clone())
+            .expect("fake cloud orchestrator should produce live image operations"),
+    );
+    let backend = CloudImageGcBackend::new(
+        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        vec![cloud_ops],
+    );
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .expect("cross-region replica delete should use the requested region");
+    let record_after = store.get("sp-cloud-live-cross-region").await.unwrap();
+    let deleted_requests = fake_orchestrator.deleted_image_requests();
+    let replica_leftover =
+        fake_orchestrator.has_regional_image("ami-live-west-replica", "us-west-2");
+    let log_path = write_m65_log(
+        "test_live_cloud_operations_delete_uses_replica_region_before_db_row_removal",
+        format!(
+            "result={result:#?}\nrecord_after={record_after:#?}\ndeleted_requests={deleted_requests:#?}\nreplica_leftover={replica_leftover}\n",
+        ),
+    );
+
+    assert_eq!(
+        deleted_requests,
+        vec![
+            (
+                "ami-live-west-replica".to_string(),
+                Some("us-west-2".to_string())
+            ),
+            ("ami-live-primary".to_string(), None),
+        ],
+        "live GC must pass replica metadata region to provider delete before dropping the DB row; log={}",
+        log_path.display()
+    );
+    assert!(
+        !replica_leftover,
+        "cross-region replica should not remain after GC reports success; log={}",
+        log_path.display()
+    );
+    assert!(
+        record_after.is_none(),
+        "DB ownership row should be removed only after the requested-region replica delete succeeds; log={}",
         log_path.display()
     );
 }
