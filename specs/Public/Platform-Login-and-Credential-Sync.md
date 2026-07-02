@@ -300,7 +300,7 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   **PRF output alone MUST never unlock the vault, because the vault RP ID
   (`vault.agent-harbor.com`) is itself an AH-served origin** — a compromised AH could
   serve JS from that very origin and legitimately request the PRF (RP-ID separation only
-  blocks *sibling* origins). The root unlock key is therefore a **two-factor
+  blocks _sibling_ origins). The root unlock key is therefore a **two-factor
   combiner** `RUK = HKDF(PRF_output ‖ local_device_secret, …)` where `local_device_secret`
   is non-exportable and released **only by the pinned native verifier / externally-pinned
   IWA reference monitor / OS-bound measured client**, never requestable by any HTTPS web

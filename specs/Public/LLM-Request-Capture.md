@@ -194,7 +194,7 @@ the parsed payloads:
   un-shielding is UNSAFE for any session reachable by a third party and MUST NOT be
   used there** — no content scan at the egress boundary can save it, because the agent
   is an **obfuscation oracle**: prompt-injected to `echo '<SECRET_1>' | base64`, the MITM
-  un-shields the placeholder, the agent base64-encodes the *real* secret, and the LLM
+  un-shields the placeholder, the agent base64-encodes the _real_ secret, and the LLM
   hands the encoded string to a site-writeback tool; a relay scanner looking for the
   plaintext finds nothing and forwards it. Chunking, hex, ROT13, chunk-splitting, etc.
   generalize the bypass. Content scanning at a boundary cannot defeat an oracle.
@@ -205,7 +205,7 @@ the parsed payloads:
   a **vetted destination** (e.g. an authenticated-HTTP-request broker tool that consumes
   `<SECRET_1>`, substitutes the real value into the outbound request it makes itself, and
   **never returns the plaintext or the raw response body to the agent's readable
-  state**). The agent orchestrates *by placeholder*; it never holds the cleartext, so
+  state**). The agent orchestrates _by placeholder_; it never holds the cleartext, so
   there is nothing for it to launder. This is the standard secret-broker pattern and it
   is the only design that survives an LLM-controlled agent.
 - **Defense-in-depth at the MCP-relay boundary (still required).** The MITM never makes
