@@ -1532,7 +1532,7 @@ fn read_loop_state_metadata(workspace_path: &str) -> LoopStateMetadata {
     let content = match std::fs::read_to_string(&loop_state_path) {
         Ok(c) => c,
         Err(_) => {
-            if let Some(c) = read_newest_dump_loop_state(workspace_path) {
+            if let Some(c) = read_newest_dump_file(workspace_path, "loop-state.json") {
                 return parse_loop_state_metadata(&c);
             }
             return LoopStateMetadata::default();
@@ -1542,13 +1542,13 @@ fn read_loop_state_metadata(workspace_path: &str) -> LoopStateMetadata {
     parse_loop_state_metadata(&content)
 }
 
-fn read_newest_dump_loop_state(workspace_path: &str) -> Option<String> {
+fn read_newest_dump_file(workspace_path: &str, file_name: &str) -> Option<String> {
     let dump_base = FilePath::new(workspace_path).join(".ah").join("loop-state");
     let entries = std::fs::read_dir(&dump_base).ok()?;
     let newest = entries
         .flatten()
         .filter_map(|entry| {
-            let candidate = entry.path().join("loop-state.json");
+            let candidate = entry.path().join(file_name);
             let metadata = candidate.metadata().ok()?;
             let modified = metadata.modified().ok()?;
             metadata.is_file().then_some((modified, candidate))
@@ -2085,6 +2085,15 @@ async fn append_loop_state_sessions_to_task_sessions(
 
 fn loop_state_session_ids(workspace_path: &str) -> Vec<String> {
     let metadata = read_loop_state_metadata(workspace_path);
+    let mut seen = BTreeSet::new();
+    let mut session_ids = Vec::new();
+
+    if let Some(parent_session_id) = read_loop_state_parent_session_id(workspace_path) {
+        if seen.insert(parent_session_id.clone()) {
+            session_ids.push(parent_session_id);
+        }
+    }
+
     metadata
         .state_json
         .get("sessionIds")
@@ -2094,8 +2103,30 @@ fn loop_state_session_ids(workspace_path: &str) -> Vec<String> {
         .filter_map(|value| value.as_str())
         .map(str::trim)
         .filter(|session_id| !session_id.is_empty())
+        .for_each(|session_id| {
+            if seen.insert(session_id.to_owned()) {
+                session_ids.push(session_id.to_owned());
+            }
+        });
+
+    session_ids
+}
+
+fn read_loop_state_parent_session_id(workspace_path: &str) -> Option<String> {
+    let standard_task_config_path = FilePath::new(workspace_path)
+        .join(".ah")
+        .join("loop-state")
+        .join("task-config.json");
+    let content = std::fs::read_to_string(&standard_task_config_path)
+        .ok()
+        .or_else(|| read_newest_dump_file(workspace_path, "task-config.json"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
+    ["parentSessionId", "parent_session_id"]
+        .into_iter()
+        .filter_map(|key| parsed.get(key).and_then(|value| value.as_str()))
+        .map(str::trim)
+        .find(|session_id| !session_id.is_empty())
         .map(ToOwned::to_owned)
-        .collect()
 }
 
 // =============================================================================
@@ -2818,15 +2849,27 @@ mod tests {
             run_dir.join("loop-state.json"),
             serde_json::json!({
                 "loopId": "loop-test",
-                "sessionIds": ["session-direct", "", "session-child"]
+                "sessionIds": ["session-direct", "", "session-child", "session-parent"]
             })
             .to_string(),
         )
         .expect("loop-state file");
+        std::fs::write(
+            run_dir.join("task-config.json"),
+            serde_json::json!({
+                "parentSessionId": "session-parent"
+            })
+            .to_string(),
+        )
+        .expect("task config file");
 
         assert_eq!(
             loop_state_session_ids(&temp.path().to_string_lossy()),
-            vec!["session-direct".to_string(), "session-child".to_string()],
+            vec![
+                "session-parent".to_string(),
+                "session-direct".to_string(),
+                "session-child".to_string()
+            ],
             "/tasks/:id/sessions must share the same loop-state session source as task rows"
         );
     }

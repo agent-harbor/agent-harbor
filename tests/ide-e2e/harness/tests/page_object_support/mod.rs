@@ -338,17 +338,21 @@ pub async fn parse_until_timeline_matches_daemon(
                 continue;
             }
         };
-        if parsed.activity_timeline.event_count == expected_events {
+        let focused_status = parsed.focused_task.status.clone();
+        if parsed.activity_timeline.event_count == expected_events
+            && focused_status.as_deref() == Some("completed")
+        {
             return Ok((parsed, daemon));
         }
         if Instant::now() >= deadline {
             bail!(
                 "timed out waiting for panel timeline to catch up to daemon history: \
-                 parsed={}, selected_daemon={}, task_daemon={}, selected_session={:?}, last_missing_selected_session={:?}",
+                 parsed={}, selected_daemon={}, task_daemon={}, selected_session={:?}, focused_status={:?}, last_missing_selected_session={:?}",
                 parsed.activity_timeline.event_count,
                 expected_events,
                 daemon.total_events,
                 selected_session,
+                focused_status,
                 last_missing_selected_session
             );
         }
@@ -675,6 +679,7 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
     let client = http_client()?;
     let deadline = Instant::now() + TASK_HISTORY_TERMINAL_TIMEOUT;
     loop {
+        let task_status = task_status(&client, harness, task_id).await?;
         let sessions: Value = client
             .get(format!(
                 "{}/api/v1/tasks/{task_id}/sessions",
@@ -767,14 +772,41 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
             statuses,
             decoded_text: decoded_text_parts.join("\n"),
         };
-        if output.total_events > 0 && terminal {
+        if output.total_events > 0 && terminal && is_terminal_task_status(&task_status) {
             return Ok(output);
         }
         if Instant::now() >= deadline {
-            bail!("timed out waiting for daemon task history; last={output:?}");
+            bail!(
+                "timed out waiting for daemon task history; task_status={task_status:?}, last={output:?}"
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+async fn task_status(
+    client: &reqwest::Client,
+    harness: &ScenarioHarness,
+    task_id: &str,
+) -> Result<String> {
+    let task: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}",
+            harness.daemon_base_url()
+        ))
+        .send()
+        .await
+        .with_context(|| format!("requesting task {task_id} for history convergence"))?
+        .error_for_status()
+        .with_context(|| format!("task status for {task_id}"))?
+        .json()
+        .await
+        .with_context(|| format!("parsing task {task_id} status"))?;
+    Ok(task.get("status").and_then(Value::as_str).unwrap_or("").to_owned())
+}
+
+fn is_terminal_task_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "stopped")
 }
 
 pub async fn task_history_until(
