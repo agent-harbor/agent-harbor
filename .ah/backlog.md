@@ -133,6 +133,18 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Additional verification: `git commit` pre-commit hooks passed for `35832e70a`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
    - New issues uncovered: none added. The VM layer was a harness timeout/cleanup issue: the saved failure left a daemonized `result-test-ubuntu-lifecycle` QEMU process alive after the fixed 10s wait path returned an error. `35832e70a` extends the daemonization budget and cleans up any matching QEMU process on timeout.
 
+1.11 partial - IDE saturation task-bound stream layers:
+   - Commit SHA(s): `bcacfd0e0`.
+   - Closed: the original selected-stream empty-content layer from open item 1. `bcacfd0e0` covers `.config/nextest.toml`, `crates/ah-core/src/task_executor.rs`, `crates/ah-rest-server/src/handlers/tasks.rs`, `ide-plugins/emacs/tests/agent-harbor-e2e.el`, `packages/loop-driver/src/cli.ts`, `packages/loop-driver/src/types.ts`, `packages/loop-driver/src/strategies/planning.ts`, `tests/ide-e2e/harness/tests/page_object_support/mod.rs`, and `tests/ide-e2e/harness/tests/scenarios_saturation_matrix.rs`.
+   - Before/after counts: expected unresolved remains 1 before a fresh `just test-rust`; Section 5 open items increased from 1 to 2 because the selected-stream layer is fixed but the focused matrix now exposes later convergence failures.
+   - Tests run:
+     - `cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc --noEmit` passed.
+     - `just build-loop-driver` passed.
+     - `just fmt-rust-check` passed.
+     - `just test-rust-single agent_harbor_executor_uses_auto_loop_strategy` was terminated after ~29m because the wrapper compiled the full workspace before reaching the filtered test.
+     - `just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` first reproduced the old zero-session/title layers before `bcacfd0e0`, then after the task-bound stream fixes progressed past selected-stream assertions and failed on later matrix layers. Latest failure: `two-milestone-with-fleet.yaml` with `neovim status mismatch ... Some("running")`; evidence in `target/nextest/single/junit.xml`.
+   - New issues uncovered: open item 2 tracks the next-layer Neovim status convergence failure. Intermediate harness layers fixed in `bcacfd0e0`: focused single profile matrix timeout override ordering, `presence-change-mid-task.yaml` history snippets expecting Slack in daemon session history, and stale matrix session-list comparison against editor-refreshed rows.
+
 # Active Passes
 
 - none.
@@ -164,7 +176,8 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Fix IDE saturation matrix selected-stream failure.
+1. medium - Finish IDE saturation matrix task-bound stream stabilization. `bcacfd0e0` fixes the selected-stream empty-content layer from `.ah/test-results-failures-2026-07-02.txt`; keep this item open until `just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` passes.
+2. medium - Fix IDE saturation matrix Neovim terminal-status convergence for `two-milestone-with-fleet.yaml`. Latest focused failure after `bcacfd0e0`: `neovim status mismatch ... Some("running")` while the scenario expects `completed`; evidence in `target/nextest/single/junit.xml`.
 
 # Campaign Conventions
 
