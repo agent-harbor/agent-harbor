@@ -226,12 +226,25 @@ PROMPT
 
 target/debug/ah task create issue-fixing-dogfooding-loop \
   --prompt-file .ah/issue-fixing-campaign-prompt.md \
-  --agent claude \
+  --agent codex \
+  --model gpt-5.5 \
   --agent-ui-style ah \
   --sandbox none \
-  --yes \
-  --follow
+  --working-copy in-place \
+  --starting-point dirty \
+  --push-to-remote false \
+  --yes
 ```
+
+Use a Codex model accepted by the local account. In this campaign,
+`gpt-5.5` is the known-good model; if another workstation uses different
+Codex account entitlements, replace the `--model` value rather than relying on
+`default`.
+
+Do not use `--follow` when an outer supervising agent is responsible for REST,
+CLI, WebUI, and `ah browser` monitoring. Launch detached so the supervisor can
+continue running checks. A human operator may add `--follow` when they want
+Agent Harbor to hand off immediately to an interactive monitor.
 
 If the current binary exposes `--task-executor agent-harbor` on the task path,
 include it. If it is only exposed on `ah agent start`, do not invent the flag
@@ -259,6 +272,7 @@ SESSION_ID=<session-id>
 
 target/debug/ah session show "$SESSION_ID" --remote-server "$BASE"
 target/debug/ah session logs "$SESSION_ID" --remote-server "$BASE"
+target/debug/ah session recording "$SESSION_ID" --remote-server "$BASE"
 target/debug/ah session timeline "$SESSION_ID" --remote-server "$BASE"
 target/debug/ah session files "$SESSION_ID" --remote-server "$BASE"
 target/debug/ah session diff "$SESSION_ID" --remote-server "$BASE"
@@ -280,6 +294,8 @@ Expected signals:
 - task status reflects campaign lifecycle
 - sessions are grouped by role when role metadata exists
 - loop iterations create visible session/timeline/log evidence
+- session recordings and timelines contain content from the current iteration,
+  not stale native Codex/Claude/Goose transcript events from an older session
 - status/log/tool/file/LLM request events appear without requiring direct DB
   inspection
 - failures are visible as errors, not silent stalls
@@ -406,6 +422,10 @@ Treat dogfooding failures as first-class bugs:
   `acp-client-runs-scenario` coverage.
 - `ah session` cannot inspect a session: add CLI request-builder/unit coverage
   plus an integration test against the REST server.
+- Session recordings show stale or cross-workspace native agent transcript
+  content: add recorder/session-watcher regression coverage that launches or
+  synthesizes same-workspace loop iterations and proves only the current
+  session is replayed.
 - WebUI omits required content: add ViewModel/component/scenario coverage and a
   Playwright or `ah browser` E2E check.
 - `ah browser` cannot inspect the WebUI: add browser command tests or a scripted
