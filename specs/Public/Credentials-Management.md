@@ -971,6 +971,25 @@ For runtime subscription switching, AH uses the access token as a fixed-version 
 credential in `BearerToken` auth mode. The API key field is a separate metered/API-key mode and is
 not compatible with bearer alternates.
 
+**Grok Build OAuth/session token** (`keys/blocksense/grok.json`):
+
+```json
+{
+  "https://auth.x.ai::<client-id>": {
+    "key": "xai_oauth_access_token",
+    "auth_mode": "oidc",
+    "refresh_token": "xai_refresh_token",
+    "expires_at": "2026-07-30T12:00:00.000Z",
+    "oidc_issuer": "https://auth.x.ai"
+  }
+}
+```
+
+Metered Grok API-key accounts use a separate `api_key` payload imported from
+`XAI_API_KEY` or `GROK_CODE_XAI_API_KEY`. AH keeps Grok OAuth/session bearer
+credentials and metered API-key credentials in distinct auth modes so
+proxy-side switching preserves billing compatibility.
+
 **GitHub Copilot CLI** (`keys/blocksense/copilot.json`):
 
 ```json

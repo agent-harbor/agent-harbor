@@ -1529,9 +1529,9 @@ BEHAVIOR:
 #### ah session-file
 
 ```text
-ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode>] [--json]
-ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode>] [--events] [--json]
-ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
+ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--json]
+ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--events] [--json]
+ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode|grok> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
 ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
 ```
 
@@ -1547,11 +1547,12 @@ path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
 
 SUPPORTED NATIVE FORMATS
-`claude-code`, `codex`, `goose`, and `opencode`. When `--agent`/`--from` is
+`claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is
 omitted, the CLI infers the format from known session-file path patterns such
 as `.claude/projects/.../*.jsonl`,
 `.codex/sessions/.../*.rollout.jsonl`,
-`.local/share/goose/sessions/*.jsonl`, and supported OpenCode storage paths.
+`.local/share/goose/sessions/*.jsonl`, supported OpenCode storage paths, and
+`.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl`.
 For copied files outside those directories, pass `--agent` or `--from`.
 
 Defaults: REST-backed `logs`, `pause`, `resume`, `cancel`, `files`, `diff`,
@@ -2048,7 +2049,7 @@ Behavior:
 
   The self-test completes in under 2 seconds and exits with non-zero code if any critical test fails. Skipped tests (e.g., binaries not in PATH, daemon not running) do not cause failure.
 
-- Performs diagnostic health checks for the presence and login/auth status of configured agentic tools (e.g., Codex, Claude, Cursor, Windsurf, Copilot, OpenHands). For each tool, detect CLI/SDK presence and attempt a lightweight auth status probe (non‑destructive). Honors `supported-agents` from config/flags; default is `all`.
+- Performs diagnostic health checks for the presence and login/auth status of configured agentic tools (e.g., Codex, Claude, Grok, Cursor, Windsurf, Copilot, OpenHands). For each tool, detect CLI/SDK presence and attempt a lightweight auth status probe (non‑destructive). Honors `supported-agents` from config/flags; default is `all`.
 
 - **Agent Credential Checking**: Controlled by `--check-agent-credentials`:
   - `skip`: Skip credential checking entirely and don't exit on authentication failures
@@ -2091,8 +2092,8 @@ GLOBAL OPTIONS
 ##### ah credentials add
 
 ```text
-ah credentials add <codex|claude|cursor|gemini> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   Launch agent-specific acquisition in an isolated temp HOME, extract credentials, write registry entry, and mark status active/expired based on extraction metadata.
@@ -2103,8 +2104,10 @@ OPTIONS
 
 EXAMPLES
   ah credentials add codex "work-codex"
+  XAI_API_KEY=xai-... ah credentials add grok "metered-xai"
   ah credentials add cursor --encrypted --passphrase "s3cr3t"
   ah credentials import claude work-claude
+  ah credentials import grok work-grok
 ```
 
 ##### ah credentials list
@@ -4362,6 +4365,28 @@ ah agent start --agent codex --llm-api-proxy-url http://localhost:18081 --prompt
 
 # Use LLM API proxy with explicit API key
 ah agent start --agent claude --llm-api-proxy-url http://localhost:18081 --llm-api-key sk-custom-key-123 --prompt "Review the code changes"
+```
+
+#### ah agent models
+
+```text
+ah agent models [--agent <TYPE>] [--output-format <text|json>] [--acp-agent-cmd <CMD>]
+
+DESCRIPTION
+  List models for an agent from the built-in agent catalog or, when available,
+  a short ACP probe. Defaults to `--agent claude`.
+
+OPTIONS
+  --agent <TYPE>              Agent software to list models for.
+  --output-format <text|json> Output format (default: text).
+  --acp-agent-cmd <CMD>       External ACP launch command used when `--agent acp`
+                              or when overriding the catalog ACP command.
+
+BEHAVIOR
+  For catalog-backed agents, the command prints deterministic model metadata
+  without requiring a live agent login. For Grok Build, `ah agent models
+  --agent grok` returns the catalog models `grok-build` (default) and
+  `grok-composer-2.5-fast`.
 ```
 
 #### ah agent workspace prepare

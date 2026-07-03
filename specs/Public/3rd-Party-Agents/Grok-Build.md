@@ -1,6 +1,6 @@
 # Grok Build CLI — Integration Notes
 
-> Research completed for M0 (2026-06-29). PoC experimentation completed for M1 (2026-06-29). Session file format documented for M4 (2026-06-29) — see **Session File Format** and **PoC Experimentation** sections below.
+> Research completed for M0 (2026-06-29). PoC experimentation completed for M1 (2026-06-29). Session file format documented for M4 (2026-06-29). M16 sign-off updates (2026-07-03) fold in completed M17-M20 implementation evidence — see **Session File Format**, **Credentials**, **Monitoring Transport Policy**, and **ACP Mode for Integration Testing** below.
 
 ## Overview
 
@@ -177,12 +177,13 @@ in `auth.json` takes precedence over `XAI_API_KEY` when both are present.
 
 #### Minimal synthetic HOME recipe (Agent Harbor)
 
-Agent Harbor places Grok state at `$SESSION_HOME/.grok/` and sets `GROK_HOME` to that
-path. Test fixture: `crates/ah-agents/tests/fixtures/grok/config.toml`.
+Agent Harbor maps the session home parent to `$SESSION_HOME`, places Grok state at
+`$SESSION_HOME/.grok/`, and sets `GROK_HOME` to that `.grok` directory itself. Test fixture:
+`crates/ah-agents/tests/fixtures/grok/config.toml`.
 
 ```bash
 export SESSION_HOME=/tmp/grok-synthetic-home
-export GROK_HOME="$SESSION_HOME"          # or $SESSION_HOME/.grok per AH adapter layout
+export GROK_HOME="$SESSION_HOME/.grok"
 mkdir -p "$GROK_HOME"
 cp ~/.grok/auth.json "$GROK_HOME/"        # OAuth session (mode 0600)
 chmod 600 "$GROK_HOME/auth.json"
@@ -266,7 +267,7 @@ Grok provides **`/rewind`** — an official point-in-time restore covering **bot
 
 **Compaction checkpoints** (chat-only, not full filesystem rewind): `compaction_checkpoints/` directory for manual/auto `/compact`.
 
-**AH implication:** Session forking may trim `chat_history.jsonl` + `updates.jsonl` and corresponding `rewind_points.jsonl` entries; validate trim tolerance in M4/M10.
+**AH implementation:** Session forking writes `chat_history.jsonl` plus Grok companion files under `$GROK_HOME/sessions/<encoded-cwd>/<session-uuid>/`, keeps `GROK_HOME` as the Grok home itself, and resumes by passing the UUID to `--resume` rather than passing a `chat_history.jsonl` path. M10/M14 verification covered writer round-trip, production writer registration, REST branch seeding, and AHR checkpoint resume.
 
 ---
 
@@ -682,15 +683,15 @@ Empirical ordering from session `019f139d-fb6a-7000-9a7e-c72159670611` (v0.2.73)
 
 ### Surgical trim feasibility (session forking)
 
-| Aspect            | Assessment                                                                                                     |
-| ----------------- | -------------------------------------------------------------------------------------------------------------- |
-| Format            | JSONL append-only — line-boundary truncation is structurally straightforward                                   |
-| Alignment key     | `tool_calls[].id` / `tool_call_id` pairs in `chat_history.jsonl`                                               |
-| Coupled files     | Must trim `chat_history.jsonl` + `updates.jsonl` + `rewind_points.jsonl` together at `prompt_index` boundaries |
-| `summary.json`    | Must rewrite `num_messages`, `num_chat_messages`, `updated_at` after trim                                      |
-| `signals.json`    | Counters become stale after trim — safe to delete or rewrite in forked copy                                    |
-| Resume tolerance  | **Unverified empirically** — surgical trim + `--resume` relaunch is M10 acceptance test                        |
-| Safer alternative | `--fork-session` native fork copies consistent state without manual trim                                       |
+| Aspect            | Assessment                                                                                                                                                                              |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Format            | JSONL append-only — line-boundary truncation is structurally straightforward                                                                                                            |
+| Alignment key     | `tool_calls[].id` / `tool_call_id` pairs in `chat_history.jsonl`                                                                                                                        |
+| Coupled files     | Must trim `chat_history.jsonl` + `updates.jsonl` + `rewind_points.jsonl` together at `prompt_index` boundaries                                                                          |
+| `summary.json`    | Must rewrite `num_messages`, `num_chat_messages`, `updated_at` after trim                                                                                                               |
+| `signals.json`    | Counters become stale after trim — safe to delete or rewrite in forked copy                                                                                                             |
+| Resume tolerance  | Verified by M10/M14: Grok writer output parses through the watcher, production forks use the encoded-cwd UUID layout, and AHR checkpoint resume launches with `--resume <session-uuid>` |
+| Safer alternative | `--fork-session` native fork copies consistent state without manual trim                                                                                                                |
 
 **Recommended trim invariant:** never leave an `assistant` line with `tool_calls` unless all matching `tool_result` lines (same IDs) are kept, and vice versa. Trim at `prompt_index` boundaries using `rewind_points.jsonl` for filesystem alignment.
 
@@ -856,21 +857,21 @@ This differs from Grok runtime precedence intentionally: AH discovery favors exp
 
 #### Credential reload behavior (Fault-Injection matrix)
 
-M14 adds `grok` to `scripts/probe_agent_credential_reload.py`,
-`just probe-agent-credential-reload-all`, and `just probe-agent-fault-matrix`. The probe seeds
-`$GROK_HOME/auth.json` with an xAI API key, routes `cli-chat-proxy.grok.com` and `api.x.ai`
-through transparent MITM, rewrites the native credential file after the first inference request,
-and records whether post-fault retries use the primary or alternate credential. Source-backed
-classification before live probe evidence:
+M18 added `grok` to `scripts/probe_agent_credential_reload.py`,
+`just probe-agent-credential-reload-all`, and `just probe-agent-fault-matrix`. The focused probe
+seeds `$GROK_HOME/auth.json` with an xAI OAuth bearer in Grok's native provider-entry shape, routes
+`cli-chat-proxy.grok.com` and `api.x.ai` through the local transparent backend, rewrites the native
+credential file after the first inference request, and records whether post-fault retries use the
+primary or alternate credential.
 
-| Property              | Value                                                                                                                                       |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Reload behavior       | **Dynamic** — bundled docs document hot reload of `auth.json` on next API call; OIDC refresh rewrites tokens in place                       |
-| Mid-request rewrite   | **Probe target added in M14** — treat in-flight credential switching as unverified until the live probe records alternate use after rewrite |
-| Preferred AH strategy | **Proxy-side auth switching** (Rust agent, Codex-class) once M18 wires stored accounts                                                      |
-| Auth shape for proxy  | `Authorization: Bearer` with JWT from `auth.json` `key` or `XAI_API_KEY`                                                                    |
-| Billing model         | Subscription OAuth/OIDC preferred; `XAI_API_KEY` is metered API-key mode                                                                    |
-| Subscription protocol | xAI OAuth at `auth.x.ai` — observed in M1 PoC; transparent API-key reload probe added in M14                                                |
+| Property              | Value                                                                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reload behavior       | **Cached in memory for active runs** in installed Grok `0.2.73`; do not rely on rewriting `auth.json` to affect post-fault retries                                  |
+| Mid-request rewrite   | Verified 2026-07-02 with `just probe-agent-credential-reload grok 90`: 17 backend hits and seven post-fault inference retries reused the primary bearer fingerprint |
+| Preferred AH strategy | **Proxy-side auth switching** for in-flight failures; native token refreshes are still preserved in AH-managed homes for later launches                             |
+| Auth shape for proxy  | `Authorization: Bearer` with JWT from `auth.json` `key` / `access_token`, or metered API-key mode from `api_key` / `XAI_API_KEY` / `GROK_CODE_XAI_API_KEY`          |
+| Billing model         | Subscription OAuth/OIDC preferred; `XAI_API_KEY` is metered API-key mode                                                                                            |
+| Subscription protocol | xAI OAuth at `auth.x.ai`; AH preserves OAuth/session bearer mode separately from metered API-key mode                                                               |
 
 #### AH-managed agent homes
 
@@ -880,7 +881,7 @@ Per [Credentials Management §AH-managed agent homes](../Credentials-Management.
 - On first launch for an account, AH projects the selected registry credential into `.grok/auth.json` and records a projection marker.
 - Token refreshes performed by Grok during a session persist in the managed home; AH re-imports fresher native credentials before subsequent launches and before proxy credential rotation.
 - Host `~/.grok/auth.json` is a **source-only** import path (`ah credentials import grok`); AH does not mutate the user's real `~/.grok/` directly.
-- Full `ah credentials add/import/reauth grok` parity is **M18**; M3 provides adapter `credential_paths()`, `get_user_api_key()`, and `export_session()` / `import_session()` tar.gz round-trip only.
+- `ah credentials add/import/reauth grok` parity is implemented: native `grok login`, API-key acquisition from `XAI_API_KEY` / `GROK_CODE_XAI_API_KEY`, import from `$GROK_HOME/auth.json` or `~/.grok/auth.json`, and browser-profile web re-auth for `grok.com`, `auth.x.ai`, and `x.ai`.
 
 **Other credential-related env vars:**
 
@@ -1100,7 +1101,10 @@ headless mode (M7 retest with Grok tool profile).
 
 #### 3. Transparent MITM smoke (`raw-tls-mitm-launch`)
 
-`just test-mitm-grok` does not exist yet (M17). Ad-hoc prototype:
+M1 started with the ad-hoc prototype below. M17 completed the production route and smoke harness:
+`just test-mitm-grok [ah|mitmproxy-local|mitmproxy-connect]`, `AgentSoftware::Grok`
+default routes for `cli-chat-proxy.grok.com` / `api.x.ai`, forward-only `auth.x.ai`, raw
+HTTP/1.1 MITM mode for Grok, and AHR `LlmRequest` persistence through the transparent matrix.
 
 ```bash
 SHIM=target/debug/libah_command_trace_shim.so
@@ -1116,17 +1120,16 @@ cargo build -p ah-command-trace-shim -p llm-api-proxy
   grok -p "Say hi in one word" --always-approve --no-subagents --max-turns 1 --cwd /tmp
 ```
 
-| Mode                                                                                | Result                   | Evidence                                                           |
-| ----------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------ |
-| **Explicit base-URL override** (`GROK_CLI_CHAT_PROXY_BASE_URL`)                     | **Success**              | Proxy logs show `/v1/responses` + `/v1/chat/completions`           |
-| **AH integrated MITM** (`raw-tls-mitm-launch` + native shim + curl/codex CA inject) | **No plaintext capture** | `captures.ndjson` empty; shim loaded with connect-redirection only |
-| **mitmproxy-local / mitmproxy-connect**                                             | **Not run**              | Deferred to M17 `just test-mitm-grok` harness                      |
+| Mode                                                                          | Result                       | Evidence                                                                                                       |
+| ----------------------------------------------------------------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| **Explicit base-URL override** (`GROK_CLI_CHAT_PROXY_BASE_URL`)               | **Success**                  | Proxy logs show `/v1/responses` + `/v1/chat/completions`                                                       |
+| **AH integrated MITM** (`raw-tls-mitm-launch` + native shim + curl CA inject) | **Validated by local tests** | M17 transparent matrix records Grok-shaped `LlmRequest` with token usage and full monitoring metadata          |
+| **mitmproxy-local / mitmproxy-connect**                                       | **Smoke harness available**  | Developer-operated `just test-mitm-grok [mode]`; live xAI checks remain manual and credential/budget dependent |
 
-**MITM blockers (M17):** (1) Grok Rust TLS stack may not honor `SSL_CERT_FILE` /
-`CODEX_CA_CERTIFICATE` the way Codex does; (2) connect redirection targets resolved
-IPv4 `104.18.29.234:443` but hostname/SNI pinning behavior is unconfirmed; (3) live
-turn hung with no MITM plaintext files under `/tmp/grok-mitm-out/plaintext/`.
-**Production monitoring should use explicit proxy override until M17 validates trust injection.**
+**M17 result:** production monitoring may use transparent request capture for Grok when routes,
+origins, proxy binary, and shim are available. Explicit base-URL override remains the deterministic
+scenario-test path and a graceful fallback; `--no-monitoring` records `event_fusion:
+session-files-only` instead of claiming unavailable `LlmRequest` capture.
 
 #### 4. Session file artifacts (real run, v0.2.73)
 
@@ -1179,12 +1182,12 @@ Captured from live M0 session
 
 #### 5. Output-option fallbacks observed
 
-| Requested                                            | Observed behavior                                          | Fallback                                                               |
-| ---------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `grok -p … --output-format json` via scenario proxy  | Empty stdout; stderr shows Responses SSE deserialize error | Use **ACP stdio** for matrices until proxy Grok Responses SSE is fixed |
-| `grok -p … --output-format plain` via scenario proxy | Same SSE error; empty stdout within 90s                    | Prefer **ACP** or live provider for smoke tests                        |
-| Interactive TUI with synthetic HOME + `auth.json`    | No welcome/auth prompt                                     | Recipe in §4 above                                                     |
-| Headless without `auth.json` or `XAI_API_KEY`        | Device-code OAuth blocks (M2 verified)                     | Pre-seed `auth.json` or valid `XAI_API_KEY`                            |
+| Requested                                            | Observed behavior                                          | Fallback                                                             |
+| ---------------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------- |
+| `grok -p … --output-format json` via scenario proxy  | Empty stdout; stderr shows Responses SSE deserialize error | Historical M1 headless gap; use **ACP stdio** for automated matrices |
+| `grok -p … --output-format plain` via scenario proxy | Same SSE error; empty stdout within 90s                    | Prefer **ACP** or live provider for smoke tests                      |
+| Interactive TUI with synthetic HOME + `auth.json`    | No welcome/auth prompt                                     | Recipe in §4 above                                                   |
+| Headless without `auth.json` or `XAI_API_KEY`        | Device-code OAuth blocks (M2 verified)                     | Pre-seed `auth.json` or valid `XAI_API_KEY`                          |
 
 ---
 
@@ -1206,27 +1209,28 @@ Per [Monitoring-Transport-Trust-and-Proxy-Research.md](Monitoring-Transport-Trus
 **Recommended monitoring modes (priority order):**
 
 1. **Explicit base-URL override** (`GROK_CLI_CHAT_PROXY_BASE_URL` / `--cli-chat-proxy-base-url`) — preferred for test-server and controlled capture; routes inference to LLM API Proxy without touching OAuth.
-2. **AH integrated MITM** (`llm-api-proxy raw-tls-mitm-launch`) — production transparent capture; validate trust injection empirically in M1/M17.
-3. **mitmproxy-local** / **mitmproxy-connect** — smoke-test oracle per `just test-mitm-grok` (M17).
+2. **AH integrated MITM** (`llm-api-proxy raw-tls-mitm-launch`) — production transparent capture for Grok when route/origin discovery and process-scoped trust are available; M17 no-provider tests verify AHR persistence and parser behavior.
+3. **mitmproxy-local** / **mitmproxy-connect** — developer-operated smoke-test oracles per `just test-mitm-grok`.
 
-**Trust injection candidates (M1 empirical results):**
+**Trust injection policy (M17):**
 
-| Variable                           | M1 result                                          | Notes                                                              |
-| ---------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------ |
-| `SSL_CERT_FILE` + `CURL_CA_BUNDLE` | Injected by `raw-tls-mitm-launch --inject-curl-ca` | **No MITM plaintext** with Grok child                              |
-| `CODEX_CA_CERTIFICATE`             | Injected by `--inject-codex-ca`                    | **No MITM plaintext** — Grok may not read this path (unlike Codex) |
-| Connect-redirection shim           | `libah_command_trace_shim.so` loaded               | Redirect rule applied; still **zero captures**                     |
-| `NODE_EXTRA_CA_CERTS`              | Not applicable                                     | Rust binary, not Node                                              |
+| Variable / mechanism               | Policy for Grok                    | Notes                                                    |
+| ---------------------------------- | ---------------------------------- | -------------------------------------------------------- |
+| `SSL_CERT_FILE` + `CURL_CA_BUNDLE` | Inject for transparent capture     | Rust/native path; paired with native connect redirection |
+| `CODEX_CA_CERTIFICATE`             | Do not rely on it                  | Codex-specific compatibility variable                    |
+| Native connect-redirection shim    | Use for Grok                       | Grok must not use the Node connect shim                  |
+| Raw MITM HTTP/1.1-only mode        | Force for Grok transparent capture | Matches the validated Grok route in launcher tests       |
+| `NODE_EXTRA_CA_CERTS`              | Do not inject                      | Grok is not a Node client                                |
 
-**Transport policy table entry (post-M1):**
+**Transport policy table entry (M17/M16):**
 
 ```toml
 [agent_transport.grok]
-monitoring_mode = "explicit_proxy"       # confirmed working for test-server + log capture
-proxy_capability = "confirmed"           # GROK_CLI_CHAT_PROXY_BASE_URL routes inference
-trust_injection = ["openssl_bundle", "codex_ca"]  # injected but ineffective in M1 MITM smoke
+monitoring_mode = "transparent_redirect" # production capture when routes/origins are available
+proxy_capability = "confirmed"           # explicit GROK_CLI_CHAT_PROXY_BASE_URL remains deterministic
+trust_injection = ["openssl_bundle"]     # SSL_CERT_FILE/CURL_CA_BUNDLE; no Node shim
 requires_no_proxy = ["localhost", "127.0.0.1", "::1"]
-transparent_capture = "off"              # blocked pending M17 trust/path validation
+transparent_capture = "raw_tls_mitm_http1_native_redirect"
 forward_only_hosts = ["auth.x.ai"]
 inference_paths = ["/v1/responses", "/v1/chat/completions", "/v1/models"]
 ```
@@ -1260,8 +1264,10 @@ inference_paths = ["/v1/responses", "/v1/chat/completions", "/v1/models"]
 
 **ACP mode output:** When `--acp` requested, AH uses `grok agent stdio`; output format controlled via ACP `session/update` stream, not `--output-format`.
 
-**M1 note:** Headless JSON/plain output against scenario proxy is blocked by OpenAI
-Responses API SSE shape mismatch (see PoC §1). ACP stdio is the reliable non-TUI path for matrices until proxy playback is extended.
+**M1 note:** Headless JSON/plain output against scenario proxy was blocked by OpenAI
+Responses API SSE shape mismatch (see PoC §1). ACP stdio is the primary non-TUI
+path for automated matrices; M11-M20 coverage uses the Grok scenario/tool profile
+and does not depend on headless stdout completion.
 
 ---
 
@@ -1269,7 +1275,7 @@ Responses API SSE shape mismatch (see PoC §1). ACP stdio is the reliable non-TU
 
 - **Closed source** — No vendor submodule; session format may change between `0.2.x` releases without upstream notice.
 - **Distinct from browser Grok** — Electron `grok` chat adapter is unrelated; do not reuse browser credential/cookie paths.
-- **Rust TLS stack** — M1 MITM smoke: `SSL_CERT_FILE`/`CODEX_CA_CERTIFICATE` injection did not yield plaintext captures; explicit proxy override works (see PoC §3).
+- **Rust TLS stack** — Use Grok's native connect-redirection / curl-style CA policy from M17. Do not use Node CA or connect-shim behavior for Grok.
 - **Dual inference APIs** — Grok uses both `/v1/responses` (session title, tool_choice) and `/v1/chat/completions` (main loop); proxy/scenario tooling must handle both for headless completion.
 - **OAuth isolation** — Must forward `auth.x.ai` untouched; only override inference proxy URL.
 - **Session ID semantics** — `--session-id` creates new sessions only; resuming requires `--resume`/`--continue`.
@@ -1277,6 +1283,7 @@ Responses API SSE shape mismatch (see PoC §1). ACP stdio is the reliable non-TU
 - **Permission prompts** — Use `--always-approve` in automation; `[ui] permission_mode = "always-approve"` in config.
 - **Subagents** — Parent sessions store `subagents/<id>/meta.json`; child sessions are separate session directories.
 - **Tool ID format** — IDs embed tool name suffix (`-composer_call_*`, etc.); parser must use full string for fusion correlation.
+- **Credential reload** — Installed Grok `0.2.73` cached the OAuth bearer across transparent post-fault retries after `auth.json` rewrite; active-run recovery must use proxy-side auth switching.
 - **Nix availability is pin-dependent** — M15 adds `pkgs.grok` when the active
   nixpkgs exposes it, with a `grok-install-note` devshell hook documenting the
   user-profile/newer-nixpkgs fallback when the current pin lacks `pkgs.grok`.

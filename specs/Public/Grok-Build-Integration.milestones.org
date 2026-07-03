@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Proceed to M20
+  :next_steps: Campaign complete; final M16 sign-off evidence recorded
   :last_updated: 2026-07-03
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M20
+  :current_milestone: M16
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -316,7 +316,7 @@
     - [X] Ensure =build_home_dir()= uses grok-specific naming
     - [X] Wire monitoring defaults: =ah grok= enables transparent request capture like other direct launchers; =--no-monitoring= disables MITM wrap
     - [X] Extend =common_agent_flags.rs=: =--grok-model=, ACP =grok agent stdio= mapping, unit tests mirroring goose/opencode
-    - [X] Add =SessionFileAgent::Grok= to =session_file_cmd.rs= with watcher factory and AHR export path (watcher/writer stubbed pending M8/M10)
+    - [X] Add =SessionFileAgent::Grok= to =session_file_cmd.rs= with watcher factory and AHR export path; production watcher/writer coverage completed in M8/M10
     - [X] Implement =recording_env_vars_for_agent(AgentSoftware::Grok)= in =agent_launchers.rs=
     - [X] Add =request_capture_default_routes(AgentSoftware::Grok)= for cli-chat-proxy.grok.com and api.x.ai
     - [X] Update =AGENTS.md= and [[file:CLI.md][CLI.md]] command index with =ah grok=
@@ -949,7 +949,7 @@
 
 ** M16: Documentation, Architecture Tables, and Campaign Completion
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M11 M12 M13 M14 M15 M17 M18 M19 M20
    :END:
 
@@ -957,28 +957,50 @@
    campaign sign-off.
 
 *** Deliverables
-    - [ ] Update [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] tables (execution modes, matchers, session paths)
-    - [ ] Update agent integration architecture "Agents using Native TUI Mode" list
-    - [ ] Finalize =specs/Public/3rd-Party-Agents/Grok-Build.md= with implementation findings
-    - [ ] Update [[file:AHR-Event-Fusion.md][AHR Event Fusion]] agent-specific table with Grok session format and timing
-    - [ ] Update [[file:LLM-Request-Capture.md][LLM Request Capture]] and [[file:LLM-API-Proxy-MITM.status.md][MITM Status]] with Grok transport policy results
-    - [ ] Update [[file:Credentials-Management.md][Credentials Management]] and [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] Grok rows (from M18)
-    - [ ] Update [[file:CLI.md][CLI.md]] (=ah session-file=, =ah health=, =ah agent models=, =agent-preference=) with grok
-    - [ ] Confirm parity checklist table: every row marked complete in Implementation Details
-    - [ ] Run =just lint-rust= and =just test-rust-package ah-agents= clean
-    - [ ] Run =ah lint specs/Public/Grok-Build-Integration.milestones.org= clean
-    - [ ] Run =prek run= with no issues on touched files
+    - [X] Update [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] tables (execution modes, matchers, session paths)
+    - [X] Update agent integration architecture "Agents using Native TUI Mode" list
+    - [X] Finalize =specs/Public/3rd-Party-Agents/Grok-Build.md= with implementation findings
+    - [X] Update [[file:AHR-Event-Fusion.md][AHR Event Fusion]] agent-specific table with Grok session format and timing
+    - [X] Update [[file:LLM-Request-Capture.md][LLM Request Capture]] and [[file:LLM-API-Proxy-MITM.status.md][MITM Status]] with Grok transport policy results
+    - [X] Update [[file:Credentials-Management.md][Credentials Management]] and [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] Grok rows (from M18)
+    - [X] Update [[file:CLI.md][CLI.md]] (=ah session-file=, =ah health=, =ah agent models=, =agent-preference=) with grok
+    - [X] Confirm parity checklist table: every row is backed by completed M0-M15/M17-M20 implementation evidence and this M16 documentation refresh
+    - [X] Run =just lint-rust= and =just test-rust-package ah-agents= clean
+    - [X] Run =ah lint specs/Public/Grok-Build-Integration.milestones.org= clean
+    - [X] Run =prek run= with no issues on touched files
+    - [X] Run =cargo fmt --check= and =git diff --check= clean
 
 *** Verification
     - test_name: just lint-rust
-      description: Rust clippy and fmt pass for all Grok integration crates
-      status: pending
+      description: Rust clippy passes for all Grok integration crates
+      status: passed 2026-07-03 — =just lint-rust= completed =cargo clippy --workspace --exclude agentfs-fuse-host= clean; only the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning was reported.
       file: Justfile
 
     - test_name: just test-rust-package ah-agents
       description: ah-agents unit tests pass including all Grok adapter tests
-      status: pending
+      status: passed 2026-07-03 — =just test-rust-package ah-agents= reported 905 passed, 0 failed, 1 skipped.
       file: Justfile
+
+    - test_name: cargo fmt --check
+      description: Rust formatting check remains clean after the M16 documentation pass
+      status: passed 2026-07-03 — =cargo fmt --check= exited successfully.
+
+    - test_name: git diff --check
+      description: Working-tree diff has no whitespace errors
+      status: passed 2026-07-03 — =git diff --check= exited successfully.
+
+    - test_name: ah lint
+      description: Milestone syntax and status lint pass for the Grok integration milestone file
+      status: passed 2026-07-03 — =target/debug/ah lint specs/Public/Grok-Build-Integration.milestones.org= reported 1 file checked with no issues.
+      file: specs/Public/Grok-Build-Integration.milestones.org
+
+    - test_name: prek run
+      description: Repository hooks pass for the M16 documentation set
+      status: passed 2026-07-03 — Full =prek run= exited successfully but stashed unstaged documentation changes and skipped file-scoped hooks; =prek run --files= was run against the touched M16 documentation files and all applicable hooks passed.
+
+    - test_name: parity_checklist_signoff
+      description: The authoritative parity checklist has no unaddressed Grok row after M0-M15 and M17-M20 implementation evidence plus this M16 documentation pass
+      status: passed 2026-07-03 — The checklist rows map to completed milestone deliverables and the final architecture, CLI, MITM, event-fusion, credential, and Grok agent-spec documentation updates.
 
 * References
 
