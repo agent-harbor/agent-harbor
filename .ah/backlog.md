@@ -89,6 +89,20 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `just fmt-rust-check` passed.
    - Additional verification: `git commit` pre-commit hooks passed for `6cf67eda9`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
    - New issues uncovered: none added. The CLI rerun exposed a test-harness path-length layer, fixed in the same commit so the test reaches the stale-daemon restart behavior.
+1.8 completed - OpenCode ACP mode and model handling:
+   - Commit SHA(s): `09cad168c`.
+   - Closed: open item 1. `09cad168c` covers `tests/e2e-tests/acp-client-runs-scenario/src/config_gen.rs`, `crates/ah-core/src/acp_probing.rs`, and `crates/ah-cli/tests/acp_models_merge.rs`.
+   - Before/after counts: expected unresolved dropped from 8 to 6 before a fresh `just test-rust`; Section 5 open items dropped from 4 to 3.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package acp-client-runs-scenario e2e_live_mode_change` passed: 1 run, 1 passed, 966 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli access_point_merges_models_with_prefixes` reproduced the original readiness failure: 1 run, 0 passed, 1 failed, 2203 skipped.
+     - Same command after the readiness update exposed an OpenCode `configOptions` model-list timeout: 1 run, 0 passed, 1 timed out, 2204 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli opencode_readiness_accepts_current_and_legacy_log_lines` passed: 1 run, 1 passed, 2204 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-core extracts_models_from` passed: 2 run, 2 passed, 614 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli access_point_merges_models_with_prefixes` after `09cad168c` passed: 1 run, 1 passed, 2204 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just fmt-rust-check` passed.
+   - Additional verification: `git commit` pre-commit hooks passed for `09cad168c`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
+   - New issues uncovered: none added. The intermediate `configOptions` timeout was the next layer of the same OpenCode ACP model-handling item and is fixed in `09cad168c`.
 
 # Active Passes
 
@@ -114,7 +128,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17845 nextest tests run; 17820 passed; 23 failed; 2 timed out; 78 nextest-skipped; 183 total skipped according to `.ci-skipped-tests/report.txt`.
 - Parsed JUnit summary: 17847 total; 17822 passed; 25 failed; 0 errors; 0 skipped; 13709.12s.
 - Current failed tests: 25 as of 2026-07-02T16:40:48+03:00.
-- Expected unresolved tests after completed passes: 8, before a fresh baseline rerun.
+- Expected unresolved tests after completed passes: 6, before a fresh baseline rerun.
 - Failure summary: `.ah/failed-tests-2026-07-02.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-02.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-02.txt`.
@@ -135,10 +149,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
-2. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
-3. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
-4. medium - Fix IDE saturation matrix selected-stream failure.
+1. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
+2. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
+3. medium - Fix IDE saturation matrix selected-stream failure.
 
 # Campaign Conventions
 
