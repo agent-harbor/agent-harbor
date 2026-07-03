@@ -715,6 +715,11 @@ fn scrub_volatile(line: &str) -> String {
             r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?",
             // `tui-session-<uuid>` ids.
             r"tui-session-[0-9a-fA-F-]+",
+            // Bare UUIDs (8-4-4-4-12), e.g. the ACP `sessionId` — per-run volatile.
+            // Must precede the digit-run pattern: without this, a session UUID is
+            // only scrubbed when its first hex block happens to be an all-digit
+            // 5+-run, so local-vs-remote parity was a per-random-UUID coin flip.
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
             // Absolute tmp paths (the per-run scratch dirs / sockets).
             r#"/(?:private/)?tmp/[^\s"',]*"#,
             // Long digit runs (pids / ts_ns).
