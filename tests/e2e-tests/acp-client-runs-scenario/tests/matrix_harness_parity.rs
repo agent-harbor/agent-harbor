@@ -1145,6 +1145,82 @@ async fn test_grok_acp_harness_parity() -> Result<()> {
     Ok(())
 }
 
+/// M20: Grok Build harness parity across ACP and Native TUI delivery.
+///
+/// This is stricter than the earlier ACP-only M11 cell: both Grok harnesses
+/// must execute the same local-proxy scenario without skip/failure and both
+/// must emit assistant text. The event stream is not required to have identical
+/// granularity because ACP notifications and Grok session-file polling report
+/// different lifecycle detail.
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_harness_parity_grok_acp_and_native_tui() -> Result<()> {
+    init_logging();
+    info!("Test: matrix_harness_parity_grok_acp_and_native_tui (M20)");
+
+    if !cfg!(unix) {
+        skip!("Grok NativeTuiHarness parity requires Unix PTY support");
+    }
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH for Grok harness parity"
+    );
+    assert!(
+        which::which("grok").is_ok(),
+        "grok must be on PATH for Grok harness parity"
+    );
+
+    let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
+    assert!(
+        scenario_file.exists(),
+        "Test scenario file not found: {}",
+        scenario_file.display()
+    );
+
+    let harness_types = vec![HarnessType::AcpClient, HarnessType::NativeTui];
+    let results = run_harness_matrix_test(AgentType::Grok, &harness_types, &scenario_file).await?;
+
+    info!("Grok M20 harness parity results: {}", results.summary());
+    info!("{}", results.parity_report());
+
+    assert!(
+        !results.has_skips(),
+        "Grok M20 harness parity must not pass via skipped cells: {:?}",
+        results.skipped
+    );
+    assert!(
+        !results.has_failures(),
+        "Grok M20 harness parity had failed cells: {:?}",
+        results.failed
+    );
+    assert_eq!(
+        results.success_count(),
+        harness_types.len(),
+        "Grok M20 harness parity must pass ACP and NativeTui cells"
+    );
+
+    for harness in harness_types {
+        let events = results
+            .harness_events
+            .iter()
+            .find(|(actual, _)| *actual == harness)
+            .map(|(_, events)| events)
+            .unwrap_or_else(|| panic!("missing successful Grok {harness:?} events"));
+        let assistant_text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                TestEvent::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            assistant_text.contains("The answer is 4"),
+            "Grok {harness:?} harness did not emit the expected assistant text: {assistant_text:?}"
+        );
+    }
+
+    Ok(())
+}
+
 /// Run a scenario through the NativeTuiHarness and capture results.
 ///
 /// This function is used for direct harness comparison testing.

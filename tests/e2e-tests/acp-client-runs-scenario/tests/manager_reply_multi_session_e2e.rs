@@ -62,7 +62,10 @@
 //! Codex / ClaudeCode run the real binaries and pass. OpenCode is the established
 //! env-explained tracked skip (`opencode-local` SIGILLs on hosts without the
 //! instruction set it was built for; `AH_TEST_OPENCODE_INCOMPATIBLE`, recorded
-//! via `ci_skip_tracker`). Goose and MockAgent are the documented exclusions.
+//! via `ci_skip_tracker`). Grok is excluded for the same reason as the AQA M2
+//! matrix: its non-interactive ACP launcher uses `--always-approve`, suppressing
+//! the `session/request_permission` path that the Manager answer flow verifies.
+//! Goose and MockAgent are the other documented exclusions.
 //!
 //! @tag manager
 //! @tag manager-decision
@@ -118,7 +121,8 @@ fn init_logging() {
 
 /// The agents this capstone drives with a real binary — the same set as the
 /// AQA M2 matrix (`agent_question_matrix_confirm.rs`). OpenCode is the
-/// env-explained tracked skip; Goose / MockAgent are documented exclusions.
+/// env-explained tracked skip; Grok / Goose / MockAgent are documented
+/// exclusions.
 fn matrix_agents() -> Vec<AgentType> {
     vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
 }
@@ -628,6 +632,10 @@ mod tests {
         assert!(agents.contains(&AgentType::OpenCode));
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
+        assert!(
+            !agents.contains(&AgentType::Grok),
+            "Grok is excluded because ACP automation uses --always-approve"
+        );
         assert!(!agents.contains(&AgentType::Goose));
         assert!(!agents.contains(&AgentType::MockAgent));
     }

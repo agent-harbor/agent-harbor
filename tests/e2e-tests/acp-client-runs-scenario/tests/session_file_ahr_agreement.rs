@@ -2177,22 +2177,26 @@ fn native_session_home_uses_isolated_ah_home_agent_dir() {
         agent_session_home(&fake_ah_home, AgentSoftware::Codex).expect("Codex is supported");
     let opencode_home =
         agent_session_home(&fake_ah_home, AgentSoftware::Opencode).expect("OpenCode is supported");
+    let grok_home =
+        agent_session_home(&fake_ah_home, AgentSoftware::Grok).expect("Grok is supported");
 
     write_test_log(
         "native_session_home_uses_isolated_ah_home_agent_dir",
         &format!(
-            "AH_HOME={}\nClaude native home={}\nCodex native home={}\nOpenCode native home={}",
+            "AH_HOME={}\nClaude native home={}\nCodex native home={}\nOpenCode native home={}\nGrok native home={}",
             fake_ah_home.display(),
             claude_home.display(),
             codex_home.display(),
-            opencode_home.display()
+            opencode_home.display(),
+            grok_home.display()
         ),
     );
 
     assert_eq!(claude_home, fake_ah_home.join("agents").join("claude"));
     assert_eq!(codex_home, fake_ah_home.join("agents").join("codex"));
     assert_eq!(opencode_home, fake_ah_home.join("agents").join("opencode"));
-    for native_home in [&claude_home, &codex_home, &opencode_home] {
+    assert_eq!(grok_home, fake_ah_home.join("agents").join("grok"));
+    for native_home in [&claude_home, &codex_home, &opencode_home, &grok_home] {
         assert!(
             !native_home.starts_with(&fake_home),
             "native session discovery must use AH_HOME agent homes, not HOME directly"
@@ -2736,15 +2740,25 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::OpenCode,
     });
+    let grok_key = agreement_api_key_for(&AgreementTestConfig {
+        name: "grok",
+        scenario: "grok_all_events.yaml",
+        software: AgentSoftware::Grok,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Grok,
+    });
 
     write_test_log(
         "multi_role_agreement_scenarios_use_main_agent_api_key",
-        &format!("claude_key={claude_key}\ncodex_key={codex_key}\nopencode_key={opencode_key}"),
+        &format!(
+            "claude_key={claude_key}\ncodex_key={codex_key}\nopencode_key={opencode_key}\ngrok_key={grok_key}"
+        ),
     );
 
     assert_eq!(claude_key, "test-key-main_agent");
     assert_eq!(codex_key, "test-key-main_agent");
     assert_eq!(opencode_key, "test-agreement-opencode");
+    assert_eq!(grok_key, "test-agreement-grok");
 }
 
 #[test]

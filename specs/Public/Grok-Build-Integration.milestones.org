@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Proceed to M20
-  :last_updated: 2026-07-02
+  :last_updated: 2026-07-03
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
   :current_milestone: M20
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
@@ -917,27 +917,35 @@
 
 ** M20: Extended E2E Matrix and Live-Test Policy
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M11 M12 M13 M14
    :END:
 
    Close remaining E2E matrix gaps and document live-provider test policy for Grok.
 
 *** Deliverables
-    - [ ] Add Grok to all remaining agent-vector tests in =tests/e2e-tests/acp-client-runs-scenario/tests/= not covered in M11–M14 (audit grep for =AgentType::= vectors and =AgentSoftware::= match arms)
-    - [ ] Add optional =live_grok.rs= smoke tests (=#ignore=, manual CI) mirroring =live_codex.rs= pattern
-    - [ ] Document Grok API style for scenario proxy (=OpenAI-compatible= vs xAI-native) in agent spec and =api_styles.rs=
-    - [ ] Verify =ah review --agent grok= works if review command is agent-enumerated
-    - [ ] Run =just test-rust-package= on all touched e2e crates with Grok matrix cells enabled
+    - [X] Add Grok to all remaining agent-vector tests in =tests/e2e-tests/acp-client-runs-scenario/tests/= not covered in M11–M14 (audit grep for =AgentType::= vectors and =AgentSoftware::= match arms; remaining permission-question matrices document Grok as non-applicable because ACP automation uses =--always-approve= and suppresses =session/request_permission=)
+    - [X] Add optional =live_grok.rs= smoke tests (=#ignore=, manual CI) mirroring =live_codex.rs= pattern
+    - [X] Document Grok API style for scenario proxy (=OpenAI-compatible= vs xAI-native) in agent spec and =api_styles.rs=
+    - [X] Verify =ah review --agent grok= works if review command is agent-enumerated
+    - [X] Run =just test-rust-package= on all touched e2e crates with Grok matrix cells enabled
 
 *** Verification
     - test_name: matrix_harness_parity
       description: Harness parity matrix includes Grok across ACP and Native TUI harness types
-      status: pending
+      status: passed — =just test-rust-package acp-client-runs-scenario -E '"test(/session_format_roundtrip_grok|matrix_harness_parity_grok_acp_and_native_tui|test_grok_openai_tool_call_format|test_timeline_construction_all_agent_types|test_agent_type_properties|test_agent_type_serialization|native_session_home_uses_isolated_ah_home_agent_dir|multi_role_agreement_scenarios_use_main_agent_api_key/)"'=; 9 passed, 0 failed, 0 ignored; selected Grok parity cell reported Passed: 2, Failed: 0, Skipped: 0 across AcpClient and NativeTui.
 
     - test_name: session_format_roundtrip_grok
       description: Session format roundtrip tests pass for Grok session files
-      status: pending
+      status: passed — =just test-rust-package acp-client-runs-scenario -E '"test(/session_format_roundtrip_grok|matrix_harness_parity_grok_acp_and_native_tui|test_grok_openai_tool_call_format|test_timeline_construction_all_agent_types|test_agent_type_properties|test_agent_type_serialization|native_session_home_uses_isolated_ah_home_agent_dir|multi_role_agreement_scenarios_use_main_agent_api_key/)"'=; =session_format_roundtrip_grok= passed with Grok JSONL structure and tool-call/tool-result correlation assertions.
+
+    - test_name: review_agent_grok_cli_selection
+      description: ah review command parsing, launcher argv, and credential preservation support Grok
+      status: passed — =just test-rust-package ah-cli -E '"test(/review_changes_cli_accepts_grok_agent|launcher_args_use_direct_grok_for_review_agents|review_shell_env_prelude_preserves_grok_credentials/)"'=; 3 passed, 0 failed, 0 ignored.
+
+    - test_name: matrix_agents_are_the_documented_set
+      description: Permission-question matrices document Grok as non-applicable while keeping Codex/Claude/OpenCode set assertions strict
+      status: passed — =just test-rust-package acp-client-runs-scenario -E '"test(/matrix_agents_are_the_documented_set/)"'=; 2 passed, 0 failed, 0 ignored.
 
 ** M16: Documentation, Architecture Tables, and Campaign Completion
    :PROPERTIES:

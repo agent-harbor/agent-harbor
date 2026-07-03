@@ -68,6 +68,11 @@ path = "tests/live_api_styles.rs"
 harness = true
 
 [[test]]
+name = "live_grok"
+path = "tests/live_grok.rs"
+harness = true
+
+[[test]]
 name = "live_multi_turn"
 path = "tests/live_multi_turn.rs"
 harness = true

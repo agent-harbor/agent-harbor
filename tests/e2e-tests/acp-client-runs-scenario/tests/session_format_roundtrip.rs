@@ -460,6 +460,70 @@ fn session_writer_handles_new_event_types() {
     tracing::info!("All five session writers handled the full event taxonomy successfully");
 }
 
+/// M20 verification: Grok session writer output parses back as a structurally
+/// valid Grok `chat_history.jsonl` file with correlated tool calls/results.
+#[test]
+fn session_format_roundtrip_grok() {
+    init_tracing();
+
+    let mut timeline = create_claude_style_timeline();
+    timeline.agent_type = AgentType::Grok;
+    timeline.session = timeline
+        .session
+        .clone()
+        .with_agent_version("grok-0.2.73")
+        .with_model("grok-composer-2.5-fast")
+        .with_provider("xai");
+
+    let writer = GrokSessionWriter::new();
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Grok writer should generate chat_history.jsonl");
+    assert!(!content.is_empty(), "Grok session file should not be empty");
+    assert_eq!(
+        content.mime_type, "application/x-jsonlines",
+        "Grok writer should emit JSONL chat history content"
+    );
+
+    let entries = GrokSessionWriter::parse_jsonl(&content.bytes).expect("Grok JSONL should parse");
+    validate_grok_session_structure(&entries).expect("Grok JSONL should be structurally valid");
+
+    assert_eq!(
+        entries.first().map(|entry| entry.entry_type.as_str()),
+        Some("system"),
+        "Grok chat history must start with the system prompt"
+    );
+    assert!(
+        entries.iter().any(|entry| entry.entry_type == "user"),
+        "Grok chat history should preserve user prompts"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.entry_type == "assistant" && entry.content.is_some()),
+        "Grok chat history should preserve assistant text"
+    );
+
+    let tool_call_ids: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| entry.tool_calls.as_ref())
+        .flatten()
+        .map(|call| call.id.as_str())
+        .collect();
+    assert!(
+        !tool_call_ids.is_empty(),
+        "Grok chat history should contain assistant tool calls"
+    );
+    for tool_call_id in tool_call_ids {
+        assert!(
+            entries.iter().any(|entry| entry.tool_call_id.as_deref() == Some(tool_call_id)),
+            "Grok tool call {tool_call_id} should have a matching tool_result"
+        );
+    }
+
+    assert!(content.verify_checksum());
+}
+
 // ============================================================================
 // Test 2: cross_client_session_conversion
 // ============================================================================

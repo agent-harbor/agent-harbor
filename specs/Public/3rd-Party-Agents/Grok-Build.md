@@ -916,6 +916,28 @@ grok -p "hello" --output-format json
 grok agent --cli-chat-proxy-base-url http://127.0.0.1:18081/v1 stdio
 ```
 
+#### Scenario proxy API style and tool names
+
+Agent Harbor treats Grok Build as an **OpenAI-compatible** scenario-proxy
+client, not as an Anthropic client and not as a Codex alias. The
+`acp-client-runs-scenario` harness maps `AgentType::Grok` to `ApiStyle::OpenAi`
+and starts `llm-api-proxy test-server --agent-type grok`, which serves the xAI
+compatible `/v1/responses`, `/v1/chat/completions`, and `/v1/models` paths under
+the configured `/v1` base URL.
+
+Grok-specific behavior still matters at the proxy boundary:
+
+- Production routing defaults to `cli-chat-proxy.grok.com`; `api.x.ai` is the
+  public xAI API override path, and `auth.x.ai` OAuth traffic is forwarded
+  rather than scenario-played.
+- Scenario events map through the Grok tool profile, not the Codex one. Current
+  Grok API tool names include `read_file`, `write`, `search_replace`, `grep`,
+  `glob`, and `run_terminal_command`.
+- The profile also accepts archived/display names such as `Read`, `Write`,
+  `Edit`, `Glob`, `Grep`, and `Shell` because native session files and older
+  captured requests can use those names. New scenario playback should assert the
+  lowercase Grok API names on outbound tool calls.
+
 #### Proxy environment variable mapping (AH adapter)
 
 | AH / test harness variable   | Grok env / flag                                                                               | Scope                                                  | Notes                                                      |
@@ -958,14 +980,14 @@ EOF
 
 #### 1. LLM API Proxy test-server (explicit base-URL override)
 
-**Start proxy** (scenario-driven mock; `agent-type codex` closest match for OpenAI-format Grok traffic):
+**Start proxy** (scenario-driven mock; use Grok's own OpenAI-compatible tool profile):
 
 ```bash
 cargo build -p llm-api-proxy
 ./target/debug/llm-api-proxy test-server \
   --port 18091 \
   --scenario-file tests/scenarios/basic/simple_text_short.yaml \
-  --agent-type codex \
+  --agent-type grok \
   --agent-version 0.2.73 \
   --request-log /tmp/grok-poc-out/proxy-headless.log \
   --log-body --log-responses

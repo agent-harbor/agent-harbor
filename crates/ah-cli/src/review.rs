@@ -93,6 +93,8 @@ const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "OPENAI_API_KEY",
     "OPENAI_API_KEY_FILE",
     "QWEN_API_KEY",
+    "GROK_CODE_XAI_API_KEY",
+    "XAI_API_KEY",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -5233,6 +5235,7 @@ fn review_preserved_credential_env_vars(agent: AgentSoftware) -> &'static [&'sta
             "COPILOT_GITHUB_TOKEN",
         ],
         AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+        AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
         _ => &[],
     }
 }
@@ -7896,6 +7899,55 @@ mod tests {
     }
 
     #[test]
+    fn review_changes_cli_accepts_grok_agent() {
+        use clap::Parser;
+
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "review",
+            "changes",
+            "--agent",
+            "grok",
+            "--security",
+        ])
+        .expect("ah review changes --agent grok should parse");
+
+        let command = cli.command.expect("command");
+        let crate::Commands::Review(ReviewArgs {
+            command: ReviewCommand::Changes(args),
+        }) = command
+        else {
+            panic!("expected review changes command");
+        };
+        assert_eq!(args.common.agent, AgentSoftware::Grok);
+        assert!(args.common.security);
+    }
+
+    #[test]
+    fn launcher_args_use_direct_grok_for_review_agents() {
+        let mut args = common_args();
+        args.agent = AgentSoftware::Grok;
+        args.model = Some("grok-composer-2.5-fast".to_string());
+        args.account = Some("grok-work".to_string());
+        let prompt_file = Path::new("/tmp/grok-review.prompt.md");
+        let repo_root = Path::new("/workspace/repo");
+
+        let command_args =
+            build_launcher_args(&args, prompt_file, repo_root, WorkingCopyMode::InPlace)
+                .expect("args");
+
+        assert_eq!(command_args[0], "grok");
+        assert!(command_args.contains(&"--non-interactive".to_string()));
+        assert!(
+            command_args
+                .windows(2)
+                .any(|w| w == ["--prompt-file", "/tmp/grok-review.prompt.md"])
+        );
+        assert!(command_args.windows(2).any(|w| w == ["--model", "grok-composer-2.5-fast"]));
+        assert!(command_args.windows(2).any(|w| w == ["--account", "grok-work"]));
+    }
+
+    #[test]
     fn launcher_args_allow_network_by_default_for_review_agents() {
         let args = common_args();
         let prompt_file = Path::new("/tmp/review.prompt.md");
@@ -8357,6 +8409,19 @@ mod tests {
 
         assert!(!prelude.contains("unset GEMINI_API_KEY\n"));
         assert!(prelude.contains("unset GOOGLE_API_KEY\n"));
+        assert!(prelude.contains("unset OPENAI_API_KEY\n"));
+    }
+
+    #[test]
+    fn review_shell_env_prelude_preserves_grok_credentials() {
+        let prelude = review_shell_env_unset_prelude_for(
+            &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "OPENAI_API_KEY"],
+            review_preserved_credential_env_vars(AgentSoftware::Grok),
+            |key| key == "XAI_API_KEY" || key == "GROK_CODE_XAI_API_KEY" || key == "OPENAI_API_KEY",
+        );
+
+        assert!(!prelude.contains("unset XAI_API_KEY\n"));
+        assert!(!prelude.contains("unset GROK_CODE_XAI_API_KEY\n"));
         assert!(prelude.contains("unset OPENAI_API_KEY\n"));
     }
 

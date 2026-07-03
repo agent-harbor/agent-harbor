@@ -710,23 +710,39 @@ fn test_streaming_translation_fidelity() {
     tracing::info!("✓ Streaming translation preserves content fidelity");
 }
 
-/// Documents Grok Build CLI OpenAI-style native tool call format (M11).
+/// Documents Grok Build CLI OpenAI-compatible scenario proxy style (M20).
 ///
-/// Grok uses OpenAI-compatible chat completions with its current Responses API
-/// native tool names (`read_file`, `write`, `run_terminal_command`, …), while
-/// the proxy keeps older PascalCase aliases valid for archived requests.
+/// Grok routes to xAI's CLI chat proxy in production, but the scenario proxy
+/// contract is OpenAI-compatible (`/v1/responses` and `/v1/chat/completions`)
+/// with Grok-native API tool names (`read_file`, `write`,
+/// `run_terminal_command`, …). The proxy keeps PascalCase/display-name aliases
+/// valid for archived requests and session-file comparison.
 #[test]
 fn test_grok_openai_tool_call_format() {
     init();
-    tracing::info!("M11: Grok uses OpenAI-style native tool_calls");
+    tracing::info!("M20: Grok uses OpenAI-compatible scenario proxy tool_calls");
 
+    use acp_client_runs_scenario::{agent_types::AgentType, config_gen::ApiStyle};
     use llm_api_proxy::scenario::tool_profiles::{AgentSoftware, ToolProfiles};
     use std::collections::HashMap;
+
+    assert_eq!(
+        AgentType::Grok.preferred_api_style(),
+        ApiStyle::OpenAi,
+        "Grok scenario proxy traffic must use OpenAI-compatible playback"
+    );
+    assert_eq!(
+        AgentType::Grok.proxy_agent_type(),
+        "grok",
+        "Grok must use its own scenario tool profile, not Codex's"
+    );
 
     let profiles = ToolProfiles::new();
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Read"));
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Shell"));
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "read_file"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "write"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "search_replace"));
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "run_terminal_command"));
 
     let args: HashMap<String, serde_yaml::Value> =
