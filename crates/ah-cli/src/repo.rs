@@ -1239,6 +1239,35 @@ build={{DETECTED_BUILD_COMMAND}}
         assert_eq!(plan.task_args.agents, vec!["codex"]);
     }
 
+    /// Verifies `ah repo init --agent grok` preserves the Grok selection for task launch.
+    #[test]
+    fn repo_init_plan_forwards_grok_agent_to_task() {
+        let repo = tempfile::TempDir::new().expect("repo tempdir");
+        let (_lib_dir, ah_lib) = test_ah_lib("repo={{REPO_PATH}}");
+
+        let args = RepoInitArgs {
+            project_description: Some("Rust command line tool".to_string()),
+            path: Some(repo.path().to_string_lossy().to_string()),
+            vcs: "git".to_string(),
+            devenv: "nix".to_string(),
+            deps: None,
+            task_runner: "just".to_string(),
+            devcontainer: "auto".to_string(),
+            direnv: "auto".to_string(),
+            branch: "repo-init".to_string(),
+            agent: Some("grok".to_string()),
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
+            dry_run: false,
+        };
+
+        let plan = args.plan(&ah_lib).expect("repo init plan");
+
+        assert_eq!(plan.task_args.agents, vec!["grok"]);
+        assert!(plan.task_args.non_interactive);
+        assert!(plan.task_args.assume_yes);
+    }
+
     /// Verifies ah-lib override semantics for `repo init`: replacing the active
     /// ah-lib changes the prompt template consumed by the command.
     #[test]

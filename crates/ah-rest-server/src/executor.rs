@@ -4621,6 +4621,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_rest_launch_agent_grok() -> anyhow::Result<()> {
+        let request_json = serde_json::json!({
+            "prompt": "launch Grok through REST",
+            "repo": {
+                "mode": "none"
+            },
+            "runtime": {
+                "type": "local"
+            },
+            "agents": [
+                {
+                    "type": "grok",
+                    "version": "latest",
+                    "settings": {
+                        "model": "grok-composer-2.5-fast"
+                    },
+                    "count": 1
+                }
+            ],
+            "output": {
+                "format": "text",
+                "flavor": "native",
+                "nonInteractive": true
+            },
+            "taskExecutor": {
+                "engine": "native"
+            }
+        });
+
+        let request: CreateTaskRequest = serde_json::from_value(request_json)?;
+        ah_rest_api_contract::validation::validate_create_task_request(&request)?;
+
+        assert_eq!(request.agents.len(), 1);
+        assert_eq!(request.agents[0].agent.software, AgentSoftware::Grok);
+        assert_eq!(request.agents[0].agent.version, "latest");
+        assert_eq!(request.agents[0].model, "grok-composer-2.5-fast");
+
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session should exist");
+
+        assert_eq!(session.session.agent.agent.software, AgentSoftware::Grok);
+        assert_eq!(session.session.agent.agent.version, "latest");
+        assert_eq!(session.session.agent.model, "grok-composer-2.5-fast");
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_starting_point_selector_uses_rest_from_snapshot_only() -> anyhow::Result<()> {
         let store = InMemorySessionStore::new();
         let mut request = make_request();

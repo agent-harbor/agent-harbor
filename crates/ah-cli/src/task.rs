@@ -3256,6 +3256,44 @@ kind = "fixture"
         }
     }
 
+    /// Tests `ah task create --agent grok` maps to the Grok domain agent.
+    #[test]
+    fn parse_task_agent_grok_selection() {
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "task",
+            "create",
+            "feature-grok",
+            "--agent",
+            "grok",
+            "--model",
+            "grok-composer-2.5-fast",
+            "--yes",
+        ])
+        .expect("Failed to parse Grok task CLI");
+
+        match cli.command {
+            Some(crate::Commands::Task {
+                subcommand: TaskCommands::Create(args),
+            }) => {
+                let selections = args.parse_agents().expect("Grok agent selection parses");
+                let choices =
+                    args.agent_choices_from_selection(&selections).expect("Grok agent choice maps");
+
+                assert_eq!(selections.len(), 1);
+                assert_eq!(selections[0].software, "grok");
+                assert_eq!(
+                    selections[0].model.as_deref(),
+                    Some("grok-composer-2.5-fast")
+                );
+                assert_eq!(choices.len(), 1);
+                assert_eq!(choices[0].agent.software, AgentSoftware::Grok);
+                assert_eq!(choices[0].model, "grok-composer-2.5-fast");
+            }
+            _ => panic!("Expected task create command"),
+        }
+    }
+
     /// Tests agent selection converts to AgentChoice and rejects cloud agents.
     #[test]
     fn test_agent_choice_conversion_and_cloud_rejection() {

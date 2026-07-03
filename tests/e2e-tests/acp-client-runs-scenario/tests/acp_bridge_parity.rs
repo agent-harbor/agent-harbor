@@ -24,6 +24,7 @@
 use acp_client_runs_scenario::acp_client_handle::{AcpClientBuilder, DaemonizeMode};
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::prerequisites::{verify_ah_acp_available, verify_test_prerequisites};
+use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use std::path::PathBuf;
 use tracing::warn;
 
@@ -64,6 +65,51 @@ fn test_builder_bridge_mode_with_grok_agent_cmd() {
         "Builder with Grok acp_agent_cmd should be bridge mode"
     );
     assert_eq!(builder.acp_agent_cmd.as_deref(), Some(command.as_str()));
+}
+
+/// Tests the Grok ACP bridge command stays aligned across matrix and production domain types.
+#[test]
+fn test_acp_bridge_grok_parity() {
+    let command = format!(
+        "{} {}",
+        AgentType::Grok.binary_name(),
+        AgentType::Grok.acp_args().join(" ")
+    );
+
+    assert_eq!(command, AgentSoftware::Grok.to_acp_command_string());
+
+    let parsed = AcpLaunchCommand::from_command_string(&command).expect("parse Grok ACP command");
+    assert_eq!(
+        parsed.binary,
+        PathBuf::from(AgentSoftware::Grok.acp_binary_name())
+    );
+    assert_eq!(
+        parsed.args,
+        AgentSoftware::Grok
+            .acp_args()
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>()
+    );
+
+    let builder = AcpClientBuilder::new()
+        .acp_agent_cmd(command.clone())
+        .working_copy_mode("git_worktree")
+        .daemonize_never();
+    let args = builder.command_args().expect("build bridge command args");
+
+    assert!(builder.is_bridge_mode());
+    assert_eq!(
+        args,
+        vec![
+            "acp".to_string(),
+            "client".to_string(),
+            "--acp-agent-cmd".to_string(),
+            command,
+            "--working-copy".to_string(),
+            "git_worktree".to_string(),
+        ]
+    );
 }
 
 /// Tests AcpClientBuilder detects bridge mode with remote_server.

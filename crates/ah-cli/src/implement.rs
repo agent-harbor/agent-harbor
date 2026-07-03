@@ -902,6 +902,25 @@ mod tests {
     }
 
     #[test]
+    fn test_build_loop_driver_args_accepts_grok_agent() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M19"),
+            "grok",
+            Some("grok-composer-2.5-fast"),
+            "http://127.0.0.1:3001",
+        );
+
+        assert!(args.windows(2).any(|pair| pair == ["--agent", "grok"]));
+        assert!(args.windows(2).any(|pair| pair == ["--model", "grok-composer-2.5-fast"]));
+        assert!(args.windows(2).any(|pair| pair == ["--milestones", "M19"]));
+    }
+
+    #[test]
     fn test_resolve_driver_path_finds_packages() {
         // This test only works in the development repo where the driver is built.
         let repo_path = PathBuf::from("packages/loop-driver");

@@ -1613,6 +1613,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vm_session_agent_choice_accepts_grok() {
+        let mut req = sample_request(Some("run Grok in the VM"));
+        req.agent = "grok".to_string();
+        req.model = Some("grok-composer-2.5-fast".to_string());
+
+        let choice = agent_choice_for_request(&req);
+
+        assert_eq!(choice.agent.software, AgentSoftware::Grok);
+        assert_eq!(choice.agent.version, "latest");
+        assert_eq!(choice.model, "grok-composer-2.5-fast");
+        assert_eq!(choice.display_name, None);
+    }
+
     #[tokio::test]
     async fn teardown_active_vm_session_launch_forgets_executor_route() {
         let deps =

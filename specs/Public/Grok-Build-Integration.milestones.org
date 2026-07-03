@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Proceed to M19
+  :next_steps: Proceed to M20
   :last_updated: 2026-07-02
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M19
+  :current_milestone: M20
   :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -858,7 +858,7 @@
 
 ** M19: REST, Task Executor, and Production Wiring
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M6 M7 M10
    :END:
 
@@ -866,22 +866,54 @@
    any remaining production code paths that enumerate agents for session lifecycle.
 
 *** Deliverables
-    - [ ] Verify =ah-rest-server= task/session/vm_session handlers accept =agent: grok= via OpenAPI =AgentSoftware= schema
-    - [ ] Add Grok to REST integration tests that launch real agents (e.g. =complete_rest_m*= suites where agent matrix applies)
-    - [ ] Wire Grok in =tests/e2e-tests/task-executor-integration/= ACP wrappers if task executor path is agent-enumerated
-    - [ ] Verify ACP bridge (=acp_bridge.rs=, =acp/transport.rs=) accepts grok ACP launch commands
-    - [ ] Verify =ah implement --agent grok= and =ah task= agent selection accept grok
-    - [ ] Verify =ah repo init/instructions link --supported-agents= includes grok symlink target if applicable
-    - [ ] Add Grok-specific anti-halting assertions in =llm-api-proxy/tests/anti_halting_assertions.rs= if behavior differs
+    - [X] Verify =ah-rest-server= task/session/vm_session handlers accept =agent: grok= via OpenAPI =AgentSoftware= schema (=test_openapi_agent_software_schema_includes_grok= already covers schema; =test_rest_launch_agent_grok= covers lower-case task launch; =native_fork_agent_type_maps_grok_to_core_grok= and =vm_session_agent_choice_accepts_grok= cover session/vm_session lifecycle mapping)
+    - [X] Add Grok to REST integration tests that launch real agents (existing Grok REST/sandbox matrix cells remain tracked by M13 =m13_grok_rest_and_sandbox_matrix_cells= and =m13_grok_acp_bridge_and_rest_harness=; M19 adds focused REST launch acceptance)
+    - [X] Wire Grok in =tests/e2e-tests/task-executor-integration/= ACP wrappers if task executor path is agent-enumerated
+    - [X] Verify ACP bridge (=acp_bridge.rs=, =acp/transport.rs=) accepts grok ACP launch commands via the shared =AcpLaunchCommand= contract and bridge-mode argv builder
+    - [X] Verify =ah implement --agent grok= and =ah task= agent selection accept grok
+    - [X] Verify =ah repo init/instructions link --supported-agents= includes grok symlink target if applicable (=ah repo instructions= remains spec-only per [[file:CLI.md][CLI.md]]; implemented =ah repo init --agent grok= forwarding is covered)
+    - [X] Add Grok-specific anti-halting assertions in =llm-api-proxy/tests/anti_halting_assertions.rs= because Grok Responses requests can carry feedback in =input[].output=
 
 *** Verification
     - test_name: test_rest_launch_agent_grok
       description: REST API accepts grok as agent software for task launch
-      status: pending
+      status: passed — =just test-rust-single test_rest_launch_agent_grok=; 1 passed, 0 failed, 0 ignored; nextest skipped 17725 filtered tests; no skipped-tests directory.
+      file: crates/ah-rest-server/src/executor.rs
 
     - test_name: test_acp_bridge_grok_parity
       description: ACP bridge launches grok agent stdio with same contract as other ACP agents
-      status: pending
+      status: passed — =just test-rust-single test_acp_bridge_grok_parity=; 1 passed, 0 failed, 0 ignored; nextest skipped 17725 filtered tests; no skipped-tests directory.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/acp_bridge_parity.rs
+
+    - test_name: test_grok_wrapper_script_uses_grok_proxy_contract
+      description: task-executor integration wrapper installs Grok proxy env, synthetic GROK_HOME, and non-interactive config
+      status: passed — =just test-rust-single test_grok_wrapper_script_uses_grok_proxy_contract=; 1 passed, 0 failed, 0 ignored; nextest skipped 17725 filtered tests; no skipped-tests directory.
+      file: tests/e2e-tests/task-executor-integration/src/wrapper.rs
+
+    - test_name: parse_task_agent_grok_selection
+      description: ah task create --agent grok maps to AgentSoftware::Grok and preserves Grok model override
+      status: passed — =just test-rust-single -E '"test(/parse_task_agent_grok_selection|test_build_loop_driver_args_accepts_grok_agent|repo_init_plan_forwards_grok_agent_to_task|vm_session_agent_choice_accepts_grok/)"'=; 4 passed, 0 failed, 0 ignored; nextest skipped 17722 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/task.rs
+
+    - test_name: test_build_loop_driver_args_accepts_grok_agent
+      description: ah implement --agent grok forwards Grok and model to the loop-driver argv
+      status: passed — =just test-rust-single -E '"test(/parse_task_agent_grok_selection|test_build_loop_driver_args_accepts_grok_agent|repo_init_plan_forwards_grok_agent_to_task|vm_session_agent_choice_accepts_grok/)"'=; 4 passed, 0 failed, 0 ignored; nextest skipped 17722 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/implement.rs
+
+    - test_name: repo_init_plan_forwards_grok_agent_to_task
+      description: implemented ah repo init --agent grok path preserves Grok in delegated task creation
+      status: passed — =just test-rust-single -E '"test(/parse_task_agent_grok_selection|test_build_loop_driver_args_accepts_grok_agent|repo_init_plan_forwards_grok_agent_to_task|vm_session_agent_choice_accepts_grok/)"'=; 4 passed, 0 failed, 0 ignored; nextest skipped 17722 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/repo.rs
+
+    - test_name: vm_session_agent_choice_accepts_grok
+      description: vm_session REST launch parser maps agent "grok" to AgentSoftware::Grok with Grok model override
+      status: passed — =just test-rust-single -E '"test(/parse_task_agent_grok_selection|test_build_loop_driver_args_accepts_grok_agent|repo_init_plan_forwards_grok_agent_to_task|vm_session_agent_choice_accepts_grok/)"'=; 4 passed, 0 failed, 0 ignored; nextest skipped 17722 filtered tests; no skipped-tests directory.
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+
+    - test_name: test_grok_responses_function_call_output_feedback
+      description: Grok Responses API =function_call_output.output= anti-halting feedback is detected and parsed
+      status: passed — =just test-rust-single test_grok_responses_function_call_output_feedback=; 1 passed, 0 failed, 0 ignored; nextest skipped 17725 filtered tests; no skipped-tests directory.
+      file: crates/llm-api-proxy/tests/anti_halting_assertions.rs
 
 ** M20: Extended E2E Matrix and Live-Test Policy
    :PROPERTIES:

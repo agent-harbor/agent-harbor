@@ -41,6 +41,7 @@ use std::os::unix::fs::PermissionsExt;
 pub const KNOWN_AGENTS: &[&str] = &[
     "claude-code-acp",
     "codex-acp",
+    "grok",
     "opencode-local",
     "mock-agent",
 ];
@@ -72,12 +73,44 @@ pub fn generate_wrapper_script(
         )
     });
 
-    // Determine API environment variables based on agent type
-    let (api_url_var, api_key_var) = match agent_name {
-        "claude-code-acp" => ("ANTHROPIC_API_URL", "ANTHROPIC_API_KEY"),
-        "codex-acp" => ("OPENAI_API_BASE", "OPENAI_API_KEY"),
-        "opencode-local" => ("OPENAI_API_BASE", "OPENAI_API_KEY"),
-        _ => ("LLM_API_URL", "LLM_API_KEY"),
+    // Determine API environment variables based on agent type.
+    let proxy_env_setup = match agent_name {
+        "grok" => r#"export GROK_CLI_CHAT_PROXY_BASE_URL="${PROXY_URL}"
+export GROK_API_BASE_URL="${PROXY_URL}"
+export GROK_MODELS_BASE_URL="${PROXY_URL}"
+export XAI_API_KEY="${AH_E2E_API_KEY:-test-key}"
+export GROK_CODE_XAI_API_KEY="${AH_E2E_API_KEY:-test-key}"
+
+GROK_HOME="${AH_E2E_GROK_HOME:-${PWD}/.ah-e2e-grok-home}"
+export GROK_HOME
+mkdir -p "${GROK_HOME}"
+if [[ ! -f "${GROK_HOME}/config.toml" ]]; then
+    cat > "${GROK_HOME}/config.toml" <<'EOF'
+[auth]
+method = "api_key"
+env_key = "XAI_API_KEY"
+
+[ui]
+show_tips = false
+project_picker_disabled = true
+
+[permissions]
+permission_mode = "always-approve"
+EOF
+fi"#
+        .to_string(),
+        "claude-code-acp" => {
+            "export ANTHROPIC_API_URL=\"${PROXY_URL}\"\nexport ANTHROPIC_API_KEY=\"${AH_E2E_API_KEY:-test-key}\""
+                .to_string()
+        }
+        "codex-acp" | "opencode-local" => {
+            "export OPENAI_API_BASE=\"${PROXY_URL}\"\nexport OPENAI_API_KEY=\"${AH_E2E_API_KEY:-test-key}\""
+                .to_string()
+        }
+        _ => {
+            "export LLM_API_URL=\"${PROXY_URL}\"\nexport LLM_API_KEY=\"${AH_E2E_API_KEY:-test-key}\""
+                .to_string()
+        }
     };
 
     format!(
@@ -98,8 +131,7 @@ ROLE="${{AH_E2E_AGENT_ROLE:-implementation}}"
 REAL_BINARY="${{AH_E2E_REAL_{upper_name}:-{real_path}}}"
 
 # Configure agent to use proxy
-export {api_url_var}="${{PROXY_URL}}"
-export {api_key_var}="${{AH_E2E_API_KEY:-test-key}}"
+{proxy_env_setup}
 
 # Pass role to proxy via custom header (for multi-role coordination)
 export AH_E2E_ROLE="${{ROLE}}"
@@ -118,8 +150,7 @@ exec "${{REAL_BINARY}}" "$@"
         proxy_url = proxy_url,
         upper_name = agent_name.to_uppercase().replace('-', "_"),
         real_path = real_path,
-        api_url_var = api_url_var,
-        api_key_var = api_key_var,
+        proxy_env_setup = proxy_env_setup,
     )
 }
 
@@ -250,6 +281,24 @@ mod tests {
         let codex_script = generate_wrapper_script("codex-acp", "http://test", None);
         assert!(codex_script.contains("OPENAI_API_BASE"));
         assert!(codex_script.contains("OPENAI_API_KEY"));
+
+        let grok_script = generate_wrapper_script("grok", "http://test", None);
+        assert!(grok_script.contains("GROK_CLI_CHAT_PROXY_BASE_URL"));
+        assert!(grok_script.contains("GROK_API_BASE_URL"));
+        assert!(grok_script.contains("GROK_MODELS_BASE_URL"));
+        assert!(grok_script.contains("XAI_API_KEY"));
+    }
+
+    /// Verifies the Grok wrapper creates a non-interactive synthetic home and proxy contract.
+    #[test]
+    fn test_grok_wrapper_script_uses_grok_proxy_contract() {
+        let script = generate_wrapper_script("grok", "http://localhost:18080", None);
+
+        assert!(script.contains("REAL_BINARY=\"${AH_E2E_REAL_GROK:-"));
+        assert!(script.contains("export GROK_HOME"));
+        assert!(script.contains("permission_mode = \"always-approve\""));
+        assert!(script.contains("project_picker_disabled = true"));
+        assert!(script.contains("exec \"${REAL_BINARY}\" \"$@\""));
     }
 
     /// Verifies wrapper installation creates executable scripts.
@@ -306,6 +355,7 @@ mod tests {
     fn test_known_agents() {
         assert!(KNOWN_AGENTS.contains(&"claude-code-acp"));
         assert!(KNOWN_AGENTS.contains(&"codex-acp"));
+        assert!(KNOWN_AGENTS.contains(&"grok"));
         assert!(KNOWN_AGENTS.contains(&"mock-agent"));
     }
 }
