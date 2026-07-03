@@ -4300,7 +4300,7 @@
 
 ** M67: Remote Project-Session Starting-Point Boundaries
     :PROPERTIES:
-    :status: planned
+    :status: completed
     :platforms: linux, macOS, windows
     :END:
 
@@ -4313,33 +4313,46 @@
     host when explicitly wired.
 
 *** Deliverables
-     - [ ] Document that generic SSH/WinRM administration is out of scope
-     - [ ] Document that project-bound remote in-place mode is not a managed dirty starting point
-     - [ ] Reject unsupported `--starting-point` and `--from-snapshot` combinations in remote in-place mode with clear errors
-     - [ ] Define whether `--starting-point dirty` maps to remote AgentFS capture or requires an existing remote snapshot
-     - [ ] Wire remote AgentFS mode to a remote-compatible starting-point provider or explicitly defer with a typed error
-     - [ ] Ensure `ah ssh`, `ah winrm`, and `ah task --remote` share the same selector validation
-     - [ ] Record selected remote mode and starting-point behavior in AHR/session metadata
-     - [ ] Update [[file:SSH-Remote-Sessions.md][SSH-Remote-Sessions.md]] and CLI docs
+     - [X] Document that generic SSH/WinRM administration is out of scope
+     - [X] Document that project-bound remote in-place mode is not a managed dirty starting point
+     - [X] Reject unsupported `--starting-point` and `--from-snapshot` combinations in remote in-place mode with clear errors
+     - [X] Define whether `--starting-point dirty` maps to remote AgentFS capture or requires an existing remote snapshot
+       - Decision: explicit remote AgentFS/sandbox selectors are deferred for now; they do not map to remote dirty capture or an existing remote snapshot until remote AgentFS provider support is wired.
+     - [X] Wire remote AgentFS mode to a remote-compatible starting-point provider or explicitly defer with a typed error
+       - Implemented as a typed deferred error with remediation to omit the selector or use local/VM/devcontainer managed starting points.
+     - [X] Ensure `ah ssh`, `ah winrm`, and `ah task --remote` share the same selector validation
+     - [X] Record selected remote mode and starting-point behavior in AHR/session metadata
+     - [X] Update [[file:SSH-Remote-Sessions.md][SSH-Remote-Sessions.md]] and CLI docs
+
+*** Implementation Notes
+     M67 is a boundary milestone, not live remote managed starting-point support.
+     Default remote in-place mode with no selector continues to mean the existing
+     remote workdir. Remote AgentFS/sandbox mode with no selector is accepted and
+     recorded as overlay/no-managed-starting-point metadata. Any explicit
+     selector in remote AgentFS/sandbox mode returns the typed deferred error
+     until a remote-compatible starting-point provider is implemented.
 
 *** Verification
      - test_name: test_remote_inplace_rejects_managed_starting_point_selector
        description: `ah task --remote` / `ah ssh` in default in-place mode reject managed starting-point selectors instead of silently ignoring them
        test_type: integration (CLI argument resolution)
        mocks: none
-       status: pending
+       status: passed
+       evidence: `just test-rust-single test_remote_inplace_rejects_managed_starting_point_selector` passed 1 test, 0 ignored
 
      - test_name: test_remote_agentfs_starting_point_selector_is_explicit
        description: Remote AgentFS mode either provisions from a supported starting point or returns a typed unsupported error with remediation
-       test_type: integration (remote session config + mock provider)
-       mocks: mock starting-point provider
-       status: pending
+       test_type: integration (remote session config validation)
+       mocks: none
+       status: passed
+       evidence: `just test-rust-single test_remote_agentfs_starting_point_selector_is_explicit` passed 1 test, 0 ignored
 
      - test_name: test_remote_session_metadata_records_starting_point_mode
        description: AHR/session metadata records in-place vs AgentFS/sandbox mode and the resolved starting-point behavior
        test_type: integration
-       mocks: mock remote executor
-       status: pending
+       mocks: none
+       status: passed
+       evidence: `just test-rust-single test_remote_session_metadata_records_starting_point_mode` passed 2 tests, 0 ignored
 
 *** Key Source Files
      - crates/ah-cli/src/remote.rs

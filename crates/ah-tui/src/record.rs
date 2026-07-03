@@ -376,6 +376,27 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     {
         payload["workspace_provider"] = serde_json::json!(workspace_provider);
     }
+    if let Some(remote_starting_point) =
+        args.remote_starting_point.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        match serde_json::from_str::<serde_json::Value>(remote_starting_point) {
+            Ok(value) if value.is_object() => {
+                payload["remote_starting_point"] = value;
+            }
+            Ok(value) => {
+                warn!(
+                    kind = ?value,
+                    "Ignoring remote starting-point recorder metadata because it is not a JSON object"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "Ignoring invalid remote starting-point recorder metadata"
+                );
+            }
+        }
+    }
     Some(SessionEvent::Orchestration(
         ah_rest_api_contract::types::SessionOrchestrationEvent {
             kind: b"session_metadata".to_vec(),
@@ -438,6 +459,7 @@ mod session_metadata_tests {
             agent_model: None,
             task_prompt: None,
             workspace_provider: None,
+            remote_starting_point: None,
             rows: None,
             headless: false,
             overlay_key: 2,
@@ -576,6 +598,77 @@ mod session_metadata_tests {
             payload["workspace_provider"].as_str(),
             Some("remote-vm"),
             "payload must carry trimmed workspace_provider: {payload}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn test_remote_session_metadata_records_starting_point_mode() {
+        let log = write_test_log(
+            "remote-session-metadata-starting-point-mode",
+            "verifies remote session metadata carries remote mode and starting-point behavior\n",
+        );
+        let mut args = minimal_record_args();
+        args.agent_software = Some("codex".to_string());
+        args.remote_starting_point = Some(
+            serde_json::json!({
+                "transport": "ssh",
+                "mode": "agentfs",
+                "server_mode": "agentfs",
+                "starting_point": {
+                    "managed": false,
+                    "selector": null,
+                    "behavior": "overlay-no-managed-starting-point"
+                }
+            })
+            .to_string(),
+        );
+
+        let event = session_metadata_event(&args).expect("metadata event must be emitted");
+        let SessionEvent::Orchestration(orchestration) = event else {
+            panic!(
+                "expected an Orchestration event; {}",
+                log_failure_hint(&log)
+            );
+        };
+        let raw = orchestration
+            .payload
+            .unwrap_or_else(|| panic!("payload must be set; {}", log_failure_hint(&log)));
+        let payload: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_else(|error| {
+            panic!(
+                "payload must be valid JSON: {error}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        let remote = &payload["remote_starting_point"];
+        assert_eq!(
+            remote["transport"].as_str(),
+            Some("ssh"),
+            "payload must record remote transport without target/auth details: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            remote["mode"].as_str(),
+            Some("agentfs"),
+            "payload must record selected remote mode: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            remote["starting_point"]["managed"].as_bool(),
+            Some(false),
+            "payload must record no managed starting point for accepted remote overlay launches: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            remote["starting_point"]["behavior"].as_str(),
+            Some("overlay-no-managed-starting-point"),
+            "payload must record explicit remote starting-point behavior: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            remote.get("host").is_none() && remote.get("auth").is_none(),
+            "remote metadata must not include host or auth material: {payload}; {}",
             log_failure_hint(&log)
         );
     }
@@ -2168,6 +2261,20 @@ pub struct RecordArgs {
         env = "AH_RECORD_NATIVE_TUI_AUTO_ANSWER"
     )]
     pub native_tui_auto_answer: bool,
+
+    /// Optional structured remote starting-point metadata for daemon-recorded
+    /// foreground sessions.
+    ///
+    /// Hidden launchers pass a JSON object via environment so AHR session
+    /// metadata can distinguish default in-place remote workdirs from overlay
+    /// remote sessions without carrying host/auth material.
+    #[arg(
+        long = "remote-starting-point",
+        value_name = "JSON",
+        hide = true,
+        env = "AH_RECORD_REMOTE_STARTING_POINT"
+    )]
+    pub remote_starting_point: Option<String>,
 }
 
 /// Extract branch points from a recorded session

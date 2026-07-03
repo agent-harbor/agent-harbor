@@ -322,6 +322,7 @@ ah ssh <user@host[:port]> \
        [--os <linux|macos|windows>] \
        [--workdir <PATH>] \
        [--agentfs | --sandbox <PROFILE>] \
+       [--starting-point <MODE|ID> | --from-snapshot <ID>] \
        --agent <AGENT> -- "<TASK>"
 
 ah winrm <user@host> …            # Windows targets (WinRM transport)
@@ -344,16 +345,18 @@ in M6.
 the remote's real filesystem under `--workdir` (default: the remote login
 directory). No overlay, no workspace population.
 
-| Flag                  | Meaning                                                                                        |
-| --------------------- | ---------------------------------------------------------------------------------------------- |
-| `<user@host[:port]>`  | Remote target (positional). Port defaults to 22.                                               |
-| `--key <PATH>`        | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                   |
-| `--password`          | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).     |
-| `--agent-auth`        | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                      |
-| `--os <OS>`           | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                               |
-| `--workdir <PATH>`    | Remote working directory the session operates in (in-place root / overlay root).               |
-| `--agentfs`           | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place. |
-| `--sandbox <PROFILE>` | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.    |
+| Flag                            | Meaning                                                                                                         |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `<user@host[:port]>`            | Remote target (positional). Port defaults to 22.                                                                |
+| `--key <PATH>`                  | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                                    |
+| `--password`                    | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).                      |
+| `--agent-auth`                  | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                                       |
+| `--os <OS>`                     | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                                                |
+| `--workdir <PATH>`              | Remote working directory the session operates in (in-place root / overlay root).                                |
+| `--agentfs`                     | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place.                  |
+| `--sandbox <PROFILE>`           | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.                     |
+| `--starting-point <MODE or ID>` | Managed starting-point selector. Rejected in in-place mode; explicitly deferred in remote AgentFS/sandbox mode. |
+| `--from-snapshot <ID>`          | Managed snapshot selector. Same remote boundary behavior as `--starting-point`.                                 |
 
 **Mode knobs (off by default).** `--agentfs` runs the remote daemon with the
 AgentFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
@@ -362,6 +365,17 @@ records the requested profile, but **applying the platform sandbox profile on th
 remote is not yet implemented** — the session runs in overlay mode without the
 profile, and a warning is emitted. Remote-side sandbox application is tracked for
 a later milestone.
+
+**Starting-point boundaries.** Remote project sessions are not generic SSH/WinRM
+administration commands, and default in-place mode is not a managed dirty
+starting point. With no selector, in-place mode means "use the existing remote
+workdir." Supplying `--starting-point auto|clean|dirty|ID` or `--from-snapshot
+ID` in in-place mode is rejected with a typed error. In remote `--agentfs` or
+`--sandbox` mode, omitting a selector is accepted and recorded as an overlay
+session with no managed starting point; explicit selectors are currently
+deferred with a typed unsupported error that tells the user to omit the selector
+or use local/VM/devcontainer managed starting points until remote AgentFS
+provider support is wired.
 
 #### ah task --remote (alias)
 
@@ -375,6 +389,7 @@ ah task --remote <user@host[:port]> \
         [--remote-key <PATH> | --remote-password | --remote-agent] \
         [--remote-os <linux|macos|windows>] \
         [--remote-workdir <PATH>] \
+        [--starting-point <MODE|ID> | --from-snapshot <ID>] \
         --agent <AGENT> --prompt "<TASK>"
 ```
 

@@ -227,6 +227,12 @@ fn recording_workspace_provider() -> Option<String> {
         .and_then(non_blank_recording_metadata)
 }
 
+fn recording_remote_starting_point() -> Option<String> {
+    std::env::var("AH_RECORD_REMOTE_STARTING_POINT")
+        .ok()
+        .and_then(non_blank_recording_metadata)
+}
+
 fn non_blank_recording_metadata(value: String) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1015,6 +1021,7 @@ macro_rules! define_agent_launcher {
                 let agent_model = self.common.model.clone();
                 let task_prompt = recording_task_prompt(prompt);
                 let workspace_provider = recording_workspace_provider();
+                let remote_starting_point = recording_remote_starting_point();
 
                 let mut env_vars = recording_env_vars_for_agent($agent);
                 env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
@@ -1092,6 +1099,7 @@ macro_rules! define_agent_launcher {
                             matches!(value.trim(), "1" | "true" | "yes" | "on")
                         })
                         .unwrap_or(false),
+                    remote_starting_point,
                 };
 
                 if recording_backend == RecordingBackend::PassthroughApi {

@@ -54,6 +54,37 @@ fn env_override<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a s
         .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value.as_str()))
 }
 
+fn recorder_metadata_args_from_env(env_vars: &[(String, String)]) -> Vec<String> {
+    const RECORDER_METADATA_ENV_TO_ARG: &[(&str, &str)] = &[
+        ("AH_RECORD_TASK_PROMPT", "--task-prompt"),
+        ("AH_RECORD_WORKSPACE_PROVIDER", "--workspace-provider"),
+        ("AH_RECORD_REMOTE_STARTING_POINT", "--remote-starting-point"),
+    ];
+
+    let mut args = Vec::new();
+    for (env_key, arg_name) in RECORDER_METADATA_ENV_TO_ARG {
+        if let Some(value) = env_vars.iter().rev().find_map(|(name, value)| {
+            let value = value.trim();
+            (name == env_key && !value.is_empty()).then(|| value.to_string())
+        }) {
+            args.push((*arg_name).to_string());
+            args.push(value);
+        }
+    }
+    args
+}
+
+fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(String, String)]) {
+    let metadata_args = recorder_metadata_args_from_env(env_vars);
+    if metadata_args.is_empty() {
+        return;
+    }
+
+    if let Some(separator) = args.iter().position(|arg| arg == "--") {
+        args.splice(separator..separator, metadata_args);
+    }
+}
+
 fn recording_path_from_agent_env(
     env_vars: &[(String, String)],
     session_id: &str,
@@ -669,6 +700,10 @@ impl AgentExecutor {
         // Environment variables (passed via --agent-flags as KEY=VALUE)
         if let Some(env_vars) = params.environment_variables() {
             if !env_vars.is_empty() {
+                if params.record() {
+                    insert_outer_recorder_metadata_args(&mut agent_args, env_vars);
+                }
+
                 // Add environment variables as agent flags
                 for (key, value) in env_vars {
                     // Use --agent-flags to pass environment variables
@@ -1681,6 +1716,104 @@ mod tests {
         assert!(
             !inner.windows(4).any(|w| w == ["agent", "start", "--agent", "grok"]),
             "recorded grok launcher must not fall back to ah agent start, got args={args:?}"
+        );
+    }
+
+    #[test]
+    fn recorded_command_passes_recorder_metadata_before_separator_from_launch_env() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let model = ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        let remote_starting_point =
+            r#"{"mode":"agentfs","starting_point":{"kind":"mode","mode":"clean"}}"#;
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: temp.path().to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("Record remote session metadata".to_string())
+            .agents(vec![model.clone()])
+            .task_id("task-remote-metadata".to_string())
+            .record(true)
+            .record_output(false)
+            .headless(true)
+            .environment_variables(vec![
+                (
+                    "AH_RECORD_REMOTE_STARTING_POINT".to_string(),
+                    remote_starting_point.to_string(),
+                ),
+                (
+                    "AH_RECORD_TASK_PROMPT".to_string(),
+                    "  Remote task label  ".to_string(),
+                ),
+                (
+                    "AH_RECORD_WORKSPACE_PROVIDER".to_string(),
+                    "  remote-ssh  ".to_string(),
+                ),
+                ("AGENT_ONLY_ENV".to_string(), "agent-value".to_string()),
+            ])
+            .build()
+            .expect("task launch params");
+
+        let args = executor
+            .get_agent_command_with_options(
+                &params,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess-remote-metadata",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: None,
+                },
+            )
+            .expect("command args");
+
+        let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
+        let outer = &args[..separator];
+        let inner = &args[separator + 1..];
+
+        assert!(
+            outer
+                .windows(2)
+                .any(|w| w[0] == "--remote-starting-point" && w[1] == remote_starting_point),
+            "remote starting-point metadata must be passed to the outer recorder before --; args={args:?}"
+        );
+        assert!(
+            outer.windows(2).any(|w| w == ["--task-prompt", "Remote task label"]),
+            "task prompt metadata should be trimmed and passed to the outer recorder; args={args:?}"
+        );
+        assert!(
+            outer.windows(2).any(|w| w == ["--workspace-provider", "remote-ssh"]),
+            "workspace provider metadata should be trimmed and passed to the outer recorder; args={args:?}"
+        );
+        assert!(
+            inner.windows(2).any(|w| w[0] == "--agent-flags"
+                && w[1] == format!("AH_RECORD_REMOTE_STARTING_POINT={remote_starting_point}")),
+            "existing inner agent env forwarding should remain intact; args={args:?}"
+        );
+        assert!(
+            inner.windows(2).any(|w| w == ["--agent-flags", "AGENT_ONLY_ENV=agent-value"]),
+            "non-recorder env vars must still be forwarded as inner agent flags; args={args:?}"
         );
     }
 

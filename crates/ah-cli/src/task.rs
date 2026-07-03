@@ -1075,6 +1075,13 @@ impl TaskCreateArgs {
             .load_config(global_config, repo.root())
             .context("Failed to load configuration layers")?;
 
+        // Validate remote starting-point selector boundaries before branch or
+        // workspace side effects. `ah ssh`, `ah winrm`, and `ah task --remote`
+        // all arrive here through TaskCreateArgs, and the helper below delegates
+        // to the shared remote resolver/validator.
+        let _remote_starting_point_metadata =
+            self.validate_remote_starting_point_boundary(&resolved_config.json)?;
+
         // Parse agent flags into structured selections (applies defaults + config)
         let agent_selections = self.resolve_agents(&resolved_config.json)?;
 
@@ -1884,6 +1891,37 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    /// Resolve the remote session, if any, and apply the shared remote
+    /// starting-point boundary. This runs early to reject unsupported selectors
+    /// before local branch/workspace side effects.
+    fn validate_remote_starting_point_boundary(
+        &self,
+        config_json: &serde_json::Value,
+    ) -> Result<Option<crate::remote::RemoteStartingPointMetadata>> {
+        use crate::remote;
+
+        let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
+        let password_from_env = std::env::var("AH_REMOTE_PASSWORD").ok();
+        let resolved = remote::resolve_remote_session(
+            self.remote.transport,
+            &self.remote,
+            &self.remote.mode,
+            &defaults,
+            password_from_env,
+        )?;
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
+
+        remote::validate_remote_starting_point_behavior(
+            &resolved,
+            &self.from_snapshot,
+            &self.starting_point,
+        )
+        .map(Some)
+        .map_err(Into::into)
+    }
+
     /// SSH Remote Sessions (M4): resolve `--remote*` flags (layered over config
     /// defaults), open the [`RemoteSession`](ah_remote_session::RemoteSession),
     /// and compute the env-var wiring that points the agent's interpose shims at
@@ -1919,6 +1957,13 @@ impl TaskCreateArgs {
             Some(r) => r,
             None => return Ok(None),
         };
+
+        let remote_starting_point_metadata = remote::validate_remote_starting_point_behavior(
+            &resolved,
+            &self.from_snapshot,
+            &self.starting_point,
+        )?;
+
         let remote::ResolvedRemoteSession {
             transport,
             target,
@@ -2053,6 +2098,11 @@ impl TaskCreateArgs {
             &command_redirect,
             Some(shim_path.as_path()),
         );
+        let mut env_vars = env_vars;
+        env_vars.push((
+            remote::AH_RECORD_REMOTE_STARTING_POINT_ENV.to_string(),
+            remote_starting_point_metadata.to_record_env_value()?,
+        ));
 
         Ok(Some((env_vars, DetachedRemoteSession::new(session))))
     }
