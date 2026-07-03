@@ -119,6 +119,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `prek run cspell --files .ah/backlog.md` first failed with 0 checked files / 0 issues, then passed after `9d87f2e`.
    - Additional verification: `git commit` pre-commit hooks passed for `df43b5c`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
    - New issues uncovered: none added to Section 5. The final local layer was the ACP dispatch test using a long harness `TMPDIR` Unix socket path; `df43b5c` fixes it in the same item-1 change. The backlog commit path also exposed the ignored-file cspell zero-file hook edge fixed by `9d87f2e`.
+1.10 completed - Service/environment singleton split:
+   - Commit SHA(s): `35832e70a`.
+   - Closed: open item 1. `35832e70a` covers `crates/ah-harness-vm/src/lib.rs`; the enrollment revocation, addressed-only email, and IRC NAMES singletons no longer reproduce in the current tree.
+   - Before/after counts: expected unresolved dropped from 5 to 1 before a fresh `just test-rust`; Section 5 open items dropped from 2 to 1. No fresh full baseline was run.
+   - Tests run:
+     - `just test-rust-package ah-cli revoked_svid_causes_graceful_shutdown` passed: 1 run, 1 passed, 2204 skipped.
+     - `just test-rust-package ah-rest-server chat_matrix_addressed_only_email` passed: 1 run, 1 passed, 1145 skipped.
+     - `just test-rust-package ah-rest-server irc_channel_flow_b_workspace_picker` passed: 1 run, 1 passed, 1145 skipped.
+     - `just test-rust-package ah-harness-vm qemu_pid_selection_matches_lifecycle_daemonized_snapshot_argv` passed: 1 run, 1 passed, 54 skipped.
+     - `just test-rust-package ah-harness-vm ubuntu_lifecycle` passed: 1 run, 1 passed, 54 skipped.
+     - `just fmt-rust-check` passed.
+   - Additional verification: `git commit` pre-commit hooks passed for `35832e70a`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
+   - New issues uncovered: none added. The VM layer was a harness timeout/cleanup issue: the saved failure left a daemonized `result-test-ubuntu-lifecycle` QEMU process alive after the fixed 10s wait path returned an error. `35832e70a` extends the daemonization budget and cleans up any matching QEMU process on timeout.
 
 # Active Passes
 
@@ -130,7 +143,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17845 nextest tests run; 17820 passed; 23 failed; 2 timed out; 78 nextest-skipped; 183 total skipped according to `.ci-skipped-tests/report.txt`.
 - Parsed JUnit summary: 17847 total; 17822 passed; 25 failed; 0 errors; 0 skipped; 13709.12s.
 - Current failed tests: 25 as of 2026-07-02T16:40:48+03:00.
-- Expected unresolved tests after completed passes: 5, before a fresh baseline rerun.
+- Expected unresolved tests after completed passes: 1, before a fresh baseline rerun.
 - Failure summary: `.ah/failed-tests-2026-07-02.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-02.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-02.txt`.
@@ -151,8 +164,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
-2. medium - Fix IDE saturation matrix selected-stream failure.
+1. medium - Fix IDE saturation matrix selected-stream failure.
 
 # Campaign Conventions
 
