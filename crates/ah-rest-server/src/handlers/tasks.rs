@@ -542,9 +542,9 @@ pub async fn create_task(
         TaskExecutorEngineConfig::AgentHarbor => {
             // Agent-harbor executor: Enrich the prompt with semantic search results
             // and agent memory, then spawn the loop driver in a background task.
-            // The loop driver creates its own sessions via the REST API, so this
-            // response initially returns no session IDs. Clients should use the
-            // task ID to discover sessions as the loop advances.
+            // Create a task-bound startup session first so REST/IDE clients get
+            // an immediate session event URL, while loop-driver sub-sessions fan
+            // out events through that parent via `--parent-session-id`.
 
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
@@ -601,6 +601,19 @@ pub async fn create_task(
             let _ = &manager_prompt; // suppress unused warning
 
             let loop_agent = loop_driver_agent_for_choices(&request.agents);
+            let mut startup_request = request.clone();
+            startup_request.working_copy_mode = Some("in_place".to_string());
+            let startup_session_ids =
+                state.session_store.create_session(&startup_request).await.map_err(|e| {
+                    tracing::error!(
+                        error = %e,
+                        task_id = %task_id,
+                        "Failed to create AgentHarbor startup session"
+                    );
+                    ServerError::Internal(format!(
+                        "Failed to create AgentHarbor startup session: {e}"
+                    ))
+                })?;
 
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
                 .working_dir(PathBuf::from(&workspace_path))
@@ -645,6 +658,10 @@ pub async fn create_task(
                 request.agents.first().and_then(|a| a.acp_stdio_launch_command.as_ref())
             {
                 executor_config = executor_config.acp_agent_cmd(acp_cmd.to_command_string());
+            }
+
+            if let Some(parent_id) = startup_session_ids.first() {
+                executor_config = executor_config.parent_session_id(parent_id.clone());
             }
 
             let executor_config = executor_config.build().map_err(|e| {
@@ -718,7 +735,7 @@ pub async fn create_task(
                 }
             });
 
-            Vec::new()
+            startup_session_ids
         }
         TaskExecutorEngineConfig::ManagerHarness => {
             // Manager-harness executor: Enrich the prompt with semantic search results
@@ -1131,7 +1148,7 @@ pub async fn list_tasks(
             .into_iter()
             .map(|task| {
                 let session_count = session_counts.get(task.id.0.as_str()).copied().unwrap_or(0);
-                task_response_from_parts(task, session_count)
+                task_response_from_parts(task, session_count, Vec::new())
             })
             .collect::<Vec<_>>()
     })
@@ -1219,15 +1236,13 @@ async fn task_response_from_record(
     task_store: &TaskStore<'_>,
     task: ah_local_db::TaskRecord,
 ) -> LongHorizonTaskResponse {
-    let session_count = task_store
-        .get_sessions(&task.id)
-        .await
-        .map(|sessions| sessions.len() as i64)
-        .unwrap_or(0);
+    let sessions = task_store.get_sessions(&task.id).await.unwrap_or_default();
+    let session_count = sessions.len() as i64;
+    let session_ids = sessions.into_iter().map(|session| session.id).collect();
     // `task_response_from_parts` reads loop-driver metadata from the workspace
     // via blocking fs I/O. Run it on a blocking thread so the async runtime
     // worker is not stalled while statting/reading workspace files.
-    tokio::task::spawn_blocking(move || task_response_from_parts(task, session_count))
+    tokio::task::spawn_blocking(move || task_response_from_parts(task, session_count, session_ids))
         .await
         .expect("task_response_from_parts must not panic")
 }
@@ -1240,13 +1255,13 @@ async fn task_response_from_record(
 fn task_response_from_parts(
     task: ah_local_db::TaskRecord,
     session_count: i64,
+    session_ids: Vec<String>,
 ) -> LongHorizonTaskResponse {
     let task_id = task.id.0.clone();
-    let (phase, executive_summary) = task
-        .workspace_path
-        .as_deref()
-        .map(read_loop_state_metadata)
-        .unwrap_or((None, None));
+    let loop_metadata =
+        task.workspace_path.as_deref().map(read_loop_state_metadata).unwrap_or_default();
+    let mut loop_state = loop_metadata.state_json;
+    merge_task_session_ids_into_loop_state(&mut loop_state, &session_ids);
     let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&task.created_at).ok().map(|created| {
         let elapsed = chrono::Utc::now().signed_duration_since(created);
         elapsed.num_milliseconds().max(0) as u64
@@ -1256,9 +1271,9 @@ fn task_response_from_parts(
     LongHorizonTaskResponse {
         id: task_id.clone(),
         prompt: task.prompt,
-        loop_type: ah_rest_api_contract::LoopType::OneOff,
-        loop_state: serde_json::Value::Null,
-        iteration: 0,
+        loop_type: loop_metadata.loop_type,
+        loop_state,
+        iteration: loop_metadata.iteration,
         status,
         workspace_path: task.workspace_path,
         session_count,
@@ -1269,9 +1284,39 @@ fn task_response_from_parts(
             sessions: format!("/api/v1/tasks/{}/sessions", task_id),
             events: format!("/api/v1/tasks/{}/events", task_id),
         },
-        phase,
-        executive_summary,
+        phase: loop_metadata.phase,
+        executive_summary: loop_metadata.executive_summary,
         elapsed_ms,
+    }
+}
+
+fn merge_task_session_ids_into_loop_state(
+    loop_state: &mut serde_json::Value,
+    session_ids: &[String],
+) {
+    if session_ids.is_empty() {
+        return;
+    }
+    let Some(object) = loop_state.as_object_mut() else {
+        return;
+    };
+    let session_ids_value = object
+        .entry("sessionIds")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if !session_ids_value.is_array() {
+        *session_ids_value = serde_json::Value::Array(Vec::new());
+    }
+    let Some(existing) = session_ids_value.as_array_mut() else {
+        return;
+    };
+    let mut seen = existing
+        .iter()
+        .filter_map(|value| value.as_str().map(ToOwned::to_owned))
+        .collect::<BTreeSet<_>>();
+    for session_id in session_ids {
+        if seen.insert(session_id.clone()) {
+            existing.push(serde_json::Value::String(session_id.clone()));
+        }
     }
 }
 
@@ -1286,12 +1331,33 @@ fn task_status_from_record(status: &str) -> ah_rest_api_contract::TaskStatus {
     }
 }
 
+#[derive(Debug)]
+struct LoopStateMetadata {
+    loop_type: ah_rest_api_contract::LoopType,
+    state_json: serde_json::Value,
+    iteration: i32,
+    phase: Option<String>,
+    executive_summary: Option<String>,
+}
+
+impl Default for LoopStateMetadata {
+    fn default() -> Self {
+        Self {
+            loop_type: ah_rest_api_contract::LoopType::OneOff,
+            state_json: serde_json::Value::Null,
+            iteration: 0,
+            phase: None,
+            executive_summary: None,
+        }
+    }
+}
+
 /// Read loop driver metadata from the task's workspace.
 ///
 /// Attempts to find and parse `.ah/loop-state/loop-state.json` in the
-/// workspace directory. Returns `(phase, executive_summary)` — both `None`
-/// if the file doesn't exist or parsing fails.
-fn read_loop_state_metadata(workspace_path: &str) -> (Option<String>, Option<String>) {
+/// workspace directory. If the loop driver wrote a dump subdirectory, the
+/// newest `loop-state.json` is used.
+fn read_loop_state_metadata(workspace_path: &str) -> LoopStateMetadata {
     // Try the standard location first
     let loop_state_path = FilePath::new(workspace_path)
         .join(".ah")
@@ -1301,31 +1367,38 @@ fn read_loop_state_metadata(workspace_path: &str) -> (Option<String>, Option<Str
     let content = match std::fs::read_to_string(&loop_state_path) {
         Ok(c) => c,
         Err(_) => {
-            // Also try finding loop-state.json in any dump subdirectory
-            // The loop driver writes to {dumpDir}/{timestamp}_{taskname}/loop-state.json
-            let dump_base = FilePath::new(workspace_path).join(".ah").join("loop-state");
-            if let Ok(entries) = std::fs::read_dir(&dump_base) {
-                for entry in entries.flatten() {
-                    if entry.path().is_dir() {
-                        let candidate = entry.path().join("loop-state.json");
-                        if let Ok(c) = std::fs::read_to_string(&candidate) {
-                            return parse_loop_state_fields(&c);
-                        }
-                    }
-                }
+            if let Some(c) = read_newest_dump_loop_state(workspace_path) {
+                return parse_loop_state_metadata(&c);
             }
-            return (None, None);
+            return LoopStateMetadata::default();
         }
     };
 
-    parse_loop_state_fields(&content)
+    parse_loop_state_metadata(&content)
 }
 
-/// Parse phase and executive_summary from loop-state.json content.
-fn parse_loop_state_fields(content: &str) -> (Option<String>, Option<String>) {
+fn read_newest_dump_loop_state(workspace_path: &str) -> Option<String> {
+    let dump_base = FilePath::new(workspace_path).join(".ah").join("loop-state");
+    let entries = std::fs::read_dir(&dump_base).ok()?;
+    let newest = entries
+        .flatten()
+        .filter_map(|entry| {
+            let candidate = entry.path().join("loop-state.json");
+            let metadata = candidate.metadata().ok()?;
+            let modified = metadata.modified().ok()?;
+            metadata.is_file().then_some((modified, candidate))
+        })
+        .max_by_key(|(modified, _)| *modified)?
+        .1;
+
+    std::fs::read_to_string(newest).ok()
+}
+
+/// Parse public task-response metadata from loop-state.json content.
+fn parse_loop_state_metadata(content: &str) -> LoopStateMetadata {
     let parsed: serde_json::Value = match serde_json::from_str(content) {
         Ok(v) => v,
-        Err(_) => return (None, None),
+        Err(_) => return LoopStateMetadata::default(),
     };
 
     let phase = parsed.get("phase").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1336,7 +1409,39 @@ fn parse_loop_state_fields(content: &str) -> (Option<String>, Option<String>) {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    (phase, executive_summary)
+    let loop_type = parsed
+        .get("strategy")
+        .or_else(|| parsed.get("loopType"))
+        .or_else(|| parsed.get("loop_type"))
+        .and_then(|v| v.as_str())
+        .and_then(parse_loop_type)
+        .unwrap_or(ah_rest_api_contract::LoopType::OneOff);
+
+    let iteration = parsed
+        .get("iteration")
+        .and_then(|v| v.as_i64())
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(0);
+
+    LoopStateMetadata {
+        loop_type,
+        state_json: parsed,
+        iteration,
+        phase,
+        executive_summary,
+    }
+}
+
+fn parse_loop_type(value: &str) -> Option<ah_rest_api_contract::LoopType> {
+    let normalized = value.trim().replace(['-', ' '], "_").to_ascii_uppercase();
+    match normalized.as_str() {
+        "ONE_OFF" | "ONEOFF" => Some(ah_rest_api_contract::LoopType::OneOff),
+        "PLANNING" => Some(ah_rest_api_contract::LoopType::Planning),
+        "RESEARCH" => Some(ah_rest_api_contract::LoopType::Research),
+        "CUSTOM" | "CUSTOM_LOOP" => Some(ah_rest_api_contract::LoopType::Custom),
+        "SPEC_WRITING" | "SPECWRITING" => Some(ah_rest_api_contract::LoopType::SpecWriting),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2289,6 +2394,168 @@ fn merge_context_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_domain_types::AgentSoftwareBuild;
+
+    fn test_agent_choice(software: AgentSoftware) -> AgentChoice {
+        AgentChoice {
+            agent: AgentSoftwareBuild {
+                software,
+                version: "latest".to_string(),
+            },
+            model: "test-model".to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }
+    }
+
+    #[test]
+    fn agent_harbor_loop_agent_uses_first_requested_agent() {
+        assert_eq!(
+            loop_driver_agent_for_choices(&[test_agent_choice(AgentSoftware::Codex)]),
+            AgentSoftware::Codex
+        );
+        assert_eq!(
+            loop_driver_agent_for_choices(&[test_agent_choice(AgentSoftware::Claude)]),
+            AgentSoftware::Claude
+        );
+        assert_eq!(loop_driver_agent_for_choices(&[]), AgentSoftware::Codex);
+    }
+
+    #[test]
+    fn agent_harbor_loop_model_uses_first_concrete_model() {
+        assert_eq!(
+            loop_driver_model_for_choices(&[test_agent_choice(AgentSoftware::Codex)]),
+            Some("test-model".to_string())
+        );
+
+        let mut default_agent = test_agent_choice(AgentSoftware::Codex);
+        default_agent.model = "default".to_string();
+        assert_eq!(loop_driver_model_for_choices(&[default_agent]), None);
+        assert_eq!(loop_driver_model_for_choices(&[]), None);
+    }
+
+    #[test]
+    fn agent_harbor_loop_title_uses_root_task_label() {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(
+            "agentHarbor.taskTitle".to_string(),
+            " Implement greeting helper ".to_string(),
+        );
+        assert_eq!(
+            loop_driver_task_title_from_labels(&labels),
+            Some("Implement greeting helper".to_string())
+        );
+
+        labels.clear();
+        labels.insert(
+            "agentHarborTaskTitle".to_string(),
+            "Legacy title".to_string(),
+        );
+        assert_eq!(
+            loop_driver_task_title_from_labels(&labels),
+            Some("Legacy title".to_string())
+        );
+
+        labels.insert("agentHarbor.taskTitle".to_string(), "   ".to_string());
+        assert_eq!(
+            loop_driver_task_title_from_labels(&labels),
+            Some("Legacy title".to_string())
+        );
+    }
+
+    #[test]
+    fn task_response_projects_loop_driver_state_from_dump_directory() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-02T22-14-58Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "CUSTOM",
+                "iteration": 7,
+                "phase": "implementation",
+                "executiveSummary": "Fixing grouped Rust failures",
+                "sessionIds": ["session-1"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        let response = task_response_from_parts(task, 1, Vec::new());
+
+        assert_eq!(response.loop_type, ah_rest_api_contract::LoopType::Custom);
+        assert_eq!(response.iteration, 7);
+        assert_eq!(response.phase.as_deref(), Some("implementation"));
+        assert_eq!(
+            response.executive_summary.as_deref(),
+            Some("Fixing grouped Rust failures")
+        );
+        assert_eq!(response.loop_state["loopId"], "loop-test");
+        assert_eq!(response.loop_state["sessionIds"][0], "session-1");
+    }
+
+    #[test]
+    fn task_response_merges_store_session_ids_when_loop_driver_state_is_stale() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-03T10-22-25Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "CUSTOM",
+                "iteration": 0,
+                "phase": "implementation",
+                "activeSessionId": "session-1",
+                "sessionIds": []
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        let response = task_response_from_parts(
+            task,
+            2,
+            vec!["session-1".to_string(), "session-2".to_string()],
+        );
+
+        assert_eq!(response.session_count, 2);
+        assert_eq!(response.loop_state["activeSessionId"], "session-1");
+        assert_eq!(
+            response.loop_state["sessionIds"],
+            serde_json::json!(["session-1", "session-2"]),
+            "GET /tasks/:id should not hide sessions just because loop-state.json lagged"
+        );
+    }
 
     #[test]
     fn test_context_files_deserializes_from_json() {

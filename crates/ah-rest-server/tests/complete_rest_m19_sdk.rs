@@ -281,6 +281,76 @@ async fn assert_sdk_status(
 }
 
 #[tokio::test]
+async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> {
+    let mut log = TestLog::new("sub-session-explicit-agent-model");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 explicit agent task").await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+
+    let created = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+        &token,
+        Some(json!({
+            "role": "implementation",
+            "prompt": "run the codex implementation pass",
+            "agent": {
+                "type": "codex",
+                "version": "latest",
+                "settings": { "model": "gpt-5.5" }
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await?;
+    let session_id = created_json["id"].as_str().expect("sub-session id").to_string();
+    log.record(format!("task={} session={session_id}", task.task_id));
+    assert_eq!(created_json["task_id"], task.task_id);
+    assert_eq!(created_json["agent"], "codex");
+    assert_eq!(created_json["role"], "implementation");
+
+    let session = http.get(server.api_url(&format!("/sessions/{session_id}"))).send().await?;
+    assert_eq!(session.status(), StatusCode::OK);
+    let session_json: Value = session.json().await?;
+    assert_eq!(session_json["agent"]["agent"]["software"], "Codex");
+    assert_eq!(session_json["agent"]["model"], "gpt-5.5");
+
+    let task_sessions = http
+        .get(server.api_url(&format!("/tasks/{}/sessions", task.task_id)))
+        .send()
+        .await?;
+    assert_eq!(task_sessions.status(), StatusCode::OK);
+    let task_sessions_json: Value = task_sessions.json().await?;
+    log.record(serde_json::to_string_pretty(&task_sessions_json)?);
+    let sessions = task_sessions_json["sessions"].as_array().expect("sessions array");
+    assert_eq!(task_sessions_json["total"], sessions.len() as i64);
+    assert_eq!(sessions.len(), 2);
+    let sub_session = sessions
+        .iter()
+        .find(|session| session["id"].as_str() == Some(session_id.as_str()))
+        .expect("explicit sub-session listed");
+    assert_eq!(sub_session["task_id"], task.task_id);
+    assert_eq!(sub_session["agent"], "codex");
+    assert_eq!(sub_session["role"], "implementation");
+
+    let root_session = sessions
+        .iter()
+        .find(|session| session["id"].as_str() != Some(session_id.as_str()))
+        .expect("root task session listed");
+    assert_eq!(root_session["task_id"], task.task_id);
+    assert_eq!(root_session["agent"], "claude");
+    assert!(root_session.get("role").is_none());
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_sdk_scope_rejects_non_sdk_endpoint() -> anyhow::Result<()> {
     let mut log = TestLog::new("scope-rejects-non-sdk");
     let temp = tempfile::tempdir()?;
@@ -614,6 +684,108 @@ const fs = require('node:fs');
         !result_path.exists(),
         "attack result file should not be created when the request is rejected"
     );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session() -> anyhow::Result<()>
+{
+    let mut log = TestLog::new("agent-harbor-startup-session");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "agent-harbor-workspace")?;
+    let result_path = temp.path().join("agent-harbor-loop-driver-result.json");
+    let script_path = temp.path().join("agent-harbor-loop-driver.cjs");
+    fs::write(
+        &script_path,
+        r#"
+const fs = require('node:fs');
+
+const result = {
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  hasSdkToken: Boolean(process.env.AH_SDK_TOKEN),
+  hasSdkBaseUrl: Boolean(process.env.AH_SDK_BASE_URL),
+};
+
+fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null, 2));
+"#,
+    )?;
+    let _script_guard = EnvGuard::set("AH_LOOP_DRIVER_SCRIPT", script_path.to_string_lossy());
+    let _result_guard = EnvGuard::set("M19_LOOP_DRIVER_RESULT", result_path.to_string_lossy());
+
+    let server = create_m19_server(temp.path(), true).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+
+    let mut request = sample_task_request(
+        &workspace,
+        "Fix all failing tests in repeated focused passes until green.",
+    );
+    request.agents = vec![AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.5".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    }];
+    request.task_executor = Some(TaskExecutorRequest::agent_harbor());
+
+    let task = client.create_task(&request).await?;
+    log.record(format!(
+        "task_id={} response_session_ids={:?}",
+        task.task_id, task.session_ids
+    ));
+
+    assert_eq!(
+        task.session_ids.len(),
+        1,
+        "agent-harbor task creation should return a task-bound startup session"
+    );
+    let startup_session_id = task.session_ids[0].clone();
+
+    let result = wait_for_json_file(&result_path, Duration::from_secs(15)).await?;
+    log.record(serde_json::to_string_pretty(&result)?);
+    assert_eq!(result["cwd"], workspace.to_string_lossy().as_ref());
+    assert_eq!(result["hasSdkToken"], true);
+    assert_eq!(result["hasSdkBaseUrl"], true);
+    let argv = result["argv"].as_array().expect("argv array");
+    let argv: Vec<&str> = argv
+        .iter()
+        .map(|value| value.as_str().expect("argv values are strings"))
+        .collect();
+    assert!(argv.contains(&"run"));
+    assert!(argv.windows(2).any(|pair| pair == ["--strategy", "auto"]));
+    assert!(argv.windows(2).any(|pair| pair == ["--agent", "codex"]));
+    assert!(argv.windows(2).any(|pair| pair == ["--model", "gpt-5.5"]));
+    assert!(argv.windows(2).any(|pair| pair == ["--task-id", task.task_id.as_str()]));
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--parent-session-id", startup_session_id.as_str()])
+    );
+    let expected_dump = workspace.join(".ah").join("loop-state");
+    let expected_dump = expected_dump.to_string_lossy();
+    assert!(argv.windows(2).any(|pair| pair == ["--dump", expected_dump.as_ref()]));
+
+    let task_sessions = Client::new()
+        .get(format!(
+            "{}/api/v1/tasks/{}/sessions",
+            server.base_url, task.task_id
+        ))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    log.record(serde_json::to_string_pretty(&task_sessions)?);
+    assert_eq!(task_sessions["total"], 1);
+    assert_eq!(task_sessions["sessions"][0]["id"], startup_session_id);
+    assert_eq!(task_sessions["sessions"][0]["task_id"], task.task_id);
+    assert_eq!(task_sessions["sessions"][0]["agent"], "codex");
 
     server.stop().await;
     Ok(())

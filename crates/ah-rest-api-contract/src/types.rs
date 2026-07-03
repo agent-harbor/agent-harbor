@@ -4500,6 +4500,12 @@ pub type LoopTaskSessionsResponse = TaskSessionsResponse;
 pub struct TaskSessionInfo {
     /// Session ID
     pub id: String,
+    /// Task ID that owns this session.
+    #[serde(rename = "task_id", skip_serializing_if = "Option::is_none", default)]
+    pub task_id: Option<String>,
+    /// Agent software used for this task session, when known.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub agent: Option<String>,
     /// Role of this session in the loop (startup, implementation, coordinator, reviewer, supervisor)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,

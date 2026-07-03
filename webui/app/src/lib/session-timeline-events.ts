@@ -14,7 +14,7 @@ import type { SessionEvent, SessionTimelineResponse } from './api';
 
 type SessionMoment = SessionTimelineResponse['moments'][number];
 
-function eventTimestampSeconds(moment: SessionMoment): number {
+function eventTimestampValue(moment: SessionMoment): number {
   if (typeof moment.eventTimestamp === 'number' && Number.isFinite(moment.eventTimestamp)) {
     return moment.eventTimestamp;
   }
@@ -22,6 +22,11 @@ function eventTimestampSeconds(moment: SessionMoment): number {
     return moment.ts;
   }
   return Math.floor(Date.now() / 1000);
+}
+
+function eventTimestampMillis(moment: SessionMoment): number {
+  const value = eventTimestampValue(moment);
+  return Math.abs(value) >= 1_000_000_000_000 ? value : value * 1000;
 }
 
 function statusFromMoment(moment: SessionMoment): string {
@@ -54,13 +59,13 @@ export function timelineMomentsToSessionEvents(
         moment.type === 'status' || moment.type === 'orchestration' || moment.type === 'log',
     )
     .map((moment): SessionEvent => {
-      const timestampSeconds = eventTimestampSeconds(moment);
+      const timestampValue = eventTimestampValue(moment);
       if (moment.type === 'status') {
         return {
           type: 'status',
           sessionId: timeline.sessionId,
           status: statusFromMoment(moment),
-          ts: new Date(timestampSeconds * 1000).toISOString(),
+          ts: new Date(eventTimestampMillis(moment)).toISOString(),
         };
       }
 
@@ -70,7 +75,7 @@ export function timelineMomentsToSessionEvents(
           kind: 'session_metadata',
           targetSessionId: timeline.sessionId,
           description: moment.description ?? moment.label,
-          timestamp: timestampSeconds,
+          timestamp: timestampValue,
         };
       }
 
@@ -79,7 +84,7 @@ export function timelineMomentsToSessionEvents(
         kind: orchestrationKindFromMoment(moment),
         targetSessionId: timeline.sessionId,
         description: moment.description ?? moment.label,
-        timestamp: timestampSeconds,
+        timestamp: timestampValue,
       } as SessionEvent;
     });
 }

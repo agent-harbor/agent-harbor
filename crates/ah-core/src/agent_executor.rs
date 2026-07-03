@@ -381,8 +381,14 @@ impl AgentExecutor {
             }
         }
 
-        // Add either --from-snapshot or prompt based on whether we have a cached snapshot
-        if let Some(snapshot_id) = &snapshot_id {
+        // Add either --from-snapshot or prompt based on whether we have a cached snapshot.
+        // In-place launches intentionally run in the current working tree; passing
+        // --from-snapshot would force the lower-level agent wrapper to materialize
+        // an isolated workspace and, for launcher commands, would also omit the
+        // initial prompt.
+        if let Some(snapshot_id) =
+            snapshot_id.as_ref().filter(|_| working_copy_mode != WorkingCopyMode::InPlace)
+        {
             agent_args.push("--from-snapshot".to_string());
             agent_args.push(snapshot_id.clone());
         } else if has_launcher || is_acp_type {
@@ -964,15 +970,16 @@ impl AgentExecutor {
 
             let mut cmd = Command::new(&command_args[0]);
             cmd.args(&command_args[1..]);
-            // `kill_on_drop(true)` reaps the *direct* child if the surrounding
-            // future is cancelled.  On Windows that is not enough: the
-            // top-level `ah agent record …` we just spawned typically execs a
-            // grandchild agent (claude, codex, opencode, mock-agent, …).
-            // `kill_on_drop` calls TerminateProcess on the direct child only,
-            // so grandchildren are orphaned and nextest flags them as a LEAK.
-            // The drop guard below adds a Windows tree-kill via
-            // `taskkill /T /F` so the whole subtree is reaped.
+            // `kill_on_drop(true)` reaps the direct child if the surrounding
+            // future is cancelled. The top-level `ah agent record ...` process
+            // can spawn a grandchild agent or shell, so the drop guard below
+            // also reaps the launched subtree.
             cmd.kill_on_drop(true);
+
+            #[cfg(unix)]
+            {
+                cmd.process_group(0);
+            }
 
             // Set additional environment variables for the spawned process
             for (key, value) in env_vars {
@@ -992,23 +999,21 @@ impl AgentExecutor {
 
             let pid = child.id();
 
-            // RAII guard that tree-kills the spawned subtree on Windows if
-            // this task is dropped (e.g. when its JoinHandle is aborted in
-            // `stop_task` / `cancel_task` / test cleanup).  Without this,
-            // grandchildren keep running after the test "completes" and
-            // nextest reports a LEAK on Windows.
-            //
-            // The guard is a no-op when no PID is known (spawn returned a
-            // Child without a PID) or when the process has already exited
-            // (in which case taskkill simply prints a benign error).  On
-            // Unix `kill_on_drop` already handles the subtree via process
-            // groups, so the guard is intentionally Windows-only.
+            // RAII guard that tree-kills the spawned subtree if this task is
+            // dropped, e.g. when `stop_task` or `cancel_task` aborts the
+            // JoinHandle. On Unix, the child is launched into its own process
+            // group so a negative PID targets the whole group.
             struct TreeKillGuard {
                 pid: Option<u32>,
+                armed: bool,
             }
 
             impl Drop for TreeKillGuard {
                 fn drop(&mut self) {
+                    if !self.armed {
+                        return;
+                    }
+
                     #[cfg(windows)]
                     if let Some(pid) = self.pid {
                         let _ = std::process::Command::new("taskkill")
@@ -1018,15 +1023,29 @@ impl AgentExecutor {
                             .stderr(std::process::Stdio::null())
                             .status();
                     }
-                    #[cfg(not(windows))]
-                    let _ = self.pid;
+
+                    #[cfg(unix)]
+                    if let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
+                        // SAFETY: killing a process group by id does not touch
+                        // memory and is the standard Unix process-control API.
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
                 }
             }
 
-            let _guard = TreeKillGuard { pid };
+            impl TreeKillGuard {
+                fn disarm(&mut self) {
+                    self.armed = false;
+                }
+            }
+
+            let mut guard = TreeKillGuard { pid, armed: true };
 
             match child.wait().await {
                 Ok(status) => {
+                    guard.disarm();
                     if status.success() {
                         info!(
                             "Agent process completed successfully for session {}",
@@ -1041,6 +1060,7 @@ impl AgentExecutor {
                     }
                 }
                 Err(e) => {
+                    guard.disarm();
                     error!(
                         "Failed to wait for agent process for session {}: {}",
                         session_id, e
@@ -1153,6 +1173,54 @@ mod tests {
             std::fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
         }
         ah_path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_snapshot_launch_passes_prompt_instead_of_from_snapshot() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "codex",
+                "gpt-5.5",
+                "dogfood prompt",
+                WorkingCopyMode::InPlace,
+                Some("disable"),
+                None,
+                Some("dirty:/repo".to_string()),
+                true,
+                false,
+                None,
+                None,
+                false,
+            )
+            .expect("command args");
+
+        let expected_ah = ah_path.to_string_lossy().to_string();
+        assert_eq!(args.first().map(String::as_str), Some(expected_ah.as_str()));
+        assert!(
+            !args.iter().any(|arg| arg == "--from-snapshot"),
+            "in-place launch must not pass --from-snapshot; args={args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "dogfood prompt"),
+            "launcher command must receive the prompt as positional input; args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["--working-copy", "in-place"]),
+            "in-place launch must pass --working-copy in-place; args={args:?}"
+        );
     }
 
     fn assert_arg_count(args: &[String], arg: &str, expected: usize) {
@@ -1552,6 +1620,101 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--passthrough"));
         assert_arg_count(&args, "--session-socket", 1);
         assert_arg_count(&args, "--task-manager-socket", 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborting_spawned_agent_handle_kills_grandchildren() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = temp.path().join("ah");
+        let child_pid_file = temp.path().join("grandchild.pid");
+        std::fs::write(
+            &ah_path,
+            b"#!/bin/sh\n\
+              (while :; do sleep 1; done) &\n\
+              echo $! > \"$AH_TEST_CHILD_PID_FILE\"\n\
+              while :; do sleep 1; done\n",
+        )
+        .expect("write fake ah");
+        let mut perms = std::fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let handle = executor
+            .spawn_agent_process_with_env(
+                "sess-grandchild-kill",
+                "codex",
+                "gpt-5.5",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                Some(temp.path()),
+                None,
+                None,
+                None,
+                vec![(
+                    "AH_TEST_CHILD_PID_FILE".to_string(),
+                    child_pid_file.to_string_lossy().to_string(),
+                )],
+                Vec::new(),
+                true,
+            )
+            .await
+            .expect("spawn fake agent process");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !child_pid_file.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake agent did not report its grandchild pid"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
+            .expect("read grandchild pid")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid");
+
+        handle.abort();
+        let _ = handle.await;
+
+        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(2)).await;
+        if !killed {
+            // SAFETY: this is test cleanup for a known child PID written by the
+            // fake launcher.
+            unsafe {
+                libc::kill(child_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            killed,
+            "aborting the agent executor handle must kill the launched process group"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_process_exits(pid: i32, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // SAFETY: signal 0 only probes process existence.
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if !alive {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// Test that `resolve_exe_path` returns the canonical path for a valid file.

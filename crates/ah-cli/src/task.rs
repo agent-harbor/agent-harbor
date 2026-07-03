@@ -22,6 +22,11 @@ use ah_domain_types::{
 use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
 use ah_repo::VcsRepo;
+use ah_rest_api_contract::{
+    CreateTaskRequest, CreateTaskResponse, OutputConfig as RestOutputConfig, OutputFlavorConfig,
+    OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, TaskExecutorRequest,
+};
+use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_mock_client::MockRestClient;
 use ah_tui_multiplexer::{
     MultiplexerChoice, SessionLauncher, build_multiplexer, create_task_manager_no_recording,
@@ -47,6 +52,15 @@ static VOICE_TRANSCRIPTION_PROVIDER_OVERRIDE: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 
 const VOICE_TASK_CONFIG_ENV: &str = "AH_VOICE_TASK_CONFIG";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum TaskWorkingCopyMode {
+    /// Let Agent Harbor choose the default isolated workspace behavior.
+    Auto,
+    /// Run the task directly in the current working copy.
+    InPlace,
+}
 
 /// Idle timeout (seconds) handed to the remote-session daemon for a
 /// `ah task --remote` run. After the locally-launched agent (which runs detached
@@ -452,6 +466,14 @@ pub struct TaskCreateArgs {
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
 
+    /// Working-copy mode for the launched task.
+    ///
+    /// `auto` preserves the normal isolated task workspace behavior. `in-place`
+    /// runs the agent directly in the current working copy, which is useful for
+    /// local dogfooding campaigns that intentionally operate on dirty state.
+    #[arg(long = "working-copy", value_enum, default_value = "auto")]
+    pub working_copy: TaskWorkingCopyMode,
+
     /// Allow internet access in sandbox
     #[arg(long = "allow-network", value_name = "BOOL", default_value = "no")]
     pub allow_network: String,
@@ -688,6 +710,7 @@ impl Default for TaskCreateArgs {
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
             sandbox: "none".to_string(),
+            working_copy: TaskWorkingCopyMode::Auto,
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
             allow_kvm: "no".to_string(),
@@ -858,6 +881,129 @@ impl TaskCreateArgs {
         crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
     }
 
+    fn task_tracking_database_url() -> Result<String> {
+        let db_path = ah_daemon::recorder::default_daemon_db_path();
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create task tracking database directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        Ok(format!("sqlite:{}", db_path.display()))
+    }
+
+    async fn open_task_tracking_db_manager() -> Result<DatabaseManager> {
+        let db_url = Self::task_tracking_database_url()?;
+        DatabaseManager::with_path(&db_url)
+            .await
+            .with_context(|| format!("Failed to open task tracking database at {db_url}"))
+    }
+
+    fn prompt_suggests_loop_driver(prompt: &str) -> bool {
+        let prompt = prompt.to_lowercase();
+        let has_green_test_goal =
+            prompt.contains("green") && (prompt.contains("test") || prompt.contains("baseline"));
+        (prompt.contains("issue-fixing") && prompt.contains("campaign"))
+            || prompt.contains("dogfooding campaign")
+            || prompt.contains("repeated focused passes")
+            || prompt.contains("fix all failing tests")
+            || prompt.contains("fix all test failures")
+            || prompt.contains("fix all failures")
+            || (prompt.contains("until") && has_green_test_goal)
+            || (prompt.contains("drive") && has_green_test_goal)
+    }
+
+    fn rest_output_config(&self) -> RestOutputConfig {
+        RestOutputConfig {
+            format: match self.output_format {
+                OutputFormat::Text => OutputFormatConfig::Text,
+                OutputFormat::BasicText => OutputFormatConfig::BasicText,
+                OutputFormat::Json => OutputFormatConfig::Json,
+                OutputFormat::StreamJson => OutputFormatConfig::StreamJson,
+            },
+            flavor: match self.agent_ui_style {
+                AgentUiStyle::Native => OutputFlavorConfig::Native,
+                AgentUiStyle::Ah => OutputFlavorConfig::Ah,
+            },
+            non_interactive: self.non_interactive,
+        }
+    }
+
+    fn rest_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> &'static str {
+        match mode {
+            ah_fs_snapshots::WorkingCopyMode::InPlace => "in_place",
+            ah_fs_snapshots::WorkingCopyMode::Worktree => "git_worktree",
+            ah_fs_snapshots::WorkingCopyMode::CowOverlay => "overlay",
+            ah_fs_snapshots::WorkingCopyMode::Isolated => "snapshot",
+        }
+    }
+
+    fn build_loop_driver_task_request(
+        &self,
+        prompt: &str,
+        prepared_workspace: &PreparedWorkspace,
+        agent_choices: &[AgentChoice],
+        labels: &[(String, String)],
+    ) -> CreateTaskRequest {
+        CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: prompt.to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+            working_copy_mode: Some(
+                Self::rest_working_copy_mode(prepared_workspace.working_copy).to_string(),
+            ),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: agent_choices.to_vec(),
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: self.rest_output_config(),
+            task_executor: Some(TaskExecutorRequest::agent_harbor()),
+            labels: labels.iter().cloned().collect(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        }
+    }
+
+    async fn launch_loop_driver_task_via_rest(
+        &self,
+        request: &CreateTaskRequest,
+    ) -> Result<CreateTaskResponse> {
+        let server_port = ah_core::server_lifecycle::ensure_server_running(None)
+            .await
+            .context("Failed to start local REST server for loop-driver task")?;
+        let base_url = format!("http://127.0.0.1:{server_port}");
+        let client = RestClient::from_url(&base_url, AuthConfig::default())
+            .with_context(|| format!("Failed to create REST client for {base_url}"))?;
+        client
+            .create_task(request)
+            .await
+            .with_context(|| format!("Failed to create loop-driver task via {base_url}"))
+    }
+
     /// Execute the task creation
     pub async fn run(
         self,
@@ -989,7 +1135,7 @@ impl TaskCreateArgs {
         let cleanup_branch_on_error = start_new_branch;
 
         let task_result: Result<()> = async {
-            if create_task_files || create_metadata_commits {
+            if self.should_require_clean_working_tree(create_task_files, create_metadata_commits) {
                 self.ensure_clean_working_tree(&repo)?;
             }
 
@@ -1040,8 +1186,11 @@ impl TaskCreateArgs {
                 .await?;
             let working_copy_mode = Self::map_working_copy_mode(prepared_workspace.working_copy);
 
-            // Initialize database manager
-            let db_manager = DatabaseManager::new().await.context("Failed to initialize database")?;
+            // Initialize the daemon-backed tracking database so task launches are
+            // immediately visible through `ah session`, REST, and the WebUI.
+            let db_manager = Self::open_task_tracking_db_manager()
+                .await
+                .context("Failed to initialize task tracking database")?;
 
             // Get or create repository record
             let repo_id = db_manager
@@ -1215,6 +1364,47 @@ impl TaskCreateArgs {
             let force_mock = std::env::var("AH_TASK_FORCE_MOCK_MANAGER")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes"))
                 .unwrap_or(false);
+            if Self::prompt_suggests_loop_driver(&processed_prompt) && !force_mock {
+                let request = self.build_loop_driver_task_request(
+                    &processed_prompt,
+                    &prepared_workspace,
+                    &agent_choices,
+                    &label_vec,
+                );
+                let response = self.launch_loop_driver_task_via_rest(&request).await?;
+
+                tracing::info!(
+                    task_id = %response.task_id,
+                    session_ids = ?response.session_ids,
+                    "Created loop-driver task through REST"
+                );
+
+                self.handle_push_with_delivery(
+                    &repo,
+                    &actual_branch_name,
+                    push_preference,
+                    delivery.as_str(),
+                    self.target_branch.as_deref(),
+                )
+                .await?;
+
+                if self.follow {
+                    if let Some(session_id) = response.session_ids.first() {
+                        println!(
+                            "Task {} started via loop driver. Follow startup session: ah session show {}",
+                            response.task_id, session_id
+                        );
+                    } else {
+                        println!(
+                            "Task {} started via loop driver. Follow it with: ah task get {}",
+                            response.task_id, response.task_id
+                        );
+                    }
+                }
+
+                return Ok(());
+            }
+
             let manager: Arc<dyn CoreTaskManager> = if force_mock {
                 Arc::new(MockRestClient::new())
             } else {
@@ -1300,7 +1490,7 @@ impl TaskCreateArgs {
 
             let session_record = SessionRecord {
                 id: effective_session_id.clone(),
-                task_id: None, // Legacy: task_launch_params are session-centric
+                task_id: Some(session_id.clone()),
                 repo_id: Some(repo_id),
                 workspace_id: None, // No remote workspaces yet
                 agent_id: Some(agent_id),
@@ -1311,7 +1501,7 @@ impl TaskCreateArgs {
                 pane_left: None,
                 pane_right: None,
                 pid_agent: None,
-                status: "created".to_string(),
+                status: "running".to_string(),
                 log_path: None,
                 workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
                 started_at: chrono::Utc::now().to_rfc3339(),
@@ -1327,6 +1517,28 @@ impl TaskCreateArgs {
                 base_snapshot_id: None,
                 head_snapshot_id: None,
             };
+
+            let tenant_ctx = ah_local_db::TenantContext::default();
+            let task_id = ah_local_db::TaskId::from_string(session_id.clone());
+            let task_store = ah_local_db::TaskStore::new(db_manager.database().pool(), &tenant_ctx);
+            task_store
+                .create(&ah_local_db::CreateTaskParams {
+                    id: Some(task_id.clone()),
+                    prompt: processed_prompt.clone(),
+                    workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+                })
+                .await
+                .context("Failed to create task record")?;
+            task_store
+                .update(
+                    &task_id,
+                    &ah_local_db::UpdateTaskParams {
+                        status: Some("running".to_string()),
+                        workspace_path: None,
+                    },
+                )
+                .await
+                .context("Failed to mark task record running")?;
 
             db_manager
                 .create_session(&session_record)
@@ -1385,7 +1597,7 @@ impl TaskCreateArgs {
 
         if let Err(err) = task_result {
             if cleanup_branch_on_error {
-                self.cleanup_branch(&repo, &actual_branch_name);
+                self.cleanup_branch(&repo, &actual_branch_name, &orig_branch);
             }
             return Err(err);
         }
@@ -1608,6 +1820,29 @@ impl TaskCreateArgs {
     }
 
     /// Ensure working tree is clean before creating commits or task files.
+    fn should_require_clean_working_tree(
+        &self,
+        create_task_files: bool,
+        create_metadata_commits: bool,
+    ) -> bool {
+        if !(create_task_files || create_metadata_commits) {
+            return false;
+        }
+
+        // Explicit dirty starting points are for "continue from this exact
+        // working copy" workflows. Task-file commits are path-limited by
+        // `AgentTasks::record_initial_task` / `append_task`, so existing user
+        // changes remain staged/unstaged instead of being swept into the task
+        // metadata commit. Metadata-only commits are not path-limited and must
+        // keep the clean-tree guard.
+        if matches!(self.starting_point, Some(StartingPointMode::Dirty)) && create_task_files {
+            return false;
+        }
+
+        true
+    }
+
+    /// Ensure working tree is clean before creating commits or task files.
     fn ensure_clean_working_tree(&self, repo: &VcsRepo) -> Result<()> {
         let status = repo.working_copy_status().context("Failed to read repository status")?;
         if !status.trim().is_empty() {
@@ -1822,6 +2057,23 @@ impl TaskCreateArgs {
         repo_root: &Path,
         fs_snapshots: crate::tui::FsSnapshotsType,
     ) -> Result<PreparedWorkspace> {
+        if self.working_copy == TaskWorkingCopyMode::InPlace {
+            let prepared_workspace = PreparedWorkspace {
+                exec_path: repo_root.to_path_buf(),
+                working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+                provider: ah_fs_snapshots::SnapshotProviderKind::Disable,
+                cleanup_token: ah_fs_snapshots::generate_unique_id(),
+            };
+            tracing::info!(
+                provider = ?prepared_workspace.provider,
+                working_copy = ?prepared_workspace.working_copy,
+                exec_path = %prepared_workspace.exec_path.display(),
+                "Prepared in-place task workspace"
+            );
+
+            return Ok(prepared_workspace);
+        }
+
         let prepared_workspace =
             prepare_workspace_with_fallback(repo_root, fs_snapshots, None, None)
                 .await
@@ -2382,9 +2634,9 @@ impl TaskCreateArgs {
     }
 
     /// Cleanup a branch that was created but task recording failed
-    fn cleanup_branch(&self, repo: &VcsRepo, branch_name: &str) {
+    fn cleanup_branch(&self, repo: &VcsRepo, branch_name: &str, restore_branch: &str) {
         // Try to switch back to original branch first
-        let _ = repo.checkout_branch(repo.default_branch());
+        let _ = repo.checkout_branch(restore_branch);
 
         // Try to delete the branch (ignore errors)
         let _ = std::process::Command::new("git")
@@ -2878,6 +3130,14 @@ mod tests {
         }
     }
 
+    async fn open_task_tracking_database_for_test() -> Database {
+        let db_url =
+            TaskCreateArgs::task_tracking_database_url().expect("resolve task tracking DB URL");
+        Database::open(&db_url, &Default::default())
+            .await
+            .expect("open isolated task tracking database")
+    }
+
     fn base_task_args() -> TaskCreateArgs {
         TaskCreateArgs {
             branch: None,
@@ -2893,6 +3153,7 @@ mod tests {
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
             sandbox: "none".to_string(),
+            working_copy: TaskWorkingCopyMode::Auto,
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
             allow_kvm: "no".to_string(),
@@ -2999,8 +3260,8 @@ mod tests {
     }
 
     // Use `serial(env)` (not the default `serial` key) because this test
-    // mutates `AH_HOME` via `reset_ah_home()` and the eventual
-    // `Database::open_default()` re-reads `AH_HOME` at call time. Tests in
+    // mutates `AH_HOME`/`AH_DAEMON_DB_PATH` via `reset_ah_home()` and the
+    // task tracking DB helper re-reads those env vars at call time. Tests in
     // `agent_launchers.rs` use `#[serial_test::serial(env)]` for the same
     // reason, and unifying the key serialises this test against every
     // env-mutating sibling in the crate. The default `serial` key shared
@@ -3060,7 +3321,7 @@ mod tests {
             )
         });
 
-        let db = Database::open_default().await.expect("open isolated AH database");
+        let db = open_task_tracking_database_for_test().await;
         let tenant = ah_local_db::TenantContext::default();
         let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant)
             .list()
@@ -3082,7 +3343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     async fn voice_prompt_file_transcription_failure_does_not_route_to_manager() {
         let ah_home_dir = reset_ah_home().expect("reset AH_HOME for voice failure test");
         let (_temp_home, repo_dir, _remote_dir) =
@@ -3133,7 +3394,7 @@ mod tests {
             "unexpected transcription error: {message}; log={}",
             log_path.display()
         );
-        let db = Database::open_default().await.expect("open isolated AH database");
+        let db = open_task_tracking_database_for_test().await;
         let tenant = ah_local_db::TenantContext::default();
         assert_eq!(
             ah_local_db::SessionStore::new(db.pool(), &tenant)
@@ -3264,6 +3525,8 @@ kind = "fixture"
             "branch",
             "--target-branch",
             "main",
+            "--working-copy",
+            "in-place",
             "--follow",
             "--yes",
             "--notifications",
@@ -3282,6 +3545,7 @@ kind = "fixture"
                 assert_eq!(args.instances, vec![2]);
                 assert_eq!(args.delivery, Some(DeliveryMethod::Branch));
                 assert_eq!(args.target_branch.as_deref(), Some("main"));
+                assert_eq!(args.working_copy, TaskWorkingCopyMode::InPlace);
                 assert!(args.follow);
                 assert!(args.assume_yes);
                 assert_eq!(args.notifications, "no");
@@ -3394,6 +3658,96 @@ kind = "fixture"
         }
     }
 
+    #[tokio::test]
+    async fn plan_workspace_in_place_uses_repo_root_without_snapshot_provider() {
+        let repo_dir = TempDir::new().expect("temp repo dir");
+        let args = TaskCreateArgs {
+            working_copy: TaskWorkingCopyMode::InPlace,
+            ..base_task_args()
+        };
+
+        let prepared = args
+            .plan_workspace(repo_dir.path(), crate::tui::FsSnapshotsType::Auto)
+            .await
+            .expect("in-place workspace planning should succeed");
+
+        assert_eq!(prepared.exec_path, repo_dir.path());
+        assert_eq!(
+            prepared.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::InPlace
+        );
+        assert_eq!(
+            prepared.provider,
+            ah_fs_snapshots::SnapshotProviderKind::Disable
+        );
+    }
+
+    #[test]
+    fn loop_driver_prompt_detection_matches_issue_fixing_campaigns() {
+        assert!(TaskCreateArgs::prompt_suggests_loop_driver(
+            "Run an issue-fixing dogfooding campaign in repeated focused passes until the test baseline is green."
+        ));
+        assert!(TaskCreateArgs::prompt_suggests_loop_driver(
+            "Fix all failing tests and keep going until green."
+        ));
+        assert!(!TaskCreateArgs::prompt_suggests_loop_driver(
+            "Fix the typo in the README."
+        ));
+    }
+
+    #[test]
+    fn loop_driver_rest_request_preserves_codex_agent_and_in_place_workspace() {
+        let workspace = TempDir::new().expect("temp workspace");
+        let prepared = PreparedWorkspace {
+            exec_path: workspace.path().to_path_buf(),
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            provider: ah_fs_snapshots::SnapshotProviderKind::Disable,
+            cleanup_token: "test-cleanup".to_string(),
+        };
+        let mut args = base_task_args();
+        args.agent_ui_style = AgentUiStyle::Ah;
+        args.output_format = OutputFormat::StreamJson;
+        args.non_interactive = true;
+        let agents = vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5.5".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }];
+        let labels = vec![("campaign".to_string(), "issue-fixing".to_string())];
+
+        let request = args.build_loop_driver_task_request(
+            "Fix all failing tests until green.",
+            &prepared,
+            &agents,
+            &labels,
+        );
+
+        assert_eq!(
+            request.task_executor.as_ref().map(|te| te.engine),
+            Some(ah_rest_api_contract::TaskExecutorEngineConfig::AgentHarbor)
+        );
+        assert_eq!(request.agents[0].agent.software, AgentSoftware::Codex);
+        assert_eq!(request.agents[0].model, "gpt-5.5");
+        assert_eq!(
+            request.workspace_path.as_deref(),
+            Some(workspace.path().to_string_lossy().as_ref())
+        );
+        assert_eq!(request.working_copy_mode.as_deref(), Some("in_place"));
+        assert_eq!(request.output.format, OutputFormatConfig::StreamJson);
+        assert_eq!(request.output.flavor, OutputFlavorConfig::Ah);
+        assert!(request.output.non_interactive);
+        assert_eq!(
+            request.labels.get("campaign").map(String::as_str),
+            Some("issue-fixing")
+        );
+    }
+
     /// Tests parse_push_to_remote_flag handles truthy values (1, true, yes, y).
     #[test]
     fn test_parse_push_to_remote_flag_truthy() {
@@ -3426,6 +3780,7 @@ kind = "fixture"
 
     /// Tests task create records workspace metadata in database.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn integration_task_records_workspace_metadata() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Isolated AH_HOME for DB inspection
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -3445,13 +3800,27 @@ kind = "fixture"
 
         assert!(status.success());
 
-        let db = ah_local_db::Database::open_default().await?;
+        let db = open_task_tracking_database_for_test().await;
         let tenant_ctx = ah_local_db::TenantContext::default();
         let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant_ctx);
 
         // Query all sessions and get the first one
         let sessions = session_store.list().await?;
         let session = sessions.first().expect("session exists");
+        assert_eq!(session.status, "running");
+        let task_id = session
+            .task_id
+            .clone()
+            .expect("session should be linked to a REST-visible task");
+        let task_store = ah_local_db::TaskStore::new(db.pool(), &tenant_ctx);
+        let task = task_store
+            .get(&ah_local_db::TaskId::from_string(task_id.clone()))
+            .await?
+            .expect("linked task exists in tracking database");
+        assert_eq!(task.id.as_ref(), task_id);
+        assert_eq!(task.status, "running");
+        assert_eq!(task.prompt, "metadata prompt");
+        assert_eq!(task_store.get_sessions(&task.id).await?.len(), 1);
 
         let agent_config = session.agent_config.as_deref().unwrap_or("");
         let runtime_config = session.runtime_config.as_deref().unwrap_or("");
@@ -4062,6 +4431,7 @@ Ensure MFA is enforced
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
             sandbox: "none".to_string(),
+            working_copy: TaskWorkingCopyMode::Auto,
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
             allow_kvm: "no".to_string(),
@@ -4220,6 +4590,7 @@ Ensure MFA is enforced
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
             sandbox: "none".to_string(),
+            working_copy: TaskWorkingCopyMode::Auto,
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
             allow_kvm: "no".to_string(),
@@ -4645,6 +5016,7 @@ exit {}
         // Set AH_HOME for database operations if provided
         if let Some(ah_home_path) = ah_home {
             cmd.env("AH_HOME", ah_home_path);
+            cmd.env("AH_DAEMON_DB_PATH", ah_home_path.join("daemon.sqlite"));
         }
 
         if let Some(prompt_text) = prompt {
@@ -5039,6 +5411,116 @@ exit {}
         let status_after = String::from_utf8(status_output_after.stdout)?;
         assert_eq!(status_before, status_after);
 
+        let current_branch = Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(&repo_dir)
+            .output()?;
+        assert_eq!(
+            String::from_utf8(current_branch.stdout)?.trim(),
+            "main",
+            "failed task creation should restore the original branch"
+        );
+
+        let leftover_branch = Command::new("git")
+            .args(["branch", "--list", "s1"])
+            .current_dir(&repo_dir)
+            .output()?;
+        assert!(
+            String::from_utf8(leftover_branch.stdout)?.trim().is_empty(),
+            "failed task creation should delete the empty task branch"
+        );
+
+        Ok(())
+    }
+
+    /// Tests explicit dirty starting-point mode accepts a dirty repo without
+    /// sweeping pre-existing staged changes into the task metadata commit.
+    #[test]
+    fn integration_test_dirty_starting_point_preserves_staged_changes() -> Result<()> {
+        let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
+        let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
+        use std::process::Command;
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir)?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "integration_test_dirty_starting_point_preserves_staged_changes-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+
+        let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
+
+        fs::write(repo_dir.path().join("foo.txt"), "foo")?;
+        Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
+
+        let status_before_output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&repo_dir)
+            .output()?;
+        let status_before = String::from_utf8(status_before_output.stdout)?;
+
+        let output = Command::new(get_ah_binary_path())
+            .args([
+                "task",
+                "create",
+                "dirty-starting-point",
+                "--prompt",
+                "task",
+                "--push-to-remote",
+                "false",
+                "--starting-point",
+                "dirty",
+                "--non-interactive",
+                "--yes",
+            ])
+            .current_dir(repo_dir.path())
+            .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "echo")
+            .env("SSH_ASKPASS", "echo")
+            .env("AH_HOME", ah_home_dir.path())
+            .output()?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        fs::write(
+            &log_path,
+            format!(
+                "status={:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status, stdout, stderr
+            ),
+        )?;
+
+        assert!(
+            output.status.success(),
+            "dirty starting point should allow dirty task creation; log={}",
+            log_path.display()
+        );
+
+        let status_after_output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&repo_dir)
+            .output()?;
+        let status_after = String::from_utf8(status_after_output.stdout)?;
+        assert_eq!(
+            status_before,
+            status_after,
+            "pre-existing staged changes must be preserved; log={}",
+            log_path.display()
+        );
+
+        assert_task_branch_created_integration(
+            repo_dir.path(),
+            remote_dir.path(),
+            "dirty-starting-point",
+            false,
+        )?;
+
         Ok(())
     }
 
@@ -5083,6 +5565,29 @@ exit {}
         assert_eq!(status_before, status_after);
 
         Ok(())
+    }
+
+    /// Verifies clean-tree guard policy for explicit dirty starting points.
+    #[test]
+    fn test_dirty_starting_point_clean_tree_guard_policy() {
+        let dirty_args = TaskCreateArgs {
+            starting_point: Some(StartingPointMode::Dirty),
+            ..base_task_args()
+        };
+        assert!(
+            !dirty_args.should_require_clean_working_tree(true, true),
+            "path-limited task-file commits should allow explicit dirty starting points"
+        );
+        assert!(
+            dirty_args.should_require_clean_working_tree(false, true),
+            "metadata-only commits must still require a clean tree"
+        );
+
+        let default_args = base_task_args();
+        assert!(
+            default_args.should_require_clean_working_tree(true, true),
+            "default task creation should preserve the existing clean-tree guard"
+        );
     }
 
     /// Tests --devshell option creates task with specified nix shell.
@@ -6899,6 +7404,7 @@ fn save_viewer_golden_snapshot(scenario_name: &str, step_name: &str, content: &s
 fn reset_ah_home() -> Result<tempfile::TempDir> {
     let temp_dir = tempfile::TempDir::new()?;
     std::env::set_var("AH_HOME", temp_dir.path());
+    std::env::set_var("AH_DAEMON_DB_PATH", temp_dir.path().join("daemon.sqlite"));
     Ok(temp_dir)
 }
 
