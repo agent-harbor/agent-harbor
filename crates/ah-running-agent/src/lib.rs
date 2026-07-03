@@ -131,9 +131,10 @@ impl CommandRedirect {
     ///   the command-trace shim `LD_PRELOAD` — see
     ///   `crates/ah-cli/src/remote.rs::remote_agent_env` (which produces the
     ///   same `AH_REMOTE_COMMAND_EXEC_SOCKET` entry for an in-place session);
-    /// * a future [`PtyRunningAgent::set_command_redirect`] that injects them at
-    ///   PTY-spawn time (the intended `RunningAgent`/PTY seam — see
-    ///   `crates/ah-agents/src/pty_running_agent.rs`).
+    /// * `PtyRunningAgent::spawn`, which injects them at PTY-spawn time (the
+    ///   `RunningAgent`/PTY seam — see `crates/ah-agents/src/pty_running_agent.rs`;
+    ///   a spawn-owning instance advertises `command_redirect: true` and bakes
+    ///   this env into the agent child).
     ///
     /// [`CommandRedirect::Local`] returns no overrides: the agent keeps its
     /// default local behavior (and, for the ACP backend, the legacy

@@ -33,6 +33,7 @@
 //!   driven by the matcher (currently NotSupported with a TODO).
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_core::observed_events::ObservedEventKind;
@@ -81,6 +82,27 @@ pub struct PtyRunningAgent {
     exit_signal: Arc<Notify>,
     /// Populated by [`PtyRunningAgent::notify_exited`].
     exit_code: Arc<TokioMutex<i32>>,
+    /// `true` when this instance OWNS the agent's PTY spawn (constructed via
+    /// [`PtyRunningAgent::spawn`]). Only then can `set_command_redirect` inject
+    /// the redirect env at spawn time, so only then does this instance advertise
+    /// `command_redirect: true`. Instances built with [`PtyRunningAgent::new`]
+    /// wrap an already-spawned agent's writer and cannot honor a redirect.
+    command_redirect_capable: bool,
+    /// The redirect this spawn was launched with (only meaningful when
+    /// `command_redirect_capable`). Retained so callers/tests can confirm which
+    /// [`CommandRedirect`] was injected at spawn.
+    active_redirect: TokioMutex<CommandRedirect>,
+    /// Handle to the owned child process, when this instance spawned it. Held so
+    /// the lifecycle (kill on `stop`, reap for exit) is owned by the adapter.
+    child: TokioMutex<Option<SpawnedChild>>,
+}
+
+/// The child + PTY reader-pump owned by a [`PtyRunningAgent::spawn`] instance.
+struct SpawnedChild {
+    /// The spawned agent process (std child; the slave is its controlling tty).
+    child: std::process::Child,
+    /// Background task pumping PTY-master output into `feed_output`.
+    reader_task: Option<JoinHandle<()>>,
 }
 
 /// Maximum bytes retained in [`PtyRunningAgent::output_buffer`].
@@ -106,7 +128,138 @@ impl PtyRunningAgent {
             exited: Arc::new(TokioMutex::new(false)),
             exit_signal: Arc::new(Notify::new()),
             exit_code: Arc::new(TokioMutex::new(0)),
+            command_redirect_capable: false,
+            active_redirect: TokioMutex::new(CommandRedirect::Local),
+            child: TokioMutex::new(None),
         }
+    }
+
+    /// Spawn `command` under a freshly-opened PTY that THIS adapter owns, with
+    /// the [`CommandRedirect`] injected into the child's environment at spawn
+    /// time.
+    ///
+    /// This is the NATIVE-TUI seam the trait was designed around: because the
+    /// adapter owns the spawn, it can wire the command-trace shim `LD_PRELOAD`
+    /// (or `DYLD_INSERT_LIBRARIES` on macOS) plus `redirect.agent_env()` (the
+    /// SINGLE shared redirect-env construction — see
+    /// [`ah_running_agent::CommandRedirect::agent_env`]) into the agent process,
+    /// so the native TUI's self-exec'd commands route to the redirect target.
+    /// This mirrors what `crates/ah-cli/src/agent/start.rs::build_agent_config`
+    /// does for the live `ah agent start --agent <native>` exec path.
+    ///
+    /// `command`/`args` name the agent binary; `extra_env` is any additional
+    /// per-agent environment (e.g. provider keys). The returned adapter reports
+    /// `capabilities().command_redirect == true` and owns the child's lifecycle.
+    ///
+    /// The child inherits the current process environment; then `extra_env`,
+    /// then the redirect env, then the shim `LD_PRELOAD` (merged, not
+    /// overwritten) are layered on top.
+    pub fn spawn(
+        session_id: impl Into<String>,
+        command: impl AsRef<std::ffi::OsStr>,
+        args: &[String],
+        extra_env: &[(String, String)],
+        redirect: CommandRedirect,
+    ) -> anyhow::Result<Self> {
+        use std::os::unix::process::CommandExt;
+
+        let session_id = session_id.into();
+
+        // Open a PTY the adapter owns end-to-end.
+        let pair = ah_recorder::create_pty_pair(80, 24)?;
+        // Dup the slave for the child's stdio; keep `pair.slave` owned here so it
+        // is closed once the child holds its own dup'd copies (after fork/exec).
+        let slave_for_child = ah_recorder::dup_fd(&pair.slave)?;
+
+        let mut cmd = std::process::Command::new(command.as_ref());
+        cmd.args(args);
+
+        // Base env: extra per-agent vars, then the redirect env, then the shim.
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        for (k, v) in redirect.agent_env() {
+            cmd.env(k, v);
+        }
+        inject_command_trace_shim(&mut cmd);
+
+        // Attach the PTY slave as the child's controlling terminal + stdio.
+        let child_slave_raw = std::os::fd::IntoRawFd::into_raw_fd(slave_for_child);
+        unsafe {
+            cmd.pre_exec(move || {
+                // Establishes a new session, makes the slave the controlling
+                // terminal, and dup2's it onto stdin/stdout/stderr.
+                ah_recorder::setup_controlling_terminal(child_slave_raw)
+            });
+        }
+
+        let child = cmd.spawn().map_err(|e| {
+            anyhow::anyhow!(
+                "failed to spawn PTY agent {command:?}: {e}",
+                command = command.as_ref()
+            )
+        })?;
+
+        // Parent no longer needs the slave; the child holds dup'd copies.
+        drop(pair.slave);
+
+        // Split the master into a reader (pumped into the output buffer) and a
+        // writer (handed to the adapter for `send_input`).
+        let master = ah_recorder::PtyMasterHandle::from_owned_fd(pair.master)?;
+        let (mut reader, writer) = master.split();
+
+        let (events_tx, _) = broadcast::channel(256);
+        let output_buffer = Arc::new(TokioMutex::new(VecDeque::with_capacity(
+            OUTPUT_BUFFER_BYTES,
+        )));
+
+        // Pump PTY output into the rolling buffer so `is_at_prompt`/tests can
+        // observe what the agent produced.
+        let buf_for_task = Arc::clone(&output_buffer);
+        let reader_task = tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut buf = buf_for_task.lock().await;
+                        for &b in &chunk[..n] {
+                            if buf.len() == OUTPUT_BUFFER_BYTES {
+                                buf.pop_front();
+                            }
+                            buf.push_back(b);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            session_id,
+            writer: Arc::new(TokioMutex::new(Box::new(writer) as PtyWriter)),
+            events_tx,
+            output_buffer,
+            watcher_task: TokioMutex::new(None),
+            exited: Arc::new(TokioMutex::new(false)),
+            exit_signal: Arc::new(Notify::new()),
+            exit_code: Arc::new(TokioMutex::new(0)),
+            command_redirect_capable: true,
+            active_redirect: TokioMutex::new(redirect),
+            child: TokioMutex::new(Some(SpawnedChild {
+                child,
+                reader_task: Some(reader_task),
+            })),
+        })
+    }
+
+    /// The [`CommandRedirect`] currently injected into the owned spawn. For
+    /// `new`-constructed instances this is always [`CommandRedirect::Local`].
+    pub async fn active_redirect(&self) -> CommandRedirect {
+        self.active_redirect.lock().await.clone()
     }
 
     /// Push bytes the agent has produced into the rolling output buffer
@@ -263,6 +416,120 @@ fn observed_event_to_session_event(
     }
 }
 
+/// Reap a (typically already-killed) child without blocking the async runtime.
+///
+/// Polls `try_wait` on a short interval so a current-thread tokio runtime is
+/// never parked on a synchronous `wait()`. Returns the child's exit code (or the
+/// signal-derived `-1` when there is none). Bounded so a pathological unreapable
+/// child cannot hang `stop`/drop forever.
+async fn reap_child(child: &mut std::process::Child) -> i32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code().unwrap_or(-1),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return -1;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(_) => return -1,
+        }
+    }
+}
+
+/// The env-var carrying the preload library on this platform.
+fn native_preload_var() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    }
+}
+
+/// Locate the command-trace shim cdylib for injection into a PTY-spawned agent.
+///
+/// Mirrors the search order used by
+/// `crates/ah-cli/src/agent/start.rs::find_command_trace_shim` but is
+/// self-contained so `ah-agents` need not depend on `ah-cli`:
+/// 1. `AH_CMDTRACE_SHIM_PATH` (explicit override — the same var the integration
+///    tests set).
+/// 2. Sibling / `lib` / `deps` directories of the current executable.
+fn find_command_trace_shim() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let mut search_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                search_dirs.push(parent.to_path_buf());
+                search_dirs.push(parent.join("lib"));
+                search_dirs.push(parent.join("deps"));
+            }
+        }
+    }
+
+    let (prefix, suffix) = if cfg!(target_os = "macos") {
+        ("libah_command_trace_shim", ".dylib")
+    } else {
+        ("libah_command_trace_shim", ".so")
+    };
+    for dir in search_dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(prefix) && name.ends_with(suffix) {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inject the command-trace shim `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` and the
+/// passthrough marker into a to-be-spawned command, merging (not overwriting)
+/// any preload value already present on the command's env or the process env.
+///
+/// This is the PTY-spawn analogue of the shim injection performed in
+/// `build_agent_config`. When no shim is found (e.g. the binary distribution
+/// lacks it) the command is left untouched and the agent simply runs without
+/// self-exec rewriting.
+fn inject_command_trace_shim(cmd: &mut std::process::Command) {
+    let Some(shim_path) = find_command_trace_shim() else {
+        debug!(
+            "command-trace shim not found; PTY-spawned agent will not rewrite self-exec commands"
+        );
+        return;
+    };
+    let preload_var = native_preload_var();
+    // Merge against whatever preload the parent already carries so an
+    // FS-interpose shim (if present) is preserved.
+    let existing = std::env::var(preload_var).unwrap_or_default();
+    let merged = prepend_path_entry(&existing, &shim_path);
+    cmd.env(preload_var, merged);
+    // Passthrough marker consumed by the shim's rewrite hook.
+    cmd.env("AH_CMDTRACE_PASSTHROUGH", "1");
+}
+
+/// Prepend `entry` to a `:`-separated path-list value (LD_PRELOAD style),
+/// avoiding a leading separator when `existing` is empty.
+fn prepend_path_entry(existing: &str, entry: &Path) -> String {
+    let entry = entry.to_string_lossy();
+    if existing.is_empty() {
+        entry.into_owned()
+    } else {
+        format!("{entry}:{existing}")
+    }
+}
+
 fn uuid_short() -> String {
     // Use a simple timestamp-derived nonce; we don't have a `uuid` dep
     // in scope and a strict identifier isn't required at this layer.
@@ -281,7 +548,14 @@ impl RunningAgent for PtyRunningAgent {
     }
 
     fn capabilities(&self) -> AgentCapabilities {
-        AgentCapabilities::PTY
+        // Only spawn-owning instances can honor a redirect (they inject it into
+        // the child at spawn time), so advertise `command_redirect` per-instance
+        // rather than blanket-`true` on the shared PTY profile. `new`-wrapped
+        // instances keep the base profile (`command_redirect: false`).
+        AgentCapabilities {
+            command_redirect: self.command_redirect_capable,
+            ..AgentCapabilities::PTY
+        }
     }
 
     async fn send_input(&self, input: AgentInput) -> RunningAgentResult<()> {
@@ -355,16 +629,32 @@ impl RunningAgent for PtyRunningAgent {
     }
 
     async fn stop(&self) -> RunningAgentResult<()> {
-        // The adapter does not own the underlying child process — the
-        // caller controls it via the PassthroughRecorder. We surface
-        // "stop intent" by sending Ctrl-D + Ctrl-C through the writer
-        // and flipping the exit flag.
-        let mut writer = self.writer.lock().await;
-        // Best-effort interrupt sequence; ignore errors so stop is idempotent.
-        let _ = writer.write_all(&[0x04]).await; // Ctrl-D / EOF
-        let _ = writer.write_all(&[0x03]).await; // Ctrl-C / SIGINT
-        let _ = writer.flush().await;
-        drop(writer);
+        // If this instance OWNS the spawn, the authoritative way to stop is to
+        // kill the child directly; the interrupt-keystroke path is only for
+        // `new`-wrapped instances whose process the caller controls.
+        //
+        // Abort the PTY reader task FIRST. The reader and the input writer are
+        // the two halves of one `tokio::fs::File` (via `tokio::io::split`), which
+        // serializes access behind a shared lock; leaving the reader's retry loop
+        // running would starve any writer use during teardown. Reaping uses a
+        // non-blocking `try_wait` poll loop (never a synchronous `wait()`), so a
+        // current-thread runtime is not parked.
+        if let Some(mut spawned) = self.child.lock().await.take() {
+            if let Some(task) = spawned.reader_task.take() {
+                task.abort();
+            }
+            let _ = spawned.child.kill();
+            let code = reap_child(&mut spawned.child).await;
+            *self.exit_code.lock().await = code;
+        } else {
+            // `new`-wrapped instance: surface "stop intent" as a best-effort
+            // interrupt sequence through the writer. Ignore errors so stop is
+            // idempotent.
+            let mut writer = self.writer.lock().await;
+            let _ = writer.write_all(&[0x04]).await; // Ctrl-D / EOF
+            let _ = writer.write_all(&[0x03]).await; // Ctrl-C / SIGINT
+            let _ = writer.flush().await;
+        }
 
         // Abort any attached watcher task.
         if let Some(handle) = self.watcher_task.lock().await.take() {
@@ -377,37 +667,74 @@ impl RunningAgent for PtyRunningAgent {
     }
 
     async fn wait_for_exit(&self) -> RunningAgentResult<i32> {
+        // For an adapter-owned spawn, poll the child so its natural exit is
+        // reaped and its code captured (without blocking the async runtime).
         loop {
+            {
+                let mut guard = self.child.lock().await;
+                if let Some(spawned) = guard.as_mut() {
+                    match spawned.child.try_wait() {
+                        Ok(Some(status)) => {
+                            let code = status.code().unwrap_or(-1);
+                            if let Some(mut spawned) = guard.take() {
+                                if let Some(task) = spawned.reader_task.take() {
+                                    task.abort();
+                                }
+                            }
+                            *self.exit_code.lock().await = code;
+                            *self.exited.lock().await = true;
+                            self.exit_signal.notify_waiters();
+                            return Ok(code);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {}
+                    }
+                }
+            }
             if *self.exited.lock().await {
                 return Ok(*self.exit_code.lock().await);
             }
-            self.exit_signal.notified().await;
+            // Owned child still running: poll on a short interval. Non-owned
+            // instances wake only on an explicit `notify_exited`/`stop`.
+            if self.command_redirect_capable {
+                tokio::select! {
+                    _ = self.exit_signal.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            } else {
+                self.exit_signal.notified().await;
+            }
         }
     }
 
-    async fn set_command_redirect(&self, _redirect: CommandRedirect) -> RunningAgentResult<()> {
-        // `PtyRunningAgent` wraps only a byte writer into an already-spawned
-        // agent's PTY — it does NOT own the process spawn, so there is nothing
-        // here to redirect the agent's commands/file ops through yet. Honestly
-        // returning `NotSupported` (rather than silently storing an ignored
-        // value) keeps `command_redirect: false` in `AgentCapabilities::PTY`
-        // truthful.
+    async fn set_command_redirect(&self, redirect: CommandRedirect) -> RunningAgentResult<()> {
+        // Honoring a redirect requires injecting `redirect.agent_env()` + the
+        // command-trace shim into the agent process AT SPAWN TIME. That is only
+        // possible for instances that OWN the spawn (constructed via
+        // [`PtyRunningAgent::spawn`]), which injected the redirect already. For
+        // those we record the (matching) redirect so callers/tests can confirm
+        // what is active; the child env is immutable post-fork, so this cannot
+        // re-route an already-running child to a DIFFERENT target.
         //
-        // FUTURE SEAM (tracked in specs/Public/RunningAgent.md): this is the
-        // intended place to honor a redirect for the NATIVE-TUI path. When
-        // `PtyRunningAgent` owns the PTY spawn, it will inject the command-trace
-        // shim `LD_PRELOAD` plus `_redirect.agent_env()` (the SINGLE shared
-        // redirect-env construction — see
-        // `ah_running_agent::CommandRedirect::agent_env`) into the child's
-        // environment at spawn time, so the native TUI's self-exec'd commands
-        // route to the redirect target. Today the live native `ah ssh --agent
-        // <native>` path performs that same injection in
-        // `crates/ah-cli/src/agent/start.rs` (`build_agent_config` merges the
-        // shim; `remote_agent_env` supplies `AH_REMOTE_COMMAND_EXEC_SOCKET`),
-        // and its behavior is proven by the always-on integration cell
-        // `remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`.
+        // For `new`-wrapped instances (which only hold a byte writer into an
+        // already-spawned agent's PTY) there is no spawn to inject into, so this
+        // honestly returns `NotSupported` — matching `command_redirect: false`
+        // in that instance's capabilities.
+        if !self.command_redirect_capable {
+            return Err(RunningAgentError::not_supported(
+                "PtyRunningAgent: command redirect requires an adapter-owned PTY spawn \
+                 (construct via PtyRunningAgent::spawn)",
+            ));
+        }
+        let guard = self.active_redirect.lock().await;
+        if *guard == redirect {
+            return Ok(());
+        }
+        // The spawn already baked its redirect env into the child; a native TUI
+        // cannot be re-pointed mid-flight without re-spawning.
         Err(RunningAgentError::not_supported(
-            "PtyRunningAgent: command redirect requires PTY-spawn injection (TODO)",
+            "PtyRunningAgent: redirect is injected at spawn time and cannot change for a \
+             running child (re-spawn to change targets)",
         ))
     }
 
@@ -421,6 +748,18 @@ impl Drop for PtyRunningAgent {
         if let Ok(mut guard) = self.watcher_task.try_lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
+            }
+        }
+        // If this instance owns a spawn, don't leak the child/PTY-reader when
+        // dropped without an explicit `stop`/`wait_for_exit`.
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(mut spawned) = guard.take() {
+                if let Some(task) = spawned.reader_task.take() {
+                    task.abort();
+                }
+                let _ = spawned.child.kill();
+                // Reap to avoid a zombie; ignore the result.
+                let _ = spawned.child.wait();
             }
         }
     }
@@ -499,6 +838,131 @@ mod tests {
         agent.feed_output(b" world").await;
         let snapshot = agent.current_buffer().await;
         assert_eq!(snapshot.as_slice(), b"hello world");
+    }
+
+    #[tokio::test]
+    async fn new_instance_rejects_redirect_and_reports_incapable() {
+        // A `new`-wrapped adapter does not own a spawn, so it cannot inject a
+        // redirect env — it must advertise `command_redirect: false` and reject
+        // `set_command_redirect`.
+        let (agent, _reader) = make_agent("pty-noredirect");
+        assert!(!agent.capabilities().command_redirect);
+        let err = agent
+            .set_command_redirect(CommandRedirect::Remote {
+                command_exec_socket: std::path::PathBuf::from("/tmp/does-not-matter.sock"),
+                exec_nonce: None,
+            })
+            .await
+            .expect_err("new-wrapped instance must reject redirect");
+        assert!(matches!(err, RunningAgentError::NotSupported(_)));
+        assert_eq!(agent.active_redirect().await, CommandRedirect::Local);
+    }
+
+    /// The core NATIVE-path proof: a spawn-owning `PtyRunningAgent` injects the
+    /// command-trace shim `LD_PRELOAD` + `AH_REMOTE_COMMAND_EXEC_SOCKET` (from
+    /// `CommandRedirect::agent_env()`) into the agent process at spawn time.
+    ///
+    /// We spawn a `/bin/sh` "agent" that self-reports the two env vars it was
+    /// launched with into a temp file, then assert both are present — i.e. the
+    /// redirect was genuinely injected at the spawn seam.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_injects_shim_and_redirect_env() {
+        use ah_running_agent::RunningAgent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A fake shim file: the explicit `AH_CMDTRACE_SHIM_PATH` override only
+        // checks `is_file()`, so any path resolves deterministically in CI.
+        let shim = dir.path().join("libah_command_trace_shim.so");
+        std::fs::write(&shim, b"\x7fELF fake shim").expect("write shim");
+        // The (already-forwarded) command-exec socket the redirect targets.
+        let sock = dir.path().join("cmd-exec.sock");
+        let out = dir.path().join("agent-env.out");
+
+        // The "agent": echo the two env vars the shim/redirect must have set,
+        // then exit. This mirrors a native TUI's self-exec launch inheriting
+        // the injected env.
+        let script = format!(
+            "printf 'PRELOAD=%s\\nSOCK=%s\\nPASS=%s\\n' \
+             \"$LD_PRELOAD$DYLD_INSERT_LIBRARIES\" \
+             \"$AH_REMOTE_COMMAND_EXEC_SOCKET\" \
+             \"$AH_CMDTRACE_PASSTHROUGH\" > {}",
+            out.display()
+        );
+
+        // Scope the env override so it does not leak to other tests.
+        // SAFETY: single-threaded test setup section.
+        unsafe {
+            std::env::set_var("AH_CMDTRACE_SHIM_PATH", &shim);
+        }
+
+        let redirect = CommandRedirect::Remote {
+            command_exec_socket: sock.clone(),
+            exec_nonce: None,
+        };
+        let agent = PtyRunningAgent::spawn(
+            "pty-spawn",
+            "/bin/sh",
+            &["-c".to_string(), script],
+            &[],
+            redirect.clone(),
+        )
+        .expect("spawn PTY agent");
+
+        // The spawn-owning instance advertises the capability and records the
+        // redirect it was launched with.
+        assert!(agent.capabilities().command_redirect);
+        assert_eq!(agent.active_redirect().await, redirect);
+
+        // Let the "agent" run to completion and reap it.
+        let code = tokio::time::timeout(Duration::from_secs(10), agent.wait_for_exit())
+            .await
+            .expect("agent exited in time")
+            .expect("exit code");
+        assert_eq!(code, 0, "sh agent should exit cleanly");
+
+        unsafe {
+            std::env::remove_var("AH_CMDTRACE_SHIM_PATH");
+        }
+
+        let contents = std::fs::read_to_string(&out).expect("agent wrote env file");
+        // The command-trace shim was merged into the preload var.
+        assert!(
+            contents.contains(&*shim.to_string_lossy()),
+            "child preload must carry the command-trace shim; got:\n{contents}"
+        );
+        // The redirect's command-exec socket reached the child.
+        assert!(
+            contents.contains(&*sock.to_string_lossy()),
+            "child must carry AH_REMOTE_COMMAND_EXEC_SOCKET from the redirect; got:\n{contents}"
+        );
+        // The passthrough marker the shim's rewrite hook consults is set.
+        assert!(
+            contents.contains("PASS=1"),
+            "child must carry AH_CMDTRACE_PASSTHROUGH=1; got:\n{contents}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_stop_kills_owned_child() {
+        use ah_running_agent::RunningAgent;
+
+        // A long-running "agent" the adapter must be able to kill via `stop`.
+        let agent = PtyRunningAgent::spawn(
+            "pty-stop",
+            "/bin/sh",
+            &["-c".to_string(), "sleep 30".to_string()],
+            &[],
+            CommandRedirect::Local,
+        )
+        .expect("spawn");
+        assert!(agent.is_running().await);
+        // A spawn-owning instance advertises the redirect capability regardless
+        // of the (possibly Local) target it was launched with.
+        assert!(agent.capabilities().command_redirect);
+        agent.stop().await.expect("stop");
+        assert!(!agent.is_running().await);
     }
 
     #[tokio::test]
