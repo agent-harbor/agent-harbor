@@ -110,6 +110,7 @@ export { type ChatErrorCode, ChatError } from './errors.js';
 // Re-export selector types and utilities from selector.ts
 export {
   type Selector,
+  type SelectorObservation,
   type WaitOptions,
   SelectorBuilder,
   selector,
@@ -118,6 +119,20 @@ export {
   role,
   fromSelector,
 } from './selector.js';
+
+// Re-export runtime-awareness utilities
+export {
+  type BrowserVersion,
+  type BrowserMajorRange,
+  type AutomationBrowserRuntime,
+  type ProcessVersionsSnapshot,
+  SUPPORTED_CHROMIUM_MAJOR_RANGE,
+  formatBrowserMajorRange,
+  parseBrowserVersion,
+  detectAutomationBrowserRuntime,
+  isSupportedAutomationBrowserRuntime,
+  buildUnsupportedBrowserVersionMessage,
+} from './runtime.js';
 
 // Re-export base adapter and related types from base-adapter.ts
 export {

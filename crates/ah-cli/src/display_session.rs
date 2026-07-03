@@ -75,6 +75,8 @@ use std::process::Command;
 #[cfg(target_os = "linux")]
 use anyhow::Context;
 #[cfg(target_os = "linux")]
+use std::io::IsTerminal;
+#[cfg(target_os = "linux")]
 use std::process::{Child, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,6 +86,56 @@ use tracing::debug;
 /// Counter for generating unique compositor socket names.
 #[cfg(target_os = "linux")]
 static COMPOSITOR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxLoginSurface {
+    LocalDesktop,
+    RemoteView,
+}
+
+/// Runtime inputs for deciding whether the login browser can be surfaced as a
+/// real top-level window on the user's Linux desktop.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinuxLocalDesktopDetector {
+    pub(crate) ah_server_local: bool,
+    pub(crate) display_present: bool,
+    pub(crate) headless: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxLocalDesktopDetector {
+    pub(crate) fn detect() -> Self {
+        Self {
+            ah_server_local: ![
+                "AH_REMOTE_SERVER",
+                "AH_REST_BASE_URL",
+                "AH_REMOTE_COMMAND_EXEC_SOCKET",
+            ]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
+            display_present: std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("DISPLAY").is_some(),
+            // No controlling terminal means there is no local interactive shell
+            // to coordinate with a top-level browser window, so keep using the
+            // remote-view handoff even if a display is technically present.
+            headless: !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()),
+        }
+    }
+
+    pub(crate) fn usable_local_desktop(self) -> bool {
+        self.ah_server_local && self.display_present && !self.headless
+    }
+
+    pub(crate) fn login_surface(self) -> LinuxLoginSurface {
+        if self.usable_local_desktop() {
+            LinuxLoginSurface::LocalDesktop
+        } else {
+            LinuxLoginSurface::RemoteView
+        }
+    }
+}
 
 /// A managed display session that provides a Wayland display for GUI apps.
 ///
@@ -161,6 +213,25 @@ impl DisplaySession {
         Vec::new()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn for_test_wayland(socket: impl Into<String>) -> Self {
+        Self {
+            compositor: None,
+            wayland_display: Some(socket.into()),
+        }
+    }
+
+    /// Build a lightweight child-env view that reuses the same display socket
+    /// without taking ownership of the compositor process.
+    pub(crate) fn detached_child_env(&self) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            compositor: None,
+            #[cfg(target_os = "linux")]
+            wayland_display: self.wayland_display.clone(),
+        }
+    }
+
     /// Check whether this session launched a nested compositor (vs. using
     /// an existing display).
     #[allow(dead_code)]
@@ -202,12 +273,20 @@ impl DisplaySession {
                 // WebGL context purely in software, so it neither needs a real GPU
                 // nor hangs on hardware-GPU probing (the reason `--disable-gpu` was
                 // used); the adapter then spoofs the renderer string to a plausible
-                // hardware GPU (see STEALTH_INIT_SCRIPT). `--no-zygote` remains the
-                // critical headless-startup flag.
+                // hardware GPU (see STEALTH_INIT_SCRIPT). Keep Chromium sandboxed:
+                // software rendering is not a valid reason to disable the renderer
+                // sandbox for untrusted login/OAuth pages.
                 flags.push("--use-gl=angle".to_string());
                 flags.push("--use-angle=swiftshader".to_string());
                 flags.push("--enable-unsafe-swiftshader".to_string());
                 flags.push("--disable-dev-shm-usage".to_string());
+                // `--no-zygote` is the critical flag that lets the automation host
+                // come up in a nested/headless compositor. Chromium refuses to
+                // start with `--no-zygote` unless the sandbox is also disabled
+                // ("Zygote cannot be disabled if sandbox is enabled"), so the two
+                // MUST be passed together. This is the nested *automation* host
+                // (verifyLogin/awaitLogin polling); untrusted OAuth login happens in
+                // the separate real-Chromium window, which keeps its own sandbox.
                 flags.push("--no-zygote".to_string());
                 flags.push("--no-sandbox".to_string());
             }
@@ -229,9 +308,17 @@ impl DisplaySession {
         // If a display server is already available, use it directly.
         if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
             debug!("Display server already available, no compositor needed");
+            // Propagate an existing WAYLAND_DISPLAY into the session so downstream
+            // flag logic targets the right compositor: `chromium_flags()` adds
+            // `--ozone-platform=wayland` (without it Electron/Chromium default to
+            // X11 and die with "Missing X server or $DISPLAY" on a headless host),
+            // and `env_overrides()` re-exports it to child processes. An X11-only
+            // ($DISPLAY, no WAYLAND_DISPLAY) session leaves this None.
+            let wayland_display =
+                std::env::var("WAYLAND_DISPLAY").ok().filter(|value| !value.is_empty());
             return Ok(Self {
                 compositor: None,
-                wayland_display: None,
+                wayland_display,
             });
         }
 
@@ -445,11 +532,12 @@ impl DisplaySession {
     /// Wait for a new wayland-N socket to appear that wasn't in `existing`.
     #[cfg(target_os = "linux")]
     fn detect_new_wayland_socket(runtime_dir: &str, existing: &[String]) -> Result<String> {
-        // Wait up to 15s: under load (e.g. a remote-view session also starting a
-        // browser + VNC server) headless sway can take several seconds to publish
-        // its socket. Falling back to weston here would break wayvnc, which only
-        // works with wlroots compositors — so prefer to wait for sway.
-        for _ in 0..150 {
+        // Wait up to 45s: under load (e.g. a remote-view session also starting a
+        // browser + VNC server) headless sway with the pixman software renderer
+        // can take 15–20s to publish its socket. Falling back to weston here would
+        // break wayvnc, which only works with wlroots compositors — so prefer to
+        // wait for sway.
+        for _ in 0..450 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             let current = Self::list_wayland_sockets(runtime_dir);
             for socket in &current {
@@ -468,16 +556,16 @@ impl DisplaySession {
         }
 
         anyhow::bail!(
-            "Sway did not create a Wayland socket in {} within 15 seconds",
+            "Sway did not create a Wayland socket in {} within 45 seconds",
             runtime_dir
         );
     }
 
     #[cfg(target_os = "linux")]
     fn wait_for_socket(socket_path: &std::path::Path) -> Result<()> {
-        // Poll for the socket to appear (up to 15 seconds — see the note in
+        // Poll for the socket to appear (up to 45 seconds — see the note in
         // detect_new_wayland_socket about slow startup under load).
-        for _ in 0..150 {
+        for _ in 0..450 {
             if socket_path.exists() {
                 return Ok(());
             }
@@ -485,7 +573,7 @@ impl DisplaySession {
         }
 
         anyhow::bail!(
-            "Wayland compositor did not create socket at {} within 15 seconds",
+            "Wayland compositor did not create socket at {} within 45 seconds",
             socket_path.display()
         );
     }
@@ -516,5 +604,65 @@ impl Drop for DisplaySession {
             let _ = compositor.kill();
             let _ = compositor.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use super::DisplaySession;
+    #[cfg(target_os = "linux")]
+    use super::{LinuxLocalDesktopDetector, LinuxLoginSurface};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_desktop_detector_matrix_linux() {
+        for ah_server_local in [false, true] {
+            for display_present in [false, true] {
+                for headless in [false, true] {
+                    let detector = LinuxLocalDesktopDetector {
+                        ah_server_local,
+                        display_present,
+                        headless,
+                    };
+                    let expected = ah_server_local && display_present && !headless;
+                    assert_eq!(
+                        detector.usable_local_desktop(),
+                        expected,
+                        "local={ah_server_local} display={display_present} headless={headless}"
+                    );
+                    assert_eq!(
+                        detector.login_surface(),
+                        if expected {
+                            LinuxLoginSurface::LocalDesktop
+                        } else {
+                            LinuxLoginSurface::RemoteView
+                        },
+                        "surface local={ah_server_local} display={display_present} headless={headless}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chromium_flags_keep_chromium_sandbox_enabled() {
+        let session = DisplaySession::for_test_wayland("wayland-test-9");
+        let flags = session.chromium_flags();
+        assert!(
+            !flags.iter().any(|flag| flag == "--no-sandbox"),
+            "login/session browser flags must not disable Chromium sandbox: {flags:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_child_env_reuses_socket_without_owning_compositor() {
+        let session = DisplaySession::for_test_wayland("wayland-test-11");
+        let detached = session.detached_child_env();
+
+        assert_eq!(detached.env_overrides(), session.env_overrides());
+        assert!(!detached.is_nested());
     }
 }

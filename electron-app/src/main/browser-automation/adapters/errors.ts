@@ -10,6 +10,8 @@
  */
 
 import { ChatFeature } from './types.js';
+import type { AutomationBrowserRuntime, BrowserMajorRange } from './runtime.js';
+import { buildUnsupportedBrowserVersionMessage, formatBrowserMajorRange } from './runtime.js';
 
 /**
  * Error codes for chat service adapter errors.
@@ -29,6 +31,8 @@ export type ChatErrorCode =
   | 'RateLimited'
   /** A required DOM element was not found */
   | 'ElementNotFound'
+  /** The live Chromium/Electron runtime fell outside the supported range */
+  | 'UnsupportedBrowserVersion'
   /** Provider usage DOM/API shape drifted from the expected usage collector contract */
   | 'USAGE_DOM_DRIFT'
   /** An operation timed out */
@@ -156,11 +160,39 @@ export class ChatError extends Error {
    * @param description - Optional description of what element was expected
    * @returns A ChatError with code 'ElementNotFound'
    */
-  static elementNotFound(selector: string, description?: string): ChatError {
+  static elementNotFound(
+    selector: string,
+    description?: string,
+    extraDetails?: Record<string, unknown>,
+  ): ChatError {
     const message = description
       ? `Element not found: ${description} (${selector})`
       : `Element not found: ${selector}`;
-    return new ChatError('ElementNotFound', message, { selector, description });
+    return new ChatError('ElementNotFound', message, { selector, description, ...extraDetails });
+  }
+
+  /**
+   * Create an error for an unsupported live browser runtime.
+   *
+   * @param runtime - Detected runtime browser versions
+   * @param supportedRange - Supported Chromium major range
+   * @returns A ChatError with code 'UnsupportedBrowserVersion'
+   */
+  static unsupportedBrowserVersion(
+    runtime: AutomationBrowserRuntime,
+    supportedRange: BrowserMajorRange,
+  ): ChatError {
+    return new ChatError(
+      'UnsupportedBrowserVersion',
+      buildUnsupportedBrowserVersionMessage(runtime, supportedRange),
+      {
+        browserFamily: runtime.browserFamily,
+        chromiumVersion: runtime.chromium.raw,
+        chromiumMajor: runtime.chromium.major,
+        electronVersion: runtime.electron?.raw,
+        supportedChromiumMajorRange: formatBrowserMajorRange(supportedRange),
+      },
+    );
   }
 
   /**

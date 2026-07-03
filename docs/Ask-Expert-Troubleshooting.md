@@ -12,13 +12,7 @@ This guide helps you diagnose and resolve common authentication and session issu
 - [Session Management](#session-management)
 - [Service-Specific Notes](#service-specific-notes)
 - [Advanced Troubleshooting](#advanced-troubleshooting)
-  - [Using Alternative Browser Executable](#using-alternative-browser-executable)
-    - [Supported Browsers](#supported-browsers)
-    - [Version Requirements](#version-requirements)
-    - [Finding Browser Executables](#finding-browser-executables)
-    - [Profile Path Structure](#profile-path-structure)
-    - [Anti-Detection Configuration](#anti-detection-configuration)
-    - [Troubleshooting Browser Executable Issues](#troubleshooting-browser-executable-issues)
+  - [Managed Login Acquisition](#managed-login-acquisition)
   - [Debug Mode](#debug-mode)
   - [Configuration Precedence Reference](#configuration-precedence-reference)
 - [Getting Help](#getting-help)
@@ -113,13 +107,20 @@ Not authenticated with claude. Please login first.
 
 **Solution:**
 
-1. Open the browser profile and log in manually:
+1. Rerun the request once so Agent Harbor can try the managed recovery flow:
    ```bash
-   npx tsx scripts/launch-profile-browser.ts --profile default https://claude.ai
+   echo "..." | ah agent ask-expert --service claude
    ```
-2. Complete the login flow in the browser window
-3. Close the browser when done (sessions are saved automatically)
-4. Retry the ask-expert command
+2. On Linux M4, if recovery still needs user action, open the login flow directly:
+   ```bash
+   ah desktop login-session --profile default --service claude
+   ```
+3. On macOS M8, recovery now includes browser survey plus best-effort session import, but not the interactive `ah desktop login-session` surface yet. If recovery still fails, refresh the managed profile manually with:
+   ```bash
+   ah browser-profiles login --profile default
+   ```
+4. Complete the login flow in the surfaced or manual browser window.
+5. Retry the request after authentication is detected.
 
 ### "Session expired"
 
@@ -133,12 +134,20 @@ Session expired for chatgpt
 
 **Solution:**
 
-1. Re-authenticate by opening the profile browser:
+1. First rerun the request once so Agent Harbor can try managed recovery automatically:
    ```bash
-   npx tsx scripts/launch-profile-browser.ts --profile default https://chatgpt.com
+   echo "..." | ah agent ask-expert --service chatgpt
    ```
-2. The service may require you to log in again
-3. After logging in, close the browser and retry
+2. On Linux M4, if recovery still needs user action, re-authenticate with the managed login flow:
+   ```bash
+   ah desktop login-session --profile default --service chatgpt
+   ```
+3. On macOS M8, the automatic recovery path is limited to status check, browser survey, and best-effort import. If that fails, use:
+   ```bash
+   ah browser-profiles login --profile default
+   ```
+4. The service may require you to log in again.
+5. After authentication is detected, rerun the request.
 
 ### "Request timed out after N seconds"
 
@@ -458,211 +467,56 @@ ah browser-profiles create default
 
 ## Advanced Troubleshooting
 
-### Using Alternative Browser Executable
+### Managed Login Acquisition
 
-The `--browser-executable` option allows you to use a standalone Chromium-based browser instead of the default Electron-based automation. This is useful for:
+Browser-backed requests can recover from missing or expired authentication by
+running Agent Harbor's managed login-acquisition workflow instead of relying
+only on ad hoc manual profile launches.
 
-- Testing without the Agent Harbor desktop application installed
-- CI/CD environments with headless browsers
-- Debugging browser automation issues
-- Using a specific browser version
+- `ah desktop login-session` is the direct entrypoint for this flow.
+- `ah ask --allow-login` may reach the same flow when provider selection needs
+  an unauthenticated browser-backed service.
+- `ah agent ask-expert` may also reach the flow automatically after an
+  authentication failure while retrying the request.
+- The workflow order is: verify current status, survey installed browsers,
+  attempt best-effort session import into the managed profile, verify again,
+  then fall back to interactive login where the platform supports it.
+- Linux M4 implements the full flow, including interactive login surfacing.
+- macOS M8 implements status check, browser survey, and best-effort import.
+  Interactive `ah desktop login-session` surfacing is still pending until M9.
+- Local desktop surfacing only happens when the CLI is running locally with an
+  interactive TTY and an available display; REST-backed or otherwise
+  non-interactive invocations stay on the WebUI `/remote-view` path even if a
+  display exists.
+- `gemini` uses a real Chromium-family browser with `--password-store=basic`
+  because Google-backed OAuth rejects embedded Electron login.
+- `chatgpt`, `claude`, and `grok` continue to surface login in the Electron
+  automation host in the current Linux M4 implementation.
+- Browser-session import is active on Linux now, but it is still best-effort.
+  The runtime can migrate valid unexpired sessions from surveyed
+  Chromium-family or Firefox profiles into the managed profile. On macOS M8 it
+  can also detect Safari and fail closed when Safari's cookie store is blocked
+  by Full Disk Access. If the source store is unreadable, permission-gated, or
+  missing the required provider cookies, AH fails closed and falls through to
+  interactive login on Linux or to manual reauthentication on macOS until M9.
 
-#### Supported Browsers
+### Safari Full Disk Access on macOS
 
-The following Chromium-based browsers are supported:
+Safari import on macOS M8 is intentionally fail-closed. If Agent Harbor cannot
+read Safari's cookie store at
+`~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies`,
+it reports Safari as blocked rather than trying a partial import.
 
-| Browser            | Channels                  | Notes                                              |
-| ------------------ | ------------------------- | -------------------------------------------------- |
-| **Chromium**       | Stable                    | Open-source base of Chrome. Recommended for CI/CD. |
-| **Google Chrome**  | stable, beta, dev, canary | Requires separate installation.                    |
-| **Microsoft Edge** | stable, beta, dev, canary | Chromium-based Edge (not legacy Edge).             |
+Recovery options:
 
-**Not supported:**
+1. Grant Full Disk Access to the terminal or app invoking Agent Harbor, then rerun the request.
+2. Let Agent Harbor import from a surveyed Chromium-family or Firefox profile instead, if one already has a valid session.
+3. Reauthenticate the managed profile manually with `ah browser-profiles login --profile <name>` until macOS interactive login lands in M9.
 
-- Firefox (uses different engine)
-- Safari/WebKit (uses different engine)
-- Legacy Microsoft Edge (pre-Chromium)
-- Other Chromium forks may work but are not tested
-
-#### Version Requirements
-
-The `--browser-executable` option uses Playwright 1.57.0 for browser automation. Playwright maintains compatibility with recent Chromium versions:
-
-| Playwright Version | Chromium Version | Chrome/Edge Version    |
-| ------------------ | ---------------- | ---------------------- |
-| 1.57.0             | 136+             | Chrome 136+, Edge 136+ |
-
-**Important notes:**
-
-- Playwright works best with browser versions released within the past 6 months
-- Very old browser versions may have protocol incompatibilities
-- Canary/dev channels are supported but may be less stable
-- Always use the latest stable release for production use
-
-To check your browser version:
-
-```bash
-# Chromium
-chromium --version
-
-# Google Chrome
-google-chrome --version
-
-# Microsoft Edge
-microsoft-edge --version
-```
-
-#### Finding Browser Executables
-
-Common browser executable paths by platform:
-
-**macOS:**
-
-```bash
-# Google Chrome
-/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome
-
-# Microsoft Edge
-/Applications/Microsoft\ Edge.app/Contents/MacOS/Microsoft\ Edge
-
-# Chromium (Homebrew)
-/opt/homebrew/bin/chromium
-# or
-/usr/local/bin/chromium
-```
-
-**Linux:**
-
-```bash
-# Chromium
-/usr/bin/chromium
-/usr/bin/chromium-browser
-/snap/bin/chromium
-
-# Google Chrome
-/usr/bin/google-chrome
-/usr/bin/google-chrome-stable
-/opt/google/chrome/chrome
-
-# Microsoft Edge
-/usr/bin/microsoft-edge
-/usr/bin/microsoft-edge-stable
-/opt/microsoft/msedge/msedge
-```
-
-**Windows:**
-
-```batch
-REM Google Chrome
-"C:\Program Files\Google\Chrome\Application\chrome.exe"
-"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
-
-REM Microsoft Edge
-"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-
-REM Chromium
-"C:\Program Files\Chromium\Application\chrome.exe"
-```
-
-Use `which` or `where` to find the actual path:
-
-```bash
-# Linux/macOS
-which chromium google-chrome microsoft-edge 2>/dev/null
-
-# Windows
-where chrome.exe msedge.exe
-```
-
-#### Usage Examples
-
-```bash
-# Basic usage with Chromium
-echo "Research question..." | ah agent ask-expert \
-  --browser-executable /usr/bin/chromium \
-  --service claude
-
-# Using Google Chrome on macOS
-echo "..." | ah agent ask-expert \
-  --browser-executable "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-  --service chatgpt
-
-# Using Edge on Linux
-echo "..." | ah agent ask-expert \
-  --browser-executable /usr/bin/microsoft-edge \
-  --service gemini
-
-# Set via environment variable for repeated use
-export AH_AGENT_BROWSER_EXECUTABLE=/usr/bin/chromium
-echo "..." | ah agent ask-expert --service claude
-```
-
-#### Profile Path Structure
-
-When using `--browser-executable`, Playwright uses a persistent context with the following profile structure:
-
-```
-<profile-path>/browsers/chromium/
-  Default/
-    Cookies                 # Session cookies
-    Local Storage/          # Web storage
-    IndexedDB/              # Indexed database
-    Cache/                  # Browser cache
-    ...
-```
-
-**Profile compatibility notes:**
-
-- Profiles are compatible between Chromium, Chrome, and Edge
-- A profile authenticated in one browser can be used with another
-- Profiles created by Electron can be used with standalone browsers
-- However, some session data may not transfer between significantly different browser versions
-
-#### Anti-Detection Configuration
-
-When using `--browser-executable`, the following anti-detection flags are automatically applied:
-
-```
---disable-blink-features=AutomationControlled
---disable-features=AutomationControlled
---no-first-run
---disable-infobars
-```
-
-Additionally, the `--enable-automation` flag is explicitly removed from Playwright's default arguments.
-
-These flags help bypass common bot detection (e.g., Cloudflare) but are not guaranteed to work in all cases. For persistent detection issues:
-
-1. Use the same browser for initial authentication (not headless)
-2. Build up browsing history in the profile
-3. Avoid rapid sequential requests
-4. Consider using the Electron-based mode for better stealth
-
-#### Troubleshooting Browser Executable Issues
-
-**"Browser executable not found"**
-
-- Verify the path exists: `ls -la /path/to/browser`
-- Check the path is executable: `test -x /path/to/browser && echo OK`
-- Use the full absolute path, not a symlink chain
-
-**"Browser version too old"**
-
-- Update your browser to the latest stable version
-- Chromium 136+ is recommended for Playwright 1.57.0
-- Use `--version` flag to check your browser version
-
-**"Profile locked by another process"**
-
-- Close any running browser instances using the same profile
-- Check for zombie browser processes: `ps aux | grep chromium`
-- Remove lock files: `rm <profile-path>/browsers/chromium/SingletonLock`
-
-**"Page load timeout"**
-
-- Increase timeout: `--timeout 600`
-- Check network connectivity to the service
-- Verify the browser can reach the service URL manually
+If you have an older setup using `--browser-executable` or
+`AH_AGENT_BROWSER_EXECUTABLE`, treat those overrides as deprecated. Current
+browser automation uses the Electron app browser, and the deprecated override is
+ignored.
 
 ### Debug Mode
 
@@ -739,14 +593,13 @@ The automation uses anti-detection flags, but services may still detect automati
 When troubleshooting configuration issues, remember the precedence order:
 
 1. **CLI arguments** (highest priority)
-   - `--service`, `--browser-profile`, `--timeout`, `--stream`, `--browser-executable`, `--deep-research`
+   - `--service`, `--browser-profile`, `--timeout`, `--stream`, `--deep-research`
 
 2. **Environment variables**
    - `AGENT_RESEARCH_SERVICE`
    - `AGENT_RESEARCH_PROFILE` (or `AGENT_BROWSER_PROFILE`)
    - `AGENT_RESEARCH_TIMEOUT`
    - `AGENT_RESEARCH_STREAM`
-   - `AH_AGENT_BROWSER_EXECUTABLE`
    - `AGENT_RESEARCH_DEEP_RESEARCH`
 
 3. **Configuration file** (`~/.config/agent-harbor/config.toml`)
@@ -763,6 +616,7 @@ When troubleshooting configuration issues, remember the precedence order:
    - Service: chatgpt
    - Timeout: 300 seconds
    - Stream: false
+   - Browser runtime: Electron automation browser
    - Deep research: false
 
 ## Getting Help

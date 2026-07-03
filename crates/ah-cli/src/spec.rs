@@ -259,7 +259,7 @@ impl SpecArgs {
                  ah browser-profiles create default && ah browser-profiles login\n\n\
                  To use local agents:\n  \
                  ah spec --only-agents \"your project description\"\n\n\
-                 To allow guest/anonymous access:\n  \
+                 To allow managed login acquisition:\n  \
                  ah spec --allow-login \"your project description\""
             );
         }

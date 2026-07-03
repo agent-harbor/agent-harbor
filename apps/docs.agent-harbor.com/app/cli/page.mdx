@@ -53,6 +53,7 @@ Running `ah` without arguments launches the TUI dashboard.
 | Command            | Description                              |
 | ------------------ | ---------------------------------------- |
 | `acp`              | Connect to an ACP access point           |
+| [desktop login-session](/cli/commands/desktop-login-session) | Interactive Linux browser login acquisition |
 | `repo`             | Repository management                    |
 | `starting-points`  | Starting-point management                |
 | `browser-profiles` | Browser profile management               |
@@ -62,6 +63,8 @@ Running `ah` without arguments launches the TUI dashboard.
 | `gc`               | Garbage collection                       |
 | `vm`               | VM management                            |
 | `executor`         | Executor management                      |
+
+For browser-backed services on Linux, `ah desktop login-session` is the documented entrypoint for the managed interactive login flow. It can be run directly, or reached automatically when `ah ask --allow-login`, `ah research --allow-login`, or `ah agent ask-expert` needs the user to reauthenticate a managed profile. The same path can also be enabled persistently with `ask.allow-login = true` or `research.allow-login = true` in config. It selects between the local desktop and WebUI remote-view surfaces automatically, but REST-backed or non-interactive invocations stay on the remote-view path even if a display is present. Gemini uses a real Chromium window for its Google-backed OAuth path. On macOS M8, the broader managed login-acquisition flow now includes browser survey plus best-effort session import, but the interactive `desktop login-session` surface is still not available there. That M8 behavior applies to the managed flow, not to the older `browser-profiles discover` / `browser-profiles import-cookies` helpers, which still use their legacy Chromium/Firefox-only path.
 
 ## Global Flags
 

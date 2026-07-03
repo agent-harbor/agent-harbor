@@ -15,6 +15,7 @@ pub mod agent_tasks;
 pub mod audit_manager;
 pub mod autocomplete;
 pub mod branches_enumerator;
+pub mod browser_version;
 pub mod channel_registry;
 pub mod communication;
 pub mod control_plane_wire;

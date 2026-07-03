@@ -17,6 +17,7 @@
 
 import type { Frame, ElementHandle } from 'playwright';
 import { ChatError } from './errors.js';
+import type { AutomationBrowserRuntime, BrowserMajorRange } from './runtime.js';
 
 /**
  * Selector with fallback options for reliable element targeting.
@@ -29,6 +30,21 @@ export interface Selector {
   fallbacks: string[];
   /** Human-readable description for debugging */
   description: string;
+  /** Dated runtime observations behind this selector chain */
+  observations?: SelectorObservation[];
+}
+
+/**
+ * Runtime observation metadata for a selector chain.
+ * Keeps the "when did we observe this UI?" log close to the fallback selectors.
+ */
+export interface SelectorObservation {
+  /** UTC ISO date when the selector chain was observed to work */
+  observedAt: string;
+  /** Optional Chromium major range that observation covered */
+  browserMajorRange?: BrowserMajorRange;
+  /** Optional short note describing the UI/browser variant */
+  notes?: string;
 }
 
 /**
@@ -47,6 +63,8 @@ const WAIT_POLL_INTERVAL = 100;
 export interface WaitOptions {
   /** Timeout in milliseconds (default: 10000) */
   timeout?: number;
+  /** Optional runtime metadata for richer diagnostics */
+  runtime?: AutomationBrowserRuntime;
 }
 
 /**
@@ -82,6 +100,9 @@ export class SelectorBuilder implements Selector {
   /** Human-readable description for debugging */
   description: string = '';
 
+  /** Dated observation log for runtime-aware selector maintenance */
+  observations: SelectorObservation[] = [];
+
   /**
    * Create a new SelectorBuilder.
    *
@@ -112,6 +133,23 @@ export class SelectorBuilder implements Selector {
    */
   withDescription(desc: string): this {
     this.description = desc;
+    return this;
+  }
+
+  /**
+   * Attach an observation record to this selector chain.
+   *
+   * @param observation - Dated selector/runtime note
+   * @returns This builder for chaining
+   */
+  withObservation(observation: SelectorObservation): this {
+    this.observations.push({
+      observedAt: observation.observedAt,
+      browserMajorRange: observation.browserMajorRange
+        ? { ...observation.browserMajorRange }
+        : undefined,
+      notes: observation.notes,
+    });
     return this;
   }
 
@@ -173,7 +211,10 @@ export class SelectorBuilder implements Selector {
     // Build a descriptive error message
     const selectorList = this.all().join(', ');
     const desc = this.description || this.primary;
-    throw ChatError.elementNotFound(selectorList, desc);
+    throw ChatError.elementNotFound(selectorList, desc, {
+      runtime: options?.runtime,
+      observations: this.observations,
+    });
   }
 
   /**
@@ -219,7 +260,8 @@ export class SelectorBuilder implements Selector {
   toString(): string {
     const desc = this.description ? ` (${this.description})` : '';
     const fallbacks = this.fallbacks.length > 0 ? ` [+${this.fallbacks.length} fallbacks]` : '';
-    return `Selector: ${this.primary}${fallbacks}${desc}`;
+    const observations = this.observations.length > 0 ? ` [obs:${this.observations.length}]` : '';
+    return `Selector: ${this.primary}${fallbacks}${observations}${desc}`;
   }
 
   /**
@@ -233,6 +275,13 @@ export class SelectorBuilder implements Selector {
       primary: this.primary,
       fallbacks: [...this.fallbacks],
       description: this.description,
+      observations: this.observations.map(observation => ({
+        observedAt: observation.observedAt,
+        browserMajorRange: observation.browserMajorRange
+          ? { ...observation.browserMajorRange }
+          : undefined,
+        notes: observation.notes,
+      })),
     };
   }
 }

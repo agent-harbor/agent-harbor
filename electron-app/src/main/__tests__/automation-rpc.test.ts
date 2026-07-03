@@ -16,7 +16,10 @@
 
 import { test, expect } from '@playwright/test';
 import { build } from 'esbuild';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
+import * as fs from 'fs';
+import { constants as fsConstants } from 'fs';
+import { chmod, mkdir, mkdtemp, rm, stat, symlink, truncate, utimes, writeFile } from 'fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
@@ -48,7 +51,7 @@ type JsonRpcErrorCodeValue = (typeof JsonRpcErrorCode)[keyof typeof JsonRpcError
 type ProviderType = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'copilot' | 'cursor' | 'jules';
 
 const PROVIDER_URLS: Record<ProviderType, string> = {
-  chatgpt: 'https://chat.openai.com',
+  chatgpt: 'https://chatgpt.com',
   claude: 'https://claude.ai',
   gemini: 'https://gemini.google.com',
   grok: 'https://x.com/i/grok',
@@ -179,6 +182,7 @@ interface AutomationRpcTestState {
   executeJavaScriptCalls: string[];
   textProbeResults: boolean[];
   launchPersistentContextCalls: unknown[][];
+  consoleMessages: string[];
 }
 
 declare global {
@@ -190,6 +194,20 @@ declare global {
 interface AutomationRpcModule {
   AutomationRpcServer: new () => Record<string, unknown>;
   JsonRpcErrorCode: typeof JsonRpcErrorCode;
+  readFreshDevToolsActivePort: (activePortPath: string, minWrittenAtMs: number) => number | null;
+  readFreshDevToolsActivePortWithFs: (
+    activePortPath: string,
+    minWrittenAtMs: number,
+    fsOps: {
+      closeSync: typeof fs.closeSync;
+      existsSync: typeof fs.existsSync;
+      fstatSync: typeof fs.fstatSync;
+      lstatSync: typeof fs.lstatSync;
+      openSync: typeof fs.openSync;
+      readFileSync: typeof fs.readFileSync;
+    },
+  ) => number | null;
+  resolveManagedAutomationUserDataDir: (profilePath: string) => string;
 }
 
 function createAutomationRpcTestState(): AutomationRpcTestState {
@@ -203,6 +221,7 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     executeJavaScriptCalls: [],
     textProbeResults: [],
     launchPersistentContextCalls: [],
+    consoleMessages: [],
   };
 }
 
@@ -266,7 +285,17 @@ export const session = {
   fromPath: path => {
     const profileSession = {
       path,
-      cookies: { get: async () => [] },
+      cookieSetCalls: [],
+      cookieFlushCount: 0,
+      cookies: {
+        get: async () => [],
+        set: async cookie => {
+          profileSession.cookieSetCalls.push(cookie);
+        },
+        flushStore: async () => {
+          profileSession.cookieFlushCount += 1;
+        },
+      },
       setPermissionRequestHandler: () => undefined,
       webRequest: {
         onBeforeRequest: () => undefined,
@@ -287,12 +316,15 @@ export class BrowserWindow {
     this.contentSizeCalls = [];
     this.painting = false;
     this.paintListeners = [];
+    this.consoleMessageListeners = [];
     this.closed = false;
     this.visible = options.show === true;
     this.webContents = {
       on: (event, listener) => {
         if (event === 'paint') {
           this.paintListeners.push(listener);
+        } else if (event === 'console-message') {
+          this.consoleMessageListeners.push(listener);
         }
       },
       once: (event, listener) => {
@@ -307,12 +339,24 @@ export class BrowserWindow {
       removeListener: (event, listener) => {
         if (event === 'paint') {
           this.paintListeners = this.paintListeners.filter(candidate => candidate !== listener);
+        } else if (event === 'console-message') {
+          this.consoleMessageListeners = this.consoleMessageListeners.filter(
+            candidate => candidate !== listener,
+          );
         }
       },
       setWindowOpenHandler: () => undefined,
       executeJavaScript: async script => {
         const source = String(script);
         state().executeJavaScriptCalls.push(source);
+        const markerMatch = source.match(/console\\.log\\("([^"]+)"\\)/);
+        if (markerMatch) {
+          const message = markerMatch[1];
+          state().consoleMessages.push(message);
+          for (const listener of [...this.consoleMessageListeners]) {
+            listener({}, 'info', message, 1, 'mock://page');
+          }
+        }
         if (source.includes('pageText.includes')) {
           return state().textProbeResults.shift() ?? false;
         }
@@ -447,10 +491,60 @@ class MockAdapter {
 }
 
 export class ChatServiceAdapter {}
+export class ChatError extends Error {
+  constructor(code, message, details) {
+    super(message);
+    this.name = 'ChatError';
+    this.code = code;
+    this.details = details;
+  }
+
+  static unsupportedBrowserVersion(runtime, supportedRange) {
+    const range = \`\${supportedRange.min}-\${supportedRange.max}\`;
+    return new ChatError(
+      'UnsupportedBrowserVersion',
+      \`Unsupported automation browser runtime: Chromium \${runtime.chromium.raw}\`,
+      {
+        chromiumMajor: runtime.chromium.major,
+        electronVersion: runtime.electron?.raw,
+        supportedChromiumMajorRange: range,
+      },
+    );
+  }
+
+  toJSON() {
+    return {
+      name: this.name,
+      code: this.code,
+      message: this.message,
+      details: this.details,
+    };
+  }
+}
 export const ChatGptAdapter = MockAdapter;
 export const ClaudeAdapter = MockAdapter;
 export const GeminiAdapter = MockAdapter;
 export const GrokAdapter = MockAdapter;
+export const SUPPORTED_CHROMIUM_MAJOR_RANGE = { min: 130, max: 133 };
+export const detectAutomationBrowserRuntime = () => ({
+  browserFamily: 'chromium',
+  chromium: {
+    raw: process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE ?? '131.0.6778.85',
+    major: Number.parseInt(
+      (process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE ?? '131.0.6778.85').split('.')[0],
+      10,
+    ),
+  },
+  electron: process.env.AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE
+    ? {
+        raw: process.env.AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE,
+        major: Number.parseInt(process.env.AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE.split('.')[0], 10),
+      }
+    : undefined,
+});
+export const isSupportedAutomationBrowserRuntime = runtime =>
+  runtime.chromium.major >= SUPPORTED_CHROMIUM_MAJOR_RANGE.min &&
+  runtime.chromium.major <= SUPPORTED_CHROMIUM_MAJOR_RANGE.max;
 export const chatStreamEventToJson = event => event;
 `,
   );
@@ -500,6 +594,72 @@ function testProfilePath(name: string): string {
   const base = process.env.AGENT_BROWSER_PROFILES_DIR;
   if (!base) throw new Error('AGENT_BROWSER_PROFILES_DIR is not set for automation RPC test');
   return join(base, name);
+}
+
+function createCookieDb(cookieDbPath: string, value: string): void {
+  const db = new DatabaseSync(cookieDbPath);
+  try {
+    db.exec(
+      "CREATE TABLE cookies (rowid INTEGER PRIMARY KEY, value TEXT NOT NULL DEFAULT '', encrypted_value BLOB NOT NULL DEFAULT x'')",
+    );
+    db.prepare("INSERT INTO cookies(rowid, value, encrypted_value) VALUES (1, ?, x'')").run(value);
+  } finally {
+    db.close();
+  }
+}
+
+function createLinuxChromiumCookieDb(
+  cookieDbPath: string,
+  options: {
+    hostKey: string;
+    name: string;
+    path?: string;
+    isSecure?: boolean;
+    isHttpOnly?: boolean;
+    hasExpires?: boolean;
+    expiresUtc?: number;
+    value?: string;
+    encryptedValue?: Buffer;
+  },
+): void {
+  const db = new DatabaseSync(cookieDbPath);
+  try {
+    db.exec(
+      [
+        'CREATE TABLE cookies (',
+        'rowid INTEGER PRIMARY KEY,',
+        'host_key TEXT NOT NULL,',
+        'name TEXT NOT NULL,',
+        'path TEXT NOT NULL,',
+        'is_secure INTEGER NOT NULL DEFAULT 0,',
+        'is_httponly INTEGER NOT NULL DEFAULT 0,',
+        'expires_utc INTEGER NOT NULL DEFAULT 0,',
+        'has_expires INTEGER NOT NULL DEFAULT 0,',
+        "value TEXT NOT NULL DEFAULT '',",
+        "encrypted_value BLOB NOT NULL DEFAULT x''",
+        ')',
+      ].join(' '),
+    );
+    db.prepare(
+      [
+        'INSERT INTO cookies(',
+        'rowid, host_key, name, path, is_secure, is_httponly, expires_utc, has_expires, value, encrypted_value',
+        ') VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ].join(' '),
+    ).run(
+      options.hostKey,
+      options.name,
+      options.path ?? '/',
+      options.isSecure ? 1 : 0,
+      options.isHttpOnly ? 1 : 0,
+      options.expiresUtc ?? 0,
+      options.hasExpires ? 1 : 0,
+      options.value ?? '',
+      options.encryptedValue ?? Buffer.alloc(0),
+    );
+  } finally {
+    db.close();
+  }
 }
 
 async function captureStdout(run: () => Promise<void>): Promise<unknown[]> {
@@ -554,6 +714,358 @@ function rpcResponse(
 }
 
 test.describe('modern browser automation path', () => {
+  test('readFreshDevToolsActivePort ignores stale port files from before process startup', async () => {
+    await withAutomationRpcModule(async ({ readFreshDevToolsActivePort }) => {
+      const activePortPath = join(tmpdir(), `automation-rpc-stale-port-${Date.now()}`);
+      await writeFile(activePortPath, '9222\n/devtools/browser/test\n');
+      const staleAt = new Date(Date.now() - 30_000);
+      await utimes(activePortPath, staleAt, staleAt);
+
+      try {
+        expect(readFreshDevToolsActivePort(activePortPath, Date.now() - 5_000)).toBeNull();
+      } finally {
+        await rm(activePortPath, { force: true });
+      }
+    });
+  });
+
+  test('readFreshDevToolsActivePort accepts a freshly written numeric port file', async () => {
+    await withAutomationRpcModule(async ({ readFreshDevToolsActivePort }) => {
+      const activePortPath = join(tmpdir(), `automation-rpc-fresh-port-${Date.now()}`);
+      await writeFile(activePortPath, '9333\n/devtools/browser/test\n');
+
+      try {
+        expect(readFreshDevToolsActivePort(activePortPath, Date.now() - 5_000)).toBe(9333);
+      } finally {
+        await rm(activePortPath, { force: true });
+      }
+    });
+  });
+
+  test('readFreshDevToolsActivePort rejects non-numeric port files', async () => {
+    await withAutomationRpcModule(async ({ readFreshDevToolsActivePort, JsonRpcErrorCode }) => {
+      const activePortPath = join(tmpdir(), `automation-rpc-invalid-port-${Date.now()}`);
+      await writeFile(activePortPath, 'not-a-port\n/devtools/browser/test\n');
+
+      try {
+        expect(() => readFreshDevToolsActivePort(activePortPath, Date.now() - 5_000)).toThrow(
+          expect.objectContaining({
+            code: JsonRpcErrorCode.SessionError,
+            message: `Invalid DevToolsActivePort file at ${activePortPath}`,
+          }),
+        );
+      } finally {
+        await rm(activePortPath, { force: true });
+      }
+    });
+  });
+
+  test('readFreshDevToolsActivePort rejects out-of-range ports and malformed websocket paths', async () => {
+    await withAutomationRpcModule(async ({ readFreshDevToolsActivePort, JsonRpcErrorCode }) => {
+      for (const content of [
+        '70000\n/devtools/browser/test\n',
+        '9222\n/not-devtools\n',
+        '9222\n/devtools/browser/test\nextra-line\n',
+      ]) {
+        const activePortPath = join(
+          tmpdir(),
+          `automation-rpc-malformed-port-${Date.now()}-${Math.random()}`,
+        );
+        await writeFile(activePortPath, content);
+
+        try {
+          expect(() => readFreshDevToolsActivePort(activePortPath, Date.now() - 5_000)).toThrow(
+            expect.objectContaining({
+              code: JsonRpcErrorCode.SessionError,
+              message: `Invalid DevToolsActivePort file at ${activePortPath}`,
+            }),
+          );
+        } finally {
+          await rm(activePortPath, { force: true });
+        }
+      }
+    });
+  });
+
+  test('readFreshDevToolsActivePort rejects symlinked port files', async () => {
+    await withAutomationRpcModule(async ({ readFreshDevToolsActivePort, JsonRpcErrorCode }) => {
+      const targetPath = join(tmpdir(), `automation-rpc-port-target-${Date.now()}`);
+      const activePortPath = join(tmpdir(), `automation-rpc-port-link-${Date.now()}`);
+      await writeFile(targetPath, '9222\n/devtools/browser/test\n');
+      await symlink(targetPath, activePortPath);
+
+      try {
+        expect(() => readFreshDevToolsActivePort(activePortPath, Date.now() - 5_000)).toThrow(
+          expect.objectContaining({
+            code: JsonRpcErrorCode.SessionError,
+            message: `Invalid DevToolsActivePort file at ${activePortPath}`,
+          }),
+        );
+      } finally {
+        await rm(activePortPath, { force: true });
+        await rm(targetPath, { force: true });
+      }
+    });
+  });
+
+  test('readFreshDevToolsActivePort tolerates the port file disappearing between checks', async () => {
+    await withAutomationRpcModule(async ({ readFreshDevToolsActivePortWithFs }) => {
+      const activePortPath = join(tmpdir(), `automation-rpc-racy-port-${Date.now()}`);
+      await writeFile(activePortPath, '9222\n/devtools/browser/test\n');
+
+      try {
+        expect(
+          readFreshDevToolsActivePortWithFs(activePortPath, Date.now() - 5_000, {
+            closeSync: fs.closeSync,
+            existsSync: fs.existsSync,
+            fstatSync: fs.fstatSync,
+            lstatSync: fs.lstatSync,
+            openSync: fs.openSync,
+            readFileSync: () => {
+              throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+            },
+          }),
+        ).toBeNull();
+      } finally {
+        await rm(activePortPath, { force: true });
+      }
+    });
+  });
+
+  test('readFreshDevToolsActivePort rejects files that change between lstat and open', async () => {
+    await withAutomationRpcModule(
+      async ({ readFreshDevToolsActivePortWithFs, JsonRpcErrorCode }) => {
+        const activePortPath = join(tmpdir(), `automation-rpc-swapped-port-${Date.now()}`);
+        await writeFile(activePortPath, '9222\n/devtools/browser/test\n');
+
+        try {
+          const originalMetadata = fs.lstatSync(activePortPath);
+          const fd = fs.openSync(
+            activePortPath,
+            fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+          );
+
+          expect(() =>
+            readFreshDevToolsActivePortWithFs(activePortPath, Date.now() - 5_000, {
+              closeSync: innerFd => fs.closeSync(innerFd),
+              existsSync: fs.existsSync,
+              fstatSync: innerFd => {
+                const metadata = fs.fstatSync(innerFd);
+                return Object.assign(Object.create(Object.getPrototypeOf(metadata)), metadata, {
+                  ino: metadata.ino + 1,
+                });
+              },
+              lstatSync: () => originalMetadata,
+              openSync: () => fd,
+              readFileSync: innerFd => fs.readFileSync(innerFd, 'utf8'),
+            }),
+          ).toThrow(
+            expect.objectContaining({
+              code: JsonRpcErrorCode.SessionError,
+              message: `Invalid DevToolsActivePort file at ${activePortPath}`,
+            }),
+          );
+        } finally {
+          await rm(activePortPath, { force: true });
+        }
+      },
+    );
+  });
+
+  test('resolveManagedAutomationUserDataDir rejects profile paths outside the managed profiles root', async () => {
+    await withAutomationRpcModule(
+      async ({ resolveManagedAutomationUserDataDir, JsonRpcErrorCode }) => {
+        const outsideProfile = join(testProfilePath('..'), 'stolen-browser-profile');
+
+        let thrown: unknown;
+        try {
+          resolveManagedAutomationUserDataDir(outsideProfile);
+        } catch (error) {
+          thrown = error;
+        }
+
+        expect(thrown).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+        });
+        expect((thrown as { message: string }).message).toContain(
+          'profilePath must resolve to one profile inside AGENT_BROWSER_PROFILES_DIR',
+        );
+      },
+    );
+  });
+
+  test('resolveManagedAutomationUserDataDir rejects symlinked profile roots before startup uses them', async () => {
+    await withAutomationRpcModule(
+      async ({ resolveManagedAutomationUserDataDir, JsonRpcErrorCode }) => {
+        const realProfilePath = testProfilePath('real-profile');
+        const symlinkProfilePath = testProfilePath('symlink-profile');
+
+        await mkdir(realProfilePath, { recursive: true });
+        await symlink(realProfilePath, symlinkProfilePath);
+
+        let thrown: unknown;
+        try {
+          resolveManagedAutomationUserDataDir(symlinkProfilePath);
+        } catch (error) {
+          thrown = error;
+        }
+
+        expect(thrown).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'profilePath must not resolve through a symbolic link',
+        });
+      },
+    );
+  });
+
+  test('resolveManagedAutomationUserDataDir rejects a symlinked browsers directory inside the managed profile', async () => {
+    await withAutomationRpcModule(
+      async ({ resolveManagedAutomationUserDataDir, JsonRpcErrorCode }) => {
+        const profilePath = testProfilePath('symlinked-browsers-dir-profile');
+        const outsidePath = testProfilePath('symlinked-browsers-dir-outside');
+
+        await mkdir(profilePath, { recursive: true });
+        await mkdir(outsidePath, { recursive: true });
+        await symlink(outsidePath, join(profilePath, 'browsers'));
+
+        let thrown: unknown;
+        try {
+          resolveManagedAutomationUserDataDir(profilePath);
+        } catch (error) {
+          thrown = error;
+        }
+
+        expect(thrown).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'browsers directory must not resolve through a symbolic link',
+        });
+      },
+    );
+  });
+
+  test('resolveManagedAutomationUserDataDir rejects a symlinked chromium directory inside the managed profile', async () => {
+    await withAutomationRpcModule(
+      async ({ resolveManagedAutomationUserDataDir, JsonRpcErrorCode }) => {
+        const profilePath = testProfilePath('symlinked-chromium-dir-profile');
+        const outsidePath = testProfilePath('symlinked-chromium-dir-outside');
+        const browsersPath = join(profilePath, 'browsers');
+
+        await mkdir(browsersPath, { recursive: true });
+        await mkdir(outsidePath, { recursive: true });
+        await symlink(outsidePath, join(browsersPath, 'chromium'));
+
+        let thrown: unknown;
+        try {
+          resolveManagedAutomationUserDataDir(profilePath);
+        } catch (error) {
+          thrown = error;
+        }
+
+        expect(thrown).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'chromium directory must not resolve through a symbolic link',
+        });
+      },
+    );
+  });
+
+  test('resolveManagedAutomationUserDataDir restricts new managed directories to owner-only access', async () => {
+    await withAutomationRpcModule(async ({ resolveManagedAutomationUserDataDir }) => {
+      const profilePath = testProfilePath('private-managed-profile');
+      const chromiumDir = resolveManagedAutomationUserDataDir(profilePath);
+      const browsersDir = join(profilePath, 'browsers');
+      const defaultDir = join(chromiumDir, 'Default');
+
+      expect(chromiumDir).toBe(join(profilePath, 'browsers', 'chromium'));
+
+      if (process.platform !== 'win32') {
+        expect((await stat(profilePath)).mode & 0o777).toBe(0o700);
+        expect((await stat(browsersDir)).mode & 0o777).toBe(0o700);
+        expect((await stat(chromiumDir)).mode & 0o777).toBe(0o700);
+        expect((await stat(defaultDir)).mode & 0o777).toBe(0o700);
+      }
+    });
+  });
+
+  test('resolveManagedAutomationUserDataDir tightens permissions on existing managed directories', async () => {
+    await withAutomationRpcModule(async ({ resolveManagedAutomationUserDataDir }) => {
+      const profilePath = testProfilePath('existing-private-managed-profile');
+      const browsersDir = join(profilePath, 'browsers');
+      const chromiumDir = join(browsersDir, 'chromium');
+      const defaultDir = join(chromiumDir, 'Default');
+
+      await mkdir(defaultDir, { recursive: true });
+      if (process.platform !== 'win32') {
+        await chmod(profilePath, 0o755);
+        await chmod(browsersDir, 0o755);
+        await chmod(chromiumDir, 0o755);
+        await chmod(defaultDir, 0o755);
+      }
+
+      expect(resolveManagedAutomationUserDataDir(profilePath)).toBe(chromiumDir);
+
+      if (process.platform !== 'win32') {
+        expect((await stat(profilePath)).mode & 0o777).toBe(0o700);
+        expect((await stat(browsersDir)).mode & 0o777).toBe(0o700);
+        expect((await stat(chromiumDir)).mode & 0o777).toBe(0o700);
+        expect((await stat(defaultDir)).mode & 0o777).toBe(0o700);
+      }
+    });
+  });
+
+  test('startSession tightens existing Default and cookie database permissions before reuse', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('cookie-permission-profile');
+      const defaultDir = join(profilePath, 'browsers', 'chromium', 'Default');
+      const networkDir = join(defaultDir, 'Network');
+      const cookieDbPath = join(networkDir, 'Cookies');
+
+      await mkdir(networkDir, { recursive: true });
+      createLinuxChromiumCookieDb(cookieDbPath, {
+        hostKey: '.chatgpt.com',
+        name: 'session',
+        value: 'cookie-value',
+      });
+      if (process.platform !== 'win32') {
+        await chmod(defaultDir, 0o755);
+        await chmod(networkDir, 0o755);
+        await chmod(cookieDbPath, 0o644);
+      }
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://chatgpt.com/',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1301,
+        );
+
+        const response = rpcResponse(messages, 1301);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      if (process.platform !== 'win32') {
+        expect((await stat(defaultDir)).mode & 0o777).toBe(0o700);
+        expect((await stat(networkDir)).mode & 0o777).toBe(0o700);
+        expect((await stat(cookieDbPath)).mode & 0o777).toBe(0o600);
+      }
+      expect(state.fromPathCalls).toContain(join(profilePath, 'browsers', 'chromium', 'Default'));
+    });
+  });
+
   test('submitResearchBrief rejects options.browserExecutable with the modern-path error', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }) => {
       const server = new AutomationRpcServer();
@@ -638,6 +1150,66 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  test('submitResearchBrief honors provider URL overrides for cross-read tests', async () => {
+    const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+    process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = JSON.stringify({
+      claude: 'http://127.0.0.1:4020/mock-claude',
+    });
+
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('submit-provider-url-override-profile');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          waitForLoadState: async () => undefined,
+          waitForNavigation: async () => undefined,
+          url: () => 'http://127.0.0.1:4020/mock-claude',
+          $: async () => null,
+          mainFrame: () => ({ url: () => 'http://127.0.0.1:4020/mock-claude' }),
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          evaluate: async () => undefined,
+        });
+
+        try {
+          const messages = await invokeRpc(
+            server,
+            'submitResearchBrief',
+            {
+              provider: 'claude',
+              profilePath,
+              researchBrief: 'Test brief',
+              options: {
+                timeout: 300,
+                stream: false,
+              },
+            },
+            1021,
+          );
+
+          const response = rpcResponse(messages, 1021);
+          expect(response.result).toMatchObject({
+            content: 'mock content',
+            model: 'mock-model',
+            durationMs: 7,
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+
+        expect(state.browserWindows[0].loadedUrls).toEqual(['http://127.0.0.1:4020/mock-claude']);
+      });
+    } finally {
+      if (previousOverrides === undefined) {
+        delete process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+      } else {
+        process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
+      }
+    }
+  });
+
   test('startSession opens the shared Electron session.fromPath browser path', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();
@@ -671,6 +1243,532 @@ test.describe('modern browser automation path', () => {
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
       expect(state.launchPersistentContextCalls).toEqual([]);
+    });
+  });
+
+  test('startSession reuses Chromium Default as the Electron session root when that is where cookies live', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('real-browser-cookie-profile');
+      const defaultProfilePath = join(profilePath, 'browsers', 'chromium', 'Default');
+      const defaultCookiesPath = join(defaultProfilePath, 'Cookies');
+
+      await mkdir(defaultProfilePath, { recursive: true });
+      createCookieDb(defaultCookiesPath, '');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1031,
+        );
+
+        const response = rpcResponse(messages, 1031);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium', 'Default')]);
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
+      expect(state.launchPersistentContextCalls).toEqual([]);
+    });
+  });
+
+  test('startSession keeps the Chromium root as the Electron session root when both root and Default cookie stores are populated', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('root-cookie-store-preferred-profile');
+      const chromiumProfilePath = join(profilePath, 'browsers', 'chromium');
+      const defaultProfilePath = join(chromiumProfilePath, 'Default');
+      const rootCookiesPath = join(chromiumProfilePath, 'Cookies');
+      const defaultCookiesPath = join(defaultProfilePath, 'Cookies');
+
+      await mkdir(defaultProfilePath, { recursive: true });
+      createCookieDb(rootCookiesPath, 'root-cookie');
+      createCookieDb(defaultCookiesPath, 'default-cookie');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1032,
+        );
+
+        const response = rpcResponse(messages, 1032);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([chromiumProfilePath]);
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
+      expect(state.launchPersistentContextCalls).toEqual([]);
+    });
+  });
+
+  test('startSession reuses Chromium Default when the real-browser cookie store lives in Default/Network', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('default-network-cookie-store-profile');
+      const defaultProfilePath = join(profilePath, 'browsers', 'chromium', 'Default');
+      const defaultNetworkDir = join(defaultProfilePath, 'Network');
+      const defaultCookiesPath = join(defaultNetworkDir, 'Cookies');
+
+      await mkdir(defaultNetworkDir, { recursive: true });
+      createLinuxChromiumCookieDb(defaultCookiesPath, {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-next-auth.session-token',
+        value: 'secret-session-token',
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          10321,
+        );
+
+        const response = rpcResponse(messages, 10321);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
+      expect(state.launchPersistentContextCalls).toEqual([]);
+    });
+  });
+
+  test('startSession keeps the Chromium root and primes cookies when the real-browser cookie store lives in root Network/Cookies', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('root-network-cookie-store-profile');
+      const chromiumProfilePath = join(profilePath, 'browsers', 'chromium');
+      const rootNetworkDir = join(chromiumProfilePath, 'Network');
+      const rootCookiesPath = join(rootNetworkDir, 'Cookies');
+
+      await mkdir(rootNetworkDir, { recursive: true });
+      const futureUnixSeconds = Math.floor(Date.now() / 1000) + 123;
+      createLinuxChromiumCookieDb(rootCookiesPath, {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-next-auth.session-token',
+        path: '/app',
+        isSecure: true,
+        isHttpOnly: true,
+        hasExpires: true,
+        expiresUtc: 11_644_473_600_000_000 + futureUnixSeconds * 1_000_000,
+        value: 'root-network-session-token',
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          103211,
+        );
+
+        const response = rpcResponse(messages, 103211);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([chromiumProfilePath]);
+      expect(state.sessions[0].cookieSetCalls).toEqual([
+        {
+          url: 'https://chatgpt.com/app',
+          name: '__Secure-next-auth.session-token',
+          value: 'root-network-session-token',
+          domain: '.chatgpt.com',
+          path: '/app',
+          secure: true,
+          httpOnly: true,
+          expirationDate: futureUnixSeconds,
+        },
+      ]);
+      expect(state.sessions[0].cookieFlushCount).toBe(1);
+    });
+  });
+
+  test('startSession primes Linux Chromium cookies into the Electron session jar', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('linux-cookie-priming-profile');
+      const defaultProfilePath = join(profilePath, 'browsers', 'chromium', 'Default');
+      const defaultNetworkDir = join(defaultProfilePath, 'Network');
+      const defaultCookiesPath = join(defaultNetworkDir, 'Cookies');
+
+      await mkdir(defaultNetworkDir, { recursive: true });
+      const futureUnixSeconds = Math.floor(Date.now() / 1000) + 123;
+      createLinuxChromiumCookieDb(defaultCookiesPath, {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-next-auth.session-token',
+        path: '/auth',
+        isSecure: true,
+        isHttpOnly: true,
+        hasExpires: true,
+        expiresUtc: 11_644_473_600_000_000 + futureUnixSeconds * 1_000_000,
+        value: 'secret-session-token',
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          10322,
+        );
+
+        const response = rpcResponse(messages, 10322);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expect(state.sessions[0].cookieSetCalls).toEqual([
+        {
+          url: 'https://chatgpt.com/auth',
+          name: '__Secure-next-auth.session-token',
+          value: 'secret-session-token',
+          domain: '.chatgpt.com',
+          path: '/auth',
+          secure: true,
+          httpOnly: true,
+          expirationDate: futureUnixSeconds,
+        },
+      ]);
+      expect(state.sessions[0].cookieFlushCount).toBe(1);
+    });
+  });
+
+  test('startSession skips malformed encrypted Linux cookies instead of aborting session startup', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('malformed-linux-cookie-profile');
+      const defaultProfilePath = join(profilePath, 'browsers', 'chromium', 'Default');
+      const defaultNetworkDir = join(defaultProfilePath, 'Network');
+      const defaultCookiesPath = join(defaultNetworkDir, 'Cookies');
+
+      await mkdir(defaultNetworkDir, { recursive: true });
+      createLinuxChromiumCookieDb(defaultCookiesPath, {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-next-auth.session-token',
+        encryptedValue: Buffer.from('76313000', 'hex'),
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          10323,
+        );
+
+        const response = rpcResponse(messages, 10323);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([defaultProfilePath]);
+      expect(state.sessions[0].cookieSetCalls).toEqual([]);
+      expect(state.sessions[0].cookieFlushCount).toBe(1);
+    });
+  });
+
+  test('startSession skips expired Linux cookies instead of reviving stale login state', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('expired-linux-cookie-profile');
+      const defaultProfilePath = join(profilePath, 'browsers', 'chromium', 'Default');
+      const defaultNetworkDir = join(defaultProfilePath, 'Network');
+      const defaultCookiesPath = join(defaultNetworkDir, 'Cookies');
+
+      await mkdir(defaultNetworkDir, { recursive: true });
+      createLinuxChromiumCookieDb(defaultCookiesPath, {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-next-auth.session-token',
+        isSecure: true,
+        isHttpOnly: true,
+        hasExpires: true,
+        expiresUtc: 11_644_473_600_000_000 - 1_000_000,
+        value: 'stale-session-token',
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          10324,
+        );
+
+        const response = rpcResponse(messages, 10324);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([defaultProfilePath]);
+      expect(state.sessions[0].cookieSetCalls).toEqual([]);
+      expect(state.sessions[0].cookieFlushCount).toBe(1);
+    });
+  });
+
+  test('startSession skips Linux cookies with invalid host keys', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-host-linux-cookie-profile');
+      const defaultProfilePath = join(profilePath, 'browsers', 'chromium', 'Default');
+      const defaultNetworkDir = join(defaultProfilePath, 'Network');
+      const defaultCookiesPath = join(defaultNetworkDir, 'Cookies');
+
+      await mkdir(defaultNetworkDir, { recursive: true });
+      createLinuxChromiumCookieDb(defaultCookiesPath, {
+        hostKey: 'chatgpt.com/../../evil.test',
+        name: '__Secure-next-auth.session-token',
+        value: 'bad-host-cookie',
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          10325,
+        );
+
+        const response = rpcResponse(messages, 10325);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([defaultProfilePath]);
+      expect(state.sessions[0].cookieSetCalls).toEqual([]);
+      expect(state.sessions[0].cookieFlushCount).toBe(1);
+    });
+  });
+
+  test('startSession skips oversized Chromium cookie databases instead of loading them into memory', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('oversized-linux-cookie-db-profile');
+      const defaultProfilePath = join(profilePath, 'browsers', 'chromium', 'Default');
+      const defaultNetworkDir = join(defaultProfilePath, 'Network');
+      const defaultCookiesPath = join(defaultNetworkDir, 'Cookies');
+
+      await mkdir(defaultNetworkDir, { recursive: true });
+      await writeFile(defaultCookiesPath, '');
+      await truncate(defaultCookiesPath, 64 * 1024 * 1024 + 1);
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          10326,
+        );
+
+        const response = rpcResponse(messages, 10326);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expect(state.sessions[0].cookieSetCalls).toEqual([]);
+      expect(state.sessions[0].cookieFlushCount).toBe(1);
+    });
+  });
+
+  test('startSession skips Chromium cookies with oversized values', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('oversized-linux-cookie-value-profile');
+      const defaultProfilePath = join(profilePath, 'browsers', 'chromium', 'Default');
+      const defaultNetworkDir = join(defaultProfilePath, 'Network');
+      const defaultCookiesPath = join(defaultNetworkDir, 'Cookies');
+
+      await mkdir(defaultNetworkDir, { recursive: true });
+      createLinuxChromiumCookieDb(defaultCookiesPath, {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-next-auth.session-token',
+        value: 'x'.repeat(8193),
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          10327,
+        );
+
+        const response = rpcResponse(messages, 10327);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([defaultProfilePath]);
+      expect(state.sessions[0].cookieSetCalls).toEqual([]);
+      expect(state.sessions[0].cookieFlushCount).toBe(1);
+    });
+  });
+
+  test('startSession falls back to the Chromium root when Default cookie metadata is unreadable', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-default-cookie-db-profile');
+      const chromiumProfilePath = join(profilePath, 'browsers', 'chromium');
+      const defaultProfilePath = join(chromiumProfilePath, 'Default');
+      const defaultCookiesPath = join(defaultProfilePath, 'Cookies');
+      const rootCookiesPath = join(chromiumProfilePath, 'Cookies');
+
+      await mkdir(defaultProfilePath, { recursive: true });
+      await writeFile(defaultCookiesPath, 'not-a-sqlite-database');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1033,
+        );
+
+        const response = rpcResponse(messages, 1033);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([chromiumProfilePath]);
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
+      expect(state.launchPersistentContextCalls).toEqual([]);
+      expect(rootCookiesPath).not.toBe(defaultCookiesPath);
+      expect(() => new DatabaseSync(rootCookiesPath, { readOnly: true })).toThrow();
     });
   });
 
@@ -742,6 +1840,39 @@ test.describe('modern browser automation path', () => {
         expect((response.error as { message: string }).message).toContain(
           'options.width must be a finite number between 1 and 8192',
         );
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
+  test('sessionOpen rejects timeout values above the session cap', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('oversized-session-open-timeout-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300001,
+            },
+          },
+          1051,
+        );
+
+        const response = rpcResponse(messages, 1051);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.timeout must be an integer between 1 and 300000',
+        });
       } finally {
         await shutdownServer(server);
       }
@@ -1078,6 +2209,1135 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  test('sessionEvalScript rejects unbounded resource overrides', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-eval-options-profile');
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          115,
+        );
+        const openResponse = rpcResponse(openMessages, 115);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'invalid-eval-options-profile', root: profilePath },
+            script: 'return "ok";',
+            options: { timeoutMs: 300001, memoryCapBytes: 1024 },
+          },
+          116,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 116);
+        expect(evalResponse.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.timeoutMs must be an integer between 1 and 300000',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('sessionEvalScript browser.fetch omits response bodies unless requested', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('fetch-body-privacy-profile');
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          121,
+        );
+        const openResponse = rpcResponse(openMessages, 121);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const withoutBodyMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'fetch-body-privacy-profile', root: profilePath },
+            script: 'await browser.fetch("https://example.com/api"); return "ok";',
+            options: { timeoutMs: 1000, includeBody: false },
+          },
+          122,
+        );
+        const withoutBodyResponse = rpcResponse(withoutBodyMessages, 122);
+        expect(withoutBodyResponse.result).toMatchObject({ result: 'ok' });
+
+        const withBodyMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'fetch-body-privacy-profile', root: profilePath },
+            script: 'await browser.fetch("https://example.com/api"); return "ok";',
+            options: { timeoutMs: 1000, includeBody: true },
+          },
+          123,
+        );
+        const withBodyResponse = rpcResponse(withBodyMessages, 123);
+        expect(withBodyResponse.result).toMatchObject({ result: 'ok' });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      const fetchCalls = state.executeJavaScriptCalls.filter(source =>
+        source.includes('fetch({"url":"https://example.com/api"'),
+      );
+      expect(fetchCalls).toHaveLength(2);
+      expect(fetchCalls[0]).not.toContain('await response.text()');
+      expect(fetchCalls[1]).toContain('result.body = await response.text()');
+    });
+  });
+
+  test('sessionEvalScript does not duplicate console events across repeated runs', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('repeat-eval-console-profile');
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1232,
+        );
+        const openResponse = rpcResponse(openMessages, 1232);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const firstEvalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'repeat-eval-console-profile', root: profilePath },
+            script:
+              'await browser.evaluate(() => { console.log("repeat-run-marker"); return "ok"; }); return "first";',
+            options: { timeoutMs: 1000 },
+          },
+          1233,
+        );
+        const firstEvalResponse = rpcResponse(firstEvalMessages, 1233);
+        expect(firstEvalResponse.result).toMatchObject({
+          result: 'first',
+          events: [{ type: 'console', level: 'info', text: 'repeat-run-marker' }],
+        });
+
+        const secondEvalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'repeat-eval-console-profile', root: profilePath },
+            script:
+              'await browser.evaluate(() => { console.log("repeat-run-marker"); return "ok"; }); return "second";',
+            options: { timeoutMs: 1000 },
+          },
+          1234,
+        );
+        const secondEvalResponse = rpcResponse(secondEvalMessages, 1234);
+        expect(secondEvalResponse.result).toMatchObject({
+          result: 'second',
+          events: [{ type: 'console', level: 'info', text: 'repeat-run-marker' }],
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.consoleMessages).toEqual(['repeat-run-marker', 'repeat-run-marker']);
+    });
+  });
+
+  test('sessionEvalScript rejects fetch requests to local file URLs', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('fetch-file-scheme-profile');
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1230,
+        );
+        const openResponse = rpcResponse(openMessages, 1230);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'fetch-file-scheme-profile', root: profilePath },
+            script: 'await browser.fetch("file:///etc/passwd"); return "ok";',
+            options: { timeoutMs: 1000 },
+          },
+          1231,
+        );
+        const evalResponse = rpcResponse(evalMessages, 1231);
+        expect(evalResponse.result).toMatchObject({
+          error: {
+            code: 'EVAL_ERROR',
+            message: 'fetch URL must use http: or https:',
+          },
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('sessionOpen rejects navigation to local file URLs', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('file-scheme-session-open-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'file:///etc/passwd',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1232,
+        );
+
+        const response = rpcResponse(messages, 1232);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'navigation URL must use http:, https:, or be about:blank',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
+  test('awaitLogin rejects invalid timeout overrides', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-await-login-options-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'awaitLogin',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: { timeout: 3601 },
+          },
+          117,
+        );
+
+        const response = rpcResponse(messages, 117);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.timeout must be an integer between 1 and 3600',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('awaitLogin accepts timeout=0 as the no-expiry sentinel', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('await-login-no-expiry-profile');
+      (
+        server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+      ).attachPlaywrightToBrowserInstance = async () => ({
+        addInitScript: async () => undefined,
+        reload: async () => undefined,
+        waitForLoadState: async () => undefined,
+        waitForNavigation: async () => undefined,
+        url: () => 'https://chatgpt.com',
+        $: async () => null,
+        mainFrame: () => ({ url: () => 'https://chatgpt.com' }),
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'awaitLogin',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: { timeout: 0, width: 1440, height: 960 },
+          },
+          118,
+        );
+
+        expect(messages).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              method: 'awaitLoginStatus',
+              params: {
+                provider: 'chatgpt',
+                status: 'authenticated',
+              },
+            }),
+          ]),
+        );
+
+        const response = rpcResponse(messages, 118);
+        expect(response.result).toMatchObject({
+          status: 'authenticated',
+          username: 'test-user',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].options.show).toBe(true);
+      expect(state.browserWindows[0].options.width).toBe(1440);
+      expect(state.browserWindows[0].options.height).toBe(960);
+    });
+  });
+
+  test('awaitLogin returns timeout and closes the visible login window when authentication never completes', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('await-login-timeout-profile');
+      (
+        server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+      ).attachPlaywrightToBrowserInstance = async () => ({
+        addInitScript: async () => undefined,
+        reload: async () => undefined,
+        waitForLoadState: async () => undefined,
+        waitForNavigation: async () => undefined,
+        url: () => 'https://chatgpt.com',
+        $: async () => null,
+        mainFrame: () => ({ url: () => 'https://chatgpt.com' }),
+      });
+      (
+        server as { createAdapter: () => { verifyLogin: () => Promise<{ status: string }> } }
+      ).createAdapter = () => ({
+        verifyLogin: async () => ({ status: 'logged-out' }),
+      });
+
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+        realSetTimeout(handler, timeout === 3000 ? 0 : timeout, ...args)) as typeof setTimeout;
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'awaitLogin',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: { timeout: 1, width: 1366, height: 768 },
+          },
+          1181,
+        );
+
+        expect(messages).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              method: 'awaitLoginStatus',
+              params: {
+                provider: 'chatgpt',
+                status: 'logged-out',
+              },
+            }),
+          ]),
+        );
+
+        const response = rpcResponse(messages, 1181);
+        expect(response.result).toMatchObject({
+          status: 'timeout',
+        });
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].options.show).toBe(true);
+      expect(state.browserWindows[0].closed).toBe(true);
+    });
+  });
+
+  test('awaitLogin fails fast when the visible login window is closed by the user', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('await-login-window-closed-profile');
+      (
+        server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+      ).attachPlaywrightToBrowserInstance = async () => ({
+        addInitScript: async () => undefined,
+        reload: async () => undefined,
+        waitForLoadState: async () => undefined,
+        waitForNavigation: async () => undefined,
+        url: () => 'https://chatgpt.com',
+        $: async () => null,
+        mainFrame: () => ({ url: () => 'https://chatgpt.com' }),
+      });
+      let verifyCalls = 0;
+      (
+        server as { createAdapter: () => { verifyLogin: () => Promise<{ status: string }> } }
+      ).createAdapter = () => ({
+        verifyLogin: async () => {
+          verifyCalls += 1;
+          if (verifyCalls === 1) {
+            (
+              state.browserWindows[0] as unknown as
+                | ({ closed: boolean } & { close: () => void })
+                | undefined
+            )?.close();
+          }
+          return { status: 'logged-out' };
+        },
+      });
+
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+        realSetTimeout(handler, timeout === 3000 ? 0 : timeout, ...args)) as typeof setTimeout;
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'awaitLogin',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: { timeout: 30 },
+          },
+          1182,
+        );
+
+        const response = rpcResponse(messages, 1182);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.SessionError,
+          message: 'Login window closed before authentication completed',
+        });
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].closed).toBe(true);
+    });
+  });
+
+  test('awaitLogin honors provider URL overrides for interactive login handoff', async () => {
+    const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+    process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = JSON.stringify({
+      chatgpt: 'http://127.0.0.1:4010/mock-chatgpt-login',
+    });
+
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('await-login-provider-url-override-profile');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          waitForNavigation: async () => undefined,
+          url: () => 'http://127.0.0.1:4010/mock-chatgpt-login',
+          $: async () => null,
+          mainFrame: () => ({ url: () => 'http://127.0.0.1:4010/mock-chatgpt-login' }),
+        });
+
+        try {
+          const messages = await invokeRpc(
+            server,
+            'awaitLogin',
+            {
+              provider: 'chatgpt',
+              profilePath,
+              options: { timeout: 30, width: 1280, height: 800 },
+            },
+            1182,
+          );
+
+          const response = rpcResponse(messages, 1182);
+          expect(response.result).toMatchObject({
+            status: 'authenticated',
+            username: 'test-user',
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+
+        expect(state.browserWindows[0].loadedUrls).toEqual([
+          'http://127.0.0.1:4010/mock-chatgpt-login',
+        ]);
+      });
+    } finally {
+      if (previousOverrides === undefined) {
+        delete process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+      } else {
+        process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
+      }
+    }
+  });
+
+  test('verifyLoginStatus honors provider URL overrides for cross-read tests', async () => {
+    const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+    process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = JSON.stringify({
+      chatgpt: 'http://127.0.0.1:4010/mock-chatgpt',
+    });
+
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('provider-url-override-profile');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          waitForNavigation: async () => undefined,
+          url: () => 'http://127.0.0.1:4010/mock-chatgpt',
+          $: async () => null,
+          mainFrame: () => ({ url: () => 'http://127.0.0.1:4010/mock-chatgpt' }),
+        });
+
+        try {
+          const messages = await invokeRpc(
+            server,
+            'verifyLoginStatus',
+            {
+              provider: 'chatgpt',
+              profilePath,
+              options: { timeout: 30 },
+            },
+            119,
+          );
+
+          const response = rpcResponse(messages, 119);
+          expect(response.result).toMatchObject({
+            status: 'authenticated',
+            username: 'test-user',
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+
+        expect(state.browserWindows[0].loadedUrls).toEqual(['http://127.0.0.1:4010/mock-chatgpt']);
+      });
+    } finally {
+      if (previousOverrides === undefined) {
+        delete process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+      } else {
+        process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
+      }
+    }
+  });
+
+  test('verifyLoginStatus accepts IPv6 loopback provider URL overrides', async () => {
+    const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+    process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = JSON.stringify({
+      chatgpt: 'http://[::1]:4010/mock-chatgpt',
+    });
+
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('provider-url-ipv6-override-profile');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          waitForNavigation: async () => undefined,
+          url: () => 'http://[::1]:4010/mock-chatgpt',
+          $: async () => null,
+          mainFrame: () => ({ url: () => 'http://[::1]:4010/mock-chatgpt' }),
+        });
+
+        try {
+          const messages = await invokeRpc(
+            server,
+            'verifyLoginStatus',
+            {
+              provider: 'chatgpt',
+              profilePath,
+              options: { timeout: 30 },
+            },
+            1191,
+          );
+
+          const response = rpcResponse(messages, 1191);
+          expect(response.result).toMatchObject({
+            status: 'authenticated',
+            username: 'test-user',
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+
+        expect(state.browserWindows[0].loadedUrls).toEqual(['http://[::1]:4010/mock-chatgpt']);
+      });
+    } finally {
+      if (previousOverrides === undefined) {
+        delete process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+      } else {
+        process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
+      }
+    }
+  });
+
+  test('verifyLoginStatus rejects hostname-based localhost provider URL overrides', async () => {
+    const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+    process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = JSON.stringify({
+      chatgpt: 'http://localhost:4010/mock-chatgpt',
+    });
+
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('provider-url-localhost-override-profile');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          waitForNavigation: async () => undefined,
+          url: () => 'https://chatgpt.com',
+          $: async () => null,
+          mainFrame: () => ({ url: () => 'https://chatgpt.com' }),
+        });
+
+        try {
+          const messages = await invokeRpc(
+            server,
+            'verifyLoginStatus',
+            {
+              provider: 'chatgpt',
+              profilePath,
+              options: { timeout: 30 },
+            },
+            1192,
+          );
+
+          const response = rpcResponse(messages, 1192);
+          expect(response.result).toMatchObject({
+            status: 'authenticated',
+            username: 'test-user',
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+
+        expect(state.browserWindows[0].loadedUrls).toEqual(['https://chatgpt.com/']);
+      });
+    } finally {
+      if (previousOverrides === undefined) {
+        delete process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+      } else {
+        process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
+      }
+    }
+  });
+
+  test('verifyLoginStatus accepts same-origin provider URL overrides', async () => {
+    const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+    process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = JSON.stringify({
+      chatgpt: 'https://chatgpt.com/?crossread=1',
+    });
+
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('provider-url-same-origin-override-profile');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          waitForNavigation: async () => undefined,
+          url: () => 'https://chatgpt.com/?crossread=1',
+          $: async () => null,
+          mainFrame: () => ({ url: () => 'https://chatgpt.com/?crossread=1' }),
+        });
+
+        try {
+          const messages = await invokeRpc(
+            server,
+            'verifyLoginStatus',
+            {
+              provider: 'chatgpt',
+              profilePath,
+              options: { timeout: 30 },
+            },
+            120,
+          );
+
+          const response = rpcResponse(messages, 120);
+          expect(response.result).toMatchObject({
+            status: 'authenticated',
+            username: 'test-user',
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+
+        expect(state.browserWindows[0].loadedUrls).toEqual(['https://chatgpt.com/?crossread=1']);
+      });
+    } finally {
+      if (previousOverrides === undefined) {
+        delete process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+      } else {
+        process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
+      }
+    }
+  });
+
+  test('verifyLoginStatus rejects non-loopback provider URL overrides', async () => {
+    const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+    process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = JSON.stringify({
+      chatgpt: 'https://attacker.example/phish',
+    });
+
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('provider-url-override-rejected-profile');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          waitForNavigation: async () => undefined,
+          url: () => 'https://chatgpt.com',
+          $: async () => null,
+          mainFrame: () => ({ url: () => 'https://chatgpt.com' }),
+        });
+
+        try {
+          const messages = await invokeRpc(
+            server,
+            'verifyLoginStatus',
+            {
+              provider: 'chatgpt',
+              profilePath,
+              options: { timeout: 30 },
+            },
+            120,
+          );
+
+          const response = rpcResponse(messages, 120);
+          expect(response.result).toMatchObject({
+            status: 'authenticated',
+            username: 'test-user',
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+
+        expect(state.browserWindows[0].loadedUrls).toEqual(['https://chatgpt.com/']);
+      });
+    } finally {
+      if (previousOverrides === undefined) {
+        delete process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+      } else {
+        process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
+      }
+    }
+  });
+
+  test('verifyLoginStatus falls back to the default provider URL when overrides env is malformed', async () => {
+    const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+    process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = '{"chatgpt":';
+
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('provider-url-malformed-override-profile');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          waitForNavigation: async () => undefined,
+          url: () => 'https://chatgpt.com',
+          $: async () => null,
+          mainFrame: () => ({ url: () => 'https://chatgpt.com' }),
+        });
+
+        try {
+          const messages = await invokeRpc(
+            server,
+            'verifyLoginStatus',
+            {
+              provider: 'chatgpt',
+              profilePath,
+              options: { timeout: 30 },
+            },
+            121,
+          );
+
+          const response = rpcResponse(messages, 121);
+          expect(response.result).toMatchObject({
+            status: 'authenticated',
+            username: 'test-user',
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+
+        expect(state.browserWindows[0].loadedUrls).toEqual(['https://chatgpt.com/']);
+      });
+    } finally {
+      if (previousOverrides === undefined) {
+        delete process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
+      } else {
+        process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
+      }
+    }
+  });
+
+  test('verifyLoginStatus rejects invalid viewport overrides', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-verify-login-options-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'verifyLoginStatus',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: { width: 0 },
+          },
+          118,
+        );
+
+        const response = rpcResponse(messages, 118);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.width must be a finite number between 1 and 8192',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('verifyLoginStatus rejects timeout=0 because status checks must stay bounded', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-verify-login-timeout-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'verifyLoginStatus',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: { timeout: 0 },
+          },
+          119,
+        );
+
+        const response = rpcResponse(messages, 119);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.timeout must be an integer between 1 and 300',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('verifyLoginStatus rejects prototype-property provider names', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-verify-login-provider-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'verifyLoginStatus',
+          {
+            provider: '__proto__',
+            profilePath,
+            options: { timeout: 30 },
+          },
+          1191,
+        );
+
+        const response = rpcResponse(messages, 1191);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message:
+            'Invalid provider: __proto__. Valid providers: chatgpt, claude, gemini, grok, copilot, cursor, jules',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([]);
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
+  test('startSession rejects a symlinked browsers directory inside the managed profile', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('symlinked-browsers-profile');
+      const outsideDir = join(testProfilePath('..'), 'outside-browser-store');
+
+      await mkdir(profilePath, { recursive: true });
+      await mkdir(outsideDir, { recursive: true });
+      await symlink(outsideDir, join(profilePath, 'browsers'));
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          120,
+        );
+
+        const response = rpcResponse(messages, 120);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'browsers directory must not resolve through a symbolic link',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([]);
+    });
+  });
+
+  test('startSession rejects a symlinked top-level managed profile path', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const realProfilePath = testProfilePath('real-browser-profile');
+      const symlinkProfilePath = testProfilePath('symlink-profile');
+
+      await mkdir(realProfilePath, { recursive: true });
+      await symlink(realProfilePath, symlinkProfilePath);
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath: symlinkProfilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1201,
+        );
+
+        const response = rpcResponse(messages, 1201);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'profilePath must not resolve through a symbolic link',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([]);
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
+  test('startSession rejects a symlinked chromium directory inside the managed profile', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('symlinked-chromium-profile');
+      const outsideDir = join(testProfilePath('..'), 'outside-chromium-store');
+
+      await mkdir(join(profilePath, 'browsers'), { recursive: true });
+      await mkdir(outsideDir, { recursive: true });
+      await symlink(outsideDir, join(profilePath, 'browsers', 'chromium'));
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          121,
+        );
+
+        const response = rpcResponse(messages, 121);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'chromium directory must not resolve through a symbolic link',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([]);
+    });
+  });
+
+  test('sessionOpen rejects a symlinked Default profile directory inside the managed Chromium tree', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('symlinked-default-profile');
+      const outsideDir = join(testProfilePath('..'), 'outside-default-profile');
+
+      await mkdir(join(profilePath, 'browsers', 'chromium'), { recursive: true });
+      await mkdir(outsideDir, { recursive: true });
+      await symlink(outsideDir, join(profilePath, 'browsers', 'chromium', 'Default'));
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1211,
+        );
+
+        const response = rpcResponse(messages, 1211);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'Default directory must not resolve through a symbolic link',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([]);
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
+  test('sessionOpen rejects a symlinked Chromium cookie database path', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('symlinked-cookie-db-profile');
+      const outsideCookieDb = join(testProfilePath('..'), 'outside-cookie-db');
+
+      await mkdir(join(profilePath, 'browsers', 'chromium', 'Default', 'Network'), {
+        recursive: true,
+      });
+      await mkdir(outsideCookieDb, { recursive: true });
+      await writeFile(join(outsideCookieDb, 'Cookies'), 'not-a-real-cookie-db');
+      await symlink(
+        join(outsideCookieDb, 'Cookies'),
+        join(profilePath, 'browsers', 'chromium', 'Default', 'Network', 'Cookies'),
+      );
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1212,
+        );
+
+        const response = rpcResponse(messages, 1212);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'Network/Cookies must not resolve through a symbolic link',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([]);
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
   test('startSession rejects profile paths outside the Agent Browser Profiles root', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
       const server = new AutomationRpcServer();
@@ -1106,6 +3366,42 @@ test.describe('modern browser automation path', () => {
         expect((response.error as { message: string }).message).toContain(
           'profilePath must resolve to one profile inside AGENT_BROWSER_PROFILES_DIR',
         );
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([]);
+      expect(state.browserWindows).toHaveLength(0);
+      expect(state.launchPersistentContextCalls).toEqual([]);
+    });
+  });
+
+  test('startSession rejects timeout values above the session cap', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('oversized-start-session-timeout-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300001,
+            },
+          },
+          1071,
+        );
+
+        const response = rpcResponse(messages, 1071);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.timeout must be an integer between 1 and 300000',
+        });
       } finally {
         await shutdownServer(server);
       }
@@ -1408,7 +3704,7 @@ test.describe('Provider configuration', () => {
   });
 
   test('should have correct URLs for providers', () => {
-    expect(PROVIDER_URLS.chatgpt).toBe('https://chat.openai.com');
+    expect(PROVIDER_URLS.chatgpt).toBe('https://chatgpt.com');
     expect(PROVIDER_URLS.claude).toBe('https://claude.ai');
     expect(PROVIDER_URLS.gemini).toBe('https://gemini.google.com');
     expect(PROVIDER_URLS.grok).toBe('https://x.com/i/grok');
@@ -1741,7 +4037,7 @@ test.describe('Success response format', () => {
       result: {
         sessionId: 'abc123',
         state: 'ready',
-        currentUrl: 'https://chat.openai.com',
+        currentUrl: 'https://chatgpt.com',
         provider: 'chatgpt',
         visible: false,
       } satisfies SessionStatus,
@@ -2464,5 +4760,52 @@ test.describe('Research brief error responses', () => {
 
     expect(errorResponse.error.code).toBe(-32002);
     expect(errorResponse.error.message).toContain('Adapter not available');
+  });
+});
+
+test.describe('automation runtime version enforcement', () => {
+  test('createAdapter rejects unsupported Chromium majors with typed details', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }) => {
+      const server = new AutomationRpcServer();
+      const priorChromium = process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE;
+      const priorElectron = process.env.AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE;
+      process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE = '129.0.6668.58';
+      process.env.AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE = '32.2.1';
+
+      try {
+        let captured: unknown;
+        try {
+          (server as unknown as { createAdapter: (provider: string) => unknown }).createAdapter(
+            'chatgpt',
+          );
+        } catch (error) {
+          captured = error;
+        }
+
+        expect(captured).toMatchObject({
+          code: JsonRpcErrorCode.SessionError,
+          message: expect.stringContaining('Unsupported automation browser runtime'),
+          data: expect.objectContaining({
+            code: 'UnsupportedBrowserVersion',
+            details: expect.objectContaining({
+              chromiumMajor: 129,
+              supportedChromiumMajorRange: '130-133',
+              electronVersion: '32.2.1',
+            }),
+          }),
+        });
+      } finally {
+        if (priorChromium === undefined) {
+          delete process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE;
+        } else {
+          process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE = priorChromium;
+        }
+        if (priorElectron === undefined) {
+          delete process.env.AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE;
+        } else {
+          process.env.AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE = priorElectron;
+        }
+      }
+    });
   });
 });

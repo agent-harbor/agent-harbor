@@ -2304,6 +2304,18 @@ DESCRIPTION
   agent profile's user data directory. The user logs in to AI services
   interactively; cookies are persisted directly in the profile.
 
+  This is the generic manual login/debugging command. It opens Chromium with
+  the selected profile and waits for the browser process to exit, then reports
+  which known services have cookies in that profile.
+
+  On Linux, if no usable local display is present, AH first launches a nested
+  compositor so the browser can render on a headless host. Unlike
+  `ah desktop login-session`, this command does not manage the provider-specific
+  Electron-vs-real-browser split, does not auto-exit when login is detected,
+  and is not the preferred OAuth-gated acquisition path for the M4 workflow.
+  Use `ah desktop login-session` when you need the managed interactive-login
+  flow that selects the right browser branch and surfacing mode automatically.
+
 OPTIONS
   --profile <NAME>      Target agent profile (default: "default")
   --url <URL>           Open a specific URL instead of the default start page
@@ -2321,6 +2333,11 @@ DESCRIPTION
   Import (or re-sync) AI service cookies from an installed system browser into
   an agent profile. When run without --from, enters interactive mode: discovers
   browsers with AI cookies and prompts for selection.
+
+  This is a legacy/manual utility. It does not use the newer managed
+  login-acquisition survey/import pipeline added for Linux M6 and macOS M8.
+  In particular, it skips Safari entirely and does not implement the
+  fail-closed Full Disk Access handling from the managed macOS workflow.
 
 OPTIONS
   --profile <NAME>              Target agent profile (default: "default")
@@ -2360,6 +2377,11 @@ DESCRIPTION
   Discover installed system browsers and show which profiles have AI service
   cookies (ChatGPT, Claude, Gemini, Grok). Useful for debugging before running
   import-cookies.
+
+  This discovery command is also legacy/manual: it reports Chromium-family and
+  Firefox profiles only. It does not surface Safari's Full-Disk-Access-gated
+  status, and it is not the same browser-survey path used by the managed
+  login-acquisition workflow in Linux M6/macOS M8.
 ```
 
 #### ah login/logout
@@ -2392,8 +2414,114 @@ Implemented subcommands:
 - `run-script`, `launch`, `list-apps`
 - `screenshot`, `record`, `record-start`, `record-stop`
 - `remote-view-start`, `remote-view-stop`, `remote-view-status`
+- `login-session`
 - `ocr`, `sr-start`, `sr-stop`, `sr-get-speech`, `sr-last-utterance`, `sr-navigate`, `sr-speak-element`, `sr-assert-speech`
 - `profile-create`, `profile-login`, `mcp-server`, `session`
+
+On Linux, `ah desktop login-session` chooses its surfacing mode at runtime.
+When AH is running on the user's own machine with a usable desktop session
+(`$WAYLAND_DISPLAY` or `$DISPLAY` present, no REST/remote-command environment
+active, and the CLI attached to an interactive TTY), it opens the login
+browser as a real top-level window and skips the nested-compositor/wayvnc
+remote-view stack. When AH is remote-managed, REST-backed, or otherwise
+headless/non-interactive, it uses the existing WebUI `/remote-view` flow
+backed by wayvnc + noVNC.
+
+#### ah desktop login-session
+
+```text
+ah desktop login-session [--profile <NAME>] [--service <chatgpt|claude|gemini|grok>] [--novnc <HOST:PORT>] [--vnc <HOST:PORT>]
+```
+
+DESCRIPTION
+
+Open an interactive login session for an agent-owned browser profile on Linux.
+The command reuses the managed Chromium profile under the selected Agent Browser
+Profile, waits until login is detected, and then exits. The login window is
+surfaced either as a real top-level desktop window or through the WebUI
+`/remote-view` flow, depending on where AH is running.
+
+This command remains Linux-only for the interactive-login surface. macOS M8 now
+supports browser survey plus best-effort session import through the broader
+managed login-acquisition workflow, but the macOS interactive-login surface is
+still deferred to M9.
+
+Current browser selection is provider-driven:
+
+- `gemini` launches a real Chromium-family browser with
+  `--password-store=basic` so Google-backed login can complete in a non-Electron
+  browser while still writing cookies into the managed profile. The current
+  Linux M4 browser survey accepts Google Chrome, Chromium, Microsoft Edge, or
+  Brave for this path.
+- `chatgpt`, `claude`, and `grok` keep using the Electron automation host for
+  the interactive login window in the current Linux M4 implementation.
+
+Surface selection is automatic on Linux:
+
+- Local desktop: chosen only when AH is running locally, a display server is
+  available (`$WAYLAND_DISPLAY` or `$DISPLAY`), no REST/remote-command
+  environment is active, and the CLI is attached to an interactive TTY.
+- Remote/headless: if AH is REST-backed or remote-managed, if no display is
+  available, or if stdin/stdout is non-interactive, AH keeps using the nested
+  compositor + wayvnc + noVNC path, and the user completes login through the
+  WebUI `/remote-view` page.
+
+By default the login lifetime is unbounded and ends when authentication is
+detected or the user aborts with Ctrl-C. Set `AH_LOGIN_TIMEOUT_SECS` to an
+integer in the range `0..=3600` to enforce a timeout; `0` or an unset variable
+means no timeout. For remote-view mode, `--novnc` and `--vnc` must bind to
+loopback IP literals only; `localhost` is rejected.
+
+This is also the Linux interactive-login surface used by the managed
+login-acquisition workflow from `ah ask` / `ah agent ask-expert` whenever a
+browser-backed provider needs reauthentication. On macOS today, that broader
+workflow can still recover via browser survey + best-effort session import, but
+if import fails it cannot yet surface this interactive command path. That macOS
+M8 import support currently applies to the managed login-acquisition flow, not
+to the older `ah browser-profiles discover` / `import-cookies` helpers.
+
+Prerequisites and operational notes:
+
+- The selected `--profile` must already exist as an Agent Browser Profile.
+  Create it first with `ah browser-profiles create <NAME>` when needed.
+- For `--service gemini`, AH launches a real Chromium-family browser and
+  expects one to be installed on the host. Linux M4 currently surveys for
+  Google Chrome, Chromium, Microsoft Edge, or Brave.
+- In remote-view mode, `--novnc` and `--vnc` stay loopback-only by design and
+  must use loopback IP literals (`127.0.0.1`, `::1`, or `[::1]`); hostname
+  aliases such as `localhost` are rejected.
+  The WebUI reaches noVNC through AH's same-origin `/novnc/` proxy rather than
+  by exposing those listeners directly.
+- Common failure cases are: missing profile, missing Chromium-family browser
+  for `gemini`, a login window that exits before authentication is detected, or
+  a non-loopback `--novnc`/`--vnc` endpoint in remote-view mode.
+
+OPTIONS
+
+- `--profile <NAME>`: Agent-owned browser profile to update. Default: `default`.
+- `--service <chatgpt|claude|gemini|grok>`: Service whose login page to open.
+  Default: `chatgpt`.
+- `--novnc <HOST:PORT>`: noVNC bind address for remote-view mode. Default:
+  `127.0.0.1:6080`.
+- `--vnc <HOST:PORT>`: VNC bind address for remote-view mode. Default:
+  `127.0.0.1:5900`.
+
+ARGUMENTS
+
+None.
+
+Examples
+
+```bash
+# Open a local desktop login window for the default profile.
+ah desktop login-session --service chatgpt
+
+# Launch the real Chromium login path for Gemini in a named profile.
+ah desktop login-session --profile work --service gemini
+
+# Bind a remote-view login session to 15 minutes.
+AH_LOGIN_TIMEOUT_SECS=900 ah desktop login-session --service gemini
+```
 
 ```text
 `ah onboard`
@@ -2738,6 +2866,17 @@ DESCRIPTION
   Default selection: picks the first service in the configured preference
   list that has an authenticated browser profile.
 
+  `ah ask` can also trigger the managed login-acquisition workflow.
+  `--allow-login` permits selecting a browser-backed service even when its
+  profile is not already authenticated. On Linux, if a selected browser service
+  fails with an authentication error during the query, AH runs one re-auth
+  pass: verify current status, survey installed browsers, attempt a best-effort
+  session import into the managed profile, and if that fails closed, surface
+  interactive login either on the local desktop or through WebUI
+  `/remote-view`, then retry the query once. On macOS M8, the same flow now
+  covers status, survey, and best-effort import, but interactive login
+  surfacing still waits for M9.
+
 ARGUMENTS
   QUESTION              The question to ask (optional if using --prompt-file or stdin)
 
@@ -2748,14 +2887,16 @@ OPTIONS
   --only-agents              Only query local agents (no browser services)
   --include <SERVICES>       Restrict to named services/agents (comma-separated)
   --exclude <SERVICES>       Skip named services/agents (comma-separated)
-  --allow-login              Allow services without authenticated profiles
+  --allow-login              Allow selecting services without authenticated
+                             profiles; on Linux this may surface the managed
+                             interactive-login flow, and on macOS M8 it enables
+                             survey + best-effort import before failing closed
   --model <MODEL>            Request specific model (service-dependent)
   --browser-profile <NAME>   Browser profile for auth
   --timeout <SECONDS>        Per-service timeout (default: 120)
   --stream                   Enable streaming output
   --no-stream                Disable streaming output
   --json                     JSON output mode
-  --browser-executable <PATH>  Direct Playwright (bypass Electron)
 
   Research mode:
   --deep-research            Deep research mode (formerly `ah research` behavior).
@@ -2978,14 +3119,17 @@ OPTIONS
   --parallel            Run independent milestones in parallel
   --dry-run             Show execution plan without executing
   --max-retries <N>     Max retries per milestone (default: 3)
-  --orchestrator <MODE> Outer-loop orchestration mode (Axis A):
+  --loop <MODE>         Outer-loop mode (Axis A):
                           rigid   - hardcoded implementation->review->supervisor
                                     loop (deterministic control flow)
-                          manager - the rigid loop plus a Manager agent that
-                                    injects judgment at decision points
-                          agent   - a capable agent session drives the whole
-                                    process with no fixed loop, using `ah`
-                                    commands as tools and spawning sub-agents
+                          smart   - the rigid loop plus a mostly-stateless Manager
+                                    agent that injects judgment at decision points
+                          agentic - a capable agent session drives the whole
+                                    process with no fixed loop, deciding each step
+                                    live using `ah` commands and spawning sub-agents
+                          program - the Manager writes a deterministic loop program
+                                    for the task (given the SDK + workflow examples),
+                                    which then runs (Transparent-Mode authoring)
                         (default: rigid)
   --milestone-strategy <MODE>
                         Inner per-milestone strategy (Axis B):
@@ -3012,7 +3156,7 @@ CONFIGURATION
   agent = "claude"
   max-retries = 3
   parallel = false
-  orchestrator = "rigid"          # rigid | manager | agent (Axis A)
+  loop = "rigid"                  # rigid | smart | agentic | program (Axis A)
   milestone-strategy = "auto"     # single | backlog | auto (Axis B)
 ```
 
@@ -3021,15 +3165,11 @@ plan, or a selected milestone/range). It is Level 2 of the two execution levels
 described in [Long-Horizon Task Execution → Execution Levels and the
 Rigid↔Dynamic Spectrum](Long-Horizon-Task-Execution.md#execution-levels-and-the-rigiddynamic-spectrum);
 it is invoked either by the planning workflow's implementation phase or directly
-by a user. `--orchestrator` selects a point on the rigid↔dynamic spectrum
-(Axis A) and `--milestone-strategy` selects the inner per-milestone strategy
-(Axis B). Milestone closure is performed by
+by a user. `--loop` selects a point on the rigid↔dynamic spectrum (Axis A) and
+`--milestone-strategy` selects the inner per-milestone strategy (Axis B).
+Milestone closure is performed by
 [`ah milestone complete`](#ah-milestone-complete), not by editing `:status:`
 directly.
-
-Note: the same `--orchestrator` flag name is used elsewhere in this document for
-VM backend selection; under `ah implement` it selects the outer-loop
-orchestration mode (rigid | manager | agent) and is unrelated to VM backends.
 
 ```bash
 # Execute all pending milestones
@@ -3121,7 +3261,6 @@ OPTIONS
   --model <MODEL>            Request specific model (service-dependent)
   --browser-profile <NAME>   Browser profile for auth
   --workspace <PATH>         Workspace root (default: current directory)
-  --browser-executable <PATH>  Direct Playwright (bypass Electron)
 
 CONFIGURATION
   [chat]
@@ -3177,7 +3316,6 @@ OPTIONS
   --task <TEXT>               Task description (required for coding/delegating/manager)
   --task-file <FILE>         Read task from file
   --max-turns <N>            Maximum agent loop turns (default: 50)
-  --browser-executable <PATH>  Direct Playwright (bypass Electron)
 
 CONFIGURATION
   [cloud-agent]
@@ -4860,12 +4998,6 @@ OPTIONS
   --stream                    Stream response tokens as they arrive to stderr
                               while still outputting complete response to stdout.
                               Overrides AGENT_RESEARCH_STREAM env var and config file.
-  --browser-executable <PATH> Path to a browser executable (Chromium, Chrome, or Edge)
-                              to use instead of Electron. When specified, bypasses
-                              Electron and uses Playwright directly with the browser.
-                              Useful for testing without Electron or in CI/CD.
-                              Overrides AH_AGENT_BROWSER_EXECUTABLE env var
-                              and config file.
   --deep-research             Enable deep research mode. The chat service performs
                               more thorough research with multi-step web searches
                               before responding. Supported by ChatGPT and Gemini.
@@ -4886,9 +5018,6 @@ EXAMPLES
   # Stream progress to stderr while capturing full response
   ah agent ask-expert --service claude --stream < brief.txt > answer.md
 
-  # Use a custom browser executable instead of Electron
-  echo "Research brief..." | ah agent ask-expert --browser-executable /usr/bin/chromium
-
   # Use deep research mode for thorough multi-step web research
   echo "What are the latest AI developments?" | ah agent ask-expert --service chatgpt --deep-research
 
@@ -4905,7 +5034,6 @@ CONFIGURATION
   browser-profile = "research-agent"
   timeout = 300
   stream = false
-  browser-executable = "/usr/bin/chromium"
   deep-research = false
 
   Configuration precedence (highest to lowest):
@@ -4921,17 +5049,22 @@ ENVIRONMENT VARIABLES
                                     is not set
   AGENT_RESEARCH_TIMEOUT            Request timeout in seconds
   AGENT_RESEARCH_STREAM             Enable streaming output ("true" or "false")
-  AH_AGENT_BROWSER_EXECUTABLE Path to alternative browser executable
   AGENT_RESEARCH_DEEP_RESEARCH      Enable deep research mode ("true" or "false")
 
 NOTES
-  - Requires browser automation with authenticated profile (see browser profiles)
+  - Uses browser automation with an agent-owned browser profile (see browser
+    profiles). On Linux, authentication errors can trigger one managed
+    interactive-login reacquisition pass before the request fails. On macOS M8,
+    the same recovery path now includes browser survey + best-effort session
+    import, but not yet interactive login surfacing.
+  - Browser automation always uses the Electron automation browser for request
+    execution. Deprecated browser-executable CLI/config/env overrides are
+    ignored.
   - Input is read from stdin until EOF
   - Output is written to stdout (use --stream to show progress on stderr)
   - Exit code 0 on success, non-zero on failure
   - Designed for programmatic integration with research workflows
   - Deep research mode is only supported by ChatGPT and Gemini
-  - Browser executable option supports Chromium-based browsers: Chromium, Chrome, Edge
 ```
 
 #### ah agent branch

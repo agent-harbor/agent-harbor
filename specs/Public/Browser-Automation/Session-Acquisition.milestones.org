@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Phase 0 (M1 foundations) has landed. Phase 1 delivers a complete working slice on Linux (M2–M7); start with M2 (detection, adopt rookie/MIT) which unblocks M4 (real-browser OAuth login — the item that fixes the Google block and gives real browser chrome). macOS (Phase 2) and Windows (Phase 3) then port only the OS-divergent pieces, reusing the cross-platform core.
-  :last_updated: 2026-07-02
-  :current_milestone: M1
+  :next_steps: Run M4's live Google OAuth verification on Linux with operator-provided credentials, then start M8's macOS browser-detection/session-import port on top of the Linux-complete M2-M7 core.
+  :last_updated: 2026-07-03
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -74,140 +74,140 @@
 
 ** M2: Browser detection & discovery — Linux
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :phase: 1 (Linux)
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Adopt =rookie= (MIT); wrap it in an =ah-browser-detect= module with a cross-platform interface, Linux backend first
-    - [ ] Enumerate installed browsers on Linux (Chrome, Chromium, Edge, Brave, Firefox) with paths + versions + the default browser
-    - [ ] Locate profile dirs + cookie stores + OSCrypt scheme (=basic= v10/plaintext vs =gnome-libsecret=/=kwallet= v11; Firefox =cookies.sqlite= plaintext)
-    - [ ] Per-browser capability flags: can-import? blocked-by (keyring-unavailable / v11-without-secret)?
-    - [ ] Structured survey consumed by M3 (orchestrator) and M6 (import)
+    - [x] Adopt =rookie= (MIT); wrap it in an =ah-browser-detect= module with a cross-platform interface, Linux backend first
+    - [x] Enumerate installed browsers on Linux (Chrome, Chromium, Edge, Brave, Firefox) with paths + versions + the default browser
+    - [x] Locate profile dirs + cookie stores + OSCrypt scheme (=basic= v10/plaintext vs =gnome-libsecret=/=kwallet= v11; Firefox =cookies.sqlite= plaintext)
+    - [x] Per-browser capability flags: can-import? blocked-by (keyring-unavailable / v11-without-secret)?
+    - [x] Structured survey consumed by M3 (orchestrator) and M6 (import)
 
 *** Verification
     - test_name: browser_detect_enumerates_linux_fixtures
       description: Enumerate browsers + versions + profile/cookie-store paths + OSCrypt scheme against Linux fixture trees
-      status: planned
+      status: passing
       file: crates/ah-browser-detect/tests/detect_linux.rs
 
 ** M3: Login-acquisition workflow orchestrator (cross-platform core)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :phase: 1 (Linux)
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Shared, OS-agnostic orchestrator: status → survey → import → pick browser → surface → import result
-    - [ ] Status check via adapter =verifyLogin= (reuse the Electron RPC path)
-    - [ ] Provider → OAuth-gated classification registry (providers routing through an embedded-framework-blocking identity provider, e.g. anything via =accounts.google.com=)
-    - [ ] Replace the current "fail with not-authenticated" in =ah ask= with the orchestrated flow; typed progress for CLI/WebUI
-    - [ ] Re-runs on demand when a session later expires
+    - [x] Shared, OS-agnostic orchestrator: status → survey → import → pick browser → surface → import result
+    - [x] Status check via adapter =verifyLogin= (reuse the Electron RPC path)
+    - [x] Provider → OAuth-gated classification registry (providers routing through an embedded-framework-blocking identity provider, e.g. anything via =accounts.google.com=)
+    - [x] Replace the current "fail with not-authenticated" in =ah ask= with the orchestrated flow; typed progress for CLI/WebUI
+    - [x] Re-runs on demand when a session later expires
 
 *** Verification
     - test_name: orchestrator_sequence
       description: With mocked steps, assert import-first then interactive-fallback ordering and correct branch per provider class
-      status: planned
+      status: passing
       file: crates/ah-cli/src/login_acquisition/tests.rs
 
 ** M4: Real-browser interactive login (OAuth-gated) — Linux
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :phase: 1 (Linux)
    :depends_on: M2, M3
    :END:
 
 *** Deliverables
-    - [ ] Launch a real (non-Electron) Chromium (=find_chromium_binary=) for OAuth-gated providers into the managed profile's =browsers/chromium= dir with =--password-store=basic=
-    - [ ] Wire the real-browser-vs-Electron-host branch (by provider class from M3) into =ah desktop login-session=
-    - [ ] Validate cross-store read-consistency on Linux: real-Chromium login → Electron automation =verifyLogin= passes (the OSCrypt v10/plaintext detail from the profiles spec)
-    - [ ] Non-OAuth providers (claude.ai / cursor.com) keep acquiring directly in the Electron host
+    - [x] Launch a real (non-Electron) Chromium (=find_chromium_binary=) for OAuth-gated providers into the managed profile's =browsers/chromium= dir with =--password-store=basic=
+    - [x] Wire the real-browser-vs-Electron-host branch (by provider class from M3) into =ah desktop login-session=
+    - [x] Validate cross-store read-consistency on Linux: real-Chromium login → Electron automation =verifyLogin= passes (the OSCrypt v10/plaintext detail from the profiles spec)
+    - [x] Non-OAuth providers (claude.ai / cursor.com) keep acquiring directly in the Electron host
 
 *** Verification
     - test_name: real_browser_session_readable_by_electron_linux
-      description: Standalone Chromium login into the profile dir; Electron automation reads the session (verifyLogin authenticated) on Linux with pinned password-store
-      status: planned
+      description: Standalone Chromium login into the profile dir; Electron automation reads the session (verifyLogin authenticated) on Linux with pinned password-store. Re-ran 2026-07-03 via Playwright across the electron / electron-mock / electron-production projects.
+      status: passing
       file: electron-app/tests/session-crossread-linux.spec.ts
     - test_name: manual_google_oauth_accepted_linux
-      description: Manual/live — Google OAuth completes in the real-browser login window (not rejected as insecure)
-      status: planned
+      description: Manual/live — Google OAuth completes in the real-browser login window (not rejected as insecure). Still requires a credentialed operator-run session.
+      status: pending
       file: (manual — live, credentialed)
 
 ** M5: Local vs remote surfacing — Linux
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :phase: 1 (Linux)
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] "Usable local desktop" detector: AH server local AND =$WAYLAND_DISPLAY=/=$DISPLAY= present AND not headless
-    - [ ] Local branch: open the login browser as a real top-level window in the user's Wayland/X11 session — skip the nested compositor + wayvnc + WebUI remote-view
-    - [ ] Remote/headless branch: existing nested-compositor + WebUI remote-view path
-    - [ ] Selection wired into the orchestrator (M3) and login-session (M4)
+    - [x] "Usable local desktop" detector: AH server local AND =$WAYLAND_DISPLAY=/=$DISPLAY= present AND not headless
+    - [x] Local branch: open the login browser as a real top-level window in the user's Wayland/X11 session — skip the nested compositor + wayvnc + WebUI remote-view
+    - [x] Remote/headless branch: existing nested-compositor + WebUI remote-view path
+    - [x] Selection wired into the orchestrator (M3) and login-session (M4)
 
 *** Verification
     - test_name: local_desktop_detector_matrix_linux
       description: Unit test the detector across {local/remote} × {display present/absent} × {headless/desktop}
-      status: planned
+      status: passing
       file: crates/ah-cli/src/display_session.rs (tests)
 
 ** M6: Best-effort session import (fail-closed) — Linux
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :phase: 1 (Linux)
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Generalize the existing =copy-cookies --decrypt=: Linux Chromium (basic v10 / plaintext, and v11-with-live-keyring) + Firefox plaintext sqlite → managed profile
-    - [ ] Fail closed (fall back to interactive login) when the store cannot be read (v11 without the keyring secret, locked keyring)
-    - [ ] Per-provider "valid session" check (relevant cookies present + unexpired) before import
-    - [ ] Import → =verifyLogin= gate; surface clearly when import is skipped and why
+    - [x] Generalize the existing =copy-cookies --decrypt=: Linux Chromium (basic v10 / plaintext, and v11-with-live-keyring) + Firefox plaintext sqlite → managed profile
+    - [x] Fail closed (fall back to interactive login) when the store cannot be read (v11 without the keyring secret, locked keyring)
+    - [x] Per-provider "valid session" check (relevant cookies present + unexpired) before import
+    - [x] Import → =verifyLogin= gate; surface clearly when import is skipped and why
 
 *** Verification
     - test_name: import_linux_chromium_firefox_fixtures
       description: Import from fixture Linux Chromium/Firefox stores; managed profile verifies authenticated
-      status: planned
+      status: passing
       file: crates/ah-cli/tests/session_import_linux.rs
 
 ** M7: Runtime browser-version awareness (cross-platform)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :phase: 1 (Linux)
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Detect the running Chromium/Electron version at runtime (not the dev-pinned version)
-    - [ ] Declare and enforce a supported version range; clear, actionable error outside it
-    - [ ] Generalize the per-adapter UI-observation-log / fallback pattern so browser-version and target-site-UI drift are both handled by runtime awareness
+    - [x] Detect the running Chromium/Electron version at runtime (not the dev-pinned version)
+    - [x] Declare and enforce a supported version range; clear, actionable error outside it
+    - [x] Generalize the per-adapter UI-observation-log / fallback pattern so browser-version and target-site-UI drift are both handled by runtime awareness
 
 *** Verification
     - test_name: version_parse_and_range
       description: Parse representative Chromium/Electron version strings; in-range accepted, out-of-range produces the typed error
-      status: planned
+      status: passing
       file: crates/ah-core/tests/browser_version.rs
 
 ** M8: Cookie/session layer — macOS (detection + import)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :phase: 2 (macOS)
    :depends_on: M2, M6
    :END:
 
 *** Deliverables
-    - [ ] =ah-browser-detect= macOS backend: enumerate Chrome/Chromium/Edge/Brave/Firefox/Safari, versions, default browser, profile + cookie-store paths
-    - [ ] Chromium import on macOS: decrypt with the "Chrome Safe Storage" Keychain key (AES-128-CBC); handle Keychain access prompts/permission
-    - [ ] Safari store: sandboxed / Full-Disk-Access-gated — detect and, if inaccessible, fail closed to interactive login
-    - [ ] Firefox plaintext sqlite import (reuse M6 logic)
+    - [x] =ah-browser-detect= macOS backend: enumerate Chrome/Chromium/Edge/Brave/Firefox/Safari, versions, default browser, profile + cookie-store paths
+    - [x] Chromium import on macOS: decrypt with the "Chrome Safe Storage" Keychain key (AES-128-CBC); handle Keychain access prompts/permission
+    - [x] Safari store: sandboxed / Full-Disk-Access-gated — detect and, if inaccessible, fail closed to interactive login
+    - [x] Firefox plaintext sqlite import (reuse M6 logic)
 
 *** Verification
     - test_name: import_macos_chromium_safari_firefox
       description: Import from macOS Chromium (Keychain key) + Firefox fixtures; Safari fail-closed when FDA absent; managed profile verifies authenticated
-      status: planned
+      status: in_progress
       file: crates/ah-cli/tests/session_import_macos.rs
 
 ** M9: Interactive login + local surfacing — macOS

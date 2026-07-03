@@ -35,6 +35,7 @@ pub mod health;
 pub mod implement;
 pub mod lint;
 pub mod login;
+pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
 pub mod messages;
@@ -395,8 +396,11 @@ pub enum AgentCommands {
     /// service (ChatGPT, Claude, Gemini, or Grok) via browser automation. The
     /// response is written to stdout.
     ///
-    /// Requires an authenticated browser profile. Create one with:
+    /// Uses browser automation with an agent-owned profile. Create one with:
     ///   ah browser-profiles create <name> && ah browser-profiles login --profile <name>
+    /// Authentication errors can trigger managed login reacquisition before the
+    /// query is retried. Linux currently supports the full interactive flow;
+    /// macOS M8 currently supports survey + best-effort import only.
     #[command(after_help = r#"EXAMPLES:
     # Ask Claude about a topic with streaming output
     echo "Explain how async/await works in Rust" | ah agent ask-expert --service claude --stream

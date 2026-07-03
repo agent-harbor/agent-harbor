@@ -5,11 +5,11 @@
 
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { join, dirname, resolve } from 'path';
-import { appendFileSync, mkdirSync } from 'fs';
+import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import { automationShell } from './browser-automation/automation-shell';
-import { startAutomationRpcServer } from './automation-rpc';
+import { resolveManagedAutomationUserDataDir, startAutomationRpcServer } from './automation-rpc';
 import {
   startAhWebui,
   stopAhWebui,
@@ -172,10 +172,26 @@ function getProfilePathFromArgs(): string | null {
   return null;
 }
 
+function clearStaleDevToolsActivePort(userDataDir: string): void {
+  const activePortPath = join(userDataDir, 'DevToolsActivePort');
+  try {
+    const metadata = lstatSync(activePortPath);
+    if (metadata.isFile() || metadata.isSymbolicLink()) {
+      rmSync(activePortPath, { force: true });
+    }
+  } catch {
+    // Missing/unreadable means there's nothing to clear before Electron writes
+    // its own listener metadata.
+  }
+}
+
 // In automation mode, set userData from --profile-path early (before app.whenReady)
 // so that Chromium's DevToolsActivePort file is created in the profile directory.
 // This is needed for CDP self-connection via --remote-debugging-port=0.
 if (isAutomationMode) {
+  app.commandLine.appendSwitch('remote-debugging-port', '0');
+  app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
+
   // Force the "basic" OSCrypt password store (Linux v10 / hardcoded "peanuts"
   // key) instead of letting Chromium auto-detect gnome-libsecret / kwallet.
   //
@@ -210,7 +226,9 @@ if (isAutomationMode) {
 
   const profilePath = getProfilePathFromArgs();
   if (profilePath) {
-    app.setPath('userData', profilePath);
+    const userDataDir = resolveManagedAutomationUserDataDir(profilePath);
+    app.setPath('userData', userDataDir);
+    clearStaleDevToolsActivePort(userDataDir);
   }
 }
 

@@ -1,0 +1,142 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Browser installation and cookie-store discovery for session acquisition.
+//!
+//! The Linux backend uses `rookie`'s browser path metadata as the source of
+//! truth for supported browser layouts, then augments that with Agent Harbor's
+//! own survey model: executable/version detection, default-browser resolution,
+//! profile enumeration, OSCrypt classification, and import capability flags.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use thiserror::Error;
+
+#[cfg(target_os = "linux")]
+mod linux;
+mod macos;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserId {
+    Chrome,
+    Chromium,
+    Edge,
+    Brave,
+    Firefox,
+    Safari,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserFamily {
+    Chromium,
+    Firefox,
+    Safari,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinuxKeyringBackend {
+    GnomeLibsecret,
+    Kwallet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CookieStoreScheme {
+    ChromiumBasic,
+    ChromiumV11 {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        keyring: Option<LinuxKeyringBackend>,
+    },
+    ChromiumMacosKeychain,
+    FirefoxSqlitePlaintext,
+    SafariBinaryCookies,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImportBlocker {
+    KeyringUnavailable,
+    V11WithoutSecret,
+    FullDiskAccessRequired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportCapability {
+    pub can_import: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<ImportBlocker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserProfileSurvey {
+    pub profile_name: String,
+    pub profile_dir: PathBuf,
+    pub cookie_store_path: PathBuf,
+    pub oscrypt: CookieStoreScheme,
+    pub import_capability: ImportCapability,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSurveyEntry {
+    pub id: BrowserId,
+    pub family: BrowserFamily,
+    pub display_name: String,
+    pub binary_path: PathBuf,
+    pub version: String,
+    pub is_default: bool,
+    pub profiles: Vec<BrowserProfileSurvey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSurvey {
+    pub browsers: Vec<BrowserSurveyEntry>,
+}
+
+#[derive(Debug, Error)]
+pub enum DetectError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("database error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("browser config error: {0}")]
+    Config(String),
+}
+
+pub fn survey() -> Result<BrowserSurvey, DetectError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::survey()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::survey()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err(DetectError::Config(
+            "ah-browser-detect survey() is only implemented for Linux/macOS".to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::{
+    KeyringProbe, KeyringProbeResult, LinuxDetectionContext, StaticKeyringProbe,
+    survey_with_context,
+};
+
+pub use macos::{
+    DefaultBrowserProbe, MacosDetectionContext, StaticDefaultBrowserProbe,
+    survey_with_context as survey_with_macos_context,
+};

@@ -50,6 +50,7 @@ members = [
   "crates/ah-automation-pacing",
   # Shared session-lifecycle primitives for `ah browser` and `ah desktop`
   "crates/ah-automation-sessions",
+  "crates/ah-browser-detect",
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
   "crates/ah-bot-manager",
@@ -322,6 +323,7 @@ ah-analytics = { path = "./crates/ah-analytics" }
 ah-authenticator = { path = "./crates/ah-authenticator" }
 ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-automation-sessions = { path = "./crates/ah-automation-sessions" }
+ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-cli = { path = "./crates/ah-cli" }
@@ -518,6 +520,7 @@ reqwest = { version = "0.12", default-features = false, features = [
   "stream",
   "rustls-tls",
 ] }
+rookie = "0.5.6"
 rstest = "0.23"
 # Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement
 # This is temporary until full migration to sqlx is complete (M1 milestone)

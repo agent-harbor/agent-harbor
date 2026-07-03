@@ -18,6 +18,7 @@ import {
   type Selector,
 } from '../selector.js';
 import { ChatError } from '../errors.js';
+import type { AutomationBrowserRuntime } from '../runtime.js';
 
 /**
  * Create a mock Frame for testing.
@@ -96,6 +97,11 @@ test.describe('SelectorBuilder', () => {
   test('should convert to plain Selector object', () => {
     const builder = new SelectorBuilder('[data-testid="submit"]')
       .withFallback('button[type="submit"]')
+      .withObservation({
+        observedAt: '2026-07-03',
+        browserMajorRange: { min: 130, max: 133 },
+        notes: 'Current composer UI',
+      })
       .withDescription('Submit button');
 
     const sel: Selector = builder.toSelector();
@@ -103,6 +109,13 @@ test.describe('SelectorBuilder', () => {
     expect(sel.primary).toBe('[data-testid="submit"]');
     expect(sel.fallbacks).toEqual(['button[type="submit"]']);
     expect(sel.description).toBe('Submit button');
+    expect(sel.observations).toEqual([
+      {
+        observedAt: '2026-07-03',
+        browserMajorRange: { min: 130, max: 133 },
+        notes: 'Current composer UI',
+      },
+    ]);
 
     // Should be a plain object, not SelectorBuilder
     expect(sel).not.toBeInstanceOf(SelectorBuilder);
@@ -204,12 +217,22 @@ test.describe('SelectorBuilder.waitOn', () => {
 
   test('should throw ChatError on timeout', async () => {
     const mockFrame = createMockFrame(new Map());
+    const runtime: AutomationBrowserRuntime = {
+      browserFamily: 'chromium',
+      chromium: { raw: '131.0.6778.85', major: 131, minor: 0, patch: 6778, build: 85 },
+    };
 
-    const sel = selector('[data-testid="submit"]').withDescription('Submit button');
+    const sel = selector('[data-testid="submit"]')
+      .withObservation({
+        observedAt: '2026-07-03',
+        browserMajorRange: { min: 130, max: 133 },
+        notes: 'Observed on the current supported runtime band',
+      })
+      .withDescription('Submit button');
 
     let errorCaught: unknown = null;
     try {
-      await sel.waitOn(mockFrame, { timeout: 200 });
+      await sel.waitOn(mockFrame, { timeout: 200, runtime });
     } catch (e) {
       errorCaught = e;
     }
@@ -219,6 +242,16 @@ test.describe('SelectorBuilder.waitOn', () => {
     if (ChatError.isChatError(errorCaught)) {
       expect(errorCaught.code).toBe('ElementNotFound');
       expect(errorCaught.message).toContain('Submit button');
+      expect(errorCaught.details?.runtime).toMatchObject({
+        browserFamily: 'chromium',
+      });
+      expect(errorCaught.details?.observations).toEqual([
+        {
+          observedAt: '2026-07-03',
+          browserMajorRange: { min: 130, max: 133 },
+          notes: 'Observed on the current supported runtime band',
+        },
+      ]);
     }
   });
 

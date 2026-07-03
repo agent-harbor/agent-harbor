@@ -18,6 +18,7 @@
  */
 
 import { selector } from '../selector.js';
+import { SUPPORTED_CHROMIUM_MAJOR_RANGE } from '../runtime.js';
 
 /**
  * Core selectors for Gemini chat interface.
@@ -31,6 +32,11 @@ export const geminiSelectors = {
   input: selector('div.ql-editor[contenteditable="true"]')
     .withFallback('div[role="textbox"][aria-label="Enter a prompt for Gemini"]')
     .withFallback('[contenteditable="true"]')
+    .withObservation({
+      observedAt: '2026-07-03',
+      browserMajorRange: SUPPORTED_CHROMIUM_MAJOR_RANGE,
+      notes: 'Current Gemini composer variants (Quill/editor textbox fallback)',
+    })
     .withDescription('Main prompt input (Quill contenteditable)'),
 
   /**
@@ -40,6 +46,11 @@ export const geminiSelectors = {
   submit: selector('button[aria-label="Send message"]')
     .withFallback('button.send-button')
     .withFallback('[data-testid="send-button"]')
+    .withObservation({
+      observedAt: '2026-07-03',
+      browserMajorRange: SUPPORTED_CHROMIUM_MAJOR_RANGE,
+      notes: 'Current Gemini send-button variants',
+    })
     .withDescription('Send message button'),
 
   /**
@@ -64,6 +75,11 @@ export const geminiSelectors = {
     // Legacy/alternate UI incarnation (kept as a fallback so the adapter tolerates
     // UI variance across Gemini versions).
     .withFallback('[data-message-role="model"]')
+    .withObservation({
+      observedAt: '2026-07-03',
+      browserMajorRange: SUPPORTED_CHROMIUM_MAJOR_RANGE,
+      notes: 'Current Gemini response containers plus legacy model-message fallback',
+    })
     .withDescription('Model response container'),
 
   /**

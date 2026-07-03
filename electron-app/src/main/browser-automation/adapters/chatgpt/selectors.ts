@@ -10,6 +10,7 @@
  */
 
 import { selector } from '../selector.js';
+import { SUPPORTED_CHROMIUM_MAJOR_RANGE } from '../runtime.js';
 
 /**
  * Core selectors for ChatGPT chat interface.
@@ -27,6 +28,11 @@ export const chatGptSelectors = {
     .withFallback('textarea[placeholder*="Ask anything"]')
     .withFallback('textarea[placeholder*="Message"]')
     .withFallback('[contenteditable="true"][role="textbox"]')
+    .withObservation({
+      observedAt: '2026-07-03',
+      browserMajorRange: SUPPORTED_CHROMIUM_MAJOR_RANGE,
+      notes: 'Current ChatGPT composer variants in the supported Electron/Chromium range',
+    })
     .withDescription('Main prompt input textarea'),
 
   /**
@@ -39,6 +45,11 @@ export const chatGptSelectors = {
     .withFallback('button[data-testid="send-button"]')
     .withFallback('form button[type="submit"]')
     .withFallback('button[type="submit"]')
+    .withObservation({
+      observedAt: '2026-07-03',
+      browserMajorRange: SUPPORTED_CHROMIUM_MAJOR_RANGE,
+      notes: 'Current ChatGPT send-button variants after composer-menu UI drift',
+    })
     .withDescription('Send message button'),
 
   /**
@@ -56,6 +67,11 @@ export const chatGptSelectors = {
    */
   responseContainer: selector('[data-message-author-role="assistant"]')
     .withFallback('.agent-turn')
+    .withObservation({
+      observedAt: '2026-07-03',
+      browserMajorRange: SUPPORTED_CHROMIUM_MAJOR_RANGE,
+      notes: 'Current ChatGPT assistant response containers',
+    })
     .withDescription('Assistant message container'),
 
   /**

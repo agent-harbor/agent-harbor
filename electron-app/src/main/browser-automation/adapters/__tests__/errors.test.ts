@@ -8,6 +8,7 @@
 import { test, expect } from '@playwright/test';
 import { ChatError, type ChatErrorCode } from '../errors.js';
 import { ChatFeature } from '../types.js';
+import { type AutomationBrowserRuntime } from '../runtime.js';
 
 test.describe('ChatError class', () => {
   test('should create error with code and message', () => {
@@ -145,6 +146,23 @@ test.describe('ChatError factory methods', () => {
     expect(error2.message).toBe('Element not found: Submit button ([data-testid="submit"])');
     expect(error2.details?.selector).toBe('[data-testid="submit"]');
     expect(error2.details?.description).toBe('Submit button');
+  });
+
+  test('unsupportedBrowserVersion should create correct error', () => {
+    const runtime: AutomationBrowserRuntime = {
+      browserFamily: 'chromium',
+      chromium: { raw: '129.0.6668.58', major: 129, minor: 0, patch: 6668, build: 58 },
+      electron: { raw: '32.2.1', major: 32, minor: 2, patch: 1 },
+    };
+
+    const error = ChatError.unsupportedBrowserVersion(runtime, { min: 130, max: 133 });
+
+    expect(error.code).toBe('UnsupportedBrowserVersion');
+    expect(error.message).toContain('Chromium 129.0.6668.58');
+    expect(error.message).toContain('Electron 32.2.1');
+    expect(error.message).toContain('130-133');
+    expect(error.details?.chromiumMajor).toBe(129);
+    expect(error.details?.supportedChromiumMajorRange).toBe('130-133');
   });
 
   test('navigationFailed should create correct error', () => {

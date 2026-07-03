@@ -294,7 +294,7 @@ impl AskArgs {
                  ah browser-profiles create default && ah browser-profiles login\n\n\
                  To use local agents:\n  \
                  ah ask --only-agents \"your question\"\n\n\
-                 To allow guest/anonymous access:\n  \
+                 To allow managed login acquisition:\n  \
                  ah ask --allow-login \"your question\""
             );
         }

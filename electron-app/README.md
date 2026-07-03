@@ -96,6 +96,40 @@ yarn type-check
 3. Check DevTools console for errors
 4. Test hot-reload by editing `src/main/index.ts`
 
+### Playwright Verification
+
+The Electron app includes Playwright-based automation tests. For the Linux M4
+real-browser login milestone, the key regression test is:
+
+```bash
+cd electron-app
+node ../node_modules/playwright/cli.js test tests/session-crossread-linux.spec.ts --grep real_browser_session_readable_by_electron_linux
+```
+
+This Linux-only test logs in through a real Chromium-family browser into an
+Agent Browser Profile, then launches the Electron automation host against that
+same profile and verifies the session can be read back successfully.
+
+Prerequisites:
+
+- A built Electron app (`yarn build:dev` is sufficient for local verification).
+- A system Chromium-family browser on `PATH`, or `CHROMIUM_PATH` set.
+- Either an existing display (`DISPLAY`/`WAYLAND_DISPLAY`) or both `Xvfb` and
+  `xdpyinfo` available on `PATH` so the test can provision and verify a
+  temporary X display.
+
+### Automation Runtime Compatibility
+
+The browser-automation adapters now validate the **live** Electron/Chromium
+runtime rather than assuming the dev-pinned version. Current M7 support accepts
+Chromium majors `130-133`; out-of-range runtimes fail with an explicit
+unsupported-browser-version error so selector drift is not misdiagnosed.
+
+For parser and range tests outside a real Electron process, use
+`AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE` and
+`AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE` to inject representative version
+strings. Normal runtime behavior should rely on `process.versions`.
+
 ### Native Addon Testing
 
 To verify Rust native addon integration:

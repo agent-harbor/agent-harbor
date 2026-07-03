@@ -1,0 +1,26 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-browser-detect"
+description = "Cross-platform browser installation and cookie-store discovery for session acquisition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+glob = { workspace = true }
+rookie = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+which = { workspace = true }
+zbus = "3"
+zvariant = "3"
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -18,6 +18,8 @@
 import type { Frame } from 'playwright';
 import { ChatError } from './errors.js';
 import type { Selector, SelectorBuilder } from './selector.js';
+import type { AutomationBrowserRuntime } from './runtime.js';
+import { detectAutomationBrowserRuntime } from './runtime.js';
 import {
   type ChatCapabilities,
   type ChatFeature,
@@ -429,11 +431,20 @@ export class ChatSession {
 export abstract class ChatServiceAdapter
   implements ChatCapabilities, ChatInterface, ChatHistoryProvider
 {
+  protected readonly runtimeContext: AutomationBrowserRuntime;
+
   /**
    * Create a new ChatServiceAdapter.
    */
-  constructor() {
-    // No-op — adapters are stateless factories for selectors and operations.
+  constructor(runtimeContext?: AutomationBrowserRuntime) {
+    this.runtimeContext = runtimeContext ?? detectAutomationBrowserRuntime();
+  }
+
+  /**
+   * Return the detected Electron/Chromium runtime backing this adapter.
+   */
+  runtimeAwareness(): AutomationBrowserRuntime {
+    return this.runtimeContext;
   }
 
   // ============================================================================

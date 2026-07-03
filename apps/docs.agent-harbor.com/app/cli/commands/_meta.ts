@@ -37,6 +37,9 @@ export default {
   credentials: {
     title: 'credentials',
   },
+  'desktop-login-session': {
+    title: 'desktop login-session',
+  },
   codex: {
     title: 'codex',
   },

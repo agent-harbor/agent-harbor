@@ -143,6 +143,8 @@ pub struct WayvncProvider {
     novnc: Option<Child>,
     /// PID of the `wayvnc` host process (the primary remote-view host).
     host_pid: Option<u32>,
+    wayland_display_override: Option<String>,
+    xdg_runtime_dir_override: Option<String>,
 }
 
 impl WayvncProvider {
@@ -153,16 +155,38 @@ impl WayvncProvider {
             wayvnc: None,
             novnc: None,
             host_pid: None,
+            wayland_display_override: None,
+            xdg_runtime_dir_override: None,
         }
     }
 
+    pub fn with_session_env(
+        mut self,
+        wayland_display: impl Into<String>,
+        xdg_runtime_dir: Option<String>,
+    ) -> Self {
+        self.wayland_display_override = Some(wayland_display.into());
+        self.xdg_runtime_dir_override = xdg_runtime_dir;
+        self
+    }
+
     /// Resolve the Wayland display of the session to attach to.
-    fn wayland_display() -> Result<String, String> {
+    fn wayland_display(&self) -> Result<String, String> {
+        if let Some(display) = &self.wayland_display_override {
+            return Ok(display.clone());
+        }
+
         std::env::var("WAYLAND_DISPLAY").map_err(|_| {
             "WAYLAND_DISPLAY is not set; wayvnc requires a running wlroots (sway) \
              compositor session. Start a desktop session first."
                 .to_string()
         })
+    }
+
+    fn xdg_runtime_dir(&self) -> Option<String> {
+        self.xdg_runtime_dir_override
+            .clone()
+            .or_else(|| std::env::var("XDG_RUNTIME_DIR").ok())
     }
 }
 
@@ -188,8 +212,8 @@ impl RemoteViewOperations for WayvncProvider {
             return Ok(self.status());
         }
 
-        let display = Self::wayland_display()?;
-        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        let display = self.wayland_display()?;
+        let runtime_dir = self.xdg_runtime_dir().unwrap_or_default();
 
         // Use a free VNC port (the default 5900 is usually taken by a VM
         // console on hosts running libvirt/QEMU).

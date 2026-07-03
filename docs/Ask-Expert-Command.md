@@ -38,7 +38,7 @@ The ask-expert command requires the Agent Harbor GUI (Electron app) to be instal
 
 ### 2. Browser Profile
 
-You need an authenticated browser profile. Create one with:
+You need an agent-owned browser profile. Create one with:
 
 ```bash
 # Create a profile and log in to your preferred chat service
@@ -51,6 +51,12 @@ ah browser-profiles login --profile my-research-profile
 ```
 
 During profile setup, log in to the chat service you plan to use (e.g., claude.ai for Claude).
+If a session later expires, `ah agent ask-expert` can attempt one managed
+login-reacquisition pass automatically before the request fails. On Linux this
+includes interactive login surfacing, and you can also open that flow directly
+with `ah desktop login-session --profile <name> --service <chatgpt|claude|gemini|grok>`.
+On macOS M8 the recovery path now includes browser survey plus best-effort
+session import, but not yet the interactive `desktop login-session` surface.
 
 ## Usage
 
@@ -188,20 +194,39 @@ echo "What's the best approach for rate limiting in a REST API?" | \
 ah browser-profiles create xyz
 ah browser-profiles login --profile xyz
 
+# Or on Linux M4, create the profile and open the managed login flow directly
+ah browser-profiles create xyz
+ah desktop login-session --profile xyz --service claude
+
 # Or use the default profile
 ah agent ask-expert  # Uses 'default' profile
 ```
 
 ### Authentication Failed
 
-**Error:** `Authentication failed for claude. Please run 'ah browser-profiles login --services claude'`
+**Error:** authentication failed or the existing session expired
 
 **Solution:**
 
-1. Open the browser to log in: `ah browser-profiles login --services claude`
-2. Navigate to the chat service (e.g., claude.ai)
-3. Log in with your credentials
-4. Close the browser when done
+1. Rerun the command once so Agent Harbor can attempt its managed recovery path.
+2. On Linux M4, that recovery path is: status check, browser survey, best-effort session import, then interactive login if needed.
+3. On macOS M8, that recovery path is: status check, browser survey, and best-effort session import. Interactive `ah desktop login-session` surfacing is still pending until M9, so a failed macOS recovery still requires manual reauthentication.
+4. If you want to refresh the profile manually, open it with `ah browser-profiles login --profile <name>`.
+5. Navigate to the chat service (e.g., `claude.ai`) and log in with your credentials.
+6. Close the browser when done, then rerun `ah agent ask-expert`.
+
+### macOS Safari / Full Disk Access
+
+macOS M8 surveys Safari in addition to Chromium-family browsers and Firefox,
+but Safari cookie import is permission-gated. If Agent Harbor cannot read
+`~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies`,
+it fails closed instead of assuming Safari is importable.
+
+Use one of these recovery paths:
+
+1. Grant Full Disk Access to the app or terminal invoking Agent Harbor, then rerun `ah agent ask-expert`.
+2. If you do not want to change Full Disk Access, reauthenticate the managed profile manually with `ah browser-profiles login --profile <name>`.
+3. If a Chromium-family or Firefox profile already has a valid session, rerunning the request may let Agent Harbor import from that browser instead.
 
 ### Request Timeout
 
@@ -237,8 +262,19 @@ This warning appears when the profile's saved login expectations don't match the
 
 ```bash
 # Re-login to the needed service
+ah desktop login-session --profile my-profile --service claude
+
+# Or use the generic profile-login command
 ah browser-profiles login --profile my-profile --services claude
 ```
+
+On macOS M8, this warning can also appear after browser survey if Safari is the
+best candidate but its cookie store is not readable. Safari session import
+fails closed when Full Disk Access blocks
+`~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies`.
+In that case, either grant Full Disk Access to the invoking app/terminal and
+rerun the request, or reauthenticate the managed profile manually with
+`ah browser-profiles login`.
 
 ## Architecture
 

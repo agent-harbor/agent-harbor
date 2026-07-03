@@ -144,6 +144,32 @@ export AH_SANDBOX_ALLOW_NETWORK="true"
 | `ui`                   | Default UI (tui/webui)                   | tui     |
 | `log-level`            | Log verbosity                            | info    |
 
+### Browser-Backed AI Queries
+
+These keys control whether `ah ask` and `ah research` may recover from an
+unauthenticated managed browser profile by invoking the managed login-acquisition
+workflow.
+
+```toml
+[ask]
+allow-login = true
+browser-profile = "default"
+
+[research]
+allow-login = true
+```
+
+- `ask.allow-login`: lets `ah ask` pick a browser-backed service even when the
+  managed profile is not already authenticated.
+- `research.allow-login`: same behavior for `ah research`.
+- `ask.browser-profile`: chooses which Agent Browser Profile participates in the
+  status check / survey / import / interactive-login flow.
+
+On Linux, enabling these keys allows AH to retry via browser survey, best-effort
+session import, and, if needed, `ah desktop login-session`. On macOS M8, the
+same keys enable status check, browser survey, and best-effort import, but the
+interactive-login fallback is still unavailable until M9.
+
 ### Filesystem
 
 | Key                       | Description       | Default |

@@ -24,6 +24,22 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
+enum VerifyDisplaySession<'a> {
+    Borrowed(&'a crate::display_session::DisplaySession),
+    Owned(crate::display_session::DisplaySession),
+}
+
+impl std::ops::Deref for VerifyDisplaySession<'_> {
+    type Target = crate::display_session::DisplaySession;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(session) => session,
+            Self::Owned(session) => session,
+        }
+    }
+}
+
 // =============================================================================
 // ANSI Terminal Formatting Support
 // =============================================================================
@@ -281,7 +297,7 @@ impl std::fmt::Display for ChatService {
 /// Configuration precedence (highest to lowest):
 /// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`, `--deep-research`)
 /// 2. Environment variables (`AGENT_RESEARCH_SERVICE`, `AGENT_RESEARCH_PROFILE`,
-///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AH_AGENT_BROWSER_EXECUTABLE`,
+///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`,
 ///    `AGENT_RESEARCH_DEEP_RESEARCH`)
 /// 3. Configuration file (`[research]` section in ah.toml or ~/.config/agent-harbor/config.toml)
 /// 4. Built-in defaults (chatgpt, 300s timeout, no streaming, Electron browser, no deep research)
@@ -1047,6 +1063,19 @@ pub(crate) struct AwaitLoginResponse {
     pub(crate) username: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VerifyLoginStatusResponse {
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) username: Option<String>,
+}
+
+fn append_cdp_loopback_flags(cmd: &mut Command) {
+    cmd.arg("--remote-debugging-port=0");
+    cmd.arg("--remote-debugging-address=127.0.0.1");
+}
+
 impl ElectronRpcClient {
     /// Spawn Electron in automation mode and create an RPC client.
     ///
@@ -1091,8 +1120,9 @@ impl ElectronRpcClient {
         }
 
         // Enable Chrome DevTools Protocol so Playwright can connect to this
-        // Electron instance via connectOverCDP() — no second Electron needed.
-        cmd.arg("--remote-debugging-port=0");
+        // Electron instance via connectOverCDP() while keeping the debugging
+        // listener pinned to loopback.
+        append_cdp_loopback_flags(&mut cmd);
 
         #[cfg(unix)]
         {
@@ -1368,6 +1398,55 @@ impl ElectronRpcClient {
                     {
                         eprintln!("  login status: {status}");
                     }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn call_verify_login_status(
+        &mut self,
+        provider: &str,
+        profile_path: &std::path::Path,
+        timeout: Duration,
+    ) -> Result<VerifyLoginStatusResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = JsonRpcRequest::new(
+            "verifyLoginStatus",
+            serde_json::json!({
+                "provider": provider,
+                "profilePath": profile_path.to_string_lossy(),
+                "options": { "timeout": timeout.as_secs() },
+            }),
+            id,
+        );
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+        stdin.flush()?;
+
+        let deadline = Instant::now() + timeout + Duration::from_secs(30);
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timed out waiting for verifyLoginStatus response",
+            )?
+            else {
+                anyhow::bail!("Electron process exited unexpectedly");
+            };
+            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
+                if response.id == Some(id) {
+                    if let Some(error) = response.error {
+                        return Err(anyhow!(
+                            "RPC error (code {}): {}",
+                            error.code,
+                            error.message
+                        ));
+                    }
+                    if let Some(result) = response.result {
+                        return serde_json::from_value(result)
+                            .context("Failed to parse verifyLoginStatus response");
+                    }
+                    anyhow::bail!("verifyLoginStatus response has neither result nor error");
                 }
             }
         }
@@ -1911,8 +1990,103 @@ pub(crate) fn query_chat_service(
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
+    let result = query_chat_service_once(
+        question,
+        service,
+        profile_path,
+        timeout_secs,
+        stream,
+        deep_research,
+        thinking_level,
+        display_session,
+    );
 
-    // Find Electron binary
+    match result {
+        Ok(response) => Ok(ProviderResult {
+            provider: service.to_string(),
+            content: response.content,
+            model: response.model,
+            duration_ms: Some(response.duration_ms.unwrap_or(start.elapsed().as_millis() as u64)),
+            error: None,
+        }),
+        Err(error) if is_authentication_error(&error) => {
+            let runtime = crate::login_acquisition::DefaultLoginAcquisitionRuntime::new();
+            let orchestrator = crate::login_acquisition::LoginAcquisitionOrchestrator::new(runtime);
+            let reacquire = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let mut reporter = crate::login_acquisition::StderrProgressReporter;
+                    orchestrator
+                        .ensure_authenticated(
+                            service,
+                            profile_path.to_path_buf(),
+                            crate::login_acquisition::LoginAcquisitionTrigger::SessionExpired,
+                            &mut reporter,
+                        )
+                        .await
+                });
+            match reacquire {
+                Ok(_) => match query_chat_service_once(
+                    question,
+                    service,
+                    profile_path,
+                    timeout_secs,
+                    stream,
+                    deep_research,
+                    thinking_level,
+                    display_session,
+                ) {
+                    Ok(response) => Ok(ProviderResult {
+                        provider: service.to_string(),
+                        content: response.content,
+                        model: response.model,
+                        duration_ms: Some(
+                            response.duration_ms.unwrap_or(start.elapsed().as_millis() as u64),
+                        ),
+                        error: None,
+                    }),
+                    Err(retry_error) => Ok(ProviderResult {
+                        provider: service.to_string(),
+                        content: String::new(),
+                        model: None,
+                        duration_ms: Some(start.elapsed().as_millis() as u64),
+                        error: Some(retry_error.to_string()),
+                    }),
+                },
+                Err(reacquire_error) => Ok(ProviderResult {
+                    provider: service.to_string(),
+                    content: String::new(),
+                    model: None,
+                    duration_ms: Some(start.elapsed().as_millis() as u64),
+                    error: Some(format!(
+                        "{}; login acquisition failed: {}",
+                        error, reacquire_error
+                    )),
+                }),
+            }
+        }
+        Err(error) => Ok(ProviderResult {
+            provider: service.to_string(),
+            content: String::new(),
+            model: None,
+            duration_ms: Some(start.elapsed().as_millis() as u64),
+            error: Some(error.to_string()),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_chat_service_once(
+    question: &str,
+    service: ChatService,
+    profile_path: &std::path::Path,
+    timeout_secs: u64,
+    stream: bool,
+    deep_research: bool,
+    thinking_level: ah_config_types::ask::ThinkingLevel,
+    display_session: &crate::display_session::DisplaySession,
+) -> Result<SubmitResearchBriefResponse> {
     let electron_config = find_electron_for_automation().map_err(|e| {
         anyhow!(
             "Could not find Electron: {}\n\
@@ -1922,14 +2096,7 @@ pub(crate) fn query_chat_service(
         )
     })?;
 
-    // Spawn Electron RPC client with the display session providing the
-    // Wayland display (nested compositor in headless, native display otherwise).
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
-
-    // Wait for RPC server to be ready. Electron cold-start (vite bundle load +
-    // Chromium spawn) can exceed 30s on a heavily loaded host (parallel builds /
-    // test suites), so allow a generous window; overridable via
-    // AH_ELECTRON_READY_TIMEOUT_SECS.
     let ready_timeout = Duration::from_secs(
         std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
             .ok()
@@ -1941,7 +2108,6 @@ pub(crate) fn query_chat_service(
         return Err(err);
     }
 
-    // Prepare RPC request parameters
     let params = SubmitResearchBriefParams {
         provider: service.to_provider_string(),
         profile_path: profile_path.to_string_lossy().to_string(),
@@ -1954,32 +2120,149 @@ pub(crate) fn query_chat_service(
         }),
     };
 
-    // Call RPC method
     let timeout = Duration::from_secs(timeout_secs);
     let result = client.call_submit_research_brief(params, stream, timeout);
 
-    // Shutdown Electron gracefully
     if let Err(e) = client.shutdown() {
         debug!(error = %e, "Error during Electron shutdown (non-fatal)");
     }
 
-    let elapsed_ms = start.elapsed().as_millis() as u64;
+    result
+}
 
-    match result {
-        Ok(response) => Ok(ProviderResult {
-            provider: service.to_string(),
-            content: response.content,
-            model: response.model,
-            duration_ms: Some(response.duration_ms.unwrap_or(elapsed_ms)),
-            error: None,
-        }),
-        Err(e) => Ok(ProviderResult {
-            provider: service.to_string(),
-            content: String::new(),
-            model: None,
-            duration_ms: Some(elapsed_ms),
-            error: Some(e.to_string()),
-        }),
+fn is_authentication_error(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.contains("Not authenticated") || message.contains("AuthenticationFailed")
+}
+
+#[cfg(test)]
+mod authentication_error_tests {
+    use super::is_authentication_error;
+    use anyhow::anyhow;
+
+    #[test]
+    fn detects_both_supported_authentication_error_signatures() {
+        assert!(is_authentication_error(&anyhow!(
+            "Not authenticated with provider"
+        )));
+        assert!(is_authentication_error(&anyhow!(
+            "RPC error (code -32003): AuthenticationFailed"
+        )));
+    }
+
+    #[test]
+    fn ignores_non_authentication_failures() {
+        assert!(!is_authentication_error(&anyhow!(
+            "Timed out waiting for provider response"
+        )));
+    }
+}
+
+#[cfg(test)]
+mod electron_spawn_flag_tests {
+    use super::append_cdp_loopback_flags;
+    use std::process::Command;
+
+    #[test]
+    fn cdp_listener_is_pinned_to_loopback() {
+        let mut command = Command::new("electron");
+        append_cdp_loopback_flags(&mut command);
+
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.contains(&"--remote-debugging-port=0".to_string()));
+        assert!(args.contains(&"--remote-debugging-address=127.0.0.1".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod verify_display_session_tests {
+    use super::resolve_verify_display_session;
+    use crate::display_session::DisplaySession;
+    use anyhow::{Result, anyhow};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reuses_existing_display_session_without_reinitializing() {
+        let session = DisplaySession::for_test_wayland("wayland-test-verify");
+        let ensure_calls = AtomicUsize::new(0);
+
+        let resolved =
+            resolve_verify_display_session(Some(&session), || -> Result<DisplaySession> {
+                ensure_calls.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("should not be called"))
+            })
+            .expect("reuses provided display session");
+
+        assert!(std::ptr::eq(&*resolved, &session));
+        assert_eq!(ensure_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+pub(crate) fn verify_chat_service_login(
+    service: ChatService,
+    profile_path: &std::path::Path,
+) -> Result<crate::login_acquisition::LoginCheck> {
+    verify_chat_service_login_with_display_session(service, profile_path, None)
+}
+
+pub(crate) fn verify_chat_service_login_with_display_session(
+    service: ChatService,
+    profile_path: &std::path::Path,
+    display_session: Option<&crate::display_session::DisplaySession>,
+) -> Result<crate::login_acquisition::LoginCheck> {
+    let electron_config = find_electron_for_automation().map_err(|e| {
+        anyhow!(
+            "Could not find Electron: {}\n\
+             The command requires the Agent Harbor GUI to be installed,\n\
+             or to be run from a dev workspace with a built electron-app.",
+            e
+        )
+    })?;
+    let display_session = resolve_verify_display_session(
+        display_session,
+        crate::display_session::DisplaySession::ensure,
+    )?;
+    let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, &display_session)?;
+    let ready_timeout = Duration::from_secs(
+        std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120),
+    );
+    if let Err(err) = client.wait_for_ready(ready_timeout) {
+        let _ = client.shutdown();
+        return Err(err);
+    }
+    let result = client.call_verify_login_status(
+        &service.to_provider_string(),
+        profile_path,
+        Duration::from_secs(30),
+    );
+    if let Err(e) = client.shutdown() {
+        debug!(error = %e, "Error during Electron shutdown (non-fatal)");
+    }
+    let result = result?;
+    Ok(crate::login_acquisition::LoginCheck {
+        authenticated: result.status == "authenticated",
+        username: result.username,
+        status: result.status,
+    })
+}
+
+fn resolve_verify_display_session<'a, F>(
+    existing_session: Option<&'a crate::display_session::DisplaySession>,
+    ensure_session: F,
+) -> Result<VerifyDisplaySession<'a>>
+where
+    F: FnOnce() -> Result<crate::display_session::DisplaySession>,
+{
+    match existing_session {
+        Some(session) => Ok(VerifyDisplaySession::Borrowed(session)),
+        None => ensure_session().map(VerifyDisplaySession::Owned),
     }
 }
 
@@ -2610,7 +2893,10 @@ impl AskExpertArgs {
                 service = %resolved.service,
                 expected_origin = %expected_origin,
                 "Profile may not be authenticated for {}. \
-                 Consider running 'ah browser-profiles login' first.",
+                 Consider `ah desktop login-session --profile {} --service {}` on Linux M4, \
+                 or `ah browser-profiles login` for manual profile setup.",
+                resolved.service,
+                profile.name,
                 resolved.service
             );
         }
@@ -2670,11 +2956,16 @@ impl AskExpertArgs {
                     || error_str.contains("AuthenticationFailed")
                 {
                     anyhow::bail!(
-                        "Authentication failed for {}. \
-                         Please run 'ah browser-profiles login --services {}' to log in to {}.",
+                        "Authentication failed for {}. Rerun once and let Agent Harbor try \
+                         managed login reacquisition automatically. On Linux, you can also run \
+                         'ah desktop login-session --profile {} --service {}'. On macOS M8, \
+                         reacquisition currently covers browser survey + best-effort session \
+                         import only. You can still use 'ah browser-profiles login --profile \
+                         {}' for manual profile setup.",
                         resolved.service,
+                        profile.name,
                         resolved.service.to_string().to_lowercase(),
-                        resolved.service.expected_origin()
+                        profile.name
                     );
                 }
                 if error_str.contains("timed out") || error_str.contains("Timeout") {
@@ -2746,12 +3037,14 @@ impl AskExpertArgs {
                     "Browser profile '{}' not found at: {}\n\n\
                      To create this profile:\n\
                      1. Run: ah browser-profiles create {}\n\
-                     2. Run: ah browser-profiles login --profile {}\n\
+                     2. Then either run: ah browser-profiles login --profile {}\n\
+                        or on Linux M4: ah desktop login-session --profile {} --service <chatgpt|claude|gemini|grok>\n\
                      3. Log in to the required service in the opened browser\n\n\
                      Or set {} to use a different profile, \
                      or set {} to use a custom profiles directory.",
                     name,
                     path.display(),
+                    name,
                     name,
                     name,
                     agent_browser_profiles::ENV_DEFAULT_PROFILE,

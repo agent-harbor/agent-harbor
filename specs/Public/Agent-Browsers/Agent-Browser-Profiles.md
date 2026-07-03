@@ -174,6 +174,15 @@ When an operation needs an authenticated provider session (e.g. `ah ask`, usage 
 Agent Harbor does **not** assume the managed profile is logged in. It follows this
 sequence:
 
+> **Current implementation status:** Linux now performs the full status check →
+> browser survey → best-effort import → interactive fallback sequence. macOS M8
+> now implements the survey + best-effort import slice of that flow for
+> Chromium-family, Firefox, and Safari detection (with Safari failing closed
+> when Full Disk Access blocks the cookie store), but macOS interactive login
+> surfacing remains deferred to M9. On both implemented platforms, import
+> verifies the imported session before proceeding and fails closed when the
+> source store is unreadable, permission-gated, or lacks a valid session.
+
 1. **Check the managed profile's login status.** Drive the automation browser at the
    provider and run the adapter's `verifyLogin`. If authenticated, proceed — done.
 2. **Survey the user's installed browsers.** If not authenticated, enumerate the browsers
@@ -187,15 +196,19 @@ sequence:
    the OSCrypt/re-encoding rules below (it fails closed for App-Bound-Encrypted Chrome,
    Device-Bound sessions, or sandboxed Safari stores).
 4. **Otherwise, pick a browser AH can drive for interactive login.** For **OAuth-gated
-   providers** (e.g. any account signing in through `accounts.google.com`) this MUST be a
-   **real, non-Electron browser** — Google blocks embedded frameworks; other providers'
-   native flows may use the Electron host. (See the strategy doc.)
+   providers** this MUST be a **real, non-Electron browser** — Google blocks embedded
+   frameworks; other providers' native flows may use the Electron host. In the current
+   Linux M4 implementation, the provider-class registry routes **Gemini** to the real
+   Chromium path and keeps `chatgpt`, `claude`, and `grok` on the Electron-hosted path.
+   The Linux browser survey currently recognizes Google Chrome, Chromium, Microsoft Edge,
+   and Brave as candidates for that real-browser branch. (See the strategy doc.)
 5. **Surface the login to the user — locally or via remote view, decided at runtime by
    *where the AH server runs*:**
    - **AH server on the user's own machine (local):** a real desktop session exists, so
      **skip the nested compositor / VNC entirely** and open the login browser as a **real
      top-level window in the user's desktop session**. The user drives it directly, with
-     full native browser chrome.
+     full native browser chrome. The current Linux detector requires a display server
+     (`$WAYLAND_DISPLAY` or `$DISPLAY`) and an interactive CLI TTY before taking this path.
    - **AH server remote / headless (not the user's machine):** there is no user-visible
      desktop, so drive the login window inside AH's **hidden desktop session** (nested
      compositor) and ask the user to complete the login through the **WebUI remote view**
@@ -209,7 +222,10 @@ sequence:
    using the same-store or re-encoding rules in
    [Cookie Encryption and the OSCrypt Password Store](#cookie-encryption-and-the-oscrypt-password-store-linux)
    below. If the login browser *is* the managed profile's browser on the *same* profile
-   directory, no transfer is needed.
+   directory, no transfer is needed. On Linux, this is still a no-op for the
+   real-browser branch because standalone Chromium already writes directly into the
+   managed profile's `browsers/chromium` directory; M6 additionally covers
+   best-effort cross-browser import from surveyed Chromium-family and Firefox stores.
 
 Steps 2–3 are the zero-friction fast path; steps 4–6 are the reliable fallback. The whole
 sequence re-runs on demand whenever a session later expires.

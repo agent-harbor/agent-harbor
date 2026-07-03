@@ -92,7 +92,7 @@ agent-preference = ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
 timeout = 120                # Per-service timeout in seconds
 stream = true                # Enable streaming output
 thinking-level = "instant"   # instant | think | xthink | deep-think
-allow-login = false           # Allow guest/anonymous access
+allow-login = false           # Permit managed login acquisition
 browser-profile = "default"  # Browser profile for auth
 ```
 
@@ -101,9 +101,13 @@ browser-profile = "default"  # Browser profile for auth
 - `ask.timeout`: Default timeout per service in seconds (default: 120).
 - `ask.stream`: Enable/disable streaming output (default: true).
 - `ask.thinking-level`: Default reasoning depth (`instant`, `think`, `xthink`, `deep-think`). Default: `instant`.
-- `ask.allow-login`: Allow using services without authenticated browser profiles (default: false).
+- `ask.allow-login`: Allow selecting browser-backed services even when their
+  managed profile is not already authenticated. On Linux this can surface the
+  managed interactive-login flow (`ah desktop login-session`) before the
+  request is retried. On macOS M8 it enables the same status-check, browser
+  survey, and best-effort session-import flow, but interactive login still
+  fails closed until M9 lands (default: false).
 - `ask.browser-profile`: Browser profile name for authentication.
-- `ask.browser-executable`: Path to alternative browser executable.
 
 ### `[research]` Section (Extended)
 
@@ -120,7 +124,7 @@ deep-research = true                    # (existing) Default: true for ah resear
 thinking-level = "deep-think"           # (new) Default: deep-think for research
 output-dir = "."                        # (new) Default output directory
 filename-template = "{topic}-{provider}.md"  # (new) Template for batch filenames
-allow-login = false                     # (new) Allow guest access
+allow-login = false                     # (new) Permit managed login acquisition
 ```
 
 New keys:
@@ -130,7 +134,11 @@ New keys:
 - `research.thinking-level`: Default thinking level (`instant`, `think`, `xthink`, `deep-think`). Default: `deep-think`.
 - `research.output-dir`: Directory for batch output files.
 - `research.filename-template`: Template with placeholders `{topic}`, `{provider}`, `{model}`, `{date}`, `{timestamp}`.
-- `research.allow-login`: Allow guest/anonymous service access.
+- `research.allow-login`: Allow selecting browser-backed services even when
+  their managed profile is not already authenticated. On Linux this can surface
+  the managed interactive-login flow before retrying the request. On macOS M8
+  it enables status-check, browser-survey, and best-effort import recovery, but
+  interactive login still fails closed until M9.
 
 ### Behavior
 

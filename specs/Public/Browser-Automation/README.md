@@ -100,6 +100,13 @@ login → import result — is specified in
    The most durable form of import is a **user-installed browser extension** that reads
    the session via the legitimate extension API (survives App-Bound Encryption; works on
    Chromium/Firefox, not Safari), rather than raw cookie-DB extraction.
+   In the current implementation, AH performs this stage on Linux for surveyed
+   Chromium-family and Firefox profiles, and on macOS for surveyed
+   Chromium-family and Firefox profiles while also detecting Safari and failing
+   closed when Safari's cookie store is blocked by Full Disk Access. If the
+   store is unreadable, permission-gated, or lacks a valid unexpired provider
+   session, AH fails closed and continues to interactive login where that
+   platform's interactive path exists.
 2. **Controlled interactive login — the reliable fallback.** [normative] When nothing is
    importable, Agent Harbor walks the user through login in a browser it can drive. For
    providers that block embedded frameworks (Google OAuth) this MUST be a **real,
@@ -153,6 +160,36 @@ where it matters.
   turn (e.g. a password page when the account is OAuth-only), or verify the login origin
   against phishing. A real browser provides this natively; an Electron login window would
   otherwise require building custom navigation UI, and would still fail Google's block.
+
+### Runtime Browser-Version Awareness
+
+The Electron automation host must validate the **live** browser runtime before
+selectors or UI observations are trusted. The important invariant is the version
+that is actually running on the user's machine, not the Electron/Chromium
+version pinned in local development or CI.
+
+Current M7 policy:
+
+- Detect Chromium and Electron from the live runtime (`process.versions.chrome`
+  and `process.versions.electron`) at startup.
+- Enforce a supported Chromium **major** range of `130-133`.
+- Fail fast with a typed unsupported-runtime error when the detected Chromium
+  major is outside that range.
+- Include the detected runtime versions in adapter drift diagnostics so
+  browser-version drift and target-site UI drift can be distinguished in logs
+  and observation updates.
+
+The user-facing unsupported-runtime message must stay actionable: it tells the
+operator which Chromium/Electron runtime was detected, what supported range AH
+currently accepts, and whether the right fix is to update Agent Harbor/Electron,
+use a supported package build, or refresh the adapter observations/selectors for
+that runtime.
+
+For tests that exercise the runtime parser outside a real Electron process, the
+automation host accepts `AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE` and
+`AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE` as explicit version-string overrides.
+Those overrides are for verification only; production behavior must use the live
+runtime versions.
 
 ### Headless Operation — Nested Compositors
 
@@ -260,12 +297,12 @@ cookie-encryption-compatible *automation* runtime.
 
 **Interactive login for OAuth-gated providers is the exception, not the Electron host.**
 Providers whose login origins include an identity provider that blocks embedded frameworks —
-notably Google (`accounts.google.com`), so Gemini CLI and any Codex/ChatGPT account using
-"Continue with Google" — MUST perform the *interactive login* in a **real, non-Electron browser**
-per [Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy), pointed
-at the same profile directory. The Electron host then *uses* the acquired session for automation.
-`claude.ai` / `cursor.com` native flows that do not route through an embedded-framework-blocking
-identity provider can still acquire directly in the Electron host.
+notably Google (`accounts.google.com`) — MUST perform the *interactive login* in a **real,
+non-Electron browser** per [Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy),
+pointed at the same profile directory. The Electron host then *uses* the acquired session for
+automation. In the current Linux M4 implementation this real-browser branch is wired for
+**Gemini**; `claude.ai`, `cursor.com`, `chatgpt`, and `grok` continue to acquire directly in
+the Electron host unless and until the provider-class registry expands.
 
 ### Human-like Interaction Primitives
 

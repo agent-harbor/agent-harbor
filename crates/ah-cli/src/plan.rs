@@ -775,7 +775,7 @@ impl PlanArgs {
                  ah browser-profiles create default && ah browser-profiles login\n\n\
                  To use local agents:\n  \
                  ah plan --only-agents \"your project description\"\n\n\
-                 To allow guest/anonymous access:\n  \
+                 To allow managed login acquisition:\n  \
                  ah plan --allow-login \"your project description\""
             );
         }
@@ -916,7 +916,7 @@ impl PlanArgs {
                  ah browser-profiles create default && ah browser-profiles login\n\n\
                  To use local agents:\n  \
                  ah plan --only-agents --fix-format <file>\n\n\
-                 To allow guest/anonymous access:\n  \
+                 To allow managed login acquisition:\n  \
                  ah plan --allow-login --fix-format <file>"
             );
         }

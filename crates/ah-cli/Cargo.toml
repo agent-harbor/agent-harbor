@@ -192,7 +192,9 @@ test-mock = []
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
 agent-browser-profiles-utils = { workspace = true }
+ah-browser-detect = { workspace = true }
 agent-client-protocol = { workspace = true }
+rookie = { workspace = true }
 
 # AgentFS dependencies
 agentfs-core = { workspace = true }
@@ -411,6 +413,12 @@ tonic-prost = "0.14"
 tower = "0.5"
 tui-testing = { workspace = true }
 x509-parser = "0.16"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+aes = "0.8"
+cbc = "0.1"
+pbkdf2 = "0.12"
+sha1 = "0.10"
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on
 # `FsSnapshotsType::AgentfsFuse` that only matters for downstream re-export

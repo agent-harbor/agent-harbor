@@ -479,6 +479,43 @@ electron-app/src/main/browser-automation/adapters/__tests__/
 └── live-test-utils.ts
 ```
 
+## Linux M4 Login Cross-Read Verification
+
+Milestone M4 adds a Linux-only Playwright verification that proves a real
+Chromium login session written into an Agent Browser Profile can be read back by
+the Electron automation host:
+
+```bash
+cd electron-app
+node ../node_modules/playwright/cli.js test tests/session-crossread-linux.spec.ts --grep real_browser_session_readable_by_electron_linux
+```
+
+What this test checks:
+
+- Launches a local mock login site.
+- Signs in through a real system Chromium-family browser using
+  `--password-store=basic`.
+- Starts the Electron automation RPC host against the same managed profile.
+- Verifies `verifyLoginStatus` reports the session as authenticated.
+
+Prerequisites:
+
+- Linux host only.
+- A system Chromium-family browser available on `PATH` (`chromium`,
+  `chromium-browser`, `google-chrome`, or `google-chrome-stable`), or set
+  `CHROMIUM_PATH`.
+- A built Electron app so the test can launch the automation host.
+- Either a graphical display (`DISPLAY`/`WAYLAND_DISPLAY`) or both `Xvfb` and
+  `xdpyinfo` on `PATH` so the test can boot and probe a temporary X display.
+
+Failure diagnostics:
+
+- The test writes a dedicated log file under a temporary
+  `ah-session-crossread-linux-*` directory and includes the log path in timeout
+  and assertion failures.
+- If the test skips unexpectedly, first check the Chromium, Electron, and
+  display/Xvfb/`xdpyinfo` prerequisites above.
+
 ## See Also
 
 - [Headless GUI Testing Status](../../specs/Public/Headless-GUI-Testing-Linux.status.org) - Implementation status and technical details

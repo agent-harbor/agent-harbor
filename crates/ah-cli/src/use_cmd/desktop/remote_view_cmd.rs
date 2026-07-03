@@ -10,6 +10,7 @@
 use ah_domain_types::remote_view::*;
 use anyhow::Result;
 use clap::Args;
+use tempfile::NamedTempFile;
 
 use super::rustdesk_provider::RustdeskProvider;
 use super::wayvnc_provider::WayvncProvider;
@@ -154,13 +155,13 @@ pub(crate) fn save_state(
         "config": config,
         "pids": pids,
     });
-    std::fs::write(state_path(), serde_json::to_string_pretty(&combined)?)?;
+    write_state_file(&state_path(), &serde_json::to_string_pretty(&combined)?)?;
     Ok(())
 }
 
 /// Load persisted state.  Returns `None` if no session has been started.
 pub(crate) fn load_state() -> Option<(RemoteViewStatus, RemoteViewConfig, Vec<u32>)> {
-    let data = std::fs::read_to_string(state_path()).ok()?;
+    let data = read_state_file(&state_path()).ok()?;
     let val: serde_json::Value = serde_json::from_str(&data).ok()?;
     let status: RemoteViewStatus = serde_json::from_value(val["status"].clone()).ok()?;
     let config: RemoteViewConfig = serde_json::from_value(val["config"].clone()).ok()?;
@@ -170,6 +171,59 @@ pub(crate) fn load_state() -> Option<(RemoteViewStatus, RemoteViewConfig, Vec<u3
 
 pub(crate) fn clear_state() {
     let _ = std::fs::remove_file(state_path());
+}
+
+fn read_state_file(path: &std::path::Path) -> std::io::Result<String> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "remote-view state path must be a regular file",
+            ));
+        }
+    }
+    std::fs::read_to_string(path)
+}
+
+fn write_state_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "remote-view state path must be a regular file",
+            ));
+        }
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "remote-view state path must have a parent directory",
+        )
+    })?;
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "remote-view state parent must be a real directory",
+        ));
+    }
+
+    let mut temp = NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        temp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    use std::io::Write;
+    temp.write_all(contents.as_bytes())?;
+    temp.flush()?;
+
+    match temp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -484,5 +538,59 @@ mod tests {
 
         // Clean up
         clear_state();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(remote_view_state)]
+    fn test_save_state_rejects_symlink_targets() {
+        let _guard = StatePathGuard::new();
+        let state_file = state_path();
+        let outside_path = state_file.parent().expect("state path parent").join("outside.json");
+        std::fs::write(&outside_path, "sentinel").expect("write outside target");
+        std::fs::remove_file(&state_file).ok();
+        std::os::unix::fs::symlink(&outside_path, &state_file).expect("create symlink");
+
+        let config = RemoteViewConfig {
+            provider: RemoteViewProvider::Wayvnc,
+            server_endpoint: "127.0.0.1:5900".into(),
+            host_id: "symlink-test".into(),
+            access_token: None,
+            web_client_url: Some("127.0.0.1:6080".into()),
+        };
+        let status = RemoteViewStatus {
+            provider: RemoteViewProvider::Wayvnc,
+            state: RemoteViewConnectionState::Connected,
+            viewer_count: 0,
+            host_pid: Some(1234),
+        };
+
+        let error = save_state(&status, &config, &[1234]).expect_err("must reject symlink path");
+        assert!(
+            error.to_string().contains("regular file"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_path).expect("outside target preserved"),
+            "sentinel"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(remote_view_state)]
+    fn test_load_state_ignores_symlink_targets() {
+        let _guard = StatePathGuard::new();
+        let state_file = state_path();
+        let outside_path = state_file.parent().expect("state path parent").join("outside.json");
+        std::fs::write(&outside_path, r#"{"status":{},"config":{},"pids":[]}"#)
+            .expect("write outside target");
+        std::fs::remove_file(&state_file).ok();
+        std::os::unix::fs::symlink(&outside_path, &state_file).expect("create symlink");
+
+        assert!(
+            load_state().is_none(),
+            "symlinked state file must be ignored"
+        );
     }
 }

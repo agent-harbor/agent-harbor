@@ -85,8 +85,9 @@ pub enum DesktopCommands {
     RemoteViewStop(remote_view_cmd::RemoteViewStopArgs),
     /// Query remote-view session status
     RemoteViewStatus(remote_view_cmd::RemoteViewStatusArgs),
-    /// Open an interactive login in a headless desktop session, surfaced
-    /// through the WebUI remote viewer (wayvnc + noVNC).
+    /// Open an interactive login browser on Linux, surfacing it either as a
+    /// real top-level desktop window or through the WebUI remote viewer,
+    /// depending on whether a usable local desktop is available.
     LoginSession(login_session_cmd::LoginSessionArgs),
     /// Run OCR on a screenshot of the desktop or a region
     Ocr(ocr::OcrArgs),
