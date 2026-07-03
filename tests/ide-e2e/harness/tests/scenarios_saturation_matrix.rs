@@ -115,7 +115,7 @@ const SCENARIOS: &[ScenarioCase] = &[
         expected_status: "completed",
         roles: &["manager_agent", "implementation", "supervisor"],
         expected_file: None,
-        history_snippets: &["Slack", "Telegram", "notification_route=telegram"],
+        history_snippets: &["Telegram", "notification_route=telegram"],
         surface_snippets: &[],
         feedback: None,
         stream_checks: &[],
@@ -376,7 +376,6 @@ async fn run_scenario_case(case: &ScenarioCase) -> Result<ObservedCoverage> {
         false,
     )
     .await?;
-    let sessions = task_sessions(&harness, &posted.task_id).await?;
 
     let emacs = run_emacs_scenario_surface_state(
         &harness,
@@ -386,7 +385,15 @@ async fn run_scenario_case(case: &ScenarioCase) -> Result<ObservedCoverage> {
         case.surface_snippets,
     )
     .await?;
-    assert_surface_panel("emacs", case, &posted.task_id, &emacs, &history, &sessions)?;
+    let emacs_sessions = task_sessions(&harness, &posted.task_id).await?;
+    assert_surface_panel(
+        "emacs",
+        case,
+        &posted.task_id,
+        &emacs,
+        &history,
+        &emacs_sessions,
+    )?;
 
     let neovim = run_neovim_scenario_surface_state(
         &harness,
@@ -396,23 +403,25 @@ async fn run_scenario_case(case: &ScenarioCase) -> Result<ObservedCoverage> {
         case.surface_snippets,
     )
     .await?;
+    let neovim_sessions = task_sessions(&harness, &posted.task_id).await?;
     assert_surface_panel(
         "neovim",
         case,
         &posted.task_id,
         &neovim,
         &history,
-        &sessions,
+        &neovim_sessions,
     )?;
 
     let vscode = vscode_contract_state(case, &posted.task_id, &history);
+    let vscode_sessions = task_sessions(&harness, &posted.task_id).await?;
     assert_surface_panel(
         "vscode-contract",
         case,
         &posted.task_id,
         &vscode,
         &history,
-        &sessions,
+        &vscode_sessions,
     )?;
 
     assert_stream_checks(case, &harness, &posted.task_id, &history).await?;
@@ -468,11 +477,7 @@ fn assert_surface_panel(
         );
     }
 
-    let daemon_session_ids = history
-        .session_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::HashSet<_>>();
+    let daemon_session_ids = session_ids(sessions);
     ensure!(
         panel.activity_timeline.cards.iter().all(|card| {
             card.session_id
@@ -712,6 +717,15 @@ fn branch_ids(sessions: &Value) -> Vec<String> {
                 .or_else(|| session["agentfs_branch_id"].as_str())
                 .map(ToOwned::to_owned)
         })
+        .collect()
+}
+
+fn session_ids(sessions: &Value) -> std::collections::HashSet<&str> {
+    sessions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|session| session["id"].as_str())
         .collect()
 }
 

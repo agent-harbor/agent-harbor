@@ -1392,8 +1392,7 @@ pub async fn run_emacs_stream_states(
    (vconcat
     (mapcar
      (lambda (session-id)
-       (agent-harbor-sidebar-select-stream session-id)
-       (agent-harbor-test-side-panel-state))
+       (agent-harbor-e2e-wait-selected-stream {task_id_json} session-id 15.0))
      {session_ids_lisp}))))
 "#,
         task_id_json = serde_json::to_string(task_id)?,
@@ -1489,7 +1488,7 @@ pub async fn run_emacs_stream_states_after_status(
              (lambda (stream-check)
                (let ((session-id (car stream-check))
                      (expected-text (cdr stream-check)))
-               (agent-harbor-sidebar-select-stream session-id)
+                 (agent-harbor-e2e-wait-selected-stream {task_id_json} session-id 15.0)
                  (agent-harbor-e2e--wait-state
                   20.0
                   (lambda (candidate)

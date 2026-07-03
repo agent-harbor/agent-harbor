@@ -13,8 +13,8 @@
 //!   Multiple sessions may be created if `agents` contains multiple entries or if
 //!   any entry has `count > 1`.
 //!
-//! - **Agent-harbor executor**: Creates a single session with the start-up agent,
-//!   which analyzes the task and selects the appropriate execution strategy.
+//! - **Agent-harbor executor**: Starts the loop driver in the background. The
+//!   loop driver creates task-scoped sessions for the selected strategy.
 //!
 //! See: specs/Public/Long-Horizon-Task-Execution.md for the Task/Session model.
 
@@ -34,7 +34,7 @@ use ah_local_db::{
     TenantContext, UpdateTaskParams,
 };
 use ah_rest_api_contract::{
-    CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
+    AgentChoice, CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, FilterQuery, FleetAssignment, ListAgentFsBranchesQuery, LlmApiStyle,
     LlmProviderConfig, LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest,
     ResumeTaskRequest, SessionStatus, SnapshotDiffFileStat, TaskControlAffectedSession,
@@ -53,6 +53,29 @@ use std::path::PathBuf;
 // =============================================================================
 // Workspace Path Validation
 // =============================================================================
+
+fn loop_driver_agent_for_choices(agents: &[AgentChoice]) -> AgentSoftware {
+    agents.first().map(|agent| agent.agent.software).unwrap_or(AgentSoftware::Codex)
+}
+
+fn loop_driver_model_for_choices(agents: &[AgentChoice]) -> Option<String> {
+    agents
+        .first()
+        .map(|agent| agent.model.trim())
+        .filter(|model| !model.is_empty() && *model != "default")
+        .map(ToOwned::to_owned)
+}
+
+fn loop_driver_task_title_from_labels(
+    labels: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    ["agentHarbor.taskTitle", "agentHarborTaskTitle"]
+        .into_iter()
+        .filter_map(|key| labels.get(key))
+        .map(|title| title.trim())
+        .find(|title| !title.is_empty())
+        .map(ToOwned::to_owned)
+}
 
 /// Validate that a workspace path is within allowed prefixes.
 ///
@@ -519,9 +542,9 @@ pub async fn create_task(
         TaskExecutorEngineConfig::AgentHarbor => {
             // Agent-harbor executor: Enrich the prompt with semantic search results
             // and agent memory, then spawn the loop driver in a background task.
-            // The loop driver will create its own sessions via the REST API, so
-            // we return an empty session_ids list — the client should use the task_id
-            // to discover sessions as they are created.
+            // The loop driver creates its own sessions via the REST API, so this
+            // response initially returns no session IDs. Clients should use the
+            // task ID to discover sessions as the loop advances.
 
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
@@ -577,23 +600,22 @@ pub async fn create_task(
             // strategy decision, then launch loop driver with --skip-startup.
             let _ = &manager_prompt; // suppress unused warning
 
-            // Create a startup session in the session store so SSE subscribers can
-            // connect immediately. Use in_place mode to avoid workspace provisioning
-            // (the AgentHarbor executor manages its own workspace).
-            // We create it BEFORE spawning the executor so we can pass the session ID
-            // as --parent-session-id for event fan-out.
-            let mut startup_request = request.clone();
-            startup_request.working_copy_mode = Some("in_place".to_string());
-            let startup_session_ids = state.session_store.create_session(&startup_request).await.map_err(|e| {
-                tracing::error!(error = %e, task_id = %task_id, "Failed to create manager session");
-                ServerError::Internal(format!("Failed to create manager session: {}", e))
-            })?;
+            let loop_agent = loop_driver_agent_for_choices(&request.agents);
 
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
                 .working_dir(PathBuf::from(&workspace_path))
                 .task_prompt(request.prompt.clone())
-                .agent(AgentSoftware::Acp)
+                .agent(loop_agent)
+                .task_id(task_id.clone())
                 .non_interactive(true);
+
+            if let Some(model) = loop_driver_model_for_choices(&request.agents) {
+                executor_config = executor_config.model(model);
+            }
+
+            if let Some(task_title) = loop_driver_task_title_from_labels(&request.labels) {
+                executor_config = executor_config.task_title(task_title);
+            }
 
             if let Some(port) = server_port {
                 executor_config = executor_config.server_port(port);
@@ -623,12 +645,6 @@ pub async fn create_task(
                 request.agents.first().and_then(|a| a.acp_stdio_launch_command.as_ref())
             {
                 executor_config = executor_config.acp_agent_cmd(acp_cmd.to_command_string());
-            }
-
-            // Pass the startup session ID so the loop driver includes it as
-            // parentSessionId in all sub-session creation requests.
-            if let Some(parent_id) = startup_session_ids.first() {
-                executor_config = executor_config.parent_session_id(parent_id.clone());
             }
 
             let executor_config = executor_config.build().map_err(|e| {
@@ -702,7 +718,7 @@ pub async fn create_task(
                 }
             });
 
-            startup_session_ids
+            Vec::new()
         }
         TaskExecutorEngineConfig::ManagerHarness => {
             // Manager-harness executor: Enrich the prompt with semantic search results
@@ -773,7 +789,16 @@ pub async fn create_task(
                 .working_dir(PathBuf::from(&workspace_path))
                 .task_prompt(request.prompt.clone())
                 .agent(AgentSoftware::Acp)
+                .task_id(task_id.clone())
                 .non_interactive(true);
+
+            if let Some(model) = loop_driver_model_for_choices(&request.agents) {
+                executor_config = executor_config.model(model);
+            }
+
+            if let Some(task_title) = loop_driver_task_title_from_labels(&request.labels) {
+                executor_config = executor_config.task_title(task_title);
+            }
 
             if let Some(port) = server_port {
                 executor_config = executor_config.server_port(port);
@@ -1684,21 +1709,32 @@ pub async fn get_task_sessions(
 
     let session_infos: Vec<TaskSessionInfo> = sessions
         .into_iter()
-        .map(|s| TaskSessionInfo {
-            id: s.id.clone(),
-            role: None, // Role is not stored on Session; set by loop driver if available
-            iteration: None,
-            status: s.status.to_string(),
-            started_at: s.started_at.map(|dt| dt.to_rfc3339()).unwrap_or_default(),
-            ended_at: s.ended_at.map(|dt| dt.to_rfc3339()),
-            parent_session_ids: s.parent_session_ids,
-            continues_from: s.continues_from,
-            forked_from: s.forked_from,
-            agentfs_branch_id: s.agentfs_branch_id,
-            base_snapshot: s.base_snapshot,
-            head_snapshot: s.head_snapshot,
-            prompt: Some(s.task.prompt),
-            labels: s.task.labels,
+        .map(|s| {
+            let role = s.task.labels.get("sdk.role").or_else(|| s.task.labels.get("role")).cloned();
+            let iteration = s
+                .task
+                .labels
+                .get("iteration")
+                .or_else(|| s.task.labels.get("sdk.iteration"))
+                .and_then(|value| value.parse::<i32>().ok());
+            TaskSessionInfo {
+                id: s.id.clone(),
+                task_id: Some(task_id.clone()),
+                agent: Some(s.agent.agent.software.to_string()),
+                role,
+                iteration,
+                status: s.status.to_string(),
+                started_at: s.started_at.map(|dt| dt.to_rfc3339()).unwrap_or_default(),
+                ended_at: s.ended_at.map(|dt| dt.to_rfc3339()),
+                parent_session_ids: s.parent_session_ids,
+                continues_from: s.continues_from,
+                forked_from: s.forked_from,
+                agentfs_branch_id: s.agentfs_branch_id,
+                base_snapshot: s.base_snapshot,
+                head_snapshot: s.head_snapshot,
+                prompt: Some(s.task.prompt),
+                labels: s.task.labels,
+            }
         })
         .collect();
 

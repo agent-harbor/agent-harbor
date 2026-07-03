@@ -457,6 +457,15 @@ test-group = 'vm-tests'
 slow-timeout = { period = "60s", terminate-after = 9, grace-period = "10s" }
 
 [[profile.single.overrides]]
+# Keep focused single-test runs aligned with the default profile for the
+# long-running editor saturation matrix. This must appear before the broad PTY
+# and IDE editor overrides below because nextest uses the first matching
+# override for slow-timeout settings.
+filter = 'package(ide-e2e-harness) & binary(scenarios_saturation_matrix)'
+test-group = 'ide-editor-e2e'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "20s" }
+
+[[profile.single.overrides]]
 # Keep the single profile's resource grouping in sync with the default profile
 # even though profile.single already runs with test-threads=1.
 filter = '''
@@ -520,13 +529,6 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 # integration test and drives both Emacs and Neovim page-object harnesses for
 # each scenario. Under workspace-wide load it can exceed the generic PTY test
 # timeout even when all editor assertions are progressing normally.
-filter = 'package(ide-e2e-harness) & binary(scenarios_saturation_matrix)'
-test-group = 'ide-editor-e2e'
-slow-timeout = { period = "60s", terminate-after = 8, grace-period = "20s" }
-
-[[profile.single.overrides]]
-# Keep focused single-test runs aligned with the default profile for the same
-# long-running editor saturation matrix.
 filter = 'package(ide-e2e-harness) & binary(scenarios_saturation_matrix)'
 test-group = 'ide-editor-e2e'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "20s" }

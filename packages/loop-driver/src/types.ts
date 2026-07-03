@@ -186,6 +186,12 @@ export const LoopConfigSchema = z.object({
   /** Absolute path to the workspace directory */
   workspace: z.string(),
 
+  /** Root Agent Harbor task ID this loop is orchestrating, when known. */
+  taskId: z.string().optional(),
+
+  /** Human-facing task title propagated to task-bound sub-sessions. */
+  taskTitle: z.string().optional(),
+
   /** Initial task prompt */
   prompt: z.string(),
 
@@ -939,10 +945,36 @@ export interface StrategyFeedbackManager {
  */
 export interface StrategyApiClient {
   createTask(request: CreateTaskRequest): Promise<CreateTaskResponse>;
+  spawnSubSession(
+    taskId: string,
+    request: SpawnSubSessionRequest,
+  ): Promise<SpawnSubSessionResponse>;
   getSession(id: string): Promise<StrategySession>;
   cancelSession(id: string): Promise<void>;
   sendMessage(id: string, message: string): Promise<{ status: string }>;
   getSessionEventsUrl(id: string): string;
+}
+
+export interface SpawnSubSessionRequest {
+  role: string;
+  prompt: string;
+  agent?: AgentConfig;
+  parentSessionIds?: string[];
+  continuesFrom?: string;
+  labels?: Record<string, string>;
+  metadata?: unknown;
+  timeoutMinutes?: number;
+}
+
+export interface SpawnSubSessionResponse {
+  id: string;
+  role?: string;
+  iteration?: number;
+  status: string;
+  parentSessionIds?: string[];
+  continuesFrom?: string;
+  prompt?: string;
+  labels?: Record<string, string>;
 }
 
 /**

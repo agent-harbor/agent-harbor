@@ -65,7 +65,8 @@
 //! The `AgentHarborExecutor` streams events from the loop driver, while the
 //! `NativeExecutor` provides basic lifecycle events.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use ah_domain_types::{AgentSoftware, NodejsInterpreter, TaskExecutorEngine};
@@ -82,18 +83,15 @@ use crate::server_lifecycle::{ServerLifecycle, ensure_server_running};
 // Constants
 // =============================================================================
 
-/// Path to the TypeScript loop driver CLI script relative to the installation root.
+/// Path to the TypeScript loop driver CLI script in packaged installations.
 ///
 /// The loop driver is a Node.js package built to `dist/`. The `dist/index.js`
 /// file is the library entry point (pure ES exports — no side effects), while
 /// `dist/cli.js` is the actual CLI with the `program.parse()` invocation. The
 /// task executor spawns the CLI, not the library entry point.
-///
-/// TODO: Implement proper script path resolution based on installation type:
-/// - Development: Use the monorepo path
-/// - GUI installation: Use the bundled path within the app package
-/// - CLI installation: Use the installed path based on platform
-const LOOP_DRIVER_SCRIPT: &str = "lib/loop-driver/cli.js";
+const PACKAGED_LOOP_DRIVER_SCRIPT: &str = "lib/loop-driver/cli.js";
+const DEVELOPMENT_LOOP_DRIVER_SCRIPT: &str = "packages/loop-driver/dist/cli.js";
+const LOOP_DRIVER_AUTO_STRATEGY: &str = "auto";
 
 // =============================================================================
 // Error Types
@@ -160,6 +158,12 @@ pub struct ExecutorConfig {
     /// Session ID for tracking and correlation.
     pub session_id: Option<String>,
 
+    /// Task ID for loop-driver sub-session creation and monitoring.
+    pub task_id: Option<String>,
+
+    /// Human-facing task title forwarded to the loop driver for child sessions.
+    pub task_title: Option<String>,
+
     /// Whether to run in non-interactive mode.
     pub non_interactive: bool,
 
@@ -206,6 +210,8 @@ pub struct ExecutorConfigBuilder {
     agent: Option<AgentSoftware>,
     model: Option<String>,
     session_id: Option<String>,
+    task_id: Option<String>,
+    task_title: Option<String>,
     non_interactive: bool,
     server_port: Option<u16>,
     config_file: Option<PathBuf>,
@@ -249,6 +255,18 @@ impl ExecutorConfigBuilder {
     /// Set the session ID.
     pub fn session_id(mut self, session_id: String) -> Self {
         self.session_id = Some(session_id);
+        self
+    }
+
+    /// Set the task ID.
+    pub fn task_id(mut self, task_id: String) -> Self {
+        self.task_id = Some(task_id);
+        self
+    }
+
+    /// Set the human-facing task title.
+    pub fn task_title(mut self, task_title: String) -> Self {
+        self.task_title = Some(task_title);
         self
     }
 
@@ -328,6 +346,8 @@ impl ExecutorConfigBuilder {
             agent,
             model: self.model,
             session_id: self.session_id,
+            task_id: self.task_id,
+            task_title: self.task_title,
             non_interactive: self.non_interactive,
             server_port: self.server_port,
             config_file: self.config_file,
@@ -671,8 +691,11 @@ impl AgentHarborExecutor {
     /// Resolve the path to the loop driver JavaScript entry point.
     ///
     /// Resolution order:
-    /// 1. `AH_LOOP_DRIVER_SCRIPT` environment variable (for dev/test overrides)
-    /// 2. Default path `lib/loop-driver/cli.js` (production installations)
+    /// 1. `AH_LOOP_DRIVER_SCRIPT` environment variable (for dev/test overrides).
+    /// 2. `packages/loop-driver/dist/cli.js` relative to the current directory
+    ///    (monorepo development checkout).
+    /// 3. `lib/loop-driver/cli.js` relative to the current directory
+    ///    (packaged installation).
     ///
     /// Note: the loop driver's library entry point is `index.js`, but the
     /// CLI with `program.parse()` lives in `cli.js`. The task executor must
@@ -685,14 +708,92 @@ impl AgentHarborExecutor {
                 tracing::debug!(path = %path.display(), "Using loop driver from AH_LOOP_DRIVER_SCRIPT");
                 return Ok(path);
             }
-            tracing::warn!(
-                path = %path.display(),
-                "AH_LOOP_DRIVER_SCRIPT set but file not found, falling back to default"
-            );
+            return Err(TaskExecutorError::ConfigError(format!(
+                "AH_LOOP_DRIVER_SCRIPT points to missing loop driver CLI: {}",
+                path.display()
+            )));
         }
 
-        let path = PathBuf::from(LOOP_DRIVER_SCRIPT);
-        Ok(path)
+        let dev_path = PathBuf::from(DEVELOPMENT_LOOP_DRIVER_SCRIPT);
+        if dev_path.exists() {
+            tracing::debug!(path = %dev_path.display(), "Using development loop driver");
+            return Ok(dev_path);
+        }
+
+        let packaged_path = PathBuf::from(PACKAGED_LOOP_DRIVER_SCRIPT);
+        if packaged_path.exists() {
+            tracing::debug!(path = %packaged_path.display(), "Using packaged loop driver");
+            return Ok(packaged_path);
+        }
+
+        Err(TaskExecutorError::ConfigError(format!(
+            "Loop driver CLI not found. Expected {} in a monorepo checkout or {} in a packaged installation",
+            DEVELOPMENT_LOOP_DRIVER_SCRIPT, PACKAGED_LOOP_DRIVER_SCRIPT
+        )))
+    }
+
+    fn build_loop_driver_args(
+        &self,
+        config: &ExecutorConfig,
+        loop_driver_path: &Path,
+        server_port: u16,
+    ) -> Vec<OsString> {
+        let mut args = vec![
+            loop_driver_path.as_os_str().to_owned(),
+            OsString::from("run"),
+            OsString::from("--workspace"),
+            config.working_dir.as_os_str().to_owned(),
+            OsString::from("--prompt"),
+            OsString::from(&config.task_prompt),
+            OsString::from("--dump"),
+            config.working_dir.join(".ah").join("loop-state").as_os_str().to_owned(),
+            OsString::from("--strategy"),
+            OsString::from(LOOP_DRIVER_AUTO_STRATEGY),
+            OsString::from("--agent"),
+            OsString::from(config.agent.cli_arg()),
+            OsString::from("--api-url"),
+            OsString::from(format!("http://127.0.0.1:{server_port}/api/v1")),
+        ];
+
+        if let Some(model) = &config.model {
+            args.push(OsString::from("--model"));
+            args.push(OsString::from(model));
+        }
+
+        if let Some(task_id) = &config.task_id {
+            args.push(OsString::from("--task-id"));
+            args.push(OsString::from(task_id));
+        }
+
+        if let Some(task_title) = &config.task_title {
+            args.push(OsString::from("--task-title"));
+            args.push(OsString::from(task_title));
+        }
+
+        if let Some(ref llm) = config.llm_provider {
+            args.push(OsString::from("--llm-base-url"));
+            args.push(OsString::from(llm.base_url.as_str()));
+            args.push(OsString::from("--llm-api-key"));
+            args.push(OsString::from(&llm.api_key));
+            args.push(OsString::from("--llm-api-style"));
+            args.push(OsString::from(llm.api_style.as_str()));
+            if let Some(ref model) = llm.model {
+                args.push(OsString::from("--llm-model"));
+                args.push(OsString::from(model));
+            }
+        }
+
+        if let Some(ref acp_cmd) = config.acp_agent_cmd {
+            args.push(OsString::from("--acp-agent-cmd"));
+            args.push(OsString::from(acp_cmd));
+        }
+
+        if let Some(ref parent_id) = config.parent_session_id {
+            args.push(OsString::from("--parent-session-id"));
+            args.push(OsString::from(parent_id));
+        }
+
+        args
     }
 }
 
@@ -744,56 +845,8 @@ impl TaskExecutor for AgentHarborExecutor {
         // Step 3: Build the command
         let mut cmd = Command::new(&self.nodejs_command.path);
 
-        // Add Node.js interpreter arguments (for ESM support)
-        cmd.arg(&loop_driver_path);
-
-        // The loop driver requires the `run` subcommand.
-        cmd.arg("run");
-
-        // Add task configuration as command-line arguments.
-        // The loop driver expects `--workspace`, `--prompt`, `--api-url`, etc.
-        cmd.arg("--workspace");
-        cmd.arg(&config.working_dir);
-
-        cmd.arg("--prompt");
-        cmd.arg(&config.task_prompt);
-
-        // Strategy is required by the loop driver.
-        // Default to PLANNING since that's the primary use case for the AgentHarborExecutor.
-        cmd.arg("--strategy");
-        cmd.arg("PLANNING");
-
-        cmd.arg("--agent");
-        cmd.arg(config.agent.cli_arg());
-
-        // Tell the loop driver where the REST API is.
-        cmd.arg("--api-url");
-        cmd.arg(format!("http://127.0.0.1:{}/api/v1", server_port));
-
-        // Add model if specified
-        if let Some(model) = &config.model {
-            cmd.arg("--model");
-            cmd.arg(model);
-        }
-
-        // Add LLM provider configuration if specified
-        if let Some(ref llm) = config.llm_provider {
-            cmd.arg("--llm-base-url").arg(llm.base_url.as_str());
-            cmd.arg("--llm-api-key").arg(&llm.api_key);
-            cmd.arg("--llm-api-style").arg(llm.api_style.as_str());
-            if let Some(ref model) = llm.model {
-                cmd.arg("--llm-model").arg(model);
-            }
-        }
-
-        // Add ACP agent command if specified
-        if let Some(ref acp_cmd) = config.acp_agent_cmd {
-            cmd.arg("--acp-agent-cmd").arg(acp_cmd);
-        }
-
-        // Add parent session ID for event fan-out
-        if let Some(ref parent_id) = config.parent_session_id {
-            cmd.arg("--parent-session-id").arg(parent_id);
+        for arg in self.build_loop_driver_args(&config, &loop_driver_path, server_port) {
+            cmd.arg(arg);
         }
 
         // Set working directory
@@ -1195,6 +1248,38 @@ pub fn create_executor_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::sync::{Mutex, OnceLock};
+
+    fn loop_driver_resolution_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    struct EnvCwdGuard {
+        cwd: PathBuf,
+        ah_loop_driver_script: Option<OsString>,
+    }
+
+    impl EnvCwdGuard {
+        fn capture() -> Self {
+            Self {
+                cwd: std::env::current_dir().expect("current dir"),
+                ah_loop_driver_script: std::env::var_os("AH_LOOP_DRIVER_SCRIPT"),
+            }
+        }
+    }
+
+    impl Drop for EnvCwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.cwd);
+            match &self.ah_loop_driver_script {
+                Some(value) => std::env::set_var("AH_LOOP_DRIVER_SCRIPT", value),
+                None => std::env::remove_var("AH_LOOP_DRIVER_SCRIPT"),
+            }
+        }
+    }
 
     /// Test that NativeExecutor returns the correct type.
     #[test]
@@ -1253,6 +1338,117 @@ mod tests {
         }
     }
 
+    /// Test that the Agent Harbor executor leaves strategy selection to the loop driver.
+    #[test]
+    fn agent_harbor_executor_uses_auto_loop_strategy() {
+        let executor = AgentHarborExecutor {
+            nodejs_command: NodejsCommand::new(PathBuf::from("node")),
+            server_port: None,
+        };
+        let config = ExecutorConfig::builder()
+            .working_dir(PathBuf::from("/repo"))
+            .task_prompt("Fix all failing tests until green.".to_string())
+            .agent(AgentSoftware::Codex)
+            .model("gpt-5.5".to_string())
+            .task_id("root-task".to_string())
+            .task_title("Root task title".to_string())
+            .parent_session_id("startup-session".to_string())
+            .build()
+            .expect("executor config");
+
+        let args =
+            executor.build_loop_driver_args(&config, Path::new("lib/loop-driver/cli.js"), 3001);
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+
+        assert_eq!(args[0], "lib/loop-driver/cli.js");
+        assert_eq!(args[1], "run");
+        assert_eq!(
+            args.windows(2)
+                .find(|pair| pair[0] == "--strategy")
+                .map(|pair| pair[1].as_str()),
+            Some("auto")
+        );
+        assert_eq!(
+            args.windows(2).find(|pair| pair[0] == "--dump").map(|pair| pair[1].as_str()),
+            Some("/repo/.ah/loop-state")
+        );
+        assert_eq!(
+            args.windows(2).find(|pair| pair[0] == "--agent").map(|pair| pair[1].as_str()),
+            Some("codex")
+        );
+        assert_eq!(
+            args.windows(2).find(|pair| pair[0] == "--model").map(|pair| pair[1].as_str()),
+            Some("gpt-5.5")
+        );
+        assert_eq!(
+            args.windows(2).find(|pair| pair[0] == "--task-id").map(|pair| pair[1].as_str()),
+            Some("root-task")
+        );
+        assert_eq!(
+            args.windows(2)
+                .find(|pair| pair[0] == "--task-title")
+                .map(|pair| pair[1].as_str()),
+            Some("Root task title")
+        );
+        assert_eq!(
+            args.windows(2).find(|pair| pair[0] == "--api-url").map(|pair| pair[1].as_str()),
+            Some("http://127.0.0.1:3001/api/v1")
+        );
+        assert_eq!(
+            args.windows(2)
+                .find(|pair| pair[0] == "--parent-session-id")
+                .map(|pair| pair[1].as_str()),
+            Some("startup-session")
+        );
+    }
+
+    #[test]
+    fn resolves_development_loop_driver_cli_from_repo_root() {
+        let _lock = loop_driver_resolution_lock();
+        let _guard = EnvCwdGuard::capture();
+        std::env::remove_var("AH_LOOP_DRIVER_SCRIPT");
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let cli_path = temp.path().join(DEVELOPMENT_LOOP_DRIVER_SCRIPT);
+        fs::create_dir_all(cli_path.parent().expect("cli parent")).expect("create cli parent");
+        fs::write(&cli_path, "#!/usr/bin/env node\n").expect("write cli");
+        std::env::set_current_dir(temp.path()).expect("set cwd");
+
+        let executor = AgentHarborExecutor {
+            nodejs_command: NodejsCommand::new(PathBuf::from("node")),
+            server_port: None,
+        };
+
+        assert_eq!(
+            executor.resolve_loop_driver_path().expect("resolve loop driver"),
+            PathBuf::from(DEVELOPMENT_LOOP_DRIVER_SCRIPT)
+        );
+    }
+
+    #[test]
+    fn missing_explicit_loop_driver_override_returns_config_error() {
+        let _lock = loop_driver_resolution_lock();
+        let _guard = EnvCwdGuard::capture();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let missing = temp.path().join("missing-loop-driver.js");
+        std::env::set_var("AH_LOOP_DRIVER_SCRIPT", &missing);
+
+        let executor = AgentHarborExecutor {
+            nodejs_command: NodejsCommand::new(PathBuf::from("node")),
+            server_port: None,
+        };
+
+        let err = executor.resolve_loop_driver_path().expect_err("missing override should fail");
+        assert!(
+            matches!(err, TaskExecutorError::ConfigError(_)),
+            "expected config error, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(missing.to_string_lossy().as_ref()),
+            "error should include missing override path: {err}"
+        );
+    }
+
     /// Test ExecutorConfigBuilder with required fields.
     #[test]
     fn test_executor_config_builder() {
@@ -1304,6 +1500,8 @@ mod tests {
             .agent(AgentSoftware::Claude)
             .model("claude-sonnet-4-20250514".to_string())
             .session_id("test-session".to_string())
+            .task_id("root-task".to_string())
+            .task_title("Test task title".to_string())
             .non_interactive(true)
             .server_port(8080)
             .config_file(PathBuf::from("/etc/ah/config.toml"))
@@ -1320,6 +1518,8 @@ mod tests {
 
         assert_eq!(config.model, Some("claude-sonnet-4-20250514".to_string()));
         assert_eq!(config.session_id, Some("test-session".to_string()));
+        assert_eq!(config.task_id, Some("root-task".to_string()));
+        assert_eq!(config.task_title, Some("Test task title".to_string()));
         assert!(config.non_interactive);
         assert_eq!(config.server_port, Some(8080));
         assert_eq!(

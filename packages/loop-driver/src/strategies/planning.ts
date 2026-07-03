@@ -58,6 +58,7 @@ import type {
   SessionRole,
   CreateTaskRequest,
   Strategy,
+  SpawnSubSessionRequest,
 } from '../types.js';
 import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
 import { execFile } from 'node:child_process';
@@ -413,29 +414,7 @@ export class PlanningStrategy implements ExecutionStrategy {
       statusFilePath,
     });
 
-    // Create planning task
-    const taskRequest = this.createTaskRequest(context, 'planning', prompt);
-
-    if (recorder) {
-      await recorder.recordApiRequest({
-        method: 'POST',
-        url: '/tasks',
-        body: taskRequest,
-      });
-    }
-
-    const response = await apiClient.createTask(taskRequest);
-
-    if (recorder) {
-      await recorder.recordApiResponse({
-        method: 'POST',
-        url: '/tasks',
-        status: 200,
-        body: response,
-      });
-    }
-
-    const sessionId = response.session_ids[0];
+    const sessionId = await this.createSessionForRole(context, 'planning', prompt);
     if (!sessionId) {
       throw new Error('No session ID returned from planning task creation');
     }
@@ -1063,35 +1042,13 @@ export class PlanningStrategy implements ExecutionStrategy {
       learnedContext,
     );
 
-    // Create task
-    const taskRequest = this.createTaskRequest(context, 'implementation', prompt, {
+    const sessionId = await this.createSessionForRole(context, 'implementation', prompt, {
       [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole(
         'implementation',
         milestone,
         context.state.iteration,
       ),
     });
-
-    if (recorder) {
-      await recorder.recordApiRequest({
-        method: 'POST',
-        url: '/tasks',
-        body: taskRequest,
-      });
-    }
-
-    const response = await apiClient.createTask(taskRequest);
-
-    if (recorder) {
-      await recorder.recordApiResponse({
-        method: 'POST',
-        url: '/tasks',
-        status: 200,
-        body: response,
-      });
-    }
-
-    const sessionId = response.session_ids[0];
     if (!sessionId) {
       return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
     }
@@ -1177,35 +1134,13 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     const prompt = this.buildCoordinatorPrompt(implResult, milestone, outputPath.relative);
 
-    // Create task
-    const taskRequest = this.createTaskRequest(context, 'coordinator', prompt, {
+    const sessionId = await this.createSessionForRole(context, 'coordinator', prompt, {
       [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole(
         'coordinator',
         milestone,
         context.state.iteration,
       ),
     });
-
-    if (recorder) {
-      await recorder.recordApiRequest({
-        method: 'POST',
-        url: '/tasks',
-        body: taskRequest,
-      });
-    }
-
-    const response = await apiClient.createTask(taskRequest);
-
-    if (recorder) {
-      await recorder.recordApiResponse({
-        method: 'POST',
-        url: '/tasks',
-        status: 200,
-        body: response,
-      });
-    }
-
-    const sessionId = response.session_ids[0];
     if (!sessionId) {
       return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
     }
@@ -1317,8 +1252,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     const prompt = this.buildReviewerPrompt(reviewerType, milestone, outputPath.relative);
 
-    // Create task
-    const taskRequest = this.createTaskRequest(context, 'reviewer', prompt, {
+    const sessionId = await this.createSessionForRole(context, 'reviewer', prompt, {
       reviewerType,
       [INTERNAL_SCENARIO_ROLE_KEY]: reviewerScenarioRole(
         reviewerType,
@@ -1326,27 +1260,6 @@ export class PlanningStrategy implements ExecutionStrategy {
         context.state.iteration,
       ),
     });
-
-    if (recorder) {
-      await recorder.recordApiRequest({
-        method: 'POST',
-        url: '/tasks',
-        body: taskRequest,
-      });
-    }
-
-    const response = await apiClient.createTask(taskRequest);
-
-    if (recorder) {
-      await recorder.recordApiResponse({
-        method: 'POST',
-        url: '/tasks',
-        status: 200,
-        body: response,
-      });
-    }
-
-    const sessionId = response.session_ids[0];
     if (!sessionId) {
       log(`No session ID returned for reviewer ${reviewerType}`);
       return null;
@@ -1445,35 +1358,13 @@ export class PlanningStrategy implements ExecutionStrategy {
       decisionPath.relative,
     );
 
-    // Create task
-    const taskRequest = this.createTaskRequest(context, 'supervisor', prompt, {
+    const sessionId = await this.createSessionForRole(context, 'supervisor', prompt, {
       [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole(
         'supervisor',
         milestone,
         context.state.iteration,
       ),
     });
-
-    if (recorder) {
-      await recorder.recordApiRequest({
-        method: 'POST',
-        url: '/tasks',
-        body: taskRequest,
-      });
-    }
-
-    const response = await apiClient.createTask(taskRequest);
-
-    if (recorder) {
-      await recorder.recordApiResponse({
-        method: 'POST',
-        url: '/tasks',
-        status: 200,
-        body: response,
-      });
-    }
-
-    const sessionId = response.session_ids[0];
     if (!sessionId) {
       return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
     }
@@ -1561,6 +1452,73 @@ export class PlanningStrategy implements ExecutionStrategy {
     return path.join(config.workspace, '.status.org');
   }
 
+  private async createSessionForRole(
+    context: StrategyExecutionContext,
+    role: SessionRole,
+    prompt: string,
+    extra?: Record<string, string>,
+  ): Promise<string | undefined> {
+    const { config, apiClient, recorder, state } = context;
+    const taskRequest = this.createTaskRequest(context, role, prompt, extra);
+
+    if (config.taskId) {
+      const agent = taskRequest.agents[0];
+      if (!agent) {
+        throw new Error(`No agent configured for ${role} sub-session`);
+      }
+
+      const parentSessionIds = config.parentSessionId ? [config.parentSessionId] : [];
+      const subSessionRequest: SpawnSubSessionRequest = {
+        role,
+        prompt,
+        agent,
+        ...(parentSessionIds.length > 0 ? { parentSessionIds } : {}),
+        ...(taskRequest.labels ? { labels: taskRequest.labels } : {}),
+        metadata: {
+          loopId: state.loopId,
+          iteration: state.iteration,
+          strategy: 'PLANNING',
+        },
+      };
+      const url = `/tasks/${config.taskId}/sub-sessions`;
+
+      if (recorder) {
+        await recorder.recordApiRequest({ method: 'POST', url, body: subSessionRequest });
+      }
+      const response = await apiClient.spawnSubSession(config.taskId, subSessionRequest);
+      if (recorder) {
+        await recorder.recordApiResponse({
+          method: 'POST',
+          url,
+          status: 201,
+          body: response,
+        });
+      }
+      return response.id;
+    }
+
+    if (recorder) {
+      await recorder.recordApiRequest({
+        method: 'POST',
+        url: '/tasks',
+        body: taskRequest,
+      });
+    }
+
+    const response = await apiClient.createTask(taskRequest);
+
+    if (recorder) {
+      await recorder.recordApiResponse({
+        method: 'POST',
+        url: '/tasks',
+        status: 200,
+        body: response,
+      });
+    }
+
+    return response.session_ids[0];
+  }
+
   /**
    * Creates a task request for a specific role.
    */
@@ -1573,6 +1531,12 @@ export class PlanningStrategy implements ExecutionStrategy {
     const { config, state } = context;
     const { [INTERNAL_SCENARIO_ROLE_KEY]: scenarioRoleOverride, ...labelExtras } = extra ?? {};
     const scenarioRole = scenarioRoleOverride ?? role;
+    const titleLabels = config.taskTitle
+      ? {
+          agentHarborTaskTitle: config.taskTitle,
+          'agentHarbor.taskTitle': config.taskTitle,
+        }
+      : {};
 
     return {
       prompt,
@@ -1624,6 +1588,7 @@ export class PlanningStrategy implements ExecutionStrategy {
         role,
         iteration: String(state.iteration),
         strategy: 'PLANNING',
+        ...titleLabels,
         ...labelExtras,
       },
     };
@@ -1677,28 +1642,13 @@ export class PlanningStrategy implements ExecutionStrategy {
       maxTokens: LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
     });
 
-    const taskRequest = this.createTaskRequest(context, 'synthesizer', synthPrompt, {
+    const sessionId = await this.createSessionForRole(context, 'synthesizer', synthPrompt, {
       [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole(
         'synthesizer',
         completedMilestone,
         context.state.iteration,
       ),
     });
-
-    if (recorder) {
-      await recorder.recordApiRequest({ method: 'POST', url: '/tasks', body: taskRequest });
-    }
-    const response = await apiClient.createTask(taskRequest);
-    if (recorder) {
-      await recorder.recordApiResponse({
-        method: 'POST',
-        url: '/tasks',
-        status: 200,
-        body: response,
-      });
-    }
-
-    const sessionId = response.session_ids[0];
     if (!sessionId) {
       log('Synthesizer: no session ID returned, skipping');
       return;

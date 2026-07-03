@@ -279,6 +279,41 @@ the card to be present."
             (setq deadline 0)))))
     (or accepted state)))
 
+(defun agent-harbor-e2e-wait-selected-stream (task-id session-id timeout)
+  "Select SESSION-ID for TASK-ID and wait for its timeline to hydrate.
+
+`agent-harbor-sidebar-select-stream' re-renders immediately from the
+currently cached state.  The selected stream's history can still be resolving
+from the async refresh fan-out, so batch e2e callers must pump refreshes before
+sampling the side-panel state."
+  (let ((deadline (+ (float-time) timeout))
+        (last-count -1)
+        (stable 0)
+        state)
+    (setq agent-harbor-sidebar--selected-task-id task-id)
+    (agent-harbor-sidebar-select-stream session-id)
+    (while (< (float-time) deadline)
+      (accept-process-output nil 0.1)
+      (sleep-for 0.1)
+      (setq agent-harbor-sidebar--selected-task-id task-id
+            agent-harbor-sidebar--selected-stream-session-id session-id)
+      (agent-harbor-sidebar-refresh)
+      (setq agent-harbor-sidebar--selected-task-id task-id
+            agent-harbor-sidebar--selected-stream-session-id session-id)
+      (agent-harbor-sidebar-render)
+      (setq state (agent-harbor-test-side-panel-state))
+      (let ((count (or (alist-get 'timelineEventCount state) 0)))
+        (if (and (equal (alist-get 'selectedTaskId state) task-id)
+                 (equal (alist-get 'selectedSessionId state) session-id)
+                 (> count 0)
+                 (= count last-count))
+            (setq stable (1+ stable))
+          (setq stable 0))
+        (setq last-count count)
+        (when (>= stable 5)
+          (setq deadline 0))))
+    state))
+
 (defun agent-harbor-e2e-create-task-from-entry
     (prompt title workspace branch model acp-binary acp-args llm-base-url timeout)
   "Create a task through the Emacs task-entry buffer and return sidebar state."
