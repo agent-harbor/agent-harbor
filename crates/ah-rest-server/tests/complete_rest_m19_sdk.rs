@@ -283,6 +283,34 @@ async fn assert_sdk_status(
     Ok(())
 }
 
+async fn assert_parent_history_contains_sub_session(
+    http: &Client,
+    server: &RunningServer,
+    parent_session_id: &str,
+    child_session_id: &str,
+    log: &mut TestLog,
+) -> anyhow::Result<()> {
+    let parent_history = http
+        .get(server.api_url(&format!(
+            "/sessions/{parent_session_id}/events/history?limit=10"
+        )))
+        .send()
+        .await?;
+    assert_eq!(parent_history.status(), StatusCode::OK);
+    let parent_history_json: Value = parent_history.json().await?;
+    log.record(serde_json::to_string_pretty(&parent_history_json)?);
+    let parent_events = parent_history_json["events"].as_array().expect("parent events array");
+    assert!(
+        parent_events.iter().any(|event| {
+            event["type"] == "sub_agent"
+                && event["subAgentId"] == child_session_id
+                && event["parentSessionId"] == parent_session_id
+        }),
+        "parent session history should include SDK child fan-out event: {parent_history_json}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> {
     let mut log = TestLog::new("sub-session-explicit-agent-model");
@@ -372,24 +400,88 @@ async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> 
         )
         .await?;
 
-    let parent_history = http
-        .get(server.api_url(&format!(
-            "/sessions/{parent_session_id}/events/history?limit=10"
-        )))
-        .send()
-        .await?;
-    assert_eq!(parent_history.status(), StatusCode::OK);
-    let parent_history_json: Value = parent_history.json().await?;
-    log.record(serde_json::to_string_pretty(&parent_history_json)?);
-    let parent_events = parent_history_json["events"].as_array().expect("parent events array");
-    assert!(
-        parent_events.iter().any(|event| {
-            event["type"] == "sub_agent"
-                && event["subAgentId"] == session_id
-                && event["parentSessionId"] == parent_session_id
-        }),
-        "parent session history should include SDK child fan-out event: {parent_history_json}"
+    assert_parent_history_contains_sub_session(
+        &http,
+        &server,
+        &parent_session_id,
+        &session_id,
+        &mut log,
+    )
+    .await?;
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sdk_sub_session_fans_out_to_all_parent_sessions() -> anyhow::Result<()> {
+    let mut log = TestLog::new("sub-session-parent-fan-out");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let mut request = sample_task_request(&workspace, "M19 parent fan-out task");
+    request.agents[0].count = 2;
+    let task = client.create_task(&request).await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+    assert_eq!(
+        task.session_ids.len(),
+        2,
+        "test task should expose two parent sessions"
     );
+    let parent_session_ids = task.session_ids.clone();
+
+    let created = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+        &token,
+        Some(json!({
+            "role": "implementation",
+            "prompt": "run a child pass visible to both parents",
+            "agent": {
+                "type": "codex",
+                "version": "latest",
+                "settings": { "model": "gpt-5.5" }
+            },
+            "parentSessionIds": parent_session_ids.clone()
+        })),
+    )
+    .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await?;
+    let session_id = created_json["id"].as_str().expect("sub-session id").to_string();
+    log.record(format!("task={} session={session_id}", task.task_id));
+    assert_eq!(
+        created_json["parentSessionIds"],
+        json!(parent_session_ids),
+        "sub-session response should preserve every declared parent"
+    );
+
+    server
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "child implementation event for every parent".to_string(),
+                None,
+                1_700_000_002_000,
+            ),
+        )
+        .await?;
+
+    for parent_session_id in &parent_session_ids {
+        assert_parent_history_contains_sub_session(
+            &http,
+            &server,
+            parent_session_id,
+            &session_id,
+            &mut log,
+        )
+        .await?;
+    }
 
     server.stop().await;
     Ok(())

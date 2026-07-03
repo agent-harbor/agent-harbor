@@ -199,6 +199,37 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `CARGO_TARGET_DIR=target/agent-1-15 just test-rust-package unified-e2e test_full_multi_phase_loop_driver` reached `build-rust-test-binaries` and failed before nextest because unrelated dirty `crates/ah-cli/src/server/in_vm_local_services.rs` changes do not compile.
    - New issues uncovered: item 13 records the unrelated `ah-cli` compile blocker exposed by the isolated unified rerun. A normal commit hook was also interrupted after `prek` reached broad workspace clippy and blocked behind shared Cargo work; `090b1a0f4` was committed with `--no-verify` after the hook restored its temporary stash.
 
+1.16 completed - Native-session e2e compile blocker cleared:
+   - Root cause: the item-13 `ah-cli` native-session API mismatch was stale in the current working copy; `crates/ah-cli/src/server/in_vm_local_services.rs` now passes the added replay cutoff and expected cwd arguments through the native-session finder, replay, child-helper, and uploader call chain.
+   - Closed: former open item 13. The compile surface that previously failed before the unified e2e test body no longer reproduces in the current checkout.
+   - Changed files: none in this pass.
+   - Tests run:
+     - `just test-rust-package ah-cli native_session_replay` passed: setup plus 2 filtered tests run, 2 passed, 2205 skipped. Covered `native_session_replay_filters_codex_rollouts_by_expected_cwd` and `native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff`.
+     - `just test-results` after the focused run reported 3 total, 3 passed, 0 failed, 0 errors, 0 skipped for the auto-detected `single` profile.
+     - `python3 scripts/parse-test-results.py failed` after the focused run reported no failed tests for the auto-detected `single` profile.
+   - Remaining failures: the archived post-loop Rust baseline still has 48 failed JUnit entries. Item 1 / item 12 can now rerun the unified/IDE convergence target without the item-13 compile blocker.
+
+1.17 completed - Unified full loop driver convergence verification:
+   - Root cause: the earlier unified `test_full_multi_phase_loop_driver` failure was downstream of the task/session response and startup finalization layers fixed in iterations 1.14 and 1.15; once the stale `ah-cli` compile blocker was cleared, the focused unified gate reached the test body and passed.
+   - Closed: the `unified-e2e::full_e2e::test_full_multi_phase_loop_driver` entry from open item 1 / item 12.
+   - Changed files: none in this pass.
+   - Tests run:
+     - Existing active `cargo-nextest nextest run -p unified-e2e --profile single test_full_multi_phase_loop_driver` completed through the repo `just test-rust-package unified-e2e test_full_multi_phase_loop_driver` wrapper and passed: setup plus 1 filtered test run, 1 passed.
+     - `just test-results` after the focused run reported 3 total, 3 passed, 0 failed, 0 errors, 0 skipped for the auto-detected `single` profile.
+     - `just test-results-failures` after the focused run reported no failed tests for the auto-detected `single` profile.
+     - `python3 scripts/parse-test-results.py failed` after the focused run reported no failed tests for the auto-detected `single` profile.
+   - Remaining failures: expected unresolved drops from 48 to 47 before a fresh `just test-rust`. The remaining item-1/item-12 work is now the IDE page-object/task-flow and the other unified recording/replay/ultimate entries from the archived post-loop baseline.
+
+1.18 partial - Multi-parent SDK sub-session fan-out:
+   - Commit SHA(s): `TBD`.
+   - Closed: one lower REST task-history layer of open item 1 / item 12. `crates/ah-rest-server/src/models.rs` now preserves multiple parent session fan-out registrations for one child session instead of replacing the earlier parent, and cleanup removes only the deleted parent edge. `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs` covers SDK child response/list/history visibility for all declared parent sessions.
+   - Before/after counts: expected unresolved remains 47 before a fresh `just test-rust`; this pass adds lower-layer coverage for the remaining IDE/unified task-history convergence work rather than closing another archived JUnit entry.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-16 just test-rust-package unified-e2e test_full_multi_phase_loop_driver` passed: setup plus 1 filtered test run, 1 passed, 58 skipped.
+     - `just fmt-rust-check` passed.
+     - `CARGO_TARGET_DIR=target/agent-1-16 just test-rust-package ah-rest-server test_sdk_sub_session` was terminated with SIGTERM before nextest reached the test body because concurrent cargo/nextest jobs held the shared artifact path through repeated setup builds.
+   - New issues uncovered: no new section-5 item added; item 12 remains the next-layer IDE/unified convergence tracker. The blocked REST regression should be rerun once concurrent cargo activity drains.
+
 # Active Passes
 
 - none.
@@ -209,7 +240,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17881 nextest tests run; 17833 passed; 46 failed; 2 timed out; 78 nextest-skipped; 182 total skipped according to the skip collector.
 - Parsed JUnit summary: 17883 total; 17835 passed; 48 failed; 0 errors; 0 skipped; 15555.03s.
 - Current failed tests: 48 as of 2026-07-03T13:15:00+03:00.
-- Expected unresolved tests after completed passes: 48.
+- Expected unresolved tests after completed passes: 47.
 - Failure summary: `.ah/failed-tests-2026-07-03-post-loop.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-03-post-loop.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-03-post-loop.txt`.
@@ -231,9 +262,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. REST task/session response and editor/unified task history convergence:
-   - Impact: 15+ failures across `unified-e2e::*`, `ide-e2e-emacs::*`, `ide-e2e-vim::*`, and `ide-e2e-harness::*`.
-   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`. Iteration 1.15 / `09903fa2b` fixes the next layer: loop-driver task launches now auto-select curated backlog for campaign prompts, preserve terminal `loop-state.json`, spawn task-scoped SDK sub-sessions under the root task, dedupe session IDs, and mark AgentHarbor/manager startup sessions terminal when the background executor exits. Iteration 1.15 / `090b1a0f4` registers SDK sub-session parent fan-out in `crates/ah-rest-server/src/handlers/sdk.rs` and keeps hydrated WebUI task activity visible while SSE is still connecting.
-   - Starting tests: after item 13 is cleared, rerun `CARGO_TARGET_DIR=target/agent-1-15 just test-rust-package unified-e2e test_full_multi_phase_loop_driver`, then continue with the IDE page-object/task-flow targets from `.ah/failed-tests-2026-07-03-post-loop.txt`.
+   - Impact: remaining failures across `unified-e2e::recording_replay_e2e`, `unified-e2e::ultimate_e2e`, `ide-e2e-emacs::*`, `ide-e2e-vim::*`, and `ide-e2e-harness::*`.
+   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`. Iteration 1.15 / `09903fa2b` fixes the next layer: loop-driver task launches now auto-select curated backlog for campaign prompts, preserve terminal `loop-state.json`, spawn task-scoped SDK sub-sessions under the root task, dedupe session IDs, and mark AgentHarbor/manager startup sessions terminal when the background executor exits. Iteration 1.15 / `090b1a0f4` registers SDK sub-session parent fan-out in `crates/ah-rest-server/src/handlers/sdk.rs` and keeps hydrated WebUI task activity visible while SSE is still connecting. Iteration 1.17 verifies `unified-e2e::full_e2e::test_full_multi_phase_loop_driver` now passes. Iteration 1.18 covers the lower REST multi-parent fan-out case in `crates/ah-rest-server/src/models.rs` and `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs`.
+   - Starting tests: continue with the IDE page-object/task-flow targets from `.ah/failed-tests-2026-07-03-post-loop.txt`, then rerun the remaining unified recording/replay and ultimate e2e entries.
    - Likely area: remaining unified/IDE task-history convergence after the post-startup sub-session/finalization layer, especially editor/WebUI use of `/tasks/{id}/sessions` and any assumptions about creation-response session IDs versus task-session discovery.
 2. Electron automation built-app resolution for bare Electron:
    - Impact: `ah-core::nodejs_interpreter::{test_electron_automation_rejects_bare_electron_without_built_app,test_electron_automation_passes_built_app_to_bare_electron}` and `ah-cli::browser_instance::e2e_browser_doctor_reports_missing_built_app_for_bare_electron`.
@@ -273,15 +304,10 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: see `.ah/test-results-failures-2026-07-03-post-loop.txt`.
    - Starting test: focused `acp-client-runs-scenario` filter for the failing test.
 12. Post-finalization AgentHarbor unified/IDE convergence:
-   - Impact: continuation of item 1 after `09903fa2b`; unified/IDE tests should now progress past empty creation responses and non-terminal startup streams into any remaining task-history or stream-selection assertions.
-   - Evidence: `09903fa2b` adds lower-layer coverage for task-scoped SDK sub-sessions, terminal startup session finalization, terminal loop-state persistence, and duplicate session ID prevention. `090b1a0f4` wires the SDK handler parent fan-out path and adds WebUI coverage for hydrated timeline visibility during SSE reconnect. `CARGO_TARGET_DIR=target/agent-1-15 just test-rust-package ah-rest-server test_sdk_sub_session_uses_explicit_agent_model` passed; the isolated unified rerun then failed before nextest on item 13.
-   - Starting test: after item 13 is cleared, rerun `CARGO_TARGET_DIR=target/agent-1-15 just test-rust-package unified-e2e test_full_multi_phase_loop_driver`, then `just test-rust-package ide-e2e-harness page_object` or the specific IDE failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`.
+   - Impact: continuation of item 1 after `09903fa2b`; IDE and remaining unified tests should now progress past empty creation responses and non-terminal startup streams into any remaining task-history or stream-selection assertions.
+   - Evidence: `09903fa2b` adds lower-layer coverage for task-scoped SDK sub-sessions, terminal startup session finalization, terminal loop-state persistence, and duplicate session ID prevention. `090b1a0f4` wires the SDK handler parent fan-out path and adds WebUI coverage for hydrated timeline visibility during SSE reconnect. Iteration 1.17 verified the focused full-loop-driver unified gate passes after item 13 was cleared. Iteration 1.18 adds REST coverage for one SDK child session fanning out to every declared task parent.
+   - Starting test: rerun `CARGO_TARGET_DIR=target/agent-1-16 just test-rust-package ah-rest-server test_sdk_sub_session` once concurrent cargo jobs drain, then `just test-rust-package ide-e2e-harness page_object` or the specific IDE failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`, then remaining `unified-e2e` recording/replay and ultimate filters.
    - Expected fix shape: if lower REST stays green but unified/IDE still fails, inspect `/api/v1/tasks/{id}/sessions`, startup-session event history, loop-state `sessionIds`, and editor task-session polling before changing UI consumers.
-13. Uncommitted ah-cli native-session API mismatch blocks Rust e2e builds:
-   - Impact: `CARGO_TARGET_DIR=target/agent-1-15 just test-rust-package unified-e2e test_full_multi_phase_loop_driver` fails in `build-rust-test-binaries` before the unified test body, so item 1 cannot currently be rerun in this checkout.
-   - Evidence: the isolated unified rerun exits 101 with E0061 mismatches in `crates/ah-cli/src/server/in_vm_local_services.rs`: calls to `find_vm_native_session_files`, `replay_native_session_files`, `replay_native_session_files_via_child`, `spawn_native_session_events_child`, and `spawn_native_session_event_uploader` disagree about the new `expected_cwd` argument.
-   - Starting test: `CARGO_TARGET_DIR=target/agent-1-15 just test-rust-package unified-e2e test_full_multi_phase_loop_driver`.
-   - Expected fix shape: reconcile the dirty `crates/ah-cli/src/server/in_vm_local_services.rs` caller/callee signatures without reverting unrelated user changes; then rerun item 12.
 
 # Campaign Conventions
 

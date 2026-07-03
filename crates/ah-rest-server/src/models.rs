@@ -14,7 +14,7 @@ use ah_local_db::{
 use ah_rest_api_contract::*;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
@@ -370,8 +370,8 @@ fn session_record_matches_status_filter(record: &SessionRecord, filters: &Filter
 pub struct InMemorySessionStore {
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
     broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
-    /// Maps child_session_id -> parent_session_id for event fan-out
-    parent_registry: tokio::sync::RwLock<HashMap<String, String>>,
+    /// Maps child_session_id -> parent_session_ids for event fan-out.
+    parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
 }
@@ -574,9 +574,15 @@ impl SessionStore for InMemorySessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let mut sessions = self.sessions.write().await;
-        sessions.remove(session_id);
+        {
+            let mut sessions = self.sessions.write().await;
+            sessions.remove(session_id);
+        }
         self.broadcasters.write().await.remove(session_id);
+        self.parent_registry.write().await.retain(|child_id, parent_ids| {
+            parent_ids.remove(session_id);
+            child_id != session_id && !parent_ids.is_empty()
+        });
         Ok(())
     }
 
@@ -688,15 +694,34 @@ impl SessionStore for InMemorySessionStore {
         }
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
-                if let Some(tx) = self.broadcasters.read().await.get(&parent_id).cloned() {
-                    let _ = tx.send(wrapped);
+            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
+            if let Some(parent_ids) = parent_ids {
+                for parent_id in parent_ids {
+                    let wrapped = SessionEvent::sub_agent(
+                        session_id.to_string(),
+                        parent_id.clone(),
+                        serde_json::to_string(&event).unwrap_or_default(),
+                        event.timestamp(),
+                    );
+                    let mut sessions = self.sessions.write().await;
+                    let mut parent_event_idx = None;
+                    if let Some(parent) = sessions.get_mut(&parent_id) {
+                        parent_event_idx = Some(parent.events.len() as u32);
+                        parent.events.push(wrapped.clone());
+                        parent.updated_at = Utc::now();
+                    }
+                    drop(sessions);
+                    if let Some(idx) = parent_event_idx {
+                        write_event_to_ahr(
+                            self.ahr_event_writers.as_ref(),
+                            &parent_id,
+                            &wrapped,
+                            idx,
+                        );
+                    }
+                    if let Some(tx) = self.broadcasters.read().await.get(&parent_id).cloned() {
+                        let _ = tx.send(wrapped);
+                    }
                 }
             }
         }
@@ -744,7 +769,9 @@ impl SessionStore for InMemorySessionStore {
         self.parent_registry
             .write()
             .await
-            .insert(child_session_id.to_string(), parent_session_id.to_string());
+            .entry(child_session_id.to_string())
+            .or_default()
+            .insert(parent_session_id.to_string());
         Ok(())
     }
 }
@@ -797,30 +824,38 @@ impl InMemorySessionStore {
         // Fan-out to parent session (if registered)
         // Don't fan out SubAgent events to avoid infinite recursion
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
-                // Store in parent's event list
-                let mut sessions = self.sessions.write().await;
-                let mut parent_event_idx = None;
-                if let Some(parent) = sessions.get_mut(&parent_id) {
-                    parent_event_idx = Some(parent.events.len() as u32);
-                    parent.events.push(wrapped.clone());
-                    parent.updated_at = Utc::now();
-                }
-                drop(sessions);
-                if let Some(idx) = parent_event_idx {
-                    write_event_to_ahr(self.ahr_event_writers.as_ref(), &parent_id, &wrapped, idx);
-                }
-                // Broadcast to parent's subscribers
-                if let Some(tx) =
-                    self.broadcasters.try_read().ok().and_then(|m| m.get(&parent_id).cloned())
-                {
-                    let _ = tx.send(wrapped);
+            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
+            if let Some(parent_ids) = parent_ids {
+                for parent_id in parent_ids {
+                    let wrapped = SessionEvent::sub_agent(
+                        session_id.to_string(),
+                        parent_id.clone(),
+                        serde_json::to_string(&event).unwrap_or_default(),
+                        event.timestamp(),
+                    );
+                    // Store in parent's event list
+                    let mut sessions = self.sessions.write().await;
+                    let mut parent_event_idx = None;
+                    if let Some(parent) = sessions.get_mut(&parent_id) {
+                        parent_event_idx = Some(parent.events.len() as u32);
+                        parent.events.push(wrapped.clone());
+                        parent.updated_at = Utc::now();
+                    }
+                    drop(sessions);
+                    if let Some(idx) = parent_event_idx {
+                        write_event_to_ahr(
+                            self.ahr_event_writers.as_ref(),
+                            &parent_id,
+                            &wrapped,
+                            idx,
+                        );
+                    }
+                    // Broadcast to parent's subscribers
+                    if let Some(tx) =
+                        self.broadcasters.try_read().ok().and_then(|m| m.get(&parent_id).cloned())
+                    {
+                        let _ = tx.send(wrapped);
+                    }
                 }
             }
         }
@@ -878,8 +913,8 @@ pub struct DatabaseSessionStore {
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
-    /// Maps child_session_id -> parent_session_id for event fan-out
-    parent_registry: tokio::sync::RwLock<HashMap<String, String>>,
+    /// Maps child_session_id -> parent_session_ids for event fan-out.
+    parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
 }
@@ -1213,31 +1248,34 @@ impl DatabaseSessionStore {
         // Fan-out to parent session (if registered). SubAgent events are not
         // fanned out again to avoid recursive wrapping.
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
+            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
+            if let Some(parent_ids) = parent_ids {
+                for parent_id in parent_ids {
+                    let wrapped = SessionEvent::sub_agent(
+                        session_id.to_string(),
+                        parent_id.clone(),
+                        serde_json::to_string(&event).unwrap_or_default(),
+                        event.timestamp(),
+                    );
 
-                let parent_event_idx;
-                {
-                    let mut events = self.events.write().await;
-                    let entry = events.entry(parent_id.clone()).or_default();
-                    parent_event_idx = entry.len() as u32;
-                    entry.push(wrapped.clone());
-                }
+                    let parent_event_idx;
+                    {
+                        let mut events = self.events.write().await;
+                        let entry = events.entry(parent_id.clone()).or_default();
+                        parent_event_idx = entry.len() as u32;
+                        entry.push(wrapped.clone());
+                    }
 
-                write_event_to_ahr(
-                    self.ahr_event_writers.as_ref(),
-                    &parent_id,
-                    &wrapped,
-                    parent_event_idx,
-                );
+                    write_event_to_ahr(
+                        self.ahr_event_writers.as_ref(),
+                        &parent_id,
+                        &wrapped,
+                        parent_event_idx,
+                    );
 
-                if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
-                    let _ = sender.send(wrapped);
+                    if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
+                        let _ = sender.send(wrapped);
+                    }
                 }
             }
         }
@@ -1648,10 +1686,10 @@ impl SessionStore for DatabaseSessionStore {
         self.broadcasters.write().await.remove(session_id);
         self.events.write().await.remove(session_id);
         self.observed_timelines.write().await.remove(session_id);
-        self.parent_registry
-            .write()
-            .await
-            .retain(|child_id, parent_id| child_id != session_id && parent_id != session_id);
+        self.parent_registry.write().await.retain(|child_id, parent_ids| {
+            parent_ids.remove(session_id);
+            child_id != session_id && !parent_ids.is_empty()
+        });
 
         let tenant = self
             .tenant_context_for_session_record(session_id, removed_session.as_ref())
@@ -1885,15 +1923,31 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
-                if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
-                    let _ = sender.send(wrapped);
+            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
+            if let Some(parent_ids) = parent_ids {
+                for parent_id in parent_ids {
+                    let wrapped = SessionEvent::sub_agent(
+                        session_id.to_string(),
+                        parent_id.clone(),
+                        serde_json::to_string(&event).unwrap_or_default(),
+                        event.timestamp(),
+                    );
+                    let parent_event_idx;
+                    {
+                        let mut events = self.events.write().await;
+                        let entry = events.entry(parent_id.clone()).or_default();
+                        parent_event_idx = entry.len() as u32;
+                        entry.push(wrapped.clone());
+                    }
+                    write_event_to_ahr(
+                        self.ahr_event_writers.as_ref(),
+                        &parent_id,
+                        &wrapped,
+                        parent_event_idx,
+                    );
+                    if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
+                        let _ = sender.send(wrapped);
+                    }
                 }
             }
         }
@@ -1934,7 +1988,9 @@ impl SessionStore for DatabaseSessionStore {
         self.parent_registry
             .write()
             .await
-            .insert(child_session_id.to_string(), parent_session_id.to_string());
+            .entry(child_session_id.to_string())
+            .or_default()
+            .insert(parent_session_id.to_string());
         Ok(())
     }
 }
@@ -2369,6 +2425,107 @@ mod tests {
         assert!(
             parent_events.iter().any(|event| matches!(event, SessionEvent::SubAgent(_))),
             "parent AHR should contain the fanned-out SubAgent event: {parent_events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_persists_published_parent_fanout_events_to_history_and_ahr()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let parent_id = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("parent session id");
+        let child_id = store
+            .create_session(&test_request(Some(parent_id.clone())))
+            .await?
+            .pop()
+            .expect("child session id");
+        store.register_parent_session(&child_id, &parent_id).await?;
+
+        store
+            .publish_session_event(
+                &child_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "published child recording event".into(),
+                    None,
+                    43,
+                ),
+            )
+            .await?;
+
+        let parent_history = store.get_session_events(&parent_id).await?;
+        assert!(
+            parent_history.iter().any(|event| matches!(
+                event,
+                SessionEvent::SubAgent(sub_agent)
+                    if sub_agent.sub_agent_id == child_id.as_bytes()
+                        && sub_agent.parent_session_id == parent_id.as_bytes()
+            )),
+            "published child events must be durable in parent history: {parent_history:?}"
+        );
+
+        let parent_events = crate::ahr_events::reconstruct_session_events(
+            &crate::ahr_events::events_ahr_path(tmp.path(), &parent_id),
+        )?;
+        assert!(
+            parent_events.iter().any(|event| matches!(event, SessionEvent::SubAgent(_))),
+            "published child events must be durable in parent AHR: {parent_events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_delete_preserves_remaining_parent_fanout() -> anyhow::Result<()> {
+        let mut log = TestLog::new("delete-preserves-remaining-parent-fanout")?;
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let deleted_parent_id = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("deleted parent id");
+        let retained_parent_id = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("retained parent id");
+        let child_id = store.create_session(&test_request(None)).await?.pop().expect("child id");
+        store.register_parent_session(&child_id, &deleted_parent_id).await?;
+        store.register_parent_session(&child_id, &retained_parent_id).await?;
+        log.record(format!(
+            "child={child_id} deleted_parent={deleted_parent_id} retained_parent={retained_parent_id}"
+        ))?;
+
+        store.delete_session(&deleted_parent_id).await?;
+
+        store
+            .add_session_event(
+                &child_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "child log after deleting one parent".into(),
+                    None,
+                    84,
+                ),
+            )
+            .await?;
+
+        let retained_parent_events = store.get_session_events(&retained_parent_id).await?;
+        assert!(
+            retained_parent_events.iter().any(|event| matches!(
+                event,
+                SessionEvent::SubAgent(sub_agent)
+                    if sub_agent.sub_agent_id == child_id.as_bytes()
+                        && sub_agent.parent_session_id == retained_parent_id.as_bytes()
+            )),
+            "deleting one parent must not remove fan-out to remaining parents: {retained_parent_events:?}"
         );
 
         Ok(())
