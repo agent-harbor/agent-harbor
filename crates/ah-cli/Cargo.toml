@@ -205,6 +205,7 @@ ah-agents = { workspace = true }
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
 ah-automation-sessions = { workspace = true }
+ah-running-agent = { workspace = true }
 ah-bot-manager = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.

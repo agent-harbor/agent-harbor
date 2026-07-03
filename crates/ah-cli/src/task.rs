@@ -1749,9 +1749,24 @@ impl TaskCreateArgs {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to open remote session: {e}"))?;
 
+        // Single source of truth for "where do the agent's commands go": build
+        // ONE `CommandRedirect::Remote` from the forwarded command-exec socket
+        // (and the daemon-side nonce, which stays unset in production). Both the
+        // native exec path (via `remote_agent_env` → `CommandRedirect::agent_env`)
+        // and — once the ACP subprocess reconstructs it — the ACP session's
+        // terminal/fs routing consume this one decision. The env pair remains the
+        // transport (the command-trace shim protocol is env-based); we centralize
+        // the DECISION, not the transport.
+        let command_redirect = ah_running_agent::CommandRedirect::Remote {
+            command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+            // Production leaves the routing-witness nonce unset; only loopback
+            // decisiveness tests set it (mirrors `command_exec_nonce: None` above).
+            exec_nonce: None,
+        };
+
         let env_vars = remote::remote_agent_env(
             session.local_fs_socket(),
-            session.local_command_exec_socket(),
+            &command_redirect,
             Some(shim_path.as_path()),
         );
 

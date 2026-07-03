@@ -1099,6 +1099,7 @@ dependencies = [
  "ah-rest-client",
  "ah-rest-mock-client",
  "ah-rest-server",
+ "ah-running-agent",
  "ah-sandbox",
  "ah-sandbox-macos",
  "ah-sandbox-windows",

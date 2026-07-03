@@ -155,6 +155,32 @@ impl CommandRedirect {
             )],
         }
     }
+
+    /// Reconstruct the redirect decision from the ambient agent env — the
+    /// inverse of [`CommandRedirect::agent_env`].
+    ///
+    /// The parent (`ah ssh` / `ah task`) builds the single [`CommandRedirect`]
+    /// and serializes its command-exec portion into the launched agent's env via
+    /// [`CommandRedirect::agent_env`]. A child that owns a `RunningAgent`/ACP
+    /// session (e.g. the `ah agent start` ACP subprocess) reconstructs the same
+    /// decision here and drives the session with it, so the routing is steered by
+    /// the redirect OBJECT rather than by scattered ad-hoc env reads. The env
+    /// remains the transport (the command-trace shim protocol is env-based) and
+    /// the session-level fallback still consults the same var, so behavior is
+    /// unchanged — the DECISION is simply single-sourced.
+    ///
+    /// Returns [`CommandRedirect::Local`] when the env var is unset/empty.
+    /// `exec_nonce` is always `None` here: the routing-witness nonce is injected
+    /// daemon-side into command-exec children, never into the agent env.
+    pub fn from_agent_env() -> Self {
+        match std::env::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET) {
+            Some(sock) if !sock.is_empty() => CommandRedirect::Remote {
+                command_exec_socket: std::path::PathBuf::from(sock),
+                exec_nonce: None,
+            },
+            _ => CommandRedirect::Local,
+        }
+    }
 }
 
 /// Static description of what a backend can do.
@@ -406,6 +432,32 @@ mod tests {
             !env.iter().any(|(_, v)| v.contains("nonce-xyz")),
             "the routing-witness nonce is injected daemon-side, not into the agent env"
         );
+    }
+
+    #[test]
+    fn from_agent_env_is_inverse_of_agent_env() {
+        // A `Remote` redirect serialized to env and reconstructed yields an
+        // equivalent `Remote` (nonce is never in the env, so it comes back None).
+        let sock = std::path::PathBuf::from("/tmp/roundtrip-cmd.sock");
+        let redirect = CommandRedirect::Remote {
+            command_exec_socket: sock.clone(),
+            exec_nonce: Some("nonce".to_string()),
+        };
+        // SAFETY: single-threaded unit test mutating a process-global env var.
+        for (k, v) in redirect.agent_env() {
+            unsafe { std::env::set_var(&k, &v) };
+        }
+        assert_eq!(
+            CommandRedirect::from_agent_env(),
+            CommandRedirect::Remote {
+                command_exec_socket: sock,
+                exec_nonce: None,
+            }
+        );
+        unsafe { std::env::remove_var(ENV_REMOTE_COMMAND_EXEC_SOCKET) };
+
+        // Absent/empty env → Local (the default local/env-fallback behavior).
+        assert_eq!(CommandRedirect::from_agent_env(), CommandRedirect::Local);
     }
 
     #[test]

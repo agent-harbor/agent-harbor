@@ -789,11 +789,13 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             .expect("open remote session over loopback ssh");
 
             // Production agent-env wiring (the real `ah task --remote` env).
-            let env = remote_agent_env(
-                session.local_fs_socket(),
-                session.local_command_exec_socket(),
-                Some(&shim),
-            );
+            // Sourced from the single `CommandRedirect` decision, exactly as
+            // `ah task --remote` builds it in `open_remote_session_and_env`.
+            let redirect = ah_running_agent::CommandRedirect::Remote {
+                command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+                exec_nonce: Some(exec_nonce.clone()),
+            };
+            let env = remote_agent_env(session.local_fs_socket(), &redirect, Some(&shim));
             let agent_connected_to_remote_daemon =
                 env.iter().any(|(k, v)| {
                     k == "AGENTFS_INTERPOSE_SOCKET"
@@ -1715,11 +1717,12 @@ async fn run_real_agent_cell_inner(
     // socket. We do NOT hand-inject the `AH_CMDTRACE_*` passthrough env here —
     // the production `ah agent start` path owns it; hand-injecting it was the
     // prior focused approximation that never engaged the rewrite.
-    let interpose_env: Vec<(String, String)> = remote_agent_env(
-        session.local_fs_socket(),
-        session.local_command_exec_socket(),
-        None,
-    );
+    let redirect = ah_running_agent::CommandRedirect::Remote {
+        command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+        exec_nonce: Some(exec_nonce.clone()),
+    };
+    let interpose_env: Vec<(String, String)> =
+        remote_agent_env(session.local_fs_socket(), &redirect, None);
     assert!(
         interpose_env.iter().any(|(k, _)| k == "AH_REMOTE_COMMAND_EXEC_SOCKET"),
         "remote_agent_env must wire AH_REMOTE_COMMAND_EXEC_SOCKET"
@@ -2682,11 +2685,12 @@ async fn run_native_tui_cell_inner(expect_routing: bool) -> anyhow::Result<Nativ
     // `AGENTFS_INTERPOSE_*` selection vars), NO FS-interpose `LD_PRELOAD`
     // (shim_path = None). `ah agent start` then injects the command-trace shim
     // and sets `AH_CMDTRACE_PASSTHROUGH` from the recorder's session socket.
-    let interpose_env: Vec<(String, String)> = remote_agent_env(
-        session.local_fs_socket(),
-        session.local_command_exec_socket(),
-        None,
-    );
+    let redirect = ah_running_agent::CommandRedirect::Remote {
+        command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+        exec_nonce: Some(exec_nonce.clone()),
+    };
+    let interpose_env: Vec<(String, String)> =
+        remote_agent_env(session.local_fs_socket(), &redirect, None);
     assert!(
         interpose_env.iter().any(|(k, _)| k == "AH_REMOTE_COMMAND_EXEC_SOCKET"),
         "remote_agent_env must wire AH_REMOTE_COMMAND_EXEC_SOCKET"

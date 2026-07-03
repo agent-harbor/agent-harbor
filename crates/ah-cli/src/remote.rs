@@ -479,13 +479,20 @@ pub fn ssh_config_for_remote() -> SshConfig {
 /// * AgentFS FS shim → forwarded FS socket, FD-less remote mode (M2).
 /// * command-trace passthrough recorder → forwarded command-exec socket (M3).
 ///
+/// The command-exec portion (the `AH_REMOTE_COMMAND_EXEC_SOCKET` selection
+/// hook) is NOT hand-built here — it is sourced from the single
+/// [`CommandRedirect`] decision via [`CommandRedirect::agent_env`], so the
+/// native exec path and the ACP session agree on one routing target. For a
+/// remote session the caller passes [`CommandRedirect::Remote`] built from the
+/// same forwarded socket; [`CommandRedirect::Local`] contributes nothing.
+///
 /// `shim_path` is the local AgentFS interpose shim library; when `None` (shim
 /// not built) the `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` entry is omitted and the
 /// caller should treat the situation as an error for a remote session (the
 /// agent's file ops would otherwise hit the real local FS).
 pub fn remote_agent_env(
     local_fs_socket: &std::path::Path,
-    local_command_exec_socket: &std::path::Path,
+    command_redirect: &ah_running_agent::CommandRedirect,
     shim_path: Option<&std::path::Path>,
 ) -> Vec<(String, String)> {
     let mut env = Vec::new();
@@ -508,11 +515,9 @@ pub fn remote_agent_env(
     env.push(("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string()));
 
     // M3 selection hook: route the passthrough recorder to the remote
-    // command-exec service.
-    env.push((
-        "AH_REMOTE_COMMAND_EXEC_SOCKET".to_string(),
-        local_command_exec_socket.to_string_lossy().into_owned(),
-    ));
+    // command-exec service. Sourced from the single `CommandRedirect` so the
+    // native exec path and the ACP session share one routing decision.
+    env.extend(command_redirect.agent_env());
 
     env
 }
@@ -771,9 +776,12 @@ mod tests {
     #[test]
     fn remote_agent_env_wires_both_shims() {
         let fs = PathBuf::from("/tmp/fs.sock");
-        let cmd = PathBuf::from("/tmp/cmd.sock");
+        let redirect = ah_running_agent::CommandRedirect::Remote {
+            command_exec_socket: PathBuf::from("/tmp/cmd.sock"),
+            exec_nonce: None,
+        };
         let shim = PathBuf::from("/lib/libagentfs_interpose_shim.so");
-        let env = remote_agent_env(&fs, &cmd, Some(&shim));
+        let env = remote_agent_env(&fs, &redirect, Some(&shim));
         let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
 
         let preload_var = if cfg!(target_os = "macos") {
@@ -785,11 +793,17 @@ mod tests {
         assert_eq!(get("AGENTFS_INTERPOSE_SOCKET"), Some("/tmp/fs.sock"));
         assert_eq!(get("AGENTFS_INTERPOSE_REMOTE"), Some("1"));
         assert_eq!(get("AGENTFS_INTERPOSE_ALLOWLIST"), Some("*"));
+        // The command-exec routing var is sourced from the single CommandRedirect.
         assert_eq!(get("AH_REMOTE_COMMAND_EXEC_SOCKET"), Some("/tmp/cmd.sock"));
 
         // Without a shim path, the preload var is omitted (caller treats a
         // missing shim as a hard error for remote mode).
-        let env2 = remote_agent_env(&fs, &cmd, None);
+        let env2 = remote_agent_env(&fs, &redirect, None);
         assert!(env2.iter().all(|(k, _)| k != preload_var));
+
+        // A `Local` redirect contributes no command-exec routing var.
+        let env_local =
+            remote_agent_env(&fs, &ah_running_agent::CommandRedirect::Local, Some(&shim));
+        assert!(env_local.iter().all(|(k, _)| k != "AH_REMOTE_COMMAND_EXEC_SOCKET"));
     }
 }

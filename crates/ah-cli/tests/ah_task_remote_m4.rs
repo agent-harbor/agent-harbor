@@ -162,11 +162,13 @@ async fn ah_task_remote_end_to_end_linux() {
 
     // The agent env must wire both shims at the *forwarded* sockets.
     let shim = PathBuf::from("/lib/libagentfs_interpose_shim.so"); // placeholder path; only its presence matters for the env shape
-    let env = remote_agent_env(
-        session.local_fs_socket(),
-        session.local_command_exec_socket(),
-        Some(&shim),
-    );
+    // Sourced from the single `CommandRedirect` decision, exactly as
+    // `ah task --remote` builds it in `open_remote_session_and_env`.
+    let redirect = ah_running_agent::CommandRedirect::Remote {
+        command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+        exec_nonce: None,
+    };
+    let env = remote_agent_env(session.local_fs_socket(), &redirect, Some(&shim));
     assert!(
         env.iter().any(|(k, v)| k == "AH_REMOTE_COMMAND_EXEC_SOCKET"
             && v == session.local_command_exec_socket().to_string_lossy().as_ref()),

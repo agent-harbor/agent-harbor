@@ -5386,6 +5386,25 @@ impl AgentStartArgs {
             .context("Failed to create ACP session")?;
         info!("AcpAgentSession created successfully");
 
+        // Drive the session's terminal/fs routing via the single `CommandRedirect`
+        // DECISION rather than only the ambient env. The parent (`ah ssh` /
+        // `ah task`) built one `CommandRedirect::Remote` and serialized its
+        // command-exec socket into this subprocess's env (via
+        // `CommandRedirect::agent_env`); we reconstruct the same decision here and
+        // hand it to the session so the terminal/create + fs/read|write handlers
+        // are steered by the redirect object. The env remains the transport (the
+        // command-trace shim protocol is env-based) and the session's own
+        // resolver still falls back to the same var, so behavior is unchanged for
+        // `Local` — this centralizes the decision, it does not move the transport.
+        let command_redirect = ah_running_agent::CommandRedirect::from_agent_env();
+        if command_redirect != ah_running_agent::CommandRedirect::Local {
+            info!(
+                ?command_redirect,
+                "ACP session command routing driven by CommandRedirect"
+            );
+        }
+        session.set_command_redirect(command_redirect);
+
         // Create channel for events
         let (event_tx, mut event_rx) =
             tokio::sync::mpsc::unbounded_channel::<(String, SessionEvent)>();
