@@ -169,11 +169,36 @@ pub struct ResearchArgs {
     /// Custom template for output filenames (legacy, triggers delegation).
     #[arg(long, value_name = "TEMPLATE", hide = true)]
     pub filename_template: Option<String>,
+
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// Precedence-participating (`Option<Vec<_>>`, no clap default). `ah
+    /// research` runs the orchestrated research agent (execution engine
+    /// `agent-harbor`), so the engine-derived default is `all`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 }
 
 impl ResearchArgs {
     /// Default timeout for feature discovery (10 minutes).
     const DISCOVERY_TIMEOUT: u64 = 600;
+
+    /// The execution engine this command runs on — always `agent-harbor`
+    /// (the task-command default).
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
+    }
+
+    /// The resolved `--auto-answer` set (explicit value, else engine default).
+    pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
 
     /// Check if legacy deep-research flags are being used.
     fn is_legacy_mode(&self) -> bool {

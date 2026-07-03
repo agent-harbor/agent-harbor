@@ -4263,6 +4263,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            manager: None,
             labels: HashMap::new(),
             webhooks: vec![],
             fleet: None,
@@ -4364,6 +4365,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None,
+            manager: None,
             labels: HashMap::new(),
             webhooks: vec![],
             fleet: None,
@@ -4609,6 +4611,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
             fleet: None,
@@ -6340,6 +6343,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None,
+            manager: None,
             labels: HashMap::new(),
             webhooks: vec![],
             from_snapshot: None,

@@ -686,6 +686,7 @@ where
             delivery: None,
             output,
             task_executor: None, // Uses default (native for API)
+            manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
             fleet: None, // No fleet configuration

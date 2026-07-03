@@ -90,7 +90,7 @@ mod situation;
 pub use action::{ManagerAction, ManagerActionKind, ParseActionError};
 pub use authoritative::{AuthoritativeRequirements, AuthoritativeRequirementsError};
 pub use autonomy::AutonomyCurve;
-pub use boundary::{ConsentBoundary, ConsentDecision};
+pub use boundary::{ConsentBoundary, ConsentDecision, consent_boundary_from_categories};
 pub use channel::{
     AuthorizationScope, ChannelClassification, ChannelDecisionError, ChannelDecisionFramework,
     ChannelDecisionOutcome, ChannelRouting, ChannelSharedContext, ConversationUnit,

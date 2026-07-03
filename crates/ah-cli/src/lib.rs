@@ -13,6 +13,7 @@ pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
 pub mod ask;
+pub mod auto_answer;
 pub mod branch;
 pub mod browser;
 pub mod browser_profiles;

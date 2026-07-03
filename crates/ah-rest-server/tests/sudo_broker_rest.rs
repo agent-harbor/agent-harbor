@@ -134,6 +134,7 @@ fn task_request(prompt: &str, sudo: Option<SudoConfig>) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,

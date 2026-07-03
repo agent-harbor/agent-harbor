@@ -30,7 +30,9 @@ use std::path::PathBuf;
 use clap::Args;
 
 use ah_domain_types::mcp::{McpServerConfig, McpTransportType};
-use ah_domain_types::{AgentSoftware, AgentUiStyle, OutputFormat, TaskExecutorEngine};
+use ah_domain_types::{
+    AgentSoftware, AgentUiStyle, AutoAnswerCategory, OutputFormat, TaskExecutorEngine,
+};
 
 use crate::agent::start::{AgentStartArgs, HomeIsolationMode};
 use crate::tui::FsSnapshotsType;
@@ -329,6 +331,20 @@ pub struct CommonAgentFlags {
     )]
     pub task_executor: TaskExecutorEngine,
 
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// Precedence-participating (`Option<Vec<_>>`, no clap default); the default
+    /// is engine-derived and applied after config merge. For the direct agent
+    /// launchers the engine stays `native`, so the default is `none`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<AutoAnswerCategory>>,
+
     /// Disable AHR session recording (recording is ON by default)
     #[arg(long)]
     pub no_record: bool,
@@ -553,6 +569,7 @@ impl CommonAgentFlags {
                 .map(std::path::PathBuf::from),
             session_id: std::env::var("AH_SESSION_ID").ok(),
             task_executor: self.task_executor,
+            auto_answer: self.auto_answer,
             nodejs_interpreter: "auto".to_string(),
             with_desktop: self.desktop,
             allow_desktop_sharing: self.allow_desktop_sharing,
@@ -612,6 +629,7 @@ mod tests {
             from_snapshot: None,
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,
+            auto_answer: None,
             no_record: false,
             no_monitoring: false,
             no_viewer: false,

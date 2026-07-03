@@ -17,7 +17,7 @@ use ah_domain_types::starting_point::StartingPointMode;
 #[allow(unused_imports)]
 use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild,
-    AgentUiStyle, OutputFormat,
+    AgentUiStyle, AutoAnswerCategory, OutputFormat,
 };
 use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
@@ -433,6 +433,21 @@ pub struct TaskCreateArgs {
     )]
     pub agent_ui_style: AgentUiStyle,
 
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or the shortcuts
+    /// `all` / `none`). Precedence-participating: declared as
+    /// `Option<Vec<_>>` with no clap default; the default is engine-derived and
+    /// applied after config merge. See
+    /// `specs/Public/Agent-Question-Automation.md`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<AutoAnswerCategory>>,
+
     /// Run task in a local sandbox
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
@@ -671,6 +686,7 @@ impl Default for TaskCreateArgs {
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
+            auto_answer: None,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
@@ -824,6 +840,24 @@ impl TaskCommands {
 }
 
 impl TaskCreateArgs {
+    /// The execution engine this task submission defaults to.
+    ///
+    /// `ah task` defaults its execution engine to `agent-harbor` (the
+    /// task-command default per `specs/Public/Agent-Question-Automation.md`),
+    /// so — via the engine-derived default — it defaults to `--auto-answer
+    /// all`. (`ah task` does not expose `--task-executor`; the orchestrated
+    /// engine is implied.)
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
+    }
+
+    /// The resolved `--auto-answer` set fed into the Manager's
+    /// `ConsentBoundary`: the explicit CLI/env/config value if any, otherwise
+    /// the engine-derived default (`all` for the `agent-harbor` engine).
+    pub fn resolved_auto_answer(&self) -> Vec<AutoAnswerCategory> {
+        crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
+
     /// Execute the task creation
     pub async fn run(
         self,
@@ -2848,6 +2882,7 @@ mod tests {
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
+            auto_answer: None,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
@@ -4016,6 +4051,7 @@ Ensure MFA is enforced
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
+            auto_answer: None,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
@@ -4173,6 +4209,7 @@ Ensure MFA is enforced
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
+            auto_answer: None,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),

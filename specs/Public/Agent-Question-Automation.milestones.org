@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M4 are landed. M4 promoted the synchronous blocking agentQuestion to a first-class category: the contract SessionEvent::AgentQuestion event (request id + kind + prompt + options, serde/SSZ round-trip + timestamp accessor) and the production park/release seam — Session::await_question emits SessionAwaitingInput + AgentQuestion reusing the existing park machinery, and the live ACP request_permission handler parks the session and holds the RPC until an answer is delivered via Session::deliver (which counts a Manager release as a prevented halt, unchanged). M5 is next: plumb the single --auto-answer knob (config→env→CLI→REST → resolved ConsentBoundary) with an engine-derived default and the engine-default change for ah task/implement/plan/research; then M6/M7 (WebUI + TUI inline question cards + inbox-on-stop) and M8 (Manager-stream golden-snapshot E2E across both auto-answer modes).
+  :next_steps: M0–M5 are landed. M5 plumbed the single --auto-answer knob through the full precedence chain (config→env→CLI→REST) and the engine-derived default: a new AutoAnswerCategory enum (ah-domain-types), consent_boundary_from_categories compiling the resolved set into a ConsentBoundary fed into DecisionFramework::decide, the [manager] auto-answer TOML key / AH_AUTO_ANSWER env / --auto-answer CLI flag (on ah task/agent start/<agent>/implement/plan/research, Option<Vec<_>> with no clap default) / manager.autoAnswer REST field on CreateTaskRequest, and resolve_auto_answer applying the engine default AFTER engine resolution (all for agent-harbor/manager-harness, none for native). ah task/implement/plan/research now default their execution engine to agent-harbor (→ auto-answer all) while ah agent start / ah <agent> stay native (→ none). M6 is next: the WebUI inline question card + inbox-on-stop human-fallback surface; then M7 (TUI inline question card) and M8 (Manager-stream golden-snapshot E2E across both auto-answer modes).
   :last_updated: 2026-07-03
-  :current_milestone: M5
-  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5–M8 (planned) add the single --auto-answer knob that governs whether Agent Harbor answers questions/permissions/feedback/product-decisions automatically (via the Manager) or falls back to a human (inline activity-feed card + inbox-on-stop), verified by a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
+  :current_milestone: M6
+  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5 added the single --auto-answer knob: an AutoAnswerCategory set resolved through the standard precedence chain (TOML [manager] auto-answer, AH_AUTO_ANSWER env, --auto-answer CLI flag, manager.autoAnswer REST field) and compiled into the Manager's ConsentBoundary fed into DecisionFramework::decide, with an engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution — and ah task/implement/plan/research now default to the agent-harbor engine (→ all). M6–M8 (planned) add the human-fallback surface (inline activity-feed card + inbox-on-stop) when a category is NOT auto-answered, verified by a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
   :END:
 
 * Introduction
@@ -191,7 +191,7 @@
 
 ** M5: The --auto-answer Knob → Resolved ConsentBoundary
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :external_prereqs: Manager-Decision-Making.milestones.org#M1
    :END:
@@ -205,25 +205,59 @@
    and [[file:CLI.md][CLI]].
 
 *** Deliverables
-    - [ ] TOML =[manager] auto-answer=, env =AH_AUTO_ANSWER=, CLI =--auto-answer <comma-set>= (declared =Option<Vec<AutoAnswerCategory>>=, no clap =default_value=), and REST =manager.autoAnswer= on =CreateTaskRequest= (serde default), all resolving through the standard precedence chain (CLI > env > repo-user > repo > user > system)
-    - [ ] Category set {=questions=, =permissions=, =feedback=, =product-decisions=, =all=, =none=} compiled into a =ConsentBoundary= (=questions=/=permissions= → =allow_answer_blocking=; =feedback= → =allow_async_feedback=; =product-decisions= → =allow_product_decision=; =allow_continue= always true) and fed into =DecisionFramework::decide=
-    - [ ] Engine-derived default applied AFTER engine resolution (not a clap default): engine ∈ {agent-harbor, manager-harness} → =all=; engine = native → =none=
-    - [ ] Engine-default change: =ah task=, =ah implement=, =ah plan=, =ah research= default =--task-executor= to =agent-harbor= (so they default to =--auto-answer all=); =ah agent start= / =ah <agent>= keep =native= (=none=) unless =--task-executor= is given
-    - [ ] The autonomy curve remains the orthogonal timing refinement (may defer an enabled category early); =--auto-answer= is the hard capability gate
-    - [ ] Add the =[manager] auto-answer= key to [[file:Schemas/config.schema.json][config.schema.json]] and [[file:configuration-keys-inventory.md][configuration-keys-inventory.md]]
+    - [X] TOML =[manager] auto-answer=, env =AH_AUTO_ANSWER=, CLI =--auto-answer <comma-set>= (declared =Option<Vec<AutoAnswerCategory>>=, no clap =default_value=), and REST =manager.autoAnswer= on =CreateTaskRequest= (serde default), all resolving through the standard precedence chain (CLI > env > repo-user > repo > user > system) — the new =AutoAnswerCategory= enum (=crates/ah-domain-types/src/task.rs=, kebab-case serde, =clap::ValueEnum= + =utoipa::ToSchema=); CLI flag on =ah task= (=TaskCreateArgs=), =ah agent start= (=AgentStartArgs=), the =ah <agent>= shorthands (=CommonAgentFlags=), and =ah implement/plan/research=; TOML/env via the =[manager] auto-answer= key on the root =Config= (=ManagerConfig=) with the env=AH_AUTO_ANSWER= top-level key reconciled into =manager.auto-answer= in =load_config=; REST via =ManagerRequest= (=manager.autoAnswer=) on =CreateTaskRequest= (OpenAPI golden regenerated)
+    - [X] Category set {=questions=, =permissions=, =feedback=, =product-decisions=, =all=, =none=} compiled into a =ConsentBoundary= (=questions=/=permissions= → =allow_answer_blocking=; =feedback= → =allow_async_feedback=; =product-decisions= → =allow_product_decision=; =allow_continue= always true) and fed into =DecisionFramework::decide= — =consent_boundary_from_categories= in =crates/ah-manager-agent/src/decision/boundary.rs=
+    - [X] Engine-derived default applied AFTER engine resolution (not a clap default): engine ∈ {agent-harbor, manager-harness} → =all=; engine = native → =none= — =resolve_auto_answer(explicit, engine)= in =crates/ah-cli/src/auto_answer.rs=
+    - [X] Engine-default change: =ah task=, =ah implement=, =ah plan=, =ah research= default their execution engine to =agent-harbor= (so they default to =--auto-answer all=); =ah agent start= / =ah <agent>= keep =native= (=none=) unless =--task-executor= is given — the task commands expose =effective_engine()= / =resolved_auto_answer()= backed by =TASK_COMMAND_DEFAULT_ENGINE= (agent-harbor); the launchers keep the existing clap =--task-executor= default of native. NOTE: =ah implement/plan/research= run the orchestrated loop driver, which is intrinsically the =agent-harbor= engine, so wiring is a resolver on their Args (documented) rather than a new =--task-executor= flag on those workflow commands.
+    - [X] The autonomy curve remains the orthogonal timing refinement (may defer an enabled category early); =--auto-answer= is the hard capability gate — the knob gates =ConsentBoundary=; =AutonomyCurve= (=decision/autonomy.rs=) is untouched
+    - [X] Add the =[manager] auto-answer= key to [[file:Schemas/config.schema.json][config.schema.json]] and [[file:configuration-keys-inventory.md][configuration-keys-inventory.md]] — schema =manager.auto-answer= (kebab, array of =AutoAnswerCategory=) reconciled with the actual serialized config; inventory entry confirmed
 
 *** Verification
     - test_name: test_auto_answer_precedence_and_engine_default
       description: --auto-answer resolves through CLI>env>config with the engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/config.rs
+      notes: >-
+        Unit test in the =config= module. Asserts (1) =[manager] auto-answer=
+        deserializes into =ManagerConfig=; (2) =reconcile_auto_answer_key= folds a
+        top-level =auto-answer= (the =AH_AUTO_ANSWER= env / CLI-overlay surface)
+        into =manager.auto-answer= and — since env/CLI outrank the config file —
+        it WINS over a nested config value; (3) =resolve_auto_answer= keeps an
+        explicit merged set over the engine default (including an explicit empty
+        =none=), and applies the engine-derived default (=all= for
+        agent-harbor/manager-harness, =none= for native) only when NO layer set
+        the knob. Passed via `scripts/run-test-suite.sh cargo test -p ah-cli
+        config::tests::test_auto_answer_precedence_and_engine_default`.
 
     - test_name: test_auto_answer_maps_to_consent_boundary
       description: Each category set compiles to the expected ConsentBoundary flags and is fed into DecisionFramework::decide; `none` leaves only allow_continue true
-      status: pending
+      status: passing
+      file: crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs
+      notes: >-
+        Table-drives every category set (=none=, empty, =questions=,
+        =permissions=, =feedback=, =product-decisions=, mixed, =all=) through
+        =consent_boundary_from_categories= and asserts the exact
+        (=continue,async_feedback,answer_blocking,product_decision=) flags —
+        =allow_continue= always true, =all=→permissive, =none=→only continue.
+        A second async case feeds the compiled boundary into
+        =DecisionFramework::decide=: with =questions= a chosen
+        =answer_blocking_question= is =Act=; with =none= the same choice is
+        clamped to =DeferToHuman=. Passed via `scripts/run-test-suite.sh cargo
+        test -p ah-manager-agent --test auto_answer_boundary_m5`.
 
     - test_name: test_task_commands_default_engine_agent_harbor
       description: ah task/implement/plan/research default their execution engine to agent-harbor (and thus --auto-answer all) while ah agent start / ah <agent> stay native/none
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/auto_answer_m5.rs
+      notes: >-
+        Parses each command's clap Args and asserts =TaskCreateArgs= /
+        =ImplementArgs= / =PlanArgs= / =ResearchArgs= resolve engine
+        =agent-harbor= → =--auto-answer all=, while =CommonAgentFlags=
+        (=ah agent start= / =ah <agent>=) default to engine =native= →
+        =--auto-answer none= and flip to =all= only when =--task-executor
+        agent-harbor= is given. Explicit =--auto-answer= wins over the engine
+        default on both. Passed via `scripts/run-test-suite.sh cargo test -p
+        ah-cli --test auto_answer_m5`.
 
 ** M6: WebUI Inline Question Card + Inbox-on-Stop
    :PROPERTIES:

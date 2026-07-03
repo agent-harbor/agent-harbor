@@ -1027,6 +1027,18 @@
           "optional"
         ]
       },
+      "AutoAnswerCategory": {
+        "type": "string",
+        "description": "A category of interaction that Agent Harbor may **answer automatically**\n(via the Manager) instead of asking a human.\n\nThis is the value type of the single `--auto-answer` knob\n(`specs/Public/Agent-Question-Automation.md` §\"Answering Policy: the\n`--auto-answer` Knob\"). The resolved set of categories is compiled into the\nManager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The\ntwo shortcuts `All` / `None` expand to the full / empty gated set.\n\nSurfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env\n`AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST\n`manager.autoAnswer` on `CreateTaskRequest`.",
+        "enum": [
+          "questions",
+          "permissions",
+          "feedback",
+          "product-decisions",
+          "all",
+          "none"
+        ]
+      },
       "AutocompleteCommand": {
         "type": "object",
         "description": "Shell command match for the command palette (prefix-matched, case-sensitive).",
@@ -2071,6 +2083,17 @@
               {
                 "$ref": "#/components/schemas/LlmProviderConfig",
                 "description": "LLM provider configuration for agent execution.\n\nWhen specified, configures the LLM backend that the agent will use.\nThe REST server automatically enables the LLM API Proxy when:\n- Provider's `apiStyle` differs from the agent's native style (translation needed)\n- Statistics gathering is enabled (requires proxy for token counting)\n\n# Example\n```json\n{\n  \"llmProvider\": {\n    \"apiStyle\": \"openai\",\n    \"baseUrl\": \"https://api.openai.com/v1\",\n    \"apiKey\": \"sk-...\",\n    \"model\": \"gpt-4\"\n  }\n}\n```"
+              }
+            ]
+          },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "Per-task Manager Agent autonomy surface.\n\nCarries the `autoAnswer` set — the categories Agent Harbor may answer\nautomatically (via the Manager) instead of asking a human — the REST\nsurface of the `--auto-answer` knob. Omitting it (serde default) falls\nthrough to the engine-derived default (`all` for agent-harbor /\nmanager-harness, `none` for native), applied server-side after the\nexecution engine is resolved.\n\nExample:\n```json\n{\n  \"manager\": { \"autoAnswer\": [\"questions\", \"permissions\"] }\n}\n```"
               }
             ]
           },
@@ -4043,6 +4066,19 @@
           "CUSTOM",
           "SPEC_WRITING"
         ]
+      },
+      "ManagerRequest": {
+        "type": "object",
+        "description": "Per-task Manager Agent autonomy surface, carried on\n[`CreateTaskRequest::manager`].\n\nMirrors the `[manager]` config section / the `--auto-answer` CLI flag: it\ncarries the resolved set of categories Agent Harbor may answer automatically\n(via the Manager) instead of asking a human. Compiled server-side into the\nManager's `ConsentBoundary` (`questions`/`permissions` →\n`allow_answer_blocking`; `feedback` → `allow_async_feedback`;\n`product-decisions` → `allow_product_decision`; `allow_continue` always\ntrue). Omitting `autoAnswer` (serde default → empty) means \"no explicit set\non this surface\", so the engine-derived default applies.\n\n## Example JSON\n```json\n{ \"autoAnswer\": [\"questions\", \"permissions\"] }\n```",
+        "properties": {
+          "autoAnswer": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AutoAnswerCategory"
+            },
+            "description": "The set of categories Agent Harbor may auto-answer for this task."
+          }
+        }
       },
       "MilestoneFileProgress": {
         "type": "object",

@@ -155,7 +155,7 @@
       "additionalProperties": false,
       "description": "Manager Agent autonomy surface. See specs/Public/Manager-Agent.md and specs/Public/Agent-Question-Automation.md. NOTE: TOML key is kebab-case `auto-answer`; the default is engine-derived (all for agent-harbor/manager-harness, none for native) and applied after config merge, so it is intentionally not encoded as a schema default.",
       "properties": {
-        "autoAnswer": {
+        "auto-answer": {
           "type": "array",
           "items": { "$ref": "#/$defs/AutoAnswerCategory" },
           "uniqueItems": true

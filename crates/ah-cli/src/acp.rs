@@ -1751,6 +1751,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)
+        manager: None,
         labels: Default::default(),
         webhooks: Default::default(),
         fleet: None,

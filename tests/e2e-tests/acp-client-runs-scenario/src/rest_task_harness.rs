@@ -711,6 +711,7 @@ impl RestTaskHarness {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
             fleet: None,

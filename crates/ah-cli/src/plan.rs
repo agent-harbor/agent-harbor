@@ -182,6 +182,33 @@ pub struct PlanArgs {
     /// before writing the new file.
     #[arg(long)]
     pub force: bool,
+
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// Precedence-participating (`Option<Vec<_>>`, no clap default). `ah plan`
+    /// runs the orchestrated planning agent (execution engine `agent-harbor`),
+    /// so the engine-derived default is `all`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+}
+
+impl PlanArgs {
+    /// The execution engine this command runs on — always `agent-harbor`
+    /// (the task-command default).
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
+    }
+
+    /// The resolved `--auto-answer` set (explicit value, else engine default).
+    pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
 }
 
 /// Editor template shown when `ah plan` is invoked without a goal
@@ -2585,6 +2612,7 @@ mod tests {
             related_spec: Vec::new(),
             directory: PathBuf::from("specs/Public"),
             force: false,
+            auto_answer: None,
         };
 
         let result = plan.prompt_goal_via_editor();
@@ -2643,6 +2671,7 @@ mod tests {
             related_spec: Vec::new(),
             directory: PathBuf::from("specs/Public"),
             force: false,
+            auto_answer: None,
         };
 
         let result = plan.prompt_goal_via_editor();

@@ -11,9 +11,55 @@
 //! representation of that boundary, injected into the templates as
 //! `{{CONSENT_BOUNDARY}}` and enforced by the framework after the LLM chooses.
 
+use ah_domain_types::AutoAnswerCategory;
 use serde::{Deserialize, Serialize};
 
 use crate::decision::action::{ManagerAction, ManagerActionKind};
+
+/// Compile a resolved set of [`AutoAnswerCategory`] values (the `--auto-answer`
+/// knob) into a [`ConsentBoundary`] fed into
+/// [`DecisionFramework::decide`](crate::decision::DecisionFramework::decide).
+///
+/// Mapping (per `specs/Public/Agent-Question-Automation.md` §"Mapping onto
+/// `ConsentBoundary`"):
+///
+/// - `questions` **or** `permissions` → `allow_answer_blocking = true`
+/// - `feedback` → `allow_async_feedback = true`
+/// - `product-decisions` → `allow_product_decision = true`
+/// - `allow_continue` is **always** `true` (a bare "please continue" is the
+///   safest action, permitted even under `--auto-answer none`)
+/// - `all` sets every gated flag `true`
+/// - `none` (or an empty set) leaves only `allow_continue = true`
+///
+/// The shortcuts compose with explicit categories: any `all` in the set turns
+/// every flag on; `none` contributes nothing (it is the empty-set shorthand).
+pub fn consent_boundary_from_categories(categories: &[AutoAnswerCategory]) -> ConsentBoundary {
+    let mut boundary = ConsentBoundary {
+        allow_continue: true,
+        allow_async_feedback: false,
+        allow_answer_blocking: false,
+        allow_product_decision: false,
+    };
+    for category in categories {
+        match category {
+            AutoAnswerCategory::Questions | AutoAnswerCategory::Permissions => {
+                boundary.allow_answer_blocking = true;
+            }
+            AutoAnswerCategory::Feedback => boundary.allow_async_feedback = true,
+            AutoAnswerCategory::ProductDecisions => boundary.allow_product_decision = true,
+            AutoAnswerCategory::All => {
+                boundary.allow_async_feedback = true;
+                boundary.allow_answer_blocking = true;
+                boundary.allow_product_decision = true;
+            }
+            // The empty-set shorthand contributes nothing (all gated flags stay
+            // whatever the rest of the set implies; on its own it leaves only
+            // `allow_continue`).
+            AutoAnswerCategory::None => {}
+        }
+    }
+    boundary
+}
 
 /// The consent/safety boundary the Manager operates within.
 ///

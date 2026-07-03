@@ -53,9 +53,36 @@ pub struct ImplementArgs {
     /// Remote REST API server URL (skips auto-start of local server)
     #[arg(long)]
     pub remote_server: Option<String>,
+
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// Precedence-participating (`Option<Vec<_>>`, no clap default). Because
+    /// `ah implement` runs the orchestrated loop driver (execution engine
+    /// `agent-harbor`), the engine-derived default is `all`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 }
 
 impl ImplementArgs {
+    /// The execution engine this command runs on. `ah implement` always
+    /// orchestrates via the loop driver, so its engine is `agent-harbor`
+    /// (the task-command default per
+    /// `specs/Public/Agent-Question-Automation.md`).
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
+    }
+
+    /// The resolved `--auto-answer` set: the explicit CLI/env/config value if
+    /// any, otherwise the engine-derived default (`all` for `agent-harbor`).
+    pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
     pub async fn run(self, repo_root: &Path) -> anyhow::Result<()> {
         // 1. Resolve and read the milestones file
         let path = resolve_file(&self.file, repo_root)?;
@@ -1325,6 +1352,7 @@ mod tests {
             mode: "opaque".to_string(),
             non_interactive: false,
             remote_server: Some("http://example.com:8080".to_string()),
+            auto_answer: None,
         };
 
         let (url, child) = args.ensure_server().unwrap();

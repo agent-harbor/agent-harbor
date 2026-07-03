@@ -315,6 +315,7 @@ async fn record_ahr_session(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: Default::default(),
         webhooks: vec![],
         fleet: None,

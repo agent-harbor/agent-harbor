@@ -1045,6 +1045,23 @@ pub struct CreateTaskRequest {
         default
     )]
     pub task_executor: Option<TaskExecutorRequest>,
+    /// Per-task Manager Agent autonomy surface.
+    ///
+    /// Carries the `autoAnswer` set — the categories Agent Harbor may answer
+    /// automatically (via the Manager) instead of asking a human — the REST
+    /// surface of the `--auto-answer` knob. Omitting it (serde default) falls
+    /// through to the engine-derived default (`all` for agent-harbor /
+    /// manager-harness, `none` for native), applied server-side after the
+    /// execution engine is resolved.
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "manager": { "autoAnswer": ["questions", "permissions"] }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub manager: Option<ManagerRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -4164,6 +4181,31 @@ impl TaskExecutorRequest {
 
         Ok(warnings)
     }
+}
+
+/// Per-task Manager Agent autonomy surface, carried on
+/// [`CreateTaskRequest::manager`].
+///
+/// Mirrors the `[manager]` config section / the `--auto-answer` CLI flag: it
+/// carries the resolved set of categories Agent Harbor may answer automatically
+/// (via the Manager) instead of asking a human. Compiled server-side into the
+/// Manager's `ConsentBoundary` (`questions`/`permissions` →
+/// `allow_answer_blocking`; `feedback` → `allow_async_feedback`;
+/// `product-decisions` → `allow_product_decision`; `allow_continue` always
+/// true). Omitting `autoAnswer` (serde default → empty) means "no explicit set
+/// on this surface", so the engine-derived default applies.
+///
+/// ## Example JSON
+/// ```json
+/// { "autoAnswer": ["questions", "permissions"] }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerRequest {
+    /// The set of categories Agent Harbor may auto-answer for this task.
+    #[serde(default)]
+    pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
 }
 
 // =============================================================================

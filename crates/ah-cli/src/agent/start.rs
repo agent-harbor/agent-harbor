@@ -859,6 +859,20 @@ pub struct AgentStartArgs {
     )]
     pub task_executor: TaskExecutorEngine,
 
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// Precedence-participating (`Option<Vec<_>>`, no clap default); the default
+    /// is engine-derived and applied after config merge — `native` → `none`,
+    /// `agent-harbor`/`manager-harness` → `all`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
     /// Node.js interpreter for the TypeScript loop driver
     ///
     /// When using the agent-harbor task executor, a Node.js runtime is required
@@ -10715,6 +10729,7 @@ trust_level = "trusted"
             task_manager_socket: None,
             session_id: None,
             task_executor: TaskExecutorEngine::Native,
+            auto_answer: None,
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
@@ -10826,6 +10841,7 @@ trust_level = "trusted"
             task_manager_socket: None,
             session_id: None,
             task_executor: TaskExecutorEngine::Native,
+            auto_answer: None,
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
@@ -11954,6 +11970,7 @@ trust_level = "trusted"
             task_manager_socket: None,
             session_id: None,
             task_executor: TaskExecutorEngine::Native,
+            auto_answer: None,
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: vm_orchestrator.to_string(),
             vm_guest_os: vm_guest_os.to_string(),

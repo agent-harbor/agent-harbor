@@ -183,6 +183,7 @@ fn make_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,
