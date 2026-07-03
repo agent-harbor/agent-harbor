@@ -591,6 +591,22 @@
         ${exportLinuxEnvVars}
         ${exportDarwinEnvVars}
 
+        # Detect FUSE availability once, at shell entry, and cache the result in
+        # AH_TEST_FUSE_UNAVAILABLE. This single env var is inherited by every
+        # `just` recipe / script child, gating all FUSE work (daemon start,
+        # test-filesystem creation, mounts) and the Rust test skip-guards from
+        # one source of truth. Most notably it prevents `just
+        # clean-restart-ah-fs-snapshots-daemon` from trying to build a FUSE host
+        # and mount on a macOS box without macFUSE installed. The probe is cheap
+        # (no builds) — see scripts/lib/detect-fuse.sh.
+        if [ -f scripts/lib/detect-fuse.sh ]; then
+          . scripts/lib/detect-fuse.sh
+          if [ -n "''${AH_TEST_FUSE_UNAVAILABLE:-}" ]; then
+            echo "ℹ️  FUSE unavailable: ''${AH_TEST_FUSE_UNAVAILABLE}"
+            echo "    FUSE-dependent recipes and tests will skip (tracked)."
+          fi
+        fi
+
         # Playwright version validation
         # This checks that yarn package.json files use the same Playwright version as Nix.
         # Version mismatches cause "browser not found" errors because Playwright's JS code

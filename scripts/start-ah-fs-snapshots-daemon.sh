@@ -107,6 +107,23 @@ prepare_mount_point_for_mount() {
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# ── FUSE availability gate (macOS) ──────────────────────────────────────────
+# On macOS the daemon dev-workflow requires the FUSE host (built with
+# --features fuse and mounted via macFUSE). Without macFUSE installed, the
+# `cargo build … agentfs-fuse-host --features fuse` step fails to link (no
+# fuse.pc) and any mount would fail at runtime. Skip gracefully so
+# `just clean-restart-ah-fs-snapshots-daemon` (and friends) become a clean
+# no-op instead of a hard failure. AH_TEST_FUSE_UNAVAILABLE is normally cached
+# by the dev shell; source the detector so the script also works when invoked
+# from a non-dev-shell context. Linux is left untouched: the daemon still
+# serves ZFS/Btrfs providers there even when the FUSE mount preflight fails.
+source "$SCRIPT_DIR/lib/detect-fuse.sh"
+if [ "$OS_NAME" = "Darwin" ] && [ -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]; then
+  echo "Skipping AgentFS snapshots daemon start: ${AH_TEST_FUSE_UNAVAILABLE}"
+  echo "(macOS FUSE dev workflow requires macFUSE; nothing to do.)"
+  exit 0
+fi
+
 # Source test filesystem config for dataset restriction flags.
 # This provides ZFS_POOL, CACHE_DIR, etc. used to restrict the daemon
 # to only operate on test datasets (preventing accidental host snapshots).

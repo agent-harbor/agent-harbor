@@ -7,6 +7,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
+# Populates AH_TEST_FUSE_UNAVAILABLE when FUSE can't be used on this host so the
+# FUSE/AgentFS mount section below is skipped instead of building a FUSE host
+# and failing at mount time (e.g. macOS without macFUSE).
+source "$SCRIPT_DIR/lib/detect-fuse.sh"
 
 echo "Creating reusable test filesystems in $CACHE_DIR"
 echo "These filesystems will be shared across git worktrees and persist between test runs."
@@ -219,52 +223,55 @@ else
 fi
 
 # Set up persistent FUSE/AgentFS mount
-echo "Setting up FUSE/AgentFS test filesystem..."
-
-# Build agentfs-fuse-host binary (always rebuild to avoid stale binaries)
-WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-echo "Building agentfs-fuse-host..."
-cargo build -p agentfs-fuse-host --features fuse --manifest-path "$WORKSPACE_ROOT/Cargo.toml"
-FUSE_HOST=""
-for profile in debug release; do
-  candidate="$WORKSPACE_ROOT/target/$profile/agentfs-fuse-host"
-  if [ -x "$candidate" ]; then
-    FUSE_HOST="$candidate"
-    break
-  fi
-done
-
-if [ -z "$FUSE_HOST" ]; then
-  echo "❌ Failed to build agentfs-fuse-host"
-  echo "   Skipping FUSE setup."
+if ah_fuse_skip "FUSE/AgentFS test filesystem setup"; then
+  : # FUSE unavailable on this host — skip building the host and mounting.
 else
-  echo "Found agentfs-fuse-host: $FUSE_HOST"
+  echo "Setting up FUSE/AgentFS test filesystem..."
 
-  # Kill any stale fuse host on this mount point
-  if [ -f "$FUSE_PID_FILE" ]; then
-    OLD_PID=$(cat "$FUSE_PID_FILE" 2>/dev/null || echo "")
-    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-      echo "Stopping existing FUSE host (PID $OLD_PID)..."
-      kill "$OLD_PID" 2>/dev/null || true
+  # Build agentfs-fuse-host binary (always rebuild to avoid stale binaries)
+  WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+  echo "Building agentfs-fuse-host..."
+  cargo build -p agentfs-fuse-host --features fuse --manifest-path "$WORKSPACE_ROOT/Cargo.toml"
+  FUSE_HOST=""
+  for profile in debug release; do
+    candidate="$WORKSPACE_ROOT/target/$profile/agentfs-fuse-host"
+    if [ -x "$candidate" ]; then
+      FUSE_HOST="$candidate"
+      break
+    fi
+  done
+
+  if [ -z "$FUSE_HOST" ]; then
+    echo "❌ Failed to build agentfs-fuse-host"
+    echo "   Skipping FUSE setup."
+  else
+    echo "Found agentfs-fuse-host: $FUSE_HOST"
+
+    # Kill any stale fuse host on this mount point
+    if [ -f "$FUSE_PID_FILE" ]; then
+      OLD_PID=$(cat "$FUSE_PID_FILE" 2>/dev/null || echo "")
+      if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+        echo "Stopping existing FUSE host (PID $OLD_PID)..."
+        kill "$OLD_PID" 2>/dev/null || true
+        sleep 1
+      fi
+      rm -f "$FUSE_PID_FILE"
+    fi
+
+    # Unmount if already mounted
+    if mount | grep -q "$FUSE_MOUNT_POINT"; then
+      echo "Unmounting existing FUSE mount..."
+      umount "$FUSE_MOUNT_POINT" 2>/dev/null || umount -f "$FUSE_MOUNT_POINT" 2>/dev/null || true
       sleep 1
     fi
-    rm -f "$FUSE_PID_FILE"
-  fi
 
-  # Unmount if already mounted
-  if mount | grep -q "$FUSE_MOUNT_POINT"; then
-    echo "Unmounting existing FUSE mount..."
-    umount "$FUSE_MOUNT_POINT" 2>/dev/null || umount -f "$FUSE_MOUNT_POINT" 2>/dev/null || true
-    sleep 1
-  fi
+    # Create mount point
+    mkdir -p "$FUSE_MOUNT_POINT"
 
-  # Create mount point
-  mkdir -p "$FUSE_MOUNT_POINT"
-
-  # Write config file
-  UID_NUM=$(id -u)
-  GID_NUM=$(id -g)
-  cat >"$FUSE_CONFIG_FILE" <<FUSE_EOF
+    # Write config file
+    UID_NUM=$(id -u)
+    GID_NUM=$(id -g)
+    cat >"$FUSE_CONFIG_FILE" <<FUSE_EOF
 {
   "backstore": "InMemory",
   "security": {
@@ -274,31 +281,32 @@ else
 }
 FUSE_EOF
 
-  # Start agentfs-fuse-host as a background process
-  echo "Starting agentfs-fuse-host..."
-  "$FUSE_HOST" "$FUSE_MOUNT_POINT" --auto-unmount --config "$FUSE_CONFIG_FILE" &
-  FUSE_PID=$!
-  echo "$FUSE_PID" >"$FUSE_PID_FILE"
-  echo "FUSE host started (PID $FUSE_PID)"
+    # Start agentfs-fuse-host as a background process
+    echo "Starting agentfs-fuse-host..."
+    "$FUSE_HOST" "$FUSE_MOUNT_POINT" --auto-unmount --config "$FUSE_CONFIG_FILE" &
+    FUSE_PID=$!
+    echo "$FUSE_PID" >"$FUSE_PID_FILE"
+    echo "FUSE host started (PID $FUSE_PID)"
 
-  # Wait for the mount to become ready (control file appears)
-  FUSE_READY=false
-  for i in $(seq 1 30); do
-    if [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
-      FUSE_READY=true
-      break
+    # Wait for the mount to become ready (control file appears)
+    FUSE_READY=false
+    for i in $(seq 1 30); do
+      if [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+        FUSE_READY=true
+        break
+      fi
+      sleep 0.5
+    done
+
+    if $FUSE_READY; then
+      echo "✅ FUSE/AgentFS test filesystem mounted at $FUSE_MOUNT_POINT (PID $FUSE_PID)"
+    else
+      echo "❌ Error: FUSE mount did not become ready within 15 seconds"
+      kill "$FUSE_PID" 2>/dev/null || true
+      rm -f "$FUSE_PID_FILE"
     fi
-    sleep 0.5
-  done
-
-  if $FUSE_READY; then
-    echo "✅ FUSE/AgentFS test filesystem mounted at $FUSE_MOUNT_POINT (PID $FUSE_PID)"
-  else
-    echo "❌ Error: FUSE mount did not become ready within 15 seconds"
-    kill "$FUSE_PID" 2>/dev/null || true
-    rm -f "$FUSE_PID_FILE"
   fi
-fi
+fi # end FUSE-available guard
 
 # Set up APFS test filesystem (macOS only)
 if [[ "$(uname -s)" == "Darwin" ]]; then
