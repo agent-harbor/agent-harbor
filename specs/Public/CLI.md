@@ -2978,6 +2978,26 @@ OPTIONS
   --parallel            Run independent milestones in parallel
   --dry-run             Show execution plan without executing
   --max-retries <N>     Max retries per milestone (default: 3)
+  --orchestrator <MODE> Outer-loop orchestration mode (Axis A):
+                          rigid   - hardcoded implementation->review->supervisor
+                                    loop (deterministic control flow)
+                          manager - the rigid loop plus a Manager agent that
+                                    injects judgment at decision points
+                          agent   - a capable agent session drives the whole
+                                    process with no fixed loop, using `ah`
+                                    commands as tools and spawning sub-agents
+                        (default: rigid)
+  --milestone-strategy <MODE>
+                        Inner per-milestone strategy (Axis B):
+                          single  - one implementer session per milestone
+                          backlog - run the curated-backlog sub-agent loop on the
+                                    single milestone (the milestone file IS the
+                                    backlog) so it is driven closer to completion
+                                    before review
+                          auto    - pick single vs. backlog from the milestone's
+                                    :complexity: property (large -> backlog,
+                                    small -> single; absent -> single)
+                        (default: auto)
 
 OUTPUT FILES
   Code changes per milestone
@@ -2992,7 +3012,24 @@ CONFIGURATION
   agent = "claude"
   max-retries = 3
   parallel = false
+  orchestrator = "rigid"          # rigid | manager | agent (Axis A)
+  milestone-strategy = "auto"     # single | backlog | auto (Axis B)
 ```
+
+`ah implement` executes a **single milestone campaign** (all milestones in the
+plan, or a selected milestone/range). It is Level 2 of the two execution levels
+described in [Long-Horizon Task Execution → Execution Levels and the
+Rigid↔Dynamic Spectrum](Long-Horizon-Task-Execution.md#execution-levels-and-the-rigiddynamic-spectrum);
+it is invoked either by the planning workflow's implementation phase or directly
+by a user. `--orchestrator` selects a point on the rigid↔dynamic spectrum
+(Axis A) and `--milestone-strategy` selects the inner per-milestone strategy
+(Axis B). Milestone closure is performed by
+[`ah milestone complete`](#ah-milestone-complete), not by editing `:status:`
+directly.
+
+Note: the same `--orchestrator` flag name is used elsewhere in this document for
+VM backend selection; under `ah implement` it selects the outer-loop
+orchestration mode (rigid | manager | agent) and is unrelated to VM backends.
 
 ```bash
 # Execute all pending milestones
@@ -6341,6 +6378,44 @@ EXIT CODES
 EXAMPLES
   ah milestone check
   ah milestone check specs/Public/MVP.milestones.org --run-tests
+```
+
+#### ah milestone complete
+
+```text
+ah milestone complete <ID> [FILE] [OPTIONS]
+
+DESCRIPTION
+  Close a milestone through the enforced integrity + completion gate. This is a
+  check-then-close operation: it runs `ah lint` plus the same gates as
+  `ah milestone check` (structural integrity, all deliverables `[x]`,
+  verification criteria satisfied) and ONLY if every gate passes does it flip the
+  milestone's `:status:` to `completed`. If any gate fails it exits non-zero,
+  prints the failing gate, and leaves `:status:` unchanged.
+
+  Use this as the boundary gate in every orchestrator instead of trusting an
+  agent to hand-edit `:status:`, because agents given only prompt instructions
+  routinely forget to update the milestone file correctly. Complements
+  `ah milestone check`, which only checks and never writes.
+
+  For indexed milestone wikis the status is written to both the root execution
+  index and the selected detail page; for split-only directories it is written
+  to the detail page.
+
+  Auto-discovers the milestone file if FILE is omitted (searches for
+  *.milestones.org in the repository).
+
+OPTIONS
+  --run-tests           Also run tests referenced by verification criteria before
+                        closing (recommended in CI / autonomous runs)
+
+EXIT CODES
+  0   All gates passed; milestone status set to `completed`
+  1   One or more gates failed; status left unchanged
+
+EXAMPLES
+  ah milestone complete M2
+  ah milestone complete M2 specs/Public/MVP.milestones.org --run-tests
 ```
 
 #### ah milestone list

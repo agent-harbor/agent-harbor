@@ -67,6 +67,15 @@ Three layouts are supported:
    `:milestone_id:` and `:milestone_order:` metadata in its page property
    drawer.
 
+The **milestone-wiki layout (2 and 3 above) is the recommended model going
+forward** for non-trivial initiatives — an index plus split detail pages, or a
+split-only directory — because it keeps each milestone body small enough for
+routine agent context while preserving a single authoritative execution index. A
+wiki may still group multiple milestones per file where that reads better; the
+recommendation is about splitting large plans, not about one-milestone-per-file
+as a rule. The single-file **inline** layout remains fully supported and is a fine
+choice for small plans.
+
 All three layouts are valid inputs to `ah implement`. Implementations MUST parse
 milestones only from the authoritative execution section described below; they
 MUST NOT treat arbitrary `**` headings in explanatory sections as milestones.
@@ -371,6 +380,20 @@ Document-level properties are placed in a `* Document` section at the top of the
 | `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` (the alias `done` ≡ `completed` is also accepted) |
 | `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                    |
 | `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                            |
+| `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` (see below)                 |
+
+The optional `:complexity:` property lets a plan author signal how much work a
+milestone represents so the executor can pick an inner implementation strategy
+without human input. When `ah implement` runs with `--milestone-strategy auto`
+(the default), a `large` (complex) milestone is implemented with the
+curated-backlog sub-agent loop so it is driven closer to completion before
+review, while a `small` milestone is implemented single-shot. `medium` is treated
+as `small` unless a project configures otherwise. The property is optional and
+backward-compatible: milestones without `:complexity:` default to single-shot.
+See [Long-Horizon Task Execution → Inner Per-Milestone Strategy](Long-Horizon-Task-Execution.md#axis-b--inner-per-milestone-strategy-within-ah-implement)
+for the full framing. Note this is a coarse *complexity* hint, not a time/effort
+estimate — the [no time/effort estimates policy](#no-timeeffort-estimates-policy)
+still applies.
 
 #### No time/effort estimates (policy)
 
@@ -648,6 +671,27 @@ ah milestone create --dir specs/Public/AgentFS --milestones 5 Branch-Support
 ```
 
 The `ah milestone create` command generates a new `.milestones.org` file with the correct structure: `#+TITLE`, `* Document` with required properties, `* Introduction`, and `* Milestones` with the specified number of milestone stubs.
+
+### Closing a Milestone: `ah milestone complete`
+
+Milestone closure goes through the **`ah milestone complete <id>`** gate rather
+than an agent hand-editing `:status:`. The command is *check-then-close*: it runs
+`ah lint` plus the `ah milestone check` gates (structural integrity, all
+deliverables marked `[x]`, and verification criteria satisfied) and **only if all
+gates pass** flips the milestone's `:status:` to `completed`. If any gate fails it
+exits non-zero, prints the failing gate, and leaves `:status:` unchanged.
+
+```bash
+# Close M2 only if lint + completion gates pass; otherwise fail loudly
+ah milestone complete M2
+```
+
+This complements `ah milestone check` (which only *checks* and never writes).
+Every orchestrator — fixed loop, Manager-assisted, or fully agent-driven — should
+use `ah milestone complete` as the enforced boundary gate, because agents given
+only prompt instructions routinely forget to update the milestone file correctly.
+See [Long-Horizon Task Execution → The Enforced Boundary Gate](Long-Horizon-Task-Execution.md#the-enforced-boundary-gate-ah-milestone-complete)
+and the [CLI reference](CLI.md) for the full command specification.
 
 ### Linter Commands
 

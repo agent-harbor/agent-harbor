@@ -57,6 +57,29 @@ ${milestone_file_path}
 
 - `${milestone_file_path}`: The absolute path to the `.milestones.org` file being executed.
 
+## Inner Implementation Strategy
+
+A milestone's inner implementation may be either **single-shot** — this agent
+drives the whole milestone in one session — or a **curated-backlog sub-agent
+loop**, in which the milestone is iterated on with sub-agents (the milestone file
+itself acts as the backlog) so it is driven closer to completion before review.
+The choice is made by `ah implement --milestone-strategy single|backlog|auto`; in
+`auto` mode it is derived from the milestone's optional `:complexity:` property
+(`large` → curated-backlog loop, `small`/absent → single-shot). See
+[Long-Horizon Task Execution → Inner Per-Milestone Strategy](Long-Horizon-Task-Execution.md#axis-b--inner-per-milestone-strategy-within-ah-implement)
+and [Milestones-Files.md](Milestones-Files.md#milestone-properties).
+
+## Milestone Closure
+
+The implementation agent does **not** finalize a milestone by hand-editing
+`:status:` to `completed`. Milestone closure goes through the enforced
+`ah milestone complete <id>` gate, which runs `ah lint` plus the completion checks
+(all deliverables `[x]`, verification criteria satisfied) and only then flips the
+status. The agent's job is to make those gates pass — mark deliverables, get
+verification green — and signal readiness; the orchestrator (or the agent invoking
+the command as a tool) runs `ah milestone complete` as the boundary gate. See
+[Milestones-Files.md → Closing a Milestone](Milestones-Files.md#closing-a-milestone-ah-milestone-complete).
+
 ## Completion Detection
 
 The loop driver monitors the ACP session for completion signals:

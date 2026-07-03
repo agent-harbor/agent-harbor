@@ -690,14 +690,29 @@ For simple tasks that can be completed in a single session without iteration. Th
 - "What's the purpose of the AgentFS module?"
 - "Explain the architecture of the REST API"
 
-### PLANNING Strategy
+### PLANNING Strategy (the planning **workflow**)
 
 For complex tasks requiring structured development with milestones and iterative execution.
+
+> **Level disambiguation.** "PLANNING" names a **task-level workflow** here — the
+> outer orchestration for novel/complex/from-scratch projects that intermixes the
+> phases *preliminary research → initial planning → implementation & refinement →
+> (optionally) deploying* and is driven by the `ah research`, `ah plan`,
+> `ah implement`, and `ah review` commands. This is a **different, higher level**
+> than the `ah implement` **milestone-execution engine** (the per-milestone loop
+> the loop driver runs, historically also selected with the `--strategy PLANNING`
+> token). Where this document says "planning **workflow**" it means the task
+> level; where it says "the `ah implement` execution engine" or
+> "milestone-execution loop" it means level 2. See
+> [Execution Levels and the Rigid↔Dynamic Spectrum](#execution-levels-and-the-rigiddynamic-spectrum)
+> for the full framing. The code-level strategy token is unchanged; only the prose
+> is clarified so a reader is never confused about which level is meant.
 
 **Characteristics:**
 
 - Creates a plan.org file with milestones, deliverables, and verification criteria
-- Full loop execution (implementation → coordinator → reviews → supervisor)
+- Full loop execution (implementation → coordinator → reviews → supervisor) via the
+  `ah implement` milestone-execution engine
 - Multiple iterations until all milestones complete
 - Progress tracked via milestone file updates
 
@@ -898,6 +913,129 @@ SPEC_WRITING's research phase uses browser automation to access external AI serv
 
 This enables the research agent to conduct deep research across multiple platforms without repeatedly prompting for credentials.
 
+## Execution Levels and the Rigid↔Dynamic Spectrum
+
+The [Execution Strategies](#execution-strategies) above and the [Manager Agent
+Execution Modes](#manager-agent-execution-modes) below are two views of the same
+machinery. This section provides the unifying frame: there are **two execution
+levels**, and a single **rigid↔dynamic spectrum** applies at *both* of them. It
+also introduces the **inner per-milestone strategy** axis and the enforced
+`ah milestone complete` boundary gate. Nothing here replaces the sections it
+references — it names and connects pieces the spec already describes.
+
+### The Two Levels
+
+**Level 1 — `ah task` → Manager selects a workflow.** When `ah task` starts, the
+[Manager Agent](Manager-Agent.md) analyzes the request and selects the
+appropriate **workflow** — one of the [Execution Strategies](#execution-strategies)
+(ONE-OFF, RESEARCH, PLANNING, CUSTOM LOOP, SPEC_WRITING). The **planning
+workflow** (the [PLANNING Strategy](#planning-strategy-the-planning-workflow)) is
+the workflow for novel/complex/from-scratch projects. It consists of phases that
+may be **intermixed** rather than run strictly in order:
+
+1. preliminary research (`ah research`)
+2. initial planning (`ah plan`)
+3. implementation & refinement (`ah implement`, `ah review`)
+4. optionally, deploying
+
+**Level 2 — `ah implement` = a single milestone-campaign (or single-milestone)
+execution.** `ah implement` executes ONE milestone campaign — all milestones in a
+file/wiki, or a single milestone selected by ID/range. It is invoked either by the
+planning workflow's implementation phase (Level 1) **or directly by a user**. This
+is the `ah implement` **milestone-execution engine** referenced throughout the
+[PLANNING Strategy](#planning-strategy-the-planning-workflow) prose; it is a
+*different, lower level* than the task-level planning workflow that calls it.
+Keeping these levels distinct is the reason the prose prefers "planning
+**workflow**" (Level 1) versus "the `ah implement` execution engine" /
+"milestone-execution loop" (Level 2).
+
+### Axis A — The Rigid↔Dynamic Spectrum (the OUTER loop)
+
+At **each** level, the *outer* loop that calls implementer/phase agents can sit at
+one of three selectable points. Making the point selectable lets a task be run at
+two different points and the results A/B compared. `ah implement` exposes this as
+`--orchestrator rigid|manager|agent` (see [CLI.md](CLI.md)); the task-level
+workflow orchestration exposes the same three choices for the phase loop
+(research → plan → implement → deploy).
+
+1. **Rigid / fixed loop** — a hardcoded phase sequence encoded as deterministic
+   TypeScript control flow in the loop driver. At Level 2 this is the
+   per-milestone `implementation → review → supervisor` loop of the
+   [Execution Loop](#execution-loop); at Level 1 it is the fixed per-task
+   `research → plan → implement → deploy` phase sequence. No agent judgment is
+   injected between steps.
+
+2. **Fixed loop + Manager agent** — the same fixed loop, but a mostly-stateless
+   **Manager agent** injects judgment at decision points: continue / steer /
+   continue-while-asking-async / answer-a-blocked-question / make-a-product-
+   decision, governed by an autonomy bias. This corresponds to
+   [**Opaque API Mode**](#opaque-api-mode) — the Manager orchestrates by calling
+   `ah` commands as black boxes — plus the Manager decision templates in
+   `ah-lib/agents/manager/` (`Heartbeat-Decision.md`,
+   `Answer-Implementer-Question.md`).
+
+3. **Full agent-driven** — a capable agent **session drives the whole process
+   with no fixed loop**, using `ah` commands as its tools
+   (`ah implement <milestone>`, `ah review`, `ah milestone complete`,
+   `ah session prompt`, `ah feedback respond`) and spawning sub-agents. This
+   corresponds to [**Transparent Workspace Mode**](#transparent-workspace-mode)
+   and the existing [**Sub-Agent Milestone Execution**](#sub-agent-milestone-execution)
+   pattern (`ah-lib/workflows/subagent-milestone-execution.md`).
+
+**The Transparent-Mode nuance ("the Manager writes the loop").** Point 3 above is
+turn-by-turn agent-driven execution. But [Transparent Workspace
+Mode](#transparent-workspace-mode) also enables a *distinct* capability: because
+the Manager is given the automation SDK, the harness workspace (loop-driver
+code), the workflow examples, and the
+[AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md), it can
+**author or customize the (rigid) loop** for a novel task before running it —
+i.e. "the Manager writes the loop." That is a way of *producing* a point-1 rigid
+loop, and is not the same as point-3 turn-by-turn execution; both are reachable
+from Transparent Mode.
+
+The spectrum applies at **both** levels: to the Level 1 task workflow
+orchestration (how the research/plan/implement/deploy phases are sequenced and
+supervised) **and** to the Level 2 `ah implement` outer loop (how milestones and
+their review rounds are sequenced and supervised).
+
+### Axis B — Inner Per-Milestone Strategy (within `ah implement`)
+
+Independently of Axis A, each individual milestone inside an `ah implement` run
+can be implemented in one of three ways. `ah implement` exposes this as
+`--milestone-strategy single|backlog|auto` (default `auto`; see [CLI.md](CLI.md)):
+
+- **single-shot** — one implementer session drives the whole milestone, then
+  hands off to review.
+- **curated-backlog loop** — the ralph-like learning loop (the
+  [CUSTOM LOOP Strategy](#custom-loop-strategy) / "Curated Backlog Loop" engine)
+  run on a **single milestone**, iterating with sub-agents so the milestone is
+  more complete *before* review. **Key insight: the milestone file IS the
+  backlog.** The Curated Backlog loop body is unchanged; only its INIT differs. At
+  init, the driver decides whether the "backlog" parameter injected into the
+  prompt template is a generated `.ah/backlog.md` or the milestone file/ID itself
+  (e.g. inject `"milestone <ID> from <file-path>"` as the backlog reference). This
+  works for both the single-file-many-milestones layout and the
+  [milestone-wiki layout](Milestones-Files.md#milestone-wiki-structure).
+- **auto** — the system picks single-shot vs. curated-backlog from the milestone's
+  optional `:complexity:` property (see
+  [Milestones-Files.md](Milestones-Files.md#milestone-properties)): `large` (or
+  otherwise complex) → curated-backlog loop; `small` → single-shot. When
+  `:complexity:` is absent, the driver defaults to single-shot.
+
+### The Enforced Boundary Gate: `ah milestone complete`
+
+Every orchestrator — at any point on Axis A and with either Axis-B inner strategy
+— closes a milestone through the **`ah milestone complete <id>`** command rather
+than by trusting an agent to hand-edit `:status:`. This command runs `ah lint`
+plus the `ah milestone check` gates (structural integrity, all deliverables
+`[x]`, verification criteria satisfied) and only then flips the milestone
+`:status:` to `completed`; otherwise it fails loudly and leaves the status
+unchanged. Rationale: agents given only prompt instructions routinely forget to
+correctly update the milestone file, so the enforced check-then-close boundary is
+more reliable than a prompt reminder. It complements the existing
+[`ah milestone check`](Milestones-Files.md#milestone-file-linter) (which only
+checks). See [CLI.md](CLI.md) for the command specification.
+
 ## Phase-Oriented CLI Commands
 
 The execution phases can be driven manually via CLI commands, each producing
@@ -908,7 +1046,7 @@ a well-defined set of output files:
 | Research       | `ah research "idea"` | Project description                            | Feature map files (`specs/features/*.org`), `Feature-Index.org` |
 | Specification  | `ah spec "idea"`     | Description + feature catalog                  | PRD.md, Architecture.md, API.md, Spec-Index.md                  |
 | Planning       | `ah plan`            | Specs + features                               | `.milestones.org` with deliverables and verification            |
-| Implementation | `ah implement`       | `.milestones.org` or split milestone directory | Code changes, test results, milestone status updates            |
+| Implementation | `ah implement`       | `.milestones.org` or split milestone directory | Code changes, test results, milestone status updates (one milestone-campaign; Level 2 — see [Execution Levels](#execution-levels-and-the-rigiddynamic-spectrum)) |
 | Review         | `ah review`          | Code changes (git diff)                        | Review JSON per reviewer type                                   |
 
 ### Workflow Pipeline
