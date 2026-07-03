@@ -15,7 +15,7 @@ use llm_api_proxy::{
     },
     routing::DynamicRouter,
     scenario::{
-        ScenarioPlayer,
+        AGENT_REQUEST_FIXTURE_FILE, ScenarioPlayer,
         tool_profiles::{AgentSoftware, ToolProfiles},
     },
 };
@@ -156,7 +156,7 @@ async fn test_tool_profiles_codex_mapping() {
     );
 }
 
-/// Tests Grok tool profiles map canonical scenario events to PascalCase tools.
+/// Tests Grok tool profiles map canonical scenario events to current native tools.
 #[tokio::test]
 async fn test_tool_profiles_grok_mapping() {
     let profiles = ToolProfiles::new();
@@ -164,6 +164,9 @@ async fn test_tool_profiles_grok_mapping() {
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Read"));
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Shell"));
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Grep"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "read_file"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "write"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "run_terminal_command"));
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "session_title"));
 
     let read_args = vec![("file_path", "config.json")]
@@ -178,8 +181,8 @@ async fn test_tool_profiles_grok_mapping() {
 
     let read_call = profiles
         .map_tool_call(AgentSoftware::Grok, "readFile", &read_args)
-        .expect("readFile should map to Read");
-    assert_eq!(read_call.name, "Read");
+        .expect("readFile should map to read_file");
+    assert_eq!(read_call.name, "read_file");
     assert_eq!(
         read_call.args["target_file"],
         serde_yaml::Value::String("config.json".to_string())
@@ -201,8 +204,8 @@ async fn test_tool_profiles_grok_mapping() {
 
     let write_call = profiles
         .map_tool_call(AgentSoftware::Grok, "writeFile", &write_args)
-        .expect("writeFile should map to Write");
-    assert_eq!(write_call.name, "Write");
+        .expect("writeFile should map to write");
+    assert_eq!(write_call.name, "write");
     assert_eq!(
         write_call.args["filePath"],
         serde_yaml::Value::String("test.txt".to_string())
@@ -228,8 +231,8 @@ async fn test_tool_profiles_grok_mapping() {
 
     let shell_call = profiles
         .map_tool_call(AgentSoftware::Grok, "runCmd", &shell_args)
-        .expect("runCmd should map to Shell");
-    assert_eq!(shell_call.name, "Shell");
+        .expect("runCmd should map to run_terminal_command");
+    assert_eq!(shell_call.name, "run_terminal_command");
     assert_eq!(
         shell_call.args["command"],
         serde_yaml::Value::String("cargo test".to_string())
@@ -251,8 +254,8 @@ async fn test_tool_profiles_grok_mapping() {
 
     let grep_call = profiles
         .map_tool_call(AgentSoftware::Grok, "grep", &grep_args)
-        .expect("grep should map to Grep");
-    assert_eq!(grep_call.name, "Grep");
+        .expect("grep should map to grep");
+    assert_eq!(grep_call.name, "grep");
     assert_eq!(
         grep_call.args["pattern"],
         serde_yaml::Value::String("fn.*str.*->.*String".to_string())
@@ -1256,7 +1259,7 @@ async fn valid_tool_validation_archives_request_when_archive_dir_is_overridden()
         )
         .await?;
 
-    let request_file = temp_dir.path().join("grok").join("0.2.73").join("request.json");
+    let request_file = temp_dir.path().join("grok").join("0.2.73").join(AGENT_REQUEST_FIXTURE_FILE);
     assert!(
         request_file.exists(),
         "valid Grok tool-bearing request should be archived under overridden directory"

@@ -710,14 +710,15 @@ fn test_streaming_translation_fidelity() {
     tracing::info!("✓ Streaming translation preserves content fidelity");
 }
 
-/// Documents Grok Build CLI OpenAI-style PascalCase tool call format (M11).
+/// Documents Grok Build CLI OpenAI-style native tool call format (M11).
 ///
-/// Grok uses OpenAI-compatible chat completions with native tool names
-/// (`Read`, `Shell`, `Write`, …) rather than snake_case Codex/OpenCode names.
+/// Grok uses OpenAI-compatible chat completions with its current Responses API
+/// native tool names (`read_file`, `write`, `run_terminal_command`, …), while
+/// the proxy keeps older PascalCase aliases valid for archived requests.
 #[test]
 fn test_grok_openai_tool_call_format() {
     init();
-    tracing::info!("M11: Grok uses OpenAI-style PascalCase tool_calls");
+    tracing::info!("M11: Grok uses OpenAI-style native tool_calls");
 
     use llm_api_proxy::scenario::tool_profiles::{AgentSoftware, ToolProfiles};
     use std::collections::HashMap;
@@ -725,6 +726,8 @@ fn test_grok_openai_tool_call_format() {
     let profiles = ToolProfiles::new();
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Read"));
     assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Shell"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "read_file"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "run_terminal_command"));
 
     let args: HashMap<String, serde_yaml::Value> =
         [("file_path", "config.json"), ("path", "config.json")]
@@ -734,18 +737,18 @@ fn test_grok_openai_tool_call_format() {
 
     let call = profiles
         .map_tool_call(AgentSoftware::Grok, "readFile", &args)
-        .expect("readFile should map to Grok Read");
-    assert_eq!(call.name, "Read");
+        .expect("readFile should map to Grok read_file");
+    assert_eq!(call.name, "read_file");
     assert_eq!(
         call.args["target_file"],
         serde_yaml::Value::String("config.json".to_string())
     );
     assert!(
         !call.args.contains_key("path"),
-        "Grok Read uses native `target_file`, not generic `path`"
+        "Grok read_file uses native `target_file`, not generic `path`"
     );
 
-    tracing::info!("✓ Grok tool profile maps scenario readFile → Read");
+    tracing::info!("✓ Grok tool profile maps scenario readFile → read_file");
 }
 
 // Helper function to create OpenAI streaming chunks
