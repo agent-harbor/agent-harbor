@@ -218,6 +218,64 @@ async fn emacs_modified_files_include_all_selected_task_sessions() -> Result<()>
 }
 
 #[tokio::test]
+async fn emacs_selected_session_prefers_agent_stream_over_startup_anchor() -> Result<()> {
+    let value = run_standalone_emacs_json(
+        "emacs-selected-session-skips-startup-anchor",
+        r#"
+(progn
+  (require 'json)
+  (require 'agent-harbor-sidebar)
+  (setq agent-harbor-sidebar--tasks
+        '(((id . "task-1") (status . "completed") (prompt . "Startup anchor"))))
+  (setq agent-harbor-sidebar--selected-task-id "task-1")
+  (setq agent-harbor-sidebar--selected-stream-session-id nil)
+  (setq agent-harbor-sidebar--task-sessions (make-hash-table :test 'equal))
+  (setq agent-harbor-sidebar--session-events (make-hash-table :test 'equal))
+  (setq agent-harbor-sidebar--session-history-counts (make-hash-table :test 'equal))
+  (setq agent-harbor-sidebar--history-loaded (make-hash-table :test 'equal))
+  (puthash "task-1"
+           '(((id . "startup") (role . "startup") (status . "running"))
+             ((id . "implementation") (status . "completed")))
+           agent-harbor-sidebar--task-sessions)
+  (puthash "startup"
+           '(((type . "status")
+              (status . "running")
+              (timestamp . 1)))
+           agent-harbor-sidebar--session-events)
+  (puthash "implementation"
+           '(((type . "status")
+              (status . "completed")
+              (timestamp . 2))
+             ((type . "log")
+              (message . "implementation finished")
+              (timestamp . 3)))
+           agent-harbor-sidebar--session-events)
+  (puthash "startup" 1 agent-harbor-sidebar--session-history-counts)
+  (puthash "implementation" 2 agent-harbor-sidebar--session-history-counts)
+  (puthash "startup" t agent-harbor-sidebar--history-loaded)
+  (puthash "implementation" t agent-harbor-sidebar--history-loaded)
+  (let ((payload (agent-harbor-test-side-panel-state)))
+    (princ "AH_JSON_BEGIN\n")
+    (princ (json-encode payload))
+    (princ "\nAH_JSON_END\n")))
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("implementation"),
+        "automatic stream selection should skip startup anchors once an agent stream exists: {value}"
+    );
+    assert_eq!(
+        value["timelineEventCount"].as_u64(),
+        Some(2),
+        "timeline count should come from the selected agent stream: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn emacs_task_status_prefers_terminal_task_over_running_child_session() -> Result<()> {
     let value = run_standalone_emacs_json(
         "emacs-task-status-terminal-task",

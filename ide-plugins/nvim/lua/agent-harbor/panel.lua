@@ -100,6 +100,22 @@ local function session_status(session)
   return get(session, "status") or "unknown"
 end
 
+local function session_role(session)
+  return get(session, "role")
+end
+
+local function is_startup_session(session)
+  return session_role(session) == "startup"
+end
+
+local function session_has_timeline(session)
+  local sid = session_id(session)
+  if not sid then
+    return false
+  end
+  return #(state.session_events[sid] or {}) > 0 or (state.session_history_counts[sid] or 0) > 0
+end
+
 local function is_failure_status(status)
   return status == "failed" or status == "cancelled" or status == "stopped"
 end
@@ -211,6 +227,32 @@ local function selected_session_id()
         return wanted
       end
     end
+  end
+  local non_startup_sessions = {}
+  for _, session in ipairs(sessions) do
+    if not is_startup_session(session) then
+      table.insert(non_startup_sessions, session)
+    end
+  end
+  for _, session in ipairs(non_startup_sessions) do
+    local status = session_status(session)
+    if (status == "running" or status == "queued") and session_has_timeline(session) then
+      return session_id(session)
+    end
+  end
+  for _, session in ipairs(non_startup_sessions) do
+    local status = session_status(session)
+    if status == "running" or status == "queued" then
+      return session_id(session)
+    end
+  end
+  for _, session in ipairs(non_startup_sessions) do
+    if session_has_timeline(session) then
+      return session_id(session)
+    end
+  end
+  if #non_startup_sessions > 0 then
+    return session_id(non_startup_sessions[#non_startup_sessions])
   end
   for _, session in ipairs(sessions) do
     if session_status(session) == "running" or session_status(session) == "queued" then

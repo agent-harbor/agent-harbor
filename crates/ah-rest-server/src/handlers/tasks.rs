@@ -104,6 +104,9 @@ async fn create_executor_startup_anchor_session(
     agent.count = 1;
 
     let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
+    let mut labels = request.labels.clone();
+    labels.insert("sdk.role".to_string(), "startup".to_string());
+
     let internal_session = InternalSession {
         session: Session {
             id: session_id.clone(),
@@ -112,7 +115,7 @@ async fn create_executor_startup_anchor_session(
             task: TaskInfo {
                 prompt: request.prompt.clone(),
                 attachments: HashMap::new(),
-                labels: request.labels.clone(),
+                labels,
             },
             agent,
             runtime: request.runtime.clone(),

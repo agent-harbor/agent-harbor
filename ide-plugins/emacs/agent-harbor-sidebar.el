@@ -324,14 +324,42 @@ to the first line to keep the buffer write well-formed."
   (when-let ((task-id (agent-harbor-sidebar--selected-task-id)))
     (agent-harbor-sidebar--task-sessions-for task-id)))
 
+(defun agent-harbor-sidebar--session-role (session)
+  "Return SESSION role string when present."
+  (agent-harbor-sidebar--get "role" session))
+
+(defun agent-harbor-sidebar--startup-session-p (session)
+  "Return non-nil when SESSION is a non-executable startup anchor."
+  (equal (agent-harbor-sidebar--session-role session) "startup"))
+
+(defun agent-harbor-sidebar--session-has-timeline-p (session)
+  "Return non-nil when SESSION has cached timeline history or events."
+  (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+    (or (gethash session-id agent-harbor-sidebar--session-events)
+        (> (or (gethash session-id agent-harbor-sidebar--session-history-counts) 0) 0))))
+
 (defun agent-harbor-sidebar--selected-session-id ()
   "Return selected session id for the selected task."
   (when-let ((sessions (agent-harbor-sidebar--selected-sessions)))
-    (let ((session-ids (mapcar #'agent-harbor-sidebar--session-id sessions)))
+    (let* ((session-ids (mapcar #'agent-harbor-sidebar--session-id sessions))
+           (non-startup-sessions
+            (cl-remove-if #'agent-harbor-sidebar--startup-session-p sessions)))
       (or (and (member agent-harbor-sidebar--selected-stream-session-id session-ids)
                agent-harbor-sidebar--selected-stream-session-id)
           (agent-harbor-sidebar--session-id
            (or (cl-find-if (lambda (session)
+                             (and (member (agent-harbor-sidebar--session-status session)
+                                          '("running" "queued"))
+                                  (agent-harbor-sidebar--session-has-timeline-p session)))
+                           non-startup-sessions)
+               (cl-find-if (lambda (session)
+                             (member (agent-harbor-sidebar--session-status session)
+                                     '("running" "queued")))
+                           non-startup-sessions)
+               (cl-find-if #'agent-harbor-sidebar--session-has-timeline-p
+                           non-startup-sessions)
+               (car (last non-startup-sessions))
+               (cl-find-if (lambda (session)
                              (member (agent-harbor-sidebar--session-status session)
                                      '("running" "queued")))
                            sessions)

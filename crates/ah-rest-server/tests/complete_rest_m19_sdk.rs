@@ -917,6 +917,8 @@ fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null
         &workspace,
         "Fix all failing tests in repeated focused passes until green.",
     );
+    request.labels.insert("sdk.role".to_string(), "implementation".to_string());
+    request.labels.insert("role".to_string(), "reviewer".to_string());
     request.agents = vec![AgentChoice {
         agent: AgentSoftwareBuild {
             software: AgentSoftware::Codex,
@@ -1008,6 +1010,7 @@ fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null
     assert_eq!(task_sessions["sessions"][0]["id"], startup_session_id);
     assert_eq!(task_sessions["sessions"][0]["task_id"], task.task_id);
     assert_eq!(task_sessions["sessions"][0]["agent"], "codex");
+    assert_eq!(task_sessions["sessions"][0]["role"], "startup");
     assert_eq!(task_sessions["sessions"][0]["status"], "completed");
 
     server.stop().await;

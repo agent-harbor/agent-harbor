@@ -147,6 +147,64 @@ os.exit(0)
 }
 
 #[tokio::test]
+async fn neovim_selected_session_prefers_agent_stream_over_startup_anchor() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-selected-session-skips-startup-anchor",
+        r#"
+local panel = require("agent-harbor.panel")
+local state = panel.state
+state.tasks = {
+  { id = "task-1", status = "completed", prompt = "Startup anchor" },
+}
+state.tasks_loaded = true
+state.selected_task_id = "task-1"
+state.selected_stream_session_id = nil
+state.task_sessions = {
+  ["task-1"] = {
+    { id = "startup", role = "startup", status = "running" },
+    { id = "implementation", status = "completed" },
+  },
+}
+state.session_events = {
+  startup = {
+    { type = "status", status = "running", timestamp = 1 },
+  },
+  implementation = {
+    { type = "status", status = "completed", timestamp = 2 },
+    { type = "log", message = "implementation finished", timestamp = 3 },
+  },
+}
+state.session_history_counts = {
+  startup = 1,
+  implementation = 2,
+}
+state.history_loaded = {
+  startup = true,
+  implementation = true,
+}
+local payload = panel.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("implementation"),
+        "automatic stream selection should skip startup anchors once an agent stream exists: {value}"
+    );
+    assert_eq!(
+        value["timelineEventCount"].as_u64(),
+        Some(2),
+        "timeline count should come from the selected agent stream: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn neovim_task_status_prefers_terminal_task_over_running_child_session() -> Result<()> {
     let value = run_standalone_neovim_json(
         "neovim-task-status-terminal-task",
