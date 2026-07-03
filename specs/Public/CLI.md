@@ -924,10 +924,30 @@ OPTIONS
   --dry-run                          Show execution plan (selected strategy, agent config,
                                      prompts) as markdown without creating or executing
                                      the task. Useful for previewing what ah task would do.
+  --task-executor <ENGINE>           Execution engine: native | agent-harbor (ah) |
+                                     manager-harness (mh). Default: agent-harbor.
+  --auto-answer <CATEGORIES>         Comma-separated set of interaction categories AH may
+                                     answer automatically (via the Manager) instead of
+                                     asking a human: questions, permissions, feedback,
+                                     product-decisions, plus `all` / `none`. Default is
+                                     engine-derived (see note). Maps to the Manager's
+                                     ConsentBoundary; see Configuration.md and
+                                     Agent-Question-Automation.md.
 ```
 
 Notes:
 
+- **Execution engine default (behavior change).** `ah task` now defaults `--task-executor` to
+  `agent-harbor` (the orchestrated long-horizon engine), not `native` as before. The same
+  default applies to `ah implement`, `ah plan`, and `ah research`. The direct agent launchers
+  (`ah agent start`, `ah <agent>`) keep the `native` default unless `--task-executor` is given.
+- **`--auto-answer` default is engine-derived**, applied after the engine is resolved: engines
+  `agent-harbor` / `manager-harness` default to `all`; `native` defaults to `none`. So `ah task`
+  (and `implement` / `plan` / `research`) default to `--auto-answer all`, while the direct
+  launchers default to `none`. `--auto-answer` participates in the standard precedence chain
+  (flag > `AH_AUTO_ANSWER` env > `[manager] auto-answer` config); it has no clap `default_value`.
+  See [Configuration.md](Configuration.md#manager-section) and
+  [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 - Alias: `--crate-metadata-commits` is accepted as a synonym for `--create-metadata-commits` for convenience.
 - Workspace selection flows through `prepare_workspace_with_fallback`, persisting the chosen provider and working-copy mode alongside session metadata. Cloud agents and any browser-automation flags (including `--browser-profile`, `--workspace`, and `--codex-workspace`) are disabled for this release and will return a clear error.
 - Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided.
@@ -2828,6 +2848,10 @@ OPTIONS
   --all                 Fan out to all online services (default)
   --include <SERVICES>  Restrict to named services (comma-separated)
   --exclude <SERVICES>  Skip named services (comma-separated)
+  --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
+                        Default: agent-harbor (so --auto-answer defaults to `all`).
+  --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
+                        and Configuration.md).
 
 OUTPUT FILES
   specs/Public/<Project>/features/*.org   Individual feature files
@@ -2940,6 +2964,11 @@ ah plan --from-spec specs/Public/figma-clone/ \
 ah plan --from-spec specs/Public/my-project/ --milestones 8
 ```
 
+Like `ah task`, `ah plan` defaults its execution engine to `agent-harbor` (`--task-executor`)
+and therefore defaults `--auto-answer` to `all`. See the `ah task` notes above,
+[Configuration.md](Configuration.md#manager-section), and
+[Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
+
 #### ah implement (milestone execution)
 
 ```text
@@ -2978,6 +3007,11 @@ OPTIONS
   --parallel            Run independent milestones in parallel
   --dry-run             Show execution plan without executing
   --max-retries <N>     Max retries per milestone (default: 3)
+  --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
+                        Default: agent-harbor.
+  --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
+                        and Configuration.md). Engine-derived default: `all` under
+                        the default agent-harbor engine.
 
 OUTPUT FILES
   Code changes per milestone

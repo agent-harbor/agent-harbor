@@ -220,6 +220,37 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
 - Scrolling to the bottom of the activity stream automatically activates the auto-follow behavior.
 - "Hero Status" (current action) can stick to the bottom of the view if the user scrolls up to review history.
 
+### Inline Blocking-Question Card
+
+A synchronous, blocking `agentQuestion` (the third-party agent asked the user a question through
+its own mechanism and **blocked its own turn** until answered — see
+[Agent-Question-Automation.md](Agent-Question-Automation.md)) is rendered as an **inline,
+answerable card in the activity timeline** when the question's category is **not** in the task's
+`--auto-answer` set. There is precedent for interactive answering in the sudo-approval flow, but
+that is a modal prompt; this card is **inline in the timeline**, in place, keyed off the
+proposed `SessionEvent::AgentQuestion` event:
+
+- Header label **"AGENT QUESTION"**, drawn with the **blocked** accent (`color:warning` /
+  `color:failure` left border) rather than a normal-activity border — the agent is **stopped**
+  waiting for this answer, not merely reporting progress.
+- The card body renders the prompt and, per the question kind, a selectable option list
+  (single/multi-choice with the cursor/selection model used elsewhere in the TUI), a free-text
+  input line, or a y/n confirmation.
+- The user answers **in place** (arrow/enter for choices, typed text + enter for free-form, y/n
+  for confirmation); on submit the answer is delivered through `Session::deliver` and the agent
+  **unblocks and continues**. The submitted answer then renders as a normal "YOU RESPONDED"
+  entry in the timeline.
+- A dedicated input minor mode governs focus while the card is active (analogous to
+  `MODAL_NAVIGATION_MODE` but scoped to the inline card); see §4 Input Minor Modes.
+
+**Inbox-on-stop.** If the session **stops / goes dormant** on an unanswered blocking question,
+it is routed to the **Input-Required inbox** exactly like a session whose agent **ended its
+turn** awaiting user action — reusing the `SessionAwaitingInput` → blocked-bucket / `WebUiInbox`
+routing in [Notification-Routing.md](Notification-Routing.md). It sorts into the **blocked
+(agent stopped)** bucket ahead of async feedback requests. Answering it (inline once reopened,
+or from the inbox surface) delivers through the same `Session::deliver` path, resuming the
+session if dormant.
+
 ### Dimmed / Discarded Events
 
 When a session is forked (by moving the Instructions Card up), events below the fork point are rendered in a "Dimmed" state:

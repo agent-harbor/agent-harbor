@@ -132,6 +132,62 @@ New keys:
 - `research.filename-template`: Template with placeholders `{topic}`, `{provider}`, `{model}`, `{date}`, `{timestamp}`.
 - `research.allow-login`: Allow guest/anonymous service access.
 
+### `[manager]` Section
+
+Configuration for the Manager Agent's autonomy surface. The one knob defined here today is
+`auto-answer`, the user-facing surface over the Manager's internal `ConsentBoundary`
+(`crates/ah-manager-agent/src/decision/boundary.rs`). See
+[Manager-Agent.md](Manager-Agent.md#manager-decision-making-and-autonomy) and
+[Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob)
+for the behavioral spec.
+
+```toml
+[manager]
+auto-answer = ["questions", "permissions"]   # set of categories AH may answer automatically
+```
+
+- `manager.auto-answer`: an **array of category strings** controlling which classes of
+  interaction Agent Harbor answers automatically (via the Manager) instead of asking a human.
+  Allowed values:
+  - `questions` — synchronous `agentQuestion`s the agent asks (free-form / choice).
+  - `permissions` — tool/approval gates (ACP `request_permission`, policy gates, sudo-style
+    approvals).
+  - `feedback` — async feedback requests.
+  - `product-decisions` — the Manager decides an open product question itself.
+  - `all` — shorthand for the full set; `none` — shorthand for the empty set.
+
+  The resolved set is compiled into a `ConsentBoundary` (`questions`/`permissions` →
+  `allow_answer_blocking`; `feedback` → `allow_async_feedback`; `product-decisions` →
+  `allow_product_decision`; `allow_continue` is always `true`) and fed into
+  `DecisionFramework::decide`.
+
+Flag / ENV / REST mapping:
+
+- **Flag**: `--auto-answer <comma-set>` (e.g. `--auto-answer questions,permissions`). It is a
+  precedence-participating option, so it is declared as `Option<Vec<AutoAnswerCategory>>` with
+  **no clap `default_value`**; the default is applied after all layers merge (see below).
+- **ENV**: `AH_AUTO_ANSWER` (e.g. `AH_AUTO_ANSWER=all`).
+- **REST**: per-task `{ "manager": { "autoAnswer": ["questions", "permissions"] } }` on
+  `CreateTaskRequest` (serde default — omitting it falls through to the engine-derived default).
+
+**Precedence**: the standard chain — CLI flag > `AH_AUTO_ANSWER` env > repo-user > repo > user
+
+> system.
+
+**Engine-derived default** (applied after the layers merge, after the execution engine is
+resolved — never a clap default):
+
+- engine ∈ {`agent-harbor`, `manager-harness`} → default **`all`**.
+- engine = `native` → default **`none`**.
+
+Because `ah task` / `ah implement` / `ah plan` / `ah research` default their execution engine to
+`agent-harbor` (see [CLI.md](CLI.md)), those commands default to `auto-answer = all`; the direct
+agent launchers (`ah agent start`, `ah <agent>`) default to `native` and therefore `none`.
+
+The `manager.auto-answer` knob is the **hard capability gate**; the Manager's autonomy **curve**
+(the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
+refinement that may still defer an enabled category early.
+
 ### Behavior
 
 - CLI flags override environment, which override repo-user, repo, user, then system scope.

@@ -238,6 +238,35 @@ a structured interaction flow:
 - Contains the user's selected choice (if applicable) and/or free-text response
 - Timestamp of when the response was submitted
 
+**Blocking Question Activity Card** (in the timeline — the agent is STOPPED):
+
+A synchronous, blocking `agentQuestion` (the third-party agent asked the user a question through
+its own mechanism and **blocked its own turn** until answered — see
+[Agent-Question-Automation.md](Agent-Question-Automation.md)) is distinct from an async feedback
+request: the agent is **not** still working, it is **stopped** waiting for this exact answer.
+When the question's category is **not** in the task's `--auto-answer` set (so the Manager will
+not answer it automatically), the WebUI surfaces it as an **inline, answerable card in the
+activity timeline**:
+
+- Type label **"AGENT QUESTION"** (distinct from "FEEDBACK REQUEST"), rendered with the
+  **blocked** visual treatment (amber/red pulsing accent, "Agent stopped — needs your answer"),
+  not the cyan "still working" accent used by feedback cards.
+- Renders the question prompt, and — per the question kind — radio options (single-choice),
+  checkboxes (multi-choice), a free-text field (free-form), or approve/reject buttons
+  (confirmation). Keyed off the proposed `SessionEvent::AgentQuestion` timeline event.
+- The human answers **inline**; on **Submit**, the answer is delivered through
+  `Session::deliver` and the agent **unblocks and continues** — the response then renders as the
+  "YOU RESPONDED" entry described above.
+
+**Inbox-on-stop.** If the session **stops / goes dormant** while a blocking question is
+unanswered, it is routed to the **Input-Required inbox** (see §Header Input Required Indicator /
+Input Required Modal) exactly like a session whose agent **ended its turn** awaiting user
+action. It lands in the **Blocked (agent stopped)** bucket — sorted ahead of async feedback
+requests — with the same amber/red pulsing highlight and "Needs your input" label used for
+ended-turn sessions. Answering from the inbox delivers through the same `Session::deliver` path
+(resuming the session if it went dormant). This reuses the `SessionAwaitingInput` →
+blocked-bucket / `WebUiInbox` routing in [Notification-Routing.md](Notification-Routing.md).
+
 **"Needs Follow-up" Badge** (on session cards in the task feed):
 
 - Small badge rendered next to the status indicator on SessionCardView
