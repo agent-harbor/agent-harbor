@@ -1019,9 +1019,14 @@ async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Re
 async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home-stale-daemon");
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("ahd")
+        .tempdir_in("/tmp")
+        .context("create short runtime dir for fake daemon socket")?;
     std::fs::create_dir_all(&ah_home)?;
+    std::fs::create_dir_all(runtime_dir.path())?;
     let pid_file = ah_home.join("daemon.pid");
-    let control_sock = env._tmp.path().join("stale.sock");
+    let control_sock = runtime_dir.path().join("d.sock");
     let webui_pid_file = ah_home.join("webui.pid");
     let log_file = ah_home.join("stale-daemon-restart.log");
 
