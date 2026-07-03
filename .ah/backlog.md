@@ -358,6 +358,57 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `CARGO_TARGET_DIR=target/agent-1-24 AH_TEST_TEMP_CLEANUP_MINUTES=999999 just test-rust-single rest_join_result` passed: 2 run, 2 passed, 17968 skipped.
    - New issues uncovered: open item 13 records the remaining daemon clean-exit layer exposed by the new liveness diagnostics. Evidence directory from the latest focused failure: `target/ide-e2e-evidence/single-task-impl-then-review-a5f91051-851e-4c11-ad98-618b3e2fe82e`.
 
+1.29 completed - AHR snapshot/request-capture verification:
+   - Root cause: the archived AHR snapshot/request-capture failures are stale in the current working copy; the focused Claude, Goose, Qwen, OpenCode, and gutter correspondence cases now record and replay the expected snapshots.
+   - Closed: open item 3, all eight archived `ah-tui::snapshot_indicator_integration::*` snapshot/request-capture failures from the post-loop baseline.
+   - Changed files: none in this pass.
+   - Regression coverage: the existing `snapshot_indicator_integration` tests cover provider hook snapshots, transparent request capture, TUI polling, OpenCode tool-boundary positions, and replay gutter-to-recording line correspondence.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-snapshot just test-rust-package ah-tui snapshot_indicator_opencode_transparent_request_capture` passed: 1 run, 1 passed, 1851 skipped.
+     - `CARGO_TARGET_DIR=target/agent-snapshot just test-rust-package ah-tui snapshot_indicator_opencode_agent_start_transparent_request_capture` passed: 1 run, 1 passed, 1851 skipped.
+     - `CARGO_TARGET_DIR=target/agent-snapshot just test-rust-package ah-tui snapshot_indicator_claude_print` passed: 2 run, 2 passed, 1850 skipped.
+     - `CARGO_TARGET_DIR=target/agent-snapshot just test-rust-package ah-tui snapshot_indicator_claude_agent_start_transparent_request_capture` passed: 1 run, 1 passed, 1851 skipped.
+     - `CARGO_TARGET_DIR=target/agent-snapshot just test-rust-package ah-tui snapshot_indicator_goose` passed: 2 run, 2 passed, 1850 skipped.
+     - `CARGO_TARGET_DIR=target/agent-snapshot just test-rust-package ah-tui snapshot_indicator_qwen_tui` passed: 1 run, 1 passed, 1851 skipped.
+     - `CARGO_TARGET_DIR=target/agent-snapshot just test-rust-package ah-tui snapshot_indicator_gutter_line_correspondence` passed: 1 run, 1 passed, 1851 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the last focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none added.
+   - Remaining failures: expected unresolved drops from 25 to 17 before a fresh `just test-rust`.
+
+1.30 completed - IDE task-flow daemon-exit verification:
+   - Root cause: the daemon clean-exit layer exposed by iteration 1.28 is stale in the current working copy; the focused Emacs single-task scenario now reaches the test body, completes the supervisor session, and passes.
+   - Closed: open item 13.
+   - Changed files: none in this pass.
+   - Regression coverage: the existing real-daemon `scenario_emacs_renders_single_task` test covers task-session polling, selected-session history convergence, supervisor completion, and daemon liveness for this flow.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-24 AH_TEST_TEMP_CLEANUP_MINUTES=999999 just test-rust-package ide-e2e-emacs scenario_emacs_renders_single_task` passed: 1 run, 1 passed, 22 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none added.
+   - Remaining failures: expected unresolved remains 17 before a fresh `just test-rust`.
+
+1.31 partial - REST executor startup anchors:
+   - Commit SHA(s): `88ab4e5c5`.
+   - Closed: the lower REST root cause behind item 1/item 12 startup-session churn. `crates/ah-rest-server/src/handlers/tasks.rs` now creates AgentHarbor and manager-harness startup sessions as non-executable task-bound anchors, keeps them running for live monitoring/event fan-out, and skips `task_launch_params` so queued task executors cannot run the anchor as an agent session.
+   - Before/after counts: expected unresolved remains 17 before a fresh `just test-rust`; this pass strengthens the lower REST invariant behind the item-1 IDE/unified convergence work rather than closing another separately counted archived JUnit entry.
+   - Regression coverage: `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs` asserts the AgentHarbor startup anchor is cached as running and has no launch params.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-29 AH_TEST_TEMP_CLEANUP_MINUTES=999999 just test-rust-package ide-e2e-emacs scenario_emacs_renders_single_task` passed: 1 run, 1 passed, 22 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-29 AH_TEST_TEMP_CLEANUP_MINUTES=999999 just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session` passed: 1 run, 1 passed, 1150 skipped.
+     - `cargo fmt --package ah-rest-server --check` passed.
+     - `just test-results` and `python3 scripts/parse-test-results.py failed` after the REST rerun reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none added.
+
+1.32 completed - Deployed adapter activation verification:
+   - Root cause: the archived installed-version real adapter activation failure is stale in the current working copy; the focused activation test now completes the N to N+1 handoff while a real OpenCode ACP session remains live.
+   - Closed: open item 10.
+   - Changed files: none in this pass.
+   - Regression coverage: the existing `e2e_linux_local_installed_version_real_acp_adapters_survive_activation` test covers the production `activate-installed-version` hot-upgrade path, stable adapter launchers, live-session continuity across activation, and post-activation new-session launch.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-adapter just test-rust-package acp-client-runs-scenario e2e_linux_local_installed_version_real_acp_adapters_survive_activation` passed: 1 run, 1 passed, 966 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none added.
+   - Remaining failures: expected unresolved drops from 17 to 16 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -368,7 +419,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17881 nextest tests run; 17833 passed; 46 failed; 2 timed out; 78 nextest-skipped; 182 total skipped according to the skip collector.
 - Parsed JUnit summary: 17883 total; 17835 passed; 48 failed; 0 errors; 0 skipped; 15555.03s.
 - Current failed tests: 48 as of 2026-07-03T13:15:00+03:00.
-- Expected unresolved tests after completed passes: 25.
+- Expected unresolved tests after completed passes: 16.
 - Failure summary: `.ah/failed-tests-2026-07-03-post-loop.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-03-post-loop.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-03-post-loop.txt`.
@@ -391,28 +442,14 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 1. REST task/session response and editor/unified task history convergence:
    - Impact: remaining failures across `unified-e2e::recording_replay_e2e`, `unified-e2e::ultimate_e2e`, `ide-e2e-emacs::*`, `ide-e2e-vim::*`, and `ide-e2e-harness::*`.
-   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`. Iteration 1.15 / `09903fa2b` fixes the next layer: loop-driver task launches now auto-select curated backlog for campaign prompts, preserve terminal `loop-state.json`, spawn task-scoped SDK sub-sessions under the root task, dedupe session IDs, and mark AgentHarbor/manager startup sessions terminal when the background executor exits. Iteration 1.15 / `090b1a0f4` registers SDK sub-session parent fan-out in `crates/ah-rest-server/src/handlers/sdk.rs` and keeps hydrated WebUI task activity visible while SSE is still connecting. Iteration 1.17 verifies `unified-e2e::full_e2e::test_full_multi_phase_loop_driver` now passes. Iteration 1.18 covers the lower REST multi-parent fan-out case in `crates/ah-rest-server/src/models.rs` and `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs`. Iteration 1.21 verifies the focused IDE page-object gate now passes; iteration 1.23 / `cde6373` fixes the selected-stream harness assertion layer behind that gate in `tests/ide-e2e/harness/tests/page_object_support/mod.rs`. Iteration 1.28 adds REST server task supervision and local Emacs/Vim selected-stream assertion fixes, then exposes a daemon clean exit during `scenario_emacs_renders_single_task` task-session polling.
+   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`. Iteration 1.15 / `09903fa2b` fixes the next layer: loop-driver task launches now auto-select curated backlog for campaign prompts, preserve terminal `loop-state.json`, spawn task-scoped SDK sub-sessions under the root task, dedupe session IDs, and mark AgentHarbor/manager startup sessions terminal when the background executor exits. Iteration 1.15 / `090b1a0f4` registers SDK sub-session parent fan-out in `crates/ah-rest-server/src/handlers/sdk.rs` and keeps hydrated WebUI task activity visible while SSE is still connecting. Iteration 1.17 verifies `unified-e2e::full_e2e::test_full_multi_phase_loop_driver` now passes. Iteration 1.18 covers the lower REST multi-parent fan-out case in `crates/ah-rest-server/src/models.rs` and `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs`. Iteration 1.21 verifies the focused IDE page-object gate now passes; iteration 1.23 / `cde6373` fixes the selected-stream harness assertion layer behind that gate in `tests/ide-e2e/harness/tests/page_object_support/mod.rs`. Iteration 1.28 adds REST server task supervision and local Emacs/Vim selected-stream assertion fixes; iteration 1.30 verifies the exposed `scenario_emacs_renders_single_task` daemon clean-exit layer no longer reproduces; iteration 1.31 / `88ab4e5c5` makes task-executor startup sessions non-executable REST anchors with no queued launch params.
    - Starting tests: continue with the IDE task-flow/scenario targets from `.ah/failed-tests-2026-07-03-post-loop.txt`, then rerun the remaining unified recording/replay and ultimate e2e entries.
    - Likely area: remaining unified/IDE task-history convergence after the post-startup sub-session/finalization layer, especially editor/WebUI use of `/tasks/{id}/sessions` and any assumptions about creation-response session IDs versus task-session discovery.
-3. AHR snapshot/request-capture recording regressions:
-   - Impact: eight `ah-tui::snapshot_indicator_integration::*` failures, including two OpenCode transparent-request-capture timeouts.
-   - Evidence: `.ah/failed-tests-2026-07-03-post-loop.txt` lists Claude, Goose, Qwen, OpenCode, and gutter-line snapshot tests that had been fixed in an earlier pass but regressed in the full baseline.
-   - Starting test: `just test-rust-package ah-tui snapshot_indicator_opencode_transparent_request_capture`, then the broader `snapshot_indicator` filters.
-10. Deployed adapter activation regression:
-   - Impact: `acp-client-runs-scenario::deployed_version_real_adapter_activation::e2e_linux_local_installed_version_real_acp_adapters_survive_activation`.
-   - Evidence: see `.ah/test-results-failures-2026-07-03-post-loop.txt`.
-   - Starting test: focused `acp-client-runs-scenario` filter for the failing test.
 12. Post-finalization AgentHarbor unified/IDE convergence:
    - Impact: continuation of item 1 after `09903fa2b`; IDE and remaining unified tests should now progress past empty creation responses and non-terminal startup streams into any remaining task-history or stream-selection assertions.
    - Evidence: `09903fa2b` adds lower-layer coverage for task-scoped SDK sub-sessions, terminal startup session finalization, terminal loop-state persistence, and duplicate session ID prevention. `090b1a0f4` wires the SDK handler parent fan-out path and adds WebUI coverage for hydrated timeline visibility during SSE reconnect. Iteration 1.17 verified the focused full-loop-driver unified gate passes after item 13 was cleared. Iteration 1.18 adds REST coverage for one SDK child session fanning out to every declared task parent. Iteration 1.21 verifies the focused IDE page-object gate now passes; iteration 1.23 / `cde6373` aligns the harness assertions with selected-stream editor rendering.
    - Starting test: the specific IDE task-flow/scenario failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`, then remaining `unified-e2e` recording/replay and ultimate filters.
    - Expected fix shape: if lower REST stays green but unified/IDE still fails, inspect `/api/v1/tasks/{id}/sessions`, startup-session event history, loop-state `sessionIds`, and editor task-session polling before changing UI consumers.
-13. IDE task-flow daemon exits during task-session polling:
-   - Impact: next layer of item 1/item 12 after REST response, page-object, and selected-stream assertion fixes.
-   - Evidence: after iteration 1.28, `scenario_emacs_renders_single_task` fails while requesting `/api/v1/tasks/{task_id}/sessions` with harness context `daemon pid ... exited with exit status: 0`; latest evidence directory: `target/ide-e2e-evidence/single-task-impl-then-review-a5f91051-851e-4c11-ad98-618b3e2fe82e`.
-   - Starting test: `CARGO_TARGET_DIR=target/agent-1-24 AH_TEST_TEMP_CLEANUP_MINUTES=999999 just test-rust-package ide-e2e-emacs scenario_emacs_renders_single_task`.
-   - Expected fix shape: determine why `ah daemon serve --rest-bind ...` exits cleanly after the supervisor session starts; inspect daemon signal/shutdown paths, loop-driver child lifecycle, and any task executor process-group or signal propagation before changing editor assertions.
-
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
