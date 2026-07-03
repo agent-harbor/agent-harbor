@@ -218,6 +218,73 @@ os.exit(0)
 }
 
 #[tokio::test]
+async fn neovim_selected_session_uses_event_status_for_active_streams() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-selected-session-event-status",
+        r#"
+local panel = require("agent-harbor.panel")
+local state = panel.state
+state.tasks = {
+  { id = "task-1", status = "running", prompt = "Immediate feedback approval" },
+}
+state.tasks_loaded = true
+state.selected_task_id = "task-1"
+state.selected_stream_session_id = nil
+state.task_sessions = {
+  ["task-1"] = {
+    { id = "coordinator", role = "coordinator", status = "running" },
+    { id = "supervisor", role = "supervisor", status = "paused" },
+    { id = "startup", role = "startup", status = "running" },
+  },
+}
+state.session_events = {
+  coordinator = {
+    { type = "status", status = "running", timestamp = 1 },
+    { type = "status", status = "completed", timestamp = 2 },
+    { type = "log", message = "coordinator finished", timestamp = 3 },
+  },
+  supervisor = {
+    { type = "status", status = "running", timestamp = 4 },
+    { type = "log", message = "feedback-immediate-001", timestamp = 5 },
+    { type = "status", status = "paused", timestamp = 6 },
+  },
+  startup = {
+    { type = "status", status = "running", timestamp = 7 },
+  },
+}
+state.session_history_counts = {
+  coordinator = 3,
+  supervisor = 3,
+  startup = 1,
+}
+state.history_loaded = {
+  coordinator = true,
+  supervisor = true,
+  startup = true,
+}
+local payload = panel.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("supervisor"),
+        "automatic stream selection should not treat stale running summaries as active once terminal events arrive: {value}"
+    );
+    assert_eq!(
+        value["timelineEventCount"].as_u64(),
+        Some(3),
+        "timeline count should come from the active supervisor stream: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn neovim_task_status_prefers_terminal_task_over_running_child_session() -> Result<()> {
     let value = run_standalone_neovim_json(
         "neovim-task-status-terminal-task",

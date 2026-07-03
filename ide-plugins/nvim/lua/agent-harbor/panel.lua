@@ -100,6 +100,35 @@ local function session_status(session)
   return get(session, "status") or "unknown"
 end
 
+local function latest_event_status_for_session(session)
+  local sid = session_id(session)
+  if not sid then
+    return nil
+  end
+  local latest_status = nil
+  local latest_timestamp = nil
+  for _, event in ipairs(state.session_events[sid] or {}) do
+    local effective = timeline.effective_event(event)
+    if timeline.text_field("type", effective) == "status" then
+      local timestamp = timeline.event_timestamp(event)
+      if latest_timestamp == nil or timestamp >= latest_timestamp then
+        latest_timestamp = timestamp
+        latest_status = timeline.text_field("status", effective)
+      end
+    end
+  end
+  return latest_status
+end
+
+local function effective_session_status(session)
+  return latest_event_status_for_session(session) or session_status(session)
+end
+
+local function is_active_session(session)
+  local status = effective_session_status(session)
+  return status == "running" or status == "queued" or status == "provisioning" or status == "paused"
+end
+
 local function session_role(session)
   return get(session, "role")
 end
@@ -274,14 +303,12 @@ local function selected_session_id()
     end
   end
   for _, session in ipairs(non_startup_sessions) do
-    local status = session_status(session)
-    if (status == "running" or status == "queued") and session_has_timeline(session) then
+    if is_active_session(session) and session_has_timeline(session) then
       return session_id(session)
     end
   end
   for _, session in ipairs(non_startup_sessions) do
-    local status = session_status(session)
-    if status == "running" or status == "queued" then
+    if is_active_session(session) then
       return session_id(session)
     end
   end
@@ -302,7 +329,7 @@ local function selected_session_id()
     return session_id(non_startup_sessions[#non_startup_sessions])
   end
   for _, session in ipairs(sessions) do
-    if session_status(session) == "running" or session_status(session) == "queued" then
+    if is_active_session(session) then
       return session_id(session)
     end
   end
