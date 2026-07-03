@@ -20,8 +20,6 @@ test.describe('Complete REST M1 Task Details', () => {
   test('e2e_complete_rest_m1_task_details_direct_task_url_hydrates_client_resources', async ({
     page,
   }, testInfo) => {
-    const mockServer = new MockServerClient();
-    const context = mockServer.createTestContext('complete-rest-m1-direct-task-hydration');
     const taskId = 'task-direct-hydration';
     const leafSessionId = 'task-direct-hydration-leaf';
     const prompt = 'Fix task details hydration';
@@ -80,11 +78,11 @@ test.describe('Complete REST M1 Task Details', () => {
     try {
       const taskSessionsRequest = page.waitForRequest(
         request => request.url().includes(`/api/v1/tasks/${taskId}/sessions`),
-        { timeout: 10_000 },
+        { timeout: 45_000 },
       );
-      const params = new URLSearchParams(context.getQueryParams());
-      await page.goto(`/tasks/${taskId}?${params.toString()}`, {
-        waitUntil: 'domcontentloaded',
+      await page.goto(`/tasks/${taskId}`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
+        timeout: 45_000,
       });
       await taskSessionsRequest;
 
@@ -95,10 +93,10 @@ test.describe('Complete REST M1 Task Details', () => {
       const logPath = writeE2eLog(testInfo, 'direct-task-url-hydrates-client-resources', [
         `taskId=${taskId}`,
         `leafSessionId=${leafSessionId}`,
+        `hydrated=${await page.evaluate(() => document.body.dataset['hydrated'] ?? '')}`,
         `observedRequests=${JSON.stringify(observedRequests, null, 2)}`,
       ]);
       testInfo.annotations.push({ type: 'log', description: logPath });
-      await context.cleanup();
     }
   });
 

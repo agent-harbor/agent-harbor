@@ -46,7 +46,6 @@ import {
   onMount,
   type JSX,
 } from 'solid-js';
-import { isServer } from 'solid-js/web';
 import { useNavigate, useParams } from '@solidjs/router';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
@@ -242,6 +241,11 @@ function describeApiError(error: unknown, fallback: string): string {
   return fallback;
 }
 
+const clientOnlyResourceOptions = {
+  initialValue: null,
+  ssrLoadFrom: 'initial' as const,
+};
+
 export default function TaskDetailsPage() {
   const params = useParams();
   const navigate = useNavigate();
@@ -249,7 +253,7 @@ export default function TaskDetailsPage() {
   const { capabilities } = usePlatform();
 
   const taskId = createMemo(() => params['id']);
-  const [clientMounted, setClientMounted] = createSignal(!isServer);
+  const [clientMounted, setClientMounted] = createSignal(false);
   const browserTaskId = createMemo(() => (clientMounted() ? taskId() : undefined));
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
@@ -307,6 +311,7 @@ export default function TaskDetailsPage() {
         return null;
       }
     },
+    clientOnlyResourceOptions,
   );
 
   const standaloneSessionGraphSource = createMemo(() => {
@@ -336,6 +341,7 @@ export default function TaskDetailsPage() {
         return null;
       }
     },
+    clientOnlyResourceOptions,
   );
 
   const taskSessionGraph = createMemo(() => {
@@ -363,14 +369,18 @@ export default function TaskDetailsPage() {
     }),
   );
 
-  const [standaloneSessionData] = createResource(standaloneSessionId, async id => {
-    if (!id) return null;
-    try {
-      return await apiClient.getSession(id);
-    } catch {
-      return null;
-    }
-  });
+  const [standaloneSessionData] = createResource(
+    standaloneSessionId,
+    async id => {
+      if (!id) return null;
+      try {
+        return await apiClient.getSession(id);
+      } catch {
+        return null;
+      }
+    },
+    clientOnlyResourceOptions,
+  );
 
   const focusedSessionId = createMemo(() => {
     const taskSessions = taskSessionGraph();
@@ -398,18 +408,22 @@ export default function TaskDetailsPage() {
 
   // Fetch metadata for the resolved leaf session. A standalone session route is
   // only accepted after `/sessions/{id}` confirms the route id is a session.
-  const [taskData] = createResource(focusedSessionId, async id => {
-    if (!id) return null;
-    const standaloneSession = standaloneSessionData();
-    if (standaloneSession?.id === id) return standaloneSession;
+  const [taskData] = createResource(
+    focusedSessionId,
+    async id => {
+      if (!id) return null;
+      const standaloneSession = standaloneSessionData();
+      if (standaloneSession?.id === id) return standaloneSession;
 
-    try {
-      return await apiClient.getSession(id);
-    } catch (error) {
-      console.error('Failed to load task details:', error);
-      return null;
-    }
-  });
+      try {
+        return await apiClient.getSession(id);
+      } catch (error) {
+        console.error('Failed to load task details:', error);
+        return null;
+      }
+    },
+    clientOnlyResourceOptions,
+  );
   const task = () => taskData() ?? standaloneSessionData();
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
@@ -443,14 +457,18 @@ export default function TaskDetailsPage() {
     setClientMounted(true);
   });
 
-  const [branchData] = createResource(focusedSessionId, async sessionId => {
-    if (!sessionId) return null;
-    try {
-      return await apiClient.listAgentFsBranches({ sessionId });
-    } catch {
-      return null;
-    }
-  });
+  const [branchData] = createResource(
+    focusedSessionId,
+    async sessionId => {
+      if (!sessionId) return null;
+      try {
+        return await apiClient.listAgentFsBranches({ sessionId });
+      } catch {
+        return null;
+      }
+    },
+    clientOnlyResourceOptions,
+  );
 
   const branchOptions = createMemo<AgentFsBranchInfo[]>(() => branchData()?.branches ?? []);
 
@@ -464,6 +482,7 @@ export default function TaskDetailsPage() {
         return null;
       }
     },
+    clientOnlyResourceOptions,
   );
 
   // Session-Analytics M4: the session's recorded changes (filesystem snapshots)
@@ -479,6 +498,7 @@ export default function TaskDetailsPage() {
         return null;
       }
     },
+    clientOnlyResourceOptions,
   );
 
   const scrubberTimeline = createMemo<ScrubberTimeline | null>(() => {
@@ -503,24 +523,32 @@ export default function TaskDetailsPage() {
   });
 
   // Fetch milestone progress from the REST API
-  const [milestoneData] = createResource(taskScopedId, async id => {
-    if (!id) return null;
-    try {
-      return await apiClient.getTaskMilestones(id);
-    } catch {
-      return null;
-    }
-  });
+  const [milestoneData] = createResource(
+    taskScopedId,
+    async id => {
+      if (!id) return null;
+      try {
+        return await apiClient.getTaskMilestones(id);
+      } catch {
+        return null;
+      }
+    },
+    clientOnlyResourceOptions,
+  );
 
   // Fetch pending feedback from the REST API
-  const [feedbackData, { refetch: refetchFeedback }] = createResource(taskScopedId, async id => {
-    if (!id) return null;
-    try {
-      return await apiClient.listFeedback(id, { status: 'pending' });
-    } catch {
-      return null;
-    }
-  });
+  const [feedbackData, { refetch: refetchFeedback }] = createResource(
+    taskScopedId,
+    async id => {
+      if (!id) return null;
+      try {
+        return await apiClient.listFeedback(id, { status: 'pending' });
+      } catch {
+        return null;
+      }
+    },
+    clientOnlyResourceOptions,
+  );
 
   onMount(() => {
     void refetchFeedback();
@@ -611,6 +639,7 @@ export default function TaskDetailsPage() {
         return null;
       }
     },
+    clientOnlyResourceOptions,
   );
 
   const sessionFileBrowsingTarget = createMemo(() => {
@@ -623,20 +652,24 @@ export default function TaskDetailsPage() {
     };
   });
 
-  const [sessionFilesData] = createResource(sessionFileBrowsingTarget, async target => {
-    if (!target) return null;
-    setSessionFilesError(null);
-    try {
-      return await apiClient.listSessionFiles(target.sessionId, {
-        page: 1,
-        perPage: 100,
-        ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
-      });
-    } catch (error) {
-      setSessionFilesError(describeApiError(error, 'Failed to inspect session files'));
-      return null;
-    }
-  });
+  const [sessionFilesData] = createResource(
+    sessionFileBrowsingTarget,
+    async target => {
+      if (!target) return null;
+      setSessionFilesError(null);
+      try {
+        return await apiClient.listSessionFiles(target.sessionId, {
+          page: 1,
+          perPage: 100,
+          ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
+        });
+      } catch (error) {
+        setSessionFilesError(describeApiError(error, 'Failed to inspect session files'));
+        return null;
+      }
+    },
+    clientOnlyResourceOptions,
+  );
 
   const sessionFileBrowsingAvailable = createMemo(
     () => !selectedBranchId() && sessionFilesData() !== null && sessionFilesData() !== undefined,
