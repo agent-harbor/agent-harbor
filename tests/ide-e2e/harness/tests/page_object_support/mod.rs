@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -734,11 +735,12 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
             for event in history["events"].as_array().into_iter().flatten() {
                 collect_decoded_text(event, &mut decoded_text_parts);
                 collect_decoded_text(event, &mut session_text_parts);
-                if let Some(event_type) = event["type"].as_str() {
+                let effective_event = effective_session_event(event);
+                if let Some(event_type) = effective_event["type"].as_str() {
                     session_card_kinds.insert(ActivityCardKind::from_event_type(event_type));
                 }
-                if event["type"].as_str() == Some("status") {
-                    if let Some(status) = event["status"].as_str() {
+                if effective_event["type"].as_str() == Some("status") {
+                    if let Some(status) = effective_event["status"].as_str() {
                         if !statuses.iter().any(|existing| existing == status) {
                             statuses.push(status.to_owned());
                         }
@@ -2582,6 +2584,25 @@ fn collect_decoded_text(value: &Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+fn effective_session_event(event: &Value) -> Cow<'_, Value> {
+    if event["type"].as_str() == Some("sub_agent") {
+        if let Some(inner) = decode_inner_event(event) {
+            return Cow::Owned(inner);
+        }
+    }
+    Cow::Borrowed(event)
+}
+
+fn decode_inner_event(event: &Value) -> Option<Value> {
+    let raw = event.get("innerEvent").or_else(|| event.get("inner_event"))?;
+    let json = match raw {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => bytes_to_string(items)?,
+        _ => return None,
+    };
+    serde_json::from_str(&json).ok()
 }
 
 fn bytes_to_string(items: &[Value]) -> Option<String> {
