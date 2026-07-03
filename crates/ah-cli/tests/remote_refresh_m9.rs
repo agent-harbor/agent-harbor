@@ -133,10 +133,14 @@ async fn capture(State(state): State<MockExecutorState>, Json(body): Json<Value>
 // =============================================================================
 
 fn creds_config(ah_home: &std::path::Path) -> CredentialsConfig {
-    CredentialsConfig {
-        ah_home_override: Some(ah_home.to_path_buf()),
-        ..Default::default()
-    }
+    let mut config = CredentialsConfig::default().with_base_config_dir(ah_home.to_path_buf());
+    config.ah_home_override = Some(ah_home.to_path_buf());
+    assert_eq!(
+        config.storage_dir().expect("test credentials storage dir"),
+        ah_home.join("credentials"),
+        "test setup must ignore inherited AH_HOME and use this test's isolated home"
+    );
+    config
 }
 
 // =============================================================================

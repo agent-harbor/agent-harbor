@@ -132,10 +132,14 @@ async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
     let pid_file = ah_home.join("daemon.pid");
     let control_sock = runtime_root.join("daemon.sock");
     let socket_dir = runtime_root.join("sockets");
+    let xdg_config_home = ah_home.join("xdg-config");
+    let xdg_data_home = ah_home.join("xdg-data");
+    let xdg_state_home = ah_home.join("xdg-state");
     std::fs::create_dir_all(&socket_dir).context("create per-test socket dir")?;
     let (log, log_path) = create_log_file("ah-daemon-serve-alias-")?;
     log_line(&log, format!("pid_file={}", pid_file.display()));
     log_line(&log, format!("control_sock={}", control_sock.display()));
+    log_line(&log, format!("daemon_db={}", daemon_db.display()));
 
     let mut cmd = Command::new(ah_bin());
     cmd.arg("daemon")
@@ -151,9 +155,13 @@ async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
         .arg("--idle-timeout")
         .arg("60")
         .env("AH_HOME", ah_home)
-        .env("AH_DAEMON_DB_PATH", &daemon_db)
+        .env("HOME", ah_home)
         .env("AH_DAEMON_PID_FILE", &pid_file)
+        .env("AH_DAEMON_DB_PATH", &daemon_db)
         .env("AH_SOCKET_DIR", &socket_dir)
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", &xdg_data_home)
+        .env("XDG_STATE_HOME", &xdg_state_home)
         .env("AH_OPERATIONS_WORKER_INTERVAL_SECS", "3600")
         .env("AH_RECONCILE_INTERVAL_SECS", "3600")
         .env("RUST_LOG", "info")
@@ -210,6 +218,11 @@ async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
     wait_for_health_ok(&rest.host, rest.port, Duration::from_secs(30))
         .await
         .context("REST health endpoint must respond after the alias redispatch")?;
+    assert!(
+        daemon_db.exists(),
+        "daemon alias must create its SQLite DB under the test-isolated AH_HOME; expected {}",
+        daemon_db.display()
+    );
 
     // Now assert the deprecation banner showed up. We use `contains`
     // on the captured lines so log-format tweaks (timestamps, target
