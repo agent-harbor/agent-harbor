@@ -4018,9 +4018,7 @@ impl AgentStartArgs {
         // socket is present we also inject the shim into LD_PRELOAD/DYLD so
         // exec/posix_spawn calls are transparently wrapped.
         if let Ok(session_sock) = std::env::var("AH_CMDTRACE_SESSION_SOCKET") {
-            config = config
-                .env("AH_CMDTRACE_SESSION_SOCKET", &session_sock)
-                .env("AH_CMDTRACE_PASSTHROUGH", "1");
+            config = config.env("AH_CMDTRACE_SESSION_SOCKET", &session_sock);
 
             if let Ok(ah_path) = ah_full_path() {
                 config = config.env("AH_CMDTRACE_AH_PATH", ah_path);
@@ -4029,41 +4027,77 @@ impl AgentStartArgs {
                 config = config.env("AH_CMDTRACE_PARENT_SOCKET", parent_sock);
             }
 
-            if let Some(shim_path) = find_command_trace_shim() {
-                let preload_var = if cfg!(target_os = "macos") {
-                    "DYLD_INSERT_LIBRARIES"
-                } else {
-                    "LD_PRELOAD"
-                };
-                // Merge against the value already pending on the agent config
-                // (NOT `ah`'s process env): for a remote session
-                // `remote_agent_env` has set `LD_PRELOAD=<agentfs-interpose-shim>`
-                // on the config, and the agent must carry BOTH the FS-interpose
-                // and command-trace shims. Seeding from the process env (empty)
-                // would overwrite the FS shim and the agent's file edits would
-                // leak to the local disk.
-                let merged = prepend_path_var_in_config(&config, preload_var, &shim_path);
-                config = config.env(preload_var, merged);
-
-                // ACP launch (`--agent acp` / `--acp-agent-cmd`) execs an
-                // intermediate `ah tui acp-client` that SPAWNS the real agent.
-                // That wrapper would otherwise consume the one-shot passthrough
-                // rewrite on ITS launch of the agent (wrapping the agent itself
-                // in `ah agent record --passthrough` and clearing the flag), so
-                // the agent's OWN launched commands would never be rewritten and
-                // would not forward to the remote command-exec service. Arm the
-                // skip-guard on the wrapper so it does not rewrite/consume its
-                // agent launch; `spawn_and_initialize` strips the guard from the
-                // agent's env so the agent's command children ARE rewritten.
-                // @spec specs/Public/SSH-Remote-Sessions.md §4.5
-                if self.acp_agent_cmd.is_some() {
-                    config = config.env("AH_CMDTRACE_SKIP_REWRITE", "1");
-                }
+            // Single-source the native command-redirection env (the passthrough
+            // marker + `AH_REMOTE_COMMAND_EXEC_SOCKET` selection hook + the
+            // command-trace shim `LD_PRELOAD`/`DYLD` merge) through the SAME
+            // builder that `PtyRunningAgent::spawn` uses. This makes the native
+            // `ah ssh --agent <native>` redirect DECISION + injection defined on
+            // top of the `CommandRedirect`/`RunningAgent` seam rather than
+            // hand-built here.
+            //
+            // NOTE ON PROCESS MECHANICS: this live native path stays
+            // exec-replace (see `AgentExecutor::exec`) instead of constructing a
+            // spawn-owning `PtyRunningAgent`. `ah agent start` runs INSIDE
+            // `ah agent record` (the `PassthroughRecorder`), which already OWNS
+            // the one-and-only PTY and spawned `ah agent start` as its child;
+            // exec-replace puts the agent into THAT PTY. A `PtyRunningAgent::spawn`
+            // here would open a SECOND, nested PTY inside the recorder's PTY
+            // (double raw-mode/echo/resize hazard), regressing interactivity and
+            // the working native-TUI redirection. So we single-source the ENV
+            // build (via `command_redirect_agent_env`) while keeping the safe
+            // exec-replace process model for this non-nested interactive case.
+            //
+            // The redirect DECISION is reconstructed from the socket already
+            // pending on the agent config (set from `remote_agent_env` →
+            // `CommandRedirect::agent_env` via `--agent-flags`, or from the
+            // process env for a local passthrough session).
+            let preload_var = if cfg!(target_os = "macos") {
+                "DYLD_INSERT_LIBRARIES"
             } else {
+                "LD_PRELOAD"
+            };
+            let command_redirect = command_redirect_from_config(&config);
+            // Seed the shim merge from the value ALREADY pending on the agent
+            // config (NOT `ah`'s process env): for a remote session
+            // `remote_agent_env` has set `LD_PRELOAD=<agentfs-interpose-shim>` on
+            // the config, and the agent must carry BOTH the FS-interpose and
+            // command-trace shims. Seeding from the process env (empty) would
+            // overwrite the FS shim and the agent's file edits would leak to the
+            // local disk.
+            let base_preload = config
+                .env_vars
+                .iter()
+                .rev()
+                .find(|(k, _)| k == preload_var)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| std::env::var(preload_var).unwrap_or_default());
+            let shim_found = find_command_trace_shim().is_some();
+            for (k, v) in ah_agents::pty_running_agent::command_redirect_agent_env(
+                &command_redirect,
+                &base_preload,
+            ) {
+                config = config.env(k, v);
+            }
+            if !shim_found {
                 tracing::warn!(
                     "AH_CMDTRACE_SESSION_SOCKET set but command-trace shim not found; \
                      passthrough rewrite will be skipped"
                 );
+            }
+
+            // ACP launch (`--agent acp` / `--acp-agent-cmd`) execs an
+            // intermediate `ah tui acp-client` that SPAWNS the real agent.
+            // That wrapper would otherwise consume the one-shot passthrough
+            // rewrite on ITS launch of the agent (wrapping the agent itself
+            // in `ah agent record --passthrough` and clearing the flag), so
+            // the agent's OWN launched commands would never be rewritten and
+            // would not forward to the remote command-exec service. Arm the
+            // skip-guard on the wrapper so it does not rewrite/consume its
+            // agent launch; `spawn_and_initialize` strips the guard from the
+            // agent's env so the agent's command children ARE rewritten.
+            // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            if shim_found && self.acp_agent_cmd.is_some() {
+                config = config.env("AH_CMDTRACE_SKIP_REWRITE", "1");
             }
         }
         if let Ok(ah_path) = std::env::var("AH_CMDTRACE_AH_PATH") {
@@ -8210,6 +8244,37 @@ fn raw_connect_redirect_shim_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_file())
         .or_else(find_command_trace_shim)
+}
+
+/// Reconstruct the [`CommandRedirect`] governing the native agent launch from
+/// the `AH_REMOTE_COMMAND_EXEC_SOCKET` selection hook.
+///
+/// The socket is sourced from the value already pending on the agent config
+/// (set from `remote_agent_env` → [`CommandRedirect::agent_env`] via
+/// `--agent-flags` for a remote `ah ssh` session), falling back to the ambient
+/// process env for a local passthrough session. This is the inverse of
+/// [`CommandRedirect::agent_env`] applied to the config, so the native exec
+/// path and `PtyRunningAgent::spawn` steer routing from the same redirect
+/// OBJECT (`ah_running_agent::CommandRedirect`) rather than scattered env reads.
+///
+/// The routing-witness nonce (`AH_REMOTE_EXEC_NONCE`) is injected daemon-side
+/// into command-exec children, never into the agent env, so it is `None` here.
+fn command_redirect_from_config(config: &AgentLaunchConfig) -> ah_running_agent::CommandRedirect {
+    const ENV: &str = ah_running_agent::ENV_REMOTE_COMMAND_EXEC_SOCKET;
+    let pending = config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(k, _)| k == ENV)
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var(ENV).ok());
+    match pending {
+        Some(sock) if !sock.is_empty() => ah_running_agent::CommandRedirect::Remote {
+            command_exec_socket: std::path::PathBuf::from(sock),
+            exec_nonce: None,
+        },
+        _ => ah_running_agent::CommandRedirect::Local,
+    }
 }
 
 fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLaunchConfig {

@@ -174,14 +174,17 @@ impl PtyRunningAgent {
         let mut cmd = std::process::Command::new(command.as_ref());
         cmd.args(args);
 
-        // Base env: extra per-agent vars, then the redirect env, then the shim.
+        // Base env: extra per-agent vars, then the single-sourced redirect env
+        // (redirect socket + passthrough marker + shim `LD_PRELOAD` merge). The
+        // shim preload is merged against whatever preload the parent process
+        // already carries so an FS-interpose shim (if present) is preserved.
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        for (k, v) in redirect.agent_env() {
+        let base_preload = std::env::var(native_preload_var()).unwrap_or_default();
+        for (k, v) in command_redirect_agent_env(&redirect, &base_preload) {
             cmd.env(k, v);
         }
-        inject_command_trace_shim(&mut cmd);
 
         // Attach the PTY slave as the child's controlling terminal + stdio.
         let child_slave_raw = std::os::fd::IntoRawFd::into_raw_fd(slave_for_child);
@@ -494,35 +497,63 @@ fn find_command_trace_shim() -> Option<PathBuf> {
     None
 }
 
-/// Inject the command-trace shim `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` and the
-/// passthrough marker into a to-be-spawned command, merging (not overwriting)
-/// any preload value already present on the command's env or the process env.
+/// Build the SINGLE-SOURCE set of environment overrides that make an agent
+/// process route its intercepted (self-exec'd) commands to a
+/// [`CommandRedirect`] target.
 ///
-/// This is the PTY-spawn analogue of the shim injection performed in
-/// `build_agent_config`. When no shim is found (e.g. the binary distribution
-/// lacks it) the command is left untouched and the agent simply runs without
-/// self-exec rewriting.
-fn inject_command_trace_shim(cmd: &mut std::process::Command) {
-    let Some(shim_path) = find_command_trace_shim() else {
-        debug!(
-            "command-trace shim not found; PTY-spawned agent will not rewrite self-exec commands"
-        );
-        return;
-    };
-    let preload_var = native_preload_var();
-    // Merge against whatever preload the parent already carries so an
-    // FS-interpose shim (if present) is preserved.
-    let existing = std::env::var(preload_var).unwrap_or_default();
-    let merged = prepend_path_entry(&existing, &shim_path);
-    cmd.env(preload_var, merged);
+/// This is the one construction of the native command-redirection env, shared
+/// by two callers so the native TUI's redirect DECISION + injection is defined
+/// once on top of [`CommandRedirect`]:
+///
+/// * [`PtyRunningAgent::spawn`] — the `RunningAgent`/PTY seam, which owns the
+///   agent's PTY and bakes this env into the child at spawn time.
+/// * `crates/ah-cli/src/agent/start.rs::build_agent_config` — the live native
+///   `ah agent start --agent <native>` exec-replace path used by
+///   `ah ssh --agent <native>`. That path cannot open a second PTY (it runs
+///   INSIDE `ah agent record`, which already owns the one PTY), so it stays
+///   exec-replace; but it now sources this redirect env from the same builder,
+///   through the same [`CommandRedirect`] object.
+///
+/// The returned vec contains, in order:
+/// 1. `redirect.agent_env()` — the `AH_REMOTE_COMMAND_EXEC_SOCKET` selection
+///    hook (empty for [`CommandRedirect::Local`]).
+/// 2. `AH_CMDTRACE_PASSTHROUGH=1` — the marker the shim's rewrite hook consults.
+/// 3. `(<preload var>, merged)` — the command-trace shim prepended onto
+///    `existing_preload` (merging, not overwriting, any preload already present
+///    such as an FS-interpose shim), IF the shim can be located.
+///
+/// `existing_preload` is the base value to merge the shim onto: the caller
+/// supplies the correct base (the agent-config's pending preload for the native
+/// path, so a remote session's FS-interpose shim is preserved; the parent
+/// process env for the PTY-spawn path). When the shim cannot be found the
+/// preload entry is omitted and the agent runs without self-exec rewriting.
+pub fn command_redirect_agent_env(
+    redirect: &CommandRedirect,
+    existing_preload: &str,
+) -> Vec<(String, String)> {
+    let mut env = redirect.agent_env();
     // Passthrough marker consumed by the shim's rewrite hook.
-    cmd.env("AH_CMDTRACE_PASSTHROUGH", "1");
+    env.push(("AH_CMDTRACE_PASSTHROUGH".to_string(), "1".to_string()));
+    match find_command_trace_shim() {
+        Some(shim_path) => {
+            let merged = prepend_path_entry(existing_preload, &shim_path);
+            env.push((native_preload_var().to_string(), merged));
+        }
+        None => {
+            debug!("command-trace shim not found; agent will not rewrite self-exec commands");
+        }
+    }
+    env
 }
 
 /// Prepend `entry` to a `:`-separated path-list value (LD_PRELOAD style),
-/// avoiding a leading separator when `existing` is empty.
+/// avoiding a leading separator when `existing` is empty and de-duplicating so
+/// the shim is not added twice when the base already carries it.
 fn prepend_path_entry(existing: &str, entry: &Path) -> String {
     let entry = entry.to_string_lossy();
+    if existing.split(':').any(|e| e == entry) {
+        return existing.to_string();
+    }
     if existing.is_empty() {
         entry.into_owned()
     } else {
