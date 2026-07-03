@@ -3628,6 +3628,10 @@ done
         tokio::process::ChildStdout,
     ) {
         let mut child = Command::new("cat")
+            .env_remove("AH_CMDTRACE_LOG")
+            .env_remove("AH_CMDTRACE_SOCKET")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("LD_PRELOAD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -3653,8 +3657,10 @@ done
         match read {
             Ok(Ok(n)) if n > 0 => {
                 let text = String::from_utf8_lossy(&buf[..n]);
-                let line = text.lines().next()?;
-                serde_json::from_str(line).ok()
+                text.lines().find_map(|line| {
+                    let value: Value = serde_json::from_str(line).ok()?;
+                    (value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")).then_some(value)
+                })
             }
             _ => None,
         }
@@ -3666,7 +3672,7 @@ done
     fn dispatch_test_entry(session_id: &str) -> UnifiedSessionEntry {
         UnifiedSessionEntry::builder(session_id)
             .workspace_dir(None)
-            .session_socket_dir(std::env::temp_dir().join("ah-acp-dispatch-tests"))
+            .session_socket_dir(dispatch_test_socket_dir(session_id))
             .sandbox_config(None)
             .max_backlog(0)
             .max_events(0)
@@ -3674,6 +3680,32 @@ done
             .pty_rows(40)
             .initial_state(SessionState::Active)
             .build()
+    }
+
+    fn dispatch_test_socket_dir(session_id: &str) -> PathBuf {
+        #[cfg(unix)]
+        let dir = PathBuf::from(format!("/tmp/ah-acp-{}-{session_id}", std::process::id()));
+
+        #[cfg(not(unix))]
+        let dir = std::env::temp_dir().join(format!("ah-acp-{}-{session_id}", std::process::id()));
+
+        std::fs::create_dir_all(&dir).expect("create ACP dispatch test socket dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_test_socket_dir_fits_unix_socket_path_budget() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = dispatch_test_socket_dir("budget");
+        let sample_socket = dir.join(format!("{}.sock", "0".repeat(36)));
+
+        assert!(
+            sample_socket.as_os_str().as_bytes().len() < 100,
+            "ACP dispatch tests must not depend on long TMPDIR-backed Unix socket paths: {}",
+            sample_socket.display()
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3951,7 +3983,9 @@ done
         assert_eq!(create_reply["id"], json!(1));
         let term_id = create_reply["result"]["terminalId"]
             .as_str()
-            .expect("terminalId in create reply")
+            .unwrap_or_else(|| {
+                panic!("terminal/create reply must include result.terminalId string, got: {create_reply}")
+            })
             .to_string();
 
         // 2) terminal/output — must reply (output + optional exit status).

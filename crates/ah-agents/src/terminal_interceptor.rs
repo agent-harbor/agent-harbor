@@ -415,9 +415,10 @@ pub async fn intercept_terminal_create_with_handler<H: TerminalInterceptionHandl
                 session_id = %session_id,
                 command = %full_command,
                 error = %e,
+                error_chain = %format!("{e:#}"),
                 "Terminal executor failed to start command"
             );
-            Some(Err(TerminalInterceptError::ExecutorError(e.to_string())))
+            Some(Err(TerminalInterceptError::ExecutorError(format!("{e:#}"))))
         }
     }
 }
@@ -529,6 +530,19 @@ mod tests {
             assert_eq!(data.get("cwd").and_then(|c| c.as_str()), Some("/workspace"));
             assert!(data.get("session_socket_path").is_some());
         });
+    }
+
+    #[test]
+    fn terminal_executor_error_display_preserves_context_chain() {
+        let error = TerminalInterceptError::ExecutorError(format!(
+            "{:#}",
+            anyhow::anyhow!("inner").context("outer")
+        ));
+
+        assert!(
+            error.to_string().contains("outer: inner"),
+            "terminal/create startup errors should preserve inner context: {error}"
+        );
     }
 
     /// Verifies AccessPointHandler rewrites params to ah command.
