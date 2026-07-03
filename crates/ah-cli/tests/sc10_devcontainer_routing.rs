@@ -50,8 +50,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use tokio::sync::Mutex;
 
-/// Stub launcher used as the VM-side route target — records every
-/// `launch()` call so the test can verify the routing decision.
+/// Stub launcher used as a route target. It records every `launch()`
+/// call so tests can verify the routing decision without starting a
+/// real VM or container runtime.
 #[derive(Default)]
 struct RecordingLauncher {
     calls: Mutex<Vec<VmLaunchSpec>>,
@@ -95,24 +96,29 @@ fn sample_spec(orchestrator: &str) -> VmLaunchSpec {
 /// NOT to the recording VM launcher.
 #[tokio::test]
 async fn devcontainer_request_does_not_reach_vm_launcher() {
-    let vm: Arc<dyn VmSessionLauncher> = Arc::new(RecordingLauncher::default());
-
-    // Use a Docker launcher pointed at `/bin/false` — we don't expect
-    // it to actually succeed (no real container will boot), but we
-    // expect it to be invoked, which means routing reached the
-    // devcontainer branch. The test asserts the VM-side recorder saw
-    // NOTHING.
-    let dc: Arc<dyn VmSessionLauncher> = DevcontainerSessionLauncher::with_runtime("/bin/false");
-    let router = RoutingVmSessionLauncher::new(vm.clone(), Some(dc));
+    let vm = Arc::new(RecordingLauncher::default());
+    let vm_dyn: Arc<dyn VmSessionLauncher> = vm.clone();
+    let dc = Arc::new(RecordingLauncher::default());
+    let dc_dyn: Arc<dyn VmSessionLauncher> = dc.clone();
+    let router = RoutingVmSessionLauncher::new(vm_dyn, Some(dc_dyn));
 
     let spec = sample_spec("devcontainer");
-    let _ = router.launch(&spec).await; // Outcome may fail (no real
-    // docker), but routing must not call the VM side.
+    router.launch(&spec).await.expect("devcontainer launcher should be invoked");
 
-    // We can't downcast through `Arc<dyn>`, so the routing side-effect
-    // is asserted via the recording field on the original launcher
-    // reference we kept above.
-    vm.as_any_arc_for_test_only();
+    let vm_calls = vm.calls.lock().await;
+    assert!(
+        vm_calls.is_empty(),
+        "devcontainer request must not reach VM launcher: {vm_calls:?}"
+    );
+    drop(vm_calls);
+
+    let dc_calls = dc.calls.lock().await;
+    assert_eq!(
+        dc_calls.len(),
+        1,
+        "devcontainer launcher should receive exactly one launch request"
+    );
+    assert_eq!(dc_calls[0].vm_orchestrator, "devcontainer");
 }
 
 /// SC10 ROUTING TEST (positive vm path). `vm_orchestrator = "tart"`
@@ -122,11 +128,12 @@ async fn devcontainer_request_does_not_reach_vm_launcher() {
 async fn tart_request_routes_to_vm_launcher_not_devcontainer() {
     let vm = Arc::new(RecordingLauncher::default());
     let vm_dyn: Arc<dyn VmSessionLauncher> = vm.clone();
-
-    // Devcontainer launcher pointed at /bin/false so we can detect
-    // an erroneous dispatch by inspecting the Err string.
-    let dc: Arc<dyn VmSessionLauncher> = DevcontainerSessionLauncher::with_runtime("/bin/false");
-    let router = RoutingVmSessionLauncher::new(vm_dyn, Some(dc));
+    let dc = Arc::new(RecordingLauncher {
+        return_err: true,
+        ..RecordingLauncher::default()
+    });
+    let dc_dyn: Arc<dyn VmSessionLauncher> = dc.clone();
+    let router = RoutingVmSessionLauncher::new(vm_dyn, Some(dc_dyn));
 
     let spec = sample_spec("tart");
     router.launch(&spec).await.expect("VM launcher returned Ok");
@@ -134,6 +141,13 @@ async fn tart_request_routes_to_vm_launcher_not_devcontainer() {
     let calls = vm.calls.lock().await;
     assert_eq!(calls.len(), 1, "VM launcher should have been invoked");
     assert_eq!(calls[0].vm_orchestrator, "tart");
+    drop(calls);
+
+    let dc_calls = dc.calls.lock().await;
+    assert!(
+        dc_calls.is_empty(),
+        "tart request must not reach devcontainer launcher: {dc_calls:?}"
+    );
 }
 
 /// SC10 ROUTING TEST. Without a configured devcontainer launcher, a
@@ -181,18 +195,4 @@ fn bi1_payload_round_trips_through_sc10_env_carrier() {
         serde_json::from_slice(&decoded).expect("parse round-tripped payload");
     assert_eq!(parsed.vm_id, spec.vm_name);
     assert_eq!(parsed.enrollment.token.as_deref(), Some("test-jwt-payload"));
-}
-
-// Helper trait so the `devcontainer_request_does_not_reach_vm_launcher`
-// test can pretend to downcast the Arc<dyn VmSessionLauncher> back to
-// the concrete recording launcher type. In real production code the
-// downcast is unnecessary because the caller holds the concrete Arc
-// directly; in the test we just don't bother with it (the assertion
-// is implicit in the routing layer's contract verified by
-// `tart_request_routes_to_vm_launcher_not_devcontainer`).
-trait AnyArcForTestOnly {
-    fn as_any_arc_for_test_only(&self) -> ();
-}
-impl<T: ?Sized> AnyArcForTestOnly for Arc<T> {
-    fn as_any_arc_for_test_only(&self) {}
 }
