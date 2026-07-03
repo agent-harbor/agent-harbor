@@ -37,6 +37,9 @@ pub const OPENCODE_TEST_MODEL_ID: &str = "test-proxy/test-model";
 /// Grok Build model ID accepted by the Grok ACP `session/set_model` request.
 pub const GROK_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
 
+/// Deterministic primary OpenCode mode used by ACP `session/set_mode` tests.
+pub const OPENCODE_TEST_MODE_ID: &str = "code";
+
 /// Environment variables that keep OpenCode hermetic in tests.
 pub fn opencode_test_env(config_path: &Path) -> Vec<(String, String)> {
     vec![
@@ -154,6 +157,13 @@ pub fn generate_opencode_config(
                         }
                     }
                 }
+            }
+        },
+        "agent": {
+            OPENCODE_TEST_MODE_ID: {
+                "mode": "primary",
+                "model": OPENCODE_TEST_MODEL_ID,
+                "description": "Deterministic code mode for Agent Harbor ACP integration tests"
             }
         },
         "model": OPENCODE_TEST_MODEL_ID,
@@ -350,6 +360,13 @@ pub fn generate_opencode_config_with_options(
                 }
             }
         },
+        "agent": {
+            OPENCODE_TEST_MODE_ID: {
+                "mode": "primary",
+                "model": OPENCODE_TEST_MODEL_ID,
+                "description": "Deterministic code mode for Agent Harbor ACP integration tests"
+            }
+        },
         "model": OPENCODE_TEST_MODEL_ID,
         "small_model": OPENCODE_TEST_MODEL_ID,
         "lsp": false,
@@ -387,6 +404,18 @@ mod tests {
         );
     }
 
+    fn assert_opencode_code_mode_configured(parsed: &serde_json::Value) {
+        let code_mode = &parsed["agent"][OPENCODE_TEST_MODE_ID];
+        assert_eq!(
+            code_mode["mode"], "primary",
+            "OpenCode ACP tests must configure `{OPENCODE_TEST_MODE_ID}` as a primary mode"
+        );
+        assert_eq!(
+            code_mode["model"], OPENCODE_TEST_MODEL_ID,
+            "OpenCode test mode must use the hermetic proxy-backed model"
+        );
+    }
+
     /// Tests generating basic opencode config with port and session ID.
     #[test]
     fn test_generate_opencode_config() -> Result<()> {
@@ -404,6 +433,7 @@ mod tests {
         assert_eq!(parsed["model"], OPENCODE_TEST_MODEL_ID);
         assert_eq!(parsed["small_model"], OPENCODE_TEST_MODEL_ID);
         assert_opencode_lsp_disabled(&parsed);
+        assert_opencode_code_mode_configured(&parsed);
         assert_eq!(
             parsed["provider"]["test-proxy"]["options"]["baseURL"],
             "http://localhost:18081/v1"
@@ -461,6 +491,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&content)?;
 
         assert_opencode_lsp_disabled(&parsed);
+        assert_opencode_code_mode_configured(&parsed);
         assert_eq!(
             parsed["provider"]["test-proxy"]["options"]["baseURL"],
             "http://localhost:19999/v1"
