@@ -184,6 +184,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `just fmt-rust-check` passed.
    - New issues uncovered: the exact unified after-state could not be completed in this pass because a pre-existing concurrent `just test-rust-package ah-cli -E test(/native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff|native_session_final_replay_uploads_existing_unseen_entries|native_session_events_command_wraps_reader_as_agent/)` process held Cargo's shared artifact lock while the rerun was in `build-fuse-test-binaries.sh`; the blocked rerun was terminated without reaching the test body. Section 5 item 11 tracks the next-layer verification/fix shape after the response layer.
 
+1.15 partial - Task-bound loop sub-sessions and startup finalization:
+   - Commit SHA(s): `09903fa2b`.
+   - Closed: the post-startup task-history plumbing layer of open item 1 and former section-5 item 11. `09903fa2b` covers `crates/ah-rest-server/src/handlers/tasks.rs`, `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs`, `packages/loop-driver/src/driver.ts`, `packages/loop-driver/src/prompts/startup-prompt.ts`, `packages/loop-driver/src/state-machine.ts`, `packages/loop-driver/src/strategies/curated-backlog.ts`, `packages/loop-driver/tests/curated-backlog.test.ts`, `packages/loop-driver/tests/driver.test.ts`, `packages/loop-driver/tests/startup-decision.test.ts`, and `packages/loop-driver/tests/state-machine.test.ts`.
+   - Before/after counts: current post-loop baseline remains 48 failed JUnit entries until the unified/IDE focused gates can rerun in a clean Cargo window. No fresh full baseline was run. Section 5 open-item count remains 11 because item 1 is narrowed but not fully closed, and item 12 now tracks the next verification/fix layer.
+   - Tests run:
+     - `yarn workspace @agent-harbor/loop-driver test:run tests/curated-backlog.test.ts tests/driver.test.ts tests/startup-decision.test.ts tests/state-machine.test.ts` passed: 27 tests.
+     - `yarn workspace @agent-harbor/loop-driver typecheck` passed.
+     - `yarn workspace @agent-harbor/loop-driver build` passed.
+     - `just fmt-rust-check` passed.
+     - `just test-rust-package unified-e2e test_full_multi_phase_loop_driver` was attempted first but was terminated before the test body after repeated shared Cargo artifact-lock waits.
+     - `just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session` was attempted after the fix but was terminated before nextest; pre-existing Cargo builders for other focused targets were still holding the shared artifact lock.
+   - New issues uncovered: no new product issue. The practical blocker is still concurrent Cargo work in this checkout; item 12 should rerun the Rust focused gates once `target` is free.
+
 # Active Passes
 
 - none.
@@ -217,9 +230,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 1. REST task/session response and editor/unified task history convergence:
    - Impact: 15+ failures across `unified-e2e::*`, `ide-e2e-emacs::*`, `ide-e2e-vim::*`, and `ide-e2e-harness::*`.
-   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`.
-   - Starting tests: rerun `just test-rust-package unified-e2e test_full_multi_phase_loop_driver` after the concurrent Cargo lock clears, then continue with the IDE page-object/task-flow targets from `.ah/failed-tests-2026-07-03-post-loop.txt`.
-   - Likely area: remaining task history session association, SDK sub-session parent/fan-out semantics, and editor/WebUI use of `/tasks/{id}/sessions` after REST task creation now returns a startup session.
+   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`. Iteration 1.15 / `09903fa2b` fixes the next layer: loop-driver task launches now auto-select curated backlog for campaign prompts, preserve terminal `loop-state.json`, spawn task-scoped SDK sub-sessions under the root task, dedupe session IDs, and mark AgentHarbor/manager startup sessions terminal when the background executor exits.
+   - Starting tests: rerun `just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session` after concurrent Cargo work clears, then `just test-rust-package unified-e2e test_full_multi_phase_loop_driver`, then continue with the IDE page-object/task-flow targets from `.ah/failed-tests-2026-07-03-post-loop.txt`.
+   - Likely area: remaining unified/IDE task-history convergence after the post-startup sub-session/finalization layer, especially editor/WebUI use of `/tasks/{id}/sessions` and any assumptions about creation-response session IDs versus task-session discovery.
 2. Electron automation built-app resolution for bare Electron:
    - Impact: `ah-core::nodejs_interpreter::{test_electron_automation_rejects_bare_electron_without_built_app,test_electron_automation_passes_built_app_to_bare_electron}` and `ah-cli::browser_instance::e2e_browser_doctor_reports_missing_built_app_for_bare_electron`.
    - Evidence: the failing logs show the resolver using the repository `electron-app` instead of the test checkout app path and not preserving the intended reject/pass semantics.
@@ -257,11 +270,11 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Impact: `acp-client-runs-scenario::deployed_version_real_adapter_activation::e2e_linux_local_installed_version_real_acp_adapters_survive_activation`.
    - Evidence: see `.ah/test-results-failures-2026-07-03-post-loop.txt`.
    - Starting test: focused `acp-client-runs-scenario` filter for the failing test.
-11. Post-startup AgentHarbor task-history convergence:
-   - Impact: continuation of item 1 after `068c5298a`; unified/IDE tests may now progress past empty task-creation `session_ids` into task-history or stream-selection assertions.
-   - Evidence: `just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session` passed, proving the restored startup-session response. The exact `unified-e2e::full_e2e::test_full_multi_phase_loop_driver` after-state was blocked by the concurrent Cargo artifact lock documented in iteration 1.14.
-   - Starting test: `just test-rust-package unified-e2e test_full_multi_phase_loop_driver`, then `just test-rust-package ide-e2e-harness page_object` or the specific IDE failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`.
-   - Expected fix shape: verify SDK-spawned sub-sessions appear under `/api/v1/tasks/{id}/sessions` with parent links, terminal history, and event fan-out; update editor/WebUI consumers only if they still depend on creation-response session IDs instead of task-session discovery.
+12. Post-finalization AgentHarbor unified/IDE convergence:
+   - Impact: continuation of item 1 after `09903fa2b`; unified/IDE tests should now progress past empty creation responses and non-terminal startup streams into any remaining task-history or stream-selection assertions.
+   - Evidence: `09903fa2b` adds lower-layer coverage for task-scoped SDK sub-sessions, parent fan-out, terminal startup session finalization, terminal loop-state persistence, and duplicate session ID prevention. The Rust M19 and unified focused reruns were blocked before nextest by concurrent Cargo artifact locks during iteration 1.15.
+   - Starting test: first rerun `just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session`; if green, rerun `just test-rust-package unified-e2e test_full_multi_phase_loop_driver`, then `just test-rust-package ide-e2e-harness page_object` or the specific IDE failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`.
+   - Expected fix shape: if lower REST stays green but unified/IDE still fails, inspect `/api/v1/tasks/{id}/sessions`, startup-session event history, loop-state `sessionIds`, and editor task-session polling before changing UI consumers.
 
 # Campaign Conventions
 
