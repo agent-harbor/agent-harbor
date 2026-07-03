@@ -125,9 +125,6 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     stable = 0
     return false
   end
-  -- The panel refreshes asynchronously, so only trust a plateau once the
-  -- in-flight sweep has settled (progress.refreshing == false); a mid-sweep
-  -- snapshot reports a partial timelineEventCount.
   local count = state.timelineEventCount or 0
   local diff_count = #(state.daemonDiffModifiedFiles or {{}})
   if expected_count ~= nil then
@@ -149,10 +146,11 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     return stable >= 2
   end
   -- Discovery pass: settle on the panel's own plateau so the Rust loop can
-  -- learn a count to drive toward. As in the driven pass, do not require
-  -- progress.refreshing to become false: under heavy host load the refresh loop
-  -- can stay continuously in-flight even after the selected stream has reached
-  -- a stable count.
+  -- learn a count to drive toward. Do not require progress.refreshing to go
+  -- false here: under loaded hosts the next 200ms refresh can start before the
+  -- previous sweep reports idle, even though the terminal count and diff set
+  -- have already plateaued. The Rust loop immediately re-checks the selected
+  -- daemon session count and re-drives if late fan-out advanced it.
   if count == last_count and diff_count == last_diff_count then
     stable = stable + 1
   else
