@@ -155,6 +155,11 @@ impl RecordingAggregator {
     /// Reconcile AHR sessions that were left non-terminal before this daemon
     /// process started, for example because the previous daemon died before it
     /// could observe recorder disconnects.
+    ///
+    /// This task waits for the disconnected-recorder grace period before
+    /// scanning so a recorder that survived a transient daemon restart can
+    /// reconnect and keep the session running. Sessions with no active
+    /// recorder after the grace period are marked stopped.
     pub fn spawn_startup_stale_recording_reconciliation(&self) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -178,9 +183,9 @@ impl RecordingAggregator {
     }
 
     /// Immediately reconcile non-terminal recordings left by a previous daemon.
-    ///
-    /// Daemon startup calls this before publishing the PID file so REST clients
-    /// never observe old orphaned foreground sessions as still running.
+    /// Production daemon startup normally uses
+    /// [`Self::spawn_startup_stale_recording_reconciliation`] so live recorders
+    /// have a reconnect grace period.
     pub fn reconcile_stale_recordings_on_startup(&self) -> usize {
         self.mark_stale_recordings_stopped()
     }
@@ -1476,6 +1481,73 @@ mod tests {
             statuses,
             vec![SessionStatus::Running, SessionStatus::Stopped],
             "startup reconciliation should append a stopped marker without removing history"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_grace_allows_recorder_reconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = "sess-startup-reconnect";
+        let before_restart = RecordingAggregator::new(tmp.path().to_path_buf());
+        before_restart.write_event(session_id, &SessionEvent::status(SessionStatus::Running, 1));
+        before_restart.registry().flush_session(session_id);
+        drop(before_restart);
+
+        let restarted = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(80),
+        );
+        restarted.spawn_startup_stale_recording_reconciliation();
+
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+
+        let agg_clone = restarted.clone();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            agg_clone.handle_connection(stream).await
+        });
+
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            last_event_seq: 1,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 2))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(140)).await;
+
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Completed, 3))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        client.shutdown().await.ok();
+        drop(client);
+        server.await.unwrap().unwrap();
+
+        let path = events_ahr_path(tmp.path(), session_id);
+        let events = reconstruct_session_events(&path).unwrap();
+        let statuses: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Status(status) => Some(status.status.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                SessionStatus::Running,
+                SessionStatus::Running,
+                SessionStatus::Completed
+            ],
+            "startup reconciliation must not inject stopped when the recorder reconnects inside the grace window"
         );
     }
 
