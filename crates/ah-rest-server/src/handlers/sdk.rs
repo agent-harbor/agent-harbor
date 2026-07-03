@@ -328,6 +328,18 @@ pub async fn spawn_sub_session(
         .await
         .map_err(|err| ServerError::Internal(format!("failed to create sub-session: {err}")))?;
 
+    for parent_session_id in &request.parent_session_ids {
+        state
+            .session_store
+            .register_parent_session(&session_id, parent_session_id)
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to register sub-session parent fan-out: {err}"
+                ))
+            })?;
+    }
+
     Ok((
         StatusCode::CREATED,
         Json(TaskSessionInfo {

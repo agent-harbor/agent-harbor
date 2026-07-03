@@ -196,6 +196,22 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       expect(loadingIndicator).toBeTruthy();
     });
 
+    it('does not cover hydrated activity with the loading overlay while live SSE connects', () => {
+      const timeline = createTimelineWithCards([
+        createTestCard({
+          id: 'card-dogfood-hydrated',
+          type: 'thought',
+          content: { text: 'Dogfood session activity is already available' },
+        }),
+      ]);
+      const props = createViewProps({ timeline, isLoading: true });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      expect(screen.queryByTestId('loading-indicator')).toBeNull();
+      expect(screen.getByText('Dogfood session activity is already available')).toBeTruthy();
+    });
+
     it('renders orchestration cards from durable timeline hydration', () => {
       const timeline = createTimelineWithCards([
         createTestCard({

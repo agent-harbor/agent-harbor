@@ -715,7 +715,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       </Show>
 
       {/* Loading overlay */}
-      <Show when={props.isLoading}>
+      <Show when={props.isLoading && props.timeline.isEmpty}>
         <LoadingIndicator />
       </Show>
 
