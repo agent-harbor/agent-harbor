@@ -32,8 +32,8 @@ use ah_cli::gc::{
     DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, ImageGcBackend, ImageGcDeleteOutcome,
     ImageGcReconcileOutcome, InUseChecker, LocalImageGcBackend, ProductionImageGcBackend,
     ProviderCloudImageOperations, SessionStoreInUseChecker, SnapshotVerifier,
-    SqliteCloudImageIntentStore, default_provider_cloud_image_operations, run_gc,
-    run_gc_with_image_backend,
+    SqliteCloudImageIntentStore, default_provider_cloud_image_operations,
+    reconcile_image_artifacts, run_gc, run_gc_with_image_backend,
 };
 use ah_cli::starting_points::{
     ImageArtifactSizeSummary, format_status_json_with_image_sizes,
@@ -283,6 +283,8 @@ struct MockArtifactInUseChecker {
 struct MockLocalImageAdapter {
     images: Mutex<HashMap<String, LocalImageArtifact>>,
     deleted_refs: Mutex<Vec<String>>,
+    reconcile_report: Mutex<ImageAdapterReconcileReport>,
+    reconciled_active_refs: Mutex<Vec<Vec<String>>>,
 }
 
 impl MockLocalImageAdapter {
@@ -307,6 +309,21 @@ impl MockLocalImageAdapter {
 
     fn deleted_refs(&self) -> Vec<String> {
         self.deleted_refs.lock().expect("deleted refs mutex poisoned").clone()
+    }
+
+    fn has_image(&self, reference: &str) -> bool {
+        self.images.lock().expect("images mutex poisoned").contains_key(reference)
+    }
+
+    fn set_reconcile_report(&self, report: ImageAdapterReconcileReport) {
+        *self.reconcile_report.lock().expect("reconcile report mutex poisoned") = report;
+    }
+
+    fn reconciled_active_refs(&self) -> Vec<Vec<String>> {
+        self.reconciled_active_refs
+            .lock()
+            .expect("reconciled active refs mutex poisoned")
+            .clone()
     }
 }
 
@@ -380,9 +397,19 @@ impl StartingPointImageAdapter for MockLocalImageAdapter {
 
     async fn reconcile(
         &self,
-        _options: ImageAdapterReconcileOptions,
+        options: ImageAdapterReconcileOptions,
     ) -> anyhow::Result<ImageAdapterReconcileReport> {
-        Ok(ImageAdapterReconcileReport::default())
+        self.reconciled_active_refs
+            .lock()
+            .expect("reconciled active refs mutex poisoned")
+            .push(
+                options
+                    .active_refs
+                    .iter()
+                    .map(|reference| reference.reference.clone())
+                    .collect(),
+            );
+        Ok(self.reconcile_report.lock().expect("reconcile report mutex poisoned").clone())
     }
 }
 
@@ -2895,6 +2922,208 @@ async fn test_cloud_image_reconcile_deletes_unfinished_intent_without_unrelated_
 }
 
 #[tokio::test]
+async fn test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_intent() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let intent_store = SqliteCloudImageIntentStore::new(db.pool(), &tenant);
+    let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
+    let repo = "https://github.com/test/m66-cloud-crash-reconcile.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-m66-cloud-active",
+            repo_url: repo,
+            commit: "commit-m66-cloud-active",
+            provider: "aws-ec2",
+            reference: "ami-m66-active-build",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: Some(1_000_000),
+        }))
+        .await
+        .unwrap();
+
+    let mut active_intent = CloudImageIntent::new(
+        CloudImageCreateRequest {
+            logical_artifact_id: "sp-m66-cloud-active-intent".to_string(),
+            provider: "aws-ec2".to_string(),
+            source: CloudImageSource::Vm {
+                vm_id: "i-m66-active-build".to_string(),
+            },
+            target_name: "ah-m66-active-build".to_string(),
+            primary_region: "us-east-1".to_string(),
+            replica_regions: Vec::new(),
+            architecture: "x86_64".to_string(),
+            idempotency_token: "idem-m66-active-build".to_string(),
+            tags: BTreeMap::from([("ah-owner".to_string(), "test".to_string())]),
+            retention_class: StartingPointRetentionClass::Cache,
+        },
+        chrono::Utc::now(),
+    );
+    active_intent.status = CloudImageIntentStatus::RemoteCreateInFlight;
+    intent_store.put_intent(active_intent).await.unwrap();
+    cloud_ops.seed_image(
+        "ah-m66-active-build",
+        mock_cloud_artifact(
+            "aws-ec2",
+            "ami-m66-active-build",
+            "ah-m66-active-build",
+            "us-east-1",
+            Vec::new(),
+        ),
+    );
+
+    let mut orphan_intent = CloudImageIntent::new(
+        CloudImageCreateRequest {
+            logical_artifact_id: "sp-m66-cloud-orphan-intent".to_string(),
+            provider: "aws-ec2".to_string(),
+            source: CloudImageSource::Vm {
+                vm_id: "i-m66-orphan-build".to_string(),
+            },
+            target_name: "ah-m66-orphan-build".to_string(),
+            primary_region: "us-east-1".to_string(),
+            replica_regions: Vec::new(),
+            architecture: "x86_64".to_string(),
+            idempotency_token: "idem-m66-orphan-build".to_string(),
+            tags: BTreeMap::from([("ah-owner".to_string(), "test".to_string())]),
+            retention_class: StartingPointRetentionClass::Cache,
+        },
+        chrono::Utc::now(),
+    );
+    orphan_intent.status = CloudImageIntentStatus::RemoteCreateInFlight;
+    intent_store.put_intent(orphan_intent).await.unwrap();
+    cloud_ops.seed_image(
+        "ah-m66-orphan-build",
+        mock_cloud_artifact(
+            "aws-ec2",
+            "ami-m66-orphan-build",
+            "ah-m66-orphan-build",
+            "us-east-1",
+            Vec::new(),
+        ),
+    );
+    cloud_ops.seed_image(
+        "ah-m66-unrelated-build",
+        mock_cloud_artifact(
+            "aws-ec2",
+            "ami-m66-unrelated-build",
+            "ah-m66-unrelated-build",
+            "us-east-1",
+            Vec::new(),
+        ),
+    );
+
+    let mut pending_intent = CloudImageIntent::new(
+        CloudImageCreateRequest {
+            logical_artifact_id: "sp-m66-cloud-pending-intent".to_string(),
+            provider: "aws-ec2".to_string(),
+            source: CloudImageSource::Vm {
+                vm_id: "i-m66-pending-build".to_string(),
+            },
+            target_name: "ah-m66-pending-build".to_string(),
+            primary_region: "us-east-1".to_string(),
+            replica_regions: Vec::new(),
+            architecture: "x86_64".to_string(),
+            idempotency_token: "idem-m66-pending-build".to_string(),
+            tags: BTreeMap::from([("ah-owner".to_string(), "test".to_string())]),
+            retention_class: StartingPointRetentionClass::Cache,
+        },
+        chrono::Utc::now(),
+    );
+    pending_intent.status = CloudImageIntentStatus::AwaitingRemoteOperation;
+    pending_intent.operation_handle = Some("op-m66-still-running".to_string());
+    intent_store.put_intent(pending_intent).await.unwrap();
+
+    let backend = ProductionImageGcBackend::new(
+        LocalImageGcBackend::new(Vec::new()),
+        CloudImageGcBackend::new(intent_store.clone(), vec![cloud_ops.clone()]),
+    );
+
+    let outcome = reconcile_image_artifacts(&store, &backend, false).await.unwrap();
+    let active_persisted =
+        intent_store.get_intent("sp-m66-cloud-active-intent").await.unwrap().unwrap();
+    let orphan_persisted =
+        intent_store.get_intent("sp-m66-cloud-orphan-intent").await.unwrap().unwrap();
+    let pending_persisted =
+        intent_store.get_intent("sp-m66-cloud-pending-intent").await.unwrap().unwrap();
+    let unfinished_after = intent_store.list_unfinished_intents().await.unwrap();
+    let deleted_refs = cloud_ops.deleted_refs();
+    let log_path = write_m65_log(
+        "test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_intent",
+        format!(
+            "outcome={outcome:#?}\nactive_persisted={active_persisted:#?}\norphan_persisted={orphan_persisted:#?}\npending_persisted={pending_persisted:#?}\nunfinished_after={unfinished_after:#?}\ndeleted_refs={deleted_refs:#?}\n",
+        ),
+    );
+
+    assert_eq!(
+        active_persisted.status,
+        CloudImageIntentStatus::Ready,
+        "active provider image should be adopted instead of deleted; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        active_persisted
+            .artifact
+            .as_ref()
+            .map(|artifact| artifact.provider_native_ref.reference.as_str()),
+        Some("ami-m66-active-build"),
+        "adopted intent should persist the active provider ref; log={}",
+        log_path.display()
+    );
+    assert!(
+        cloud_ops.has_ref("ami-m66-active-build"),
+        "active provider image must remain after reconciliation; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        orphan_persisted.status,
+        CloudImageIntentStatus::Deleted,
+        "orphaned interrupted build should be marked deleted; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        deleted_refs,
+        vec!["ami-m66-orphan-build".to_string()],
+        "only the orphaned provider image should be deleted; log={}",
+        log_path.display()
+    );
+    assert!(
+        cloud_ops.has_ref("ami-m66-unrelated-build"),
+        "unrelated provider images must not be deleted; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        pending_persisted.status,
+        CloudImageIntentStatus::AwaitingRemoteOperation,
+        "operation still in progress should remain unfinished for a later pass; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        unfinished_after
+            .iter()
+            .map(|intent| intent.logical_artifact_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sp-m66-cloud-pending-intent"],
+        "reconciliation should leave only the still-running intent unfinished; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        outcome.adopted_in_flight_builds,
+        1,
+        "one active interrupted cloud build should be adopted; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        outcome.deleted_orphaned_cloud_images,
+        1,
+        "one orphaned interrupted cloud build should be deleted; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
 async fn test_cloud_image_gc_deletes_replica_refs_before_primary() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3044,6 +3273,101 @@ async fn test_local_image_gc_backend_deletes_provider_image_before_db_row() {
         result.deleted_image_artifacts.len(),
         1,
         "GC result should report local provider image deletion; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_local_image_gc_reconcile_preserves_active_refs_and_counts_interrupted_builds() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/m66-local-crash-reconcile.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-m66-local-active",
+            repo_url: repo,
+            commit: "commit-m66-local-active",
+            provider: "mock-local-vm",
+            reference: "local-m66-active-build",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-m66-cloud-other-provider",
+            repo_url: repo,
+            commit: "commit-m66-cloud-other-provider",
+            provider: "aws-ec2",
+            reference: "ami-m66-other-provider",
+            kind: StartingPointArtifactKind::CloudVmImage,
+            actual_size_bytes: Some(2048),
+            logical_size_bytes: Some(4096),
+            cloud_cost_micros: Some(500_000),
+        }))
+        .await
+        .unwrap();
+
+    let record = store.get("sp-m66-local-active").await.unwrap().unwrap();
+    let adapter = Arc::new(MockLocalImageAdapter::default());
+    adapter.seed_from_record(&record);
+    adapter.set_reconcile_report(ImageAdapterReconcileReport {
+        stale_locks_removed: vec![PathBuf::from("local-m66-stale-build.lock")],
+        interrupted_finalizations_removed: vec![PathBuf::from(
+            ".local-m66-stale-build.tmp-finalize",
+        )],
+        stale_create_intents_removed: vec![PathBuf::from("local-m66-stale-create-intent.json")],
+    });
+    let backend = LocalImageGcBackend::new(vec![adapter.clone()]);
+
+    let outcome = reconcile_image_artifacts(&store, &backend, false).await.unwrap();
+    let reconciled_active_refs = adapter.reconciled_active_refs();
+    let deleted_refs = adapter.deleted_refs();
+    let log_path = write_m65_log(
+        "test_local_image_gc_reconcile_preserves_active_refs_and_counts_interrupted_builds",
+        format!(
+            "outcome={outcome:#?}\nreconciled_active_refs={reconciled_active_refs:#?}\ndeleted_refs={deleted_refs:#?}\nactive_present={}\n",
+            adapter.has_image("local-m66-active-build"),
+        ),
+    );
+
+    assert_eq!(
+        reconciled_active_refs,
+        vec![vec!["local-m66-active-build".to_string()]],
+        "local backend should pass only active refs for the matching adapter provider; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        outcome.stale_locks_removed,
+        1,
+        "stale local build locks should be counted; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        outcome.partial_finalizations_removed,
+        1,
+        "interrupted local finalization artifacts should be counted; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        outcome.stale_create_intents_removed,
+        1,
+        "stale local create intents should be counted; log={}",
+        log_path.display()
+    );
+    assert!(
+        adapter.has_image("local-m66-active-build"),
+        "active local image ref must not be deleted during reconcile; log={}",
+        log_path.display()
+    );
+    assert!(
+        deleted_refs.is_empty(),
+        "reconcile should not call provider delete for active refs; log={}",
         log_path.display()
     );
 }

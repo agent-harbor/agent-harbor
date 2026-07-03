@@ -4204,7 +4204,15 @@
          remains unproven.
      - [X] E2E test: tracked branch updater refreshes after a new commit
      - [X] E2E test: repeated launch uses cached artifact and demonstrates shorter no-work path
-     - [ ] E2E test: crash during image build leaves no unreconciled local/cloud image
+     - [-] E2E test: crash during image build leaves no unreconciled local/cloud image
+       - Partial: deterministic GC-route coverage now exercises interrupted
+         local and cloud image build reconciliation through the higher-level
+         image GC backends, with active refs sourced from the starting-point
+         store. The tests prove local stale build artifacts are counted while
+         active refs are preserved, and cloud unfinished intents are adopted,
+         deleted, or left pending according to active refs/provider state. Live
+         process crash/fault-injection during real Docker/QEMU/cloud builds
+         remains outstanding.
      - [-] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
        - Partial: REST branch-maintenance status exposes the completed build
          result and artifact; the Task Details ViewModel preserves
@@ -4232,6 +4240,20 @@
        test_type: package-scoped deterministic e2e
        mocks: mock cloud APIs
        command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_cloud_mock
+       status: passed
+
+     - test_name: test_local_image_gc_reconcile_preserves_active_refs_and_counts_interrupted_builds
+       description: Higher-level image GC reconciliation passes active local image refs to the local adapter, counts stale lock/finalize/create-intent cleanup, and preserves active provider refs
+       test_type: package-scoped deterministic GC-route regression
+       mocks: mock local image adapter + in-memory SQLite starting-point store
+       command: timeout 900s just test-rust-single test_local_image_gc_reconcile_preserves_active_refs_and_counts_interrupted_builds
+       status: passed
+
+     - test_name: test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_intent
+       description: Production image GC reconciliation adopts an interrupted cloud build referenced by active starting-point state, deletes an orphaned interrupted build, preserves unrelated provider images, and leaves still-running operations unfinished
+       test_type: package-scoped deterministic GC-route regression
+       mocks: mock cloud image operations + SQLite cloud image intent store
+       command: timeout 900s just test-rust-single test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_intent
        status: passed
 
      - test_name: run_vm_starting_point_same_commit_stale_layer4_key_rebuilds
@@ -4283,6 +4305,7 @@
 *** Key Source Files
      - tests/integration/starting_points_devcontainer.rs
      - tests/integration/starting_points_vm.rs
+     - crates/ah-cli/tests/gc_starting_points.rs
      - tests/mock-cloud/
      - webui/
 
@@ -4308,6 +4331,10 @@
        both image-backed snapshot metadata and starting-point fallback reasons
        for parent and child sessions, but the complete live WebUI/TUI inspection
        flow during a running session remains outstanding.
+     - Crash/fault coverage now includes deterministic image-GC route
+       regressions for interrupted local and cloud image builds. These use
+       fake provider surfaces plus SQLite stores, so they verify reconciliation
+       behavior without requiring live Docker/QEMU/cloud resources.
 
 *** Outstanding Tasks
      - Add live task-launch validation from image-backed devcontainer and VM
@@ -4318,8 +4345,11 @@
      - Add live cloud-provider or provider-emulator coverage for launching from
        Layer-4 cloud images and reconciling all provider-native cleanup paths;
        current coverage is limited to mock cloud APIs and GC/reconcile behavior.
-     - Add crash/fault-injection E2E coverage proving interrupted local image
-       builds and cloud image builds leave no unreconciled images/intents.
+     - Add live crash/fault-injection E2E coverage proving interrupted local
+       Docker/QEMU image builds and live cloud image builds leave no
+       unreconciled images/intents. Current coverage proves the deterministic
+       GC reconciliation route with fakes/SQLite, not OS-process crashes during
+       live provider mutation.
      - Extend live WebUI/TUI validation to inspect artifact status, build
        progress, selected artifact, and GC status while sessions are running.
 
