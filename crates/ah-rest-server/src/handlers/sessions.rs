@@ -645,8 +645,35 @@ pub(crate) async fn require_tenant_session(
         // (which loads the events) still showed it Running. Load the
         // events and reuse the same constructor so both endpoints agree.
         let events = load_session_events(state, session_id).await;
-        return Ok(legacy_internal_session_from_events(
-            tenant_ctx, session_id, &events,
+
+        // Adaptive-Execution-Loops in-place regression: when the session is
+        // reconstructed from events (e.g. a *different* `ah` process auto-
+        // starts its own server to run `ah session files/diff` and does not
+        // have the live in-memory session), the `session_metadata` event
+        // emitted by some launchers does not carry `workspace_path`, so the
+        // reconstruction fell back to the `/tmp/workspace` placeholder and
+        // `ah session files/diff` returned HTTP 404
+        // ("workspace '/tmp/workspace' is not a git worktree"). The DB
+        // SessionRecord persists the real `workspace_path` from task/session
+        // creation (the loop driver sends `workspace_path: <repo>` for the
+        // in-place case), so consult it as the authoritative fallback before
+        // the placeholder.
+        let db_workspace_path = {
+            use ah_local_db::models::SessionStore as DbSessionStore;
+            DbSessionStore::new(state.db.pool(), tenant_ctx)
+                .get(session_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|record| record.workspace_path)
+                .filter(|path| !path.trim().is_empty())
+        };
+
+        return Ok(legacy_internal_session_from_events_with_workspace(
+            tenant_ctx,
+            session_id,
+            &events,
+            db_workspace_path,
         ));
     }
 
@@ -725,7 +752,25 @@ fn legacy_internal_session_from_events(
     session_id: &str,
     events: &[SessionEvent],
 ) -> InternalSession {
-    let summary = legacy_session_summary_from_events(events);
+    legacy_internal_session_from_events_with_workspace(tenant_ctx, session_id, events, None)
+}
+
+/// Like [`legacy_internal_session_from_events`], but accepts an authoritative
+/// `workspace_path` fallback (typically the persisted DB `SessionRecord`'s
+/// path) used when the reconstructed events do not carry a `workspace_path` in
+/// their `session_metadata`. Without this, in-place sessions inspected from a
+/// fresh server (no live in-memory session) fell back to `/tmp/workspace` and
+/// `ah session files/diff` failed with a 404.
+fn legacy_internal_session_from_events_with_workspace(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    events: &[SessionEvent],
+    workspace_path_fallback: Option<String>,
+) -> InternalSession {
+    let mut summary = legacy_session_summary_from_events(events);
+    if summary.workspace_path.is_none() {
+        summary.workspace_path = workspace_path_fallback;
+    }
     let mut internal = legacy_internal_session_from_summary(tenant_ctx, session_id, summary);
     internal.events = events.to_vec();
     internal
@@ -5475,6 +5520,62 @@ mod session_logs_tests {
         )
         .session;
         assert_eq!(session.workspace.mount_path, "/tmp/workspace");
+    }
+
+    /// Adaptive-Execution-Loops in-place regression: when the reconstructed
+    /// `session_metadata` events do not carry a `workspace_path` (as emitted
+    /// by the in-place ACP launcher), the DB `SessionRecord.workspace_path`
+    /// fallback must be used so `ah session files/diff` resolves the real repo
+    /// worktree instead of falling back to the `/tmp/workspace` placeholder
+    /// (which yields a 404: "not a git worktree").
+    #[test]
+    fn legacy_session_reconstruction_uses_db_workspace_path_fallback() {
+        let tenant = TenantContext::default();
+        let repo = "/home/me/agent-harbor";
+        let session = legacy_internal_session_from_events_with_workspace(
+            &tenant,
+            "in-place-session",
+            &[SessionEvent::status(
+                SessionStatus::Running,
+                1_700_000_001_000,
+            )],
+            Some(repo.to_string()),
+        )
+        .session;
+        assert_eq!(
+            session.workspace.mount_path, repo,
+            "in-place reconstruction must use the persisted DB workspace_path, \
+             not the /tmp/workspace placeholder"
+        );
+        assert_eq!(session.workspace.snapshot_provider, "in_place");
+    }
+
+    /// An explicit `workspace_path` in the `session_metadata` event always wins
+    /// over the DB fallback (the event reflects the launcher's actual --cwd).
+    #[test]
+    fn legacy_session_reconstruction_prefers_event_workspace_path_over_db_fallback() {
+        let tenant = TenantContext::default();
+        let event_path = "/home/me/.cache/ah/git-worktrees/ah_1_2_0_main";
+        let payload = serde_json::json!({ "workspace_path": event_path });
+        let session = legacy_internal_session_from_events_with_workspace(
+            &tenant,
+            "worktree-session",
+            &[
+                SessionEvent::Orchestration(
+                    ah_rest_api_contract::types::SessionOrchestrationEvent {
+                        kind: b"session_metadata".to_vec(),
+                        target_session_id: Some(b"worktree-session".to_vec()),
+                        description: None,
+                        payload: Some(serde_json::to_vec(&payload).unwrap()),
+                        timestamp: 1_700_000_000,
+                    },
+                ),
+                SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+            ],
+            Some("/some/other/db/path".to_string()),
+        )
+        .session;
+        assert_eq!(session.workspace.mount_path, event_path);
     }
 }
 
