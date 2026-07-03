@@ -627,8 +627,8 @@ impl ReviewInvocation {
 
         if self.common.dry_run {
             let per_reviewer_accounts = resolve_per_reviewer_accounts(
+                subject.kind,
                 &self.common,
-                self.mode,
                 &reviewers,
                 chrono::Utc::now(),
             )
@@ -653,13 +653,15 @@ impl ReviewInvocation {
                         execution.working_copy.as_str()
                     );
                 }
+                let account_override =
+                    per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
                 let args = build_launcher_args_with_account(
                     &self.common,
                     &run.prompt_file,
                     dry_run_repo_root,
                     dry_run_working_copy,
                     &[],
-                    per_reviewer_accounts[reviewer_index].as_deref(),
+                    account_override,
                 )?;
                 println!("{}: {}", run.reviewer, format_command_for_display(&args));
                 println!("  prompt: {}", run.prompt_file.display());
@@ -1067,9 +1069,13 @@ impl ReviewInvocation {
         // selection module). For every other strategy this returns a
         // vector of `None` so each per-reviewer launcher resolves its
         // own account via the existing M9 single-account path.
-        let per_reviewer_accounts =
-            resolve_per_reviewer_accounts(&self.common, self.mode, reviewers, chrono::Utc::now())
-                .await?;
+        let per_reviewer_accounts = resolve_per_reviewer_accounts(
+            subject.kind,
+            &self.common,
+            reviewers,
+            chrono::Utc::now(),
+        )
+        .await?;
         for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
             let workspace =
                 prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
@@ -2378,9 +2384,10 @@ fn build_launcher_args(
 /// 1. `--account NAME` (explicit single account) → every reviewer pinned
 ///    to NAME, regardless of how many active accounts the registry has.
 ///    Back-compat with the pre-`Auto` behaviour.
-/// 2. Effective strategy = `Auto` (from `--accounts-strategy` or
-///    `accounts.toml`) AND the registry has 2+ active accounts for
-///    `common.agent` → call `select_assignments` with
+/// 2. Effective strategy = `Auto` (from `--accounts-strategy`,
+///    configured credentials strategy, or the `review codebase` default)
+///    AND the registry has 2+ active accounts for `common.agent` → call
+///    `select_assignments` with
 ///    `slots_needed = reviewers.len()`. The policy fans the reviewers
 ///    out across accounts in score order (which, with no telemetry
 ///    adapter wired, reduces to round-robin + concurrency cap).
@@ -2389,11 +2396,11 @@ fn build_launcher_args(
 ///
 /// Registry load failures are logged but do not fail the campaign;
 /// the function returns all `None`s and per-launcher resolution takes
-/// over. This keeps the multi-slot fan-out opt-in via configuration
-/// without making the registry a hard dependency of every review run.
+/// over. This keeps the registry from becoming a hard dependency of
+/// every review run.
 async fn resolve_per_reviewer_accounts(
-    common: &ReviewCommonArgs,
     mode: ReviewSubjectKind,
+    common: &ReviewCommonArgs,
     reviewers: &[String],
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Vec<Option<String>>> {
@@ -2413,17 +2420,8 @@ async fn resolve_per_reviewer_accounts(
             return Ok(vec![None; reviewers.len()]);
         }
     };
-    if let Some(strategy_override) = common.accounts_strategy {
-        credentials_config.selection_strategy = strategy_override;
-    } else if matches!(mode, ReviewSubjectKind::Codebase)
-        && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
-    {
-        // Codebase review fans out over many independent reviewer slots by
-        // default. Preserve explicit config choices such as RoundRobin or
-        // HighestLimit, but turn the omitted/default strategy into Auto so
-        // large campaigns do not pile every reviewer onto one account.
-        credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
-    }
+    credentials_config.selection_strategy =
+        effective_review_account_strategy(mode, common, credentials_config.selection_strategy);
 
     // Rule 3a: only Auto triggers the multi-slot fan-out path. Other
     // strategies (Default / RoundRobin / HighestLimit) are designed
@@ -2472,6 +2470,24 @@ async fn resolve_per_reviewer_accounts(
         "Resolved per-reviewer accounts via SelectionStrategy::Auto fan-out"
     );
     Ok(result)
+}
+
+fn effective_review_account_strategy(
+    mode: ReviewSubjectKind,
+    common: &ReviewCommonArgs,
+    configured_strategy: ah_credentials::SelectionStrategy,
+) -> ah_credentials::SelectionStrategy {
+    if let Some(strategy_override) = common.accounts_strategy {
+        return strategy_override;
+    }
+
+    if matches!(mode, ReviewSubjectKind::Codebase)
+        && configured_strategy == ah_credentials::SelectionStrategy::Default
+    {
+        return ah_credentials::SelectionStrategy::Auto;
+    }
+
+    configured_strategy
 }
 
 /// Pure helper: given the agent and the *already-loaded* active accounts,
@@ -11704,6 +11720,59 @@ mod tests {
 
     fn fan_out_now() -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z").unwrap().into()
+    }
+
+    #[test]
+    fn codebase_default_account_strategy_is_auto_without_override() {
+        let args = common_args();
+        assert_eq!(
+            effective_review_account_strategy(
+                ReviewSubjectKind::Codebase,
+                &args,
+                ah_credentials::SelectionStrategy::Default,
+            ),
+            ah_credentials::SelectionStrategy::Auto
+        );
+    }
+
+    #[test]
+    fn changes_default_account_strategy_stays_default_without_override() {
+        let args = common_args();
+        assert_eq!(
+            effective_review_account_strategy(
+                ReviewSubjectKind::Changes,
+                &args,
+                ah_credentials::SelectionStrategy::Default,
+            ),
+            ah_credentials::SelectionStrategy::Default
+        );
+    }
+
+    #[test]
+    fn explicit_account_strategy_override_wins_for_codebase() {
+        let mut args = common_args();
+        args.accounts_strategy = Some(ah_credentials::SelectionStrategy::Default);
+        assert_eq!(
+            effective_review_account_strategy(
+                ReviewSubjectKind::Codebase,
+                &args,
+                ah_credentials::SelectionStrategy::Auto,
+            ),
+            ah_credentials::SelectionStrategy::Default
+        );
+    }
+
+    #[test]
+    fn configured_non_default_strategy_wins_for_codebase() {
+        let args = common_args();
+        assert_eq!(
+            effective_review_account_strategy(
+                ReviewSubjectKind::Codebase,
+                &args,
+                ah_credentials::SelectionStrategy::RoundRobin,
+            ),
+            ah_credentials::SelectionStrategy::RoundRobin
+        );
     }
 
     #[test]
