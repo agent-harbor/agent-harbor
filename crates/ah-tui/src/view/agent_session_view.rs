@@ -1099,6 +1099,100 @@ fn format_activity_row(
                 },
             }
         }
+        AgentActivityRow::AgentQuestion(q) => format_agent_question_card(q, theme),
+    }
+}
+
+/// Build the inline **AGENT QUESTION** card (Agent-Question-Automation M7).
+///
+/// The prompt is shown first, then a per-kind affordance:
+/// - `single_choice` / `multi_choice`: a numbered, selectable option list with
+///   a `>` cursor on the highlighted row and `[x]`/`( )` markers for multi;
+/// - `free_form`: a free-text input line with the typed buffer and a caret;
+/// - `confirmation`: a `[y] Yes  [n] No` prompt.
+///
+/// Once answered in place, the card renders the resolved answer instead of the
+/// input affordance. The blocked accent (warning-colored border) is applied by
+/// [`render_card`] for unanswered questions.
+fn format_agent_question_card(
+    q: &crate::view_model::task_execution::AgentQuestionRow,
+    theme: &Theme,
+) -> Card {
+    use ah_rest_api_contract::types::SessionAgentQuestionKind as Kind;
+
+    let mut lines: Vec<ContentLine> = Vec::new();
+    for prompt_line in q.prompt.split('\n') {
+        lines.push(ContentLine::styled(
+            prompt_line.to_string(),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.push(ContentLine::plain(String::new()));
+
+    if let Some(answer) = &q.answer {
+        // Answered in place: show the resolved answer (rendered like a
+        // "YOU RESPONDED" resolution) instead of the input affordance.
+        lines.push(ContentLine::with_spans(vec![
+            (
+                "✓ You answered: ".to_string(),
+                Some(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            ),
+            (answer.clone(), Some(Style::default().fg(theme.text))),
+        ]));
+    } else {
+        match q.kind {
+            Kind::SingleChoice | Kind::MultiChoice => {
+                let multi = matches!(q.kind, Kind::MultiChoice);
+                for (i, opt) in q.options.iter().enumerate() {
+                    let is_cursor = i == q.cursor;
+                    let is_selected = q.selected.contains(&i);
+                    let marker = if multi {
+                        if is_selected { "[x]" } else { "[ ]" }
+                    } else if is_selected {
+                        "(o)"
+                    } else {
+                        "( )"
+                    };
+                    let cursor_glyph = if is_cursor { ">" } else { " " };
+                    let style = if is_cursor {
+                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    let mut label = format!("{cursor_glyph} {marker} {}. {}", i + 1, opt.label);
+                    if let Some(desc) = &opt.description {
+                        label.push_str(&format!(" — {desc}"));
+                    }
+                    lines.push(ContentLine::styled(label, style));
+                }
+            }
+            Kind::FreeForm => {
+                lines.push(ContentLine::with_spans(vec![
+                    ("> ".to_string(), Some(Style::default().fg(theme.accent))),
+                    (
+                        format!("{}\u{2588}", q.text),
+                        Some(Style::default().fg(theme.text)),
+                    ),
+                ]));
+            }
+            Kind::Confirmation => {
+                lines.push(ContentLine::styled(
+                    "[y] Yes    [n] No".to_string(),
+                    Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+    }
+
+    Card {
+        title_box: Some(TitleBox {
+            label: "AGENT QUESTION".into(),
+        }),
+        control_box: ControlBox {
+            segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+            focused_segment: None,
+        },
+        content_area: ContentArea { lines },
     }
 }
 
@@ -1138,6 +1232,7 @@ fn render_card(
     index: Option<usize>,
     is_search_match: bool,
     is_current_search_match: bool,
+    blocked: bool,
 ) {
     // Update the card's control focus
     let mut card = data;
@@ -1149,14 +1244,18 @@ fn render_card(
     // Determine border color with search highlighting priority:
     // 1. Current search match gets brightest highlight
     // 2. Other search matches get regular highlight
-    // 3. Hero card gets accent color
-    // 4. Selected card gets focused border
-    // 5. Dimmed cards get dim border
-    // 6. Normal cards get regular border
+    // 3. Blocked (unanswered AGENT QUESTION) gets the warning accent — the
+    //    agent is STOPPED waiting for this answer (Agent-Question-Automation M7)
+    // 4. Hero card gets accent color
+    // 5. Selected card gets focused border
+    // 6. Dimmed cards get dim border
+    // 7. Normal cards get regular border
     render_theme.border = if is_current_search_match {
         theme.search_current_match_bg // Use the highlight color for border
     } else if is_search_match {
         theme.search_match_bg // Use the search match color for border
+    } else if blocked {
+        theme.warning
     } else if hero {
         theme.accent
     } else if selected {
@@ -1539,11 +1638,16 @@ pub fn render_agent_session(
     // pushing older cards up. We render from bottom to top.
     //
     // First pass: calculate heights and determine which cards fit
-    let mut card_data: Vec<(usize, Card, u16, bool)> = Vec::new();
+    let mut card_data: Vec<(usize, Card, u16, bool, bool)> = Vec::new();
     let mut total_height: u16 = 0;
     for idx in visible_indices.iter().rev() {
         let row = &vm.activity()[*idx];
         let dimmed = vm.is_event_dimmed(*idx);
+        // An unanswered blocking AGENT QUESTION gets the blocked accent.
+        let blocked = matches!(
+            row,
+            AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
+        );
         let data = format_activity_row(row, theme, dimmed, render_now);
         let height = card_height(&data);
         // Check if this card fits (including 1px gap)
@@ -1556,7 +1660,7 @@ pub fn render_agent_session(
             break;
         }
         total_height += needed;
-        card_data.push((*idx, data, height, dimmed));
+        card_data.push((*idx, data, height, dimmed, blocked));
     }
 
     // Reverse to get chronological order (oldest first) for rendering top-to-bottom
@@ -1567,7 +1671,7 @@ pub fn render_agent_session(
     let start_y = tl_center.y + tl_center.height.saturating_sub(total_height);
     let mut y = start_y;
     let mut card_positions: Vec<(usize, Rect)> = Vec::new();
-    for (idx, data, height, dimmed) in card_data {
+    for (idx, data, height, dimmed, blocked) in card_data {
         let card_area = Rect {
             x: tl_center.x,
             y,
@@ -1596,6 +1700,7 @@ pub fn render_agent_session(
             Some(idx),
             vm.is_search_match(idx),
             vm.is_current_search_match(idx),
+            blocked,
         );
         card_positions.push((idx, card_area));
         y = y.saturating_add(height + 1);
@@ -1603,6 +1708,10 @@ pub fn render_agent_session(
 
     // Hero card pinned above instructions
     if let Some(hero) = hero_row {
+        let hero_blocked = matches!(
+            hero,
+            AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
+        );
         let data = format_activity_row(hero, theme, false, render_now);
         let [hero_left, hero_center_raw, hero_right] = split_with_spines(layout[2]);
         render_spine(frame, hero_left, theme);
@@ -1635,6 +1744,7 @@ pub fn render_agent_session(
             Some(hero_idx),
             vm.is_search_match(hero_idx),
             vm.is_current_search_match(hero_idx),
+            hero_blocked,
         );
         card_positions.push((hero_idx, hero_center));
     }
@@ -2007,6 +2117,7 @@ mod tests {
                     Some(0),
                     false, // is_search_match
                     false, // is_current_search_match
+                    false, // blocked
                 );
             })
             .unwrap();

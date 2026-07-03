@@ -569,17 +569,22 @@ where
                     ts: datetime_ts,
                 }
             }
-            ah_rest_api_contract::SessionEvent::AgentQuestion(event) => SessionEvent::Log {
-                level: LogLevel::Info,
-                message: format!(
-                    "agent blocking question ({:?}): {} [request {}]",
-                    event.kind,
-                    String::from_utf8_lossy(&event.prompt),
-                    String::from_utf8_lossy(&event.request)
-                ),
-                tool_execution_id: None,
-                ts: datetime_ts,
-            },
+            ah_rest_api_contract::SessionEvent::AgentQuestion(event) => {
+                // Bridge the contract's blocking-question timeline event 1:1 into
+                // the ah-core event so the TUI can render an inline, answerable
+                // "AGENT QUESTION" card with the blocked accent (Agent-Question-
+                // Automation M7). The options are JSON-decoded from the SSZ byte
+                // string; a malformed payload degrades to no options rather than
+                // dropping the event.
+                let options = serde_json::from_slice(&event.options_json).unwrap_or_default();
+                SessionEvent::AgentQuestion {
+                    request: String::from_utf8_lossy(&event.request).into_owned(),
+                    kind: event.kind,
+                    prompt: String::from_utf8_lossy(&event.prompt).into_owned(),
+                    options,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }

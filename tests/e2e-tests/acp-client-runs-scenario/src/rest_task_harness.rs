@@ -1069,6 +1069,9 @@ impl RestTaskHarness {
             // Plan and turn complete events
             SessionEvent::Plan { .. } => None,
             SessionEvent::TurnComplete { .. } => None,
+            // Blocking-question timeline event (Agent-Question-Automation M7):
+            // not surfaced as a TestEvent here.
+            SessionEvent::AgentQuestion { .. } => None,
         }
     }
 }

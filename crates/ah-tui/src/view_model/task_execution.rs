@@ -381,6 +381,54 @@ pub enum AgentActivityRow {
         /// Timestamp when the plan was created/updated
         timestamp: Option<std::time::SystemTime>,
     },
+    /// A synchronous, blocking **AGENT QUESTION** (Agent-Question-Automation
+    /// M7). The agent parked its own turn until this is answered, so the row is
+    /// rendered as an inline, answerable card drawn with the **blocked** accent
+    /// (distinct from normal activity). Answering it in place delivers the
+    /// shaped answer through the reused follow-up/answer channel
+    /// (→ `Session::deliver`), and the row transitions to `answer = Some(..)`
+    /// (rendered as answered) while the agent unblocks.
+    ///
+    /// See `specs/Public/Agent-Activity-TUI-PRD.md` §"Inline Blocking-Question
+    /// Card".
+    AgentQuestion(AgentQuestionRow),
+}
+
+/// The state of an inline blocking-question card (an
+/// [`AgentActivityRow::AgentQuestion`]). Self-contained and headless-testable:
+/// tracks the originating request, the question shape, and the in-place answer
+/// state (choice cursor / multi-select set / free-text buffer). `answer` is
+/// `Some` once submitted, at which point the card renders as answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentQuestionRow {
+    /// The originating request id that opened the wait (correlates with the
+    /// `SessionAwaitingInput` for the same park). Used to key the delivered
+    /// answer back to the blocked request.
+    pub request: String,
+    /// The kind of question the agent is blocked on.
+    pub kind: ah_rest_api_contract::types::SessionAgentQuestionKind,
+    /// The question text shown to the user.
+    pub prompt: String,
+    /// The selectable options (choice kinds); empty for free-form / confirmation.
+    pub options: Vec<ah_rest_api_contract::types::SessionAgentQuestionOption>,
+    /// Cursor into `options` for choice kinds (highlighted row).
+    pub cursor: usize,
+    /// Selected option indices for `multi_choice`. For `single_choice` the
+    /// selection is implied by `cursor` at submit time.
+    pub selected: Vec<usize>,
+    /// Free-text answer buffer for `free_form`.
+    pub text: String,
+    /// The submitted answer, once answered in place. When `Some`, the card is
+    /// no longer answerable and renders the resolved answer.
+    pub answer: Option<String>,
+}
+
+impl AgentQuestionRow {
+    /// Whether this question is still awaiting an answer (blocking the agent).
+    /// Drives the blocked accent and the inbox-on-stop bucket.
+    pub fn is_unanswered(&self) -> bool {
+        self.answer.is_none()
+    }
 }
 
 /// A single entry in an agent's plan/todo list.
@@ -756,9 +804,73 @@ pub struct PreparedWorkspaceRecord {
     pub cleanup_token: Option<String>,
 }
 
+/// Input-Required inbox bucket for a session card (Agent-Question-Automation
+/// M7, mirroring the WebUI `active-tasks-accordion-vm` buckets). A session
+/// parked on an unanswered blocking question sorts into **Blocked** — ahead of
+/// async feedback — exactly like a session whose agent "ended its turn awaiting
+/// user action". See `specs/Public/Agent-Activity-TUI-PRD.md` §"Inbox-on-stop".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxBucket {
+    /// Agent is stopped waiting for the user (blocked on an unanswered question
+    /// or otherwise awaiting input). Surfaces in the Input-Required inbox.
+    Blocked,
+    /// Actively working (running/provisioning/etc.).
+    Running,
+    /// Waiting to start.
+    Queued,
+    /// Reached a terminal state.
+    Completed,
+}
+
 impl TaskExecutionViewModel {
     pub fn is_arena_task(&self) -> bool {
         self.arena.is_some()
+    }
+
+    /// Whether this session is parked on an **unanswered blocking question**
+    /// (Agent-Question-Automation M7). Reuses the `AgentQuestion` activity-row
+    /// signal so a question-parked session is recognized as needing the user —
+    /// the inbox-on-stop signal.
+    pub fn has_unanswered_question(&self) -> bool {
+        if let TaskCardType::Active {
+            activity_entries, ..
+        } = &self.card_type
+        {
+            activity_entries
+                .iter()
+                .any(|row| matches!(row, AgentActivityRow::AgentQuestion(q) if q.is_unanswered()))
+        } else {
+            false
+        }
+    }
+
+    /// Classify this session into an Input-Required inbox bucket. A session
+    /// stopped/dormant on an unanswered blocking question buckets into
+    /// [`InboxBucket::Blocked`] (inbox-on-stop), ahead of its raw task state, so
+    /// it appears in the Input-Required inbox blocked bucket and is answerable
+    /// from there via the same `Session::deliver` answer path.
+    pub fn inbox_bucket(&self) -> InboxBucket {
+        if self.has_unanswered_question() {
+            return InboxBucket::Blocked;
+        }
+        match self.task.state {
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged => {
+                InboxBucket::Completed
+            }
+            TaskState::Queued | TaskState::Draft | TaskState::Provisioning => InboxBucket::Queued,
+            // A session that stopped/paused (agent ended its turn) without an
+            // open question is still awaiting the user's next action.
+            TaskState::Stopped | TaskState::Paused | TaskState::Stopping | TaskState::Pausing => {
+                InboxBucket::Blocked
+            }
+            TaskState::Running | TaskState::Resuming => InboxBucket::Running,
+        }
+    }
+
+    /// Whether this session should appear in the Input-Required inbox blocked
+    /// bucket (the inbox-on-stop surface).
+    pub fn is_in_input_required_inbox(&self) -> bool {
+        self.inbox_bucket() == InboxBucket::Blocked
     }
 
     /// Toggle between metrics summary (default) and activity logs view.
@@ -2307,6 +2419,41 @@ pub fn process_activity_event_with_clock(
         SessionEvent::LlmRequest { .. } => {
             // TODO: render as LlmRequestCard in future milestone
         }
+        SessionEvent::AgentQuestion {
+            request,
+            kind,
+            prompt,
+            options,
+            ..
+        } => {
+            // Inline, answerable blocking-question card (Agent-Question-
+            // Automation M7). Rendered with the blocked accent; answered in
+            // place via the reused answer channel. Idempotent per request id:
+            // a re-emit of the same park (e.g. on resume-from-dormant) updates
+            // the existing row rather than stacking duplicates.
+            if let Some(AgentActivityRow::AgentQuestion(existing)) =
+                activity_entries.iter_mut().find(|entry| {
+                    matches!(entry, AgentActivityRow::AgentQuestion(row) if row.request == *request)
+                })
+            {
+                existing.kind = *kind;
+                existing.prompt = prompt.clone();
+                existing.options = options.clone();
+                modified = true;
+            } else {
+                activity_entries.push(AgentActivityRow::AgentQuestion(AgentQuestionRow {
+                    request: request.clone(),
+                    kind: *kind,
+                    prompt: prompt.clone(),
+                    options: options.clone(),
+                    cursor: 0,
+                    selected: Vec::new(),
+                    text: String::new(),
+                    answer: None,
+                }));
+                modified = true;
+            }
+        }
     };
 
     // Keep only the most recent N events
@@ -2768,6 +2915,132 @@ mod tests {
             pipeline_status: None,
             ts: Utc::now(),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Input-Required inbox bucketing (Agent-Question-Automation M7)
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal non-arena active session card in `state` whose activity
+    /// log contains `rows`.
+    fn make_session_card(state: TaskState, rows: Vec<AgentActivityRow>) -> TaskExecutionViewModel {
+        let agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "opus".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Opus".to_string()),
+            acp_stdio_launch_command: None,
+        };
+        let task = TaskExecution {
+            id: "sess-inbox".to_string(),
+            repository: "test-repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![agent.clone()],
+            state,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+            working_dir: None,
+        };
+        let metadata = TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: task.agents.clone(),
+            state,
+            timestamp: "00:00".to_string(),
+            delivery_indicators: String::new(),
+        };
+        TaskExecutionViewModel {
+            id: task.id.clone(),
+            task,
+            title: "Inbox Test".to_string(),
+            metadata,
+            info: Default::default(),
+            height: 10,
+            card_type: TaskCardType::Active {
+                activity_entries: rows,
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            },
+            recent_output: VecDeque::new(),
+            arena_originated: false,
+            battle_complete: false,
+            arena: None,
+            launch_command: None,
+            focus_element: TaskExecutionFocusState::None,
+            needs_redraw: false,
+            show_logs: false,
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
+            collapsed_winner_session_id: None,
+            last_tool_use_event: None,
+            token_usage: Default::default(),
+            prepared_workspace: Default::default(),
+        }
+    }
+
+    fn unanswered_question_row(request: &str) -> AgentActivityRow {
+        AgentActivityRow::AgentQuestion(AgentQuestionRow {
+            request: request.to_string(),
+            kind: ah_rest_api_contract::types::SessionAgentQuestionKind::Confirmation,
+            prompt: "Proceed?".to_string(),
+            options: Vec::new(),
+            cursor: 0,
+            selected: Vec::new(),
+            text: String::new(),
+            answer: None,
+        })
+    }
+
+    /// The load-bearing M7 inbox-on-stop verification (view-model half): a
+    /// session stopped/dormant on an unanswered blocking question buckets into
+    /// the Input-Required inbox **blocked** bucket, and is recognized as needing
+    /// the user (so it is answerable from there via the same answer path).
+    #[test]
+    fn e2e_tui_stopped_question_routes_to_input_required_inbox() {
+        // A session that has STOPPED while a blocking question is still
+        // unanswered routes to the blocked bucket (inbox-on-stop).
+        let stopped = make_session_card(TaskState::Stopped, vec![unanswered_question_row("req-1")]);
+        assert!(stopped.has_unanswered_question());
+        assert_eq!(stopped.inbox_bucket(), InboxBucket::Blocked);
+        assert!(stopped.is_in_input_required_inbox());
+
+        // Even a still-"running" session parked on an unanswered question is
+        // blocked (the agent stopped its turn waiting for the answer), ahead of
+        // its raw task state.
+        let running_but_parked =
+            make_session_card(TaskState::Running, vec![unanswered_question_row("req-2")]);
+        assert_eq!(running_but_parked.inbox_bucket(), InboxBucket::Blocked);
+
+        // Once the question is answered, the card leaves the blocked bucket and
+        // follows its task state again.
+        let answered_row = AgentActivityRow::AgentQuestion(AgentQuestionRow {
+            answer: Some("yes".to_string()),
+            ..match unanswered_question_row("req-3") {
+                AgentActivityRow::AgentQuestion(q) => q,
+                _ => unreachable!(),
+            }
+        });
+        let answered = make_session_card(TaskState::Running, vec![answered_row]);
+        assert!(!answered.has_unanswered_question());
+        assert_eq!(answered.inbox_bucket(), InboxBucket::Running);
+
+        // A plain running session with no question is not in the inbox.
+        let plain = make_session_card(
+            TaskState::Running,
+            vec![AgentActivityRow::AgentThought {
+                thought: "working".to_string(),
+            }],
+        );
+        assert_eq!(plain.inbox_bucket(), InboxBucket::Running);
+        assert!(!plain.is_in_input_required_inbox());
     }
 
     // -----------------------------------------------------------------------

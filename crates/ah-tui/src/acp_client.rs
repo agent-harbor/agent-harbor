@@ -493,6 +493,9 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
                 model, token_summary, is_session_tied
             ))
         }
+        CoreSessionEvent::AgentQuestion { kind, prompt, .. } => {
+            Some(format!("[agent_question:{:?}] {}", kind, prompt))
+        }
     }
 }
 
@@ -1034,6 +1037,24 @@ fn task_event_to_activity_row(
             };
             Some(AgentActivityRow::AgentThought { thought: formatted })
         }
+        CoreSessionEvent::AgentQuestion {
+            request,
+            kind,
+            prompt,
+            options,
+            ..
+        } => Some(AgentActivityRow::AgentQuestion(
+            crate::view_model::task_execution::AgentQuestionRow {
+                request: request.clone(),
+                kind: *kind,
+                prompt: prompt.clone(),
+                options: options.clone(),
+                cursor: 0,
+                selected: Vec::new(),
+                text: String::new(),
+                answer: None,
+            },
+        )),
         // Plan, turn complete, and LLM request events don't map to activity rows currently
         CoreSessionEvent::Plan { .. }
         | CoreSessionEvent::TurnComplete { .. }
@@ -1251,6 +1272,19 @@ fn task_event_to_session_event(
                 is_session_tied: *is_session_tied,
                 timestamp: ts.timestamp_millis() as u64,
             },
+        )),
+        CoreSessionEvent::AgentQuestion {
+            request,
+            kind,
+            prompt,
+            options,
+            ts,
+        } => Some(SessionEvent::agent_question(
+            request.clone(),
+            *kind,
+            prompt.clone(),
+            options,
+            ts.timestamp_millis() as u64,
         )),
     }
 }

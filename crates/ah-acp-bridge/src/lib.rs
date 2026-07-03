@@ -663,6 +663,23 @@ pub fn task_event_to_notification(
                 }),
             )
         }
+        CoreSessionEvent::AgentQuestion {
+            request,
+            kind,
+            prompt,
+            options,
+            ts,
+        } => (
+            agent_chunk(&format!("[agent_question] {prompt}")),
+            json!({
+                "type": "agent_question",
+                "request": request,
+                "kind": kind,
+                "prompt": prompt,
+                "options": options,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {

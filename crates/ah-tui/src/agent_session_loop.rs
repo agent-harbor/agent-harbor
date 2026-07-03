@@ -342,6 +342,27 @@ fn run_agent_activity_loop_sync(
                                 }
                                 AgentSessionMsg::ActivateControl { .. } => needs_redraw = true,
                                 AgentSessionMsg::ForkAt(_) => needs_redraw = true,
+                                AgentSessionMsg::AnswerQuestion { request, answer } => {
+                                    // Deliver the human's inline answer to a
+                                    // blocking AGENT QUESTION through the SAME
+                                    // answer/input channel the follow-up prompt
+                                    // uses (→ Session::deliver → the M4
+                                    // answer_question sink). No parallel path.
+                                    // Agent-Question-Automation M7.
+                                    tracing::info!(
+                                        %request,
+                                        %answer,
+                                        "agent_session_loop: delivering inline question answer"
+                                    );
+                                    if let Some(tx) = prompt_tx.as_ref() {
+                                        if let Err(e) = tx.send(answer) {
+                                            tracing::error!(?e, "agent_session_loop: failed to deliver question answer");
+                                        }
+                                    } else {
+                                        tracing::warn!("agent_session_loop: prompt_tx is None; cannot deliver question answer");
+                                    }
+                                    needs_redraw = true;
+                                }
                                 AgentSessionMsg::SudoDecision { id, outcome } => {
                                     // Post the human decision back to the blocked
                                     // broker, unblocking the escalated invocation.

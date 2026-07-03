@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M6 are landed. M6 added the WebUI half of the human-fallback surface: a first-class =agent_question= SessionEvent on the TS contract (=js-libs/rest-client=, re-exported through =webui/shared=), a new =agent-question= ActivityCardType mapped in =convertSessionEventToCard= and rendered by the new =AgentQuestionCard= (blocked amber/red treatment + per-kind radio/checkbox/free-text/approve-reject controls), an =ApiClient.answerQuestion(sessionId, requestId, answer)= client method that shapes the per-kind answer and REUSES the existing session-scoped feedback =respond= endpoint (→ =deliver_feedback_response_to_session= → =Session::deliver= → the M4 =answer_question= sink) so no new REST endpoint / OpenAPI change was needed, and inbox-on-stop via =eventIndicatesBlocked= recognizing =agent_question= (question-parked sessions bucket into =blocked=, ahead of async feedback; the existing InputRequired indicator/modal already carry the blocked treatment). Load-bearing Vitest store tests run green (=agent-question-m6-*.test.ts=); the two named Playwright specs are env-gated on =AH_E2E_WEBUI_LIVE=1= like the Platform-Analytics PM2/PM3 specs. M7 is next: the TUI counterpart (inline question card + inbox-on-stop); then M8 (Manager-stream golden-snapshot real-agent E2E across both auto-answer modes).
-  :last_updated: 2026-07-03
-  :current_milestone: M7
-  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5 added the single --auto-answer knob: an AutoAnswerCategory set resolved through the standard precedence chain (TOML [manager] auto-answer, AH_AUTO_ANSWER env, --auto-answer CLI flag, manager.autoAnswer REST field) and compiled into the Manager's ConsentBoundary fed into DecisionFramework::decide, with an engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution — and ah task/implement/plan/research now default to the agent-harbor engine (→ all). M6 landed the WebUI human-fallback surface: the =agent_question= SessionEvent is surfaced as an inline, visually-distinct "AGENT QUESTION" activity card (blocked treatment + per-kind controls) whose submit shapes the per-kind answer and delivers it through the EXISTING session-scoped feedback =respond= endpoint → =Session::deliver= (no parallel path, no new endpoint), and a question-parked session that stops/goes dormant routes into the Input-Required inbox blocked bucket, answerable from there via the same path. M7–M8 (planned) add the TUI counterpart and a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
+  :next_steps: M0–M7 are landed. M7 added the TUI half of the human-fallback surface: the contract =SessionEvent::AgentQuestion= is bridged 1:1 into a new =ah_core::SessionEvent::AgentQuestion= (in =rest_task_manager.rs=), mapped to a new =AgentActivityRow::AgentQuestion(AgentQuestionRow)= activity-row variant, and rendered by =format_agent_question_card= as an inline card with the **blocked** accent (=render_card= paints the warning-colored border for unanswered questions) showing the prompt + per-kind affordance (numbered choice list / free-text line / y-n). It is answered in place via a dedicated question-answering minor mode (=begin_answering= + =handle_question_key=, routed with priority in =handle_key_with_minor_modes= like the sudo-approval precedent, but inline in the timeline); on submit the shaped answer is delivered through the SAME follow-up/answer channel the WebUI respond endpoint backs (=AgentSessionMsg::AnswerQuestion= → the loop's =prompt_tx= → =Session::deliver= → the M4 =answer_question= sink), and the row transitions to answered. Inbox-on-stop: =TaskExecutionViewModel::inbox_bucket()= (new =InboxBucket= enum, mirroring the WebUI =active-tasks-accordion-vm= buckets) buckets a question-parked session into =Blocked=, ahead of its raw task state, reusing the =AgentQuestion= activity-row signal. The two named view-model tests run in-process (=e2e_tui_inline_question_card_answers_and_unblocks= in =agent_session_model.rs=, =e2e_tui_stopped_question_routes_to_input_required_inbox= in =task_execution.rs=), plus a golden-snapshot render assertion (=crates/ah-tui/tests/snapshot_agent_question_card.rs=, TestBackend). M8 is next: the Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
+  :last_updated: 2026-07-04
+  :current_milestone: M8
+  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5 added the single --auto-answer knob: an AutoAnswerCategory set resolved through the standard precedence chain (TOML [manager] auto-answer, AH_AUTO_ANSWER env, --auto-answer CLI flag, manager.autoAnswer REST field) and compiled into the Manager's ConsentBoundary fed into DecisionFramework::decide, with an engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution — and ah task/implement/plan/research now default to the agent-harbor engine (→ all). M6 landed the WebUI human-fallback surface: the =agent_question= SessionEvent is surfaced as an inline, visually-distinct "AGENT QUESTION" activity card (blocked treatment + per-kind controls) whose submit shapes the per-kind answer and delivers it through the EXISTING session-scoped feedback =respond= endpoint → =Session::deliver= (no parallel path, no new endpoint), and a question-parked session that stops/goes dormant routes into the Input-Required inbox blocked bucket, answerable from there via the same path. M7 landed the TUI counterpart: a new =ah_core::SessionEvent::AgentQuestion= bridged from the contract, an =AgentActivityRow::AgentQuestion= inline activity card drawn with the blocked accent + per-kind affordance, answerable in place via a dedicated question-answering minor mode whose submit delivers the shaped answer through the SAME follow-up/answer channel (→ =Session::deliver= → the M4 =answer_question= sink), and inbox-on-stop via =TaskExecutionViewModel::inbox_bucket()= bucketing a question-parked session as =Blocked=. M8 (planned) adds a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
   :END:
 
 * Introduction
@@ -324,7 +324,7 @@
 
 ** M7: TUI Inline Question Card + Inbox-on-Stop
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
@@ -333,18 +333,40 @@
    inbox-on-stop. See [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]]
    §"Inline Blocking-Question Card".
 
+   Landed: the contract =SessionEvent::AgentQuestion= is bridged 1:1 into a new
+   =ah_core::SessionEvent::AgentQuestion= (in =rest_task_manager.rs=), mapped to a new
+   =AgentActivityRow::AgentQuestion(AgentQuestionRow)= activity-row variant (event→row in
+   =process_activity_event_with_clock=), and rendered by =format_agent_question_card= as an
+   inline card with the **blocked** accent (=render_card= paints the warning-colored border for
+   unanswered questions, distinct from normal/hero/selected/dimmed borders) — prompt +
+   per-kind affordance (numbered/selectable choice list for single/multi-choice, a free-text
+   line for free_form, a =[y] Yes  [n] No= for confirmation). It is answered in place via a
+   dedicated question-answering minor mode on =AgentSessionViewModel= (=begin_answering= +
+   =handle_question_key=, routed with priority in =handle_key_with_minor_modes= like the
+   sudo-approval precedent, but inline in the timeline, not a modal); on submit the shaped
+   answer is delivered through the SAME follow-up/answer channel the WebUI respond endpoint
+   backs (=AgentSessionMsg::AnswerQuestion= → the loop's =prompt_tx= → =Session::deliver= →
+   the M4 =answer_question= sink), and the row transitions to answered (=answer = Some(..)=).
+   Inbox-on-stop: =TaskExecutionViewModel::inbox_bucket()= (new =InboxBucket= enum, mirroring
+   the WebUI =active-tasks-accordion-vm= buckets) buckets a session parked on an unanswered
+   blocking question into =Blocked= — ahead of its raw task state — reusing the =AgentQuestion=
+   activity-row signal so a stopped/dormant question-parked session surfaces in the
+   Input-Required inbox and is answerable from there via the same answer path.
+
 *** Deliverables
-    - [ ] Inline "AGENT QUESTION" card in the activity timeline keyed off =SessionEvent::AgentQuestion=, drawn with the blocked accent and per-kind input (choice list / free-text / y-n), answered in place with a dedicated input minor mode; on submit the answer is delivered via =Session::deliver= and the agent unblocks
-    - [ ] Inbox-on-stop: a session stopped/dormant on an unanswered blocking question routes to the Input-Required inbox blocked bucket, reusing the shared =SessionAwaitingInput= → blocked-bucket / =WebUiInbox= path; answering delivers via =Session::deliver= (resuming if dormant)
+    - [X] Inline "AGENT QUESTION" card in the activity timeline keyed off =SessionEvent::AgentQuestion=, drawn with the blocked accent and per-kind input (choice list / free-text / y-n), answered in place with a dedicated input minor mode; on submit the answer is delivered via =Session::deliver= and the agent unblocks
+    - [X] Inbox-on-stop: a session stopped/dormant on an unanswered blocking question routes to the Input-Required inbox blocked bucket, reusing the shared =SessionAwaitingInput= → blocked-bucket / =WebUiInbox= path; answering delivers via =Session::deliver= (resuming if dormant)
 
 *** Verification
     - test_name: e2e_tui_inline_question_card_answers_and_unblocks
       description: A blocking agentQuestion renders as an inline TUI activity card; answering it in place delivers via Session::deliver and the agent continues
-      status: pending
+      status: passing
+      file: crates/ah-tui/src/view_model/agent_session_model.rs
 
     - test_name: e2e_tui_stopped_question_routes_to_input_required_inbox
       description: A session stopped/dormant on an unanswered blocking question appears in the TUI Input-Required inbox blocked bucket and is answerable from there, unblocking (and resuming) the session
-      status: pending
+      status: passing
+      file: crates/ah-tui/src/view_model/task_execution.rs
 
 ** M8: Manager-Stream Golden-Snapshot Real-Agent E2E (both auto-answer modes)
    :PROPERTIES:

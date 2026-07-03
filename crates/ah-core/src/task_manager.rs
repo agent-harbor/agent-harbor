@@ -1575,6 +1575,28 @@ pub enum SessionEvent {
         is_session_tied: bool,
         ts: DateTime<Utc>,
     },
+    /// The native/third-party agent is **blocked on a synchronous question**
+    /// and the session has parked awaiting an answer (Agent-Question-Automation
+    /// M4/M7). Bridged 1:1 from the contract
+    /// [`ah_rest_api_contract::SessionEvent::AgentQuestion`] so the TUI can
+    /// surface it as an inline, answerable "AGENT QUESTION" activity card drawn
+    /// with the blocked accent. Released **only** by delivering an answer
+    /// through `Session::deliver` (the same answer path the follow-up prompt
+    /// channel backs). See `specs/Public/Agent-Question-Automation.md`
+    /// §"Human Fallback: Inline Card + Inbox-on-Stop".
+    AgentQuestion {
+        /// The originating request id that opened the wait (correlates with the
+        /// `SessionAwaitingInput` emitted for the same park).
+        request: String,
+        /// The kind of question the agent is blocked on.
+        kind: ah_rest_api_contract::types::SessionAgentQuestionKind,
+        /// The question text shown to the user.
+        prompt: String,
+        /// The selectable options (for choice kinds); empty for
+        /// `free_form` / `confirmation`.
+        options: Vec<ah_rest_api_contract::types::SessionAgentQuestionOption>,
+        ts: DateTime<Utc>,
+    },
 }
 
 /// Result of [`TaskManager::prepare_session`].

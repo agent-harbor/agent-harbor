@@ -7671,6 +7671,19 @@ fn task_event_to_session_event(
                 timestamp: ts.timestamp_millis() as u64,
             },
         )),
+        CoreSessionEvent::AgentQuestion {
+            request,
+            kind,
+            prompt,
+            options,
+            ts,
+        } => Some(ApiSessionEvent::agent_question(
+            request.clone(),
+            *kind,
+            prompt.clone(),
+            options,
+            ts.timestamp_millis() as u64,
+        )),
     }
 }
 
