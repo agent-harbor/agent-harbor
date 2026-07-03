@@ -548,7 +548,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. The exact isolated page-object reruns show item 15's pending status evidence is stale in the current checkout. The first isolated page-object command paid a cold `target/agent-1-39` build cost before reaching nextest.
 
 1.40 partial - Vim9 selected-stream convergence:
-   - Commit SHA(s): `9e893dcf8`.
+   - Commit SHA(s): `ff3b13bea`.
    - Closed: the item-14 `ide-e2e-vim::vim9_fallback::scenario_vim9_single_task` layer. Item 1 remains open for the remaining Neovim, IDE harness, and unified task-history filters.
    - Root cause: `ide-plugins/nvim/autoload/agent_harbor.vim` still used the old Vim9 fallback stream selector, so automatic selection could prefer a running startup/non-agent stream instead of the same role-prioritized implementation stream selected by the Lua panel. The Vim9 scenario also still required sibling reviewer/supervisor snippets to render in the selected stream, while the current editor contract asserts those snippets in merged daemon history.
    - Changed files: `ide-plugins/nvim/autoload/agent_harbor.vim`, `tests/ide-e2e/vim/tests/vim9_fallback.rs`.
