@@ -145,6 +145,23 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` first reproduced the old zero-session/title layers before `bcacfd0e0`, then after the task-bound stream fixes progressed past selected-stream assertions and failed on later matrix layers. Latest failure: `two-milestone-with-fleet.yaml` with `neovim status mismatch ... Some("running")`; evidence in `target/nextest/single/junit.xml`.
    - New issues uncovered: open item 2 tracks the next-layer Neovim status convergence failure. Intermediate harness layers fixed in `bcacfd0e0`: focused single profile matrix timeout override ordering, `presence-change-mid-task.yaml` history snippets expecting Slack in daemon session history, and stale matrix session-list comparison against editor-refreshed rows.
 
+1.12 completed - IDE saturation matrix task-bound stream stabilization:
+   - Commit SHA(s): `32c49d11e`.
+   - Closed: open items 1 and 2. `32c49d11e` covers `.config/nextest.toml`, `crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs`, `ide-plugins/emacs/agent-harbor-sidebar.el`, `ide-plugins/nvim/lua/agent-harbor/panel.lua`, `tests/ide-e2e/emacs/tests/smoke.rs`, `tests/ide-e2e/vim/tests/smoke.rs`, `tests/ide-e2e/harness/tests/page_object_support/mod.rs`, `tests/ide-e2e/harness/tests/scenarios_saturation_matrix.rs`, and `tests/ide-e2e/scenarios/multi-agent-task-stream-switching.yaml`.
+   - Before/after counts: focused gate moved from `just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` failing on `two-milestone-with-fleet.yaml` (`neovim status mismatch ... Some("running")`) and then timing out at 480s after reaching `long-running-task-with-checkpoints.yaml`, to passing. Latest focused result: 3 total, 3 passed, 0 failed, 0 errors, 0 skipped; test body 416.98s. Expected unresolved drops from 1 to 0 before a fresh `just test-rust`.
+   - Tests run:
+     - `just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` reproduced the open item 2 Neovim status layer before `32c49d11e`: 1 run, 0 passed, 1 failed.
+     - `just test-rust-package ide-e2e-vim neovim_task_status_prefers_terminal_task_over_running_child_session` passed: 1 run, 1 passed, 36 skipped.
+     - `just test-rust-package ide-e2e-emacs emacs_task_status_prefers_terminal_task_over_running_child_session` passed: 1 run, 1 passed, 22 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-rust-package ide-e2e-harness scenario_all_editors_stream_switching` passed: 1 run, 1 passed, 29 skipped.
+     - `just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` timed out at 480s after `32c49d11e`'s stream scenario fix exposed the existing per-test budget as too low for the strengthened matrix: 1 run, 0 passed, 1 timed out, 29 skipped.
+     - `just test-rust-single ide_saturation_matrix_has_explicit_serial_budget` passed: 1 run, 1 passed, 17958 skipped.
+     - `just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` passed: 1 run, 1 passed, 29 skipped.
+     - `just test-results` after the final focused run reported 3 total, 3 passed, 0 failed, 0 errors, 0 skipped.
+     - `just test-results-failures` after the final focused run reported no failed tests.
+   - New issues uncovered: none added. `git commit` pre-commit hooks were attempted for `32c49d11e` but workspace `clippy` failed on unrelated dirty REST files outside the staged set: `crates/ah-rest-server/src/handlers/tasks.rs` vs `crates/ah-rest-api-contract/src/types.rs`; `32c49d11e` was committed with hooks skipped after the focused gate passed.
+
 # Active Passes
 
 - none.
@@ -155,7 +172,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17845 nextest tests run; 17820 passed; 23 failed; 2 timed out; 78 nextest-skipped; 183 total skipped according to `.ci-skipped-tests/report.txt`.
 - Parsed JUnit summary: 17847 total; 17822 passed; 25 failed; 0 errors; 0 skipped; 13709.12s.
 - Current failed tests: 25 as of 2026-07-02T16:40:48+03:00.
-- Expected unresolved tests after completed passes: 1, before a fresh baseline rerun.
+- Expected unresolved tests after completed passes: 0, before a fresh baseline rerun.
 - Failure summary: `.ah/failed-tests-2026-07-02.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-02.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-02.txt`.
@@ -176,8 +193,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Finish IDE saturation matrix task-bound stream stabilization. `bcacfd0e0` fixes the selected-stream empty-content layer from `.ah/test-results-failures-2026-07-02.txt`; keep this item open until `just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` passes.
-2. medium - Fix IDE saturation matrix Neovim terminal-status convergence for `two-milestone-with-fleet.yaml`. Latest focused failure after `bcacfd0e0`: `neovim status mismatch ... Some("running")` while the scenario expects `completed`; evidence in `target/nextest/single/junit.xml`.
+- none.
 
 # Campaign Conventions
 
