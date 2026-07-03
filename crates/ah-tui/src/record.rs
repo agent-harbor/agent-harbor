@@ -773,6 +773,12 @@ fn llm_api_call_data_from_capture(
             .into_bytes(),
         received_at_ns: ah_recorder::now_ns(),
         // The local TUI recorder reconstructs the call from raw HTTP bodies and
+        // has no proxy-side timing context, so the wait-timing fields are 0.
+        request_started_at_ns: 0,
+        latency_ms: 0,
+        credential_wait_ms: 0,
+        rate_limit_wait_ms: 0,
+        // The local TUI recorder reconstructs the call from raw HTTP bodies and
         // has no view of the proxy's active credential account, so it is left
         // unattributed here.
         serving_credential_account: Vec::new(),
@@ -1251,6 +1257,10 @@ mod request_capture_record_tests {
             raw_usage_json: serde_json::to_vec(&raw_usage_json).expect("usage json"),
             response_summary: b"ok".to_vec(),
             received_at_ns: 2_000_000_000,
+            request_started_at_ns: 0,
+            latency_ms: 0,
+            credential_wait_ms: 0,
+            rate_limit_wait_ms: 0,
             serving_credential_account: b"primary".to_vec(),
         }
     }
