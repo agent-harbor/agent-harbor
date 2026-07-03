@@ -309,27 +309,46 @@ pub async fn parse_until_timeline_matches_daemon(
     task_id: &str,
 ) -> Result<(PageObjectParse, TaskHistory)> {
     let deadline = Instant::now() + Duration::from_millis(PANEL_CONVERGENCE_TIMEOUT_MS);
+    let mut last_missing_selected_session = None;
     loop {
         // Snapshot the daemon first, then the panel. The panel reads its
         // timeline live, so parsing after the daemon snapshot means the panel
-        // can only be at or ahead of `daemon.total_events` — never behind it
-        // for a reason other than not-yet-rendered events.
+        // can observe a newer selected stream than this daemon snapshot
+        // contains. Treat that as another convergence state and retry with a
+        // fresh task-session snapshot instead of failing the first miss.
         let daemon = all_task_history(harness, task_id).await?;
         // Force a fresh editor query each iteration; `read_state` memoises.
         host.invalidate_cache();
         let parsed = parse_all_page_objects(host).await?;
-        let expected_events = selected_timeline_event_count(&parsed, &daemon)?;
+        let selected_session = parsed.panel.selected_session_id.clone();
+        let expected_events = match selected_timeline_event_count(&parsed, &daemon) {
+            Ok(expected_events) => expected_events,
+            Err(err) => {
+                last_missing_selected_session = Some(format!("{err:#}"));
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for selected panel session to appear in daemon history: \
+                         selected_session={selected_session:?}, daemon_sessions={:?}, last_error={}",
+                        daemon.session_ids,
+                        last_missing_selected_session.as_deref().unwrap_or("unknown")
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
         if parsed.activity_timeline.event_count == expected_events {
             return Ok((parsed, daemon));
         }
         if Instant::now() >= deadline {
             bail!(
                 "timed out waiting for panel timeline to catch up to daemon history: \
-                 parsed={}, selected_daemon={}, task_daemon={}, selected_session={:?}",
+                 parsed={}, selected_daemon={}, task_daemon={}, selected_session={:?}, last_missing_selected_session={:?}",
                 parsed.activity_timeline.event_count,
                 expected_events,
                 daemon.total_events,
-                parsed.panel.selected_session_id
+                selected_session,
+                last_missing_selected_session
             );
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
