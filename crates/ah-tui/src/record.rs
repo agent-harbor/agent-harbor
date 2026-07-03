@@ -621,7 +621,6 @@ fn write_session_event_record(
 }
 
 async fn drain_post_exit_llm_request_events<F>(
-    transparent_request_capture_active: bool,
     listener_task: Option<tokio::task::JoinHandle<()>>,
     llm_request_event_rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
     agent_event_idx: &mut u32,
@@ -631,22 +630,20 @@ async fn drain_post_exit_llm_request_events<F>(
 where
     F: FnMut(&SessionEvent, u32) -> Result<()>,
 {
-    if transparent_request_capture_active {
-        if let Some(mut task) = listener_task {
-            tokio::select! {
-                result = &mut task => {
-                    if let Err(error) = result {
-                        warn!(%error, "Transparent request-capture listener task failed during post-exit drain");
-                    }
+    if let Some(mut task) = listener_task {
+        tokio::select! {
+            result = &mut task => {
+                if let Err(error) = result {
+                    warn!(%error, "Notification listener task failed during post-exit drain");
                 }
-                _ = tokio::time::sleep(listener_timeout) => {
-                    warn!(
-                        timeout_ms = listener_timeout.as_millis(),
-                        "Timed out waiting for transparent request-capture listener to finish; aborting listener"
-                    );
-                    task.abort();
-                    let _ = task.await;
-                }
+            }
+            _ = tokio::time::sleep(listener_timeout) => {
+                warn!(
+                    timeout_ms = listener_timeout.as_millis(),
+                    "Timed out waiting for notification listener to finish; aborting listener"
+                );
+                task.abort();
+                let _ = task.await;
             }
         }
     }
@@ -665,6 +662,7 @@ where
 
 #[derive(serde::Deserialize)]
 struct RequestCaptureRecord {
+    method: Option<String>,
     origin_host: String,
     path: String,
 }
@@ -688,9 +686,9 @@ fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<Sessi
             .with_context(|| format!("read request body for capture {seq}"))?;
         let response_body = fs::read(plaintext_dir.join(format!("{seq}.response.body")))
             .with_context(|| format!("read response body for capture {seq}"))?;
-        events.push(session_event_from_llm_api_call(
-            llm_api_call_data_from_capture(&capture, &request_body, &response_body),
-        ));
+        if let Some(event) = session_event_from_capture(&capture, &request_body, &response_body) {
+            events.push(event);
+        }
     }
 
     Ok(events)
@@ -719,19 +717,32 @@ fn available_llm_request_events_from_capture_artifacts(
         let Ok(response_body) = fs::read(plaintext_dir.join(format!("{seq}.response.body"))) else {
             continue;
         };
-        events.push(session_event_from_llm_api_call(
-            llm_api_call_data_from_capture(&capture, &request_body, &response_body),
-        ));
+        if let Some(event) = session_event_from_capture(&capture, &request_body, &response_body) {
+            events.push(event);
+        }
     }
 
     Ok(events)
+}
+
+fn session_event_from_capture(
+    capture: &RequestCaptureRecord,
+    request_body: &[u8],
+    response_body: &[u8],
+) -> Option<SessionEvent> {
+    if capture.method.as_deref().is_some_and(|method| method != "POST") {
+        return None;
+    }
+
+    let data = llm_api_call_data_from_capture(capture, request_body, response_body)?;
+    Some(session_event_from_llm_api_call(data))
 }
 
 fn llm_api_call_data_from_capture(
     capture: &RequestCaptureRecord,
     request_body: &[u8],
     response_body: &[u8],
-) -> ah_core::expected_events_client::LlmApiCallData {
+) -> Option<ah_core::expected_events_client::LlmApiCallData> {
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
     let response_json_values = response_json_values(response_body);
     let usage = response_json_values.iter().find_map(response_usage_object).cloned();
@@ -743,9 +754,12 @@ fn llm_api_call_data_from_capture(
         .or_else(|| model_from_request_path(&capture.path))
         .unwrap_or_default();
     let message_count = request_json.as_ref().and_then(message_count_from_request).unwrap_or(0);
+    if model.is_empty() && message_count == 0 {
+        return None;
+    }
     let has_tool_calls = response_json_values.iter().any(response_has_tool_calls);
 
-    ah_core::expected_events_client::LlmApiCallData {
+    Some(ah_core::expected_events_client::LlmApiCallData {
         session_id: capture.origin_host.as_bytes().to_vec(),
         model: model.into_bytes(),
         message_count,
@@ -1482,7 +1496,7 @@ mod request_capture_record_tests {
     }
 
     #[tokio::test]
-    async fn post_exit_drain_persists_transparent_llm_events_from_listener() {
+    async fn post_exit_drain_persists_llm_events_from_notification_listener() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let event = session_event_from_llm_api_call(llm_call(serde_json::json!({
             "promptTokenCount": 11,
@@ -1500,7 +1514,6 @@ mod request_capture_record_tests {
         let mut agent_event_idx = 7;
 
         let drained = drain_post_exit_llm_request_events(
-            true,
             Some(listener),
             &mut rx,
             &mut agent_event_idx,
@@ -1557,6 +1570,44 @@ mod request_capture_record_tests {
         assert_eq!(usage.input_tokens, Some(100));
         assert_eq!(usage.output_tokens, Some(50));
         assert_eq!(usage.total_tokens, Some(150));
+    }
+
+    #[test]
+    fn request_capture_artifact_recovery_skips_passthrough_health_probe() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out_dir = temp.path();
+        let plaintext_dir = out_dir.join("plaintext");
+        std::fs::create_dir(&plaintext_dir).expect("plaintext dir");
+        std::fs::write(
+            out_dir.join("captures.ndjson"),
+            r#"{"method":"HEAD","origin_host":"127.0.0.1","path":"/","request_body_bytes":0,"response_body_bytes":0,"status":200}
+{"method":"POST","origin_host":"api.anthropic.com","path":"/v1/messages?beta=true","request_body_bytes":65,"response_body_bytes":99,"status":200}"#,
+        )
+        .expect("captures");
+        std::fs::write(plaintext_dir.join("0001.request.body"), "").expect("health request");
+        std::fs::write(plaintext_dir.join("0001.response.body"), "").expect("health response");
+        std::fs::write(
+            plaintext_dir.join("0002.request.body"),
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"write"}]}"#,
+        )
+        .expect("request body");
+        std::fs::write(
+            plaintext_dir.join("0002.response.body"),
+            r#"{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":5}}"#,
+        )
+        .expect("response body");
+
+        let events = llm_request_events_from_capture_artifacts(out_dir).expect("recover events");
+
+        assert_eq!(events.len(), 1);
+        let SessionEvent::LlmRequest(event) = &events[0] else {
+            panic!("expected LlmRequest");
+        };
+        assert_eq!(event.model, b"claude-sonnet-4-6");
+        assert_eq!(event.message_count, 1);
+        let usage = event.usage.as_ref().expect("token usage");
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(5));
     }
 
     #[test]
@@ -6583,7 +6634,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // snapshots. Drain the queued work before finalizing so accepted semantic
     // events are not lost from the durable AHR stream.
     let drained_llm_request_events = drain_post_exit_llm_request_events(
-        transparent_request_capture_active,
         notification_listener_task,
         &mut llm_request_event_rx,
         &mut agent_event_idx,

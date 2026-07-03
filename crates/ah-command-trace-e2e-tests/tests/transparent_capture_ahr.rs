@@ -123,6 +123,47 @@ const TRANSPARENT_AHR_CASES: &[AhrCaptureCase] = &[
     },
 ];
 
+#[test]
+fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
+    use ssz::{Decode, Encode};
+
+    let proxy_event = llm_api_proxy::notification_socket::ExpectedEventRequest::LlmApiCall(
+        llm_api_proxy::notification_socket::LlmApiCallData {
+            session_id: b"api.openai.com".to_vec(),
+            model: b"gpt-5.5".to_vec(),
+            message_count: 1,
+            has_tool_calls: false,
+            input_tokens: 13,
+            output_tokens: 5,
+            raw_usage_json: br#"{"input_tokens":13,"output_tokens":5,"total_tokens":18}"#.to_vec(),
+            response_summary: b"hi".to_vec(),
+            received_at_ns: 1_706_400_000_000_000_000,
+            request_started_at_ns: 1_706_399_999_000_000_000,
+            latency_ms: 1_000,
+            credential_wait_ms: 100,
+            rate_limit_wait_ms: 200,
+        },
+    );
+
+    let wire = proxy_event.as_ssz_bytes();
+    let decoded = ah_core::expected_events_client::ExpectedEventRequest::from_ssz_bytes(&wire)
+        .expect("ah-core client must decode proxy LlmApiCall notifications");
+
+    let ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(decoded) = decoded else {
+        panic!("expected LlmApiCall");
+    };
+    assert_eq!(decoded.model.as_slice(), b"gpt-5.5");
+    assert_eq!(decoded.message_count, 1);
+    assert_eq!(decoded.input_tokens, 13);
+    assert_eq!(decoded.output_tokens, 5);
+    assert_eq!(decoded.request_started_at_ns, 1_706_399_999_000_000_000);
+    assert_eq!(decoded.latency_ms, 1_000);
+    assert_eq!(decoded.credential_wait_ms, 100);
+    assert_eq!(decoded.rate_limit_wait_ms, 200);
+    assert_eq!(decoded.proxy_wait_ms(), 300);
+    assert_eq!(decoded.model_wait_ms(), 700);
+}
+
 // Genuinely platform-incompatible: this test depends on the command-trace
 // shim transparently redirecting the child's outbound TCP `connect(2)` to the
 // local MITM proxy (`--inject-curl-ca` plus connect redirection). That

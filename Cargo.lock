@@ -1346,6 +1346,7 @@ dependencies = [
  "ci-skip-tracker",
  "core-foundation 0.10.1",
  "detours-rs",
+ "ethereum_ssz",
  "futures",
  "libc",
  "llm-api-proxy",

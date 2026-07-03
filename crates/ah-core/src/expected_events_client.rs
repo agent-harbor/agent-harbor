@@ -77,9 +77,9 @@ pub enum ExpectedEventRequest {
     SessionEnd(Vec<u8>),
     /// Full LLM API call notification (for comprehensive request tracking).
     ///
-    /// Placeholder variant to keep SSZ union indices aligned with the proxy-side
-    /// `ExpectedEventRequest` enum. The LlmApiCall data is currently unused on
-    /// the client side but must occupy position 2 in the union.
+    /// Must remain SSZ-compatible with the proxy-side `ExpectedEventRequest`
+    /// enum; the recorder consumes this variant into durable AHR `LlmRequest`
+    /// session events.
     LlmApiCall(LlmApiCallData),
     /// Sub-agent boundary notification (start or end of sub-agent context).
     ///

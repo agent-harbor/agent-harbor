@@ -2607,6 +2607,41 @@ impl TestHarness {
         })
     }
 
+    fn visible_gutter_indicator_rows(screen: &str) -> Vec<usize> {
+        let terminal_rows = screen.lines().count().saturating_sub(1);
+        screen
+            .lines()
+            .take(terminal_rows)
+            .enumerate()
+            .filter_map(|(row, line)| {
+                let prefix = line.chars().take(4).collect::<String>();
+                (prefix.contains('▶') || prefix.contains('\u{25B6}')).then_some(row)
+            })
+            .collect()
+    }
+
+    fn parse_scroll_position(screen: &str) -> Option<(usize, usize)> {
+        let legacy = regex::Regex::new(r"Scroll:\s*(\d+)/(\d+)").unwrap();
+        if let Some(caps) = legacy.captures(screen) {
+            return Some((
+                caps.get(1)?.as_str().parse().ok()?,
+                caps.get(2)?.as_str().parse().ok()?,
+            ));
+        }
+
+        // Session-Analytics M3 compacted the status bar from
+        // `Scroll: current/total` to a right-docked `current/total ↕`
+        // indicator. Accept both forms so this test can stay focused on
+        // gutter-to-recording correspondence.
+        let compact = regex::Regex::new(r"(?m)(\d+)/(\d+)\s*\u{2195}").unwrap();
+        compact.captures(screen).and_then(|caps| {
+            Some((
+                caps.get(1)?.as_str().parse().ok()?,
+                caps.get(2)?.as_str().parse().ok()?,
+            ))
+        })
+    }
+
     /// Capture a normalized golden screenshot.
     fn capture_golden(&self, name: &str) {
         let screen = self.recorder.screen_text();
@@ -2952,6 +2987,20 @@ fn validate_transparent_recording_if_needed(
             Err(_) => std::thread::sleep(Duration::from_millis(250)),
         }
     }
+}
+
+async fn shutdown_then_validate_transparent_recording(
+    h: &mut TestHarness,
+    transparent_request_capture: bool,
+    agent_name: &str,
+) -> anyhow::Result<()> {
+    let recording_path = h.recording_path.clone();
+    h.shutdown().await;
+    validate_transparent_recording_if_needed(
+        transparent_request_capture,
+        agent_name,
+        recording_path.as_deref(),
+    )
 }
 
 fn find_following_line_matching(
@@ -6507,16 +6556,21 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             recording_position_validation,
             HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
         )
-        .await
-        .and_then(|()| {
-            validate_transparent_recording_if_needed(
-                transparent_request_capture,
-                &agent_name,
-                h.recording_path.as_deref(),
-            )
-        });
-        h.shutdown().await;
-        return result;
+        .await;
+        return match result {
+            Ok(()) => {
+                shutdown_then_validate_transparent_recording(
+                    &mut h,
+                    transparent_request_capture,
+                    &agent_name,
+                )
+                .await
+            }
+            Err(err) => {
+                h.shutdown().await;
+                Err(err)
+            }
+        };
     }
 
     // Wait for TUI to render with status bar visible.
@@ -6539,16 +6593,21 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 recording_position_validation,
                 HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
             )
-            .await
-            .and_then(|()| {
-                validate_transparent_recording_if_needed(
-                    transparent_request_capture,
-                    &agent_name,
-                    h.recording_path.as_deref(),
-                )
-            });
-            h.shutdown().await;
-            return result;
+            .await;
+            return match result {
+                Ok(()) => {
+                    shutdown_then_validate_transparent_recording(
+                        &mut h,
+                        transparent_request_capture,
+                        &agent_name,
+                    )
+                    .await
+                }
+                Err(err) => {
+                    h.shutdown().await;
+                    Err(err)
+                }
+            };
         }
     };
 
@@ -6569,16 +6628,21 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 recording_position_validation,
                 HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
             )
-            .await
-            .and_then(|()| {
-                validate_transparent_recording_if_needed(
-                    transparent_request_capture,
-                    &agent_name,
-                    h.recording_path.as_deref(),
-                )
-            });
-            h.shutdown().await;
-            return result;
+            .await;
+            return match result {
+                Ok(()) => {
+                    shutdown_then_validate_transparent_recording(
+                        &mut h,
+                        transparent_request_capture,
+                        &agent_name,
+                    )
+                    .await
+                }
+                Err(err) => {
+                    h.shutdown().await;
+                    Err(err)
+                }
+            };
         }
 
         // Check if the agent is not yet implemented or exited with an error
@@ -7283,6 +7347,9 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
         "status bar did not contain the recorded-changes indicator with snapshot count {max_count}. Screen:\n{}",
         screen_prefix(&screen, 2000)
     );
+    let screen_lines = screen.lines().collect::<Vec<_>>();
+    let terminal_rows = screen_lines.len().saturating_sub(1);
+
     let scroll_position: Option<(usize, usize)> = regex::Regex::new(r"(\d+)/(\d+)\s*↕")
         .unwrap()
         .captures(&screen)
@@ -7299,9 +7366,16 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
             screen_prefix(&screen, 2000)
         )
     })?;
+
+    let visible_gutter_rows = TestHarness::visible_gutter_indicator_rows(&screen);
     anyhow::ensure!(
         total_rows > 0,
         "status bar reported a zero-row scroll range. Screen:\n{}",
+        screen_prefix(&screen, 2000)
+    );
+    anyhow::ensure!(
+        !visible_gutter_rows.is_empty(),
+        "screen with snapshot count {max_count} did not contain a visible gutter indicator. Screen:\n{}",
         screen_prefix(&screen, 2000)
     );
 
@@ -7326,6 +7400,39 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
             snapshot.label,
             indicator_line,
             recording_path.display()
+        );
+    }
+
+    let snapshot_lines = state
+        .all_snapshots()
+        .iter()
+        .take(max_count)
+        .map(|snapshot| snapshot.effective_indicator_line())
+        .collect::<std::collections::HashSet<_>>();
+    let first_visible = if terminal_rows == 0 {
+        1
+    } else if let Some((last_visible, total_rows)) = TestHarness::parse_scroll_position(&screen) {
+        anyhow::ensure!(
+            last_visible <= total_rows,
+            "status bar reported scroll position {last_visible}/{total_rows}, where current exceeds total. Screen:\n{}",
+            screen_prefix(&screen, 2000)
+        );
+        last_visible.saturating_sub(terminal_rows.saturating_sub(1)).max(1)
+    } else {
+        1
+    };
+    for screen_row in visible_gutter_rows {
+        let line_number = first_visible + screen_row;
+        let indicator_line = LineIndex(line_number.saturating_sub(1));
+        anyhow::ensure!(
+            snapshot_lines.contains(&indicator_line),
+            "visible gutter row {} maps to content line {line_number}, \
+             but replayed AHR snapshots for {} did not contain that effective line. \
+             Snapshot lines: {:?}. Screen:\n{}",
+            screen_row + 1,
+            recording_path.display(),
+            snapshot_lines,
+            screen_prefix(&screen, 2000)
         );
     }
     Ok(())
