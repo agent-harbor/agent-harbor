@@ -1587,6 +1587,14 @@ impl SessionStore for AcpBridgeSessionStore {
         self.inner.store.update_session(session_id, session).await
     }
 
+    async fn cache_persisted_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.inner.store.cache_persisted_session(session, task_id).await
+    }
+
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         // Stop the agent if running
         let _ = self.inner.bridge.stop_agent(session_id).await;
