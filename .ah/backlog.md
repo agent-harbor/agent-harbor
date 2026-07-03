@@ -162,20 +162,42 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `just test-results-failures` after the final focused run reported no failed tests.
    - New issues uncovered: none added. `git commit` pre-commit hooks were attempted for `32c49d11e` but workspace `clippy` failed on unrelated dirty REST files outside the staged set: `crates/ah-rest-server/src/handlers/tasks.rs` vs `crates/ah-rest-api-contract/src/types.rs`; `32c49d11e` was committed with hooks skipped after the focused gate passed.
 
+1.13 completed - Curated backlog parser accepts post-loop campaign clusters:
+   - Root cause: after the post-loop baseline refresh, `# Open Items` used plain numbered cluster titles such as `1. REST task/session response...`; the curated-backlog parser only accepted decimal `5.x` items or numbered items whose titles began with an explicit priority word such as `high -`.
+   - Dogfood symptom: `target/debug/ah task create ... --agent codex ...` created REST task `b072ee35-a2ec-408c-90b3-bdc0bfcf5a6a`, classified it as `CUSTOM`, and immediately completed iteration 0 with `sessionIds: []` and reason `Curated backlog fully drained`.
+   - Changed files: `packages/loop-driver/src/strategies/curated-backlog.ts`, `packages/loop-driver/tests/curated-backlog.test.ts`.
+   - Regression coverage: `CuratedBacklogStrategy.parseBacklog` now has a fixture matching this campaign's post-loop `# Open Items` shape and parses plain numbered clusters while still skipping closed items.
+   - Tests run:
+     - `yarn workspace @agent-harbor/loop-driver test:run tests/curated-backlog.test.ts` passed: 22 tests.
+     - `yarn workspace @agent-harbor/loop-driver typecheck` passed.
+     - `yarn workspace @agent-harbor/loop-driver build` passed.
+   - Remaining failures: the `just test-rust` post-loop baseline still has 48 failed JUnit entries; the next `ah task` launch should now spawn a Codex implementation session instead of draining the backlog at iteration 0.
+
+1.14 partial - AgentHarbor REST startup session response layer:
+   - Commit SHA(s): `068c5298a`.
+   - Closed: the immediate `Task creation succeeded but no session IDs returned` layer of open item 1. `068c5298a` covers `crates/ah-cli/src/task.rs`, `crates/ah-core/src/agent_executor.rs`, `crates/ah-rest-api-contract/src/types.rs`, `crates/ah-rest-mock-client/src/lib.rs`, `crates/ah-rest-server/src/handlers/sdk.rs`, `crates/ah-rest-server/src/handlers/tasks.rs`, `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs`, `webui/app/src/lib/session-timeline-events.ts`, and `webui/app/src/lib/__tests__/session-timeline-events.test.ts`.
+   - Before/after counts: current post-loop baseline remains 48 failed JUnit entries until a fresh `just test-rust` or the full item-1 focused set is rerun. Focused before-state reproduced with `just test-rust-package unified-e2e test_full_multi_phase_loop_driver`: 1 run, 0 passed, 1 failed, 58 skipped, failing at `Task creation succeeded but no session IDs returned`. Focused after-state at the lower REST layer passed: `just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session` yielded 1 run, 1 passed, 1146 skipped; `just test-results` then reported 2 total, 2 passed, 0 failed.
+   - Tests run:
+     - `just test-rust-package unified-e2e test_full_multi_phase_loop_driver` reproduced the empty `session_ids` failure before the startup-session fix.
+     - `just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session` passed.
+     - `yarn workspace ah-webui-ssr-sidecar test:run src/lib/__tests__/session-timeline-events.test.ts` passed: 3 tests.
+     - `just fmt-rust-check` passed.
+   - New issues uncovered: the exact unified after-state could not be completed in this pass because a pre-existing concurrent `just test-rust-package ah-cli -E test(/native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff|native_session_final_replay_uploads_existing_unseen_entries|native_session_events_command_wraps_reader_as_agent/)` process held Cargo's shared artifact lock while the rerun was in `build-fuse-test-binaries.sh`; the blocked rerun was terminated without reaching the test body. Section 5 item 11 tracks the next-layer verification/fix shape after the response layer.
+
 # Active Passes
 
 - none.
 # Test Status
 
 - Baseline command: `just test-rust`
-- Baseline timestamp: 2026-07-02T16:20:00+03:00 through 2026-07-02T16:38:00+03:00
-- Baseline result: 17845 nextest tests run; 17820 passed; 23 failed; 2 timed out; 78 nextest-skipped; 183 total skipped according to `.ci-skipped-tests/report.txt`.
-- Parsed JUnit summary: 17847 total; 17822 passed; 25 failed; 0 errors; 0 skipped; 13709.12s.
-- Current failed tests: 25 as of 2026-07-02T16:40:48+03:00.
-- Expected unresolved tests after completed passes: 0, before a fresh baseline rerun.
-- Failure summary: `.ah/failed-tests-2026-07-02.txt`.
-- Failure logs: `.ah/test-results-failures-2026-07-02.txt`.
-- Rerun filter: `.ah/rerun-filter-2026-07-02.txt`.
+- Baseline timestamp: 2026-07-03T13:15:00+03:00 after the first long-horizon loop completed.
+- Baseline result: 17881 nextest tests run; 17833 passed; 46 failed; 2 timed out; 78 nextest-skipped; 182 total skipped according to the skip collector.
+- Parsed JUnit summary: 17883 total; 17835 passed; 48 failed; 0 errors; 0 skipped; 15555.03s.
+- Current failed tests: 48 as of 2026-07-03T13:15:00+03:00.
+- Expected unresolved tests after completed passes: 48.
+- Failure summary: `.ah/failed-tests-2026-07-03-post-loop.txt`.
+- Failure logs: `.ah/test-results-failures-2026-07-03-post-loop.txt`.
+- Rerun filter: `.ah/rerun-filter-2026-07-03-post-loop.txt`.
 
 # Working Tree Notes
 
@@ -193,7 +215,53 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-- none.
+1. REST task/session response and editor/unified task history convergence:
+   - Impact: 15+ failures across `unified-e2e::*`, `ide-e2e-emacs::*`, `ide-e2e-vim::*`, and `ide-e2e-harness::*`.
+   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`.
+   - Starting tests: rerun `just test-rust-package unified-e2e test_full_multi_phase_loop_driver` after the concurrent Cargo lock clears, then continue with the IDE page-object/task-flow targets from `.ah/failed-tests-2026-07-03-post-loop.txt`.
+   - Likely area: remaining task history session association, SDK sub-session parent/fan-out semantics, and editor/WebUI use of `/tasks/{id}/sessions` after REST task creation now returns a startup session.
+2. Electron automation built-app resolution for bare Electron:
+   - Impact: `ah-core::nodejs_interpreter::{test_electron_automation_rejects_bare_electron_without_built_app,test_electron_automation_passes_built_app_to_bare_electron}` and `ah-cli::browser_instance::e2e_browser_doctor_reports_missing_built_app_for_bare_electron`.
+   - Evidence: the failing logs show the resolver using the repository `electron-app` instead of the test checkout app path and not preserving the intended reject/pass semantics.
+   - Starting test: `just test-rust-package ah-core -E 'test(/electron_automation_.*bare_electron/)'`.
+3. AHR snapshot/request-capture recording regressions:
+   - Impact: eight `ah-tui::snapshot_indicator_integration::*` failures, including two OpenCode transparent-request-capture timeouts.
+   - Evidence: `.ah/failed-tests-2026-07-03-post-loop.txt` lists Claude, Goose, Qwen, OpenCode, and gutter-line snapshot tests that had been fixed in an earlier pass but regressed in the full baseline.
+   - Starting test: `just test-rust-package ah-tui snapshot_indicator_opencode_transparent_request_capture`, then the broader `snapshot_indicator` filters.
+4. Mutagen daemon version-mismatch handling:
+   - Impact: eleven `ah-mutagen-sync::*` tests fail before their assertions.
+   - Evidence: failure logs contain `mutagen sync create failed ... client/daemon version mismatch (daemon restart recommended)`.
+   - Starting test: `just test-rust-package ah-mutagen-sync test_sync_session_lifecycle`.
+   - Expected fix shape: restart or isolate the test daemon when Mutagen reports a client/daemon version mismatch instead of allowing ambient daemon state to poison the suite.
+5. ACP terminal exit-code roundtrip:
+   - Impact: `ah-agents::acp_session::tests::terminal_create_output_wait_release_round_trips_without_hanging`.
+   - Evidence: expected exit code `3` but got `{"exitCode":null,"signal":null}`.
+   - Starting test: `just test-rust-package ah-agents terminal_create_output_wait_release_round_trips_without_hanging`.
+6. Native-session cleanup symlink ancestor guard:
+   - Impact: `ah-cli::agent::start::tests::native_session_cleanup_does_not_follow_symlinked_ancestors`.
+   - Evidence: count assertion fails in `crates/ah-cli/src/agent/start.rs`; cleanup appears to traverse more than the intended safe ancestors.
+   - Starting test: `just test-rust-package ah-cli native_session_cleanup_does_not_follow_symlinked_ancestors`.
+7. Stale daemon restart readiness:
+   - Impact: `ah-cli::daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing`.
+   - Evidence: the focused baseline still reports the stale local daemon path as unhealthy after restart.
+   - Starting test: `just test-rust-package ah-cli session_list_restarts_unhealthy_local_daemon_before_listing`.
+8. VM recipe and watchdog failures:
+   - Impact: `ah-cli::vm::recipe::tests::run_vm_build_against_mock_succeeds` and `ah-vm-recipe::driver::tests::cleanup_watchdog_spawns_outside_parent_process_group`.
+   - Evidence: see `.ah/test-results-failures-2026-07-03-post-loop.txt`.
+   - Starting tests: focused package filters in `ah-cli` and `ah-vm-recipe`.
+9. OpenAPI public contract drift:
+   - Impact: `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`.
+   - Evidence: `api/openapi.json` no longer matches `ah_rest_api_contract::openapi_schema()`, likely from new task/session fields.
+   - Starting test: `just test-rust-package ah-rest-api-contract test_generated_openapi_output_validates_current_contract_types`.
+10. Deployed adapter activation regression:
+   - Impact: `acp-client-runs-scenario::deployed_version_real_adapter_activation::e2e_linux_local_installed_version_real_acp_adapters_survive_activation`.
+   - Evidence: see `.ah/test-results-failures-2026-07-03-post-loop.txt`.
+   - Starting test: focused `acp-client-runs-scenario` filter for the failing test.
+11. Post-startup AgentHarbor task-history convergence:
+   - Impact: continuation of item 1 after `068c5298a`; unified/IDE tests may now progress past empty task-creation `session_ids` into task-history or stream-selection assertions.
+   - Evidence: `just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session` passed, proving the restored startup-session response. The exact `unified-e2e::full_e2e::test_full_multi_phase_loop_driver` after-state was blocked by the concurrent Cargo artifact lock documented in iteration 1.14.
+   - Starting test: `just test-rust-package unified-e2e test_full_multi_phase_loop_driver`, then `just test-rust-package ide-e2e-harness page_object` or the specific IDE failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`.
+   - Expected fix shape: verify SDK-spawned sub-sessions appear under `/api/v1/tasks/{id}/sessions` with parent links, terminal history, and event fan-out; update editor/WebUI consumers only if they still depend on creation-response session IDs instead of task-session discovery.
 
 # Campaign Conventions
 
