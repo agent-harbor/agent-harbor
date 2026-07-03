@@ -31,6 +31,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - 4 service/environment singletons: `ah-cli::enrollment_daemon_reconnect::revoked_svid_causes_graceful_shutdown`, `ah-rest-server::chat_matrix_addressed_only::chat_matrix_addressed_only_email`, `ah-rest-server::irc_m2::irc_channel_flow_b_workspace_picker`, `ah-harness-vm::ubuntu_lifecycle::ubuntu_lifecycle`; evidence path: `.ah/test-results-failures-2026-07-02.txt`.
      - 1 IDE stream singleton: `ide-e2e-harness::scenarios_saturation_matrix::scenario_all_editors_saturation_matrix`; evidence path: `.ah/test-results-failures-2026-07-02.txt`.
    - New issues uncovered: the two timeout entries had no useful panic output in `.ah/test-results-failures-2026-07-02.txt`; direct JUnit inspection classified them as `test timeout`. `repo_init_runs_agent_session_with_mock_provider` contains a 90s internal wait per matrix cell but has no matching nextest override, while `e2e_capture_command_updates_canonical_fixtures` invokes `cargo build` inside the test via `build_capture_binary()`.
+1.2 completed - Shared AHR snapshot/request-capture event fusion:
+   - Commit SHA(s): `a33bd1dac`.
+   - Closed: open item 1. The 10 `ah-tui::snapshot_indicator_integration::*` entries and `ah-command-trace-e2e-tests::transparent_capture_ahr::transparent_request_capture_ahr_matrix_records_llm_requests` are covered by `crates/ah-tui/src/record.rs`, `crates/ah-tui/tests/snapshot_indicator_integration.rs`, `crates/ah-core/src/expected_events_client.rs`, and `crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs`.
+   - Before/after counts: expected unresolved dropped from 23 to 12 before a fresh `just test-rust`. No fresh full baseline was run.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-command-trace-e2e-tests transparent_request_capture_ahr_matrix_records_llm_requests` passed: 1 run, 1 passed, 61 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_cursor` passed: 4 run, 4 passed, 1848 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_codex` passed: 4 run, 4 passed, 1848 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_gemini` passed: 4 run, 4 passed, 1848 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_claude_code` passed: 1 run, 1 passed, 1851 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_gutter_line_correspondence` first reproduced the stale status-bar assertion, then passed after the test update: 1 run, 1 passed, 1851 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui request_capture_record_tests` passed: 14 run, 14 passed, 1838 skipped.
+   - New issues uncovered: none added. `snapshot_indicator_gutter_line_correspondence` was a stale assertion against retired `Last snapshot at line N` / `Scroll:` status-bar copy; `a33bd1dac` keeps the assertion meaningful by validating compact `current/total ↕` gutter correspondence against replayed AHR snapshot lines.
 
 # Active Passes
 
@@ -49,19 +62,6 @@ STATUS: Preserve unrelated user or generated working-tree changes.
     - `just test-results-output terminal_create_output_wait_release_round_trips_without_hanging` confirmed there is no deeper error chain in the captured JUnit output beyond `Terminal recorder failed to start`.
   - Regression coverage added: `crates/ah-recorder/src/pty.rs` now covers that ambient command-trace loader vars are not inherited unless the recorder config explicitly requests them, while explicit recorder injection remains preserved.
   - Current evidence: the recorder env-filter unit coverage passes, but the ACP terminal integration still fails before the original exit-code assertion when run from this preloaded dogfooding shell. The next terminal step needs direct recorder/executor diagnostics rather than another wrapper-level rerun.
-- in progress - Transparent request-capture AHR event fusion:
-  - Target failure: `ah-command-trace-e2e-tests::transparent_capture_ahr::transparent_request_capture_ahr_matrix_records_llm_requests`.
-  - Reproduced with: `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-command-trace-e2e-tests transparent_request_capture_ahr_matrix_records_llm_requests`.
-  - Current result: still fails with `claude should record exactly one LLM request; non-LLM pass-through must not emit one`, `left: 0`, `right: 1`.
-  - Current evidence: the backend request is routed through the MITM path, and monitoring capabilities advertise request capture, but no `LlmRequest` session event is present in the AHR.
-  - Root cause under test: post-exit AHR event drain only waited for the notification listener when the `AH_REQUEST_CAPTURE` transparent flag was active. The standalone `ah agent record` MITM path has a notification socket and `LlmRequest` events but no transparent env flag, so a fast headless child can exit before the listener forwards the final event into the recorder channel.
-  - Changed files: `crates/ah-tui/src/record.rs`.
-  - Regression coverage: `post_exit_drain_persists_llm_events_from_notification_listener` now documents that queued `LlmRequest` events from the listener are persisted without relying on the transparent-capture flag.
-  - Verification commands:
-    - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui post_exit_drain_persists_llm_events_from_notification_listener` passed: 1 test run, 1 passed, 1851 skipped.
-    - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-command-trace-e2e-tests transparent_request_capture_ahr_matrix_records_llm_requests` still failed with the original `left: 0`, `right: 1` assertion.
-    - `just test-results-output transparent_request_capture_ahr_matrix_records_llm_requests` confirmed there is no additional panic context beyond the missing `LlmRequest`.
-  - Revised evidence: the listener drain fix is covered and necessary for notification-socket events, but the e2e still records zero events. The next step is to inspect whether the raw TLS MITM proxy emits the `LlmRequest` notification in this standalone path, or whether the recorder listens to a different socket/path than the proxy uses.
 # Test Status
 
 - Baseline command: `just test-rust`
@@ -69,7 +69,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17845 nextest tests run; 17820 passed; 23 failed; 2 timed out; 78 nextest-skipped; 183 total skipped according to `.ci-skipped-tests/report.txt`.
 - Parsed JUnit summary: 17847 total; 17822 passed; 25 failed; 0 errors; 0 skipped; 13709.12s.
 - Current failed tests: 25 as of 2026-07-02T16:40:48+03:00.
-- Expected unresolved tests after completed passes: 23, before a fresh baseline rerun.
+- Expected unresolved tests after completed passes: 12, before a fresh baseline rerun.
 - Failure summary: `.ah/failed-tests-2026-07-02.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-02.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-02.txt`.
@@ -90,14 +90,13 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Fix shared AHR snapshot/request-capture event fusion across the 10 `ah-tui::snapshot_indicator_integration::*` failures and `ah-command-trace-e2e-tests::transparent_capture_ahr::transparent_request_capture_ahr_matrix_records_llm_requests`.
-2. high - Fix `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider` timing out before its own log-path diagnostics; align nextest timeout coverage with the 90s-per-cell harness in `crates/ah-cli/tests/repo_init_integration.rs` or prove a product hang with the focused `just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` target.
-3. high - Fix `llm-api-proxy::agent_request_fixtures::e2e_capture_command_updates_canonical_fixtures` timing out while `build_capture_binary()` performs an in-test `cargo build`; prefer reusing the nextest-built binary or add a targeted timeout override only after a focused rerun proves the command itself is healthy.
-4. high - Fix task/session state visibility and daemon restart failures in `ah-rest-server` and `ah-cli`: `session_list_restarts_unhealthy_local_daemon_before_listing` (`no such table: sessions` after stale daemon restart) and `test_session_state_persisted_and_exposed` (`running` vs `resuming`).
-5. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
-6. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
-7. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
-8. medium - Fix IDE saturation matrix selected-stream failure.
+1. high - Fix `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider` timing out before its own log-path diagnostics; align nextest timeout coverage with the 90s-per-cell harness in `crates/ah-cli/tests/repo_init_integration.rs` or prove a product hang with the focused `just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` target.
+2. high - Fix `llm-api-proxy::agent_request_fixtures::e2e_capture_command_updates_canonical_fixtures` timing out while `build_capture_binary()` performs an in-test `cargo build`; prefer reusing the nextest-built binary or add a targeted timeout override only after a focused rerun proves the command itself is healthy.
+3. high - Fix task/session state visibility and daemon restart failures in `ah-rest-server` and `ah-cli`: `session_list_restarts_unhealthy_local_daemon_before_listing` (`no such table: sessions` after stale daemon restart) and `test_session_state_persisted_and_exposed` (`running` vs `resuming`).
+4. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
+5. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
+6. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
+7. medium - Fix IDE saturation matrix selected-stream failure.
 
 # Campaign Conventions
 
