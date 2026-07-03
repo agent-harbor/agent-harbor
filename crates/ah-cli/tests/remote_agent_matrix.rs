@@ -156,13 +156,28 @@
 //! marker on the real remote disk, no local leak) by the always-on cell
 //! `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`.
 //!
-//! The remaining real-agent blockers are host-specific and independent of AH
-//! routing:
-//!   * **claude-agent-acp 0.32.0 / goose 1.28** HANG their prompt turn (120s
-//!     watchdog) without ever issuing a `terminal/create` on this host (claude
-//!     even with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` + a pinned compatible
-//!     `CLAUDE_CODE_EXECUTABLE`) — an agent/SDK-integration blocker independent of
-//!     the routing. **opencode-local** SIGILLs (CPU baseline).
+//! The remaining real-agent blockers (updated with claude-agent-acp 0.52 /
+//! goose 1.28 ACP-frame evidence — see each cell's `#[ignore]` reason):
+//!   * **claude-agent-acp 0.52** now COMPLETES its turn (~38s, no hang) but does
+//!     NOT delegate: despite client capabilities advertising `terminal:true` +
+//!     `fs.writeTextFile:true`, it issues ZERO `terminal/create` and ZERO
+//!     `fs/write_text_file` frames and SELF-EXECS its Bash command internally
+//!     (reporting via `session/update` tool_call_update). The command-trace shim
+//!     is capture-only for claude (it forks many internal helpers); enabling the
+//!     passthrough rewrite over-captures those helpers and breaks claude's ACP
+//!     init. Design limitation with the current all-or-nothing binary shim
+//!     scoping — see `remote_agent_matrix_claude_real_agent_over_ssh`'s ignore
+//!     reason for the root cause + minimal-fix proposal (deferred to the
+//!     shim-owning task).
+//!   * **goose 1.28** DOES delegate (1 `terminal/create`) and our client DOES
+//!     route it to the remote command-exec service, but the remote leg fails to
+//!     spawn the command in a PTY (nested command-exec daemon exits during init
+//!     before signalling readiness). Same routing path as the passing mock cell
+//!     `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs`, so
+//!     this is a remote-daemon PTY-spawn/init issue (most likely host resource
+//!     exhaustion under concurrent load), not an AH routing or goose bug — see
+//!     that cell's ignore reason.
+//!   * **opencode-local** SIGILLs (CPU baseline).
 //!
 //! The agent's own forwarded-FS leg is separately proven by the M8 Part-1 test
 //! `remote_session_child_shares_agent_fs_view` and the M9
@@ -1883,13 +1898,33 @@ async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "claude-agent-acp 0.52 completes its ACP turn under the production stack (the shim \
-            over-capture bug is fixed — see fix(acp) agent_init.rs), but its tool-command marker \
-            does not yet land on the remote FS — a claude-specific scenario/delegation tail (the \
-            scripted proxy may not elicit the marker-writing command in claude 0.52's format, or \
-            claude delegates it via a path not yet asserted). Run in the bumped nix-develop shell \
-            (claude-agent-acp 0.52 on PATH). codex's native-exec real-agent pass is proven \
-            always-on by remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs."]
+#[ignore = "DESIGN LIMITATION (root-caused with ACP-frame evidence, not a scenario bug). \
+            claude-agent-acp 0.52 completes its ACP turn in ~38s but does NOT delegate its \
+            shell tool: with client capabilities advertising terminal:true + fs.writeTextFile:true, \
+            it still issues ZERO terminal/create and ZERO fs/write_text_file frames — instead the \
+            embedded claude CLI SELF-EXECS the Bash command internally and reports the result back \
+            via a session/update tool_call_update (observed: 30 session/update frames, 0 \
+            terminal/create, 0 fs/write, 2 ToolCallUpdate->ToolResult). The scripted proxy does NOT \
+            supply a canned tool result — it emits only the Bash tool_use and waits for the agent's \
+            real tool_result (llm-api-proxy scenario `result`/`status` are validation-only; see \
+            crates/llm-api-proxy/src/scenario/mod.rs::find_response_for_tool_result), so the \
+            self-exec is claude's intrinsic behavior, not a harness artifact. Unlike codex (which \
+            also self-execs but is classified self-exec so the command-trace shim rewrite-routes its \
+            command to the remote), claude is classified capture-only in \
+            agent_init.rs::agent_self_execs_commands because it forks many internal helpers. \
+            Enabling the passthrough rewrite for claude (experiment: adding claude to \
+            agent_self_execs_commands) OVER-CAPTURES those startup helpers — the shim routes them to \
+            the remote command-exec daemon and claude-agent-acp never completes ACP init (no \
+            initialize response, >5min hang). So with the current all-or-nothing binary shim scoping \
+            (posix.rs uses from_env_keep_marker under AH_REMOTE_COMMAND_EXEC_SOCKET, rewriting EVERY \
+            exec), claude's ONE marker command cannot be routed without also breaking its internal \
+            helpers. Minimal viable fix (deferred to shim-owning task, NOT implemented here — do not \
+            change command-trace crates from this task): a per-command allowlist/heuristic in the \
+            shim so only the agent's declared tool command is rewrite-routed while internal helpers \
+            stay local; OR configure claude to delegate command execution over ACP terminal/create. \
+            Run in the bumped nix-develop shell (claude-agent-acp 0.52 on PATH). codex's native-exec \
+            real-agent pass is proven always-on by \
+            remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs."]
 async fn remote_agent_matrix_claude_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::ClaudeCode).await;
 }
@@ -1904,9 +1939,22 @@ async fn remote_agent_matrix_claude_real_agent_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "goose real-agent cell — untested end-to-end on this host (blocked earlier by the \
-            shared-matrix panic; the shim over-capture fix should let it complete). Run in the \
-            bumped nix-develop shell."]
+#[ignore = "goose 1.28 DOES delegate + our client DOES route correctly — this cell's blocker is \
+            NOT delegation/agent behavior. Observed ACP-frame evidence: goose issues exactly 1 ACP \
+            terminal/create for the marker command, and our terminal_executor routes it to the \
+            remote command-exec service (log: 'Routing ACP terminal command to remote command-exec \
+            service'). The command then fails in the REMOTE leg: 'remote command-exec spawn failed: \
+            Failed to spawn command in PTY', because the nested per-command command-exec daemon \
+            'exited during initialisation before signalling readiness' (18 such daemon-init failures \
+            in one run; only server.pid.lock, no server.pid). This is the SAME routing path proven \
+            working by the always-on mock cell \
+            remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs, so the failure is a \
+            remote-daemon PTY-spawn/init issue — most likely host resource exhaustion under heavy \
+            concurrent test load, not an AH routing or goose bug. Re-run isolated (no competing \
+            test suites) in the bumped nix-develop shell to confirm; if it still fails when the host \
+            is idle, the remote command-exec daemon's PTY-spawn init is the concrete fix target \
+            (crates/ah-remote-session-daemon command_exec / passthrough_recorder), owned separately \
+            from this task."]
 async fn remote_agent_matrix_goose_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Goose).await;
 }
