@@ -190,6 +190,14 @@ export default defineConfig({
         // with capabilities + the analytics/platform-analytics endpoints doubled
         // via `page.route`.
         '**/platform-analytics-pm2-commercial-views.spec.ts',
+        // Platform-Analytics PM3: per-user prompt feed — scoping the global
+        // Analytics view to a selected user renders that user's authored
+        // messages (prompts, follow-ups, feedback responses) prominently with
+        // agent activity as secondary context, each linking into its session
+        // timeline + Task Details. Driven against the real SSR /analytics route
+        // with capabilities + the analytics/platform-analytics/prompt-feed
+        // endpoints doubled via `page.route`.
+        '**/platform-analytics-pm3-prompt-feed.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',

@@ -163,6 +163,7 @@ import type {
   AnalyticsQuery,
   AnalyticsRollup,
   PlatformAnalyticsPayload,
+  PromptFeedPayload,
   SessionPromptResponse,
   SessionRecordingQuery,
   SessionRecordingResponse,
@@ -3154,6 +3155,27 @@ export class ApiClient {
    */
   async getPlatformAnalytics(): Promise<PlatformAnalyticsPayload> {
     return this.request('/platform/analytics');
+  }
+
+  /**
+   * Fetches the per-user prompt feed for the Analytics screen scoped to a
+   * selected user: that user's authored messages (task prompts, follow-up
+   * instructions, feedback responses) across all their sessions/tasks, with
+   * surrounding agent activity as secondary context, plus the per-org review
+   * policy that gates who may review whom.
+   *
+   * A commercial-only projection over the already-captured session record (it
+   * captures NO new content). Only served on the commercial deployment — the
+   * WebUI gates its use (and this call) behind the `promptFeed` platform
+   * capability AND the review policy, so it is absent in open-source
+   * deployments.
+   *
+   * Backs `GET /api/v1/platform/analytics/prompt-feed` (Platform-Analytics PM3).
+   */
+  async getPromptFeed(userId: string): Promise<PromptFeedPayload> {
+    const params = new URLSearchParams();
+    params.set('userId', userId);
+    return this.request(`/platform/analytics/prompt-feed?${params.toString()}`);
   }
 
   /**

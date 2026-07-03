@@ -4001,6 +4001,95 @@ export interface PlatformAnalyticsPayload {
     perUserActivity: UserActivityBreakdown[];
     perUserConcurrency: UserConcurrency[];
 }
+/** The authored-content kind for a prompt-feed message. Mirrors the three kinds
+ * of user-authored input the platform already captures. */
+export type PromptFeedAuthoredKind = 
+/** The initial task prompt a user wrote to launch a task. */
+'task_prompt'
+/** A follow-up instruction a user sent into a running session. */
+ | 'follow_up'
+/** A user's response to an agent feedback request (human-in-the-loop). */
+ | 'feedback_response';
+/**
+ * A single item in the prompt feed: ONE message authored by the reviewed user,
+ * with the link targets needed to explore it. The item carries an optional slice
+ * of surrounding agent activity as SECONDARY, de-emphasized context — never
+ * scored.
+ *
+ * Note the intentional ABSENCE of any quality/score/verdict field: the feed
+ * surfaces no automated prompt-quality judgment (PM3 deliverable).
+ */
+export interface PromptFeedItem {
+    /** Stable identifier for this feed item (typically the source event id). */
+    id: string;
+    /** The platform user who authored this message (the reviewed user). */
+    authorUserId: string;
+    /** Author display name when resolved; falls back to the id in the view. */
+    authorDisplayName?: string;
+    /** Which kind of authored content this is. */
+    kind: PromptFeedAuthoredKind;
+    /** The FULL authored text — displayed prominently, never truncated by the
+     * projection. */
+    text: string;
+    /** ISO 8601 timestamp the message was authored. Orders the feed. */
+    authoredAt: string;
+    /** The session this message belongs to (its activity timeline target). */
+    sessionId: string;
+    /** The task this message belongs to (its Task Details target). */
+    taskId: string;
+    /** Project the task belongs to, for the project filter. */
+    projectId?: string;
+    /** Agent type/id that served the session, for the agent/model filter. */
+    agent?: string;
+    /** Model the session ran on, for the agent/model filter. */
+    model?: string;
+    /**
+     * Surrounding agent activity shown as SECONDARY context beneath the authored
+     * message (e.g. the agent's reply). De-emphasized in the view and never
+     * scored. Empty when there is no captured surrounding activity.
+     */
+    context: PromptFeedContextEntry[];
+}
+/** One line of secondary, de-emphasized agent activity/response shown as context
+ * beneath an authored message. Carries no scoring. */
+export interface PromptFeedContextEntry {
+    /** 'agent_response' for the agent's reply, 'activity' for other session
+     * activity (tool use, status). Purely for the view to label context. */
+    kind: 'agent_response' | 'activity';
+    /** A short textual summary of the context line. */
+    summary: string;
+}
+/**
+ * Response for `GET /api/v1/platform/analytics/prompt-feed?userId=…`: the
+ * reviewed user's authored messages across all their sessions/tasks, plus the
+ * per-org review policy that gates who may review whom. Only served on the
+ * commercial deployment.
+ */
+export interface PromptFeedPayload {
+    /** The user whose authored content the feed is scoped to. */
+    userId: string;
+    /** The authored messages (any order; the view sorts them). */
+    items: PromptFeedItem[];
+    /** The per-org review policy governing who may review this user. */
+    reviewPolicy: PromptFeedReviewPolicy;
+}
+/**
+ * Per-org policy for who may review a given user's prompt feed. Access is
+ * granted to org/team admins or the user's direct manager, subject to this
+ * policy. The WebUI evaluates it against the viewing user's identity/roles; the
+ * server is the authoritative enforcer (the feed payload is only served to
+ * authorized viewers).
+ */
+export interface PromptFeedReviewPolicy {
+    /** The reviewed user's id (the subject of the policy). */
+    reviewedUserId: string;
+    /** Org roles permitted to review this user (e.g. `admin`, `owner`). A viewer
+     * holding any of these roles is authorized. */
+    allowedReviewerRoles: OrgRole[];
+    /** Explicit reviewer user-ids permitted regardless of role — typically the
+     * reviewed user's direct manager. */
+    allowedReviewerUserIds: string[];
+}
 export interface CreateSessionMomentRequest {
     label?: string;
     description?: string;

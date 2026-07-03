@@ -38,6 +38,22 @@ export interface PlatformCapabilities {
    */
   commercialAnalytics?: boolean;
   /**
+   * Whether the commercial per-user prompt feed is available
+   * (Platform-Analytics PM3): a single user's authored messages (task prompts,
+   * follow-up instructions, feedback responses) across their sessions, shown for
+   * human review of prompting quality with agent output as de-emphasized
+   * context and no automated scoring. Like {@link commercialAnalytics} it
+   * depends on authenticated platform identity that exists only in the
+   * commercial SaaS deployment, so the flag (and its data endpoint) are absent —
+   * defaulting to `false` — in open-source deployments, keeping the prompt feed
+   * gated out. Access is further restricted per viewer to authorized roles / the
+   * per-org review policy (see `prompt-feed-view-vm`).
+   *
+   * Optional so open-source capability payloads (which omit it) type-check; a
+   * missing flag is treated exactly like `false` by every consumer.
+   */
+  promptFeed?: boolean;
+  /**
    * Stripe publishable key for the hosted billing UI (M7). Surfaced by the
    * access point so the subscription page can initialise Stripe.js / Elements
    * for the add-payment-method flow. Absent when Stripe is not configured, in
@@ -91,6 +107,7 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   managedExecutors: false,
   pdfExport: false,
   commercialAnalytics: false,
+  promptFeed: false,
 };
 
 interface PlatformContextValue {
