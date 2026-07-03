@@ -514,6 +514,83 @@ describe('parseStatusFile', () => {
     expect(result.document.currentMilestone).toBe('M8');
     expect(result.milestones[1]?.dependsOn).toBe('M8');
   });
+
+  it('complexity_property_parsed: :complexity: round-trips and is absent-tolerant', () => {
+    const content = `#+TITLE: Complexity Test
+
+* Document
+  :PROPERTIES:
+  :next_steps: test complexity
+  :last_updated: 2026-07-03
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Verify :complexity: parsing
+  :related_specs:
+  :END:
+
+* Milestones
+
+** M1: With Complexity
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Something
+
+*** Verification
+    - test_name: test_complexity
+      description: Complexity parses
+      status: pending
+
+** M2: Medium Complexity
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Something else
+
+*** Verification
+    - test_name: test_medium
+      description: Medium complexity
+      status: pending
+
+** M3: No Complexity Property
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Another thing
+
+*** Verification
+    - test_name: test_none
+      description: No complexity set
+      status: pending
+`;
+
+    const result = parseStatusFile(content);
+
+    expect(result.milestones).toHaveLength(3);
+
+    // :complexity: large is parsed and exposed
+    expect(result.milestones[0]?.id).toBe('M1');
+    expect(result.milestones[0]?.complexity).toBe('large');
+
+    // :complexity: medium is parsed and exposed
+    expect(result.milestones[1]?.id).toBe('M2');
+    expect(result.milestones[1]?.complexity).toBe('medium');
+
+    // absent :complexity: yields undefined (absent-tolerant)
+    expect(result.milestones[2]?.id).toBe('M3');
+    expect(result.milestones[2]?.complexity).toBeUndefined();
+  });
 });
 
 describe('milestone utilities', () => {

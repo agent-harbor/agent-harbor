@@ -874,6 +874,9 @@ function parseMilestonesSection(section: OrgaSection): Milestone[] {
     if (props['depends_on']) {
       milestone.dependsOn = props['depends_on'];
     }
+    if (props['complexity']) {
+      milestone.complexity = props['complexity'];
+    }
     milestones.push(milestone);
   }
 

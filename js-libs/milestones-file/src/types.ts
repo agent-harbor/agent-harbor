@@ -73,6 +73,9 @@ export interface Milestone {
   /** Dependency expression from :depends_on: or the wiki index. */
   dependsOn?: string;
 
+  /** Optional :complexity: property value: 'small' | 'medium' | 'large' (absent when not set). */
+  complexity?: string;
+
   /** Deliverables with completion status */
   deliverables: Deliverable[];
 
