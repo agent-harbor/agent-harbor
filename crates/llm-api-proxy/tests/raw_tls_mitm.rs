@@ -201,6 +201,7 @@ async fn raw_tls_mitm_emits_live_request_timing() {
             },
         )]),
         upstream_ca_cert_path: Some(upstream_ca_path),
+        enable_http2: true,
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
         request_shield_runtime: None,
