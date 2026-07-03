@@ -12,6 +12,9 @@ use std::{
 };
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{
+    Database, PoolConfig, TaskLaunchParamsStore as DbTaskLaunchParamsStore, TenantContext,
+};
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
     RuntimeType, SessionEvent, SessionLogLevel, SessionStatus, TaskExecutorRequest,
@@ -885,6 +888,27 @@ fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null
         "agent-harbor task creation should return a task-bound startup session"
     );
     let startup_session_id = task.session_ids[0].clone();
+
+    let startup_session = server
+        .session_store
+        .get_session(&startup_session_id)
+        .await?
+        .expect("startup anchor session is cached for live monitoring");
+    assert_eq!(
+        startup_session.session.status,
+        SessionStatus::Running,
+        "agent-harbor startup session should be a running loop-driver anchor, not a queued agent run"
+    );
+
+    let db_url = format!("sqlite:{}", temp.path().join("rest.sqlite").display());
+    let db = Database::open(&db_url, &PoolConfig::default()).await?;
+    let launch_params = DbTaskLaunchParamsStore::new(db.pool(), &TenantContext::default())
+        .get_by_session(&startup_session_id)
+        .await?;
+    assert!(
+        launch_params.is_none(),
+        "agent-harbor startup anchor must not have launch params that a queued executor can run"
+    );
 
     let result = wait_for_json_file(&result_path, Duration::from_secs(15)).await?;
     log.record(serde_json::to_string_pretty(&result)?);

@@ -25,10 +25,11 @@ use crate::fleet_assignment::{
 };
 use crate::handlers::agentfs::require_agentfs_branch_access;
 use crate::handlers::sessions::legacy_session_material_exists;
+use crate::models::InternalSession;
 use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
 use crate::state::AppState;
 use ah_core::task_executor::TaskExecutor as _;
-use ah_domain_types::AgentSoftware;
+use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
     CreateTaskParams, TaskFilter, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore,
     TenantContext, UpdateTaskParams,
@@ -37,16 +38,17 @@ use ah_rest_api_contract::{
     AgentChoice, CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, FilterQuery, FleetAssignment, ListAgentFsBranchesQuery, LlmApiStyle,
     LlmProviderConfig, LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest,
-    ResumeTaskRequest, SessionStatus, SnapshotDiffFileStat, TaskControlAffectedSession,
-    TaskControlFailedSession, TaskControlResponse, TaskControlSkippedSession, TaskControlStatus,
-    TaskDiffResponse, TaskExecutorEngineConfig, TaskFilterQuery, TaskLinks, TaskSessionsResponse,
+    ResumeTaskRequest, Session, SessionEvent, SessionLinks, SessionStatus, SnapshotDiffFileStat,
+    TaskControlAffectedSession, TaskControlFailedSession, TaskControlResponse,
+    TaskControlSkippedSession, TaskControlStatus, TaskDiffResponse, TaskExecutorEngineConfig,
+    TaskFilterQuery, TaskInfo, TaskLinks, TaskSessionsResponse, VcsInfo, WorkspaceInfo,
 };
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path as FilePath;
 use std::path::PathBuf;
 
@@ -75,6 +77,101 @@ fn loop_driver_task_title_from_labels(
         .map(|title| title.trim())
         .find(|title| !title.is_empty())
         .map(ToOwned::to_owned)
+}
+
+async fn create_executor_startup_anchor_session(
+    state: &AppState,
+    task_id: &str,
+    request: &CreateTaskRequest,
+    executor_label: &str,
+) -> ServerResult<Vec<String>> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now();
+    let now_ms = now.timestamp_millis() as u64;
+    let status_event = SessionEvent::status(SessionStatus::Running, now_ms);
+
+    let mut agent = request.agents.first().cloned().unwrap_or_else(|| AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "default".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    });
+    agent.count = 1;
+
+    let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
+    let internal_session = InternalSession {
+        session: Session {
+            id: session_id.clone(),
+            tenant_id: request.tenant_id.clone(),
+            project_id: request.project_id.clone(),
+            task: TaskInfo {
+                prompt: request.prompt.clone(),
+                attachments: HashMap::new(),
+                labels: request.labels.clone(),
+            },
+            agent,
+            runtime: request.runtime.clone(),
+            workspace: WorkspaceInfo {
+                snapshot_provider: request
+                    .working_copy_mode
+                    .clone()
+                    .unwrap_or_else(|| "in_place".to_string()),
+                mount_path: workspace_path,
+                host: None,
+                devcontainer_details: None,
+            },
+            vcs: VcsInfo {
+                repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                branch: request.repo.branch.clone(),
+                commit: request.repo.commit.clone(),
+            },
+            sandbox: request.sandbox.clone(),
+            llm_provider: request.llm_provider.clone(),
+            status: SessionStatus::Running,
+            started_at: Some(now),
+            ended_at: None,
+            parent_session_ids: vec![],
+            continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            head_snapshot: None,
+            links: SessionLinks {
+                self_link: format!("/api/v1/sessions/{}", session_id),
+                events: format!("/api/v1/sessions/{}/events", session_id),
+                logs: format!("/api/v1/sessions/{}/logs", session_id),
+            },
+        },
+        created_at: now,
+        updated_at: now,
+        logs: vec![],
+        events: vec![status_event],
+        observed_timeline: None,
+        fleet_assignment: None,
+    };
+
+    state
+        .session_store
+        .cache_persisted_session(internal_session, Some(task_id.to_string()))
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                error = %e,
+                task_id = %task_id,
+                executor = executor_label,
+                "Failed to create executor startup anchor session"
+            );
+            ServerError::Internal(format!(
+                "Failed to create {executor_label} startup anchor session: {e}"
+            ))
+        })?;
+
+    Ok(vec![session_id])
 }
 
 /// Validate that a workspace path is within allowed prefixes.
@@ -530,6 +627,7 @@ pub async fn create_task(
     // Use the polymorphic SessionStore from state for session creation.
     // This enables agent spawning when using AcpBridgeSessionStore (in E2E tests),
     // while still supporting other session store implementations.
+    let mut executor_startup_anchor_session_ids = BTreeSet::new();
     let session_ids: Vec<String> = match executor_engine {
         TaskExecutorEngineConfig::Native => {
             // Native executor: Create sessions directly with the designated agent(s).
@@ -603,17 +701,14 @@ pub async fn create_task(
             let loop_agent = loop_driver_agent_for_choices(&request.agents);
             let mut startup_request = request.clone();
             startup_request.working_copy_mode = Some("in_place".to_string());
-            let startup_session_ids =
-                state.session_store.create_session(&startup_request).await.map_err(|e| {
-                    tracing::error!(
-                        error = %e,
-                        task_id = %task_id,
-                        "Failed to create AgentHarbor startup session"
-                    );
-                    ServerError::Internal(format!(
-                        "Failed to create AgentHarbor startup session: {e}"
-                    ))
-                })?;
+            let startup_session_ids = create_executor_startup_anchor_session(
+                &state,
+                &task_id,
+                &startup_request,
+                "AgentHarbor",
+            )
+            .await?;
+            executor_startup_anchor_session_ids.extend(startup_session_ids.iter().cloned());
 
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
                 .working_dir(PathBuf::from(&workspace_path))
@@ -808,10 +903,14 @@ pub async fn create_task(
             // as --parent-session-id for event fan-out.
             let mut startup_request = request.clone();
             startup_request.working_copy_mode = Some("in_place".to_string());
-            let startup_session_ids = state.session_store.create_session(&startup_request).await.map_err(|e| {
-                tracing::error!(error = %e, task_id = %task_id, "Failed to create manager session");
-                ServerError::Internal(format!("Failed to create manager session: {}", e))
-            })?;
+            let startup_session_ids = create_executor_startup_anchor_session(
+                &state,
+                &task_id,
+                &startup_request,
+                "ManagerHarness",
+            )
+            .await?;
+            executor_startup_anchor_session_ids.extend(startup_session_ids.iter().cloned());
 
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
                 .working_dir(PathBuf::from(&workspace_path))
@@ -937,6 +1036,7 @@ pub async fn create_task(
     // (e.g., AcpBridgeSessionStore uses MockControlSessionStore for in-memory state
     // and agent spawning). The database records are needed for the loop driver.
     for (idx, session_id) in session_ids.iter().enumerate() {
+        let is_executor_startup_anchor = executor_startup_anchor_session_ids.contains(session_id);
         let agent = request.agents.get(idx).or(request.agents.first());
 
         // Create minimal session record in the database (satisfies FK constraint)
@@ -953,7 +1053,11 @@ pub async fn create_task(
             pane_left: None,
             pane_right: None,
             pid_agent: None,
-            status: "queued".to_string(),
+            status: if is_executor_startup_anchor {
+                "running".to_string()
+            } else {
+                "queued".to_string()
+            },
             log_path: None,
             workspace_path: request.workspace_path.clone(),
             started_at: chrono::Utc::now().to_rfc3339(),
@@ -988,6 +1092,15 @@ pub async fn create_task(
                 );
                 ServerError::Internal(format!("Failed to associate session with task: {}", e))
             })?;
+
+        if is_executor_startup_anchor {
+            tracing::debug!(
+                task_id = %task_id,
+                session_id = %session_id,
+                "Skipping task launch params for non-executable executor startup anchor"
+            );
+            continue;
+        }
 
         // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
         let task_launch_params = TaskLaunchParamsRecord {
