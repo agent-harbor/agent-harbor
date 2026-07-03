@@ -600,6 +600,11 @@ async fn webui_thin_client_prints_url_without_respawning() {
     // Pre-spawn the daemon in-process. The closure increments `counter`
     // each time it is invoked so we can detect a second spawn.
     let spawn_args = env.serve_args_with_rest(60);
+    let expected_payload_version = ah_cli::daemon::payload_version_for_executable(
+        &std::env::current_exe().expect("locate current test executable"),
+    );
+    let payload_version_guard =
+        EnvVarGuard::set("AH_DAEMON_PAYLOAD_VERSION", &expected_payload_version);
     let prespawn_counter = counter.clone();
     let prespawn_handle = tokio::spawn(async move {
         prespawn_counter.fetch_add(1, Ordering::SeqCst);
@@ -609,6 +614,7 @@ async fn webui_thin_client_prints_url_without_respawning() {
     let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("daemon should advertise REST endpoint");
+    drop(payload_version_guard);
     let rest = pid.rest.clone().unwrap();
     // Wait for control socket too — discovery would otherwise see PID
     // file present but socket not yet bound and try to respawn.

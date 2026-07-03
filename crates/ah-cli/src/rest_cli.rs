@@ -37,7 +37,7 @@ impl LocalDaemonEnsureMode {
     }
 
     fn restart_unhealthy(self) -> bool {
-        matches!(self, Self::Strict)
+        matches!(self, Self::Strict | Self::Observer)
     }
 }
 
@@ -932,6 +932,10 @@ mod tests {
         assert_eq!(
             opts.version_match,
             ah_daemon::client::PayloadVersionMatch::AllowAny
+        );
+        assert!(
+            LocalDaemonEnsureMode::Observer.restart_unhealthy(),
+            "observer commands use only local PID-file discovery and may restart one unhealthy local daemon after the REST session probe fails"
         );
     }
 

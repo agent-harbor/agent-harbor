@@ -572,6 +572,14 @@ async fn cleanup_stale(pid_file: &Path, control_sock: &Path) {
 }
 
 async fn terminate_unreachable_daemon(pid: u32) {
+    if pid == std::process::id() {
+        warn!(
+            pid,
+            "PID file points at the current process; skipping SIGTERM before respawn"
+        );
+        return;
+    }
+
     #[cfg(unix)]
     {
         if pid == std::process::id() {
@@ -896,6 +904,81 @@ mod tests {
         assert!(
             terminated,
             "unreachable live daemon pid should be terminated before respawn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn live_pid_with_missing_control_socket_does_not_signal_current_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+        crate::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &crate::pidfile::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .unwrap();
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let opts = EnsureDaemonOptions {
+            pid_file_path: pid_file.clone(),
+            control_sock_path: control_sock.clone(),
+            spawn_args: vec!["unused-by-inproc-test".into()],
+            spawn_env: Vec::new(),
+            expected_version: None,
+            version_match: PayloadVersionMatch::Exact,
+            overall_timeout: Duration::from_secs(5),
+        };
+        let spawn_count_for_spawner = spawn_count.clone();
+        let res = ensure_daemon_running_for_tests(opts, move |opts| {
+            Box::pin(async move {
+                spawn_count_for_spawner.fetch_add(1, Ordering::SeqCst);
+                if let Some(parent) = opts.control_sock_path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let mut listener = ah_ipc::IpcListener::bind(&opts.control_sock_path)?;
+                tokio::spawn(async move {
+                    while let Ok(stream) = listener.accept().await {
+                        drop(stream);
+                    }
+                });
+                crate::pidfile::write_pid_file_atomic(
+                    &opts.pid_file_path,
+                    &crate::pidfile::DaemonPidFile {
+                        pid: std::process::id(),
+                        version: "test".to_string(),
+                        started_at: chrono::Utc::now().to_rfc3339(),
+                        control_sock: opts.control_sock_path,
+                        rest: None,
+                        fleet: None,
+                        acp_sock: None,
+                        task_manager_sock: None,
+                    },
+                )?;
+                Ok(())
+            })
+        })
+        .await;
+
+        drop(res.expect("client should respawn without signalling itself"));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        let parsed =
+            crate::pidfile::read_pid_file(&pid_file).expect("replacement PID file should exist");
+        assert_eq!(parsed.pid, std::process::id());
+        assert!(
+            control_sock.exists(),
+            "replacement daemon should publish a control socket"
         );
     }
 
