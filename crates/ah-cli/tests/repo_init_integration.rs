@@ -396,17 +396,79 @@ async fn wait_for_background_agent_exit(state_dir: &Path, timeout: Duration) -> 
 }
 
 #[cfg(unix)]
+#[derive(Default)]
+struct RepoInitRunDiagnostics {
+    child_pid: Option<i32>,
+    child_alive_after_wait: Option<bool>,
+    child_last_status: Option<String>,
+    cli_log: Option<PathBuf>,
+    env: Vec<(String, String)>,
+}
+
+#[cfg(unix)]
+struct RepoInitLogArtifacts<'a> {
+    prompt_log: &'a Path,
+    tmux_log: &'a Path,
+    tmux_agent_log: &'a Path,
+    mock_log: &'a Path,
+}
+
+#[cfg(unix)]
 fn write_e2e_log(
     log_path: &Path,
     args: &[String],
     terminal: &str,
-    prompt_log: &Path,
-    tmux_log: &Path,
-    tmux_agent_log: &Path,
-    mock_log: &Path,
+    diagnostics: &RepoInitRunDiagnostics,
+    artifacts: &RepoInitLogArtifacts<'_>,
 ) {
-    let mut content = format!("args: {args:?}\n\nterminal:\n{terminal}\n");
-    for path in [prompt_log, tmux_log, tmux_agent_log, mock_log] {
+    let mut content = format!("args: {args:?}\n");
+    content.push_str("\nchild:\n");
+    match diagnostics.child_pid {
+        Some(pid) => content.push_str(&format!("pid: {pid}\n")),
+        None => content.push_str("pid: unavailable\n"),
+    }
+    match diagnostics.child_alive_after_wait {
+        Some(alive) => content.push_str(&format!("alive_after_wait: {alive}\n")),
+        None => content.push_str("alive_after_wait: unavailable\n"),
+    }
+    match &diagnostics.child_last_status {
+        Some(status) => content.push_str(&format!("last_status: {status}\n")),
+        None => content.push_str("last_status: unavailable\n"),
+    }
+    if let Some(path) = &diagnostics.cli_log {
+        match std::fs::metadata(path) {
+            Ok(metadata) => content.push_str(&format!(
+                "cli_log: {} exists=true bytes={}\n",
+                path.display(),
+                metadata.len()
+            )),
+            Err(err) => content.push_str(&format!(
+                "cli_log: {} exists=false error={err}\n",
+                path.display()
+            )),
+        }
+    } else {
+        content.push_str("cli_log: unavailable\n");
+    }
+
+    if !diagnostics.env.is_empty() {
+        content.push_str("\nchild_env:\n");
+        for (key, value) in &diagnostics.env {
+            content.push_str(&format!("{key}={value:?}\n"));
+        }
+    }
+
+    content.push_str(&format!("\nterminal:\n{terminal}\n"));
+    for path in [
+        diagnostics.cli_log.as_deref(),
+        Some(artifacts.prompt_log),
+        Some(artifacts.tmux_log),
+        Some(artifacts.tmux_agent_log),
+        Some(artifacts.mock_log),
+    ]
+    .into_iter()
+    .flatten()
+    {
         content.push_str(&format!("\n===== {} =====\n", path.display()));
         match std::fs::read_to_string(path) {
             Ok(text) => content.push_str(&text),
@@ -564,6 +626,7 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
 
         let log_dir = persistent_log_dir(&cell_test_name);
         let command_log = log_dir.join(format!("{cell_test_name}.command.log"));
+        let cli_log = log_dir.join(format!("{cell_test_name}.log"));
         let prompt_log = log_dir.join("mock-agent.prompt.log");
         let mock_log = log_dir.join("mock-agent.log");
         let tmux_log = log_dir.join("fake-tmux.log");
@@ -571,17 +634,55 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
         let tmux_state = home.path().join("fake-tmux-state");
         let fake_bin = home.path().join("bin");
         write_fake_tmux(&fake_bin);
+        let log_artifacts = RepoInitLogArtifacts {
+            prompt_log: &prompt_log,
+            tmux_log: &tmux_log,
+            tmux_agent_log: &tmux_agent_log,
+            mock_log: &mock_log,
+        };
+        let child_env = vec![
+            (
+                "AH_HOME".to_string(),
+                home.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_LOG_FILE".to_string(),
+                cli_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_TEST_TMUX_LOG".to_string(),
+                tmux_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_TEST_TMUX_AGENT_LOG".to_string(),
+                tmux_agent_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_TEST_TMUX_STATE_DIR".to_string(),
+                tmux_state.to_string_lossy().into_owned(),
+            ),
+            (
+                "MOCK_AGENT_PROMPT_LOG".to_string(),
+                prompt_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "MOCK_AGENT_EXPECT_PROMPT_CONTAINS".to_string(),
+                format!("Rust library for repo init E2E {}", cell.name),
+            ),
+            ("PATH".to_string(), prepend_path(&fake_bin)),
+            (
+                "AH_TEST_TMUX_CAPTURE_ONLY".to_string(),
+                (if cell.capture_only { "1" } else { "0" }).to_string(),
+            ),
+        ];
+        let setup_diagnostics = RepoInitRunDiagnostics {
+            cli_log: Some(cli_log.clone()),
+            env: child_env.clone(),
+            ..Default::default()
+        };
 
         if cell.expect_prompt_log && !mock_agent.exists() {
-            write_e2e_log(
-                &command_log,
-                &[],
-                "",
-                &prompt_log,
-                &tmux_log,
-                &tmux_agent_log,
-                &mock_log,
-            );
+            write_e2e_log(&command_log, &[], "", &setup_diagnostics, &log_artifacts);
             panic_with_log(
                 &cell_test_name,
                 &command_log,
@@ -626,33 +727,24 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
         args.push(format!("Rust library for repo init E2E {}", cell.name));
 
         let ah_bin = assert_cmd::cargo::cargo_bin!("ah");
-        let mut program = tui_testing::TestedTerminalProgram::new(ah_bin.to_string_lossy())
+        let program = tui_testing::TestedTerminalProgram::new(ah_bin.to_string_lossy())
             .args(args.clone())
             .width(120)
             .height(40)
-            .env("AH_HOME", home.path().to_string_lossy())
-            .env(
-                "AH_LOG_FILE",
-                log_dir.join(format!("{cell_test_name}.log")).to_string_lossy(),
-            )
-            .env("AH_TEST_TMUX_LOG", tmux_log.to_string_lossy())
-            .env("AH_TEST_TMUX_AGENT_LOG", tmux_agent_log.to_string_lossy())
-            .env("AH_TEST_TMUX_STATE_DIR", tmux_state.to_string_lossy())
-            .env("MOCK_AGENT_PROMPT_LOG", prompt_log.to_string_lossy())
-            .env(
-                "MOCK_AGENT_EXPECT_PROMPT_CONTAINS",
-                format!("Rust library for repo init E2E {}", cell.name),
-            )
-            .env("PATH", prepend_path(&fake_bin));
-        if cell.capture_only {
-            program = program.env("AH_TEST_TMUX_CAPTURE_ONLY", "1");
-        } else {
-            program = program.env("AH_TEST_TMUX_CAPTURE_ONLY", "0");
-        }
+            .envs(child_env.clone());
 
         let mut runner = program.spawn().await?;
+        let child_pid = runner.child_pid();
         let terminal = wait_for_runner_exit(&mut runner, Duration::from_secs(90)).await?;
-        if !runner.child_is_alive() && cell.expect_prompt_log {
+        let child_alive_after_wait = runner.child_is_alive();
+        let run_diagnostics = RepoInitRunDiagnostics {
+            child_pid: Some(child_pid),
+            child_alive_after_wait: Some(child_alive_after_wait),
+            child_last_status: runner.child_last_status().map(ToOwned::to_owned),
+            cli_log: Some(cli_log.clone()),
+            env: child_env.clone(),
+        };
+        if !child_alive_after_wait && cell.expect_prompt_log {
             let _ = wait_for_file(&prompt_log, Duration::from_secs(30)).await;
             if let Err(err) =
                 wait_for_background_agent_exit(&tmux_state, Duration::from_secs(30)).await
@@ -661,10 +753,8 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
                     &command_log,
                     &args,
                     &terminal,
-                    &prompt_log,
-                    &tmux_log,
-                    &tmux_agent_log,
-                    &mock_log,
+                    &run_diagnostics,
+                    &log_artifacts,
                 );
                 panic_with_log(
                     &cell_test_name,
@@ -677,13 +767,11 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
             &command_log,
             &args,
             &terminal,
-            &prompt_log,
-            &tmux_log,
-            &tmux_agent_log,
-            &mock_log,
+            &run_diagnostics,
+            &log_artifacts,
         );
 
-        if runner.child_is_alive() {
+        if child_alive_after_wait {
             panic_with_log(
                 &cell_test_name,
                 &command_log,

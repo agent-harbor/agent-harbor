@@ -132,6 +132,14 @@ impl TuiTestRunner {
         false
     }
 
+    pub fn child_pid(&self) -> i32 {
+        0
+    }
+
+    pub fn child_last_status(&self) -> Option<&str> {
+        None
+    }
+
     pub async fn drain_output(&mut self, _idle_ms: u64) -> Result<usize> {
         bail!("tui-testing runner is currently supported only on Unix platforms")
     }
