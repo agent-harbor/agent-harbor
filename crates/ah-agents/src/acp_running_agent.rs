@@ -19,7 +19,8 @@ use ah_acp_bridge::{acp_message_to_session_events, parse_acp_message};
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::AgentActivitySource;
 use ah_running_agent::{
-    AgentCapabilities, AgentInput, RunningAgent, RunningAgentError, RunningAgentResult,
+    AgentCapabilities, AgentInput, CommandRedirect, RunningAgent, RunningAgentError,
+    RunningAgentResult,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -246,6 +247,14 @@ impl RunningAgent for AcpRunningAgent {
             .await
             .map_err(|e| RunningAgentError::Transport(format!("wait_for_exit: {e}")))?;
         Ok(0)
+    }
+
+    async fn set_command_redirect(&self, redirect: CommandRedirect) -> RunningAgentResult<()> {
+        // Delegate to the owned session. `set_command_redirect` only mutates a
+        // small shared slot, so it never blocks on agent I/O.
+        let guard = self.inner.lock().await;
+        guard.set_command_redirect(redirect);
+        Ok(())
     }
 
     async fn is_running(&self) -> bool {

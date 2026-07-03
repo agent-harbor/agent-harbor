@@ -50,6 +50,7 @@
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_manager::{OutputStats, SessionEvent};
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySink, AgentActivitySource, SessionState};
+use ah_running_agent::CommandRedirect;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
@@ -102,27 +103,22 @@ fn write_acp_text_file(
     Ok(full_path)
 }
 
-/// The remote command-exec socket wired into this process's environment by an
-/// `ah ssh` / `ah task --remote` in-place `RemoteSession` (M3 selection hook,
-/// `AH_REMOTE_COMMAND_EXEC_SOCKET`). When present, the ACP client must NOT touch
-/// the local filesystem for the agent's file ops — the agent's view lives on the
-/// REMOTE host. Returns the socket path when remote routing is active.
-///
-/// SSH-Remote-Sessions M12 — fs-write routing: the ACP `fs/write_text_file`
-/// handler runs **in the ACP client process** (`ah agent start` → this crate),
-/// which does NOT carry the AgentFS interpose `LD_PRELOAD` shim — the shim is
-/// forwarded only to the third-party *agent* subprocess (via `--agent-flags`),
-/// never to this writer. So a bare `std::fs::write` here always lands on the
-/// LOCAL disk, even in a remote session. We therefore route the write to the
-/// REMOTE command-exec service (the same leg fix #1 routes ACP `terminal/create`
-/// through), which lands it on the same filesystem view the agent's commands act
-/// on: the real remote disk in in-place mode (provable by an independent SSH
-/// probe), or the shared FsCore overlay in provisioned mode.
-fn remote_command_exec_socket() -> Option<PathBuf> {
-    std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
+// Remote command-exec socket resolution now lives in
+// `terminal_executor::resolve_remote_command_exec_socket`, which gives a
+// session-held `CommandRedirect` precedence over the legacy
+// `AH_REMOTE_COMMAND_EXEC_SOCKET` env var (the M3 selection hook set by an
+// `ah ssh` / `ah task --remote` in-place `RemoteSession`).
+//
+// SSH-Remote-Sessions M12 — fs-write/fs-read routing: the ACP `fs/*` handlers
+// run **in the ACP client process** (`ah agent start` → this crate), which does
+// NOT carry the AgentFS interpose `LD_PRELOAD` shim — the shim is forwarded only
+// to the third-party *agent* subprocess (via `--agent-flags`), never to this
+// writer. So a bare `std::fs::write`/`read` here always lands on the LOCAL disk,
+// even in a remote session. We therefore route file ops to the REMOTE
+// command-exec service (the same leg ACP `terminal/create` routes through),
+// which lands them on the same filesystem view the agent's commands act on: the
+// real remote disk in in-place mode (provable by an independent SSH probe), or
+// the shared FsCore overlay in provisioned mode.
 
 /// Encode bytes as standard (RFC 4648) base64 — a tiny dependency-free encoder so
 /// arbitrary file content travels safely inside an argv-embedded shell command
@@ -416,6 +412,15 @@ pub struct AcpAgentSession {
     /// When Some, this session shares a process with other sessions
     /// When None, this session owns its own subprocess (current behavior)
     shared_process: Option<Arc<SharedAgentProcess>>,
+
+    /// Session-held command redirect. Shared (same `Arc`) with the session's
+    /// [`TerminalCommandExecutor`] so that `set_command_redirect` steers both
+    /// the agent's `terminal/create` routing and the ACP `fs/*` handlers.
+    ///
+    /// Defaults to [`CommandRedirect::Local`], in which case the legacy
+    /// `AH_REMOTE_COMMAND_EXEC_SOCKET` env var remains the transport/fallback —
+    /// so an unset redirect leaves today's behavior unchanged.
+    command_redirect: Arc<std::sync::Mutex<CommandRedirect>>,
 }
 
 impl AcpAgentSession {
@@ -445,6 +450,15 @@ impl AcpAgentSession {
             .initial_state(SessionState::Created)
             .build();
 
+        // Share the redirect slot with the terminal executor so `set_command_redirect`
+        // steers command routing and the fs/* handlers from a single source of truth.
+        // The executor was just created and is uncontended, so `try_lock` succeeds.
+        let command_redirect = entry
+            .executor()
+            .try_lock()
+            .expect("freshly-built terminal executor is uncontended")
+            .command_redirect_handle();
+
         Ok(Self {
             entry,
             config,
@@ -457,6 +471,7 @@ impl AcpAgentSession {
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
+            command_redirect,
         })
     }
 
@@ -499,6 +514,14 @@ impl AcpAgentSession {
             shared_process_clone.add_session(session_id_clone).await;
         });
 
+        // Share the redirect slot with the terminal executor (freshly built,
+        // uncontended) so `set_command_redirect` and the fs/* handlers agree.
+        let command_redirect = entry
+            .executor()
+            .try_lock()
+            .expect("freshly-built terminal executor is uncontended")
+            .command_redirect_handle();
+
         Ok(Self {
             entry,
             config,
@@ -513,12 +536,37 @@ impl AcpAgentSession {
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
+            command_redirect,
         })
     }
 
     /// Check if this session uses a shared process
     pub fn is_shared_process(&self) -> bool {
         self.shared_process.is_some()
+    }
+
+    /// Declare where this session's intercepted commands / file ops must run.
+    ///
+    /// Steers the shared redirect slot that both the terminal executor
+    /// (`terminal/create`) and the ACP `fs/*` handlers consult. Passing
+    /// [`CommandRedirect::Local`] restores the legacy env-var fallback.
+    pub fn set_command_redirect(&self, redirect: CommandRedirect) {
+        if let Ok(mut guard) = self.command_redirect.lock() {
+            *guard = redirect;
+        }
+    }
+
+    /// Resolve the effective remote command-exec socket for this session.
+    ///
+    /// Precedence: the session-held [`CommandRedirect`] wins when set to
+    /// `Remote`; otherwise falls back to the `AH_REMOTE_COMMAND_EXEC_SOCKET`
+    /// env var. Returns `None` when neither is active (local execution).
+    ///
+    /// This is the instance-level analogue of the module's
+    /// `remote_command_exec_socket()` free fn and is what proves the fallback
+    /// precedence in tests.
+    pub fn remote_command_exec_socket(&self) -> Option<PathBuf> {
+        crate::terminal_executor::resolve_remote_command_exec_socket(&self.command_redirect)
     }
 
     /// Start the agent subprocess and perform ACP initialization.
@@ -1865,7 +1913,20 @@ impl AcpAgentSession {
                             // leak onto THIS host's disk. Route to the remote
                             // command-exec service so the agent's edit lands on the
                             // REMOTE filesystem view (see `write_remote_text_file`).
-                            if let Some(socket) = remote_command_exec_socket() {
+                            //
+                            // The socket honors the session-held `CommandRedirect`
+                            // first, then falls back to `AH_REMOTE_COMMAND_EXEC_SOCKET`
+                            // — resolved from the same executor slot the agent's
+                            // `terminal/create` commands use, keeping fs-writes on
+                            // the same filesystem view.
+                            let redirect_socket = {
+                                let handle =
+                                    terminal_executor.lock().await.command_redirect_handle();
+                                crate::terminal_executor::resolve_remote_command_exec_socket(
+                                    &handle,
+                                )
+                            };
+                            if let Some(socket) = redirect_socket {
                                 match write_remote_text_file(&socket, path_str, content).await {
                                     Ok(()) => {
                                         debug!(session_id = %session_id, path = %path_str, socket = %socket.display(), "Wrote file on remote host");
@@ -1929,7 +1990,18 @@ impl AcpAgentSession {
                             // content. Route to the remote command-exec service so
                             // the read reflects the same filesystem view the
                             // agent's writes and commands act on.
-                            if let Some(socket) = remote_command_exec_socket() {
+                            //
+                            // Same precedence as the write path: session-held
+                            // `CommandRedirect` first, then the
+                            // `AH_REMOTE_COMMAND_EXEC_SOCKET` env var.
+                            let redirect_socket = {
+                                let handle =
+                                    terminal_executor.lock().await.command_redirect_handle();
+                                crate::terminal_executor::resolve_remote_command_exec_socket(
+                                    &handle,
+                                )
+                            };
+                            if let Some(socket) = redirect_socket {
                                 match read_remote_text_file(&socket, path_str).await {
                                     Ok(content) => {
                                         debug!(session_id = %session_id, path = %path_str, socket = %socket.display(), "Read file from remote host");
@@ -2663,6 +2735,74 @@ mod tests {
         assert_eq!(session.session_id(), "test-session");
         assert_eq!(session.state(), SessionState::Created);
         assert!(!session.is_ended());
+    }
+
+    /// Proves the command-redirect precedence on `AcpAgentSession`:
+    /// session-held `CommandRedirect::Remote` wins; when `Local`, the
+    /// `AH_REMOTE_COMMAND_EXEC_SOCKET` env var is the fallback; when neither is
+    /// set, `None`.
+    ///
+    /// NOTE: this test mutates a process-global env var, so it is deliberately
+    /// self-contained and restores the prior value on exit. The env var name is
+    /// specific enough that no other test in this crate touches it concurrently.
+    #[tokio::test]
+    async fn command_redirect_precedence_over_env_fallback() {
+        const ENV: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
+        let prior = std::env::var_os(ENV);
+        // Start from a clean slate: neither redirect nor env set.
+        unsafe {
+            std::env::remove_var(ENV);
+        }
+
+        let config = AcpSessionConfig::default();
+        let session =
+            AcpAgentSession::new("redirect-session".to_string(), config).expect("create session");
+
+        // 1. Redirect Local + env unset => None (today's plain-local behavior).
+        assert_eq!(
+            session.remote_command_exec_socket(),
+            None,
+            "no redirect and no env should resolve to None"
+        );
+
+        // 2. Redirect Local + env set => env value (the legacy fallback).
+        let env_socket = PathBuf::from("/tmp/env-command-exec.sock");
+        unsafe {
+            std::env::set_var(ENV, &env_socket);
+        }
+        assert_eq!(
+            session.remote_command_exec_socket(),
+            Some(env_socket.clone()),
+            "with Local redirect the env var must be the fallback"
+        );
+
+        // 3. Redirect Remote => redirect wins even though the env is still set.
+        let redirect_socket = PathBuf::from("/tmp/redirect-command-exec.sock");
+        session.set_command_redirect(CommandRedirect::Remote {
+            command_exec_socket: redirect_socket.clone(),
+            exec_nonce: Some("nonce-123".to_string()),
+        });
+        assert_eq!(
+            session.remote_command_exec_socket(),
+            Some(redirect_socket),
+            "an explicit Remote redirect must take precedence over the env var"
+        );
+
+        // 4. Back to Local => env fallback again (redirect is not sticky).
+        session.set_command_redirect(CommandRedirect::Local);
+        assert_eq!(
+            session.remote_command_exec_socket(),
+            Some(env_socket),
+            "resetting the redirect to Local restores the env fallback"
+        );
+
+        // Restore the prior env state.
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var(ENV, v),
+                None => std::env::remove_var(ENV),
+            }
+        }
     }
 
     /// Verifies emitted events are buffered in the session.

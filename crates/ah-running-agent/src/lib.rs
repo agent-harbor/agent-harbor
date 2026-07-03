@@ -84,6 +84,33 @@ pub enum AgentInput {
     AcpRequest(serde_json::Value),
 }
 
+/// Where an intercepted agent command / file operation should execute.
+///
+/// A [`RunningAgent`] backend can be told, via
+/// [`RunningAgent::set_command_redirect`], to forward the agent's terminal
+/// commands and file operations somewhere other than the local host. When the
+/// redirect is [`CommandRedirect::Local`] (the default) the backend behaves
+/// exactly as it did before this facility existed — for ACP that means the
+/// legacy `AH_REMOTE_COMMAND_EXEC_SOCKET` environment variable remains the
+/// transport/fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CommandRedirect {
+    /// Run locally (today's default).
+    #[default]
+    Local,
+    /// Forward the agent's commands + file ops to a remote command-exec
+    /// service over the given (already-forwarded) socket.
+    Remote {
+        /// Path to the (already-forwarded) command-exec socket to drive.
+        command_exec_socket: std::path::PathBuf,
+        /// Optional exec nonce the remote command-exec service expects. When
+        /// present it is the same value the handlers otherwise obtain from the
+        /// environment/daemon; carried here so a later step can thread it
+        /// through the command-exec transport.
+        exec_nonce: Option<String>,
+    },
+}
+
 /// Static description of what a backend can do.
 ///
 /// Returned by [`RunningAgent::capabilities`]. Clients consult this struct
@@ -110,6 +137,11 @@ pub struct AgentCapabilities {
     /// network, latency applies). Useful for UI affordances and for tests
     /// that need to skip latency-sensitive assertions.
     pub remote: bool,
+
+    /// `set_command_redirect(...)` is honoured (vs. returning `NotSupported`).
+    /// Backends that can route the agent's intercepted commands / file ops to
+    /// a [`CommandRedirect`] target set this `true`.
+    pub command_redirect: bool,
 }
 
 impl AgentCapabilities {
@@ -120,6 +152,7 @@ impl AgentCapabilities {
         permission_callbacks: true,
         raw_terminal_input: false,
         remote: false,
+        command_redirect: true,
     };
 
     /// Capability profile for the PTY backend.
@@ -129,6 +162,7 @@ impl AgentCapabilities {
         permission_callbacks: false,
         raw_terminal_input: true,
         remote: false,
+        command_redirect: false,
     };
 
     /// Capability profile for an in-memory mock (used by tests).
@@ -138,6 +172,7 @@ impl AgentCapabilities {
         permission_callbacks: true,
         raw_terminal_input: true,
         remote: false,
+        command_redirect: false,
     };
 }
 
@@ -237,6 +272,18 @@ pub trait RunningAgent: Send + Sync {
     /// Cheap liveness probe. Implementations should not perform I/O here;
     /// this is intended for UI polling at human-perceptible cadence.
     async fn is_running(&self) -> bool;
+
+    /// Declare where the agent's intercepted commands / file ops must run.
+    ///
+    /// Backends that cannot honor a redirect return [`RunningAgentError::NotSupported`]
+    /// (the default). Backends advertising `command_redirect: true` in
+    /// [`AgentCapabilities`] store the redirect and consult it when routing the
+    /// agent's terminal commands and file operations. Passing
+    /// [`CommandRedirect::Local`] restores the default (local / env-fallback)
+    /// behavior.
+    async fn set_command_redirect(&self, _redirect: CommandRedirect) -> RunningAgentResult<()> {
+        Err(RunningAgentError::not_supported("set_command_redirect"))
+    }
 }
 
 /// Type alias for a dyn-trait pointer to a running agent.
@@ -282,5 +329,17 @@ mod tests {
     fn not_supported_helper_carries_message() {
         let err = RunningAgentError::not_supported("set_model");
         assert!(err.to_string().contains("set_model"));
+    }
+
+    #[test]
+    fn command_redirect_defaults_to_local() {
+        assert_eq!(CommandRedirect::default(), CommandRedirect::Local);
+    }
+
+    #[test]
+    fn only_acp_preset_advertises_command_redirect() {
+        const { assert!(AgentCapabilities::ACP.command_redirect) };
+        const { assert!(!AgentCapabilities::PTY.command_redirect) };
+        const { assert!(!AgentCapabilities::MOCK.command_redirect) };
     }
 }

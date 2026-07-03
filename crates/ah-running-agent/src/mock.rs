@@ -244,6 +244,7 @@ mod tests {
             permission_callbacks: false,
             raw_terminal_input: false,
             remote: false,
+            command_redirect: false,
         };
         let agent = MockRunningAgent::with_capabilities("s3", vec![], cap);
         let err = agent
@@ -257,6 +258,23 @@ mod tests {
             .respond_to_permission("req-1", true)
             .await
             .expect_err("must reject permissions");
+        assert!(matches!(err, RunningAgentError::NotSupported(_)));
+    }
+
+    #[tokio::test]
+    async fn mock_rejects_command_redirect_by_default() {
+        use crate::CommandRedirect;
+        let agent = MockRunningAgent::new("s-redirect", vec![]);
+        // The mock relies on the trait's default `set_command_redirect`, which
+        // returns NotSupported — mirroring a backend that cannot honor a
+        // redirect.
+        let err = agent
+            .set_command_redirect(CommandRedirect::Remote {
+                command_exec_socket: std::path::PathBuf::from("/tmp/x.sock"),
+                exec_nonce: None,
+            })
+            .await
+            .expect_err("mock must reject command redirect");
         assert!(matches!(err, RunningAgentError::NotSupported(_)));
     }
 

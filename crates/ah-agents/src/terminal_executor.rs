@@ -79,6 +79,7 @@
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_manager::OutputStats;
 use ah_recorder::passthrough_recorder::{ExitStatus, PassthroughRecorderShutdown};
+use ah_running_agent::CommandRedirect;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,36 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::paths::default_session_socket_dir;
+
+/// Resolve the effective remote command-exec socket, giving a session-held
+/// [`CommandRedirect`] precedence over the legacy
+/// `AH_REMOTE_COMMAND_EXEC_SOCKET` environment variable.
+///
+/// Precedence:
+/// 1. `CommandRedirect::Remote { command_exec_socket, .. }` → that socket.
+/// 2. `CommandRedirect::Local` (the default) → the env var, when set/non-empty.
+/// 3. neither → `None` (local execution).
+///
+/// This is the single source of truth shared by `create_terminal` and the ACP
+/// `fs/*` handlers, so that setting a redirect on the session routes commands
+/// and file ops consistently while an unset redirect preserves the historical
+/// env-var behavior byte-for-byte.
+pub(crate) fn resolve_remote_command_exec_socket(
+    redirect: &std::sync::Mutex<CommandRedirect>,
+) -> Option<PathBuf> {
+    if let Ok(guard) = redirect.lock() {
+        if let CommandRedirect::Remote {
+            command_exec_socket,
+            ..
+        } = &*guard
+        {
+            return Some(command_exec_socket.clone());
+        }
+    }
+    std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
 
 /// Configuration for the terminal command executor.
 #[derive(Debug, Clone)]
@@ -221,6 +252,16 @@ impl TerminalHandle {
 pub struct TerminalCommandExecutor {
     config: TerminalExecConfig,
     active_terminals: Arc<Mutex<HashMap<String, TerminalHandle>>>,
+    /// Session-held command redirect. When [`CommandRedirect::Remote`], the
+    /// agent's `terminal/create` commands are routed to the given command-exec
+    /// socket instead of the `AH_REMOTE_COMMAND_EXEC_SOCKET` env var. When
+    /// [`CommandRedirect::Local`] (the default) `create_terminal` falls back to
+    /// the env var, preserving the legacy behavior byte-for-byte.
+    ///
+    /// Held behind a plain `std::sync::Mutex` (not a tokio mutex) because it is
+    /// a tiny, rarely-written value read from both async and dedicated-thread
+    /// (`create_terminal`) contexts.
+    command_redirect: Arc<std::sync::Mutex<CommandRedirect>>,
 }
 
 impl TerminalCommandExecutor {
@@ -238,7 +279,28 @@ impl TerminalCommandExecutor {
         Self {
             config,
             active_terminals: Arc::new(Mutex::new(HashMap::new())),
+            command_redirect: Arc::new(std::sync::Mutex::new(CommandRedirect::default())),
         }
+    }
+
+    /// Shared handle to this executor's command-redirect slot.
+    ///
+    /// `AcpAgentSession` grabs this at construction so its
+    /// `set_command_redirect` mutates the same slot `create_terminal` reads,
+    /// and so the ACP `fs/*` handlers (which also carry the executor) resolve
+    /// the same redirect.
+    pub fn command_redirect_handle(&self) -> Arc<std::sync::Mutex<CommandRedirect>> {
+        Arc::clone(&self.command_redirect)
+    }
+
+    /// Resolve the effective remote command-exec socket for command routing.
+    ///
+    /// Precedence: the session-held [`CommandRedirect`] wins when it is
+    /// [`CommandRedirect::Remote`]; otherwise (redirect still `Local`) fall
+    /// back to the `AH_REMOTE_COMMAND_EXEC_SOCKET` env var. Returns `None` when
+    /// neither is set — the plain local-PTY path.
+    fn resolved_remote_socket(&self) -> Option<PathBuf> {
+        resolve_remote_command_exec_socket(&self.command_redirect)
     }
 
     /// Build command and arguments for sandbox-wrapped execution (Linux only).
@@ -444,17 +506,20 @@ impl TerminalCommandExecutor {
         let effective_cwd =
             cwd.map(|p| p.to_path_buf()).or_else(|| self.config.default_cwd.clone());
 
-        // SSH-Remote-Sessions M3/M12: when a remote command-exec socket is wired
-        // into our process environment (`AH_REMOTE_COMMAND_EXEC_SOCKET`, set by an
-        // `ah ssh` / `ah task --remote` in-place RemoteSession), the agent's ACP
-        // `terminal/create` command must execute on the REMOTE host's filesystem
-        // via the daemon's command-exec service — NOT in a local PTY. This mirrors
-        // the selection hook in `crates/ah-tui/src/record.rs` (the native-exec
-        // passthrough path). We connect to that socket below and drive the
-        // recorder via `PassthroughRecorder::from_remote_command_exec`.
-        let remote_cmd_socket: Option<PathBuf> = std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        // SSH-Remote-Sessions M3/M12: when a remote command-exec socket is
+        // active, the agent's ACP `terminal/create` command must execute on the
+        // REMOTE host's filesystem via the daemon's command-exec service — NOT
+        // in a local PTY. This mirrors the selection hook in
+        // `crates/ah-tui/src/record.rs` (the native-exec passthrough path). We
+        // connect to that socket below and drive the recorder via
+        // `PassthroughRecorder::from_remote_command_exec`.
+        //
+        // The socket is resolved with the session-held `CommandRedirect` taking
+        // precedence over the legacy `AH_REMOTE_COMMAND_EXEC_SOCKET` env var
+        // (set by an `ah ssh` / `ah task --remote` in-place RemoteSession). When
+        // no redirect has been set the resolution falls back to the env var, so
+        // the historical behavior is preserved byte-for-byte.
+        let remote_cmd_socket: Option<PathBuf> = self.resolved_remote_socket();
 
         // Build the effective command and args. For LOCAL execution we may wrap
         // the command with `ah agent sandbox` (Linux). For REMOTE execution the

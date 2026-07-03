@@ -267,6 +267,7 @@ impl MockRemoteAgentTransport {
                 permission_callbacks: true,
                 raw_terminal_input: false,
                 remote: true,
+                command_redirect: false,
             },
             scripted_events: TokioMutex::new(scripted_events),
             recorded_inputs: Arc::new(TokioMutex::new(Vec::new())),

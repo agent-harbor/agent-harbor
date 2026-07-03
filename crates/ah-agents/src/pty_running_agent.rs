@@ -39,7 +39,8 @@ use ah_core::observed_events::ObservedEventKind;
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{LogLevel, ToolStatus};
 use ah_running_agent::{
-    AgentCapabilities, AgentInput, RunningAgent, RunningAgentError, RunningAgentResult,
+    AgentCapabilities, AgentInput, CommandRedirect, RunningAgent, RunningAgentError,
+    RunningAgentResult,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -382,6 +383,19 @@ impl RunningAgent for PtyRunningAgent {
             }
             self.exit_signal.notified().await;
         }
+    }
+
+    async fn set_command_redirect(&self, _redirect: CommandRedirect) -> RunningAgentResult<()> {
+        // `PtyRunningAgent` wraps only a byte writer into an already-spawned
+        // agent's PTY — it does NOT own the process spawn, so there is nothing
+        // here to redirect the agent's commands/file ops through yet. Honestly
+        // returning `NotSupported` (rather than silently storing an ignored
+        // value) keeps `command_redirect: false` in `AgentCapabilities::PTY`
+        // truthful. Redirect injection at PTY-spawn time is a later step
+        // (tracked in specs/Public/RunningAgent.md).
+        Err(RunningAgentError::not_supported(
+            "PtyRunningAgent: command redirect requires PTY-spawn injection (TODO)",
+        ))
     }
 
     async fn is_running(&self) -> bool {
