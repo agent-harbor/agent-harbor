@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Implement M1 (the agentic loop + --loop scaffolding) first, by hand — it is mostly prompt engineering — then use `ah implement --loop=agentic` (in-place, no-sandbox) to build M2–M6.
   :last_updated: 2026-07-03
-  :current_milestone: M1
+  :current_milestone: M2
   :END:
 
 * Introduction
