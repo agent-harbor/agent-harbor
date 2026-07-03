@@ -218,20 +218,21 @@ pub async fn serve_command_exec_connection_tracked<S>(
     }
 
     // 3. Spawn the child under a PTY using the shared ah-recorder backend.
+    //
+    // Pass the requested cwd EXPLICITLY on the config (concurrency-safe) rather
+    // than mutating the daemon's process-global `current_dir`. This daemon
+    // serves many overlapping command-exec connections (e.g. goose forks a Node
+    // runtime, git, ripgrep, a persistent shell); a shared `set_current_dir`
+    // guard raced across those concurrent spawns — one connection's restore
+    // could reset the cwd while another's `spawn_command` was mid-flight,
+    // producing spurious "failed to spawn child under PTY" errors under load.
     let pty_config = PtyRecorderConfig {
         cols: req.cols,
         rows: req.rows,
         env_vars: env,
+        cwd: cwd.as_ref().map(PathBuf::from),
         ..Default::default()
     };
-
-    // The PtyRecorder uses the *daemon's* current_dir unless we set it. The
-    // recorder backend reads `std::env::current_dir()`; honor the requested cwd
-    // by setting it for this spawn. We restore it afterwards to avoid leaking a
-    // process-global change across concurrent spawns by serializing spawns is
-    // not needed because portable-pty reads cwd at spawn — but to stay correct
-    // under concurrency we set cwd via a guard.
-    let _cwd_guard = cwd.as_ref().map(|c| CwdGuard::set(PathBuf::from(c)));
 
     let spawn_result = PtyRecorder::spawn(&program, &args, pty_config);
     let (mut recorder, mut event_rx) = match spawn_result {
@@ -243,7 +244,6 @@ pub async fn serve_command_exec_connection_tracked<S>(
             return;
         }
     };
-    drop(_cwd_guard);
 
     let pid = recorder.child_pid().unwrap_or(0);
 
@@ -377,31 +377,6 @@ async fn relay_pty_events<W>(
             PtyEvent::Error(err) => {
                 warn!(component = COMPONENT, error = %err, "remote PTY error");
             }
-        }
-    }
-}
-
-/// Process-global current-directory guard. portable-pty reads
-/// `std::env::current_dir()` at spawn time, so to honor a requested cwd we set
-/// it for the duration of the spawn and restore it afterwards.
-struct CwdGuard {
-    previous: Option<PathBuf>,
-}
-
-impl CwdGuard {
-    fn set(dir: PathBuf) -> Self {
-        let previous = std::env::current_dir().ok();
-        if let Err(e) = std::env::set_current_dir(&dir) {
-            warn!(component = COMPONENT, dir = %dir.display(), error = %e, "failed to set cwd for spawn");
-        }
-        Self { previous }
-    }
-}
-
-impl Drop for CwdGuard {
-    fn drop(&mut self) {
-        if let Some(ref prev) = self.previous {
-            let _ = std::env::set_current_dir(prev);
         }
     }
 }

@@ -29,6 +29,13 @@ pub struct PtyRecorderConfig {
     pub capture_input: bool,
     /// Environment variables to set for the spawned process
     pub env_vars: Vec<(String, String)>,
+    /// Working directory for the spawned child. When `None`, the child inherits
+    /// the launching process's current directory. Setting this per-spawn avoids
+    /// mutating the process-global cwd, which is essential for concurrent
+    /// spawns (e.g. the remote command-exec daemon serving many overlapping
+    /// requests): a shared `set_current_dir` would race across spawns and cause
+    /// spurious "failed to spawn child under PTY" errors.
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 pub const RECORDED_CHILD_DEFAULT_RUST_LOG: &str = "error";
@@ -74,6 +81,7 @@ impl Default for PtyRecorderConfig {
             read_buffer_size: 8192,
             capture_input: false,
             env_vars: Vec::new(),
+            cwd: None,
         }
     }
 }
@@ -210,8 +218,17 @@ impl PtyRecorder {
         // Build command
         let mut cmd_builder = CommandBuilder::new(cmd);
         cmd_builder.args(args);
-        if let Ok(cwd) = std::env::current_dir() {
-            cmd_builder.cwd(cwd.as_os_str());
+        // Prefer an explicit per-spawn cwd (concurrency-safe); fall back to the
+        // launching process's cwd only when the caller did not request one.
+        // This lets concurrent callers (the remote command-exec daemon) target
+        // distinct working directories without racing on the process-global cwd.
+        match config.cwd.as_ref() {
+            Some(cwd) => cmd_builder.cwd(cwd.as_os_str()),
+            None => {
+                if let Ok(cwd) = std::env::current_dir() {
+                    cmd_builder.cwd(cwd.as_os_str());
+                }
+            }
         }
 
         // Inherit the launching process's environment.
@@ -1322,5 +1339,60 @@ mod tests {
         assert_eq!(snapshot.label.as_deref(), Some("write"));
 
         Ok(())
+    }
+
+    /// Concurrent spawns must each honor their OWN `PtyRecorderConfig.cwd`.
+    ///
+    /// Regression guard: the remote command-exec daemon used to satisfy a
+    /// requested cwd by mutating the process-global `set_current_dir` around
+    /// each spawn (a `CwdGuard`). Because `portable-pty` reads the process cwd
+    /// at spawn time, overlapping spawns raced on that global — a child could
+    /// launch in the wrong directory, or a concurrent guard's restore could
+    /// reset the cwd mid-spawn and `spawn_command` failed outright with
+    /// "failed to spawn child under PTY". This manifested as goose (which forks
+    /// many concurrent helpers) flaking under load. With a per-config `cwd`
+    /// each spawn is independent. Launch many at once in distinct dirs and
+    /// assert every child ran in its assigned directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_spawns_honor_distinct_per_config_cwd() {
+        use tempfile::TempDir;
+
+        // Distinct temp dirs; canonicalize so `pwd -P` (physical path, symlinks
+        // resolved — e.g. macOS /tmp -> /private/tmp) matches what we assert.
+        let dirs: Vec<TempDir> = (0..8).map(|_| TempDir::new().unwrap()).collect();
+        let expected: Vec<std::path::PathBuf> =
+            dirs.iter().map(|d| d.path().canonicalize().unwrap()).collect();
+
+        let mut handles = Vec::new();
+        for want in expected {
+            handles.push(tokio::task::spawn_blocking(move || {
+                let config = PtyRecorderConfig {
+                    cwd: Some(want.clone()),
+                    ..Default::default()
+                };
+                let (recorder, mut rx) =
+                    PtyRecorder::spawn("sh", &["-c".to_string(), "pwd -P".to_string()], config)
+                        .expect("spawn under PTY must succeed even under concurrency");
+                let capture = recorder.start_capture();
+                // Drain output until the child exits and the PTY hits EOF.
+                let mut out = Vec::new();
+                while let Some(ev) = rx.blocking_recv() {
+                    if let PtyEvent::Data(d) = ev {
+                        out.extend_from_slice(&d);
+                    }
+                }
+                let _ = capture.join();
+                (want, String::from_utf8_lossy(&out).into_owned())
+            }));
+        }
+
+        for h in handles {
+            let (want, got) = h.await.unwrap();
+            assert!(
+                got.contains(want.to_str().unwrap()),
+                "child must run in its per-config cwd {want:?}; got PTY output {got:?}"
+            );
+        }
     }
 }
