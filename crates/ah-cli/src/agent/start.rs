@@ -12945,6 +12945,18 @@ AH_AGENT_NIX_DEVELOP = "always"
             .unwrap_or(false)
     }
 
+    /// Probe the host for the QEMU/KVM backend's required binaries.
+    #[allow(dead_code)] // platform-gated helper; gating conditions evolve
+    fn host_has_qemu_kvm() -> bool {
+        std::process::Command::new("qemu-img")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
     /// `--vm-orchestrator` validation accepts the new `tart` value and
     /// rejects unknown ones.
     #[test]
@@ -13285,19 +13297,23 @@ AH_AGENT_NIX_DEVELOP = "always"
         {
             #[cfg(target_os = "linux")]
             {
-                match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
-                    Ok(qemu) if qemu.is_available() => match result {
-                        Ok(orch) => assert_eq!(
-                            orch.id(),
-                            "qemu",
-                            "auto + linux guest on Linux should select QEMU/KVM; got id={}",
-                            orch.id()
-                        ),
+                if host_has_qemu_kvm() {
+                    match result {
+                        Ok(orch) => {
+                            assert_eq!(
+                                orch.id(),
+                                "qemu",
+                                "auto + linux guest on Linux must select QEMU/KVM; got id={}",
+                                orch.id()
+                            );
+                        }
                         Err(e) => panic!(
-                            "auto + linux guest on Linux must succeed when QEMU/KVM is available: {e}"
+                            "auto + linux guest on Linux must succeed when QEMU/KVM is installed: {}",
+                            e
                         ),
-                    },
-                    _ => match result {
+                    }
+                } else {
+                    match result {
                         Err(e) => {
                             let msg = e.to_string();
                             assert!(
@@ -13310,7 +13326,7 @@ AH_AGENT_NIX_DEVELOP = "always"
                              got orchestrator id={}",
                             orch.id()
                         ),
-                    },
+                    }
                 }
             }
 
@@ -13325,7 +13341,7 @@ AH_AGENT_NIX_DEVELOP = "always"
                         );
                     }
                     Ok(orch) => panic!(
-                        "auto must fail on this platform where no backend is wired in; \
+                        "auto must fail off macOS/Linux where no backend is wired in; \
                          got orchestrator id={}",
                         orch.id()
                     ),

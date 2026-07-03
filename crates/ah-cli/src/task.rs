@@ -3138,6 +3138,7 @@ impl TaskResumeArgs {
 #[allow(clippy::disallowed_methods, clippy::items_after_test_module)]
 mod tests {
     use super::*;
+    use ah_fs_snapshots::FsSnapshotProvider;
     use clap::Parser;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3192,6 +3193,208 @@ mod tests {
         Database::open(&db_url, &Default::default())
             .await
             .expect("open isolated task tracking database")
+    }
+
+    struct TestFsSnapshotsDaemon {
+        socket_path: PathBuf,
+        child: Option<std::process::Child>,
+        log_path: PathBuf,
+    }
+
+    impl TestFsSnapshotsDaemon {
+        fn existing(socket_path: PathBuf) -> Self {
+            let log_path = socket_path
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join("logs")
+                .join("ah-fs-snapshots-daemon.log");
+            Self {
+                socket_path,
+                child: None,
+                log_path,
+            }
+        }
+
+        fn start(socket_path: PathBuf, log_dir: &Path, allowed_zfs_dataset: &str) -> Result<Self> {
+            let daemon_bin = sibling_target_binary("ah-fs-snapshots-daemon");
+            assert!(
+                daemon_bin.exists(),
+                "ah-fs-snapshots-daemon binary not found at {}",
+                daemon_bin.display()
+            );
+
+            if let Some(parent) = socket_path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create daemon socket dir {}", parent.display()))?;
+            }
+            if socket_path.exists() {
+                fs::remove_file(&socket_path).with_context(|| {
+                    format!("remove stale daemon socket {}", socket_path.display())
+                })?;
+            }
+            for sidecar in [
+                socket_path.with_extension("pid"),
+                socket_path.with_extension("unit"),
+            ] {
+                if sidecar.exists() {
+                    fs::remove_file(&sidecar).with_context(|| {
+                        format!("remove stale daemon sidecar {}", sidecar.display())
+                    })?;
+                }
+            }
+
+            fs::create_dir_all(log_dir)
+                .with_context(|| format!("create daemon log dir {}", log_dir.display()))?;
+            let log_path = log_dir.join("ah-fs-snapshots-daemon.log");
+            let stdout = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .with_context(|| format!("open daemon log {}", log_path.display()))?;
+            let stderr = stdout
+                .try_clone()
+                .with_context(|| format!("clone daemon log {}", log_path.display()))?;
+
+            let mut child = Command::new(&daemon_bin)
+                .arg("--socket-path")
+                .arg(&socket_path)
+                .arg("--log-dir")
+                .arg(log_dir)
+                .arg("--log-level")
+                .arg("debug")
+                .arg("--allowed-zfs-dataset")
+                .arg(allowed_zfs_dataset)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(stdout))
+                .stderr(std::process::Stdio::from(stderr))
+                .spawn()
+                .with_context(|| {
+                    format!("spawn ah-fs-snapshots-daemon {}", daemon_bin.display())
+                })?;
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if daemon_socket_responds(&socket_path) {
+                    return Ok(Self {
+                        socket_path,
+                        child: Some(child),
+                        log_path,
+                    });
+                }
+                if let Some(status) = child.try_wait().context("poll daemon child")? {
+                    anyhow::bail!(
+                        "ah-fs-snapshots-daemon exited before accepting connections ({status}); log={}",
+                        log_path.display()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!(
+                "ah-fs-snapshots-daemon did not accept connections at {} within 10s; log={}",
+                socket_path.display(),
+                log_path.display()
+            )
+        }
+
+        fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+
+        fn log_path(&self) -> &Path {
+            &self.log_path
+        }
+    }
+
+    impl Drop for TestFsSnapshotsDaemon {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&self.socket_path);
+                let _ = fs::remove_file(self.socket_path.with_extension("pid"));
+                let _ = fs::remove_file(self.socket_path.with_extension("unit"));
+            }
+        }
+    }
+
+    struct ZfsSnapshotCleanup {
+        snapshot_ids: Vec<String>,
+    }
+
+    impl ZfsSnapshotCleanup {
+        fn new(snapshot_ids: Vec<String>) -> Self {
+            Self { snapshot_ids }
+        }
+    }
+
+    impl Drop for ZfsSnapshotCleanup {
+        fn drop(&mut self) {
+            let provider = ah_fs_snapshots::ZfsProvider::new();
+            for snapshot_id in &self.snapshot_ids {
+                let _ = provider.cleanup(snapshot_id);
+            }
+        }
+    }
+
+    fn sibling_target_binary(name: &str) -> PathBuf {
+        get_ah_binary_path()
+            .parent()
+            .expect("ah binary should have a target dir")
+            .join(name)
+    }
+
+    fn daemon_socket_responds(socket_path: &Path) -> bool {
+        Command::new(sibling_target_binary("ah-fs-snapshots-daemonctl"))
+            .arg("--socket-path")
+            .arg(socket_path)
+            .arg("ping")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn ensure_zfs_snapshot_daemon(
+        log_dir: &Path,
+        allowed_zfs_dataset: &str,
+    ) -> Result<TestFsSnapshotsDaemon> {
+        let socket_path = std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(ah_domain_types::get_default_socket_path);
+
+        if daemon_socket_responds(&socket_path) {
+            return Ok(TestFsSnapshotsDaemon::existing(socket_path));
+        }
+
+        TestFsSnapshotsDaemon::start(socket_path, log_dir, allowed_zfs_dataset)
+    }
+
+    fn unique_task_test_log_dir(test_name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let dir = PathBuf::from("target/test-logs/ah-cli-task").join(format!(
+            "{}-{}-{}",
+            test_name,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create task test log dir");
+        dir
+    }
+
+    fn zfs_snapshot_ids_for(path: &Path) -> Result<HashSet<String>> {
+        let provider = ah_fs_snapshots::ZfsProvider::new();
+        provider
+            .list_snapshots(path)
+            .map(|snapshots| snapshots.into_iter().map(|snapshot| snapshot.snapshot.id).collect())
+            .map_err(|error| anyhow::anyhow!(error))
     }
 
     fn base_task_args() -> TaskCreateArgs {
@@ -6057,6 +6260,7 @@ exit {}
     #[test]
     fn integration_test_agent_start_fs_snapshots() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
+        let log_dir = unique_task_test_log_dir("integration_test_agent_start_fs_snapshots");
 
         // Get the ZFS test filesystem mount point (platform-specific)
         let zfs_test_mount = match crate::test_config::get_zfs_test_mount_point() {
@@ -6067,6 +6271,11 @@ exit {}
                 return Ok(());
             }
         };
+        let zfs_dataset = crate::test_config::zfs::dataset_path();
+        let daemon = ensure_zfs_snapshot_daemon(&log_dir, &zfs_dataset)?;
+        let _daemon_socket_env =
+            EnvVarGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
+        let _snapshot_provider_env = EnvVarGuard::set_str("AH_SNAPSHOT_PROVIDER", "zfs");
 
         // Create a subdirectory for this test
         let repo_dir = zfs_test_mount.join("agent_start_fs_test");
@@ -6078,6 +6287,7 @@ exit {}
         // Initialize git repo using the shared helper
         ah_repo::test_helpers::initialize_git_repo(&repo_dir)
             .map_err(|e| anyhow::anyhow!("Failed to initialize git repo: {}", e))?;
+        let baseline_snapshot_ids = zfs_snapshot_ids_for(&repo_dir)?;
 
         // Build the checkpoint command with full path to ah binary
         let ah_binary_path = get_ah_binary_path().to_string_lossy().to_string();
@@ -6116,18 +6326,28 @@ exit {}
         // Set AH_HOME for database operations
         cmd.env("AH_HOME", ah_home_dir.path());
 
-        // Pass the daemon socket path from the test's worktree context.
-        // Without this, the subprocess would try to find a daemon socket based on
-        // the test repo's path (agent_start_fs_test), which doesn't have its own daemon.
-        // We want it to use the daemon running for this development worktree.
-        let daemon_socket = ah_domain_types::get_default_socket_path();
-        cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket);
-        eprintln!("Using daemon socket: {}", daemon_socket.display());
+        // Force the checkpoint hook to exercise the ZFS provider under the
+        // test-owned daemon. Leaving provider selection on `auto` can silently
+        // fall back to Git when the privileged daemon is absent, while this
+        // test verifies the ZFS-backed snapshot path specifically.
+        cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
+        cmd.env("AH_SNAPSHOT_PROVIDER", "zfs");
+        eprintln!(
+            "Using daemon socket: {} (daemon log: {})",
+            daemon.socket_path().display(),
+            daemon.log_path().display()
+        );
 
         let output = cmd.output()?;
         let status = output.status;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout_log = log_dir.join("mock-agent.stdout.log");
+        let stderr_log = log_dir.join("mock-agent.stderr.log");
+        fs::write(&stdout_log, &output.stdout)
+            .with_context(|| format!("write {}", stdout_log.display()))?;
+        fs::write(&stderr_log, &output.stderr)
+            .with_context(|| format!("write {}", stderr_log.display()))?;
 
         // Check if test should be skipped due to missing Python dependencies
         if stderr.contains("PyYAML not available") || stdout.contains("PyYAML not available") {
@@ -6140,7 +6360,10 @@ exit {}
         // The command should succeed
         assert!(
             status.success(),
-            "Agent start with FS snapshots should succeed, stderr: {}",
+            "Agent start with FS snapshots should succeed (stdout log: {}, stderr log: {}, daemon log: {}), stderr: {}",
+            stdout_log.display(),
+            stderr_log.display(),
+            daemon.log_path().display(),
             stderr
         );
 
@@ -6158,56 +6381,53 @@ exit {}
             "hello.py should contain expected content from demo scenario"
         );
 
-        // Verify that snapshots were created during agent execution
-        // The demo scenario should create 2 checkpoints (one for each agentToolUse step)
-        let provider = ah_fs_snapshots::provider_for(&repo_dir)?;
+        // Verify that the demo scenario created two new ZFS checkpoints (one
+        // for each agentToolUse step), and don't count stale snapshots that
+        // were already present on the shared test dataset.
+        let provider = ah_fs_snapshots::ZfsProvider::new();
+        let snapshots = provider.list_snapshots(&repo_dir)?;
+        let new_snapshots: Vec<_> = snapshots
+            .into_iter()
+            .filter(|snapshot| !baseline_snapshot_ids.contains(&snapshot.snapshot.id))
+            .collect();
+        let cleanup_ids: Vec<String> =
+            new_snapshots.iter().map(|snapshot| snapshot.snapshot.id.clone()).collect();
+        let _snapshot_cleanup = ZfsSnapshotCleanup::new(cleanup_ids);
 
-        // Try to list snapshots - this requires the daemon to be running
-        match provider.list_snapshots(&repo_dir) {
-            Ok(snapshots) => {
-                eprintln!("Found {} snapshots for the session", snapshots.len());
+        eprintln!(
+            "Found {} new ZFS snapshots for the session (baseline={}, log={})",
+            new_snapshots.len(),
+            baseline_snapshot_ids.len(),
+            log_dir.display()
+        );
 
-                // The demo scenario creates snapshots for agentToolUse events
-                // With the daemon running, it may create additional snapshots (initial, etc.)
-                assert!(
-                    snapshots.len() >= 2,
-                    "Demo scenario should create at least 2 snapshots, found {}. \
-                    Make sure the daemon is running: just restart-ah-fs-snapshots-daemon",
-                    snapshots.len()
-                );
+        assert!(
+            new_snapshots.len() >= 2,
+            "Demo scenario should create at least 2 new ZFS snapshots, found {} \
+             (baseline={}, stdout log: {}, stderr log: {}, daemon log: {})",
+            new_snapshots.len(),
+            baseline_snapshot_ids.len(),
+            stdout_log.display(),
+            stderr_log.display(),
+            daemon.log_path().display()
+        );
 
-                // Verify that all snapshots have proper metadata
-                for snapshot in &snapshots {
-                    use ah_fs_snapshots::SnapshotProviderKind;
-                    assert_eq!(
-                        snapshot.snapshot.provider,
-                        SnapshotProviderKind::Zfs,
-                        "All snapshots should be ZFS snapshots"
-                    );
-                    assert!(
-                        snapshot.snapshot.id.contains("AH_test_zfs/test_dataset"),
-                        "Snapshot ID should contain the dataset name"
-                    );
-                    assert!(
-                        snapshot.created_at > 0,
-                        "Snapshot should have a valid creation timestamp"
-                    );
-                }
-
-                eprintln!(
-                    "✓ Verified {} ZFS snapshots created during agent execution",
-                    snapshots.len()
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "⚠️  Could not verify snapshots (daemon may not be running): {}",
-                    e
-                );
-                eprintln!(
-                    "✓ Agent execution completed successfully, but snapshot verification skipped"
-                );
-            }
+        for snapshot in &new_snapshots {
+            use ah_fs_snapshots::SnapshotProviderKind;
+            assert_eq!(
+                snapshot.snapshot.provider,
+                SnapshotProviderKind::Zfs,
+                "All new snapshots should be ZFS snapshots"
+            );
+            assert!(
+                snapshot.snapshot.id.starts_with(&format!("{zfs_dataset}@")),
+                "Snapshot ID should belong to dataset {zfs_dataset}: {}",
+                snapshot.snapshot.id
+            );
+            assert!(
+                snapshot.created_at > 0,
+                "Snapshot should have a valid creation timestamp"
+            );
         }
 
         // Cleanup: remove the test directory
