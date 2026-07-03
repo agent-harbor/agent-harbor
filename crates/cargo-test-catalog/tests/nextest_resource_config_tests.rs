@@ -21,6 +21,7 @@ const PTY_GROUP: &str = "pty-terminal-sessions";
 const UNIFIED_E2E_ORCHESTRATOR_GROUP: &str = "unified-e2e-orchestrator";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
+const REPO_INIT_MOCK_PROVIDER_TEST: &str = "repo_init_runs_agent_session_with_mock_provider";
 const IDE_E2E_HARNESS_EDITOR_SELECTOR: &str = "package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)";
 const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     "binary(sandbox_integration_tests) & test(/^(",
@@ -569,6 +570,48 @@ fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
             );
         }
     }
+}
+
+#[test]
+fn repo_init_mock_provider_matrix_has_default_timeout_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let override_table = overrides_for_group(&config, "default", PTY_GROUP)
+        .into_iter()
+        .find(|override_table| {
+            override_table
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|filter| filter.contains(REPO_INIT_MOCK_PROVIDER_TEST))
+        })
+        .expect("repo-init mock-provider matrix must use pty-terminal-sessions");
+
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("repo-init mock-provider override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("repo-init mock-provider slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("repo-init mock-provider slow-timeout terminate-after missing");
+
+    assert_eq!(
+        period.as_secs(),
+        90,
+        "repo-init mock-provider timeout period should match the per-cell \
+         wait_for_runner_exit harness timeout"
+    );
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 270,
+        "repo-init mock-provider matrix needs at least a 270s default-profile \
+         slow-timeout budget for three 90s cells before log-path diagnostics"
+    );
 }
 
 #[test]

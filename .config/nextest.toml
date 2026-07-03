@@ -753,6 +753,15 @@ test-group = 'pty-terminal-sessions'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# `repo_init_runs_agent_session_with_mock_provider` drives three pseudo-terminal
+# matrix cells, each with its own 90-second harness timeout before the test can
+# write per-cell log-path diagnostics. Keep nextest's default profile outside
+# that in-test ceiling so hangs fail through the test's own panic path.
+filter = 'package(ah-cli) & test(repo_init_runs_agent_session_with_mock_provider)'
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "90s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Keep this after the broad PTY override so snapshot indicator scenarios stay
 # serialized and have enough time for nested real-agent work before the durable
 # AHR stream reaches the expected tool boundary count.
