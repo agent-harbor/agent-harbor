@@ -1563,6 +1563,12 @@ pub enum SessionEvent {
         /// Exhaustive provider token usage, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Box<TokenUsage>>,
+        /// Serving credentials-account name the proxy used for THIS request
+        /// (Platform-Analytics PM1). `None` when the capture path did not
+        /// record it. Per-request because the proxy may switch credentials
+        /// mid-session under throttling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serving_credential_account: Option<String>,
         /// Whether this request is tied to the main session conversation
         /// (contains tool_results, matches main system prompt) vs an auxiliary
         /// request (summarization, context compression, etc.)

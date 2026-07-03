@@ -1988,6 +1988,10 @@ fn llm_api_call_data(
         latency_ms: capture.timing.latency_ms,
         credential_wait_ms: capture.timing.credential_wait_ms,
         rate_limit_wait_ms: capture.timing.rate_limit_wait_ms,
+        // The raw-TLS MITM path does not resolve the proxy's active credential
+        // account (that state lives on the session/auto-switch path), so this
+        // capture leaves it unattributed (PM1).
+        serving_credential_account: Vec::new(),
     }
 }
 

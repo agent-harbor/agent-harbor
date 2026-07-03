@@ -2490,6 +2490,7 @@ data: [DONE]\n\n"
                 ("cache-control".to_string(), "no-cache".to_string()),
             ]),
             sse_data: Some(sse_data),
+            serving_credential_account: None,
         };
     }
 
@@ -2516,6 +2517,7 @@ data: [DONE]\n\n"
         }),
         headers: HashMap::new(),
         sse_data: None,
+        serving_credential_account: None,
     }
 }
 
@@ -2833,7 +2835,13 @@ async fn cursor_proxy_openai_request(
         })
         .await?;
     if let Some(tx) = &state.event_tx {
-        broadcast_llm_api_call_openai(&response.payload, &request_id, message_count, tx);
+        broadcast_llm_api_call_openai(
+            &response.payload,
+            &request_id,
+            message_count,
+            response.serving_credential_account.as_deref(),
+            tx,
+        );
     }
     Ok(response)
 }
@@ -3557,6 +3565,7 @@ async fn handle_gemini_generate_content(
                         ("cache-control".to_string(), "no-cache".to_string()),
                     ]),
                     sse_data: Some(gemini_sse_payload(&gemini_payload)),
+                    serving_credential_account: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
@@ -3564,6 +3573,7 @@ async fn handle_gemini_generate_content(
                     payload: gemini_payload,
                     headers: std::collections::HashMap::new(),
                     sse_data: None,
+                    serving_credential_account: None,
                 })
             }
         }
@@ -3671,6 +3681,7 @@ async fn handle_chat_completion(
                         &response.payload,
                         &request_id,
                         message_count,
+                        response.serving_credential_account.as_deref(),
                         tx,
                     );
                 }
@@ -4515,6 +4526,7 @@ async fn handle_anthropic_messages(
                         &response.payload,
                         &request_id,
                         message_count,
+                        response.serving_credential_account.as_deref(),
                         tx,
                     );
                 }
@@ -5198,6 +5210,7 @@ fn broadcast_llm_api_call_openai(
     payload: &serde_json::Value,
     session_id: &str,
     message_count: u32,
+    serving_credential_account: Option<&str>,
     tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
@@ -5260,6 +5273,11 @@ fn broadcast_llm_api_call_openai(
         latency_ms: 0,
         credential_wait_ms: 0,
         rate_limit_wait_ms: 0,
+        // Per-request serving credentials account (PM1). Empty when the path did
+        // not resolve one (no auto-switch / no session).
+        serving_credential_account: serving_credential_account
+            .map(|a| a.as_bytes().to_vec())
+            .unwrap_or_default(),
     };
 
     tracing::debug!(
@@ -5285,6 +5303,7 @@ fn broadcast_llm_api_call_anthropic(
     payload: &serde_json::Value,
     session_id: &str,
     message_count: u32,
+    serving_credential_account: Option<&str>,
     tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
@@ -5352,6 +5371,10 @@ fn broadcast_llm_api_call_anthropic(
         latency_ms: 0,
         credential_wait_ms: 0,
         rate_limit_wait_ms: 0,
+        // Per-request serving credentials account (PM1).
+        serving_credential_account: serving_credential_account
+            .map(|a| a.as_bytes().to_vec())
+            .unwrap_or_default(),
     };
 
     tracing::debug!(

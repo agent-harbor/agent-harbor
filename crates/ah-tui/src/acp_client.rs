@@ -1186,6 +1186,7 @@ fn task_event_to_session_event(
             response_summary,
             has_tool_calls,
             usage,
+            serving_credential_account,
             is_session_tied,
             ts,
         } => Some(SessionEvent::LlmRequest(
@@ -1195,6 +1196,9 @@ fn task_event_to_session_event(
                 response_summary: response_summary.clone().into_bytes(),
                 has_tool_calls: *has_tool_calls,
                 usage: usage.as_deref().map(ah_rest_api_contract::types::TokenUsage::from),
+                serving_credential_account: serving_credential_account
+                    .as_ref()
+                    .map(|a| a.clone().into_bytes()),
                 is_session_tied: *is_session_tied,
                 timestamp: ts.timestamp_millis() as u64,
             },

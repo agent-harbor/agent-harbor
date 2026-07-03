@@ -2230,6 +2230,23 @@ pub struct SessionLlmRequestEvent {
     pub has_tool_calls: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// The serving credentials-account name the proxy used for THIS request
+    /// (Platform-Analytics **PM1**). The proxy tracks the active account
+    /// internally (`active_credential_account` / `CredentialSwitchEvent`) and may
+    /// switch mid-session under throttling, so attribution of served tokens to a
+    /// subscription/credentials account MUST be per-request, not per-session.
+    /// UTF-8 encoded account name; `None` when the capture path did not record it
+    /// (legacy fixtures, non-proxy paths) — such requests are attributable only
+    /// globally, never to an account. Optional + `#[serde(default)]` so existing
+    /// JSON fixtures/SSZ payloads remain valid.
+    #[serde(
+        rename = "servingCredentialAccount",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub serving_credential_account: Option<Vec<u8>>,
     #[serde(rename = "isSessionTied")]
     pub is_session_tied: bool,
     pub timestamp: u64,

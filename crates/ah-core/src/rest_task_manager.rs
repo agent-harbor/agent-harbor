@@ -438,6 +438,10 @@ where
                     .as_ref()
                     .map(crate::task_manager::TokenUsage::from)
                     .map(Box::new),
+                serving_credential_account: event
+                    .serving_credential_account
+                    .as_ref()
+                    .map(|a| String::from_utf8_lossy(a).to_string()),
                 is_session_tied: event.is_session_tied,
                 ts: datetime_ts,
             },

@@ -7795,6 +7795,18 @@
               "minimum": 0
             }
           },
+          "servingCredentialAccount": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The serving credentials-account name the proxy used for THIS request\n(Platform-Analytics **PM1**). The proxy tracks the active account\ninternally (`active_credential_account` / `CredentialSwitchEvent`) and may\nswitch mid-session under throttling, so attribution of served tokens to a\nsubscription/credentials account MUST be per-request, not per-session.\nUTF-8 encoded account name; `None` when the capture path did not record it\n(legacy fixtures, non-proxy paths) — such requests are attributable only\nglobally, never to an account. Optional + `#[serde(default)]` so existing\nJSON fixtures/SSZ payloads remain valid."
+          },
           "timestamp": {
             "type": "integer",
             "format": "int64",

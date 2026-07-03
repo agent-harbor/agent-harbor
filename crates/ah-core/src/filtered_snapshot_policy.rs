@@ -1244,6 +1244,7 @@ mod tests {
                 response_summary: "I'll analyze the code.".to_string(),
                 has_tool_calls: false,
                 usage: None,
+                serving_credential_account: None,
             },
             0,
         );
@@ -1273,6 +1274,7 @@ mod tests {
                 response_summary: "Sure, let me help.".to_string(),
                 has_tool_calls: true,
                 usage: None,
+                serving_credential_account: None,
             },
             0,
         );

@@ -192,6 +192,11 @@ pub struct LlmApiCallData {
     pub response_summary: Vec<u8>,
     /// Timestamp when the response was received (ns since epoch)
     pub received_at_ns: u64,
+    /// Serving credentials-account name the proxy used for THIS request
+    /// (Platform-Analytics PM1). UTF-8 encoded; empty when not recorded. The
+    /// proxy may switch credentials mid-session under throttling, so the
+    /// account is per-request and drives per-subscription cost attribution.
+    pub serving_credential_account: Vec<u8>,
 }
 
 /// Data for a sub-agent boundary notification.

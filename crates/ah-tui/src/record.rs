@@ -772,6 +772,10 @@ fn llm_api_call_data_from_capture(
             .unwrap_or_default()
             .into_bytes(),
         received_at_ns: ah_recorder::now_ns(),
+        // The local TUI recorder reconstructs the call from raw HTTP bodies and
+        // has no view of the proxy's active credential account, so it is left
+        // unattributed here.
+        serving_credential_account: Vec::new(),
     }
 }
 
@@ -1219,6 +1223,12 @@ fn session_event_from_llm_api_call(
         response_summary: data.response_summary,
         has_tool_calls: data.has_tool_calls,
         usage,
+        // Carry the per-request serving credentials account through to the
+        // captured event so the platform-analytics layer can attribute the
+        // served tokens (and equivalent API-rate cost) to the account. Empty →
+        // None (unattributed).
+        serving_credential_account: (!data.serving_credential_account.is_empty())
+            .then(|| data.serving_credential_account.clone()),
         is_session_tied: !data.session_id.is_empty(),
         timestamp: data.received_at_ns / 1_000_000_000,
     })
@@ -1241,6 +1251,7 @@ mod request_capture_record_tests {
             raw_usage_json: serde_json::to_vec(&raw_usage_json).expect("usage json"),
             response_summary: b"ok".to_vec(),
             received_at_ns: 2_000_000_000,
+            serving_credential_account: b"primary".to_vec(),
         }
     }
 

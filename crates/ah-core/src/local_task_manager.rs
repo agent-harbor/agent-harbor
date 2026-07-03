@@ -3555,6 +3555,10 @@ fn convert_api_session_event(
             response_summary: String::from_utf8_lossy(&event.response_summary).to_string(),
             has_tool_calls: event.has_tool_calls,
             usage: event.usage.as_ref().map(crate::task_manager::TokenUsage::from).map(Box::new),
+            serving_credential_account: event
+                .serving_credential_account
+                .as_ref()
+                .map(|a| String::from_utf8_lossy(a).to_string()),
             is_session_tied: event.is_session_tied,
             ts: datetime_ts,
         }),

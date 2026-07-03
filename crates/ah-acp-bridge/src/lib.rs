@@ -630,6 +630,7 @@ pub fn task_event_to_notification(
             response_summary,
             has_tool_calls,
             usage,
+            serving_credential_account: _,
             is_session_tied,
             ts,
         } => {

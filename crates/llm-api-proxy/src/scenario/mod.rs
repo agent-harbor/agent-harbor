@@ -2990,6 +2990,7 @@ impl ScenarioSession {
                     payload,
                     headers: HashMap::new(),
                     sse_data: None,
+                    serving_credential_account: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -3018,6 +3019,7 @@ impl ScenarioSession {
                     payload,
                     headers: HashMap::new(),
                     sse_data: None,
+                    serving_credential_account: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -3046,6 +3048,7 @@ impl ScenarioSession {
                     payload,
                     headers: HashMap::new(),
                     sse_data: None,
+                    serving_credential_account: None,
                 })
             }
         }
@@ -3091,6 +3094,7 @@ impl ScenarioSession {
                     payload,
                     headers: HashMap::new(),
                     sse_data: None,
+                    serving_credential_account: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -3119,6 +3123,7 @@ impl ScenarioSession {
                     payload,
                     headers: HashMap::new(),
                     sse_data: None,
+                    serving_credential_account: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -3147,6 +3152,7 @@ impl ScenarioSession {
                     payload,
                     headers: HashMap::new(),
                     sse_data: None,
+                    serving_credential_account: None,
                 })
             }
         }
@@ -3385,6 +3391,7 @@ impl ScenarioSession {
             payload,
             headers: HashMap::new(),
             sse_data: None,
+            serving_credential_account: None,
         })
     }
 
@@ -3446,6 +3453,7 @@ impl ScenarioSession {
             payload,
             headers: HashMap::new(),
             sse_data: None,
+            serving_credential_account: None,
         })
     }
 
@@ -3498,6 +3506,7 @@ impl ScenarioSession {
             payload,
             headers: HashMap::new(),
             sse_data: None,
+            serving_credential_account: None,
         })
     }
 
@@ -3584,6 +3593,7 @@ impl ScenarioSession {
             payload,
             headers,
             sse_data: None,
+            serving_credential_account: None,
         })
     }
 
@@ -4236,6 +4246,7 @@ impl ScenarioSession {
                 ("cache-control".to_string(), "no-cache".to_string()),
             ]),
             sse_data: Some(sse_data),
+            serving_credential_account: None,
         })
     }
 

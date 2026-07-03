@@ -473,6 +473,12 @@ pub enum ObservedEventKind {
         /// Exhaustive provider token usage, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Box<TokenUsage>>,
+        /// Serving credentials-account name the proxy used for THIS request
+        /// (Platform-Analytics PM1). `None` when the capture path did not
+        /// record it. Carried per-request because the proxy may switch
+        /// credentials mid-session under throttling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serving_credential_account: Option<String>,
     },
 }
 
@@ -1038,6 +1044,7 @@ mod tests {
                 1500,
                 350,
             ))),
+            serving_credential_account: Some("primary".to_string()),
         };
         let json = serde_json::to_string(&llm_request).expect("Failed to serialize LlmRequest");
         assert!(json.contains("\"type\":\"llm_request\""));
@@ -1049,6 +1056,7 @@ mod tests {
             response_summary,
             has_tool_calls,
             usage,
+            serving_credential_account,
         } = deserialized
         {
             assert_eq!(model, "claude-sonnet-4-20250514");
@@ -1056,6 +1064,7 @@ mod tests {
             assert_eq!(response_summary, "I'll analyze the code and...");
             assert!(!has_tool_calls);
             assert_eq!(usage.and_then(|usage| usage.total_tokens), Some(1850));
+            assert_eq!(serving_credential_account.as_deref(), Some("primary"));
         } else {
             panic!("Expected LlmRequest variant");
         }
@@ -1067,6 +1076,7 @@ mod tests {
             response_summary: "Let me read that file.".to_string(),
             has_tool_calls: true,
             usage: None,
+            serving_credential_account: None,
         };
         let json2 = serde_json::to_string(&llm_request_tools)
             .expect("Failed to serialize LlmRequest with tools");

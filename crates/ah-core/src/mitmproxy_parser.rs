@@ -188,6 +188,11 @@ fn parse_single_dump(dir: &Path) -> crate::Result<Option<ObservedEvent>> {
         response_summary,
         has_tool_calls,
         usage: usage.map(Box::new),
+        // The mitmproxy dump metadata does not carry the serving credentials
+        // account (it is proxy-internal state, not on the wire), so this path
+        // leaves it unattributed. The live notification-socket path
+        // (`session_event_from_llm_api_call`) stamps it.
+        serving_credential_account: None,
     };
 
     let event = ObservedEvent::with_timestamps(
@@ -646,6 +651,7 @@ mod tests {
             response_summary,
             has_tool_calls,
             usage,
+            ..
         } = &event.kind
         {
             assert_eq!(model, "claude-sonnet-4-20250514");
@@ -728,6 +734,7 @@ mod tests {
             response_summary,
             has_tool_calls,
             usage,
+            ..
         } = &events[0].kind
         {
             assert_eq!(model, "gpt-4o-2024-05-13");
@@ -933,6 +940,7 @@ mod tests {
                 response_summary: "response".to_string(),
                 has_tool_calls: false,
                 usage: None,
+                serving_credential_account: None,
             },
             t200,
             Some(Utc.timestamp_opt(201, 0).unwrap()),
