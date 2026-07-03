@@ -432,6 +432,16 @@ pub struct AcpAgentSession {
     /// `AH_REMOTE_COMMAND_EXEC_SOCKET` env var remains the transport/fallback —
     /// so an unset redirect leaves today's behavior unchanged.
     command_redirect: Arc<std::sync::Mutex<CommandRedirect>>,
+
+    /// SSH-Remote-Sessions per-command allowlist file (M12). When `Some`, this
+    /// session's agent runs in command-trace *allowlist mode*: the same path is
+    /// exported to the agent as `AH_CMDTRACE_ALLOWLIST_FILE` so its command-trace
+    /// shim rewrite-routes ONLY the declared tool commands the client appends
+    /// here (from the agent's `session/update` `tool_call`), leaving the agent's
+    /// internal helper execs local. Set for self-exec agents that also fork many
+    /// helpers (claude-agent-acp) under a remote session; `None` otherwise, so
+    /// local sessions and always-route agents (codex) are unaffected.
+    allowlist_file: Arc<Option<PathBuf>>,
 }
 
 impl AcpAgentSession {
@@ -483,6 +493,7 @@ impl AcpAgentSession {
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
             command_redirect,
+            allowlist_file: Arc::new(None),
         })
     }
 
@@ -548,6 +559,7 @@ impl AcpAgentSession {
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
             command_redirect,
+            allowlist_file: Arc::new(None),
         })
     }
 
@@ -664,6 +676,42 @@ impl AcpAgentSession {
             "Spawning ACP agent subprocess"
         );
 
+        // SSH-Remote-Sessions per-command allowlist (M12): for a self-exec agent
+        // that also forks many internal helpers (claude-agent-acp) under a remote
+        // session, we cannot route ALL of its execs to the remote (its helpers
+        // must stay local or ACP init breaks). Instead we hand the agent's
+        // command-trace shim a per-command allowlist file: it rewrite-routes ONLY
+        // the tool commands we append here (learned from the agent's
+        // `session/update` `tool_call`), leaving helpers local. Create the (empty)
+        // file now and export its path to the agent as `AH_CMDTRACE_ALLOWLIST_FILE`
+        // so its shim consults it; the client-side writer lives in
+        // `process_agent_line_static`. Gated on a real remote session so local
+        // behavior is byte-for-byte unchanged.
+        let mut agent_env_vars = self.config.agent_env_vars.clone();
+        let remote_session = std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some()
+            || matches!(
+                self.command_redirect.lock().ok().as_deref(),
+                Some(CommandRedirect::Remote { .. })
+            );
+        if remote_session
+            && crate::agent_init::agent_uses_command_allowlist(&self.config.agent_command.binary)
+        {
+            let path = std::env::temp_dir().join(format!(
+                "ah-cmdtrace-allowlist-{}-{}.list",
+                std::process::id(),
+                self.entry.session_id()
+            ));
+            // Truncate/create so a stale file from a crashed prior run cannot
+            // pre-authorize an unrelated command.
+            let _ = std::fs::write(&path, b"");
+            agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_ALLOWLIST_FILE");
+            agent_env_vars.push((
+                "AH_CMDTRACE_ALLOWLIST_FILE".to_string(),
+                path.display().to_string(),
+            ));
+            self.allowlist_file = Arc::new(Some(path));
+        }
+
         let mut init_config = AgentInitConfig::new()
             .protocol_version(self.config.protocol_version as u32)
             .client_capabilities(serde_json::json!({
@@ -679,7 +727,7 @@ impl AcpAgentSession {
                 "terminal": true
             }))
             .request_id(1)
-            .env_vars(self.config.agent_env_vars.clone());
+            .env_vars(agent_env_vars);
 
         // Pass workspace directory to the agent subprocess.
         // This is essential for `in_place` working copy mode where the REST client
@@ -926,6 +974,7 @@ impl AcpAgentSession {
                     &self.entry,
                     &self.agent_process,
                     &init_end_turn,
+                    &self.allowlist_file,
                 )
                 .await;
             }
@@ -1269,6 +1318,7 @@ impl AcpAgentSession {
         let workspace_dir = self.config.workspace_dir.clone();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
         let entry = self.entry.clone();
+        let allowlist_file = self.allowlist_file.clone();
         // In shared mode, we don't have direct access to agent stdin.
         // Terminal/create responses are handled by the access point's message routing.
         let agent_process: Arc<Mutex<Option<AgentProcessHandle>>> = Arc::new(Mutex::new(None));
@@ -1309,6 +1359,7 @@ impl AcpAgentSession {
                     &entry,
                     &agent_process,
                     &end_turn_received,
+                    &allowlist_file,
                 )
                 .await;
             }
@@ -1389,6 +1440,7 @@ impl AcpAgentSession {
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
         let entry = self.entry.clone();
+        let allowlist_file = self.allowlist_file.clone();
 
         // Track whether the agent was intentionally killed after receiving an EndTurn
         // prompt response. On Unix, SIGKILL causes ExitStatus::code() to return None,
@@ -1424,6 +1476,7 @@ impl AcpAgentSession {
                     &entry,
                     &agent_process,
                     &end_turn_received,
+                    &allowlist_file,
                 )
                 .await;
             }
@@ -1532,6 +1585,93 @@ impl AcpAgentSession {
         });
     }
 
+    /// If `line` is a `session/update` `tool_call` / `tool_call_update` carrying
+    /// a shell command, append that command string to the per-command allowlist
+    /// `path` so the agent's command-trace shim will rewrite-route it to the
+    /// remote command-exec service (see the `allowlist_file` field). Extracts the
+    /// command from either `params.update.rawInput.command` (the structured tool
+    /// input) or `params.update.title` (which the claude-agent-acp Bash tool sets
+    /// verbatim to the command). Best-effort and idempotent: a command already
+    /// present is not re-appended, so repeated `tool_call_update`s for the same
+    /// tool-use don't bloat the file. Fails open (never blocks message
+    /// processing).
+    fn maybe_append_allowlisted_command(path: &std::path::Path, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        // Two frames carry the declared shell command, both BEFORE the agent
+        // self-execs it:
+        //   * `session/update` `tool_call` / `tool_call_update` → `params.update`
+        //   * `session/request_permission` (the agent blocks on our response
+        //     before running the tool) → `params.toolCall`
+        // Handle both so the entry is present regardless of which arrives first.
+        let carrier = if v.pointer("/method").and_then(|m| m.as_str())
+            == Some("session/request_permission")
+        {
+            v.pointer("/params/toolCall")
+        } else {
+            v.pointer("/params/update").filter(|u| {
+                matches!(
+                    u.get("sessionUpdate").and_then(|s| s.as_str()),
+                    Some("tool_call") | Some("tool_call_update")
+                )
+            })
+        };
+        let Some(update) = carrier else {
+            return;
+        };
+        // Prefer the structured command; fall back to the human title (the
+        // claude Bash tool sets `title` to the command string itself).
+        let cmd = update
+            .pointer("/rawInput/command")
+            .and_then(|c| c.as_str())
+            .or_else(|| update.get("title").and_then(|t| t.as_str()));
+        let Some(cmd) = cmd else {
+            return;
+        };
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        // The streaming `tool_call` frame (before the command is known) carries a
+        // placeholder `title: "Terminal"` with an empty `rawInput`. Don't
+        // allowlist the placeholder — the real command arrives in the following
+        // `tool_call_update` / permission frame.
+        if cmd == "Terminal" {
+            return;
+        }
+        // Idempotency: skip if this exact command is already allowlisted.
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            if existing.lines().any(|l| l == cmd) {
+                return;
+            }
+        }
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{cmd}");
+        }
+    }
+
+    /// From a `session/request_permission` request value, pick the `optionId` of
+    /// an offered option that GRANTS the permission, preferring a one-shot allow
+    /// (`kind == "allow_once"`) over a persistent allow (`kind == "allow_always"`).
+    /// Returns `None` when the request carries no options or none is an allow
+    /// variant (the caller then falls back to a best-effort default). Reading the
+    /// id from the request's own `options` keeps auto-approval correct across
+    /// agents that use different option ids (e.g. claude-agent-acp offers `allow`,
+    /// not `allow_once`).
+    fn select_permission_allow_option(val: &Value) -> Option<String> {
+        let options = val.pointer("/params/options").and_then(|o| o.as_array())?;
+        let id_for_kind = |want: &str| -> Option<String> {
+            options
+                .iter()
+                .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some(want))
+                .and_then(|o| o.get("optionId").and_then(|i| i.as_str()))
+                .map(|s| s.to_string())
+        };
+        id_for_kind("allow_once").or_else(|| id_for_kind("allow_always"))
+    }
+
     /// Process a line from agent stdout (static version for spawn).
     ///
     /// This parses the line as a JSON-RPC message, checks for terminal/create
@@ -1556,7 +1696,22 @@ impl AcpAgentSession {
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
         end_turn_received: &Arc<AtomicBool>,
+        allowlist_file: &Arc<Option<PathBuf>>,
     ) {
+        // SSH-Remote-Sessions per-command allowlist (M12): when this session runs
+        // a self-exec agent under allowlist mode, learn the declared tool command
+        // from the agent's `session/update` `tool_call` and append it to the
+        // allowlist file BEFORE the agent self-execs it. The agent's command-trace
+        // shim then rewrite-routes only that command to the remote command-exec
+        // service; its internal helper execs stay local. The `tool_call`
+        // notification is emitted when the tool-use content block starts streaming
+        // — well before the embedded CLI runs the command — so the entry is in
+        // place in time. No-op when `allowlist_file` is `None` (local sessions /
+        // always-route agents), keeping their behavior unchanged.
+        if let Some(path) = allowlist_file.as_ref() {
+            Self::maybe_append_allowlisted_command(path, line);
+        }
+
         // Parse method for logging and later processing
         let method = serde_json::from_str::<serde_json::Value>(line)
             .ok()
@@ -2085,14 +2240,34 @@ impl AcpAgentSession {
 
                 // Auto-respond to permission requests to unblock the agent.
                 // In a real TUI, this would prompt the user. For tests/headless mode,
-                // we auto-approve with "allow_once".
+                // we auto-approve.
+                //
+                // Two things must be right or the agent treats the response as a
+                // refusal ("User refused permission to run tool") and never runs its
+                // tool command:
+                //   1. The ACP `RequestPermissionOutcome` is a tagged enum: an
+                //      approval is `{"outcome": "selected", "optionId": "<id>"}` — a
+                //      bare `{"optionId": …}` is NOT a valid outcome.
+                //   2. The `optionId` must be one the agent actually OFFERED. The
+                //      offered ids are agent-specific (claude-agent-acp 0.52 offers
+                //      `allow_always` / `allow` / `reject`, NOT `allow_once`), so a
+                //      hardcoded `allow_once` selects a non-existent option and is
+                //      rejected. We therefore pick the offered option whose `kind`
+                //      is an allow-variant (`allow_once` preferred, else
+                //      `allow_always`), reading it from the request's `options`.
+                // Schema: vendor/agent-client-protocol-schema RequestPermissionOutcome.
                 // Use the ORIGINAL request ID (before rewriting) for the response.
                 if let Some(request_id) = &original_request_id {
+                    let option_id = Self::select_permission_allow_option(&val)
+                        .unwrap_or_else(|| "allow_once".to_string());
                     let response = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": request_id,
                         "result": {
-                            "optionId": "allow_once"
+                            "outcome": {
+                                "outcome": "selected",
+                                "optionId": option_id
+                            }
                         }
                     });
 
@@ -3096,6 +3271,7 @@ done
             &entry,
             &agent_process,
             &end_turn_flag,
+            &Arc::new(None),
         )
         .await;
 
@@ -3188,6 +3364,7 @@ done
             &entry,
             &agent_process,
             &end_turn_flag,
+            &Arc::new(None),
         )
         .await;
 
@@ -3322,6 +3499,7 @@ done
             entry,
             agent_process,
             &end_turn_flag,
+            &Arc::new(None),
         )
         .await;
     }

@@ -1895,36 +1895,21 @@ async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
 /// `claude-agent-acp`/`llm-api-proxy` are absent (silent early return in the
 /// shared helper).
 ///
+/// claude-agent-acp 0.52 does NOT delegate its shell tool over ACP
+/// `terminal/create`; the embedded Claude Code CLI SELF-EXECS the Bash command
+/// (and forks many internal helpers: its Node runtime, git, ripgrep, a persistent
+/// shell). Routing ALL of its execs to the remote breaks ACP init, so this cell
+/// relies on the per-command ALLOWLIST (SSH-Remote-Sessions §4.5): the ACP client
+/// learns the declared command from claude's `session/update` `tool_call` and
+/// writes it to `AH_CMDTRACE_ALLOWLIST_FILE`; the command-trace shim rewrite-routes
+/// ONLY that command (matched quote/space-insensitively against claude's
+/// `eval '…'`-wrapped exec) and leaves the helpers local. Requires the bumped
+/// devshell (claude-agent-acp 0.52 on PATH). See `agent_init::agent_uses_command_allowlist`
+/// and `passthrough::PassthroughConfig::command_is_allowed`.
+///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "DESIGN LIMITATION (root-caused with ACP-frame evidence, not a scenario bug). \
-            claude-agent-acp 0.52 completes its ACP turn in ~38s but does NOT delegate its \
-            shell tool: with client capabilities advertising terminal:true + fs.writeTextFile:true, \
-            it still issues ZERO terminal/create and ZERO fs/write_text_file frames — instead the \
-            embedded claude CLI SELF-EXECS the Bash command internally and reports the result back \
-            via a session/update tool_call_update (observed: 30 session/update frames, 0 \
-            terminal/create, 0 fs/write, 2 ToolCallUpdate->ToolResult). The scripted proxy does NOT \
-            supply a canned tool result — it emits only the Bash tool_use and waits for the agent's \
-            real tool_result (llm-api-proxy scenario `result`/`status` are validation-only; see \
-            crates/llm-api-proxy/src/scenario/mod.rs::find_response_for_tool_result), so the \
-            self-exec is claude's intrinsic behavior, not a harness artifact. Unlike codex (which \
-            also self-execs but is classified self-exec so the command-trace shim rewrite-routes its \
-            command to the remote), claude is classified capture-only in \
-            agent_init.rs::agent_self_execs_commands because it forks many internal helpers. \
-            Enabling the passthrough rewrite for claude (experiment: adding claude to \
-            agent_self_execs_commands) OVER-CAPTURES those startup helpers — the shim routes them to \
-            the remote command-exec daemon and claude-agent-acp never completes ACP init (no \
-            initialize response, >5min hang). So with the current all-or-nothing binary shim scoping \
-            (posix.rs uses from_env_keep_marker under AH_REMOTE_COMMAND_EXEC_SOCKET, rewriting EVERY \
-            exec), claude's ONE marker command cannot be routed without also breaking its internal \
-            helpers. Minimal viable fix (deferred to shim-owning task, NOT implemented here — do not \
-            change command-trace crates from this task): a per-command allowlist/heuristic in the \
-            shim so only the agent's declared tool command is rewrite-routed while internal helpers \
-            stay local; OR configure claude to delegate command execution over ACP terminal/create. \
-            Run in the bumped nix-develop shell (claude-agent-acp 0.52 on PATH). codex's native-exec \
-            real-agent pass is proven always-on by \
-            remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs."]
 async fn remote_agent_matrix_claude_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::ClaudeCode).await;
 }

@@ -36,6 +36,20 @@ const ENV_AH_PATH: &str = "AH_CMDTRACE_AH_PATH";
 /// the rewrite emits `--headless`. @spec specs/Public/SSH-Remote-Sessions.md §4.5
 const ENV_REMOTE_COMMAND_EXEC_SOCKET: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
 
+/// SSH-Remote-Sessions per-command allowlist (M12 fix for self-exec agents that
+/// also fork many internal helpers, e.g. claude-agent-acp). When set to a
+/// readable file path, the shim runs in *allowlist mode*: it rewrite-routes an
+/// exec to the remote command-exec service ONLY when the exec's rendered command
+/// string matches one of the newline-separated entries in this file; every other
+/// exec (the agent's internal helpers: its Node runtime, git, config reads, …)
+/// runs LOCALLY, unmodified. The ACP client (which learns each declared tool
+/// command from the agent's `session/update` `tool_call`) appends the command to
+/// this file BEFORE responding, so the entry is present by the time the agent
+/// self-execs it. Without this var the shim keeps its historical all-or-nothing
+/// behavior (route every exec under remote routing). @spec
+/// specs/Public/SSH-Remote-Sessions.md §4.5
+const ENV_ALLOWLIST_FILE: &str = "AH_CMDTRACE_ALLOWLIST_FILE";
+
 /// Environment keys controlling sudo-interception rewrite (Sudo-Broker M7).
 ///
 /// When the broker is armed it exports `AH_SUDO_SOCKET` (the broker socket) into
@@ -65,6 +79,12 @@ pub struct PassthroughConfig {
     /// headless for the command to forward to the remote daemon. Off otherwise,
     /// preserving the historical local rewrite byte-for-byte.
     pub headless: bool,
+
+    /// Per-command allowlist entries (see [`ENV_ALLOWLIST_FILE`]). `None` =
+    /// allowlist mode is OFF (route every exec, historical behavior). `Some`
+    /// (even if empty) = allowlist mode is ON: only execs whose rendered command
+    /// contains one of these entries are rewrite-routed; all others run locally.
+    pub allowlist: Option<Vec<String>>,
 }
 
 impl PassthroughConfig {
@@ -115,10 +135,22 @@ impl PassthroughConfig {
         if !passthrough {
             return None;
         }
+
+        // Allowlist mode detection (read here so we can gate marker consumption on
+        // it). In allowlist mode the marker MUST survive every exec: a self-exec
+        // agent (claude) issues MANY execs from the same process tree — its Node
+        // runtime, git, ripgrep, the persistent shell, and finally the declared
+        // tool command. Only the last matches the allowlist; if the one-shot
+        // marker were consumed on any earlier (non-allowlisted) exec, it would be
+        // gone by the time the tool command runs and the rewrite would never fire.
+        // So we DO NOT consume the marker when allowlist mode is active.
+        let allowlist_env = std::env::var_os(ENV_ALLOWLIST_FILE);
+
         // Prevent the marker from leaking into grandchildren; once we decide to run
         // in passthrough mode inside the agent process, clear the flag so indirect
-        // children fall back to capture-only semantics.
-        if consume_marker {
+        // children fall back to capture-only semantics. Skipped in allowlist mode
+        // (see above) so the marker persists across the agent's many execs.
+        if consume_marker && allowlist_env.is_none() {
             std::env::remove_var(ENV_PASSTHROUGH);
         }
 
@@ -136,12 +168,62 @@ impl PassthroughConfig {
         let headless =
             std::env::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET).is_some_and(|v| !v.is_empty());
 
+        // Allowlist mode: read the current entries fresh on every call. The file
+        // is re-read (not cached) because the ACP client appends the agent's
+        // declared tool command to it at runtime, AFTER the agent process (and
+        // this shim) started — so a snapshot taken at process init would miss it.
+        // Reads are cheap (one small file) and only happen while an exec is being
+        // decided. A missing/unreadable file yields an empty allowlist (route
+        // nothing), which fails safe: internal helpers stay local.
+        let allowlist = allowlist_env.map(|path| {
+            std::fs::read_to_string(&path)
+                .map(|s| {
+                    s.lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .map(|l| l.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+
         Some(Self {
             ah_path,
             session_socket,
             parent_socket,
             headless,
+            allowlist,
         })
+    }
+
+    /// Whether `cmd_string` (the rendered exec command) is permitted to
+    /// rewrite-route to the remote under allowlist mode. When allowlist mode is
+    /// OFF (`allowlist == None`) every command is allowed (historical behavior).
+    /// When ON, a command is allowed IFF its quote/space-normalized form contains
+    /// an allowlisted entry's normalized form as a substring.
+    ///
+    /// Normalization strips shell quoting (`'`, `"`, backslash) and all ASCII
+    /// whitespace. This is load-bearing: a self-exec agent does NOT run its
+    /// declared tool command verbatim — claude Code wraps it as
+    /// `bash -c 'source <snapshot>; … && eval '<cmd-with-'"'"'-escaped-quotes>''`,
+    /// so the raw entry (with plain single quotes) is NOT a literal substring of
+    /// the exec'd argv (whose quotes are rewritten to `'"'"'`). Both sides lose
+    /// their quote/space noise under normalization, so the declared command's
+    /// distinctive body (`printf…edit+command…m12_marker.txt…`) matches while an
+    /// unrelated helper (`node`, `git`, the snapshot-writer bash) never contains
+    /// the tool command and stays local.
+    fn command_is_allowed(&self, cmd_string: &str) -> bool {
+        let result = match &self.allowlist {
+            None => true,
+            Some(entries) => {
+                let hay = normalize_for_match(cmd_string);
+                entries.iter().any(|e| {
+                    let needle = normalize_for_match(e);
+                    !needle.is_empty() && hay.contains(&needle)
+                })
+            }
+        };
+        result
     }
 
     /// Build argv/envp buffers for the rewritten exec. The original argv/envp
@@ -163,6 +245,14 @@ impl PassthroughConfig {
         }
 
         let cmd_string = render_cmd_string(&original_args);
+
+        // Allowlist gate (SSH-Remote-Sessions self-exec agents): when allowlist
+        // mode is active, only the agent's DECLARED tool command routes to the
+        // remote; its internal helper execs run locally (return None → the caller
+        // proceeds with the original, unmodified exec).
+        if !self.command_is_allowed(&cmd_string) {
+            return None;
+        }
 
         let mut argv_storage = vec![
             self.ah_path.clone(),
@@ -354,6 +444,19 @@ fn is_truthy(value: Option<&str>) -> bool {
     )
 }
 
+/// Normalize a command string for allowlist matching by dropping shell quoting
+/// (`'`, `"`, backslash) and all ASCII whitespace. See
+/// [`PassthroughConfig::command_is_allowed`] for why this is required: the agent
+/// re-quotes its declared tool command before exec'ing it (e.g. claude's
+/// `eval '<cmd-with-'"'"'-escaped-quotes>'`), so a verbatim substring match would
+/// fail. After normalization the declared command's distinctive body is a stable
+/// substring of the wrapped exec on both sides.
+fn normalize_for_match(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '\'' && *c != '"' && *c != '\\')
+        .collect()
+}
+
 fn is_already_wrapped(args: &[Vec<u8>]) -> bool {
     if args.is_empty() {
         return false;
@@ -439,6 +542,76 @@ mod tests {
     use std::sync::{LazyLock, Mutex};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    /// Helper to build a `PassthroughConfig` with a given allowlist for match tests.
+    fn cfg_with_allowlist(allowlist: Option<Vec<&str>>) -> PassthroughConfig {
+        PassthroughConfig {
+            ah_path: CString::new("ah").unwrap(),
+            session_socket: CString::new("/tmp/s.sock").unwrap(),
+            parent_socket: None,
+            headless: true,
+            allowlist: allowlist.map(|v| v.into_iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    /// `normalize_for_match` drops shell quoting and whitespace so a re-quoted
+    /// command matches its declared form.
+    #[test]
+    fn normalize_strips_quotes_and_whitespace() {
+        assert_eq!(normalize_for_match("printf 'a b' \"c\""), "printfabc");
+        // The `'"'"'`-escaped single quote collapses to nothing, same as a plain
+        // single quote — so an eval-re-quoted command normalizes identically.
+        assert_eq!(normalize_for_match("x'\"'\"'y"), "xy");
+        assert_eq!(normalize_for_match("a\\nb\tc"), "anbc");
+    }
+
+    /// Allowlist OFF (`None`) allows every command (historical behavior).
+    #[test]
+    fn allowlist_none_allows_everything() {
+        let cfg = cfg_with_allowlist(None);
+        assert!(cfg.command_is_allowed("anything at all"));
+        assert!(cfg.command_is_allowed(""));
+    }
+
+    /// Allowlist ON but empty routes nothing (fail-safe: helpers stay local).
+    #[test]
+    fn empty_allowlist_routes_nothing() {
+        let cfg = cfg_with_allowlist(Some(vec![]));
+        assert!(!cfg.command_is_allowed("/usr/bin/node index.js"));
+        assert!(!cfg.command_is_allowed("git config --get remote.origin.url"));
+    }
+
+    /// The declared tool command matches even when the agent re-wraps it in a
+    /// snapshot-sourcing `bash -c '… && eval '<'"'"'-escaped cmd>''` — the exact
+    /// shape claude-agent-acp 0.52 exec's. An unrelated helper does NOT match.
+    #[test]
+    fn allowlist_matches_claude_eval_wrapped_command() {
+        let declared = "printf 'edit+command marker %s\\n' \"$AH_REMOTE_EXEC_NONCE\" > \
+                        'm12_marker.txt'; printf 'READBACK '; cat 'm12_marker.txt'; printf 'DONE\\n'";
+        let cfg = cfg_with_allowlist(Some(vec![declared]));
+
+        // Reproduce claude's wrapping: each `'` in the declared command becomes
+        // `'"'"'` inside the outer `eval '…'`.
+        let escaped = declared.replace('\'', "'\"'\"'");
+        let wrapped = format!(
+            "/bin/bash -c source /home/u/.claude/shell-snapshots/snap.sh 2>/dev/null || true \
+             && shopt -u extglob 2>/dev/null || true && eval '{escaped}' < /dev/null \
+             && pwd -P >| /tmp/claude-x-cwd"
+        );
+        assert!(
+            cfg.command_is_allowed(&wrapped),
+            "declared tool command must match its eval-wrapped exec form"
+        );
+
+        // Internal helpers the agent also runs must NOT match.
+        assert!(!cfg.command_is_allowed("/usr/bin/node /path/to/index.js"));
+        assert!(!cfg.command_is_allowed("git config --get remote.origin.url"));
+        assert!(!cfg.command_is_allowed("/bin/sh -c npm root -g"));
+        // The snapshot-writer bash (a different bash -c) must NOT match.
+        assert!(!cfg.command_is_allowed(
+            "/bin/bash -c -l SNAPSHOT_FILE=/x/snap.sh; echo '# Snapshot file' >| \"$SNAPSHOT_FILE\""
+        ));
+    }
 
     /// Verifies that shell_escape_bytes quotes strings with spaces and escapes quotes.
     #[test]
@@ -546,6 +719,7 @@ mod tests {
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
             headless: false,
+            allowlist: None,
         };
         let buffers = unsafe { local.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }.expect("rw");
         let rendered = unsafe { collect_args(buffers.argv_ptr()) };
@@ -560,6 +734,7 @@ mod tests {
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
             headless: true,
+            allowlist: None,
         };
         let buffers = unsafe { remote.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }.expect("rw");
         let rendered = unsafe { collect_args(buffers.argv_ptr()) };
@@ -631,6 +806,7 @@ mod tests {
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
             headless: false,
+            allowlist: None,
         };
 
         unsafe {
