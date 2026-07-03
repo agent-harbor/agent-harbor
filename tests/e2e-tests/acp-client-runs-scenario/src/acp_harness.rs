@@ -644,6 +644,15 @@ pub struct PreparedAcpHarness {
 }
 
 impl PreparedAcpHarness {
+    /// Return the exact working directory passed to the spawned agent.
+    ///
+    /// `AcpHarnessBuilder::working_dir` is a parent directory for the harness
+    /// tempdir, not the final agent cwd. Tests that need to seed fixture files
+    /// before connecting should write them here.
+    pub fn working_dir(&self) -> &std::path::Path {
+        self.temp_dir.path()
+    }
+
     /// Establish the ACP connection and return a ready-to-use harness.
     ///
     /// This is Phase 2 of the two-phase initialization. It must be called

@@ -17,7 +17,7 @@ use acp_client_runs_scenario::agent_launcher::AgentLauncher;
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
-use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
+use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
 use anyhow::Result;
 use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_env_set};
 use std::path::{Path, PathBuf};
@@ -89,27 +89,54 @@ thiserror = "1.0"
     Ok(())
 }
 
-fn assert_text_event_contains(events: &[TestEvent], needle: &str) {
+fn assert_text_stream_contains(events: &[TestEvent], needle: &str) {
+    let text = events.iter().fold(String::new(), |mut text, event| {
+        if let TestEvent::Text { content, .. } = event {
+            text.push_str(content);
+        }
+        text
+    });
+
     assert!(
-        events.iter().any(|event| {
-            matches!(
-                event,
-                TestEvent::Text { content, .. } if content.contains(needle)
-            )
-        }),
-        "expected text event containing {needle:?}; events: {events:#?}"
+        text.contains(needle),
+        "expected assembled text stream containing {needle:?}; text: {text:?}; events: {events:#?}"
     );
 }
 
-fn assert_tool_event(events: &[TestEvent], expected_tool: &str) {
+fn assert_tool_execution(events: &[TestEvent], expected_tool: &str) {
+    let execution_id = events.iter().find_map(|event| match event {
+        TestEvent::ToolUse {
+            name, execution_id, ..
+        } if name == expected_tool => Some(execution_id.as_str()),
+        _ => None,
+    });
+
+    let Some(execution_id) = execution_id else {
+        panic!("expected ToolUse event for {expected_tool:?}; events: {events:#?}");
+    };
+
     assert!(
         events.iter().any(|event| {
-            matches!(
-                event,
-                TestEvent::ToolUse { name, .. } if name == expected_tool
-            )
+            matches!(event, TestEvent::ToolResult { execution_id: result_id, .. } if result_id == execution_id)
         }),
-        "expected ToolUse event for {expected_tool:?}; events: {events:#?}"
+        "expected ToolResult event for {expected_tool:?} execution {execution_id:?}; events: {events:#?}"
+    );
+}
+
+fn assert_tool_executions(events: &[TestEvent], expected_tools: &[&str]) {
+    for expected_tool in expected_tools {
+        assert_tool_execution(events, expected_tool);
+    }
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TestEvent::Status {
+                state: TestState::Completed,
+                ..
+            }
+        )),
+        "expected completed status event after Grok tool executions; events: {events:#?}"
     );
 }
 
@@ -436,8 +463,6 @@ async fn session_format_grok_all_events() -> Result<()> {
     );
 
     let temp_dir = tempfile::tempdir()?;
-    write_grok_session_format_workspace(temp_dir.path())?;
-
     let prepared = AcpHarnessBuilder::new()
         .agent_type(AgentType::Grok)
         .scenario_path(scenario_path)
@@ -445,6 +470,11 @@ async fn session_format_grok_all_events() -> Result<()> {
         .timeout(Duration::from_secs(180))
         .prepare()
         .await?;
+    write_grok_session_format_workspace(prepared.working_dir())?;
+    assert!(
+        prepared.working_dir().join("src").is_dir(),
+        "Grok fixture workspace must be seeded into the spawned agent cwd"
+    );
 
     let local = tokio::task::LocalSet::new();
     let events = local
@@ -465,10 +495,18 @@ async fn session_format_grok_all_events() -> Result<()> {
         })
         .await?;
 
-    assert_text_event_contains(&events, "string helpers module is complete");
-    for tool in ["Read", "Write", "Edit", "Shell"] {
-        assert_tool_event(&events, tool);
-    }
+    assert_text_stream_contains(&events, "string helpers module is complete");
+    assert_tool_executions(
+        &events,
+        &[
+            "list_dir",
+            "read_file",
+            "grep",
+            "write",
+            "search_replace",
+            "run_terminal_command",
+        ],
+    );
 
     tracing::info!(
         "Grok all-events session-format scenario completed with {} events",
