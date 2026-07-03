@@ -417,6 +417,60 @@ async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn test_task_sessions_include_loop_state_only_session_ids() -> anyhow::Result<()> {
+    let mut log = TestLog::new("task-sessions-loop-state-ids");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 loop-state task sessions").await?;
+    let root_session_id = task.session_ids.first().expect("root session id").clone();
+    let loop_state_only_session_id = server
+        .session_store
+        .create_session(&sample_task_request(
+            &workspace,
+            "loop-state child stream not directly assigned to parent task",
+        ))
+        .await?
+        .pop()
+        .expect("loop-state session id");
+    let run_dir = workspace.join(".ah").join("loop-state");
+    fs::create_dir_all(&run_dir)?;
+    fs::write(
+        run_dir.join("loop-state.json"),
+        serde_json::to_string_pretty(&json!({
+            "loopId": "m19-loop-state-sessions",
+            "sessionIds": [
+                root_session_id.clone(),
+                loop_state_only_session_id.clone(),
+            ],
+        }))?,
+    )?;
+
+    let response = Client::new()
+        .get(server.api_url(&format!("/tasks/{}/sessions", task.task_id)))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await?;
+    log.record(serde_json::to_string_pretty(&body)?);
+    let sessions = body["sessions"].as_array().expect("sessions array");
+    let session_ids =
+        sessions.iter().filter_map(|session| session["id"].as_str()).collect::<Vec<_>>();
+    assert!(
+        session_ids.iter().any(|id| *id == root_session_id),
+        "direct task session should still be listed: {body}"
+    );
+    assert!(
+        session_ids.iter().any(|id| *id == loop_state_only_session_id),
+        "loop-state-only session should be listed for editor/unified task-history convergence: {body}"
+    );
+    assert_eq!(body["total"], sessions.len() as i64);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_sdk_sub_session_fans_out_to_all_parent_sessions() -> anyhow::Result<()> {
     let mut log = TestLog::new("sub-session-parent-fan-out");
     let temp = tempfile::tempdir()?;

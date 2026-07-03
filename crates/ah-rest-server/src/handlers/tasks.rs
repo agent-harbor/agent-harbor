@@ -1963,12 +1963,11 @@ pub async fn get_task_sessions(
     use ah_rest_api_contract::{FilterQuery, TaskSessionInfo};
 
     let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
-    if task_store
+    let task = task_store
         .get(&ah_local_db::TaskId(task_id.clone()))
         .await
-        .map_err(|err| ServerError::Internal(format!("Failed to look up task: {err}")))?
-        .is_none()
-    {
+        .map_err(|err| ServerError::Internal(format!("Failed to look up task: {err}")))?;
+    let Some(task) = task else {
         let session = state
             .session_store
             .get_session_for_tenant(&task_id, tenant_ctx.tenant_id().as_ref(), false)
@@ -1986,7 +1985,7 @@ pub async fn get_task_sessions(
             }));
         }
         return Err(ServerError::TaskNotFound(task_id));
-    }
+    };
 
     // List sessions filtered by task_id
     let filters = FilterQuery {
@@ -1998,11 +1997,18 @@ pub async fn get_task_sessions(
         ..FilterQuery::default()
     };
 
-    let sessions = state
+    let mut sessions = state
         .session_store
         .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {}", e)))?;
+    append_loop_state_sessions_to_task_sessions(
+        &state,
+        &tenant_ctx,
+        task.workspace_path.as_deref(),
+        &mut sessions,
+    )
+    .await?;
 
     let total = sessions.len() as i64;
 
@@ -2042,6 +2048,51 @@ pub async fn get_task_sessions(
         sessions: session_infos,
         total,
     }))
+}
+
+async fn append_loop_state_sessions_to_task_sessions(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    workspace_path: Option<&str>,
+    sessions: &mut Vec<Session>,
+) -> ServerResult<()> {
+    let Some(workspace_path) = workspace_path else {
+        return Ok(());
+    };
+    let mut seen = sessions.iter().map(|session| session.id.clone()).collect::<BTreeSet<_>>();
+    for session_id in loop_state_session_ids(workspace_path) {
+        if !seen.insert(session_id.clone()) {
+            continue;
+        }
+        if let Some(session) = state
+            .session_store
+            .get_session_for_tenant(&session_id, tenant_ctx.tenant_id().as_ref(), false)
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!(
+                    "Failed to look up loop-state session {session_id}: {err}"
+                ))
+            })?
+        {
+            sessions.push(session.session);
+        }
+    }
+    Ok(())
+}
+
+fn loop_state_session_ids(workspace_path: &str) -> Vec<String> {
+    let metadata = read_loop_state_metadata(workspace_path);
+    metadata
+        .state_json
+        .get("sessionIds")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str())
+        .map(str::trim)
+        .filter(|session_id| !session_id.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 // =============================================================================
@@ -2748,6 +2799,32 @@ mod tests {
             response.loop_state["sessionIds"],
             serde_json::json!(["session-1", "session-2"]),
             "GET /tasks/:id should not hide sessions just because loop-state.json lagged"
+        );
+    }
+
+    #[test]
+    fn loop_state_session_ids_reads_dump_state_for_task_session_convergence() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-03T18-09-22Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "sessionIds": ["session-direct", "", "session-child"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        assert_eq!(
+            loop_state_session_ids(&temp.path().to_string_lossy()),
+            vec!["session-direct".to_string(), "session-child".to_string()],
+            "/tasks/:id/sessions must share the same loop-state session source as task rows"
         );
     }
 
