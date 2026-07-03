@@ -142,6 +142,15 @@ Used to stop stale SSE clients once the sweep settles.")
   "Return SESSION id."
   (agent-harbor-sidebar--get "id" session))
 
+(defun agent-harbor-sidebar--failure-status-p (status)
+  "Return non-nil when STATUS is a failure-like terminal state."
+  (member status '("failed" "cancelled" "stopped")))
+
+(defun agent-harbor-sidebar--terminal-status-p (status)
+  "Return non-nil when STATUS is terminal."
+  (or (equal status "completed")
+      (agent-harbor-sidebar--failure-status-p status)))
+
 (defun agent-harbor-sidebar--task-status (task)
   "Return TASK status string."
   (let* ((task-id (agent-harbor-sidebar--task-id task))
@@ -151,12 +160,14 @@ Used to stop stale SSE clients once the sweep settles.")
                             (agent-harbor-sidebar--latest-event-status-for-task task-id)))
          (task-status (or (agent-harbor-sidebar--get "status" task) "unknown")))
     (cond
-     (event-status event-status)
-     ((cl-some (lambda (status) (member status '("failed" "cancelled" "stopped")))
+     ((agent-harbor-sidebar--failure-status-p event-status) event-status)
+     ((cl-some #'agent-harbor-sidebar--failure-status-p
                session-statuses)
       (car (cl-remove-if-not
-            (lambda (status) (member status '("failed" "cancelled" "stopped")))
+            #'agent-harbor-sidebar--failure-status-p
             session-statuses)))
+     ((agent-harbor-sidebar--terminal-status-p task-status) task-status)
+     (event-status event-status)
      ((cl-some (lambda (status) (member status '("running" "provisioning")))
                session-statuses)
       "running")

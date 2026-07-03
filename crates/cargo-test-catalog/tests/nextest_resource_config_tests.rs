@@ -23,6 +23,8 @@ const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
 const REPO_INIT_MOCK_PROVIDER_TEST: &str = "repo_init_runs_agent_session_with_mock_provider";
 const IDE_E2E_HARNESS_EDITOR_SELECTOR: &str = "package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)";
+const IDE_E2E_SATURATION_MATRIX_SELECTOR: &str =
+    "package(ide-e2e-harness) & binary(scenarios_saturation_matrix)";
 const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     "binary(sandbox_integration_tests) & test(/^(",
     "test_backward_compatibility_no_sandbox|",
@@ -731,6 +733,53 @@ fn ide_editor_e2e_group_covers_all_real_editor_harness_binaries() {
             filter.contains(IDE_E2E_HARNESS_EDITOR_SELECTOR),
             "profile.{profile} ide-editor-e2e filter must include the harness binaries \
              that drive real Emacs/Neovim installers and page objects:\n{filter}"
+        );
+    }
+}
+
+#[test]
+fn ide_saturation_matrix_has_explicit_serial_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    for profile in ["default", "single"] {
+        let override_table = overrides_for_group(&config, profile, "ide-editor-e2e")
+            .into_iter()
+            .find(|override_table| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(IDE_E2E_SATURATION_MATRIX_SELECTOR)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "profile.{profile} must give the IDE saturation matrix its own \
+                     ide-editor-e2e override before the broad editor harness selector"
+                )
+            });
+
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} saturation matrix override must set slow-timeout")
+            });
+        let period = slow_timeout
+            .get("period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} saturation matrix timeout period must parse")
+            });
+        let terminate_after = slow_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} saturation matrix timeout terminate-after missing")
+            });
+
+        assert!(
+            period.as_secs().saturating_mul(terminate_after as u64) >= 720,
+            "profile.{profile} saturation matrix needs at least a 720s budget \
+             for eleven serial scenarios plus Emacs/Neovim task-bound stream probes"
         );
     }
 }

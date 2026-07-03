@@ -100,6 +100,14 @@ local function session_status(session)
   return get(session, "status") or "unknown"
 end
 
+local function is_failure_status(status)
+  return status == "failed" or status == "cancelled" or status == "stopped"
+end
+
+local function is_terminal_status(status)
+  return status == "completed" or is_failure_status(status)
+end
+
 local function task_sessions_for(id)
   return state.task_sessions[id] or {}
 end
@@ -332,8 +340,9 @@ end
 
 local function task_status(task)
   local id = task_id(task)
+  local raw = get(task, "status") or "unknown"
   local event_state = id and latest_event_status_for_task(id) or nil
-  if event_state then
+  if is_failure_status(event_state) then
     return event_state
   end
 
@@ -345,6 +354,12 @@ local function task_status(task)
     if status == "failed" or status == "cancelled" or status == "stopped" then
       return status
     end
+  end
+  if is_terminal_status(raw) then
+    return raw
+  end
+  if event_state then
+    return event_state
   end
   for _, status in ipairs(statuses) do
     if status == "running" or status == "provisioning" then
@@ -360,7 +375,6 @@ local function task_status(task)
       return "completed"
     end
   end
-  local raw = get(task, "status") or "unknown"
   if raw == "pending" then
     for _, status in ipairs(statuses) do
       if status == "completed" then

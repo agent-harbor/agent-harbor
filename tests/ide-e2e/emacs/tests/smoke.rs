@@ -217,6 +217,54 @@ async fn emacs_modified_files_include_all_selected_task_sessions() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn emacs_task_status_prefers_terminal_task_over_running_child_session() -> Result<()> {
+    let value = run_standalone_emacs_json(
+        "emacs-task-status-terminal-task",
+        r#"
+(progn
+  (require 'json)
+  (require 'agent-harbor-sidebar)
+  (setq agent-harbor-sidebar--tasks
+        '(((id . "task-1")
+           (status . "completed")
+           (prompt . "Two milestones with fleet"))))
+  (setq agent-harbor-sidebar--selected-task-id "task-1")
+  (setq agent-harbor-sidebar--task-sessions (make-hash-table :test 'equal))
+  (setq agent-harbor-sidebar--session-events (make-hash-table :test 'equal))
+  (puthash "task-1"
+           '(((id . "manager") (status . "completed"))
+             ((id . "implementation") (status . "running")))
+           agent-harbor-sidebar--task-sessions)
+  (puthash "manager"
+           '(((type . "status")
+              (status . "completed")
+              (timestamp . 1)))
+           agent-harbor-sidebar--session-events)
+  (puthash "implementation"
+           '(((type . "status")
+              (status . "running")
+              (timestamp . 2)))
+           agent-harbor-sidebar--session-events)
+  (let ((payload (agent-harbor-test-side-panel-state)))
+    (princ "AH_JSON_BEGIN\n")
+    (princ (json-encode payload))
+    (princ "\nAH_JSON_END\n")))
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["focusedStatus"], "completed",
+        "completed task status should outrank a later running child session: {value}"
+    );
+    assert_eq!(
+        value["tasks"][0]["status"], "completed",
+        "task row status should match the focused status: {value}"
+    );
+    Ok(())
+}
+
 async fn run_emacs_json(harness: &ScenarioHarness, expression: &str) -> Result<Value> {
     let repo = repo_root()?;
     let emacs_dir = repo.join("ide-plugins").join("emacs");

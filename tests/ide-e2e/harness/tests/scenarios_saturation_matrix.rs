@@ -18,7 +18,7 @@ use page_object_support::{
     run_emacs_scenario_surface_state, run_emacs_stream_states,
     run_emacs_stream_states_after_status, run_neovim_scenario_surface_state,
     run_neovim_stream_states, run_neovim_stream_states_after_status, scenario_path,
-    task_history_observing, task_sessions, write_feedback_gate_config,
+    task_history_observing, task_sessions, task_status_until, write_feedback_gate_config,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -193,7 +193,7 @@ const SCENARIOS: &[ScenarioCase] = &[
         assertion_id: "ide-task-stream-switching",
         title: "Multi-agent stream switching",
         expected_status: "completed",
-        roles: &["implementer", "code_reviewer"],
+        roles: &["implementation", "coordinator", "reviewer", "supervisor"],
         expected_file: Some("src/plan.ts"),
         history_snippets: &[
             "Implementer stream: writing deterministic plan implementation",
@@ -201,7 +201,22 @@ const SCENARIOS: &[ScenarioCase] = &[
         ],
         surface_snippets: &[],
         feedback: None,
-        stream_checks: &[],
+        stream_checks: &[
+            StreamCheck {
+                session_text: "Implementer stream: writing deterministic plan implementation",
+                surface_snippets: &[
+                    "Implementer stream: writing deterministic plan implementation",
+                    "src/plan.ts written by implementer",
+                ],
+            },
+            StreamCheck {
+                session_text: "Reviewer stream: checking the implementer output",
+                surface_snippets: &[
+                    "Reviewer stream: checking the implementer output",
+                    "review notes written by code reviewer",
+                ],
+            },
+        ],
     },
     ScenarioCase {
         file: "long-running-task-with-checkpoints.yaml",
@@ -376,6 +391,7 @@ async fn run_scenario_case(case: &ScenarioCase) -> Result<ObservedCoverage> {
         false,
     )
     .await?;
+    task_status_until(&harness, &posted.task_id, case.expected_status).await?;
 
     let emacs = run_emacs_scenario_surface_state(
         &harness,

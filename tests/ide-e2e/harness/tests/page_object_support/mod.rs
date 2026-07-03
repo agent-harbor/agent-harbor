@@ -897,6 +897,37 @@ pub async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<V
     Ok(value["sessions"].clone())
 }
 
+pub async fn task_status_until(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_status: &str,
+) -> Result<Value> {
+    let client = http_client()?;
+    let deadline = Instant::now() + TASK_HISTORY_OBSERVING_TIMEOUT;
+    loop {
+        let task: Value = client
+            .get(format!(
+                "{}/api/v1/tasks/{task_id}",
+                harness.daemon_base_url()
+            ))
+            .send()
+            .await
+            .with_context(|| format!("requesting task {task_id}"))?
+            .error_for_status()
+            .with_context(|| format!("task status for {task_id}"))?
+            .json()
+            .await
+            .with_context(|| format!("parsing task {task_id}"))?;
+        if task.get("status").and_then(Value::as_str) == Some(expected_status) {
+            return Ok(task);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for task {task_id} status {expected_status}; last={task}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 pub async fn task_diff_files(harness: &ScenarioHarness, task_id: &str) -> Result<Vec<String>> {
     let client = http_client()?;
     let deadline = Instant::now() + TASK_DIFF_TIMEOUT;

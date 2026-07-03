@@ -146,6 +146,56 @@ os.exit(0)
     Ok(())
 }
 
+#[tokio::test]
+async fn neovim_task_status_prefers_terminal_task_over_running_child_session() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-task-status-terminal-task",
+        r#"
+local panel = require("agent-harbor.panel")
+local state = panel.state
+state.tasks = {
+  { id = "task-1", status = "completed", prompt = "Two milestones with fleet" },
+}
+state.tasks_loaded = true
+state.selected_task_id = "task-1"
+state.task_sessions = {
+  ["task-1"] = {
+    { id = "manager", status = "completed" },
+    { id = "implementation", status = "running" },
+  },
+}
+state.session_events = {
+  manager = {
+    { type = "status", status = "completed", timestamp = 1 },
+  },
+  implementation = {
+    { type = "status", status = "running", timestamp = 2 },
+  },
+}
+state.session_history_counts = {
+  manager = 1,
+  implementation = 1,
+}
+local payload = panel.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["focusedStatus"], "completed",
+        "completed task status should outrank a later running child session: {value}"
+    );
+    assert_eq!(
+        value["tasks"][0]["status"], "completed",
+        "task row status should match the focused status: {value}"
+    );
+    Ok(())
+}
+
 async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<Value> {
     let repo = repo_root()?;
     let plugin_dir = repo.join("ide-plugins").join("nvim");
