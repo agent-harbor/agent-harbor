@@ -221,14 +221,15 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Remaining failures: expected unresolved drops from 48 to 47 before a fresh `just test-rust`. The remaining item-1/item-12 work is now the IDE page-object/task-flow and the other unified recording/replay/ultimate entries from the archived post-loop baseline.
 
 1.18 partial - Multi-parent SDK sub-session fan-out:
-   - Commit SHA(s): `TBD`.
+   - Commit SHA(s): `6ef5a1661`.
    - Closed: one lower REST task-history layer of open item 1 / item 12. `crates/ah-rest-server/src/models.rs` now preserves multiple parent session fan-out registrations for one child session instead of replacing the earlier parent, and cleanup removes only the deleted parent edge. `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs` covers SDK child response/list/history visibility for all declared parent sessions.
    - Before/after counts: expected unresolved remains 47 before a fresh `just test-rust`; this pass adds lower-layer coverage for the remaining IDE/unified task-history convergence work rather than closing another archived JUnit entry.
    - Tests run:
      - `CARGO_TARGET_DIR=target/agent-1-16 just test-rust-package unified-e2e test_full_multi_phase_loop_driver` passed: setup plus 1 filtered test run, 1 passed, 58 skipped.
      - `just fmt-rust-check` passed.
-     - `CARGO_TARGET_DIR=target/agent-1-16 just test-rust-package ah-rest-server test_sdk_sub_session` was terminated with SIGTERM before nextest reached the test body because concurrent cargo/nextest jobs held the shared artifact path through repeated setup builds.
-   - New issues uncovered: no new section-5 item added; item 12 remains the next-layer IDE/unified convergence tracker. The blocked REST regression should be rerun once concurrent cargo activity drains.
+     - `CARGO_TARGET_DIR=target/agent-1-16 just test-rust-package ah-rest-server test_sdk_sub_session` was first terminated with SIGTERM before nextest reached the test body because concurrent cargo/nextest jobs held the shared artifact path through repeated setup builds.
+     - After the shared cargo queue drained, `just test-results` reported the focused `single` profile green for `ah-rest-server::complete_rest_m19_sdk`: 2 total, 2 passed, 0 failed; `python3 scripts/parse-test-results.py failed` reported no failures.
+   - New issues uncovered: no new section-5 item added; item 12 remains the next-layer IDE/unified convergence tracker.
 
 # Active Passes
 
@@ -306,7 +307,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 12. Post-finalization AgentHarbor unified/IDE convergence:
    - Impact: continuation of item 1 after `09903fa2b`; IDE and remaining unified tests should now progress past empty creation responses and non-terminal startup streams into any remaining task-history or stream-selection assertions.
    - Evidence: `09903fa2b` adds lower-layer coverage for task-scoped SDK sub-sessions, terminal startup session finalization, terminal loop-state persistence, and duplicate session ID prevention. `090b1a0f4` wires the SDK handler parent fan-out path and adds WebUI coverage for hydrated timeline visibility during SSE reconnect. Iteration 1.17 verified the focused full-loop-driver unified gate passes after item 13 was cleared. Iteration 1.18 adds REST coverage for one SDK child session fanning out to every declared task parent.
-   - Starting test: rerun `CARGO_TARGET_DIR=target/agent-1-16 just test-rust-package ah-rest-server test_sdk_sub_session` once concurrent cargo jobs drain, then `just test-rust-package ide-e2e-harness page_object` or the specific IDE failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`, then remaining `unified-e2e` recording/replay and ultimate filters.
+   - Starting test: `just test-rust-package ide-e2e-harness page_object` or the specific IDE failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`, then remaining `unified-e2e` recording/replay and ultimate filters.
    - Expected fix shape: if lower REST stays green but unified/IDE still fails, inspect `/api/v1/tasks/{id}/sessions`, startup-session event history, loop-state `sessionIds`, and editor task-session polling before changing UI consumers.
 
 # Campaign Conventions
