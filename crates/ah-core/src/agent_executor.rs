@@ -1077,9 +1077,8 @@ impl AgentExecutor {
 mod tests {
     use super::*;
     use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
-    use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct RestoreEnv {
         key: &'static str,
@@ -1111,7 +1110,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use tempfile::TempDir;
 
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = TempDir::new().expect("tempdir");
         let bin_dir = temp.path().join("bin");
         fs::create_dir_all(&bin_dir).expect("create bin dir");
@@ -1178,7 +1177,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn in_place_snapshot_launch_passes_prompt_instead_of_from_snapshot() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1274,7 +1273,7 @@ mod tests {
 
     #[test]
     fn recording_command_includes_session_socket_once_for_native_agents() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1316,7 +1315,7 @@ mod tests {
 
     #[test]
     fn recording_command_disables_inner_recorder_for_direct_launchers() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1587,7 +1586,7 @@ mod tests {
 
     #[test]
     fn recording_command_includes_session_socket_once_for_acp_agents() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1627,7 +1626,7 @@ mod tests {
     async fn aborting_spawned_agent_handle_kills_grandchildren() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.lock().await;
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = temp.path().join("ah");
         let child_pid_file = temp.path().join("grandchild.pid");

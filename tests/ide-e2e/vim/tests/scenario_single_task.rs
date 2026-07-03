@@ -320,12 +320,11 @@ os.exit(0)
             "side panel status transitions should mirror daemon history: {state}, daemon={daemon:?}"
         );
     }
-    for expected_type in ["status"] {
-        assert!(
-            card_types.contains(expected_type),
-            "selected-stream timeline missing card type {expected_type}: {state}"
-        );
-    }
+    let expected_type = "status";
+    assert!(
+        card_types.contains(expected_type),
+        "selected-stream timeline missing card type {expected_type}: {state}"
+    );
     for snippet in [
         EXPECTED_FILE,
         "Review approved",
