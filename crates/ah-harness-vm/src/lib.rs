@@ -155,6 +155,8 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 const QEMU_START_PORT_RETRY_ATTEMPTS: usize = 5;
+const QEMU_DAEMONIZE_TIMEOUT: Duration = Duration::from_secs(60);
+const QEMU_DAEMONIZE_TIMEOUT_CLEANUP_GRACE: Duration = Duration::from_secs(10);
 
 /// Escape a string for safe use in shell commands.
 ///
@@ -442,10 +444,16 @@ impl VMInstance {
 
         // Wait for the initial process to exit (it forks and daemonizes).
         // This should happen quickly (within a few seconds).
-        let status = timeout(Duration::from_secs(10), child.wait())
-            .await
-            .context("Timeout waiting for QEMU to daemonize")?
-            .context("Failed to wait for QEMU process")?;
+        let status = match timeout(QEMU_DAEMONIZE_TIMEOUT, child.wait()).await {
+            Ok(wait_result) => wait_result.context("Failed to wait for QEMU process")?,
+            Err(_elapsed) => {
+                let cleanup = self.cleanup_after_daemonize_timeout(&mut child).await;
+                return Err(VMError::StartFailed(format!(
+                    "Timeout waiting for QEMU to daemonize after {:?}; {}",
+                    QEMU_DAEMONIZE_TIMEOUT, cleanup
+                )));
+            }
+        };
 
         if !status.success() {
             // Read stderr to get error details.
@@ -493,6 +501,39 @@ impl VMInstance {
         self.process = Some(child);
 
         Ok(())
+    }
+
+    async fn cleanup_after_daemonize_timeout(&self, child: &mut Child) -> String {
+        let mut cleanup_notes = Vec::new();
+
+        if let Ok(qemu_pid) = self.find_qemu_process().await {
+            match self.terminate_qemu_pid(qemu_pid, QEMU_DAEMONIZE_TIMEOUT_CLEANUP_GRACE).await {
+                Ok(()) => cleanup_notes.push(format!(
+                    "terminated matching daemonized QEMU process {qemu_pid}"
+                )),
+                Err(err) => cleanup_notes.push(format!(
+                    "failed to terminate matching daemonized QEMU process {qemu_pid}: {err}"
+                )),
+            }
+        } else {
+            cleanup_notes.push(format!(
+                "no matching daemonized QEMU process found for result path {} and SSH port {}",
+                self.vm_result_path.display(),
+                self.config.ssh_port
+            ));
+        }
+
+        match child.start_kill() {
+            Ok(()) => cleanup_notes.push("signaled the QEMU launcher process".to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                cleanup_notes.push("QEMU launcher process had already exited".to_string());
+            }
+            Err(err) => {
+                cleanup_notes.push(format!("failed to signal the QEMU launcher process: {err}"))
+            }
+        }
+
+        cleanup_notes.join("; ")
     }
 
     /// Find the QEMU process PID owned by this VM instance.
@@ -1022,60 +1063,7 @@ impl VMInstance {
 
         info!("Terminating QEMU process with PID {}", pid);
 
-        // Send SIGTERM for graceful shutdown.
-        // SIGTERM allows the process to clean up resources before exiting.
-        // See: https://www.gnu.org/software/libc/manual/html_node/Termination-Signals.html
-        if let Err(e) = send_sigterm(pid) {
-            warn!("Failed to send SIGTERM to PID {}: {}", pid, e);
-            // Process might have already exited, which is fine.
-            // We'll verify below.
-        }
-
-        // Wait for the process to exit (up to 10 seconds).
-        let shutdown_timeout = Duration::from_secs(10);
-        let start = std::time::Instant::now();
-
-        loop {
-            // Check if the process is still running.
-            let still_running = self.is_process_running(pid).await;
-
-            if !still_running {
-                info!("QEMU process {} has exited", pid);
-                break;
-            }
-
-            // Check if we've exceeded the graceful shutdown timeout.
-            if start.elapsed() >= shutdown_timeout {
-                warn!(
-                    "QEMU process {} did not exit after SIGTERM, sending SIGKILL",
-                    pid
-                );
-
-                // Send SIGKILL to force termination.
-                if let Err(e) = send_sigkill(pid) {
-                    return Err(VMError::StopFailed(format!(
-                        "Failed to send SIGKILL to PID {}: {}",
-                        pid, e
-                    )));
-                }
-
-                // Wait a moment for SIGKILL to take effect.
-                sleep(Duration::from_secs(1)).await;
-
-                // Verify the process is dead.
-                if self.is_process_running(pid).await {
-                    return Err(VMError::StopFailed(format!(
-                        "QEMU process {} is still running after SIGKILL",
-                        pid
-                    )));
-                }
-
-                break;
-            }
-
-            // Wait before checking again.
-            sleep(Duration::from_millis(500)).await;
-        }
+        self.terminate_qemu_pid(pid, Duration::from_secs(10)).await?;
 
         // Clear the process state.
         self.process = None;
@@ -1091,6 +1079,56 @@ impl VMInstance {
 
         info!("VM {} stopped successfully", self.config.name);
         Ok(())
+    }
+
+    async fn terminate_qemu_pid(
+        &self,
+        pid: i32,
+        shutdown_timeout: Duration,
+    ) -> Result<(), VMError> {
+        // SIGTERM allows the process to clean up resources before exiting.
+        // See: https://www.gnu.org/software/libc/manual/html_node/Termination-Signals.html
+        if let Err(e) = send_sigterm(pid) {
+            warn!("Failed to send SIGTERM to PID {}: {}", pid, e);
+            // Process might have already exited, which is fine.
+            // We'll verify below.
+        }
+
+        let start = std::time::Instant::now();
+
+        loop {
+            if !self.is_process_running(pid).await {
+                info!("QEMU process {} has exited", pid);
+                return Ok(());
+            }
+
+            if start.elapsed() >= shutdown_timeout {
+                warn!(
+                    "QEMU process {} did not exit after SIGTERM, sending SIGKILL",
+                    pid
+                );
+
+                if let Err(e) = send_sigkill(pid) {
+                    return Err(VMError::StopFailed(format!(
+                        "Failed to send SIGKILL to PID {}: {}",
+                        pid, e
+                    )));
+                }
+
+                sleep(Duration::from_secs(1)).await;
+
+                if self.is_process_running(pid).await {
+                    return Err(VMError::StopFailed(format!(
+                        "QEMU process {} is still running after SIGKILL",
+                        pid
+                    )));
+                }
+
+                return Ok(());
+            }
+
+            sleep(Duration::from_millis(500)).await;
+        }
     }
 
     /// Check if a process with the given PID is running.
@@ -1421,6 +1459,24 @@ mod tests {
             ),
             vec![101],
             "runtime process discovery needs the absolute symlink candidate when QEMU argv is absolute"
+        );
+    }
+
+    #[test]
+    fn qemu_pid_selection_matches_lifecycle_daemonized_snapshot_argv() {
+        let ps = "\
+          1048686 /nix/store/qemu/bin/qemu-system-x86_64 -M pc -enable-kvm -cpu host -m 2048 -smp 2 -display none -snapshot -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/disk.qcow2,if=virtio,format=qcow2,cache=writeback -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/seed.iso,if=virtio,format=raw,media=cdrom,readonly=on -netdev user,id=net0,hostfwd=tcp::37553-:22 -device virtio-net-pci,netdev=net0 -daemonize
+          1049999 /nix/store/qemu/bin/qemu-system-x86_64 -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/disk.qcow2,if=virtio -netdev user,id=net0,hostfwd=tcp::37554-:22 -daemonize
+        ";
+
+        assert_eq!(
+            owned_qemu_pids_from_ps_for_paths(
+                ps,
+                &["/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle"],
+                37553,
+            ),
+            vec![1048686],
+            "daemonize-timeout cleanup must find only the QEMU process for this VM result path and SSH port"
         );
     }
 }
