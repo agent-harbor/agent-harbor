@@ -69,6 +69,15 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - Same command after the repo-init fake-tmux harness update passed: 1 run, 1 passed, 2203 skipped.
    - Additional verification: `git commit` pre-commit hooks passed for `67b01b45f`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
    - New issues uncovered: none added. Ambient Kitty without remote control and tmux env-launcher command wrapping were both handled in `67b01b45f`.
+1.6 completed - LLM request fixture capture binary reuse:
+   - Commit SHA(s): `22e1c7d2b`.
+   - Closed: open item 1. `22e1c7d2b` covers `crates/llm-api-proxy/tests/agent_request_fixtures.rs`.
+   - Before/after counts: expected unresolved dropped from 11 to 10 before a fresh `just test-rust`; Section 5 open items dropped from 6 to 5.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package llm-api-proxy e2e_capture_command_updates_canonical_fixtures` before the fix passed but the test body ran for 121.294s and printed the nextest 60s slow warning: 1 run, 1 passed, 527 skipped.
+     - Same command after `22e1c7d2b` passed with the test body finishing in 0.030s: 1 run, 1 passed, 527 skipped.
+   - Additional verification: `git commit` pre-commit hooks passed for `22e1c7d2b`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
+   - New issues uncovered: none added.
 
 # Active Passes
 
@@ -94,7 +103,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17845 nextest tests run; 17820 passed; 23 failed; 2 timed out; 78 nextest-skipped; 183 total skipped according to `.ci-skipped-tests/report.txt`.
 - Parsed JUnit summary: 17847 total; 17822 passed; 25 failed; 0 errors; 0 skipped; 13709.12s.
 - Current failed tests: 25 as of 2026-07-02T16:40:48+03:00.
-- Expected unresolved tests after completed passes: 11, before a fresh baseline rerun.
+- Expected unresolved tests after completed passes: 10, before a fresh baseline rerun.
 - Failure summary: `.ah/failed-tests-2026-07-02.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-02.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-02.txt`.
@@ -115,12 +124,11 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Fix `llm-api-proxy::agent_request_fixtures::e2e_capture_command_updates_canonical_fixtures` timing out while `build_capture_binary()` performs an in-test `cargo build`; prefer reusing the nextest-built binary or add a targeted timeout override only after a focused rerun proves the command itself is healthy.
-2. high - Fix task/session state visibility and daemon restart failures in `ah-rest-server` and `ah-cli`: `session_list_restarts_unhealthy_local_daemon_before_listing` (`no such table: sessions` after stale daemon restart) and `test_session_state_persisted_and_exposed` (`running` vs `resuming`).
-3. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
-4. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
-5. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
-6. medium - Fix IDE saturation matrix selected-stream failure.
+1. high - Fix task/session state visibility and daemon restart failures in `ah-rest-server` and `ah-cli`: `session_list_restarts_unhealthy_local_daemon_before_listing` (`no such table: sessions` after stale daemon restart) and `test_session_state_persisted_and_exposed` (`running` vs `resuming`).
+2. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
+3. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
+4. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
+5. medium - Fix IDE saturation matrix selected-stream failure.
 
 # Campaign Conventions
 
