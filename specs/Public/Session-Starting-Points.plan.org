@@ -3660,7 +3660,8 @@
        - Missing: legacy `ah agent start` is not unified with the REST artifact resolver/artifact store.
      - [ ] Expose selected artifact id and fallback reason in logs, REST, and session metadata
        - Partial: selected artifact ids are exposed as `baseSnapshot.contentId` for image-backed selections and in structured logs/errors.
-       - Missing: fallback reason has no first-class REST/session metadata field.
+       - Partial: fallback reasons are persisted on sessions and exposed as the optional `startingPointFallbackReason` REST/session metadata field.
+       - Missing: provider-native image launches are still not wired, so image-backed launch paths cannot yet expose runtime-specific successful launch metadata beyond the selected artifact id.
      - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
        - Partial: multiple sessions querying the same existing artifact will select the same artifact id.
        - Missing: shared build-on-miss coordination and provider-native isolated writable workspace launch are not implemented.
@@ -3700,6 +3701,20 @@
        mocks: recording REST client
        status: passed
        verification: `just test-rust-single rest_task_manager_maps_local_auto_selector_to_workspace_path` passed 1 test, 0 ignored.
+
+     - test_name: database_store_persists_starting_point_fallback_reason_to_rest_session
+       description: Starting-point fallback reasons persist through the local DB session row and are exposed as `startingPointFallbackReason` on REST `Session` JSON.
+       test_type: integration
+       mocks: in-memory database
+       status: passed
+       verification: `just test-rust-single database_store_persists_starting_point_fallback_reason_to_rest_session` passed 1 test, 0 ignored.
+
+     - test_name: test_launch_clean_sets_fallback_reason_when_image_artifact_missing
+       description: `--starting-point clean` with no matching image-backed artifact falls back to the filesystem selector and sets first-class session fallback metadata without overloading snapshot IDs.
+       test_type: integration
+       mocks: in-memory database / empty starting-point artifact store
+       status: passed
+       verification: `just test-rust-single test_launch_clean_sets_fallback_reason_when_image_artifact_missing` passed 1 test, 0 ignored.
 
      - test_name: test_cli_task_starting_point_auto_preserves_selector
        description: `ah task --starting-point auto` preserves the explicit auto selector instead of dropping to the repository-branch default before REST launch

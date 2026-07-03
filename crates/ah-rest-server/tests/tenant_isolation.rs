@@ -677,6 +677,7 @@ async fn insert_poisoned_task_session_with_branch(
         forked_from: None,
         agentfs_branch_id,
         base_snapshot: None,
+        starting_point_fallback_reason: None,
         head_snapshot: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),

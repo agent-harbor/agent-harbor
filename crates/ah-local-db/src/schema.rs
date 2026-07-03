@@ -101,6 +101,7 @@ pub mod sessions {
     pub const AGENT_CONFIG: &str = "agent_config";
     pub const RUNTIME_CONFIG: &str = "runtime_config";
     pub const STARTING_POINT_ARTIFACT_IDENTITY: &str = "starting_point_artifact_identity";
+    pub const STARTING_POINT_FALLBACK_REASON: &str = "starting_point_fallback_reason";
 }
 
 // Column names for tasks table - first-class user entity

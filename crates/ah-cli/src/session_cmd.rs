@@ -1394,6 +1394,7 @@ mod tests {
             forked_from: None,
             agentfs_branch_id: Some("branch-42".to_string()),
             base_snapshot: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),

@@ -24,10 +24,10 @@ use ah_core::{
     task_manager_ipc::{BoxedIpcStream, IpcListener},
     task_manager_wire::{TaskManagerMessage, portable_socket_path, socket_dir},
 };
-use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
 };
+use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
 use ah_rest_api_contract::{
     LlmProviderConfig, RuntimeType, Session, SessionEvent, SessionStatus, SessionToolStatus,
@@ -115,6 +115,22 @@ enum ResolvedStartingPointLaunch {
         reason: String,
     },
 }
+
+impl ResolvedStartingPointLaunch {
+    fn fallback_reason(&self) -> Option<&str> {
+        match self {
+            Self::RepositoryBranch { fallback_reason }
+            | Self::FilesystemSnapshot {
+                fallback_reason, ..
+            }
+            | Self::ImageArtifact {
+                fallback_reason, ..
+            } => fallback_reason.as_deref(),
+            Self::UnsupportedDirtySourceOnlyDelta { .. } => None,
+        }
+    }
+}
+
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
 /// Supports the following modes:
@@ -1818,6 +1834,8 @@ impl TaskExecutor {
         let working_copy_mode = session.workspace.snapshot_provider.clone();
         let source_path = session.workspace.mount_path.clone();
         let launch_starting_point = self.resolve_session_starting_point_launch(session).await?;
+        session.starting_point_fallback_reason =
+            launch_starting_point.fallback_reason().map(str::to_string);
         let selected_filesystem_selector = match &launch_starting_point {
             ResolvedStartingPointLaunch::RepositoryBranch { fallback_reason } => {
                 if let Some(reason) = fallback_reason {
@@ -7281,6 +7299,66 @@ mod tests {
                 "selected_starting_point_id={}\nselected_artifact_id={}\nlog_path={}\n",
                 base_snapshot.id,
                 base_snapshot.content_id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_sets_fallback_reason_when_image_artifact_missing()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_clean_sets_fallback_reason_when_image_artifact_missing")?;
+        std::fs::write(&log_path, b"starting M64 clean fallback reason test\n")?;
+
+        let repo_url = "https://example.test/m64-clean-fallback.git";
+        let commit = "abc123m64cleanfallback";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor.provision_workspace(&mut internal.session).await?;
+        assert!(
+            workspace.is_none(),
+            "in-place provisioning should not prepare a filesystem path"
+        );
+        let reason = internal
+            .session
+            .starting_point_fallback_reason
+            .as_deref()
+            .expect("clean fallback reason should be first-class session metadata");
+        assert_eq!(
+            reason,
+            "no matching image-backed clean starting point artifact found; using filesystem snapshot selector"
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("clean selector should remain visible as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point");
+        assert_eq!(base_snapshot.id, "clean");
+        assert_eq!(
+            base_snapshot.content_id, "",
+            "fallback reason must not be overloaded into snapshot content ids"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "fallback_reason={reason}\nbase_snapshot_id={}\nlog_path={}\n",
+                base_snapshot.id,
                 log_path.display()
             ),
         )?;

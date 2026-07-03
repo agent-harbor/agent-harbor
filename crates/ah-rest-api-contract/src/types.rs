@@ -1387,6 +1387,14 @@ pub struct Session {
         default
     )]
     pub base_snapshot: Option<SnapshotReference>,
+    /// Human-readable reason why the starting-point resolver fell back away
+    /// from an image-backed artifact.
+    #[serde(
+        rename = "startingPointFallbackReason",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub starting_point_fallback_reason: Option<String>,
     /// Current head snapshot for the backing AgentFS branch when known.
     #[serde(
         rename = "headSnapshot",
@@ -4564,6 +4572,14 @@ pub struct TaskSessionInfo {
         default
     )]
     pub base_snapshot: Option<SnapshotReference>,
+    /// Human-readable reason why the starting-point resolver fell back away
+    /// from an image-backed artifact.
+    #[serde(
+        rename = "startingPointFallbackReason",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub starting_point_fallback_reason: Option<String>,
     /// Current head snapshot for the backing AgentFS branch when known.
     #[serde(
         rename = "headSnapshot",

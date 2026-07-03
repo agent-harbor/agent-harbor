@@ -470,6 +470,7 @@ impl SessionStore for InMemorySessionStore {
                         .from_snapshot
                         .as_deref()
                         .map(starting_point_snapshot_reference),
+                    starting_point_fallback_reason: None,
                     head_snapshot: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1045,6 +1046,7 @@ impl DatabaseSessionStore {
                 .filter(|snapshot| snapshot.kind == "starting-point-image")
                 .map(|snapshot| snapshot.content_id.clone())
                 .filter(|content_id| !content_id.is_empty()),
+            starting_point_fallback_reason: session.session.starting_point_fallback_reason.clone(),
         }
     }
 
@@ -1169,6 +1171,7 @@ impl DatabaseSessionStore {
                 forked_from,
                 agentfs_branch_id: record.agentfs_branch_id,
                 base_snapshot,
+                starting_point_fallback_reason: record.starting_point_fallback_reason,
                 head_snapshot,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1371,6 +1374,7 @@ impl SessionStore for DatabaseSessionStore {
                             .from_snapshot
                             .as_deref()
                             .map(starting_point_snapshot_reference),
+                        starting_point_fallback_reason: None,
                         head_snapshot: None,
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1452,6 +1456,7 @@ impl SessionStore for DatabaseSessionStore {
                         base_snapshot_id: request.from_snapshot.clone(),
                         head_snapshot_id: None,
                         starting_point_artifact_identity: None,
+                        starting_point_fallback_reason: None,
                     };
                     session_store.insert(&session_record).await?;
 
@@ -1683,6 +1688,9 @@ impl SessionStore for DatabaseSessionStore {
                 if record.starting_point_artifact_identity.is_none() {
                     record.starting_point_artifact_identity =
                         existing.starting_point_artifact_identity;
+                }
+                if record.starting_point_fallback_reason.is_none() {
+                    record.starting_point_fallback_reason = existing.starting_point_fallback_reason;
                 }
             }
             session_store.update(&record).await?;
@@ -2160,6 +2168,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_store_persists_starting_point_fallback_reason_to_rest_session()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("starting-point-fallback-reason-rest-session")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let reason = "no matching image-backed clean starting point artifact found; using filesystem snapshot selector";
+        let mut request = test_request(None);
+        request.from_snapshot = Some("clean".to_string());
+
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        let mut cached = store.get_session(&session_id).await?.expect("cached session");
+        cached.session.starting_point_fallback_reason = Some(reason.to_string());
+        store.update_session(&session_id, &cached).await?;
+        log.record(format!("persisted fallback reason for {session_id}"))?;
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let record = db_store.get(&session_id).await?.expect("session record");
+        assert_eq!(
+            record.starting_point_fallback_reason.as_deref(),
+            Some(reason)
+        );
+
+        let cold_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let restored = cold_store.get_session(&session_id).await?.expect("restored session");
+        assert_eq!(
+            restored.session.starting_point_fallback_reason.as_deref(),
+            Some(reason)
+        );
+
+        let json = serde_json::to_value(&restored.session)?;
+        assert_eq!(
+            json.get("startingPointFallbackReason").and_then(|value| value.as_str()),
+            Some(reason),
+            "REST Session JSON must expose the first-class fallback reason field"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn database_store_db_fallback_preserves_vm_workspace_metadata() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
@@ -2219,6 +2268,7 @@ mod tests {
                 forked_from: None,
                 agentfs_branch_id: None,
                 base_snapshot: None,
+                starting_point_fallback_reason: None,
                 head_snapshot: None,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
