@@ -39,6 +39,7 @@ const EXIT_TIMEOUT: i32 = 124;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 60;
 const MIN_COMMAND_TIMEOUT_SECS: u64 = 5;
 const MAX_NETWORK_DURATION_SECS: u64 = 120;
+const ELECTRON_WORKER_TIMEOUT_GRACE: Duration = Duration::from_secs(2);
 const LOCAL_SCRIPT_RUNTIME: &str = include_str!("browser_local_runtime.js");
 const USAGE_SCRIPT_RUNTIME: &str = include_str!("browser_usage_runtime.js");
 
@@ -1522,18 +1523,44 @@ fn receive_electron_browser_worker_result(
     match result_rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            match pid_rx.try_recv().or_else(|_| pid_rx.recv_timeout(Duration::from_millis(250))) {
-                Ok(pid) => terminate_electron_process_group(pid),
-                Err(err) => {
-                    tracing::debug!(error = %err, "Electron browser worker timed out before reporting a child pid");
-                }
-            }
-            Ok(BrowserScriptExecution::timeout(timeout))
+            receive_timed_out_electron_browser_worker(result_rx, pid_rx, timeout)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
             "Electron browser script worker exited before returning a result"
         )),
     }
+}
+
+fn receive_timed_out_electron_browser_worker(
+    result_rx: mpsc::Receiver<Result<BrowserScriptExecution>>,
+    pid_rx: mpsc::Receiver<u32>,
+    timeout: Duration,
+) -> Result<BrowserScriptExecution> {
+    let pid = match pid_rx.try_recv() {
+        Ok(pid) => Some(pid),
+        Err(mpsc::TryRecvError::Empty) => match pid_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(pid) => Some(pid),
+            Err(err) => {
+                tracing::debug!(error = %err, "Electron browser worker timed out before reporting a child pid");
+                None
+            }
+        },
+        Err(mpsc::TryRecvError::Disconnected) => None,
+    };
+
+    if let Some(pid) = pid {
+        match result_rx.recv_timeout(ELECTRON_WORKER_TIMEOUT_GRACE) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => terminate_electron_process_group(pid),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!(
+                    "Electron browser script worker exited before returning a result"
+                ));
+            }
+        }
+    }
+
+    Ok(BrowserScriptExecution::timeout(timeout))
 }
 
 fn execute_browser_script_electron_blocking(
@@ -1549,8 +1576,10 @@ fn execute_browser_script_electron_blocking(
         &request.profile_path,
         &display_session,
     )?;
-    let _ = pid_tx.send(client.process_id());
+    let electron_pid = client.process_id();
+    let _ = pid_tx.send(electron_pid);
     if let Err(err) = client.wait_for_ready(request.timeout.min(Duration::from_secs(30))) {
+        terminate_electron_process_group(electron_pid);
         let _ = client.shutdown();
         return Err(err);
     }
@@ -2621,12 +2650,123 @@ async fn check_electron_launch(canary_mode: DoctorCanaryMode) -> DoctorCheck {
     }
 
     match ah_core::nodejs_interpreter::find_electron_for_automation() {
-        Ok(config) => DoctorCheck::pass(
-            "electron_launcher",
-            format!("resolved Electron at {}", config.binary_path.display()),
-        ),
+        Ok(config) => match validate_electron_launcher_config(&config) {
+            Ok(()) => DoctorCheck::pass(
+                "electron_launcher",
+                format!("resolved Electron at {}", config.binary_path.display()),
+            ),
+            Err(err) => DoctorCheck::fail("electron_launcher", err.to_string()),
+        },
         Err(err) => DoctorCheck::fail("electron_launcher", err.to_string()),
     }
+}
+
+fn validate_electron_launcher_config(
+    config: &ah_core::nodejs_interpreter::ElectronLaunchConfig,
+) -> Result<()> {
+    if !is_bare_electron_path(&config.binary_path) {
+        return Ok(());
+    }
+
+    if let Some(app_entry) = unresolved_bare_electron_app_entry(&config.binary_path)? {
+        return Err(bare_electron_missing_app_error(
+            &config.binary_path,
+            &app_entry,
+        ));
+    }
+
+    if config.pre_args.is_empty() {
+        let app_entry = PathBuf::from("electron-app").join("dist-electron").join("index.js");
+        return Err(bare_electron_missing_app_error(
+            &config.binary_path,
+            &app_entry,
+        ));
+    }
+
+    for app_dir in &config.pre_args {
+        let app_entry = Path::new(app_dir).join("dist-electron").join("index.js");
+        if !app_entry.is_file() {
+            return Err(bare_electron_missing_app_error(
+                &config.binary_path,
+                &app_entry,
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn app_entry_for_node_modules_dir(node_modules_dir: &Path) -> Option<PathBuf> {
+    let package_root = node_modules_dir.parent()?;
+    if package_root.file_name().and_then(|name| name.to_str()) == Some("electron-app") {
+        return Some(package_root.join("dist-electron").join("index.js"));
+    }
+
+    Some(package_root.join("electron-app").join("dist-electron").join("index.js"))
+}
+
+fn unresolved_bare_electron_app_entry(binary_path: &Path) -> Result<Option<PathBuf>> {
+    if let Some(entry) = app_entry_for_node_modules_electron(binary_path) {
+        if !entry.is_file() {
+            return Ok(Some(entry));
+        }
+    }
+
+    let cwd = std::env::current_dir().context("resolving current directory")?;
+    if let Some(entry) = missing_app_entry_from_checkout(&cwd) {
+        return Ok(Some(entry));
+    }
+    if let Some(entry) = cwd.ancestors().skip(1).find_map(missing_app_entry_from_checkout) {
+        return Ok(Some(entry));
+    }
+
+    Ok(None)
+}
+
+fn missing_app_entry_from_checkout(dir: &Path) -> Option<PathBuf> {
+    let electron_app_dir = dir.join("electron-app");
+    if !electron_app_dir.is_dir() {
+        return None;
+    }
+
+    let app_entry = electron_app_dir.join("dist-electron").join("index.js");
+    (!app_entry.is_file()).then_some(app_entry)
+}
+
+fn app_entry_for_node_modules_electron(binary_path: &Path) -> Option<PathBuf> {
+    let electron_dir = binary_path.ancestors().find(|ancestor| {
+        ancestor.file_name().and_then(|name| name.to_str()) == Some("electron")
+            && ancestor
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                == Some("node_modules")
+    })?;
+
+    app_entry_for_node_modules_dir(electron_dir.parent()?)
+}
+
+fn is_bare_electron_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            let name = name.to_ascii_lowercase();
+            name == "electron" || name == "electron.exe"
+        })
+        .unwrap_or(false)
+}
+
+fn bare_electron_missing_app_error(binary_path: &Path, app_entry: &Path) -> anyhow::Error {
+    let relative_hint = Path::new("electron-app").join("dist-electron").join("index.js");
+    anyhow!(
+        "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app entry was \
+         found at {}. Browser automation needs either an installed Agent Harbor GUI application \
+         or a development checkout with {}. Run the Electron app build before using browser \
+         automation from a checkout.",
+        binary_path.display(),
+        app_entry.display(),
+        relative_hint.display()
+    )
 }
 
 async fn check_profile_canary(
@@ -3070,6 +3210,83 @@ mod tests {
             "worker timeout should not hang the CLI; {} elapsed={elapsed:?}",
             log.failure_context()
         );
+    }
+
+    #[test]
+    fn validate_electron_launcher_accepts_electron_app_local_node_modules() {
+        let mut log =
+            TestLog::new("validate_electron_launcher_accepts_electron_app_local_node_modules");
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let electron_app = tempdir.path().join("electron-app");
+        let app_entry = electron_app.join("dist-electron").join("index.js");
+        fs::create_dir_all(app_entry.parent().expect("app entry parent"))
+            .expect("create app entry parent");
+        fs::write(&app_entry, "module.exports = {};").expect("write app entry");
+
+        let binary_name = if cfg!(windows) {
+            "electron.exe"
+        } else {
+            "electron"
+        };
+        let electron_binary = electron_app
+            .join("node_modules")
+            .join("electron")
+            .join("dist")
+            .join(binary_name);
+        fs::create_dir_all(electron_binary.parent().expect("electron binary parent"))
+            .expect("create electron binary parent");
+        fs::write(&electron_binary, "").expect("write electron binary");
+
+        log.record(format!("electron_binary={}", electron_binary.display()));
+        log.record(format!("app_entry={}", app_entry.display()));
+
+        assert_eq!(
+            app_entry_for_node_modules_electron(&electron_binary),
+            Some(app_entry.clone()),
+            "electron-app-local node_modules should map to the app root entry; {}",
+            log.failure_context()
+        );
+
+        let app_bundle_binary = electron_app
+            .join("node_modules")
+            .join("electron")
+            .join("dist")
+            .join("Electron.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Electron");
+        fs::create_dir_all(app_bundle_binary.parent().expect("app bundle binary parent"))
+            .expect("create app bundle binary parent");
+        fs::write(&app_bundle_binary, "").expect("write app bundle binary");
+
+        assert_eq!(
+            app_entry_for_node_modules_electron(&app_bundle_binary),
+            Some(app_entry.clone()),
+            "macOS electron-app-local node_modules should map to the app root entry; {}",
+            log.failure_context()
+        );
+
+        let config = ah_core::nodejs_interpreter::ElectronLaunchConfig {
+            binary_path: electron_binary,
+            pre_args: vec![electron_app.to_string_lossy().into_owned()],
+        };
+        validate_electron_launcher_config(&config).unwrap_or_else(|err| {
+            panic!(
+                "built electron-app-local node_modules config should validate: {err:#}; {}",
+                log.failure_context()
+            )
+        });
+
+        let app_bundle_config = ah_core::nodejs_interpreter::ElectronLaunchConfig {
+            binary_path: app_bundle_binary,
+            pre_args: vec![electron_app.to_string_lossy().into_owned()],
+        };
+        validate_electron_launcher_config(&app_bundle_config).unwrap_or_else(|err| {
+            panic!(
+                "built macOS electron-app-local node_modules config should validate: {err:#}; {}",
+                log.failure_context()
+            )
+        });
     }
 
     #[test]
