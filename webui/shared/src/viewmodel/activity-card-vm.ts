@@ -133,7 +133,8 @@ export type ActivityCardType =
   | 'sub-agent'
   | 'delegation'
   | 'orchestration'
-  | 'llm-request';
+  | 'llm-request'
+  | 'agent-question';
 
 /**
  * Exit status for 'ran' type cards.

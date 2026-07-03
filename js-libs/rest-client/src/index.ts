@@ -114,6 +114,10 @@ export type {
   OrchestrationEvent,
   LlmRequestEvent,
   ContextFilesEvent,
+  SessionAgentQuestionEvent,
+  SessionAgentQuestionKind,
+  SessionAgentQuestionOption,
+  AgentQuestionAnswer,
   OutputMetrics,
   PipelineStage,
   SessionEventHandler,
@@ -491,4 +495,5 @@ export {
   isOrchestrationEvent,
   isLlmRequestEvent,
   isContextFilesEvent,
+  isAgentQuestionEvent,
 } from './types.js';

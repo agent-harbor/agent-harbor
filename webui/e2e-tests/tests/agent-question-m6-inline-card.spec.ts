@@ -1,0 +1,121 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Agent-Question-Automation M6 — inline AGENT QUESTION card (Playwright e2e).
+ *
+ * e2e_webui_inline_question_card_answers_and_unblocks: a blocking
+ * `SessionEvent::AgentQuestion` renders as an inline WebUI activity card that is
+ * visually distinct from an async feedback card (the agent is STOPPED — blocked
+ * amber/red treatment). Submitting the per-kind answer calls the answer endpoint
+ * (`ApiClient.answerQuestion` → the session-scoped feedback `respond` path → the
+ * production `Session::deliver` seam), and the agent unblocks and continues.
+ *
+ * Only the network/API boundary is mocked (session GET + events carry the
+ * `agent_question` event; the respond endpoint is a stateful double). The card
+ * derivation, per-kind controls, and the answer-shaping client path all run for
+ * real.
+ *
+ * ENV-GATED: this spec needs the mock control API + the SSR app server, which do
+ * not launch in the CI sandbox. It is gated on `AH_E2E_WEBUI_LIVE=1`; the
+ * load-bearing coverage is the Vitest store/scenario test
+ * `webui/app/src/test/__tests__/agent-question-m6-inline-card.test.ts` (which
+ * runs unconditionally and asserts the same card derivation + answer target).
+ */
+
+import { expect, test } from '@playwright/test';
+import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
+
+const LIVE = process.env.AH_E2E_WEBUI_LIVE === '1';
+
+const SESSION_ID = 'aqa-m6-inline-session';
+const PROMPT = 'Implement the storage backend';
+const REQUEST_ID = 'q-req-1';
+
+const AGENT_QUESTION_EVENT = {
+  type: 'agent_question',
+  request: REQUEST_ID,
+  kind: 'single_choice',
+  prompt: 'Which database should the module use?',
+  options: [
+    { id: 'pg', label: 'Postgres' },
+    { id: 'sqlite', label: 'SQLite' },
+  ],
+  timestamp: 1_700_000_000,
+};
+
+test.describe('AQA M6 — inline AGENT QUESTION card', () => {
+  test.skip(!LIVE, 'requires the SSR app + mock control API (set AH_E2E_WEBUI_LIVE=1)');
+
+  test('e2e_webui_inline_question_card_answers_and_unblocks', async ({ page }) => {
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('aqa-m6-inline');
+    const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
+
+    const sessions = [
+      {
+        id: SESSION_ID,
+        status: 'paused',
+        prompt: PROMPT,
+        startedAt: '2026-07-03T10:00:00Z',
+        agent: { type: 'claude', version: 'latest' },
+        runtime: { type: 'local' },
+        recent_events: [AGENT_QUESTION_EVENT],
+      },
+    ];
+    await context.setSessionsState(sessions);
+    await defaultContext.setSessionsState(sessions);
+
+    // The session GET carries the blocking question event.
+    await page.route(new RegExp(`/api/v1/sessions/${SESSION_ID}(\\?.*)?$`), route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: SESSION_ID,
+          status: 'paused',
+          prompt: PROMPT,
+          createdAt: '2026-07-03T10:00:00Z',
+          recent_events: [AGENT_QUESTION_EVENT],
+          links: {
+            self: `/api/v1/sessions/${SESSION_ID}`,
+            events: `/api/v1/sessions/${SESSION_ID}/events`,
+            logs: `/api/v1/sessions/${SESSION_ID}/logs`,
+          },
+        }),
+      }),
+    );
+
+    // The answer-submission target: session-scoped feedback respond (the
+    // `Session::deliver` seam). Assert it is hit with the selected option.
+    let answered: { url: string; body: unknown } | null = null;
+    await page.route(
+      new RegExp(`/api/v1/sessions/${SESSION_ID}/feedback/${REQUEST_ID}/respond$`),
+      async route => {
+        answered = {
+          url: route.request().url(),
+          body: JSON.parse(route.request().postData() ?? '{}'),
+        };
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+      },
+    );
+
+    await context.gotoWithMockData(page, `/tasks/${SESSION_ID}`, '[data-testid="task-details"]');
+
+    // The inline card renders, distinct from a feedback card.
+    const card = page.getByTestId('agent-question-card');
+    await expect(card).toBeVisible();
+    await expect(card).toHaveAttribute('data-question-kind', 'single_choice');
+    await expect(page.getByTestId('agent-question-blocked-banner')).toBeVisible();
+    // It is NOT a feedback card.
+    await expect(page.getByTestId('feedback-request-card')).toHaveCount(0);
+
+    // Answer via the single-choice radio, then submit.
+    await page.getByTestId('agent-question-radio').filter({ hasText: 'SQLite' }).click();
+    await page.getByTestId('agent-question-submit').click();
+
+    // The answer reached the respond/deliver seam shaped by option id.
+    await expect.poll(() => answered).not.toBeNull();
+    expect(answered!.body).toMatchObject({ response: { optionIds: ['sqlite'] } });
+  });
+});

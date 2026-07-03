@@ -811,13 +811,89 @@ export interface ContextFilesEvent {
     timestamp: number;
 }
 /**
+ * The kind of blocking question the native/third-party agent parked on.
+ *
+ * Mirrors the Rust `SessionAgentQuestionKind` (snake_case serde tags) in
+ * `crates/ah-rest-api-contract/src/types.rs`.
+ */
+export type SessionAgentQuestionKind = 'free_form' | 'single_choice' | 'multi_choice' | 'confirmation';
+/**
+ * A single selectable option carried by a {@link SessionAgentQuestionEvent} for
+ * a choice-kind question. Mirrors the Rust `SessionAgentQuestionOption`
+ * (camelCase serde) which itself mirrors the scenario-format `QuestionOption`.
+ */
+export interface SessionAgentQuestionOption {
+    /** Optional stable id (used by Codex/ACP; else keyed by label). */
+    id?: string;
+    /** Human-readable label (required). */
+    label: string;
+    /** Optional longer description. */
+    description?: string;
+    /** Optional example/artifact preview (Claude single-select only). */
+    preview?: string;
+    /** Optional recommendation hint. */
+    recommended?: boolean;
+}
+/**
+ * Session-lifecycle event: the native/third-party agent is **blocked on a
+ * question** and the session has parked awaiting an answer.
+ *
+ * This is the first-class contract signal for a synchronous, blocking
+ * `agentQuestion` — a category distinct from an async feedback request. It is
+ * emitted **alongside** a `SessionAwaitingInput` event when the session parks on
+ * a question, and released **only** by delivering an answer through
+ * `Session::deliver`. The inline "AGENT QUESTION" activity card and the
+ * inbox-on-stop routing key off this event.
+ *
+ * Matches the Rust `SessionAgentQuestionEvent` (type tag: `"agent_question"`).
+ * The `request` and `prompt` fields serialize as UTF-8 strings on the SSE wire,
+ * and `options` renders as a JSON array of {@link SessionAgentQuestionOption}.
+ * See `specs/Public/Agent-Question-Automation.md`.
+ */
+export interface SessionAgentQuestionEvent {
+    type: 'agent_question';
+    /**
+     * The originating request that opened the wait — correlates with the
+     * `SessionAwaitingInput` request id emitted for the same park. This is the id
+     * used to deliver the answer (see {@link ApiClient.answerQuestion}).
+     */
+    request: string;
+    /** The kind of question the agent is blocked on. */
+    kind: SessionAgentQuestionKind;
+    /** The question text shown to the user. */
+    prompt: string;
+    /** The selectable options (for choice kinds); empty for free_form/confirmation. */
+    options: SessionAgentQuestionOption[];
+    /** Unix timestamp. */
+    timestamp: number;
+}
+/**
+ * The per-kind answer payload submitted to unblock a parked `agentQuestion`
+ * (see {@link ApiClient.answerQuestion}). Exactly one shape is used per kind:
+ *
+ * - `free_form`     → `{ text }`
+ * - `single_choice` → `{ optionIds: [id] }`
+ * - `multi_choice`  → `{ optionIds: [id, …] }`
+ * - `confirmation`  → `{ confirm }`
+ *
+ * Carried as the `response` value of a session-scoped feedback response, so it
+ * flows through the same `Session::deliver` seam a Manager answer uses.
+ */
+export type AgentQuestionAnswer = {
+    text: string;
+} | {
+    optionIds: string[];
+} | {
+    confirm: boolean;
+};
+/**
  * Discriminated union for all session event types.
  *
  * Events are emitted via SSE as the session progresses.
  * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
  * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
-export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent | LlmRequestEvent | ContextFilesEvent;
+export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent | LlmRequestEvent | ContextFilesEvent | SessionAgentQuestionEvent;
 /**
  * Event indicating a session status change.
  */
@@ -1148,6 +1224,11 @@ export declare const isLlmRequestEvent: (e: SessionEvent) => e is LlmRequestEven
  * Type guard for ContextFilesEvent.
  */
 export declare const isContextFilesEvent: (e: SessionEvent) => e is ContextFilesEvent;
+/**
+ * Type guard for SessionAgentQuestionEvent — a live blocking question the agent
+ * parked on. Distinct from an async feedback request: the agent is STOPPED.
+ */
+export declare const isAgentQuestionEvent: (e: SessionEvent) => e is SessionAgentQuestionEvent;
 /**
  * A single log entry.
  */

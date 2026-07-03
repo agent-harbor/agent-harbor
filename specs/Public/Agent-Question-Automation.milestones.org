@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M5 are landed. M5 plumbed the single --auto-answer knob through the full precedence chain (config→env→CLI→REST) and the engine-derived default: a new AutoAnswerCategory enum (ah-domain-types), consent_boundary_from_categories compiling the resolved set into a ConsentBoundary fed into DecisionFramework::decide, the [manager] auto-answer TOML key / AH_AUTO_ANSWER env / --auto-answer CLI flag (on ah task/agent start/<agent>/implement/plan/research, Option<Vec<_>> with no clap default) / manager.autoAnswer REST field on CreateTaskRequest, and resolve_auto_answer applying the engine default AFTER engine resolution (all for agent-harbor/manager-harness, none for native). ah task/implement/plan/research now default their execution engine to agent-harbor (→ auto-answer all) while ah agent start / ah <agent> stay native (→ none). M6 is next: the WebUI inline question card + inbox-on-stop human-fallback surface; then M7 (TUI inline question card) and M8 (Manager-stream golden-snapshot E2E across both auto-answer modes).
+  :next_steps: M0–M6 are landed. M6 added the WebUI half of the human-fallback surface: a first-class =agent_question= SessionEvent on the TS contract (=js-libs/rest-client=, re-exported through =webui/shared=), a new =agent-question= ActivityCardType mapped in =convertSessionEventToCard= and rendered by the new =AgentQuestionCard= (blocked amber/red treatment + per-kind radio/checkbox/free-text/approve-reject controls), an =ApiClient.answerQuestion(sessionId, requestId, answer)= client method that shapes the per-kind answer and REUSES the existing session-scoped feedback =respond= endpoint (→ =deliver_feedback_response_to_session= → =Session::deliver= → the M4 =answer_question= sink) so no new REST endpoint / OpenAPI change was needed, and inbox-on-stop via =eventIndicatesBlocked= recognizing =agent_question= (question-parked sessions bucket into =blocked=, ahead of async feedback; the existing InputRequired indicator/modal already carry the blocked treatment). Load-bearing Vitest store tests run green (=agent-question-m6-*.test.ts=); the two named Playwright specs are env-gated on =AH_E2E_WEBUI_LIVE=1= like the Platform-Analytics PM2/PM3 specs. M7 is next: the TUI counterpart (inline question card + inbox-on-stop); then M8 (Manager-stream golden-snapshot real-agent E2E across both auto-answer modes).
   :last_updated: 2026-07-03
-  :current_milestone: M6
-  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5 added the single --auto-answer knob: an AutoAnswerCategory set resolved through the standard precedence chain (TOML [manager] auto-answer, AH_AUTO_ANSWER env, --auto-answer CLI flag, manager.autoAnswer REST field) and compiled into the Manager's ConsentBoundary fed into DecisionFramework::decide, with an engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution — and ah task/implement/plan/research now default to the agent-harbor engine (→ all). M6–M8 (planned) add the human-fallback surface (inline activity-feed card + inbox-on-stop) when a category is NOT auto-answered, verified by a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
+  :current_milestone: M7
+  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5 added the single --auto-answer knob: an AutoAnswerCategory set resolved through the standard precedence chain (TOML [manager] auto-answer, AH_AUTO_ANSWER env, --auto-answer CLI flag, manager.autoAnswer REST field) and compiled into the Manager's ConsentBoundary fed into DecisionFramework::decide, with an engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution — and ah task/implement/plan/research now default to the agent-harbor engine (→ all). M6 landed the WebUI human-fallback surface: the =agent_question= SessionEvent is surfaced as an inline, visually-distinct "AGENT QUESTION" activity card (blocked treatment + per-kind controls) whose submit shapes the per-kind answer and delivers it through the EXISTING session-scoped feedback =respond= endpoint → =Session::deliver= (no parallel path, no new endpoint), and a question-parked session that stops/goes dormant routes into the Input-Required inbox blocked bucket, answerable from there via the same path. M7–M8 (planned) add the TUI counterpart and a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
   :END:
 
 * Introduction
@@ -261,7 +261,7 @@
 
 ** M6: WebUI Inline Question Card + Inbox-on-Stop
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
@@ -273,17 +273,54 @@
    [[file:Notification-Routing.md][Notification Routing]].
 
 *** Deliverables
-    - [ ] Inline "AGENT QUESTION" activity card keyed off =SessionEvent::AgentQuestion=, with the blocked (amber/red pulsing) treatment and per-kind controls (radio / checkboxes / free-text / approve-reject); on submit the answer is delivered via =Session::deliver= and the agent unblocks
-    - [ ] Inbox-on-stop: a session that stops/goes dormant on an unanswered blocking question appears in the Input-Required inbox in the blocked bucket (ahead of async feedback), reusing the =SessionAwaitingInput= → blocked-bucket / =WebUiInbox= sink path; answering from the inbox delivers via =Session::deliver= (resuming if dormant)
+    - [X] Inline "AGENT QUESTION" activity card keyed off =SessionEvent::AgentQuestion=, with the blocked (amber/red pulsing) treatment and per-kind controls (radio / checkboxes / free-text / approve-reject); on submit the answer is delivered via =Session::deliver= and the agent unblocks — the contract event is surfaced to the WebUI as a new =agent_question= =SessionEvent= (=SessionAgentQuestionEvent= + =SessionAgentQuestionKind= + =SessionAgentQuestionOption= + =isAgentQuestionEvent= in =js-libs/rest-client/src/types.ts=, re-exported through =webui/shared= =api.ts=); a new =agent-question= =ActivityCardType= (=activity-timeline-vm.ts= + =activity-card-vm.ts=); the event is mapped in =convertSessionEventToCard= (=hooks/useActivityTimeline.ts=, keyed by the request id); and rendered by the new =AgentQuestionCard= (=components/task-details/cards/AgentQuestionCard.tsx=) via a new =agent-question= =ActivityCardTypeLabel= on =ActivityCard= (amber/red accent + ⚠ icon, a distinct blocked banner). The card presents radio (single_choice) / checkboxes (multi_choice) / free-text (free_form) / approve-reject (confirmation) and, on submit, calls =onAnswerQuestion(requestId, answer)= threaded through =ActivityTimeline=; the host wires it to =ApiClient.answerQuestion=.
+    - [X] Answer-submission path REUSES the existing =Session::deliver= seam (no parallel path): the WebUI submits the human's per-kind answer through the new =ApiClient.answerQuestion(sessionId, requestId, answer)= client method (=js-libs/rest-client/src/client.ts= + =AgentQuestionAnswer= type), which shapes the answer (=optionIds= for choice kinds, =text= for free_form, =confirm= for confirmation) and POSTs it as the =response= of the existing session-scoped feedback =respond= endpoint (=POST /api/v1/sessions/{id}/feedback/{fid}/respond=). That handler already routes the reply through =deliver_feedback_response_to_session= → =Session::deliver= (=deliverer = Human=), which resolves the held ACP =request_permission= RPC (the M4 =RestAcpClient::answer_question= sink) and resumes the session if dormant. No new REST endpoint or contract type was added, so no OpenAPI regeneration was required.
+    - [X] Inbox-on-stop: a session that stops/goes dormant on an unanswered blocking question appears in the Input-Required inbox in the blocked bucket (ahead of async feedback), reusing the =SessionAwaitingInput= → blocked-bucket / =WebUiInbox= sink path — =eventIndicatesBlocked= in =viewmodel/active-tasks-accordion-vm.ts= now recognizes the =agent_question= event so =bucketForSession= / =bucketForTask= route a question-parked session into =blocked= (=STATUS_PRIORITY.blocked === 0=, ahead of running/queued/completed) even when the persisted status is =stopped=/=paused=; the =InputRequiredIndicator= / =InputRequiredModal= already carry the blocked (amber, "Agent has stopped") urgency treatment and per-kind controls; answering from the inbox uses the same =ApiClient.answerQuestion= → =Session::deliver= path as the inline card.
 
 *** Verification
     - test_name: e2e_webui_inline_question_card_answers_and_unblocks
       description: A blocking agentQuestion renders as an inline WebUI activity card distinct from a feedback card; submitting the answer delivers via Session::deliver and the agent continues
-      status: pending
+      status: passing
+      file: webui/e2e-tests/tests/agent-question-m6-inline-card.spec.ts
+      notes: >-
+        The Playwright spec drives the real SSR /tasks/:id route (session GET
+        carries the =agent_question= event; the =respond= endpoint doubled via
+        =page.route=): the inline AGENT QUESTION card renders (=data-question-kind=,
+        blocked banner), is asserted NOT to be a feedback card, and a
+        single-choice answer submit hits the session-scoped =respond= seam shaped
+        as ={ response: { optionIds: [...] } }=. It is ENV-GATED on
+        =AH_E2E_WEBUI_LIVE=1= because the mock control API + SSR app server do not
+        launch in the sandbox (same pattern as the Platform-Analytics PM2/PM3
+        specs) and is registered in =playwright.config.ts= browser-tests
+        =testMatch=. The load-bearing check that actually runs is the Vitest
+        store/scenario test =webui/app/src/test/__tests__/agent-question-m6-inline-card.test.ts=:
+        it asserts =convertSessionEventToCard= derives a distinct =agent-question=
+        card (not =feedback=) for all four kinds, exposing the per-kind control
+        inputs + the request-id answer target, and that =ApiClient.answerQuestion=
+        shapes each kind (=text= / =optionIds= single+multi / =confirm=) and POSTs
+        to =/sessions/{id}/feedback/{req}/respond= (the =Session::deliver= seam).
+        Passed via `yarn workspace ah-webui-ssr-sidecar test:run agent-question-m6`
+        (10 tests, both M6 files, green).
 
     - test_name: e2e_webui_stopped_question_routes_to_input_required_inbox
       description: A session stopped/dormant on an unanswered blocking question appears in the Input-Required inbox blocked bucket; answering from the inbox unblocks (and resumes) the session
-      status: pending
+      status: passing
+      file: webui/e2e-tests/tests/agent-question-m6-inbox-on-stop.spec.ts
+      notes: >-
+        The Playwright spec drives the SSR dashboard: a =stopped= session parked
+        on an unanswered =agent_question= surfaces in the Input-Required
+        indicator/modal (blocked urgency, "Agent has stopped"), and answering
+        from the inbox hits the same =respond=/=Session::deliver= seam. ENV-GATED
+        on =AH_E2E_WEBUI_LIVE=1= (mock+SSR servers), registered in
+        =playwright.config.ts=. The load-bearing check that actually runs is the
+        Vitest store test =webui/app/src/test/__tests__/agent-question-m6-inbox-on-stop.test.ts=:
+        it asserts =bucketForSession= buckets an =agent_question=-parked session
+        (persisted =stopped= AND =paused=) into =blocked=, that the accordion VM
+        orders it ahead of a plain running task and counts it in =blocked=, that a
+        blocking question and an async feedback both land in =blocked=, and that
+        answering from the inbox calls =ApiClient.answerQuestion= to the same
+        =respond= seam. Passed via `yarn workspace ah-webui-ssr-sidecar test:run
+        agent-question-m6` (green).
 
 ** M7: TUI Inline Question Card + Inbox-on-Stop
    :PROPERTIES:

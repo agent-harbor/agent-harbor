@@ -181,6 +181,16 @@ export default defineConfig({
         // MockServerClient + `page.route`.
         '**/session-analytics-m4-health-chips.spec.ts',
         '**/session-analytics-m4-snapshot-reclaim.spec.ts',
+        // Agent-Question-Automation M6: the inline AGENT QUESTION activity card
+        // (blocked amber/red treatment, per-kind controls; submit → answer
+        // endpoint → Session::deliver) and inbox-on-stop routing (a session
+        // stopped on an unanswered blocking question surfaces in the
+        // Input-Required inbox blocked bucket, answerable from there). Both
+        // specs are ENV-GATED on AH_E2E_WEBUI_LIVE=1 (they need the SSR app +
+        // mock control API); the load-bearing coverage is the Vitest store
+        // tests in webui/app/src/test/__tests__/agent-question-m6-*.test.ts.
+        '**/agent-question-m6-inline-card.spec.ts',
+        '**/agent-question-m6-inbox-on-stop.spec.ts',
         '**/session-analytics-m5-navigation.spec.ts',
         '**/session-analytics-m5-context-heatmap.spec.ts',
         // Platform-Analytics PM2: commercial (platform-only) Analytics views —

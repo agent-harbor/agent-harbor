@@ -44,7 +44,12 @@ import { createSignal, createEffect, createMemo, onCleanup, For, Show, type JSX 
 
 import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useActivityTimeline.js';
 import type { SessionEventSubscriber } from '../../lib/sse-manager.js';
-import type { SessionEvent } from '../../api.js';
+import type {
+  SessionEvent,
+  AgentQuestionAnswer,
+  SessionAgentQuestionKind,
+  SessionAgentQuestionOption,
+} from '../../api.js';
 import {
   useReducedMotion,
   useFocusManagement,
@@ -72,6 +77,7 @@ import { UserCard } from './cards/UserCard.js';
 import { TaskCompletedCard } from './cards/TaskCompletedCard.js';
 import { PlanCard, type PlanEntry, type PlanEntryPriority } from './cards/PlanCard.js';
 import { LlmRequestCard } from './cards/LlmRequestCard.js';
+import { AgentQuestionCard } from './cards/AgentQuestionCard.js';
 import { HeroCardVM } from '../../viewmodel/hero-card-vm.js';
 import {
   DelegationActivityCard,
@@ -99,6 +105,12 @@ export interface ActivityTimelineProps {
   onHeroStop?: () => void;
   /** Callback when a branch insertion point is clicked */
   onBranch?: (position: number, momentId?: string) => void;
+  /**
+   * Callback when a human answers an inline blocking `agentQuestion` card
+   * (AQA M6). The host delivers the answer via `ApiClient.answerQuestion`,
+   * which unblocks the agent. `requestId` is the question's originating id.
+   */
+  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void;
   /** Optional class name for the container */
   class?: string;
   /** Whether to enable virtual scrolling (default: true for large lists) */
@@ -145,6 +157,8 @@ export interface ActivityTimelineViewProps {
   onHeroStop?: () => void;
   /** Callback when a branch insertion point is clicked */
   onBranch?: (position: number, momentId?: string) => void;
+  /** Callback when a human answers an inline blocking `agentQuestion` card. */
+  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void;
   /** Whether branching is disabled (e.g., during processing) */
   branchingDisabled?: boolean;
 }
@@ -245,6 +259,10 @@ function getCardSummary(card: ActivityCardType): string {
       const description = (content['description'] as string) ?? '';
       return `Orchestration ${kind}: ${description}`;
     }
+    case 'agent-question': {
+      const prompt = (content['prompt'] as string) ?? 'Agent question';
+      return prompt.length > 50 ? `${prompt.slice(0, 50)}...` : prompt;
+    }
     default:
       return 'Activity';
   }
@@ -262,6 +280,7 @@ function renderCardContent(
   card: ActivityCardType,
   isDimmed: boolean,
   _onSelect?: (eventId: string) => void,
+  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void,
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
   const content = card.content as Record<string, unknown>;
@@ -469,6 +488,27 @@ function renderCardContent(
       if (targetSessionId !== undefined) orchestrationProps.targetSessionId = targetSessionId;
       if (isDimmed) orchestrationProps.isDimmed = isDimmed;
       return <OrchestrationActivityCard {...orchestrationProps} />;
+    }
+
+    case 'agent-question': {
+      const request = (content['request'] as string) ?? '';
+      const kind = (content['kind'] as SessionAgentQuestionKind) ?? 'free_form';
+      const prompt = (content['prompt'] as string) ?? '';
+      const options = (content['options'] as SessionAgentQuestionOption[]) ?? [];
+
+      const questionProps: import('./cards/AgentQuestionCard.js').AgentQuestionCardProps = {
+        request,
+        kind,
+        prompt,
+        options,
+        timestamp,
+      };
+      if (isDimmed) questionProps.isDimmed = isDimmed;
+      if (onAnswerQuestion) {
+        questionProps.onSubmit = answer => onAnswerQuestion(request, answer);
+      }
+
+      return <AgentQuestionCard {...questionProps} />;
     }
 
     default:
@@ -776,7 +816,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       right: '0',
                     }}
                   >
-                    {renderCardContent(card, isDimmed, props.onEventSelect)}
+                    {renderCardContent(card, isDimmed, props.onEventSelect, props.onAnswerQuestion)}
                   </div>
                 );
               }}
@@ -823,7 +863,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       isFocused,
                   }}
                 >
-                  {renderCardContent(card, isDimmed, props.onEventSelect)}
+                  {renderCardContent(card, isDimmed, props.onEventSelect, props.onAnswerQuestion)}
                 </div>
               );
 
@@ -1243,6 +1283,9 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
           onJumpToLatest={handleJumpToLatest}
           onScroll={handleScroll}
           onBranch={handleBranch}
+          {...(props.onAnswerQuestion !== undefined
+            ? { onAnswerQuestion: props.onAnswerQuestion }
+            : {})}
           {...(classValue !== undefined ? { class: classValue } : {})}
           {...(props.enableVirtualScroll !== undefined
             ? { enableVirtualScroll: props.enableVirtualScroll }

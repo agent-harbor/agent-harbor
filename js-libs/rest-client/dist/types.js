@@ -80,4 +80,9 @@ export const isLlmRequestEvent = (e) => e.type === 'llm_request';
  * Type guard for ContextFilesEvent.
  */
 export const isContextFilesEvent = (e) => e.type === 'context_files';
+/**
+ * Type guard for SessionAgentQuestionEvent — a live blocking question the agent
+ * parked on. Distinct from an async feedback request: the agent is STOPPED.
+ */
+export const isAgentQuestionEvent = (e) => e.type === 'agent_question';
 //# sourceMappingURL=types.js.map

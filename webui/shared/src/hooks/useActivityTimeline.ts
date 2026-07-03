@@ -42,6 +42,7 @@ import {
   type LlmRequestEvent,
   type DelegationEvent,
   type OrchestrationEvent,
+  type SessionAgentQuestionEvent,
   isThinkingEvent,
   isToolExecutionEvent,
   isFileEditEvent,
@@ -53,6 +54,7 @@ import {
   isSubAgentEvent,
   isDelegationEvent,
   isOrchestrationEvent,
+  isAgentQuestionEvent,
 } from '../api.js';
 import { ActivityTimelineVM, type ActivityCard } from '../viewmodel/activity-timeline-vm.js';
 import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
@@ -386,11 +388,37 @@ function convertOrchestrationEvent(event: OrchestrationEvent): ActivityCard {
 }
 
 /**
+ * Converts a SessionAgentQuestionEvent to ActivityCard content.
+ *
+ * The card is keyed by the originating request id so it is stable across
+ * re-renders and correlates with the answer-submission target. The agent is
+ * STOPPED on this question, so the card carries the blocked treatment and the
+ * per-kind controls (radio / checkboxes / free-text / approve-reject).
+ */
+function convertAgentQuestionEvent(event: SessionAgentQuestionEvent): ActivityCard {
+  return {
+    id: `agent-question-${event.request}`,
+    type: 'agent-question',
+    timestamp: eventDate(event),
+    content: {
+      request: event.request,
+      kind: event.kind,
+      prompt: event.prompt,
+      options: event.options ?? [],
+    },
+  };
+}
+
+/**
  * Converts an SSE SessionEvent to an ActivityCard.
  *
  * Returns null for events that don't map to activity cards (e.g., status, log, progress).
  */
 export function convertSessionEventToCard(event: SessionEvent): ActivityCard | null {
+  if (isAgentQuestionEvent(event)) {
+    return convertAgentQuestionEvent(event);
+  }
+
   if (isThinkingEvent(event)) {
     return convertThinkingEvent(event);
   }

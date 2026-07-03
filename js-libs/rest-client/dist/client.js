@@ -1725,6 +1725,35 @@ export class ApiClient {
         });
     }
     /**
+     * Answers a blocking `agentQuestion` the agent parked on (Agent-Question
+     * Automation M6). The answer is shaped per the question kind carried by
+     * `SessionEvent::AgentQuestion`:
+     *
+     * - `free_form`   → `{ text }`
+     * - `single_choice` → `{ optionIds: [id] }`
+     * - `multi_choice`  → `{ optionIds: [id, …] }`
+     * - `confirmation`  → `{ confirm: boolean }`
+     *
+     * It reaches the same production delivery seam as any human answer: the
+     * session-scoped feedback `respond` endpoint routes the reply through the
+     * unified `Session::deliver` entry point, which resolves the held
+     * `request_permission` RPC (via the ACP client's `answer_question` sink),
+     * resumes the session if it went dormant, and lets the real agent continue.
+     * This is the human half of the fallback described in
+     * `specs/Public/Agent-Question-Automation.md` §"Human Fallback"; the inline
+     * AGENT QUESTION card and the Input-Required inbox both call this method.
+     *
+     * @param sessionId - Session ID the question is parked on
+     * @param requestId - The originating request id (`SessionAgentQuestionEvent.request`)
+     * @param answer - The per-kind answer payload
+     */
+    async answerQuestion(sessionId, requestId, answer) {
+        await this.request(`/sessions/${sessionId}/feedback/${requestId}/respond`, {
+            method: 'POST',
+            body: JSON.stringify({ response: answer }),
+        });
+    }
+    /**
      * Gets the number of pending feedback requests for a session.
      *
      * @param sessionId - Session ID

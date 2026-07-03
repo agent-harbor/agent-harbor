@@ -91,7 +91,16 @@ function statusFromEvent(event: SessionEvent): string | undefined {
 
 function eventIndicatesBlocked(event: SessionEvent): boolean {
   const type = (event as unknown as Record<string, unknown>)['type'];
-  return type === 'feedback_request' || type === 'input_required' || type === 'permission_request';
+  // `agent_question` (AQA M6): a synchronous blocking question parks the session
+  // (agent STOPPED). It buckets into `blocked` like an awaiting-input point,
+  // ahead of async feedback — so a session stopped on an unanswered question
+  // routes to the Input-Required inbox blocked bucket (inbox-on-stop).
+  return (
+    type === 'feedback_request' ||
+    type === 'input_required' ||
+    type === 'permission_request' ||
+    type === 'agent_question'
+  );
 }
 
 export function bucketForStatus(status: string): ActiveTaskBucket {
