@@ -332,6 +332,35 @@ to the first line to keep the buffer write well-formed."
   "Return non-nil when SESSION is a non-executable startup anchor."
   (equal (agent-harbor-sidebar--session-role session) "startup"))
 
+(defun agent-harbor-sidebar--normalized-session-role (session)
+  "Return SESSION role normalized for priority comparisons."
+  (let ((role (agent-harbor-sidebar--session-role session)))
+    (if (stringp role)
+        (downcase (replace-regexp-in-string "[-. ]" "_" role))
+      "")))
+
+(defun agent-harbor-sidebar--session-role-priority (session)
+  "Return automatic stream-selection priority for SESSION role."
+  (let ((role (agent-harbor-sidebar--normalized-session-role session)))
+    (cond
+     ((member role '("implementation" "implementer")) 1)
+     ((member role '("manager" "manager_agent")) 2)
+     ((equal role "coordinator") 3)
+     ((or (equal role "reviewer") (string-prefix-p "reviewer_" role)) 4)
+     ((equal role "supervisor") 5)
+     (t 100))))
+
+(defun agent-harbor-sidebar--preferred-role-session (sessions &optional predicate)
+  "Return best SESSION by role among SESSIONS satisfying PREDICATE."
+  (let ((best nil)
+        (best-priority nil))
+    (dolist (session sessions best)
+      (when (or (null predicate) (funcall predicate session))
+        (let ((priority (agent-harbor-sidebar--session-role-priority session)))
+          (when (or (null best) (< priority best-priority))
+            (setq best session)
+            (setq best-priority priority)))))))
+
 (defun agent-harbor-sidebar--session-has-timeline-p (session)
   "Return non-nil when SESSION has cached timeline history or events."
   (when-let ((session-id (agent-harbor-sidebar--session-id session)))
@@ -356,8 +385,12 @@ to the first line to keep the buffer write well-formed."
                              (member (agent-harbor-sidebar--session-status session)
                                      '("running" "queued")))
                            non-startup-sessions)
+               (agent-harbor-sidebar--preferred-role-session
+                non-startup-sessions
+                #'agent-harbor-sidebar--session-has-timeline-p)
                (cl-find-if #'agent-harbor-sidebar--session-has-timeline-p
                            non-startup-sessions)
+               (agent-harbor-sidebar--preferred-role-session non-startup-sessions)
                (car (last non-startup-sessions))
                (cl-find-if (lambda (session)
                              (member (agent-harbor-sidebar--session-status session)

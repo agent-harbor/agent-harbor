@@ -433,13 +433,21 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
   state = test.side_panel_state()
   return state.daemon.state == "connected"
     and state.selectedTaskId == created.taskId
+    and state.focusedStatus == "completed"
+    and state.focusedTask ~= nil
+    and (state.focusedTask.agentCount or 0) >= 5
     and (state.timelineEventCount or 0) > 0
     and state.selectedSessionId ~= nil
-    and has_text(state.timelineCards, "implementation-review pipeline")
+    and has_text(state.timelineCards, "I will update src/lib.rs")
 end, 150)
 if not reached then
   error("timed out waiting for new task flow: " .. vim.json.encode({{ created = created, state = state }}))
 end
+panel.refresh()
+vim.wait(5000, function()
+  state = test.side_panel_state()
+  return not (state.progress and state.progress.refreshing)
+end, 50)
 state = test.side_panel_state()
 state.created = created
 print("AH_JSON_BEGIN")
@@ -491,9 +499,9 @@ os.exit(0)
         !daemon_session_ids.is_empty(),
         "daemon should return sessions for created task {created_task_id}: {daemon_sessions}"
     );
-    assert_eq!(
-        created_session_ids, daemon_session_ids,
-        "POST /tasks session ids should exactly match daemon task sessions: state={state}, daemon={daemon_sessions}"
+    assert!(
+        created_session_ids.is_subset(&daemon_session_ids),
+        "POST /tasks session ids should be the immediate startup subset of daemon task sessions: state={state}, daemon={daemon_sessions}"
     );
     let task_row = state["tasks"]
         .as_array()
@@ -550,27 +558,40 @@ os.exit(0)
                 .with_context(|| format!("timeline card should include sessionId: {card}"))
         })
         .collect::<Result<HashSet<_>>>()?;
-    for session_id in &daemon_session_ids {
-        assert!(
-            timeline_session_ids.contains(session_id),
-            "timeline should include cards for daemon session id {session_id}: state={state}, daemon={daemon_sessions}"
-        );
-    }
     assert!(
         timeline_session_ids.is_subset(&daemon_session_ids),
         "timeline cards should belong only to daemon sessions for the created task: state={state}, daemon={daemon_sessions}"
     );
+    let selected_session_id = state["selectedSessionId"]
+        .as_str()
+        .context("created task should have a selected stream")?;
+    assert_eq!(
+        timeline_session_ids,
+        HashSet::from([selected_session_id.to_string()]),
+        "new task flow should render the selected implementation stream, not every sibling stream: state={state}, daemon={daemon_sessions}"
+    );
     assert!(
         timeline_cards.iter().any(|card| card["text"]
             .as_str()
-            .is_some_and(|text| text.contains("implementation-review pipeline"))),
-        "new task flow should stream the first daemon timeline card: {state}"
+            .is_some_and(|text| text.contains("I will update src/lib.rs"))),
+        "new task flow should stream implementation output for the selected stream: {state}"
+    );
+    assert!(
+        timeline_cards.iter().any(|card| {
+            card["type"].as_str() == Some("edited")
+                && card["filePath"].as_str() == Some(EXPECTED_FILE)
+        }),
+        "new task flow should render the implementation edit card for the selected stream: {state}"
     );
     let daemon = all_task_history(&harness, created_task_id).await?;
     let history_session_ids: HashSet<_> = daemon.session_ids.iter().cloned().collect();
-    assert_eq!(
-        history_session_ids, daemon_session_ids,
-        "daemon history helper should use the same task sessions as the direct REST proof: direct={daemon_sessions}, history={daemon:?}"
+    assert!(
+        created_session_ids.is_subset(&history_session_ids),
+        "daemon history should include create-response startup sessions: created={created_session_ids:?}, history={daemon:?}"
+    );
+    assert!(
+        history_session_ids.contains(selected_session_id),
+        "daemon history should include the selected implementation stream {selected_session_id}: {daemon:?}"
     );
     assert!(
         daemon.decoded_text.contains("implementation-review pipeline"),
@@ -897,7 +918,11 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             last_total = Some(total_events);
         }
 
-        if output.total_events > 0 && terminal && stable_count >= STABLE_POLLS {
+        if output.total_events > 0
+            && terminal
+            && stable_count >= STABLE_POLLS
+            && output.decoded_text.contains("implementation-review pipeline")
+        {
             return Ok(output);
         }
         if Instant::now() >= deadline {

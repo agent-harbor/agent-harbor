@@ -161,25 +161,38 @@ state.selected_task_id = "task-1"
 state.selected_stream_session_id = nil
 state.task_sessions = {
   ["task-1"] = {
+    { id = "coordinator", role = "coordinator", status = "completed" },
+    { id = "supervisor", role = "supervisor", status = "completed" },
+    { id = "reviewer", role = "reviewer", status = "completed" },
     { id = "startup", role = "startup", status = "running" },
-    { id = "implementation", status = "completed" },
+    { id = "implementation", role = "implementation", status = "completed" },
   },
 }
 state.session_events = {
   startup = {
     { type = "status", status = "running", timestamp = 1 },
   },
-  implementation = {
+  coordinator = {
     { type = "status", status = "completed", timestamp = 2 },
-    { type = "log", message = "implementation finished", timestamp = 3 },
+    { type = "log", message = "coordinator finished", timestamp = 3 },
+  },
+  implementation = {
+    { type = "status", status = "completed", timestamp = 4 },
+    { type = "log", message = "implementation finished", timestamp = 5 },
   },
 }
 state.session_history_counts = {
   startup = 1,
+  coordinator = 2,
+  supervisor = 1,
+  reviewer = 1,
   implementation = 2,
 }
 state.history_loaded = {
   startup = true,
+  coordinator = true,
+  supervisor = true,
+  reviewer = true,
   implementation = true,
 }
 local payload = panel.side_panel_state()

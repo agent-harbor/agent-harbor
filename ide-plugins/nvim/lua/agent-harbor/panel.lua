@@ -108,6 +108,45 @@ local function is_startup_session(session)
   return session_role(session) == "startup"
 end
 
+local function normalized_session_role(session)
+  local role = session_role(session)
+  if type(role) ~= "string" then
+    return ""
+  end
+  return role:gsub("[%-%. ]", "_"):lower()
+end
+
+local function session_role_priority(session)
+  local role = normalized_session_role(session)
+  if role == "implementation" or role == "implementer" then
+    return 1
+  elseif role == "manager" or role == "manager_agent" then
+    return 2
+  elseif role == "coordinator" then
+    return 3
+  elseif role == "reviewer" or role:match("^reviewer_") then
+    return 4
+  elseif role == "supervisor" then
+    return 5
+  end
+  return 100
+end
+
+local function preferred_role_session(sessions, predicate)
+  local best = nil
+  local best_priority = nil
+  for _, session in ipairs(sessions) do
+    if predicate == nil or predicate(session) then
+      local priority = session_role_priority(session)
+      if best == nil or priority < best_priority then
+        best = session
+        best_priority = priority
+      end
+    end
+  end
+  return best
+end
+
 local function session_has_timeline(session)
   local sid = session_id(session)
   if not sid then
@@ -246,10 +285,18 @@ local function selected_session_id()
       return session_id(session)
     end
   end
+  local preferred_with_timeline = preferred_role_session(non_startup_sessions, session_has_timeline)
+  if preferred_with_timeline then
+    return session_id(preferred_with_timeline)
+  end
   for _, session in ipairs(non_startup_sessions) do
     if session_has_timeline(session) then
       return session_id(session)
     end
+  end
+  local preferred = preferred_role_session(non_startup_sessions, nil)
+  if preferred then
+    return session_id(preferred)
   end
   if #non_startup_sessions > 0 then
     return session_id(non_startup_sessions[#non_startup_sessions])
