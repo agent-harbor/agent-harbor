@@ -3,10 +3,105 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { expect, test } from '@playwright/test';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+import { expect, test, type TestInfo } from '@playwright/test';
 import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
 
+function writeE2eLog(testInfo: TestInfo, name: string, lines: string[]): string {
+  const logPath = testInfo.outputPath(`${name}.log`);
+  mkdirSync(dirname(logPath), { recursive: true });
+  writeFileSync(logPath, `${lines.join('\n')}\n`);
+  return logPath;
+}
+
 test.describe('Complete REST M1 Task Details', () => {
+  test('e2e_complete_rest_m1_task_details_direct_task_url_hydrates_client_resources', async ({
+    page,
+  }, testInfo) => {
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('complete-rest-m1-direct-task-hydration');
+    const taskId = 'task-direct-hydration';
+    const leafSessionId = 'task-direct-hydration-leaf';
+    const prompt = 'Fix task details hydration';
+    const observedRequests: string[] = [];
+
+    await page.route(`**/api/v1/tasks/${taskId}/sessions`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          task_id: taskId,
+          total: 1,
+          sessions: [
+            {
+              id: leafSessionId,
+              role: 'implementation',
+              status: 'running',
+              started_at: '2026-07-03T13:00:00Z',
+            },
+          ],
+        }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: leafSessionId,
+          status: 'running',
+          prompt,
+          createdAt: '2026-07-03T13:00:00Z',
+          vcs: { repo_url: 'https://github.com/acme/project', branch: 'direct-hydration' },
+          runtime: { type: 'local' },
+          agent: { type: 'codex', version: 'latest' },
+          links: {
+            self: `/api/v1/sessions/${leafSessionId}`,
+            events: `/api/v1/sessions/${leafSessionId}/events`,
+            logs: `/api/v1/sessions/${leafSessionId}/logs`,
+          },
+          recent_events: [],
+        }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}/events`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+        body: '',
+      });
+    });
+
+    try {
+      const taskSessionsRequest = page.waitForRequest(
+        request => request.url().includes(`/api/v1/tasks/${taskId}/sessions`),
+        { timeout: 10_000 },
+      );
+      const params = new URLSearchParams(context.getQueryParams());
+      await page.goto(`/tasks/${taskId}?${params.toString()}`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await taskSessionsRequest;
+
+      await expect(page.getByTestId('task-details-loading')).toBeHidden({ timeout: 10_000 });
+      await expect(page.getByTestId('task-details')).toBeVisible();
+      await expect(page.getByTestId(`breadcrumb-dropdown-${leafSessionId}`)).toHaveText(prompt);
+    } finally {
+      const logPath = writeE2eLog(testInfo, 'direct-task-url-hydrates-client-resources', [
+        `taskId=${taskId}`,
+        `leafSessionId=${leafSessionId}`,
+        `observedRequests=${JSON.stringify(observedRequests, null, 2)}`,
+      ]);
+      testInfo.annotations.push({ type: 'log', description: logPath });
+      await context.cleanup();
+    }
+  });
+
   test('e2e_complete_rest_m1_task_details_renders_standalone_session_route', async ({ page }) => {
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('complete-rest-m1-standalone-session');

@@ -46,6 +46,7 @@ import {
   onMount,
   type JSX,
 } from 'solid-js';
+import { isServer } from 'solid-js/web';
 import { useNavigate, useParams } from '@solidjs/router';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
@@ -248,7 +249,8 @@ export default function TaskDetailsPage() {
   const { capabilities } = usePlatform();
 
   const taskId = createMemo(() => params['id']);
-  const browserTaskId = createMemo(() => (typeof window === 'undefined' ? undefined : taskId()));
+  const [clientMounted, setClientMounted] = createSignal(!isServer);
+  const browserTaskId = createMemo(() => (clientMounted() ? taskId() : undefined));
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
   const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
@@ -258,7 +260,6 @@ export default function TaskDetailsPage() {
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
-  const [clientMounted, setClientMounted] = createSignal(false);
   const [exportingFormat, setExportingFormat] =
     createSignal<ConversationExportDownloadFormat | null>(null);
   const [exportError, setExportError] = createSignal<string | null>(null);
