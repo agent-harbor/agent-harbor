@@ -52,6 +52,16 @@ import {
 import { renderSynthesizerPrompt } from '../prompts/synthesizer-prompt.js';
 
 const execFileAsync = promisify(execFile);
+const TERMINAL_SESSION_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+const ACTIVE_SESSION_STATUSES = new Set([
+  'queued',
+  'provisioning',
+  'running',
+  'pausing',
+  'paused',
+  'resuming',
+  'stopping',
+]);
 
 // =============================================================================
 // Backlog File Schema
@@ -307,7 +317,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       const backlogAfter = await this.parseBacklog(backlogPath);
       const newEntryAppended = backlogAfter.highestIterationNumber > backlog.highestIterationNumber;
 
-      if (!movedHead) {
+      if (!movedHead && config.workingCopyMode !== 'in_place') {
         const msg =
           `[curated-backlog] Iteration ${nextIterationId} produced no new commit on ` +
           `${path.basename(config.workspace)}; stopping before outer restart to avoid continuing ` +
@@ -320,6 +330,12 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
           summary: msg,
           completedMilestones: [],
         };
+      }
+      if (!movedHead) {
+        log(
+          `[curated-backlog] Iteration ${nextIterationId} did not create a commit; continuing ` +
+            `because workingCopyMode=in_place allows dogfooding on an intentionally dirty workspace.`,
+        );
       }
       if (!newEntryAppended) {
         log(
@@ -485,7 +501,7 @@ Leverage: high (unblocks the rest of the campaign).
     // a `===` rule line followed by a numbered uppercase heading — a bare
     // `===` rule on its own (e.g. immediately under a heading we just
     // matched) is body content, not a section break.
-    const sectionBreakLookahead = String.raw`(?=^(?:#+\s+(?:Section|Iterations|Mission|Status|Picker|Notes)\b|=={3,}\n\s*\d+\.\s+[A-Z]|\d+\.\s+[A-Z][A-Z /]*$)|$(?![\s\S]))`;
+    const sectionBreakLookahead = String.raw`(?=^(?:#\s+|#+\s+(?:Section|Iterations|Mission|Status|Picker|Notes)\b|=={3,}\n\s*\d+\.\s+[A-Z]|\d+\.\s+[A-Z][A-Z /]*$)|$(?![\s\S]))`;
 
     // Section 0 / Mission — heading with "Section 0", "Mission",
     // or a plain "0. MISSION" line. Accepts an optional `===` rule line
@@ -504,7 +520,7 @@ Leverage: high (unblocks the rest of the campaign).
     // heading (consumed as part of the heading match, not body).
     const section5Match = text.match(
       new RegExp(
-        String.raw`^(?:#+\s+[^\n]*?Section\s*5[^\n]*|5\.\s+NEXT\s+STEPS[^\n]*|5\.\s+OPEN[^\n]*)\n(?:=={3,}\n)?([\s\S]*?)${sectionBreakLookahead}`,
+        String.raw`^(?:#+\s+[^\n]*?(?:Section\s*5|Open\s+Items)[^\n]*|5\.\s+NEXT\s+STEPS[^\n]*|5\.\s+OPEN[^\n]*)\n(?:=={3,}\n)?([\s\S]*?)${sectionBreakLookahead}`,
         'im',
       ),
     );
@@ -554,6 +570,28 @@ Leverage: high (unblocks the rest of the campaign).
         workedExampleSha: shaMatch?.[1] ?? undefined,
       });
     }
+
+    // Campaign backlogs maintained by issue-fixing agents often use a simple
+    // numbered form under `# Open Items`, e.g. `1. Fix task/session visibility`.
+    // Treat those as dispatchable items too. This parser operates only on the
+    // captured Open Items section, so `1.12` iteration entries elsewhere in the
+    // file are not in scope; `\d+\. ` also avoids decimal item ids like `5.1`.
+    const numberedItemRegex =
+      /^(?:[-*]\s*)?(\d+)\.\s+(.+?)$([\s\S]*?)(?=^(?:[-*]\s*)?\d+\.\s+|$(?![\s\S]))/gm;
+    while ((m = numberedItemRegex.exec(body)) !== null) {
+      const id = m[1]!;
+      const title = m[2]!.trim();
+      const itemBody = m[3]!.trim();
+      if (/\b(CLOSED|DONE|RESOLVED)\b/i.test(title)) continue;
+      const shaMatch = itemBody.match(/worked[- ]example[\s\S]*?\b([0-9a-f]{7,40})\b/i);
+      items.push({
+        id,
+        title,
+        body: itemBody,
+        workedExampleSha: shaMatch?.[1] ?? undefined,
+      });
+    }
+
     return items;
   }
 
@@ -1036,18 +1074,56 @@ Leverage: high (unblocks the rest of the campaign).
   }> {
     const { config, apiClient, recorder, emit } = context;
 
-    const taskRequest = {
+    const agentRequest = {
+      type: config.agentType,
+      version: 'latest',
+      settings: { model: config.model },
+      ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
+    };
+    const labels = {
+      'loop-driver': 'true',
+      'loop-id': context.state.loopId,
+      role: 'implementation',
+      iteration: String(context.state.iteration),
+      strategy: 'CUSTOM',
+      'custom-loop': 'curated_backlog',
+    };
+    let sessionId: string | undefined;
+
+    if (config.taskId) {
+      const subSessionRequest = {
+        role: 'implementation',
+        prompt: dispatchPrompt,
+        agent: agentRequest,
+        ...(config.parentSessionId ? { parentSessionIds: [config.parentSessionId] } : {}),
+        labels,
+        metadata: {
+          loopId: context.state.loopId,
+          iteration: context.state.iteration,
+          strategy: 'CUSTOM',
+          customLoop: 'curated_backlog',
+        },
+      };
+      const url = `/tasks/${config.taskId}/sub-sessions`;
+      if (recorder) {
+        await recorder.recordApiRequest({ method: 'POST', url, body: subSessionRequest });
+      }
+      const response = await apiClient.spawnSubSession(config.taskId, subSessionRequest);
+      if (recorder) {
+        await recorder.recordApiResponse({
+          method: 'POST',
+          url,
+          status: 201,
+          body: response,
+        });
+      }
+      sessionId = response.id;
+    } else {
+      const taskRequest = {
       prompt: dispatchPrompt,
       repo: { mode: 'none' as const },
       runtime: { type: 'local' as const },
-      agents: [
-        {
-          type: config.agentType,
-          version: 'latest',
-          settings: { model: config.model },
-          ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
-        },
-      ],
+      agents: [agentRequest],
       workspace_path: config.workspace,
       ...buildExecutionModeFields({
         workingCopyMode: config.workingCopyMode,
@@ -1073,32 +1149,26 @@ Leverage: high (unblocks the rest of the campaign).
       // /api/v1/tasks/{id}/context-files endpoints expose them to the
       // UI and the user.
       ...(contextFiles.length > 0 ? { taskContextFiles: contextFiles } : {}),
-      labels: {
-        'loop-driver': 'true',
-        'loop-id': context.state.loopId,
-        role: 'implementation',
-        iteration: String(context.state.iteration),
-        strategy: 'CUSTOM',
-        'custom-loop': 'curated_backlog',
-      },
-    };
+      labels,
+      };
 
-    if (recorder) {
-      await recorder.recordApiRequest({ method: 'POST', url: '/tasks', body: taskRequest });
-    }
-    const response = await apiClient.createTask(taskRequest);
-    if (recorder) {
-      await recorder.recordApiResponse({
-        method: 'POST',
-        url: '/tasks',
-        status: 200,
-        body: response,
-      });
+      if (recorder) {
+        await recorder.recordApiRequest({ method: 'POST', url: '/tasks', body: taskRequest });
+      }
+      const response = await apiClient.createTask(taskRequest);
+      if (recorder) {
+        await recorder.recordApiResponse({
+          method: 'POST',
+          url: '/tasks',
+          status: 200,
+          body: response,
+        });
+      }
+      sessionId = response.session_ids[0];
     }
 
-    const sessionId = response.session_ids[0];
     if (!sessionId) {
-      return { success: false, error: 'No session ID returned from task creation' };
+      return { success: false, error: 'No session ID returned from dispatched session creation' };
     }
     context.setActiveSessionId(sessionId);
     context.addSessionId(sessionId);
@@ -1123,9 +1193,13 @@ Leverage: high (unblocks the rest of the campaign).
     }
 
     const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-    const statusEvents = events.filter(e => e.type === 'status');
-    const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
+    const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+      eventsUrl,
+      sessionId,
+      timeoutMs: config.sessionTimeoutMs,
+      getSession: apiClient.getSession,
+      log: message => context.log(`[curated-backlog] ${message}`),
+    });
 
     context.setActiveSessionId(null);
     emit({
@@ -1570,6 +1644,69 @@ Leverage: high (unblocks the rest of the campaign).
 
     return files;
   }
+}
+
+export async function collectSessionEventsWithStatusFallback(args: {
+  eventsUrl: string;
+  sessionId: string;
+  timeoutMs: number;
+  getSession: (id: string) => Promise<{ status: string }>;
+  collectEvents?: (eventsUrl: string, timeoutMs?: number) => Promise<unknown[]>;
+  log?: (message: string) => void;
+}): Promise<{ events: unknown[]; finalStatus: string }> {
+  const collectEvents = args.collectEvents ?? collectSessionEvents;
+
+  for (;;) {
+    try {
+      const events = await collectEvents(args.eventsUrl, args.timeoutMs);
+      return {
+        events,
+        finalStatus: finalStatusFromEvents(events),
+      };
+    } catch (error) {
+      if (!isEventCollectionTimeout(error)) {
+        throw error;
+      }
+
+      const session = await args.getSession(args.sessionId);
+      const status = session.status;
+      if (TERMINAL_SESSION_STATUSES.has(status)) {
+        args.log?.(
+          `event stream timed out after ${args.timeoutMs}ms but REST reports session ` +
+            `${args.sessionId} is ${status}; using REST terminal status`,
+        );
+        return { events: [], finalStatus: status };
+      }
+
+      if (ACTIVE_SESSION_STATUSES.has(status)) {
+        args.log?.(
+          `event stream timed out after ${args.timeoutMs}ms while session ` +
+            `${args.sessionId} is ${status}; continuing to wait`,
+        );
+        continue;
+      }
+
+      args.log?.(
+        `event stream timed out after ${args.timeoutMs}ms and REST reports session ` +
+          `${args.sessionId} status ${status}; treating status as final`,
+      );
+      return { events: [], finalStatus: status || 'unknown' };
+    }
+  }
+}
+
+function finalStatusFromEvents(events: unknown[]): string {
+  const statusEvents = events.filter(
+    (event): event is { type: string; status?: string } =>
+      typeof event === 'object' &&
+      event !== null &&
+      (event as { type?: unknown }).type === 'status',
+  );
+  return statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
+}
+
+function isEventCollectionTimeout(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('Event collection timed out');
 }
 
 export function createCuratedBacklogStrategy(): CuratedBacklogStrategy {

@@ -31,6 +31,7 @@ import { DumpRecorder, createDumpPath } from './dump/recorder.js';
 import { generateSummary } from './dump/summary.js';
 import { recordStatusFileSnapshotFromPath } from './status-file-snapshot.js';
 import { getStrategy, isStrategyImplemented } from './strategies/index.js';
+import { suggestStrategy } from './prompts/startup-prompt.js';
 import {
   LoopStateMachine,
   createStateMachineForDump,
@@ -48,6 +49,8 @@ import {
   type StrategyExecutionContext,
   type Strategy,
   type SupervisorDecision,
+  type SpawnSubSessionRequest,
+  type SpawnSubSessionResponse,
   LoopConfigSchema,
 } from './types.js';
 
@@ -73,6 +76,41 @@ export interface PersistedLoopState {
   configPath: string | null;
   statusFilePath: string | null;
   dumpDir: string | null;
+}
+
+/**
+ * Resolves the Start-Up Agent decision currently used by the loop driver.
+ *
+ * This is a deterministic stand-in for the full manager/start-up agent path:
+ * explicit `forceStrategy` still wins, while `auto`/unset strategy uses the
+ * prompt heuristic so loop-like requests can activate the curated-backlog loop.
+ */
+export function resolveStartupDecision(
+  config: Pick<LoopConfig, 'forceStrategy' | 'prompt' | 'maxIterations'>,
+): StartupDecision {
+  const forced = config.forceStrategy !== undefined;
+  const suggestion = forced ? null : suggestStrategy(config.prompt);
+  const strategy = config.forceStrategy ?? suggestion?.strategy ?? 'PLANNING';
+
+  return {
+    strategy,
+    reasoning: forced
+      ? `Strategy forced by caller: ${strategy}`
+      : suggestion
+        ? `Auto-selected ${strategy}: ${suggestion.reason}`
+        : 'Auto-selected PLANNING: no stronger strategy signal was detected',
+    ...(strategy === 'CUSTOM'
+      ? {
+          customLoopConfig: {
+            loopType: 'curated_backlog' as const,
+            maxIterations: config.maxIterations,
+            description: forced
+              ? 'Curated-backlog loop forced via --strategy CUSTOM'
+              : 'Curated-backlog loop selected from loop-like task prompt',
+          },
+        }
+      : {}),
+  };
 }
 
 // =============================================================================
@@ -326,7 +364,7 @@ export class LoopDriver {
 
       // Initialize feedback manager
       this.feedbackManager = new FeedbackManager(this.apiClient, {
-        taskId: this.state.loopId,
+        taskId: this.config.taskId ?? this.state.loopId,
         pollIntervalMs: 5000,
         defaultTimeoutMs: 3600000, // 1 hour
         enableAutoPolling: false,
@@ -566,25 +604,8 @@ export class LoopDriver {
   private async executeLoop(): Promise<void> {
     this.log('Starting loop execution');
 
-    const strategy = this.config.forceStrategy!;
-    const startupDecision: StartupDecision = {
-      strategy,
-      reasoning: `Strategy selected by manager agent: ${strategy}`,
-      // When forcing CUSTOM, synthesize a curated_backlog customLoopConfig so
-      // the outer-restart loop in executeStrategy() recognises this as a
-      // curated-backlog run. Real Start-Up agent runs would populate this
-      // from its strategy-selection output.
-      ...(strategy === 'CUSTOM'
-        ? {
-            customLoopConfig: {
-              loopType: 'curated_backlog' as const,
-              maxIterations: this.config.maxIterations,
-              description:
-                'Curated-backlog loop forced via --strategy CUSTOM (loop driver test harness)',
-            },
-          }
-        : {}),
-    };
+    const startupDecision = resolveStartupDecision(this.config);
+    const { strategy } = startupDecision;
 
     this.state.strategy = strategy;
 
@@ -725,6 +746,7 @@ export class LoopDriver {
       // API client adapter
       apiClient: {
         createTask: request => this.apiClient.createTask(request),
+        spawnSubSession: (taskId, request) => this.spawnSubSession(taskId, request),
         getSession: id => this.apiClient.getSession(id),
         cancelSession: id => this.apiClient.cancelSession(id),
         sendMessage: (id, message) => this.apiClient.sendMessage(id, message),
@@ -798,9 +820,14 @@ export class LoopDriver {
       },
 
       addSessionId: (sessionId: string) => {
-        state.sessionIds.push(sessionId);
+        if (state.sessionIds.includes(sessionId)) {
+          return;
+        }
+
         if (stateMachine) {
           void stateMachine.addSessionId(sessionId);
+        } else {
+          state.sessionIds.push(sessionId);
         }
       },
 
@@ -1206,6 +1233,37 @@ export class LoopDriver {
     console.log(`[LoopDriver] ${message}`);
   }
 
+  private sdkAuthorizationHeaders(): Record<string, string> {
+    const token = process.env['AH_SDK_TOKEN'];
+    return token ? { Authorization: `AhSdkToken ${token}` } : {};
+  }
+
+  private async spawnSubSession(
+    taskId: string,
+    request: SpawnSubSessionRequest,
+  ): Promise<SpawnSubSessionResponse> {
+    const response = await fetch(
+      `${this.apiClient.getBaseUrl()}/tasks/${encodeURIComponent(taskId)}/sub-sessions`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...this.sdkAuthorizationHeaders(),
+        },
+        body: JSON.stringify(request),
+      },
+    );
+
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(
+        `Failed to spawn sub-session for task ${taskId}: HTTP ${response.status} ${body}`,
+      );
+    }
+
+    return (await response.json()) as SpawnSubSessionResponse;
+  }
+
   /**
    * Cleans up resources.
    */
@@ -1219,11 +1277,8 @@ export class LoopDriver {
       this.feedbackManager.dispose();
     }
 
-    // Clear state machine for completed/failed loops
-    if (this.stateMachine?.isTerminal()) {
-      // Keep the transition log but clear recovery state
-      void this.stateMachine.clearPersistedState();
-    }
+    // Keep loop-state.json after terminal states. The dump summary, REST task
+    // projection, and WebUI all use it as the public final state record.
   }
 }
 

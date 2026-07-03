@@ -403,6 +403,10 @@ export class LoopStateMachine {
       throw new Error('State machine not initialized');
     }
 
+    if (this.state.sessionIds.includes(sessionId)) {
+      return;
+    }
+
     this.state.sessionIds.push(sessionId);
 
     if (this.config.enablePersistence) {

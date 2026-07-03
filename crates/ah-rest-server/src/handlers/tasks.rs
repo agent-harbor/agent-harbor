@@ -691,36 +691,38 @@ pub async fn create_task(
             let task_id_for_bg = task_id.clone();
             let state_for_bg = state.clone();
             let tenant_ctx_for_bg = tenant_ctx.clone();
+            let startup_session_ids_for_bg = startup_session_ids.clone();
             tokio::spawn(async move {
-                let final_status = match executor.execute(executor_config).await {
-                    Ok(output) => {
-                        tracing::info!(
-                            task_id = %task_id_for_bg,
-                            exit_code = output.exit_code,
-                            "AgentHarbor executor completed"
-                        );
-                        if output.is_success() {
-                            "completed"
-                        } else {
-                            "failed"
+                let (final_task_status, final_session_status) =
+                    match executor.execute(executor_config).await {
+                        Ok(output) => {
+                            tracing::info!(
+                                task_id = %task_id_for_bg,
+                                exit_code = output.exit_code,
+                                "AgentHarbor executor completed"
+                            );
+                            if output.is_success() {
+                                ("completed", SessionStatus::Completed)
+                            } else {
+                                ("failed", SessionStatus::Failed)
+                            }
                         }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            task_id = %task_id_for_bg,
-                            error = %e,
-                            "AgentHarbor executor failed"
-                        );
-                        "failed"
-                    }
-                };
+                        Err(e) => {
+                            tracing::error!(
+                                task_id = %task_id_for_bg,
+                                error = %e,
+                                "AgentHarbor executor failed"
+                            );
+                            ("failed", SessionStatus::Failed)
+                        }
+                    };
 
                 let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
                 if let Err(err) = task_store
                     .update(
                         &TaskId(task_id_for_bg.clone()),
                         &UpdateTaskParams {
-                            status: Some(final_status.to_string()),
+                            status: Some(final_task_status.to_string()),
                             workspace_path: None,
                         },
                     )
@@ -728,11 +730,20 @@ pub async fn create_task(
                 {
                     tracing::error!(
                         task_id = %task_id_for_bg,
-                        status = final_status,
+                        status = final_task_status,
                         error = %err,
                         "Failed to update AgentHarbor task final status"
                     );
                 }
+
+                mark_startup_sessions_terminal(
+                    &state_for_bg,
+                    &task_id_for_bg,
+                    &startup_session_ids_for_bg,
+                    final_session_status,
+                    "AgentHarbor",
+                )
+                .await;
             });
 
             startup_session_ids
@@ -857,23 +868,61 @@ pub async fn create_task(
             .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
 
             let task_id_for_bg = task_id.clone();
+            let state_for_bg = state.clone();
+            let tenant_ctx_for_bg = tenant_ctx.clone();
+            let startup_session_ids_for_bg = startup_session_ids.clone();
             tokio::spawn(async move {
-                match executor.execute(executor_config).await {
-                    Ok(output) => {
-                        tracing::info!(
-                            task_id = %task_id_for_bg,
-                            exit_code = output.exit_code,
-                            "ManagerHarness executor completed"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            task_id = %task_id_for_bg,
-                            error = %e,
-                            "ManagerHarness executor failed"
-                        );
-                    }
+                let (final_task_status, final_session_status) =
+                    match executor.execute(executor_config).await {
+                        Ok(output) => {
+                            tracing::info!(
+                                task_id = %task_id_for_bg,
+                                exit_code = output.exit_code,
+                                "ManagerHarness executor completed"
+                            );
+                            if output.is_success() {
+                                ("completed", SessionStatus::Completed)
+                            } else {
+                                ("failed", SessionStatus::Failed)
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                task_id = %task_id_for_bg,
+                                error = %e,
+                                "ManagerHarness executor failed"
+                            );
+                            ("failed", SessionStatus::Failed)
+                        }
+                    };
+
+                let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
+                if let Err(err) = task_store
+                    .update(
+                        &TaskId(task_id_for_bg.clone()),
+                        &UpdateTaskParams {
+                            status: Some(final_task_status.to_string()),
+                            workspace_path: None,
+                        },
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        task_id = %task_id_for_bg,
+                        status = final_task_status,
+                        error = %err,
+                        "Failed to update ManagerHarness task final status"
+                    );
                 }
+
+                mark_startup_sessions_terminal(
+                    &state_for_bg,
+                    &task_id_for_bg,
+                    &startup_session_ids_for_bg,
+                    final_session_status,
+                    "ManagerHarness",
+                )
+                .await;
             });
 
             startup_session_ids
@@ -1547,6 +1596,38 @@ fn is_terminal_session_status(status: &SessionStatus) -> bool {
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
     )
+}
+
+async fn mark_startup_sessions_terminal(
+    state: &AppState,
+    task_id: &str,
+    session_ids: &[String],
+    status: SessionStatus,
+    executor_label: &str,
+) {
+    for session_id in session_ids {
+        match update_lifecycle_session_status(state, session_id, status.clone()).await {
+            Ok(_) => {
+                tracing::debug!(
+                    task_id = %task_id,
+                    session_id = %session_id,
+                    status = %status,
+                    executor = executor_label,
+                    "Marked executor startup session terminal"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    task_id = %task_id,
+                    session_id = %session_id,
+                    status = %status,
+                    executor = executor_label,
+                    error = %err,
+                    "Failed to mark executor startup session terminal"
+                );
+            }
+        }
+    }
 }
 
 async fn update_lifecycle_session_status(

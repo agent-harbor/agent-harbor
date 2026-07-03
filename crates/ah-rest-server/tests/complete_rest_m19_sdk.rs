@@ -14,12 +14,12 @@ use std::{
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
-    RuntimeType, TaskExecutorRequest,
+    RuntimeType, SessionEvent, SessionLogLevel, SessionStatus, TaskExecutorRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
-    Server, ServerConfig, dependencies::DefaultServerDependencies, sdk_auth::SdkTokenIssuer,
-    state::AppState,
+    Server, ServerConfig, dependencies::DefaultServerDependencies, models::SessionStore,
+    sdk_auth::SdkTokenIssuer, state::AppState,
 };
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
@@ -105,6 +105,7 @@ impl Drop for CurrentDirGuard {
 struct RunningServer {
     base_url: String,
     sdk_issuer: Arc<SdkTokenIssuer>,
+    session_store: Arc<dyn SessionStore>,
     handle: JoinHandle<()>,
     _port_env: Option<EnvGuard>,
 }
@@ -127,6 +128,7 @@ impl RunningServer {
 async fn start_server(state: AppState, expose_port_env: bool) -> anyhow::Result<RunningServer> {
     let config = state.config.clone();
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
+    let session_store = Arc::clone(&state.session_store);
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let addr = bound.local_addr();
@@ -141,6 +143,7 @@ async fn start_server(state: AppState, expose_port_env: bool) -> anyhow::Result<
     Ok(RunningServer {
         base_url,
         sdk_issuer,
+        session_store,
         handle,
         _port_env: port_env,
     })
@@ -289,6 +292,7 @@ async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> 
     let task = create_task(&server, &workspace, "M19 explicit agent task").await?;
     let token = server.mint_sdk_token(&task.task_id)?;
     let http = Client::new();
+    let parent_session_id = task.session_ids.first().expect("parent session id").clone();
 
     let created = sdk_request(
         &http,
@@ -302,7 +306,8 @@ async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> 
                 "type": "codex",
                 "version": "latest",
                 "settings": { "model": "gpt-5.5" }
-            }
+            },
+            "parentSessionIds": [parent_session_id.clone()]
         })),
     )
     .await?;
@@ -313,6 +318,10 @@ async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> 
     assert_eq!(created_json["task_id"], task.task_id);
     assert_eq!(created_json["agent"], "codex");
     assert_eq!(created_json["role"], "implementation");
+    assert_eq!(
+        created_json["parentSessionIds"],
+        json!([parent_session_id.clone()])
+    );
 
     let session = http.get(server.api_url(&format!("/sessions/{session_id}"))).send().await?;
     assert_eq!(session.status(), StatusCode::OK);
@@ -337,6 +346,10 @@ async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> 
     assert_eq!(sub_session["task_id"], task.task_id);
     assert_eq!(sub_session["agent"], "codex");
     assert_eq!(sub_session["role"], "implementation");
+    assert_eq!(
+        sub_session["parentSessionIds"],
+        json!([parent_session_id.clone()])
+    );
 
     let root_session = sessions
         .iter()
@@ -345,6 +358,38 @@ async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> 
     assert_eq!(root_session["task_id"], task.task_id);
     assert_eq!(root_session["agent"], "claude");
     assert!(root_session.get("role").is_none());
+
+    server
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "child implementation event".to_string(),
+                None,
+                1_700_000_001_000,
+            ),
+        )
+        .await?;
+
+    let parent_history = http
+        .get(server.api_url(&format!(
+            "/sessions/{parent_session_id}/events/history?limit=10"
+        )))
+        .send()
+        .await?;
+    assert_eq!(parent_history.status(), StatusCode::OK);
+    let parent_history_json: Value = parent_history.json().await?;
+    log.record(serde_json::to_string_pretty(&parent_history_json)?);
+    let parent_events = parent_history_json["events"].as_array().expect("parent events array");
+    assert!(
+        parent_events.iter().any(|event| {
+            event["type"] == "sub_agent"
+                && event["subAgentId"] == session_id
+                && event["parentSessionId"] == parent_session_id
+        }),
+        "parent session history should include SDK child fan-out event: {parent_history_json}"
+    );
 
     server.stop().await;
     Ok(())
@@ -751,6 +796,13 @@ fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null
 
     let result = wait_for_json_file(&result_path, Duration::from_secs(15)).await?;
     log.record(serde_json::to_string_pretty(&result)?);
+    wait_for_session_status(
+        &server.session_store,
+        &startup_session_id,
+        SessionStatus::Completed,
+        Duration::from_secs(5),
+    )
+    .await?;
     assert_eq!(result["cwd"], workspace.to_string_lossy().as_ref());
     assert_eq!(result["hasSdkToken"], true);
     assert_eq!(result["hasSdkBaseUrl"], true);
@@ -786,6 +838,7 @@ fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null
     assert_eq!(task_sessions["sessions"][0]["id"], startup_session_id);
     assert_eq!(task_sessions["sessions"][0]["task_id"], task.task_id);
     assert_eq!(task_sessions["sessions"][0]["agent"], "codex");
+    assert_eq!(task_sessions["sessions"][0]["status"], "completed");
 
     server.stop().await;
     Ok(())
@@ -850,6 +903,33 @@ async fn wait_for_json_file(path: &Path, timeout: Duration) -> anyhow::Result<Va
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("timed out waiting for {}", path.display());
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_for_session_status(
+    session_store: &Arc<dyn SessionStore>,
+    session_id: &str,
+    expected: SessionStatus,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_status = None;
+
+    loop {
+        if let Some(session) = session_store.get_session(session_id).await? {
+            last_status = Some(session.session.status.clone());
+            if session.session.status == expected {
+                return Ok(());
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "timed out waiting for session {session_id} status {expected}; last={last_status:?}"
+            );
+        }
+
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

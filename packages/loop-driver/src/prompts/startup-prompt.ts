@@ -586,6 +586,12 @@ const SPEC_WRITING_PATTERNS = [
  * Patterns that suggest the CUSTOM strategy.
  */
 const CUSTOM_PATTERNS = [
+  /issue[-\s]+fixing\s+.*campaign/i,
+  /dogfooding\s+campaign/i,
+  /repeated\s+focused\s+passes/i,
+  /until\s+.*\bgreen\b/i,
+  /drive\s+.*\b(test|suite|baseline)\b.*\bgreen\b/i,
+  /fix\s+all\s+(failing\s+)?(tests|test failures|failures)/i,
   /find\s+(all\s+)?(and\s+fix\s+)?(the\s+)?bugs/i,
   /hunt\s+for\s+bugs/i,
   /security\s+audit/i,
