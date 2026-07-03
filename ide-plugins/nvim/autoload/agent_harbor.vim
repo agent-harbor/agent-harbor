@@ -249,6 +249,63 @@ function! s:SessionStatus(session) abort
   return s:Get(a:session, 'status', 'unknown')
 endfunction
 
+function! s:SessionRole(session) abort
+  return s:Get(a:session, 'role')
+endfunction
+
+function! s:IsStartupSession(session) abort
+  return s:SessionRole(a:session) ==# 'startup'
+endfunction
+
+function! s:NormalizedSessionRole(session) abort
+  let l:role = s:SessionRole(a:session)
+  if type(l:role) != v:t_string
+    return ''
+  endif
+  return tolower(substitute(l:role, '[-. ]', '_', 'g'))
+endfunction
+
+function! s:SessionRolePriority(session) abort
+  let l:role = s:NormalizedSessionRole(a:session)
+  if index(['implementation', 'implementer'], l:role) >= 0
+    return 1
+  elseif index(['manager', 'manager_agent'], l:role) >= 0
+    return 2
+  elseif l:role ==# 'coordinator'
+    return 3
+  elseif l:role ==# 'reviewer' || l:role =~# '^reviewer_'
+    return 4
+  elseif l:role ==# 'supervisor'
+    return 5
+  endif
+  return 100
+endfunction
+
+function! s:SessionHasTimeline(session) abort
+  let l:sid = s:SessionId(a:session)
+  if l:sid is v:null
+    return v:false
+  endif
+  return !empty(get(s:state.session_events, l:sid, []))
+        \ || get(s:state.session_history_counts, l:sid, 0) > 0
+endfunction
+
+function! s:PreferredRoleSession(sessions, require_timeline) abort
+  let l:best = v:null
+  let l:best_priority = v:null
+  for l:session in a:sessions
+    if a:require_timeline && !s:SessionHasTimeline(l:session)
+      continue
+    endif
+    let l:priority = s:SessionRolePriority(l:session)
+    if l:best is v:null || l:priority < l:best_priority
+      let l:best = l:session
+      let l:best_priority = l:priority
+    endif
+  endfor
+  return l:best
+endfunction
+
 function! s:TaskSessions(task_id) abort
   return get(s:state.task_sessions, a:task_id, [])
 endfunction
@@ -317,6 +374,39 @@ function! s:SelectedSessionId() abort
         return s:state.selected_stream_session_id
       endif
     endfor
+  endif
+  let l:non_startup_sessions = []
+  for l:session in l:sessions
+    if !s:IsStartupSession(l:session)
+      call add(l:non_startup_sessions, l:session)
+    endif
+  endfor
+  for l:session in l:non_startup_sessions
+    if index(['running', 'queued'], s:SessionStatus(l:session)) >= 0
+          \ && s:SessionHasTimeline(l:session)
+      return s:SessionId(l:session)
+    endif
+  endfor
+  for l:session in l:non_startup_sessions
+    if index(['running', 'queued'], s:SessionStatus(l:session)) >= 0
+      return s:SessionId(l:session)
+    endif
+  endfor
+  let l:preferred_with_timeline = s:PreferredRoleSession(l:non_startup_sessions, v:true)
+  if l:preferred_with_timeline isnot v:null
+    return s:SessionId(l:preferred_with_timeline)
+  endif
+  for l:session in l:non_startup_sessions
+    if s:SessionHasTimeline(l:session)
+      return s:SessionId(l:session)
+    endif
+  endfor
+  let l:preferred = s:PreferredRoleSession(l:non_startup_sessions, v:false)
+  if l:preferred isnot v:null
+    return s:SessionId(l:preferred)
+  endif
+  if !empty(l:non_startup_sessions)
+    return s:SessionId(l:non_startup_sessions[-1])
   endif
   for l:session in l:sessions
     if index(['running', 'queued'], s:SessionStatus(l:session)) >= 0

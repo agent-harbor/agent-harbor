@@ -43,18 +43,11 @@ async fn scenario_vim9_single_task() -> Result<()> {
     harness.health_check().await?;
 
     let posted = post_single_task(&harness).await?;
-    // The AgentHarbor executor keeps draining sub-agent fan-out (reviewer /
-    // supervisor child sessions wrapping their events into the parent/selected
-    // session) into the daemon history for a while after the manager session
-    // flips to "completed". The terminal status and the "Review approved" /
-    // "Supervisor marked" snippets land before that drain finishes, so a single
-    // capture can pin the panel's `timelineEventCount` to a transient mid-drain
-    // value (e.g. 51) while the daemon's selected-session `total_count` keeps
-    // climbing to its settled value (e.g. 55). Re-drive the Vim panel until its
-    // `timelineEventCount` matches the (separately settled) daemon history of
-    // the selected session, mirroring the Emacs `scenario_single_task`
-    // convergence loop. Either side can momentarily lead the other; once the
-    // daemon truly quiesces and the panel has re-polled, both agree.
+    // Re-drive the Vim panel until its `timelineEventCount` matches the
+    // separately settled daemon history of the selected session. The Vim9
+    // fallback, like the Lua panel, renders one role-prioritized task stream;
+    // sibling reviewer/supervisor snippets are asserted against merged daemon
+    // history below instead of requiring them in the selected stream.
     let convergence_deadline = Instant::now() + Duration::from_secs(180);
     let (state, daemon) = loop {
         let daemon = all_task_history(&harness, &posted.task_id).await?;
@@ -73,7 +66,8 @@ let g:agent_harbor_workspace_root = {workspace_json}
 let reached = 0
 let final_state = {{}}
 " Wait for the focused task to reach its terminal frame with the expected
-" snippets present, then keep polling until `timelineEventCount` stops growing
+" selected implementation frame present, then keep polling until
+" `timelineEventCount` stops growing
 " for a few consecutive ticks so the captured snapshot reflects the settled
 " selected-session history (the outer Rust loop re-runs us if the daemon
 " advanced again after we exited).
@@ -90,8 +84,7 @@ while reltimefloat(reltime(start)) * 1000 < 30000
         \ && get(final_state, 'focusedStatus', '') ==# 'completed'
         \ && get(final_state, 'timelineEventCount', 0) > 0
         \ && index(get(final_state, 'daemonDiffModifiedFiles', []), expected_file) >= 0
-        \ && timeline_text =~# 'Review approved'
-        \ && timeline_text =~# 'Supervisor marked ide-task-single-001'
+        \ && timeline_text =~# expected_file
     let terminal_seen = 1
     let cur_count = get(final_state, 'timelineEventCount', 0)
     if cur_count == last_count
@@ -189,14 +182,14 @@ qa!
             "Vim 9 timeline should mirror daemon status {expected_status}: {ui}"
         );
     }
-    for snippet in [
-        "src/lib.rs",
-        "Review approved",
-        "Supervisor marked ide-task-single-001",
-    ] {
+    assert!(
+        timeline_text.contains(EXPECTED_FILE) && daemon.decoded_text.contains(EXPECTED_FILE),
+        "timeline should include selected implementation snippet {EXPECTED_FILE:?}: {ui}, daemon={daemon:?}"
+    );
+    for snippet in ["Review approved", "Supervisor marked ide-task-single-001"] {
         assert!(
-            timeline_text.contains(snippet) && daemon.decoded_text.contains(snippet),
-            "timeline should include daemon snippet {snippet:?}: {ui}, daemon={daemon:?}"
+            daemon.decoded_text.contains(snippet),
+            "daemon history should contain sibling session snippet {snippet:?}: {daemon:?}"
         );
     }
     for file in &daemon_diff_files {
