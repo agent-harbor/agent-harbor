@@ -25,6 +25,19 @@ export interface PlatformCapabilities {
   managedExecutors: boolean;
   pdfExport: boolean;
   /**
+   * Whether the commercial (platform-only) analytics views are available
+   * (Platform-Analytics PM2): per-user token totals, equivalent API-rate cost
+   * per subscription, per-user activity breakdowns and average concurrent
+   * sessions per user. These depend on authenticated platform identity and
+   * billing data that exist only in the commercial SaaS deployment, so the flag
+   * (and its data endpoint) are absent — defaulting to `false` — in open-source
+   * deployments, which keeps the commercial Analytics sections gated out.
+   *
+   * Optional so open-source capability payloads (which omit it) type-check; a
+   * missing flag is treated exactly like `false` by every consumer.
+   */
+  commercialAnalytics?: boolean;
+  /**
    * Stripe publishable key for the hosted billing UI (M7). Surfaced by the
    * access point so the subscription page can initialise Stripe.js / Elements
    * for the add-payment-method flow. Absent when Stripe is not configured, in
@@ -77,6 +90,7 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   teams: false,
   managedExecutors: false,
   pdfExport: false,
+  commercialAnalytics: false,
 };
 
 interface PlatformContextValue {

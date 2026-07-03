@@ -3943,6 +3943,64 @@ export interface AnalyticsRollup {
     samples: AnalyticsSample[];
     snapshotFootprint: SessionSnapshotFootprint;
 }
+/** Token direction served by the proxy. Mirrors the ledger's three labels. */
+export type TokenDirection = 'input' | 'output' | 'cached';
+/** Per-user token total, mirroring one entry of the PM0 `UserTokenRollup`. */
+export interface UserTokenTotal {
+    userId: string;
+    /** Display name when the platform resolved one; falls back to the id. */
+    displayName?: string;
+    input: number;
+    output: number;
+    cached: number;
+}
+/** One served-token fact — the exactly-once `(account, model, direction)` grain
+ * PM1 reads back from the usage ledger. */
+export interface ServedTokenFact {
+    /** Serving credentials account (subscription), or null when unattributed. */
+    account: string | null;
+    model: string;
+    direction: TokenDirection;
+    tokens: number;
+}
+/** A per-model API rate (micro-USD per million tokens), mirroring PM1's
+ * `ModelRate`. A direction absent from the rate makes that class unpriced. */
+export interface ModelRate {
+    model: string;
+    inputMicrosPerMtok?: number | null;
+    outputMicrosPerMtok?: number | null;
+    cachedMicrosPerMtok?: number | null;
+}
+/** Per-user session-activity breakdown, mirroring the PM0 activity model rolled
+ * up per user (durations in ms; averages null when no samples). */
+export interface UserActivityBreakdown {
+    userId: string;
+    displayName?: string;
+    avgNonIdleMs: number | null;
+    avgTurnMs: number | null;
+    avgIdleMs: number | null;
+    avgHumanResponseMs: number | null;
+}
+/** Average concurrent sessions per user (time-weighted overlap), mirroring
+ * PM0's `average_concurrent_sessions_per_user`. */
+export interface UserConcurrency {
+    userId: string;
+    displayName?: string;
+    avgConcurrentSessions: number;
+}
+/**
+ * Response for `GET /api/v1/platform/analytics`: the commercial per-user token
+ * totals, served-token facts + rate table (priced into the equivalent-cost
+ * report), per-user activity breakdowns and average concurrent sessions per
+ * user. Only served on the commercial deployment.
+ */
+export interface PlatformAnalyticsPayload {
+    perUserTokens: UserTokenTotal[];
+    servedTokens: ServedTokenFact[];
+    rateTable: ModelRate[];
+    perUserActivity: UserActivityBreakdown[];
+    perUserConcurrency: UserConcurrency[];
+}
 export interface CreateSessionMomentRequest {
     label?: string;
     description?: string;

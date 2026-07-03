@@ -183,6 +183,13 @@ export default defineConfig({
         '**/session-analytics-m4-snapshot-reclaim.spec.ts',
         '**/session-analytics-m5-navigation.spec.ts',
         '**/session-analytics-m5-context-heatmap.spec.ts',
+        // Platform-Analytics PM2: commercial (platform-only) Analytics views —
+        // per-user tokens, equivalent cost per subscription, per-user activity
+        // and concurrent sessions — rendered on the commercial platform in the
+        // global Analytics view, driven against the real SSR /analytics route
+        // with capabilities + the analytics/platform-analytics endpoints doubled
+        // via `page.route`.
+        '**/platform-analytics-pm2-commercial-views.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',

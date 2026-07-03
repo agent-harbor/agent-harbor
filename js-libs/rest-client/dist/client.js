@@ -2506,6 +2506,22 @@ export class ApiClient {
         return this.request(`/analytics?${params.toString()}`);
     }
     /**
+     * Fetches the commercial (platform-only) analytics payload for the global
+     * Analytics view: per-user token totals, served-token facts + rate table
+     * (priced into the equivalent-cost report), per-user activity breakdowns and
+     * average concurrent sessions per user.
+     *
+     * A projection of the PM0/PM1 `ah-platform-analytics` reports. Only served on
+     * the commercial deployment — the WebUI gates its use (and this call) behind
+     * the `commercialAnalytics` platform capability, so it is absent in
+     * open-source deployments.
+     *
+     * Backs `GET /api/v1/platform/analytics` (Platform-Analytics PM2).
+     */
+    async getPlatformAnalytics() {
+        return this.request('/platform/analytics');
+    }
+    /**
      * Creates a filesystem snapshot on a session timeline.
      */
     async createSessionFsSnapshot(id, request) {
