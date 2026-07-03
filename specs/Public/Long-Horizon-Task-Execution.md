@@ -994,7 +994,13 @@ workflow orchestration exposes the same choices for the phase loop
    capability — a *prompt-recognition* step (recognize the task shape, emit a
    matching loop). It is the closest analogue to an author-then-run orchestration
    tool: the control flow is produced once, up front, rather than decided live
-   (`agentic`) or written by AH developers ahead of time (`rigid`).
+   (`agentic`) or written by AH developers ahead of time (`rigid`). The SDK and
+   worked examples handed to the authoring Manager **must be rich enough that the
+   authored loop can itself embed `smart`-style behavior** — i.e. they expose the
+   Manager decision-injection, heartbeat, and feedback building blocks (the same
+   ones `smart` uses) so a `program`-authored loop can reproduce and go beyond
+   what `smart` offers. In other words, `smart` is one of the reference examples
+   the `program` author is given.
 
 The spectrum applies at **both** levels: to the Level 1 task workflow
 orchestration (how the research/plan/implement/deploy phases are sequenced and

@@ -142,6 +142,7 @@
 
 *** Deliverables
     - [ ] Implement Transparent-Mode loop authoring: give the Manager the automation SDK, the harness workspace (loop-driver code), the workflow examples, and the AI Development Guide, and have it emit a deterministic loop program matched to the task (prompt-recognition)
+    - [ ] The SDK + examples handed to the authoring Manager MUST be sufficient to author a =smart=-style loop — expose the Manager decision-injection / heartbeat / feedback building blocks (the same ones =smart= uses, from M4), and include the =smart= loop itself as a reference example so =program= can reproduce and exceed it
     - [ ] Wire =ah implement --loop program=: author the loop, then run it against the milestone file
     - [ ] Persist the authored loop as an inspectable artifact (under =.ah/=) so a human can review what the Manager wrote before/while it runs
 
