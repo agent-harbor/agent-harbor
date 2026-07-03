@@ -391,8 +391,21 @@ impl RunningAgent for PtyRunningAgent {
         // here to redirect the agent's commands/file ops through yet. Honestly
         // returning `NotSupported` (rather than silently storing an ignored
         // value) keeps `command_redirect: false` in `AgentCapabilities::PTY`
-        // truthful. Redirect injection at PTY-spawn time is a later step
-        // (tracked in specs/Public/RunningAgent.md).
+        // truthful.
+        //
+        // FUTURE SEAM (tracked in specs/Public/RunningAgent.md): this is the
+        // intended place to honor a redirect for the NATIVE-TUI path. When
+        // `PtyRunningAgent` owns the PTY spawn, it will inject the command-trace
+        // shim `LD_PRELOAD` plus `_redirect.agent_env()` (the SINGLE shared
+        // redirect-env construction — see
+        // `ah_running_agent::CommandRedirect::agent_env`) into the child's
+        // environment at spawn time, so the native TUI's self-exec'd commands
+        // route to the redirect target. Today the live native `ah ssh --agent
+        // <native>` path performs that same injection in
+        // `crates/ah-cli/src/agent/start.rs` (`build_agent_config` merges the
+        // shim; `remote_agent_env` supplies `AH_REMOTE_COMMAND_EXEC_SOCKET`),
+        // and its behavior is proven by the always-on integration cell
+        // `remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`.
         Err(RunningAgentError::not_supported(
             "PtyRunningAgent: command redirect requires PTY-spawn injection (TODO)",
         ))
