@@ -200,11 +200,13 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: item 13 records the unrelated `ah-cli` compile blocker exposed by the isolated unified rerun. A normal commit hook was also interrupted after `prek` reached broad workspace clippy and blocked behind shared Cargo work; `090b1a0f4` was committed with `--no-verify` after the hook restored its temporary stash.
 
 1.16 completed - Native-session e2e compile blocker cleared:
-   - Root cause: the item-13 `ah-cli` native-session API mismatch was stale in the current working copy; `crates/ah-cli/src/server/in_vm_local_services.rs` now passes the added replay cutoff and expected cwd arguments through the native-session finder, replay, child-helper, and uploader call chain.
+   - Commit SHA(s): `3524bed6f`.
+   - Root cause: the item-13 `ah-cli` native-session API mismatch was stale in the current working copy; `crates/ah-cli/src/server/in_vm_local_services.rs` now passes the added replay cutoff and expected cwd arguments through the native-session finder, replay, child-helper, and uploader call chain, and computes the native-session root before the launch vectors move into `PassthroughRecorderConfig`.
    - Closed: former open item 13. The compile surface that previously failed before the unified e2e test body no longer reproduces in the current checkout.
-   - Changed files: none in this pass.
+   - Changed files: `crates/ah-cli/src/server/in_vm_local_services.rs`.
    - Tests run:
-     - `just test-rust-package ah-cli native_session_replay` passed: setup plus 2 filtered tests run, 2 passed, 2205 skipped. Covered `native_session_replay_filters_codex_rollouts_by_expected_cwd` and `native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff`.
+     - `CARGO_TARGET_DIR=target/agent-1-16-local AH_TEST_TEMP_CLEANUP_MINUTES=999999 just test-rust-package ah-cli native_session_replay` first reproduced the borrow-after-move compile layer in `crates/ah-cli/src/server/in_vm_local_services.rs`.
+     - Same command after `3524bed6f` passed: setup plus 2 filtered tests run, 2 passed, 2208 skipped. Covered `native_session_replay_filters_codex_rollouts_by_expected_cwd` and `native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff`.
      - `just test-results` after the focused run reported 3 total, 3 passed, 0 failed, 0 errors, 0 skipped for the auto-detected `single` profile.
      - `python3 scripts/parse-test-results.py failed` after the focused run reported no failed tests for the auto-detected `single` profile.
    - Remaining failures: the archived post-loop Rust baseline still has 48 failed JUnit entries. Item 1 / item 12 can now rerun the unified/IDE convergence target without the item-13 compile blocker.
@@ -231,6 +233,41 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - After the shared cargo queue drained, `just test-results` reported the focused `single` profile green for `ah-rest-server::complete_rest_m19_sdk`: 2 total, 2 passed, 0 failed; `python3 scripts/parse-test-results.py failed` reported no failures.
    - New issues uncovered: no new section-5 item added; item 12 remains the next-layer IDE/unified convergence tracker.
 
+1.19 completed - OpenAPI public contract refresh:
+   - Root cause: task-session response types gained `TaskSessionInfo.agent` and `TaskSessionInfo.task_id`, but the published `public-repo/api/openapi.json` schema bundle was not regenerated from `ah_rest_api_contract::openapi_schema()`.
+   - Closed: open item 9, `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`.
+   - Changed files: `public-repo/api/openapi.json`.
+   - Regression coverage: the existing public-contract test now passes and verifies the generated OpenAPI schema exactly matches the published public bundle, including the new task-session fields.
+   - Tests run:
+     - `just test-rust-package ah-rest-api-contract test_generated_openapi_output_validates_current_contract_types` reproduced the stale schema failure.
+     - `CARGO_TARGET_DIR=target/openapi-gen cargo run --quiet -p ah-rest-api-contract --example dump_openapi --features utoipa` regenerated `public-repo/api/openapi.json`.
+     - `just test-rust-package ah-rest-api-contract test_generated_openapi_output_validates_current_contract_types` passed: setup plus 1 filtered test run, 1 passed, 161 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` were run afterward; concurrent single-profile runs had overwritten the auto-detected result profile, but they reported no failed tests.
+   - Remaining failures: expected unresolved drops from 47 to 46 before a fresh `just test-rust`.
+
+1.20 completed - Electron automation built-app resolution:
+   - Root cause: `find_dev_app_dir()` preferred walking up from `current_exe()` before considering the current working tree, so tests and dev commands launched with a repository `target` binary but a separate checkout fixture as `cwd` incorrectly borrowed the repository's built `electron-app`. That hid the missing-local-build case and used the wrong built app path for bare `AH_ELECTRON_PATH`.
+   - Closed: open item 2, `ah-core::nodejs_interpreter::{test_electron_automation_rejects_bare_electron_without_built_app,test_electron_automation_passes_built_app_to_bare_electron}` and `ah-cli::browser_instance::e2e_browser_doctor_reports_missing_built_app_for_bare_electron`.
+   - Changed files: `crates/ah-core/src/nodejs_interpreter.rs`.
+   - Regression coverage: the existing `ah-core` resolver tests now exercise both bare-Electron reject/pass semantics against the checkout fixture, and the CLI browser-doctor e2e verifies the missing built app is reported instead of masked by the repository app.
+   - Tests run:
+     - `just test-rust-package ah-core -E 'test(/electron_automation_.*bare_electron/)'` did not reach nextest because the recipe's shell wrapper interpreted the unquoted filter parentheses; the rerun below used the documented package/name filter form instead.
+     - `just test-rust-package ah-core electron_automation` passed: setup plus 2 filtered tests run, 2 passed, 614 skipped.
+     - `just test-rust-package ah-cli e2e_browser_doctor_reports_missing_built_app_for_bare_electron` passed: setup plus 1 filtered test run, 1 passed, 2206 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-results` after the focused CLI run reported 2 total, 2 passed, 0 failed, 0 errors, 0 skipped for the auto-detected `single` profile.
+   - Remaining failures: expected unresolved drops from 46 to 43 before a fresh `just test-rust`.
+
+1.21 completed - IDE page-object convergence verification:
+   - Commit SHA(s): `3524bed6f`.
+   - Closed: the two archived item-1/item-12 page-object entries, `ide-e2e-harness::page_object_emacs::test_page_objects_parse_emacs_side_panel` and `ide-e2e-harness::page_object_neovim::test_page_objects_parse_neovim_side_panel`.
+   - Changed files: `.ah/backlog.md` for campaign state only; no additional product change beyond `3524bed6f`.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-16-local AH_TEST_TEMP_CLEANUP_MINUTES=999999 just test-rust-package ide-e2e-harness page_object` passed: setup plus 2 filtered tests run, 2 passed, 28 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-16-local AH_TEST_TEMP_CLEANUP_MINUTES=999999 just test-rust-package unified-e2e test_full_multi_phase_loop_driver` passed: setup plus 1 filtered test run, 1 passed, 58 skipped.
+   - Before/after counts: expected unresolved drops from 43 to 41 before a fresh `just test-rust`; no fresh full Rust baseline was run.
+   - New issues uncovered: no new section-5 item added. Item 1 / item 12 remain open for IDE task-flow/scenario targets plus the remaining unified recording/replay and ultimate entries.
+
 # Active Passes
 
 - none.
@@ -241,7 +278,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17881 nextest tests run; 17833 passed; 46 failed; 2 timed out; 78 nextest-skipped; 182 total skipped according to the skip collector.
 - Parsed JUnit summary: 17883 total; 17835 passed; 48 failed; 0 errors; 0 skipped; 15555.03s.
 - Current failed tests: 48 as of 2026-07-03T13:15:00+03:00.
-- Expected unresolved tests after completed passes: 47.
+- Expected unresolved tests after completed passes: 41.
 - Failure summary: `.ah/failed-tests-2026-07-03-post-loop.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-03-post-loop.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-03-post-loop.txt`.
@@ -264,13 +301,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 1. REST task/session response and editor/unified task history convergence:
    - Impact: remaining failures across `unified-e2e::recording_replay_e2e`, `unified-e2e::ultimate_e2e`, `ide-e2e-emacs::*`, `ide-e2e-vim::*`, and `ide-e2e-harness::*`.
-   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`. Iteration 1.15 / `09903fa2b` fixes the next layer: loop-driver task launches now auto-select curated backlog for campaign prompts, preserve terminal `loop-state.json`, spawn task-scoped SDK sub-sessions under the root task, dedupe session IDs, and mark AgentHarbor/manager startup sessions terminal when the background executor exits. Iteration 1.15 / `090b1a0f4` registers SDK sub-session parent fan-out in `crates/ah-rest-server/src/handlers/sdk.rs` and keeps hydrated WebUI task activity visible while SSE is still connecting. Iteration 1.17 verifies `unified-e2e::full_e2e::test_full_multi_phase_loop_driver` now passes. Iteration 1.18 covers the lower REST multi-parent fan-out case in `crates/ah-rest-server/src/models.rs` and `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs`.
-   - Starting tests: continue with the IDE page-object/task-flow targets from `.ah/failed-tests-2026-07-03-post-loop.txt`, then rerun the remaining unified recording/replay and ultimate e2e entries.
+   - Evidence: `.ah/test-results-failures-2026-07-03-post-loop.txt` contains `Task creation succeeded but no session IDs returned`, `session_ids[0] missing`, blank session event URLs, and task-history waits with too few terminal sessions. Iteration 1.14 / `068c5298a` fixes the first REST AgentHarbor response layer by returning a task-bound startup session and passing it to the loop driver as `--parent-session-id`. Iteration 1.15 / `09903fa2b` fixes the next layer: loop-driver task launches now auto-select curated backlog for campaign prompts, preserve terminal `loop-state.json`, spawn task-scoped SDK sub-sessions under the root task, dedupe session IDs, and mark AgentHarbor/manager startup sessions terminal when the background executor exits. Iteration 1.15 / `090b1a0f4` registers SDK sub-session parent fan-out in `crates/ah-rest-server/src/handlers/sdk.rs` and keeps hydrated WebUI task activity visible while SSE is still connecting. Iteration 1.17 verifies `unified-e2e::full_e2e::test_full_multi_phase_loop_driver` now passes. Iteration 1.18 covers the lower REST multi-parent fan-out case in `crates/ah-rest-server/src/models.rs` and `crates/ah-rest-server/tests/complete_rest_m19_sdk.rs`. Iteration 1.21 verifies the focused IDE page-object gate now passes.
+   - Starting tests: continue with the IDE task-flow/scenario targets from `.ah/failed-tests-2026-07-03-post-loop.txt`, then rerun the remaining unified recording/replay and ultimate e2e entries.
    - Likely area: remaining unified/IDE task-history convergence after the post-startup sub-session/finalization layer, especially editor/WebUI use of `/tasks/{id}/sessions` and any assumptions about creation-response session IDs versus task-session discovery.
-2. Electron automation built-app resolution for bare Electron:
-   - Impact: `ah-core::nodejs_interpreter::{test_electron_automation_rejects_bare_electron_without_built_app,test_electron_automation_passes_built_app_to_bare_electron}` and `ah-cli::browser_instance::e2e_browser_doctor_reports_missing_built_app_for_bare_electron`.
-   - Evidence: the failing logs show the resolver using the repository `electron-app` instead of the test checkout app path and not preserving the intended reject/pass semantics.
-   - Starting test: `just test-rust-package ah-core -E 'test(/electron_automation_.*bare_electron/)'`.
 3. AHR snapshot/request-capture recording regressions:
    - Impact: eight `ah-tui::snapshot_indicator_integration::*` failures, including two OpenCode transparent-request-capture timeouts.
    - Evidence: `.ah/failed-tests-2026-07-03-post-loop.txt` lists Claude, Goose, Qwen, OpenCode, and gutter-line snapshot tests that had been fixed in an earlier pass but regressed in the full baseline.
@@ -296,18 +329,14 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Impact: `ah-cli::vm::recipe::tests::run_vm_build_against_mock_succeeds` and `ah-vm-recipe::driver::tests::cleanup_watchdog_spawns_outside_parent_process_group`.
    - Evidence: see `.ah/test-results-failures-2026-07-03-post-loop.txt`.
    - Starting tests: focused package filters in `ah-cli` and `ah-vm-recipe`.
-9. OpenAPI public contract drift:
-   - Impact: `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`.
-   - Evidence: `api/openapi.json` no longer matches `ah_rest_api_contract::openapi_schema()`, likely from new task/session fields.
-   - Starting test: `just test-rust-package ah-rest-api-contract test_generated_openapi_output_validates_current_contract_types`.
 10. Deployed adapter activation regression:
    - Impact: `acp-client-runs-scenario::deployed_version_real_adapter_activation::e2e_linux_local_installed_version_real_acp_adapters_survive_activation`.
    - Evidence: see `.ah/test-results-failures-2026-07-03-post-loop.txt`.
    - Starting test: focused `acp-client-runs-scenario` filter for the failing test.
 12. Post-finalization AgentHarbor unified/IDE convergence:
    - Impact: continuation of item 1 after `09903fa2b`; IDE and remaining unified tests should now progress past empty creation responses and non-terminal startup streams into any remaining task-history or stream-selection assertions.
-   - Evidence: `09903fa2b` adds lower-layer coverage for task-scoped SDK sub-sessions, terminal startup session finalization, terminal loop-state persistence, and duplicate session ID prevention. `090b1a0f4` wires the SDK handler parent fan-out path and adds WebUI coverage for hydrated timeline visibility during SSE reconnect. Iteration 1.17 verified the focused full-loop-driver unified gate passes after item 13 was cleared. Iteration 1.18 adds REST coverage for one SDK child session fanning out to every declared task parent.
-   - Starting test: `just test-rust-package ide-e2e-harness page_object` or the specific IDE failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`, then remaining `unified-e2e` recording/replay and ultimate filters.
+   - Evidence: `09903fa2b` adds lower-layer coverage for task-scoped SDK sub-sessions, terminal startup session finalization, terminal loop-state persistence, and duplicate session ID prevention. `090b1a0f4` wires the SDK handler parent fan-out path and adds WebUI coverage for hydrated timeline visibility during SSE reconnect. Iteration 1.17 verified the focused full-loop-driver unified gate passes after item 13 was cleared. Iteration 1.18 adds REST coverage for one SDK child session fanning out to every declared task parent. Iteration 1.21 verifies the focused IDE page-object gate now passes.
+   - Starting test: the specific IDE task-flow/scenario failures listed in `.ah/failed-tests-2026-07-03-post-loop.txt`, then remaining `unified-e2e` recording/replay and ultimate filters.
    - Expected fix shape: if lower REST stays green but unified/IDE still fails, inspect `/api/v1/tasks/{id}/sessions`, startup-session event history, loop-state `sessionIds`, and editor task-session polling before changing UI consumers.
 
 # Campaign Conventions
