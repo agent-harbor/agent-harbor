@@ -103,24 +103,26 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just fmt-rust-check` passed.
    - Additional verification: `git commit` pre-commit hooks passed for `09cad168c`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
    - New issues uncovered: none added. The intermediate `configOptions` timeout was the next layer of the same OpenCode ACP model-handling item and is fixed in `09cad168c`.
+1.9 completed - Terminal recorder exit and trace isolation:
+   - Commit SHA(s): `df43b5c`, `9d87f2e`.
+   - Closed: open item 1. `df43b5c` covers `crates/ah-recorder/src/pty.rs`, `crates/ah-agents/src/acp_session.rs`, and `crates/ah-agents/src/terminal_interceptor.rs`; `9d87f2e` covers `.pre-commit-config.yaml`.
+   - Before/after counts: expected unresolved dropped from 6 to 5 before a fresh `just test-rust`; Section 5 open items dropped from 3 to 2. No fresh full baseline was run.
+   - Tests run:
+     - `just test-rust-package ah-agents terminal_create_output_wait_release_round_trips_without_hanging` reproduced the recorder-start layer before the final harness fix: 1 run, 0 passed, 1 failed, 853 skipped.
+     - `just test-rust-package ah-recorder command_trace_env` passed: 2 run, 2 passed, 231 skipped.
+     - `just test-rust-package ah-agents terminal_executor_error_display_preserves_context_chain` passed: 1 run, 1 passed, 855 skipped.
+     - `just test-rust-package ah-agents dispatch_test_socket_dir_fits_unix_socket_path_budget` passed: 1 run, 1 passed, 855 skipped.
+     - `just test-rust-package ah-agents terminal_create_output_wait_release_round_trips_without_hanging` after `df43b5c` passed: 1 run, 1 passed, 855 skipped.
+     - `just fmt-rust-check` passed.
+     - `just lint-rust` passed; it reported existing unrelated `clippy::disallowed_methods` warnings in `crates/ah-cli/src/task.rs`.
+     - `prek run` passed against the staged item-1 files.
+     - `prek run cspell --files .ah/backlog.md` first failed with 0 checked files / 0 issues, then passed after `9d87f2e`.
+   - Additional verification: `git commit` pre-commit hooks passed for `df43b5c`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
+   - New issues uncovered: none added to Section 5. The final local layer was the ACP dispatch test using a long harness `TMPDIR` Unix socket path; `df43b5c` fixes it in the same item-1 change. The backlog commit path also exposed the ignored-file cspell zero-file hook edge fixed by `9d87f2e`.
 
 # Active Passes
 
-- in progress - Terminal exit-code round-trip:
-  - Target failure: `ah-agents::acp_session::tests::terminal_create_output_wait_release_round_trips_without_hanging`.
-  - Root cause under test: local PTY capture observed process exit via `try_wait()` but then called `wait()` later, which can lose the already-observed `portable-pty` exit status on some backends. The local rerun also exposed command-trace preload chatter in the deterministic `cat` echo-agent harness, so the harness now removes the preload from the echo child and scans for JSON-RPC replies instead of trusting the first stdout line. A post-harness rerun then exposed a second recorder-layer leak: `PtyRecorder::spawn` inherited Agent Harbor's ambient `LD_PRELOAD`/`AH_CMDTRACE_*` from the outer dogfooding command, bypassing the recorder's explicit `trace_shim_path` configuration and causing `terminal/create` to fail before the PTY socket became ready.
-  - Changed files: `crates/ah-recorder/src/pty.rs`, `crates/ah-agents/src/acp_session.rs`.
-  - Verification commands:
-    - `just test-rust-single terminal_create_output_wait_release_round_trips_without_hanging` was interrupted after spending over 2 hours in workspace `cargo test --no-run` compilation before producing the focused test result.
-    - `just test-rust-package ah-agents terminal_create_output_wait_release_round_trips_without_hanging` completed after the broad helper build and failed before the original exit-code assertion: `terminal/create reply must include result.terminalId string`.
-    - `just test-results-output terminal_create_output_wait_release_round_trips_without_hanging` confirmed the local failure and showed active command-trace preload output around the test.
-    - `just test-rust-package ah-agents terminal_create_output_wait_release_round_trips_without_hanging` after harness hardening reached the test body but failed with `terminal/create failed: Terminal executor error: Terminal recorder failed to start`; stderr showed inherited command-trace preload hooks in the PTY startup path.
-    - `just test-rust-package ah-recorder command_trace_env` passed 2 focused recorder env-inheritance regression tests.
-    - `just test-rust-package ah-agents terminal_create_output_wait_release_round_trips_without_hanging` after recorder env filtering still failed at `terminal/create failed: Terminal executor error: Terminal recorder failed to start` under the ambient dogfooding trace environment.
-    - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-agents terminal_create_output_wait_release_round_trips_without_hanging` still failed at the same `terminal/create` recorder-start error; the wrapper process still emitted command-trace preload output before `env -u` could isolate the test.
-    - `just test-results-output terminal_create_output_wait_release_round_trips_without_hanging` confirmed there is no deeper error chain in the captured JUnit output beyond `Terminal recorder failed to start`.
-  - Regression coverage added: `crates/ah-recorder/src/pty.rs` now covers that ambient command-trace loader vars are not inherited unless the recorder config explicitly requests them, while explicit recorder injection remains preserved.
-  - Current evidence: the recorder env-filter unit coverage passes, but the ACP terminal integration still fails before the original exit-code assertion when run from this preloaded dogfooding shell. The next terminal step needs direct recorder/executor diagnostics rather than another wrapper-level rerun.
+- none.
 # Test Status
 
 - Baseline command: `just test-rust`
@@ -128,7 +130,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17845 nextest tests run; 17820 passed; 23 failed; 2 timed out; 78 nextest-skipped; 183 total skipped according to `.ci-skipped-tests/report.txt`.
 - Parsed JUnit summary: 17847 total; 17822 passed; 25 failed; 0 errors; 0 skipped; 13709.12s.
 - Current failed tests: 25 as of 2026-07-02T16:40:48+03:00.
-- Expected unresolved tests after completed passes: 6, before a fresh baseline rerun.
+- Expected unresolved tests after completed passes: 5, before a fresh baseline rerun.
 - Failure summary: `.ah/failed-tests-2026-07-02.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-02.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-02.txt`.
@@ -149,9 +151,8 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
-2. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
-3. medium - Fix IDE saturation matrix selected-stream failure.
+1. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
+2. medium - Fix IDE saturation matrix selected-stream failure.
 
 # Campaign Conventions
 
