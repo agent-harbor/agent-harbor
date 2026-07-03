@@ -176,6 +176,30 @@ pub enum ReviewCommand {
     CleanupOrphans(ReviewCleanupOrphansArgs),
     /// Merge reviewer branches from a review run into `ah-review/<run-id>`.
     Merge(ReviewMergeArgs),
+    /// Review a milestone's changes and, on pass, close it through the gate.
+    ///
+    /// Runs the integrity + completion gate (`ah lint` + the `ah milestone
+    /// complete` check-then-close logic). On pass it flips the milestone's
+    /// `:status:` to `completed`; on failure it reports and leaves status
+    /// unchanged. This lets the agentic outer loop stay to just implement →
+    /// review without a separate close step.
+    Milestone(ReviewMilestoneArgs),
+}
+
+/// Review a milestone's changes and close it on pass.
+#[derive(Args, Clone, Debug)]
+pub struct ReviewMilestoneArgs {
+    /// Milestone ID to review and close (e.g. `M2`).
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Milestone file (auto-discovers if omitted).
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
+
+    /// Also run referenced tests before closing.
+    #[arg(long)]
+    pub run_tests: bool,
 }
 
 /// Review a git diff, commit, branch, or revision range.
@@ -500,6 +524,7 @@ impl ReviewArgs {
             ReviewCommand::Cleanup(args) => cleanup_review_run(args).await,
             ReviewCommand::CleanupOrphans(args) => cleanup_review_orphans(args).await,
             ReviewCommand::Merge(args) => merge_review_run(args).await,
+            ReviewCommand::Milestone(args) => review_milestone(args).await,
             command => {
                 let invocation = ReviewInvocation::from(command);
                 invocation.run(ah_lib).await
@@ -1196,6 +1221,9 @@ impl From<ReviewCommand> for ReviewInvocation {
             }
             ReviewCommand::Merge(_) => {
                 unreachable!("merge is handled before ReviewInvocation")
+            }
+            ReviewCommand::Milestone(_) => {
+                unreachable!("milestone is handled before ReviewInvocation")
             }
         }
     }
@@ -3645,6 +3673,38 @@ fn review_cleanup_targets_from_plans(
 /// merge step as the end of `ah review codebase` / `ah review changes`, but
 /// against an existing run directory. Useful when the previous run aborted
 /// before the merge ran, or to retry after resolving conflicts.
+/// `ah review milestone <ID> [FILE]`: run the integrity + completion gate for a
+/// milestone and, on pass, close it (flip `:status:` to `completed`).
+///
+/// This delegates to the same `ah milestone complete` check-then-close logic so
+/// the gate lives in exactly one place; `ah review` is the outer loop's single
+/// close step (implement → review), never a hand-edit of `:status:`.
+async fn review_milestone(args: ReviewMilestoneArgs) -> anyhow::Result<()> {
+    let repo_root = git_repo_root().unwrap_or_else(|_| {
+        std::env::current_dir().expect("cannot determine current directory")
+    });
+    println!("Reviewing milestone {} (integrity + completion gate)...\n", args.id);
+    crate::milestone::complete_milestone(
+        &args.id,
+        args.file.as_deref(),
+        &repo_root,
+        args.run_tests,
+    )
+    .await
+    .map_err(|e| {
+        // Make the "review did not pass, status unchanged" contract explicit.
+        anyhow::anyhow!(
+            "review of milestone {} did not pass; status left unchanged: {e}",
+            args.id
+        )
+    })?;
+    println!(
+        "\nReview passed: milestone {} closed via the completion gate.",
+        args.id
+    );
+    Ok(())
+}
+
 async fn merge_review_run(args: ReviewMergeArgs) -> anyhow::Result<()> {
     let repo_root = git_repo_root()?;
     let outcome = merge_review_branches_from_manifest(&repo_root, &args.run_dir).await?;

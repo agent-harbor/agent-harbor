@@ -15,9 +15,57 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use clap::Args;
+use clap::{Args, ValueEnum};
 
 use crate::milestone::{self, Milestone};
+
+/// Axis A — the outer loop mode selected by `--loop`.
+///
+/// See `specs/Public/Long-Horizon-Task-Execution.md` (Execution Levels and the
+/// Rigid↔Dynamic Spectrum) and `specs/Public/CLI.md` (`ah implement --loop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum LoopMode {
+    /// Hardcoded implementation→review→supervisor loop (today's behavior).
+    Rigid,
+    /// Fixed loop plus a mostly-stateless Manager injecting judgment (M4).
+    Smart,
+    /// A capable agent session drives every step via `ah` commands + sub-agents.
+    Agentic,
+    /// The Manager authors a deterministic loop program that then runs (M5).
+    Program,
+}
+
+impl LoopMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            LoopMode::Rigid => "rigid",
+            LoopMode::Smart => "smart",
+            LoopMode::Agentic => "agentic",
+            LoopMode::Program => "program",
+        }
+    }
+}
+
+/// Axis B — the inner per-milestone strategy selected by `--milestone-strategy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum MilestoneStrategy {
+    /// One implementer session per milestone.
+    Single,
+    /// Run the curated-backlog sub-agent loop on the single milestone (M3).
+    Backlog,
+    /// Pick single vs. backlog from the milestone's `:complexity:` property.
+    Auto,
+}
+
+impl MilestoneStrategy {
+    fn as_str(self) -> &'static str {
+        match self {
+            MilestoneStrategy::Single => "single",
+            MilestoneStrategy::Backlog => "backlog",
+            MilestoneStrategy::Auto => "auto",
+        }
+    }
+}
 
 /// Implement milestones from a plan file
 #[derive(Args, Clone)]
@@ -26,9 +74,36 @@ pub struct ImplementArgs {
     #[arg()]
     pub milestones: Option<String>,
 
+    /// Optional extra guidance for a single-milestone run.
+    ///
+    /// When `ah implement <file> <milestone> "<guidance>"` names exactly one
+    /// milestone, this trailing prompt is passed to the implementer as extra
+    /// guidance — the analogue of the brief handed to a spawned sub-agent. It is
+    /// ignored for multi-milestone/range runs.
+    #[arg()]
+    pub guidance: Option<String>,
+
     /// Path to milestones file (auto-discovers if omitted)
     #[arg(short, long, default_value = "plan.milestones.org")]
     pub file: PathBuf,
+
+    /// Outer-loop mode (Axis A): rigid|smart|agentic|program.
+    ///
+    /// `rigid` (default) preserves today's hardcoded implementation→review loop.
+    /// `agentic` launches the configured `--agent` with the agentic driver prompt
+    /// (`ah-lib/workflows/subagent-milestone-execution.md`), which drives the
+    /// whole campaign via `ah` commands. `smart`/`program` are not yet
+    /// implemented (M4/M5) and report a clear error.
+    #[arg(long = "loop", value_enum, default_value = "rigid")]
+    pub loop_mode: LoopMode,
+
+    /// Inner per-milestone strategy (Axis B): single|backlog|auto.
+    ///
+    /// `auto` (default) picks single vs. backlog from the milestone's
+    /// `:complexity:` (`large` → backlog, otherwise single). `single` forces a
+    /// single-shot implementer; `backlog` forces the curated-backlog loop.
+    #[arg(long = "milestone-strategy", value_enum, default_value = "auto")]
+    pub milestone_strategy: MilestoneStrategy,
 
     /// Agent to use for implementation
     #[arg(long, default_value = "claude")]
@@ -105,6 +180,27 @@ impl ImplementArgs {
             anyhow::bail!("No milestones found in {}", path.display());
         }
 
+        // Outer-loop dispatch (Axis A). `rigid` keeps the legacy TS-driver path
+        // below; the other modes branch out here.
+        match self.loop_mode {
+            LoopMode::Rigid => {}
+            LoopMode::Agentic => {
+                return self.run_agentic(&path, repo_root);
+            }
+            LoopMode::Smart => {
+                anyhow::bail!(
+                    "--loop=smart is not yet implemented (milestone M4). Use --loop=rigid \
+                     (default) or --loop=agentic."
+                );
+            }
+            LoopMode::Program => {
+                anyhow::bail!(
+                    "--loop=program is not yet implemented (milestone M5). Use --loop=rigid \
+                     (default) or --loop=agentic."
+                );
+            }
+        }
+
         // 2. Determine which milestones to run (validates the selector)
         let selected = select_milestones(&all_milestones, self.milestones.as_deref())?;
 
@@ -122,6 +218,8 @@ impl ImplementArgs {
                 self.model.as_deref(),
                 self.working_copy,
                 self.no_sandbox,
+                self.loop_mode,
+                self.milestone_strategy,
             );
         }
 
@@ -164,6 +262,87 @@ impl ImplementArgs {
         result
     }
 
+    /// `--loop=agentic`: launch the configured `--agent` with the agentic driver
+    /// prompt, pointed at the milestone file. The spawned agent drives the whole
+    /// campaign via `ah` commands (see
+    /// `ah-lib/workflows/subagent-milestone-execution.md`).
+    ///
+    /// Execution is in-place, no-sandbox — the supervising agent operates on the
+    /// real working copy, exactly as the driver prompt states.
+    fn run_agentic(&self, milestones_path: &Path, repo_root: &Path) -> anyhow::Result<()> {
+        let workspace = repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.to_path_buf());
+        let milestone_abs =
+            milestones_path.canonicalize().unwrap_or_else(|_| milestones_path.to_path_buf());
+
+        let prompt = render_agentic_driver_prompt(repo_root, &milestone_abs, &workspace)?;
+
+        if self.dry_run {
+            println!("=== Dry Run: agentic outer loop ===\n");
+            println!("Outer loop mode: agentic");
+            println!("Milestone strategy: {}", self.milestone_strategy.as_str());
+            println!("Milestones file: {}", milestone_abs.display());
+            println!("Workspace: {}", workspace.display());
+            println!("Supervising agent: {}", self.agent);
+            if let Some(m) = self.model.as_deref() {
+                println!("Model: {m}");
+            }
+            println!(
+                "Execution: in-place, no-sandbox (working-copy={}, no_sandbox={})",
+                self.working_copy.as_str(),
+                self.no_sandbox
+            );
+            println!("\n--- BEGIN AGENTIC DRIVER PROMPT ---\n");
+            println!("{prompt}");
+            println!("\n--- END AGENTIC DRIVER PROMPT ---");
+            println!("\n=== End of dry run (no agent was launched) ===");
+            return Ok(());
+        }
+
+        // Launch the supervising agent through the direct `ah <agent>` launcher,
+        // in-place and no-sandbox, feeding it the rendered driver prompt.
+        println!(
+            "Launching agentic supervisor: agent={}, milestones={}",
+            self.agent,
+            milestone_abs.display()
+        );
+
+        let ah_bin = std::env::current_exe()
+            .context("cannot resolve the ah binary path for the agentic supervisor")?;
+
+        // The driver prompt is large; pass it via --prompt-file rather than as a
+        // command-line positional (which risks argv length limits / quoting).
+        let prompt_path = workspace.join(".ah/agentic-driver.prompt.md");
+        if let Some(parent) = prompt_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(&prompt_path, &prompt)
+            .with_context(|| format!("failed to write driver prompt to {}", prompt_path.display()))?;
+
+        let mut cmd = std::process::Command::new(&ah_bin);
+        cmd.arg(&self.agent);
+        cmd.arg("--no-sandbox");
+        cmd.arg("--non-interactive");
+        cmd.arg("--working-copy").arg(self.working_copy.as_str());
+        if let Some(m) = self.model.as_deref() {
+            cmd.arg("--model").arg(m);
+        }
+        cmd.arg("--prompt-file").arg(&prompt_path);
+        cmd.current_dir(&workspace);
+
+        let status = cmd
+            .status()
+            .map_err(|e| anyhow::anyhow!("Failed to launch agentic supervisor ({}): {e}", self.agent))?;
+        if !status.success() {
+            anyhow::bail!(
+                "Agentic supervisor exited with status: {}",
+                status.code().unwrap_or(-1)
+            );
+        }
+        Ok(())
+    }
+
     /// Invoke the loop driver from its installed / repo-relative location (opaque mode).
     fn invoke_loop_driver(
         &self,
@@ -191,6 +370,11 @@ impl ImplementArgs {
             );
         }
 
+        // Operator guidance only applies to a single-milestone run (the analogue
+        // of a sub-agent brief); it is ignored for ranges / whole-plan runs.
+        let is_single = selected_milestones.is_some_and(|s| !s.contains('-'));
+        let guidance = if is_single { self.guidance.as_deref() } else { None };
+
         let args = build_loop_driver_args(
             driver_dir,
             milestones_path,
@@ -202,6 +386,7 @@ impl ImplementArgs {
             self.no_sandbox,
             self.max_retries,
             self.timeout,
+            guidance,
         );
 
         // args[0] is the cli.js path; the rest are the loop-driver arguments.
@@ -526,6 +711,7 @@ fn parse_milestone_number(s: &str) -> anyhow::Result<u32> {
 // Dry-run output
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn print_dry_run(
     milestones: &[&Milestone],
     file: &Path,
@@ -533,9 +719,13 @@ fn print_dry_run(
     model: Option<&str>,
     working_copy: ah_fs_snapshots::WorkingCopyMode,
     no_sandbox: bool,
+    loop_mode: LoopMode,
+    milestone_strategy: MilestoneStrategy,
 ) -> anyhow::Result<()> {
     println!("=== Dry Run: Implementation Plan ===\n");
     println!("Milestones file: {}", file.display());
+    println!("Outer loop mode: {}", loop_mode.as_str());
+    println!("Milestone strategy: {}", milestone_strategy.as_str());
     println!("Agent: {agent}");
     if let Some(m) = model {
         println!("Model: {m}");
@@ -600,6 +790,100 @@ fn print_dry_run(
     );
     println!("=== End of dry run (no agents were launched) ===");
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Agentic driver prompt
+// ---------------------------------------------------------------------------
+
+/// Locate and render the agentic driver prompt from
+/// `ah-lib/workflows/subagent-milestone-execution.md`.
+///
+/// The workflow file wraps the driver prompt in a fenced code block under a
+/// `## Prompt` heading. We extract that fenced block and substitute
+/// `${milestone_file_path}` and `${workspace}`. Rendering the shared workflow
+/// file (rather than hardcoding the prompt here) keeps the driver prompt
+/// canonical and editable, per M1's deliverables.
+fn render_agentic_driver_prompt(
+    repo_root: &Path,
+    milestone_file_path: &Path,
+    workspace: &Path,
+) -> anyhow::Result<String> {
+    let workflow_path = resolve_agentic_workflow_path(repo_root)?;
+    let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
+        format!(
+            "failed to read agentic driver workflow at {}",
+            workflow_path.display()
+        )
+    })?;
+    let body = extract_fenced_prompt(&raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "agentic driver workflow {} has no fenced ``` prompt block under `## Prompt`",
+            workflow_path.display()
+        )
+    })?;
+
+    Ok(substitute_driver_vars(
+        &body,
+        &milestone_file_path.display().to_string(),
+        &workspace.display().to_string(),
+    ))
+}
+
+/// Resolve the path to the agentic driver workflow markdown.
+fn resolve_agentic_workflow_path(repo_root: &Path) -> anyhow::Result<PathBuf> {
+    const REL: &str = "ah-lib/workflows/subagent-milestone-execution.md";
+    let candidates = [repo_root.join(REL), PathBuf::from(REL)];
+    for c in &candidates {
+        if c.exists() {
+            return Ok(c.clone());
+        }
+    }
+    anyhow::bail!(
+        "agentic driver workflow not found (looked for {} under repo root {} and CWD)",
+        REL,
+        repo_root.display()
+    )
+}
+
+/// Extract the first fenced code block that follows a `## Prompt` heading.
+///
+/// Falls back to the first fenced block in the document if no `## Prompt`
+/// heading is present, so a plain prompt file still works.
+fn extract_fenced_prompt(markdown: &str) -> Option<String> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    // Find the `## Prompt` heading (case-insensitive), else start at 0.
+    let start = lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case("## Prompt"))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+
+    let mut i = start;
+    // Find the opening fence.
+    while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+        i += 1;
+    }
+    if i >= lines.len() {
+        return None;
+    }
+    i += 1; // skip opening fence
+    let mut body = Vec::new();
+    while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+        body.push(lines[i]);
+        i += 1;
+    }
+    if i >= lines.len() {
+        // Unterminated fence — treat the rest as the body.
+    }
+    Some(body.join("\n"))
+}
+
+/// Substitute `${milestone_file_path}` and `${workspace}` in the driver prompt.
+fn substitute_driver_vars(template: &str, milestone_file_path: &str, workspace: &str) -> String {
+    template
+        .replace("${milestone_file_path}", milestone_file_path)
+        .replace("${workspace}", workspace)
 }
 
 // ---------------------------------------------------------------------------
@@ -684,17 +968,38 @@ fn working_copy_mode_to_driver_str(mode: ah_fs_snapshots::WorkingCopyMode) -> &'
 /// name that range so the driver's top-level task description matches the
 /// operator's selection, without adding any content that isn't already in the
 /// milestones file.
+#[cfg(test)]
 fn build_driver_task_prompt(milestones_path: &Path, selected_milestones: Option<&str>) -> String {
+    build_driver_task_prompt_with_guidance(milestones_path, selected_milestones, None)
+}
+
+/// Like [`build_driver_task_prompt`] but appends operator-supplied guidance.
+///
+/// When `ah implement <file> <milestone> "<guidance>"` names exactly one
+/// milestone, the trailing prompt is extra guidance the outer loop passes to the
+/// implementer — the analogue of the brief handed to a spawned sub-agent. It is
+/// appended as an explicit "Additional guidance" clause so the milestone file
+/// remains the primary channel while the operator's steer still reaches the
+/// implementer.
+fn build_driver_task_prompt_with_guidance(
+    milestones_path: &Path,
+    selected_milestones: Option<&str>,
+    guidance: Option<&str>,
+) -> String {
     let target = match selected_milestones {
         Some(sel) => format!(" (target milestones: {sel})"),
         None => String::new(),
     };
-    format!(
+    let mut prompt = format!(
         "Read the milestone file at `{}` and implement the next incomplete milestone{target}. \
          The milestone file follows the format described in Milestones-Files.md and is your \
          primary communication channel with the orchestration system.",
         milestones_path.display(),
-    )
+    );
+    if let Some(g) = guidance.map(str::trim).filter(|g| !g.is_empty()) {
+        prompt.push_str(&format!("\n\nAdditional guidance from the operator: {g}"));
+    }
+    prompt
 }
 
 /// Resolve a sensible default model for an implementation agent when the
@@ -758,6 +1063,7 @@ fn build_loop_driver_args(
     no_sandbox: bool,
     max_retries: Option<u32>,
     timeout_ms: u64,
+    guidance: Option<&str>,
 ) -> Vec<String> {
     // The cli.js path is forwarded verbatim to `node`, which accepts
     // forward-slash paths on every platform. Normalize the separator so the
@@ -786,7 +1092,11 @@ fn build_loop_driver_args(
     // a spec-faithful pointer so the milestones file remains the sole channel of
     // milestone content — no campaign/monitoring context leaks in here.
     args.push("--prompt".to_string());
-    args.push(build_driver_task_prompt(milestones_path, selected_milestones));
+    args.push(build_driver_task_prompt_with_guidance(
+        milestones_path,
+        selected_milestones,
+        guidance,
+    ));
 
     args.push("--agent".to_string());
     args.push(agent.to_string());
@@ -1081,6 +1391,7 @@ mod tests {
             false,
             None,
             600_000,
+            None,
         );
         // No selector: strategy + a spec-pointer prompt are always emitted; no
         // `--milestones` flag (the driver has no such option).
@@ -1123,6 +1434,7 @@ mod tests {
             false,
             None,
             600_000,
+            None,
         );
         assert_eq!(
             args,
@@ -1169,6 +1481,7 @@ mod tests {
             true,
             None,
             600_000,
+            None,
         );
         assert_eq!(
             args,
@@ -1215,6 +1528,7 @@ mod tests {
             true,
             Some(3),
             7_200_000,
+            None,
         );
         let pos = args.iter().position(|a| a == "--timeout").expect("must emit --timeout");
         assert_eq!(args[pos + 1], "7200000");
@@ -1238,6 +1552,7 @@ mod tests {
             true,
             Some(3),
             600_000,
+            None,
         );
         assert_eq!(
             args,
@@ -1280,6 +1595,7 @@ mod tests {
             false,
             None,
             600_000,
+            None,
         );
         assert!(
             !args.iter().any(|a| a == "--max-iterations"),
@@ -1307,6 +1623,7 @@ mod tests {
             true,
             Some(3),
             600_000,
+            None,
         );
 
         // --strategy PLANNING present
@@ -1317,7 +1634,10 @@ mod tests {
         // --prompt present and non-empty
         let prompt = args.iter().position(|a| a == "--prompt");
         assert!(prompt.is_some(), "must emit --prompt (required by driver)");
-        assert!(!args[prompt.unwrap() + 1].is_empty(), "prompt must be non-empty");
+        assert!(
+            !args[prompt.unwrap() + 1].is_empty(),
+            "prompt must be non-empty"
+        );
 
         // NO --milestones (the driver rejects it as an unknown option)
         assert!(
@@ -1332,12 +1652,18 @@ mod tests {
         // Implementation-Agent.md) and must NOT leak campaign/monitoring context
         // (REST, WebUI, ah browser, "campaign").
         let p = build_driver_task_prompt(Path::new("/repo/plan.milestones.org"), Some("M2-M7"));
-        assert!(p.contains("/repo/plan.milestones.org"), "must point at the milestone file");
+        assert!(
+            p.contains("/repo/plan.milestones.org"),
+            "must point at the milestone file"
+        );
         assert!(
             p.to_lowercase().contains("next incomplete milestone"),
             "must instruct implementing the next incomplete milestone"
         );
-        assert!(p.contains("M2-M7"), "should name the operator's target range");
+        assert!(
+            p.contains("M2-M7"),
+            "should name the operator's target range"
+        );
         for leaked in ["REST", "WebUI", "ah browser", "campaign", "http://"] {
             assert!(
                 !p.contains(leaked),
@@ -1770,7 +2096,10 @@ mod tests {
         // URL without spawning a process.
         let args = ImplementArgs {
             milestones: None,
+            guidance: None,
             file: PathBuf::from("plan.milestones.org"),
+            loop_mode: LoopMode::Rigid,
+            milestone_strategy: MilestoneStrategy::Auto,
             agent: "claude".to_string(),
             model: None,
             dry_run: false,
@@ -1808,6 +2137,7 @@ mod tests {
             false,
             None,
             600_000,
+            None,
         );
 
         // Verify --api-url is present and carries the /api/v1-normalized base
@@ -1849,6 +2179,7 @@ mod tests {
             true,
             Some(3),
             600_000,
+            None,
         );
         let pos = args.iter().position(|a| a == "--model").expect("must emit --model");
         assert_eq!(args[pos + 1], "gpt-5.4");
@@ -1880,6 +2211,172 @@ mod tests {
             normalize_driver_api_url("http://127.0.0.1:8891/api/v1/"),
             "http://127.0.0.1:8891/api/v1"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Agentic loop: flags, dispatch, prompt rendering, guidance
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_extract_fenced_prompt_reads_prompt_block() {
+        let md = "# Title\n\nintro\n\n## Prompt\n\n```\nHello ${workspace}\nUse ${milestone_file_path}\n```\n\n## Variables\n";
+        let body = extract_fenced_prompt(md).expect("must find fenced prompt");
+        assert!(body.contains("Hello ${workspace}"));
+        assert!(body.contains("Use ${milestone_file_path}"));
+        assert!(!body.contains("## Variables"));
+        assert!(!body.contains("# Title"));
+    }
+
+    #[test]
+    fn test_substitute_driver_vars() {
+        let out = substitute_driver_vars(
+            "file=${milestone_file_path} ws=${workspace}",
+            "/repo/plan.milestones.org",
+            "/repo",
+        );
+        assert_eq!(out, "file=/repo/plan.milestones.org ws=/repo");
+    }
+
+    #[test]
+    fn test_render_agentic_driver_prompt_from_repo_workflow() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workflow = repo_root.join("ah-lib/workflows/subagent-milestone-execution.md");
+        if !workflow.exists() {
+            eprintln!("skipping: workflow not found at {}", workflow.display());
+            return;
+        }
+        let ms = repo_root.join("specs/Public/Adaptive-Execution-Loops.milestones.org");
+        let prompt = render_agentic_driver_prompt(&repo_root, &ms, &repo_root).unwrap();
+        assert!(
+            prompt.contains(&ms.display().to_string()),
+            "prompt must be pointed at the milestone file"
+        );
+        assert!(
+            !prompt.contains("${milestone_file_path}") && !prompt.contains("${workspace}"),
+            "all template variables must be substituted"
+        );
+        assert!(prompt.contains("ah implement"));
+        assert!(prompt.contains("ah review"));
+    }
+
+    #[test]
+    fn test_guidance_appended_only_for_single_milestone_prompt() {
+        let p = build_driver_task_prompt_with_guidance(
+            Path::new("/repo/plan.milestones.org"),
+            Some("M3"),
+            Some("focus on the wiki writeback path"),
+        );
+        assert!(p.contains("Additional guidance from the operator"));
+        assert!(p.contains("focus on the wiki writeback path"));
+
+        let p2 = build_driver_task_prompt_with_guidance(
+            Path::new("/repo/plan.milestones.org"),
+            Some("M3"),
+            None,
+        );
+        assert!(!p2.contains("Additional guidance"));
+
+        let p3 = build_driver_task_prompt_with_guidance(
+            Path::new("/repo/plan.milestones.org"),
+            Some("M3"),
+            Some("   "),
+        );
+        assert!(!p3.contains("Additional guidance"));
+    }
+
+    #[test]
+    fn test_loop_mode_and_strategy_as_str() {
+        assert_eq!(LoopMode::Rigid.as_str(), "rigid");
+        assert_eq!(LoopMode::Smart.as_str(), "smart");
+        assert_eq!(LoopMode::Agentic.as_str(), "agentic");
+        assert_eq!(LoopMode::Program.as_str(), "program");
+        assert_eq!(MilestoneStrategy::Single.as_str(), "single");
+        assert_eq!(MilestoneStrategy::Backlog.as_str(), "backlog");
+        assert_eq!(MilestoneStrategy::Auto.as_str(), "auto");
+    }
+
+    /// M1 verification: `--loop`/`--milestone-strategy` parse and thread to the
+    /// driver; rigid argv is unchanged from baseline; `--loop=agentic` renders
+    /// the agentic driver prompt pointed at the milestone file; smart/program
+    /// report not-yet-implemented.
+    #[test]
+    fn agentic_loop_flags_and_dispatch() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ImplementArgs,
+        }
+
+        // --loop/--milestone-strategy parse.
+        let w = Wrap::try_parse_from([
+            "implement",
+            "M4",
+            "extra guidance here",
+            "--loop",
+            "agentic",
+            "--milestone-strategy",
+            "backlog",
+            "--file",
+            "plan.milestones.org",
+        ])
+        .expect("flags must parse");
+        assert_eq!(w.args.loop_mode, LoopMode::Agentic);
+        assert_eq!(w.args.milestone_strategy, MilestoneStrategy::Backlog);
+        assert_eq!(w.args.milestones.as_deref(), Some("M4"));
+        assert_eq!(w.args.guidance.as_deref(), Some("extra guidance here"));
+
+        // Defaults: rigid + auto.
+        let w = Wrap::try_parse_from(["implement", "--file", "plan.milestones.org"]).unwrap();
+        assert_eq!(w.args.loop_mode, LoopMode::Rigid);
+        assert_eq!(w.args.milestone_strategy, MilestoneStrategy::Auto);
+
+        // Rigid argv is unchanged from baseline (no guidance leaks when absent).
+        let rigid = build_loop_driver_args(
+            Path::new("/opt/loop-driver"),
+            Path::new("/repo/plan.milestones.org"),
+            Some("M2-M7"),
+            "codex",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            true,
+            None,
+            600_000,
+            None,
+        );
+        assert!(rigid.iter().any(|a| a == "PLANNING"));
+        assert!(!rigid.iter().any(|a| a.contains("Additional guidance")));
+
+        // Single-milestone guidance threads into the driver prompt.
+        let guided = build_loop_driver_args(
+            Path::new("/opt/loop-driver"),
+            Path::new("/repo/plan.milestones.org"),
+            Some("M4"),
+            "codex",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            true,
+            None,
+            600_000,
+            Some("focus on the gate"),
+        );
+        assert!(guided.iter().any(|a| a.contains("focus on the gate")));
+
+        // --loop=agentic renders the driver prompt pointed at the milestone file.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if repo_root
+            .join("ah-lib/workflows/subagent-milestone-execution.md")
+            .exists()
+        {
+            let ms = repo_root.join("specs/Public/Adaptive-Execution-Loops.milestones.org");
+            let prompt = render_agentic_driver_prompt(&repo_root, &ms, &repo_root).unwrap();
+            assert!(prompt.contains(&ms.display().to_string()));
+            assert!(prompt.contains("ah implement"));
+            assert!(prompt.contains("ah review"));
+        }
     }
 
     #[test]

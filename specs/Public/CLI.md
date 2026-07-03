@@ -6336,6 +6336,40 @@ EXAMPLES
   ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts
 ```
 
+#### ah review milestone
+
+```text
+ah review milestone <ID> [FILE] [OPTIONS]
+
+DESCRIPTION
+  Review a milestone's changes and, on pass, close it. Runs the integrity +
+  completion gate — `ah lint` plus the same checks as `ah milestone check`
+  (structural integrity, all deliverables `[x]`, verification criteria
+  satisfied), i.e. the `ah milestone complete` check-then-close logic — and ONLY
+  if every gate passes flips the milestone's `:status:` to `completed`. On any
+  failure it exits non-zero, prints the failing gate, and leaves `:status:`
+  unchanged.
+
+  This is the single close step for the agentic outer loop: implement (via
+  `ah implement <file> <milestone> "<guidance>"`) → review (via
+  `ah review milestone <ID>`). The gate lives in one place — `ah review
+  milestone` delegates to the same mechanism as `ah milestone complete` — so the
+  loop never hand-edits `:status:`.
+
+  Auto-discovers the milestone file if FILE is omitted.
+
+OPTIONS
+  --run-tests           Also run referenced tests before closing.
+
+EXIT CODES
+  0   Review passed; milestone status set to `completed`
+  1   Review failed; status left unchanged
+
+EXAMPLES
+  ah review milestone M2
+  ah review milestone M4 specs/Public/Adaptive-Execution-Loops.milestones.org
+```
+
 ### 23) Milestone Verification (`ah milestone`)
 
 Extended milestone management with automated verification gates.

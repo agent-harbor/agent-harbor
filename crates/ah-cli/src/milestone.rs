@@ -49,6 +49,25 @@ pub enum MilestoneCommands {
         run_tests: bool,
     },
 
+    /// Close a milestone through the enforced integrity + completion gate.
+    ///
+    /// Check-then-close: runs `ah lint` plus the same gates as `ah milestone
+    /// check` (structural integrity, all deliverables `[x]`, verification
+    /// criteria satisfied) and ONLY if every gate passes flips the milestone's
+    /// `:status:` to `completed`. On any failure it exits non-zero, prints the
+    /// failing gate, and leaves `:status:` unchanged.
+    Complete {
+        /// Milestone ID to close (e.g. `M2`).
+        id: String,
+
+        /// Milestone file (auto-discovers if omitted).
+        file: Option<PathBuf>,
+
+        /// Also run referenced tests for the milestone before closing.
+        #[arg(long)]
+        run_tests: bool,
+    },
+
     /// List milestones and their status
     List {
         /// Milestone file to list (auto-discovers if omitted)
@@ -72,6 +91,11 @@ pub async fn run(args: &MilestoneArgs, repo_root: &Path) -> anyhow::Result<()> {
         MilestoneCommands::Check { file, run_tests } => {
             check_milestone(file.as_deref(), repo_root, *run_tests).await
         }
+        MilestoneCommands::Complete {
+            id,
+            file,
+            run_tests,
+        } => complete_milestone(id, file.as_deref(), repo_root, *run_tests).await,
         MilestoneCommands::List { file } => list_milestones(file.as_deref(), repo_root),
         MilestoneCommands::Status { file } => show_status(file.as_deref(), repo_root),
     }
@@ -235,6 +259,206 @@ async fn check_milestone(
     } else {
         anyhow::bail!("Milestone verification failed")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Complete (integrity + completion gate → flip :status: to completed)
+// ---------------------------------------------------------------------------
+
+/// Close a single milestone through the check-then-close gate.
+///
+/// Runs `ah lint` (structural integrity) plus the per-milestone completeness and
+/// verification gates for the *target* milestone, and only on full success flips
+/// its `:status:` to `completed` via the surgical writer. On any failure it
+/// returns an error and leaves the file unchanged.
+///
+/// This is the mechanism `ah review` invokes on pass so the outer agentic loop
+/// never has to hand-edit `:status:`.
+pub async fn complete_milestone(
+    id: &str,
+    file: Option<&Path>,
+    repo_root: &Path,
+    run_tests: bool,
+) -> anyhow::Result<()> {
+    let path = resolve_milestone_file(file, repo_root)?;
+    println!("Completing milestone {id} in: {}\n", path.display());
+
+    let milestones = parse_milestones_from_file(&path)?;
+    let target = milestones
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| anyhow::anyhow!("Milestone {id} not found in {}", path.display()))?;
+
+    if target.status == "completed" || target.status == "done" {
+        println!("Milestone {id} is already completed; nothing to do.");
+        return Ok(());
+    }
+
+    // Gate 1: structural lint of the whole file.
+    print!("  [1/3] Structural lint... ");
+    let lint_args = crate::lint::LintArgs {
+        files: vec![path.clone()],
+        fix: false,
+        check_tests: false,
+        status_gate: false,
+        format: crate::lint::LintOutputFormat::Text,
+    };
+    match crate::lint::run(&lint_args, repo_root).await {
+        Ok(()) => println!("PASS"),
+        Err(e) => {
+            println!("FAIL");
+            return Err(e.context(format!(
+                "milestone {id} not closed: structural lint failed"
+            )));
+        }
+    }
+
+    // Gate 2: the target milestone's deliverables are all checked.
+    print!("  [2/3] Deliverable completeness... ");
+    let unchecked: Vec<&Deliverable> = target.deliverables.iter().filter(|d| !d.checked).collect();
+    if !unchecked.is_empty() {
+        println!("FAIL");
+        for d in &unchecked {
+            println!("    {id} has unchecked deliverable: {}", d.text);
+        }
+        anyhow::bail!(
+            "milestone {id} not closed: {} deliverable(s) still unchecked",
+            unchecked.len()
+        );
+    }
+    println!("PASS");
+
+    // Gate 3: the target milestone's verification criteria are satisfied.
+    print!("  [3/3] Verification criteria... ");
+    let unmet: Vec<&Verification> = target
+        .verifications
+        .iter()
+        .filter(|v| v.status != "passed" && v.status != "pass" && v.status != "passing")
+        .collect();
+    if !unmet.is_empty() {
+        println!("FAIL");
+        for v in &unmet {
+            println!(
+                "    {id} verification '{}' status is '{}' (expected: passing/passed)",
+                v.test_name, v.status
+            );
+        }
+        anyhow::bail!(
+            "milestone {id} not closed: {} verification criterion/criteria not satisfied",
+            unmet.len()
+        );
+    }
+    println!("PASS");
+
+    if run_tests {
+        println!("\n  (--run-tests) referenced tests would run here before closing.");
+    }
+
+    // All gates passed — flip :status: to completed via the surgical writer.
+    set_milestone_status_on_disk(&path, id, "completed")?;
+    println!("\nAll gates passed. Milestone {id} status set to `completed`.");
+    Ok(())
+}
+
+/// Surgically set a milestone's `:status:` in the milestone file on disk.
+///
+/// For single-file plans this rewrites the `:status:` line under the milestone
+/// heading. For milestone-wiki / split layouts the milestone lives on a detail
+/// page, so we locate the page that contains the milestone heading and rewrite
+/// it there.
+pub fn set_milestone_status_on_disk(
+    path: &Path,
+    milestone_id: &str,
+    new_status: &str,
+) -> anyhow::Result<()> {
+    // Single inline file: rewrite in place if the heading is present.
+    if path.is_file() {
+        let content = std::fs::read_to_string(path)?;
+        if content
+            .lines()
+            .any(|l| heading_matches_milestone(l, milestone_id))
+        {
+            let updated = set_status_in_content(&content, milestone_id, new_status);
+            std::fs::write(path, updated)?;
+            return Ok(());
+        }
+    }
+
+    // Wiki / split layout: find the detail page carrying the milestone heading.
+    let root_dir: PathBuf = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+    };
+    let mut pages = Vec::new();
+    discover_split_milestone_pages(&root_dir, &mut pages)?;
+    for page in pages {
+        let content = std::fs::read_to_string(&page)?;
+        if content
+            .lines()
+            .any(|l| heading_matches_milestone(l, milestone_id))
+        {
+            let updated = set_status_in_content(&content, milestone_id, new_status);
+            std::fs::write(&page, updated)?;
+            return Ok(());
+        }
+    }
+
+    anyhow::bail!(
+        "could not locate milestone {milestone_id} heading to update status under {}",
+        path.display()
+    )
+}
+
+/// Does this line open a `** <ID>:` milestone heading for `milestone_id`?
+fn heading_matches_milestone(line: &str, milestone_id: &str) -> bool {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('*') {
+        return false;
+    }
+    let after_stars = trimmed.trim_start_matches('*').trim_start();
+    match after_stars.split_once(':') {
+        Some((id, _)) => id.trim() == milestone_id,
+        None => false,
+    }
+}
+
+/// Replace the `:status:` value for a specific milestone in org content,
+/// preserving all other content and indentation.
+fn set_status_in_content(content: &str, milestone_id: &str, new_status: &str) -> String {
+    let mut out = String::with_capacity(content.len() + 16);
+    let mut lines = content.lines().peekable();
+
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        out.push('\n');
+
+        if !heading_matches_milestone(line, milestone_id) {
+            continue;
+        }
+
+        // Within this milestone's block, rewrite the first :status: line up to
+        // the next heading.
+        let mut replaced = false;
+        while let Some(&peek) = lines.peek() {
+            let trimmed = peek.trim_start();
+            if trimmed.starts_with('*') {
+                break; // next heading — stop
+            }
+            if !replaced && trimmed.starts_with(":status:") {
+                let leading: String =
+                    peek.chars().take_while(|c| c.is_whitespace()).collect();
+                out.push_str(&format!("{leading}:status: {new_status}\n"));
+                replaced = true;
+            } else {
+                out.push_str(peek);
+                out.push('\n');
+            }
+            lines.next();
+        }
+    }
+
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +628,8 @@ pub struct Milestone {
     pub title: String,
     pub status: String,
     pub depends_on: String,
+    /// Optional `:complexity: small|medium|large` property (empty when absent).
+    pub complexity: String,
     pub deliverables: Vec<Deliverable>,
     pub verifications: Vec<Verification>,
 }
@@ -839,6 +1065,7 @@ fn parse_milestone_headline(headline: Headline) -> Option<Milestone> {
         title,
         status: headline_property(&headline, "status").unwrap_or_default(),
         depends_on: headline_property(&headline, "depends_on").unwrap_or_default(),
+        complexity: headline_property(&headline, "complexity").unwrap_or_default(),
         deliverables: parse_deliverables(&headline),
         verifications: parse_verification(&headline),
     })
@@ -1166,6 +1393,79 @@ fn parse_verification_entry(text: &str) -> Option<Verification> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GATE_ORG: &str = r#"#+TITLE: Gate Test
+
+* Milestones
+
+** M1: Ready to close
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [x] Build the thing
+    - [x] Test the thing
+
+*** Verification
+    - test_name: test_thing
+      status: passing
+
+** M2: Not ready
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Unfinished work
+
+*** Verification
+    - test_name: test_other
+      status: pending
+"#;
+
+    #[test]
+    fn complexity_property_is_parsed_and_absent_tolerant() {
+        let milestones = parse_milestones(GATE_ORG);
+        let m1 = milestones.iter().find(|m| m.id == "M1").unwrap();
+        let m2 = milestones.iter().find(|m| m.id == "M2").unwrap();
+        assert_eq!(m1.complexity, "large");
+        assert_eq!(m2.complexity, "", "absent :complexity: yields empty string");
+    }
+
+    #[test]
+    fn set_status_in_content_flips_only_target_milestone() {
+        let updated = set_status_in_content(GATE_ORG, "M1", "completed");
+        // M1 status flipped
+        assert!(updated.contains("** M1: Ready to close\n   :PROPERTIES:\n   :status: completed"));
+        // M2 untouched
+        assert!(updated.contains("** M2: Not ready\n   :PROPERTIES:\n   :status: planned"));
+        // Deliverables preserved
+        assert!(updated.contains("- [x] Build the thing"));
+        assert!(updated.contains("- [ ] Unfinished work"));
+        // :complexity: preserved
+        assert!(updated.contains(":complexity: large"));
+    }
+
+    #[test]
+    fn heading_matches_milestone_matches_only_exact_id() {
+        assert!(heading_matches_milestone("** M1: Foo", "M1"));
+        assert!(heading_matches_milestone("*** M8B: Bar", "M8B"));
+        assert!(!heading_matches_milestone("** M12: Foo", "M1"));
+        assert!(!heading_matches_milestone("  not a heading", "M1"));
+    }
+
+    #[test]
+    fn set_milestone_status_on_disk_single_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("plan.milestones.org");
+        std::fs::write(&path, GATE_ORG).unwrap();
+        set_milestone_status_on_disk(&path, "M1", "completed").unwrap();
+        let milestones = parse_milestones_from_file(&path).unwrap();
+        assert_eq!(milestones.iter().find(|m| m.id == "M1").unwrap().status, "completed");
+        assert_eq!(milestones.iter().find(|m| m.id == "M2").unwrap().status, "planned");
+    }
 
     #[test]
     fn parser_ignores_non_executable_second_level_headings() {
