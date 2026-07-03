@@ -607,6 +607,8 @@ export class LoopDriver {
     const startupDecision = resolveStartupDecision(this.config);
     const { strategy } = startupDecision;
 
+    await this.recorder?.recordStartupDecision(startupDecision);
+
     this.state.strategy = strategy;
 
     this.emit({

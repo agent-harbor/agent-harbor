@@ -43,8 +43,12 @@ describe('LoopDriver dump persistence', () => {
 
     const statePath = path.join(dumpRoot, dumpDirName!, 'loop-state.json');
     const state = JSON.parse(await readFile(statePath, 'utf8'));
+    const startupDecisionPath = path.join(dumpRoot, dumpDirName!, 'startup-decision.json');
+    const startupDecision = JSON.parse(await readFile(startupDecisionPath, 'utf8'));
 
     expect(state.phase).toBe('completed');
     expect(state.strategy).toBe('SPEC_WRITING');
+    expect(startupDecision.strategy).toBe('SPEC_WRITING');
+    expect(startupDecision.reasoning).toContain('Strategy forced by caller');
   });
 });

@@ -38,10 +38,11 @@ use ah_rest_api_contract::{
     AgentChoice, CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, FilterQuery, FleetAssignment, ListAgentFsBranchesQuery, LlmApiStyle,
     LlmProviderConfig, LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest,
-    ResumeTaskRequest, Session, SessionEvent, SessionLinks, SessionStatus, SnapshotDiffFileStat,
-    TaskControlAffectedSession, TaskControlFailedSession, TaskControlResponse,
-    TaskControlSkippedSession, TaskControlStatus, TaskDiffResponse, TaskExecutorEngineConfig,
-    TaskFilterQuery, TaskInfo, TaskLinks, TaskSessionsResponse, VcsInfo, WorkspaceInfo,
+    ResumeTaskRequest, Session, SessionEvent, SessionLinks, SessionLogLevel, SessionStatus,
+    SnapshotDiffFileStat, TaskControlAffectedSession, TaskControlFailedSession,
+    TaskControlResponse, TaskControlSkippedSession, TaskControlStatus, TaskDiffResponse,
+    TaskExecutorEngineConfig, TaskFilterQuery, TaskInfo, TaskLinks, TaskSessionsResponse, VcsInfo,
+    WorkspaceInfo,
 };
 use axum::{
     Extension, Json,
@@ -790,6 +791,7 @@ pub async fn create_task(
             let state_for_bg = state.clone();
             let tenant_ctx_for_bg = tenant_ctx.clone();
             let startup_session_ids_for_bg = startup_session_ids.clone();
+            let workspace_path_for_bg = workspace_path.clone();
             tokio::spawn(async move {
                 let (final_task_status, final_session_status) =
                     match executor.execute(executor_config).await {
@@ -814,6 +816,15 @@ pub async fn create_task(
                             ("failed", SessionStatus::Failed)
                         }
                     };
+
+                append_startup_decision_to_sessions(
+                    &state_for_bg,
+                    &task_id_for_bg,
+                    &workspace_path_for_bg,
+                    &startup_session_ids_for_bg,
+                    "AgentHarbor",
+                )
+                .await;
 
                 let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
                 if let Err(err) = task_store
@@ -973,6 +984,7 @@ pub async fn create_task(
             let state_for_bg = state.clone();
             let tenant_ctx_for_bg = tenant_ctx.clone();
             let startup_session_ids_for_bg = startup_session_ids.clone();
+            let workspace_path_for_bg = workspace_path.clone();
             tokio::spawn(async move {
                 let (final_task_status, final_session_status) =
                     match executor.execute(executor_config).await {
@@ -997,6 +1009,15 @@ pub async fn create_task(
                             ("failed", SessionStatus::Failed)
                         }
                     };
+
+                append_startup_decision_to_sessions(
+                    &state_for_bg,
+                    &task_id_for_bg,
+                    &workspace_path_for_bg,
+                    &startup_session_ids_for_bg,
+                    "ManagerHarness",
+                )
+                .await;
 
                 let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
                 if let Err(err) = task_store
@@ -1743,6 +1764,83 @@ async fn mark_startup_sessions_terminal(
                 );
             }
         }
+    }
+}
+
+async fn append_startup_decision_to_sessions(
+    state: &AppState,
+    task_id: &str,
+    workspace_path: &str,
+    session_ids: &[String],
+    executor_label: &str,
+) {
+    let Some(message) = read_startup_decision_log_message(workspace_path) else {
+        tracing::debug!(
+            task_id = %task_id,
+            executor = executor_label,
+            workspace_path = %workspace_path,
+            "No loop-driver startup decision found for startup session history projection"
+        );
+        return;
+    };
+
+    for session_id in session_ids {
+        let timestamp_ms = chrono::Utc::now().timestamp_millis() as u64;
+        let event = SessionEvent::log(SessionLogLevel::Info, message.clone(), None, timestamp_ms);
+        if let Err(err) = state.session_store.add_session_event(session_id, event).await {
+            tracing::error!(
+                task_id = %task_id,
+                session_id = %session_id,
+                executor = executor_label,
+                error = %err,
+                "Failed to append startup decision to startup session history"
+            );
+        }
+    }
+}
+
+fn read_startup_decision_log_message(workspace_path: &str) -> Option<String> {
+    let standard_path = FilePath::new(workspace_path)
+        .join(".ah")
+        .join("loop-state")
+        .join("startup-decision.json");
+    let content = std::fs::read_to_string(standard_path)
+        .ok()
+        .or_else(|| read_newest_dump_file(workspace_path, "startup-decision.json"))?;
+    startup_decision_log_message(&content)
+}
+
+fn startup_decision_log_message(content: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(content).ok()?;
+    let strategy = parsed
+        .get("strategy")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown");
+    let pipeline = startup_decision_pipeline_label(strategy);
+    let reasoning = parsed
+        .get("reasoning")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    Some(match reasoning {
+        Some(reasoning) => {
+            format!("Manager selected the {pipeline} ({strategy}). {reasoning}")
+        }
+        None => format!("Manager selected the {pipeline} ({strategy})."),
+    })
+}
+
+fn startup_decision_pipeline_label(strategy: &str) -> &'static str {
+    match strategy.trim().replace(['-', ' '], "_").to_ascii_uppercase().as_str() {
+        "PLANNING" => "implementation-review pipeline",
+        "CUSTOM" => "curated-backlog loop",
+        "ONE_OFF" | "ONEOFF" => "one-off execution path",
+        "RESEARCH" => "research pipeline",
+        "SPEC_WRITING" | "SPECWRITING" => "spec-writing pipeline",
+        _ => "startup execution path",
     }
 }
 
@@ -2872,6 +2970,56 @@ mod tests {
             ],
             "/tasks/:id/sessions must share the same loop-state session source as task rows"
         );
+    }
+
+    #[test]
+    fn startup_decision_log_message_projects_planning_manager_history() {
+        let message = startup_decision_log_message(
+            &serde_json::json!({
+                "strategy": "PLANNING",
+                "reasoning": "Auto-selected PLANNING for a multi-agent task"
+            })
+            .to_string(),
+        )
+        .expect("startup decision message");
+
+        assert!(
+            message.contains("implementation-review pipeline"),
+            "PLANNING startup decisions should project the manager pipeline text: {message}"
+        );
+        assert!(
+            message.contains("Auto-selected PLANNING"),
+            "startup decision projection should preserve reasoning: {message}"
+        );
+    }
+
+    #[test]
+    fn startup_decision_log_message_reads_dump_directory() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-03T20-05-22Z_editor-m2-manager-kickoff");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        std::fs::write(
+            run_dir.join("startup-decision.json"),
+            serde_json::json!({
+                "strategy": "PLANNING",
+                "reasoning": "deterministic startup decision"
+            })
+            .to_string(),
+        )
+        .expect("startup decision file");
+
+        let message = read_startup_decision_log_message(&temp.path().to_string_lossy())
+            .expect("startup decision message from dump");
+
+        assert!(
+            message.contains("implementation-review pipeline"),
+            "startup decision dumps should feed startup session history projection: {message}"
+        );
+        assert!(message.contains("deterministic startup decision"));
     }
 
     #[test]
