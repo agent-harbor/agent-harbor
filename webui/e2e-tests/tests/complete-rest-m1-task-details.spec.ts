@@ -20,10 +20,15 @@ test.describe('Complete REST M1 Task Details', () => {
   test('e2e_complete_rest_m1_task_details_direct_task_url_hydrates_client_resources', async ({
     page,
   }, testInfo) => {
+    testInfo.setTimeout(90_000);
     const taskId = 'task-direct-hydration';
     const leafSessionId = 'task-direct-hydration-leaf';
     const prompt = 'Fix task details hydration';
     const observedRequests: string[] = [];
+    let releaseSessionResponse: (() => void) | undefined;
+    const sessionResponseReady = new Promise<void>(resolve => {
+      releaseSessionResponse = resolve;
+    });
 
     await page.route(`**/api/v1/tasks/${taskId}/sessions`, async route => {
       observedRequests.push(route.request().url());
@@ -46,6 +51,7 @@ test.describe('Complete REST M1 Task Details', () => {
     });
     await page.route(`**/api/v1/sessions/${leafSessionId}`, async route => {
       observedRequests.push(route.request().url());
+      await sessionResponseReady;
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -74,22 +80,113 @@ test.describe('Complete REST M1 Task Details', () => {
         body: '',
       });
     });
+    await page.route(`**/api/v1/branches?sessionId=${leafSessionId}`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ branches: [] }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}/timeline`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessionId: leafSessionId,
+          moments: [],
+          durationSec: 0,
+        }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}/fs-snapshots`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessionId: leafSessionId,
+          snapshots: [],
+          footprint: null,
+        }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}/diff`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          diff: '',
+          stat: '',
+          files: [],
+        }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}/files**`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          items: [],
+          page: 1,
+          perPage: 100,
+          total: 0,
+        }),
+      });
+    });
+    await page.route(`**/api/v1/tasks/${taskId}/milestones`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ files: [] }),
+      });
+    });
+    await page.route(`**/api/v1/tasks/${taskId}/feedback?status=pending`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items: [], total: 0 }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}/sudo-approvals`, async route => {
+      observedRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items: [], total: 0 }),
+      });
+    });
 
     try {
       const taskSessionsRequest = page.waitForRequest(
         request => request.url().includes(`/api/v1/tasks/${taskId}/sessions`),
         { timeout: 45_000 },
       );
+      const sessionDetailsRequest = page.waitForRequest(
+        request => new URL(request.url()).pathname === `/api/v1/sessions/${leafSessionId}`,
+        { timeout: 45_000 },
+      );
       await page.goto(`/tasks/${taskId}`, { waitUntil: 'domcontentloaded' });
+      await taskSessionsRequest;
+      await sessionDetailsRequest;
       await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
         timeout: 45_000,
       });
-      await taskSessionsRequest;
+      await expect(page.getByTestId('task-details-loading')).toBeVisible();
+
+      releaseSessionResponse?.();
+      releaseSessionResponse = undefined;
 
       await expect(page.getByTestId('task-details-loading')).toBeHidden({ timeout: 10_000 });
       await expect(page.getByTestId('task-details')).toBeVisible();
       await expect(page.getByTestId(`breadcrumb-dropdown-${leafSessionId}`)).toHaveText(prompt);
     } finally {
+      releaseSessionResponse?.();
       const logPath = writeE2eLog(testInfo, 'direct-task-url-hydrates-client-resources', [
         `taskId=${taskId}`,
         `leafSessionId=${leafSessionId}`,

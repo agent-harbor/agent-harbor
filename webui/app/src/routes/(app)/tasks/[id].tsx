@@ -47,6 +47,7 @@ import {
   type JSX,
 } from 'solid-js';
 import { useNavigate, useParams } from '@solidjs/router';
+import { isServer } from 'solid-js/web';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../../contexts/PlatformContext';
@@ -242,7 +243,7 @@ function describeApiError(error: unknown, fallback: string): string {
 }
 
 const clientOnlyResourceOptions = {
-  initialValue: null,
+  initialValue: undefined,
   ssrLoadFrom: 'initial' as const,
 };
 
@@ -253,7 +254,7 @@ export default function TaskDetailsPage() {
   const { capabilities } = usePlatform();
 
   const taskId = createMemo(() => params['id']);
-  const [clientMounted, setClientMounted] = createSignal(false);
+  const [clientMounted, setClientMounted] = createSignal(!isServer);
   const browserTaskId = createMemo(() => (clientMounted() ? taskId() : undefined));
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
@@ -301,23 +302,33 @@ export default function TaskDetailsPage() {
 
   // Fetch the task's session DAG so session-scoped actions can target the
   // focused leaf session rather than the logical task id from the route.
+  const [taskSessionsSettled, setTaskSessionsSettled] = createSignal(false);
   const [taskSessionsData, { refetch: refetchTaskSessions }] = createResource(
     browserTaskId,
     async id => {
-      if (!id) return null;
+      setTaskSessionsSettled(false);
+      if (!id) {
+        setTaskSessionsSettled(true);
+        return null;
+      }
       try {
         return await apiClient.getTaskSessions(id);
       } catch {
         return null;
+      } finally {
+        setTaskSessionsSettled(true);
       }
     },
     clientOnlyResourceOptions,
   );
+  const taskSessionsResolving = createMemo(
+    () => !taskSessionsSettled() || taskSessionsData.loading,
+  );
 
   const standaloneSessionGraphSource = createMemo(() => {
     const id = browserTaskId();
-    if (!id || taskSessionsData.loading) return undefined;
-    const taskSessions = taskSessionsData();
+    if (!id || taskSessionsResolving()) return undefined;
+    const taskSessions = taskSessionsData.latest;
     if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
     return id;
   });
@@ -345,18 +356,18 @@ export default function TaskDetailsPage() {
   );
 
   const taskSessionGraph = createMemo(() => {
-    const taskSessions = taskSessionsData();
+    const taskSessions = taskSessionsData.latest;
     if (taskSessions != null && taskSessions.sessions.length > 0) return taskSessions;
-    return standaloneSessionGraphData();
+    return standaloneSessionGraphData.latest;
   });
 
   const standaloneSessionId = createMemo(() => {
     const id = browserTaskId();
     if (!id) return undefined;
-    if (taskSessionsData.loading) return undefined;
-    const taskSessions = taskSessionsData();
+    if (taskSessionsResolving()) return undefined;
+    const taskSessions = taskSessionsData.latest;
     if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
-    const fallbackSessions = standaloneSessionGraphData();
+    const fallbackSessions = standaloneSessionGraphData.latest;
     if (fallbackSessions != null && fallbackSessions.sessions.length > 0) return undefined;
     return id;
   });
@@ -364,8 +375,8 @@ export default function TaskDetailsPage() {
   const taskScopedId = createMemo(() =>
     resolveTaskScopedRouteId({
       routeId: taskId(),
-      taskSessions: taskSessionsData(),
-      taskSessionsLoading: taskSessionsData.loading,
+      taskSessions: taskSessionsData.latest,
+      taskSessionsLoading: taskSessionsResolving(),
     }),
   );
 
@@ -384,7 +395,7 @@ export default function TaskDetailsPage() {
 
   const focusedSessionId = createMemo(() => {
     const taskSessions = taskSessionGraph();
-    if (taskSessionsData.loading) {
+    if (taskSessionsResolving()) {
       return undefined;
     }
 
@@ -403,7 +414,7 @@ export default function TaskDetailsPage() {
       return undefined;
     }
 
-    return standaloneSessionData()?.id;
+    return standaloneSessionData.latest?.id;
   });
 
   // Fetch metadata for the resolved leaf session. A standalone session route is
@@ -412,7 +423,7 @@ export default function TaskDetailsPage() {
     focusedSessionId,
     async id => {
       if (!id) return null;
-      const standaloneSession = standaloneSessionData();
+      const standaloneSession = standaloneSessionData.latest;
       if (standaloneSession?.id === id) return standaloneSession;
 
       try {
@@ -424,18 +435,18 @@ export default function TaskDetailsPage() {
     },
     clientOnlyResourceOptions,
   );
-  const task = () => taskData() ?? standaloneSessionData();
+  const task = () => taskData.latest ?? standaloneSessionData.latest;
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
       hasResolvedTask: task() != null,
       clientMounted: clientMounted(),
-      taskSessionsLoading: taskSessionsData.loading,
+      taskSessionsLoading: taskSessionsResolving(),
       standaloneSessionId: standaloneSessionId(),
       standaloneSessionLoading: standaloneSessionData.loading,
-      standaloneSessionSettled: standaloneSessionData() !== undefined,
+      standaloneSessionSettled: standaloneSessionData.latest !== undefined,
       focusedSessionId: focusedSessionId(),
       focusedSessionLoading: taskData.loading,
-      focusedSessionSettled: taskData() !== undefined,
+      focusedSessionSettled: taskData.latest !== undefined,
     }),
   );
 
@@ -455,6 +466,7 @@ export default function TaskDetailsPage() {
 
   onMount(() => {
     setClientMounted(true);
+    void refetchTaskSessions();
   });
 
   const [branchData] = createResource(
@@ -470,7 +482,7 @@ export default function TaskDetailsPage() {
     clientOnlyResourceOptions,
   );
 
-  const branchOptions = createMemo<AgentFsBranchInfo[]>(() => branchData()?.branches ?? []);
+  const branchOptions = createMemo<AgentFsBranchInfo[]>(() => branchData.latest?.branches ?? []);
 
   const [sessionTimelineData, { refetch: refetchSessionTimeline }] = createResource(
     focusedSessionId,
@@ -502,7 +514,7 @@ export default function TaskDetailsPage() {
   );
 
   const scrubberTimeline = createMemo<ScrubberTimeline | null>(() => {
-    const timeline: SessionTimelineResponse | null | undefined = sessionTimelineData();
+    const timeline: SessionTimelineResponse | null | undefined = sessionTimelineData.latest;
     if (!timeline || timeline.moments.length === 0) return null;
     const currentMomentId =
       timelineSeek()?.momentId ?? timeline.moments[timeline.moments.length - 1]?.id ?? '';
@@ -555,7 +567,7 @@ export default function TaskDetailsPage() {
   });
 
   const taskListProgress = createMemo(() => {
-    const files = milestoneData()?.files ?? [];
+    const files = milestoneData.latest?.files ?? [];
     const summaries = files
       .map(file => file.summary)
       .filter(summary => summary.totalMilestones > 0);
@@ -672,7 +684,10 @@ export default function TaskDetailsPage() {
   );
 
   const sessionFileBrowsingAvailable = createMemo(
-    () => !selectedBranchId() && sessionFilesData() !== null && sessionFilesData() !== undefined,
+    () =>
+      !selectedBranchId() &&
+      sessionFilesData.latest !== null &&
+      sessionFilesData.latest !== undefined,
   );
 
   // Derive workspace path from selected session metadata.
@@ -698,7 +713,7 @@ export default function TaskDetailsPage() {
    */
   const parsedDiffs = createMemo((): Map<string, string> => {
     if (sessionFileBrowsingAvailable()) return new Map();
-    const data = diffData();
+    const data = diffData.latest;
     if (!data?.diff) return new Map();
 
     const chunks = data.diff.split(/^diff --git a\//m).filter(Boolean);
@@ -735,7 +750,7 @@ export default function TaskDetailsPage() {
    */
   const diffModifiedFiles = createMemo((): ModifiedFile[] | null => {
     if (sessionFileBrowsingAvailable()) {
-      return (sessionFilesData()?.items ?? []).map((file: SessionFileMetadata) => {
+      return (sessionFilesData.latest?.items ?? []).map((file: SessionFileMetadata) => {
         const modifiedFile: ModifiedFile = {
           path: file.path,
           status: file.status,
@@ -750,7 +765,7 @@ export default function TaskDetailsPage() {
       });
     }
 
-    const data = diffData();
+    const data = diffData.latest;
     if (!data) return null;
 
     if (data.files?.length) {
@@ -851,7 +866,7 @@ export default function TaskDetailsPage() {
   };
 
   const pendingFeedbackItems = createMemo((): FeedbackResponseItem[] => {
-    const data = feedbackData();
+    const data = feedbackData.latest;
     if (!data) return [];
     return data.items.filter(item => item.status === 'pending');
   });
@@ -873,7 +888,7 @@ export default function TaskDetailsPage() {
     const events: SessionEvent[] = [];
     const seen = new Set<string>();
     for (const event of [
-      ...timelineMomentsToSessionEvents(sessionTimelineData()),
+      ...timelineMomentsToSessionEvents(sessionTimelineData.latest),
       ...recentSessionEvents(),
     ]) {
       const key = JSON.stringify(event);
@@ -891,11 +906,11 @@ export default function TaskDetailsPage() {
   // - halts-prevented is derived from the session event stream, mirroring the
   //   analytics metric (`crates/ah-analytics/src/prevented_halts.rs`).
   const recordedChanges = createMemo<SessionFsSnapshot[]>(
-    () => sessionFsSnapshotsData()?.snapshots ?? [],
+    () => sessionFsSnapshotsData.latest?.snapshots ?? [],
   );
 
   const sessionFootprint = createMemo<SessionSnapshotFootprint | null>(
-    () => footprintOverride() ?? sessionFsSnapshotsData()?.footprint ?? null,
+    () => footprintOverride() ?? sessionFsSnapshotsData.latest?.footprint ?? null,
   );
 
   const preventedHaltsCount = createMemo(() =>
@@ -1602,12 +1617,12 @@ export default function TaskDetailsPage() {
                   <div class="px-3 py-4 text-center text-xs text-muted">No sessions loaded</div>
                 </Show>
               </div>
-              <Show when={milestoneData()}>
+              <Show when={milestoneData.latest}>
                 <div class="max-h-72 overflow-y-auto border-t border-bdr-subtle px-3 py-3">
                   <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-secondary">
                     Milestone Progress
                   </h3>
-                  <MilestoneDetailView data={milestoneData() ?? null} />
+                  <MilestoneDetailView data={milestoneData.latest ?? null} />
                 </div>
               </Show>
             </>
@@ -1711,8 +1726,8 @@ export default function TaskDetailsPage() {
                 grouped={contextFilesGrouped()}
                 totalCount={contextFilesTotalCount()}
               />
-              <Show when={diffData()}>
-                <TaskDiffSummary data={diffData()!} />
+              <Show when={diffData.latest}>
+                <TaskDiffSummary data={diffData.latest!} />
               </Show>
               <div class="min-h-0 flex-1 overflow-y-auto">
                 <For each={filteredModifiedFiles()}>
