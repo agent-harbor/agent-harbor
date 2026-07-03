@@ -320,16 +320,31 @@ impl ImplementArgs {
         std::fs::write(&prompt_path, &prompt)
             .with_context(|| format!("failed to write driver prompt to {}", prompt_path.display()))?;
 
+        let launch_args = build_agentic_launch_args(
+            &self.agent,
+            self.model.as_deref(),
+            self.working_copy,
+            &prompt_path.display().to_string(),
+        );
         let mut cmd = std::process::Command::new(&ah_bin);
-        cmd.arg(&self.agent);
-        cmd.arg("--no-sandbox");
-        cmd.arg("--non-interactive");
-        cmd.arg("--working-copy").arg(self.working_copy.as_str());
-        if let Some(m) = self.model.as_deref() {
-            cmd.arg("--model").arg(m);
-        }
-        cmd.arg("--prompt-file").arg(&prompt_path);
+        cmd.args(&launch_args);
         cmd.current_dir(&workspace);
+
+        // The supervising agent drives the campaign by invoking bare `ah …`
+        // subcommands (implement, review, milestone, session). Those must
+        // resolve to THIS binary — the one running the agentic loop — not a
+        // stale system-installed `ah` on PATH that predates `--loop`,
+        // `ah review milestone`, or `ah milestone complete`. Prepend the
+        // directory of the current executable to PATH for the spawned agent so
+        // its `ah` subcommands match the driver.
+        if let Some(bin_dir) = ah_bin.parent() {
+            let prev = std::env::var_os("PATH").unwrap_or_default();
+            let mut entries = vec![bin_dir.to_path_buf()];
+            entries.extend(std::env::split_paths(&prev));
+            if let Ok(joined) = std::env::join_paths(entries) {
+                cmd.env("PATH", joined);
+            }
+        }
 
         let status = cmd
             .status()
@@ -1040,6 +1055,39 @@ fn normalize_driver_api_url(api_url: &str) -> String {
         return trimmed.to_string();
     }
     format!("{trimmed}/api/v1")
+}
+
+/// Build the argv for the agentic supervisor launch (`ah <agent> …`).
+///
+/// The supervisor runs non-interactive, no-sandbox, in the requested working
+/// copy, fed the rendered driver prompt via `--prompt-file`. When the operator
+/// did not pass `--model`, resolve an agent-appropriate default — without this,
+/// `ah codex` uses codex's own default (`gpt-5.3-codex`), which a ChatGPT
+/// account rejects with a 400 and the supervisor never starts. Mirrors the
+/// mapping the rigid loop-driver path uses (`default_model_for_agent`).
+fn build_agentic_launch_args(
+    agent: &str,
+    model: Option<&str>,
+    working_copy: ah_fs_snapshots::WorkingCopyMode,
+    prompt_file: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        agent.to_string(),
+        "--no-sandbox".to_string(),
+        "--non-interactive".to_string(),
+        "--working-copy".to_string(),
+        working_copy.as_str().to_string(),
+    ];
+    let effective_model = model
+        .map(str::to_string)
+        .or_else(|| default_model_for_agent(agent).map(str::to_string));
+    if let Some(m) = effective_model {
+        args.push("--model".to_string());
+        args.push(m);
+    }
+    args.push("--prompt-file".to_string());
+    args.push(prompt_file.to_string());
+    args
 }
 
 /// Build the argument list that `invoke_loop_driver_from` passes to `node`.
@@ -2282,6 +2330,40 @@ mod tests {
             Some("   "),
         );
         assert!(!p3.contains("Additional guidance"));
+    }
+
+    #[test]
+    fn test_agentic_launch_supplies_codex_default_model() {
+        // Regression: the agentic supervisor launch must not let codex's own
+        // default (gpt-5.3-codex) reach a ChatGPT account (400 error). Without
+        // --model, codex gets gpt-5.4; the prompt is passed via --prompt-file
+        // with --no-sandbox --non-interactive.
+        let args = build_agentic_launch_args(
+            "codex",
+            None,
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            "/repo/.ah/agentic-driver.prompt.md",
+        );
+        assert_eq!(args[0], "codex");
+        assert!(args.iter().any(|a| a == "--no-sandbox"));
+        assert!(args.iter().any(|a| a == "--non-interactive"));
+        let mpos = args.iter().position(|a| a == "--model").expect("must emit --model");
+        assert_eq!(args[mpos + 1], "gpt-5.4");
+        assert!(!args.iter().any(|a| a == "gpt-5.3-codex"));
+        let wpos = args.iter().position(|a| a == "--working-copy").unwrap();
+        assert_eq!(args[wpos + 1], "in-place");
+        let ppos = args.iter().position(|a| a == "--prompt-file").unwrap();
+        assert_eq!(args[ppos + 1], "/repo/.ah/agentic-driver.prompt.md");
+
+        // An explicit --model overrides the default.
+        let args = build_agentic_launch_args(
+            "codex",
+            Some("gpt-5.4-codex"),
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            "/p",
+        );
+        let mpos = args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(args[mpos + 1], "gpt-5.4-codex");
     }
 
     #[test]

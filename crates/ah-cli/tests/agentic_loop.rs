@@ -112,6 +112,11 @@ fn agentic_dry_run_renders_driver_prompt_pointed_at_file() {
     let tmp = tempfile::tempdir().unwrap();
     let file = write_fixture(tmp.path());
 
+    // The agentic driver prompt is rendered from the canonical workflow under
+    // the repo root, so run from there (as a user would) while pointing --file
+    // at the temp fixture.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
     let out = Command::new(ah_bin())
         .args([
             "implement",
@@ -125,7 +130,7 @@ fn agentic_dry_run_renders_driver_prompt_pointed_at_file() {
             "--working-copy",
             "in-place",
         ])
-        .current_dir(tmp.path())
+        .current_dir(&repo_root)
         .output()
         .expect("run ah implement");
 
