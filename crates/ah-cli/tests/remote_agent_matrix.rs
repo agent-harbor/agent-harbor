@@ -1308,6 +1308,28 @@ fn claude_version_at_least(path: &Path, min: (u32, u32, u32)) -> bool {
         .is_some_and(|v| v >= min)
 }
 
+/// True when the resolved `claude-agent-acp` is at least `(major, minor)`,
+/// parsed from `detect_agent_version` (the `v<ver>-acp` form derived from the
+/// binary's nix-store path). Returns false when the agent is absent or the
+/// version can't be established — a conservative skip.
+///
+/// The per-command allowlist path this cell exercises is verified only against
+/// claude-agent-acp 0.52+. The 0.32 on the base nixpkgs PATH hangs during ACP
+/// init (see the ClaudeCode arm of `configure_agent_env`), so running the cell
+/// there is a genuine environment skip, not a failure. The cell is green in the
+/// bumped devshell where 0.52 is on PATH.
+fn claude_acp_version_at_least(agent: AgentType, min: (u32, u32)) -> bool {
+    let Some(ver) = agent.detect_agent_version() else {
+        return false;
+    };
+    // `ver` looks like "v0.52.0-acp".
+    let trimmed = ver.trim_start_matches('v').trim_end_matches("-acp");
+    let mut parts = trimmed.split('.').map(|p| p.parse::<u32>().ok());
+    let major = parts.next().flatten().unwrap_or(0);
+    let minor = parts.next().flatten().unwrap_or(0);
+    (major, minor) >= min
+}
+
 /// Resolve a `claude` binary new enough to drive claude-agent-acp without the
 /// prompt RPC hanging. Mirrors `acp-client-runs-scenario`'s resolver: prefer
 /// `which claude` when recent enough, else scan the Nix store for the newest
@@ -1916,6 +1938,14 @@ async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_claude_real_agent_over_ssh() {
+    // The allowlist path is verified only against claude-agent-acp 0.52+; older
+    // builds (e.g. the 0.32 on the base nixpkgs PATH) hang during ACP init and
+    // are a genuine environment skip. Gate on the version parsed from the
+    // resolved binary's store path so the cell is green in the bumped devshell
+    // and cleanly skipped elsewhere.
+    if !claude_acp_version_at_least(AgentType::ClaudeCode, (0, 52)) {
+        return;
+    }
     assert_real_agent_lands_marker_on_remote(AgentType::ClaudeCode).await;
 }
 
