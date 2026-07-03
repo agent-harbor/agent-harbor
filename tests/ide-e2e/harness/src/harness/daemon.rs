@@ -3,12 +3,13 @@
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -39,6 +40,7 @@ pub(crate) struct AhWebuiDaemon {
     pid: u32,
     pid_file: PathBuf,
     webui_pid_file: PathBuf,
+    child: Mutex<Child>,
 }
 
 impl AhWebuiDaemon {
@@ -168,8 +170,9 @@ impl AhWebuiDaemon {
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
 
-        let child = command.spawn().context("spawning `ah daemon serve`")?;
-        wait_for_pid_file(&pid_file, child.id(), WEBUI_COMMAND_TIMEOUT).await?;
+        let mut child = command.spawn().context("spawning `ah daemon serve`")?;
+        let spawned_pid = child.id();
+        wait_for_pid_file(&pid_file, &mut child, WEBUI_COMMAND_TIMEOUT).await?;
         let pid_file_contents = read_pid_file(&pid_file)?;
         let rest = pid_file_contents
             .rest
@@ -185,8 +188,9 @@ impl AhWebuiDaemon {
             pid: pid_file_contents.pid,
             pid_file,
             webui_pid_file,
+            child: Mutex::new(child),
         };
-        if let Some(child_pid) = child.id() {
+        if let Some(child_pid) = spawned_pid {
             if child_pid != daemon.pid {
                 warn!(
                     child_pid,
@@ -215,6 +219,20 @@ impl AhWebuiDaemon {
         &self.webui_pid_file
     }
 
+    pub(crate) fn liveness_summary(&self) -> String {
+        match self.process_exit_status() {
+            Ok(Some(status)) => format!("daemon pid {} exited with {status}", self.pid),
+            Ok(None) if process_is_alive(self.pid) => {
+                format!("daemon pid {} is still running", self.pid)
+            }
+            Ok(None) => format!(
+                "daemon pid {} is no longer alive but no exit status was reaped",
+                self.pid
+            ),
+            Err(err) => format!("daemon pid {} liveness check failed: {err:#}", self.pid),
+        }
+    }
+
     pub(crate) async fn wait_ready(&self) -> Result<()> {
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -227,8 +245,9 @@ impl AhWebuiDaemon {
         loop {
             if !process_is_alive(self.pid) {
                 bail!(
-                    "daemon pid {} exited before health check succeeded",
-                    self.pid
+                    "daemon pid {} exited before health check succeeded ({})",
+                    self.pid,
+                    self.liveness_summary()
                 );
             }
 
@@ -249,21 +268,41 @@ impl AhWebuiDaemon {
     }
 
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
+        if self.process_exit_status()?.is_some() {
+            return Ok(());
+        }
+
         terminate_process(self.pid);
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
         while process_is_alive(self.pid) && tokio::time::Instant::now() < deadline {
+            if self.process_exit_status()?.is_some() {
+                return Ok(());
+            }
             sleep(Duration::from_millis(100)).await;
         }
-        if process_is_alive(self.pid) {
+        if process_is_alive(self.pid) && self.process_exit_status()?.is_none() {
             kill_process(self.pid);
             sleep(Duration::from_millis(100)).await;
+            let _ = self.process_exit_status();
         }
         Ok(())
+    }
+
+    fn process_exit_status(&self) -> Result<Option<ExitStatus>> {
+        let mut child = self
+            .child
+            .lock()
+            .map_err(|_| anyhow::anyhow!("daemon child handle lock poisoned"))?;
+        child.try_wait().context("checking daemon child exit status")
     }
 }
 
 impl Drop for AhWebuiDaemon {
     fn drop(&mut self) {
+        if self.process_exit_status().ok().flatten().is_some() {
+            return;
+        }
+
         if process_is_alive(self.pid) {
             warn!(
                 pid = self.pid,
@@ -295,23 +334,21 @@ fn normalize_base_url(raw: &str) -> Result<String> {
     Ok(format!("{}://{}:{}", url.scheme(), host, port))
 }
 
-async fn wait_for_pid_file(
-    pid_file: &Path,
-    child_pid: Option<u32>,
-    timeout: Duration,
-) -> Result<()> {
+async fn wait_for_pid_file(pid_file: &Path, child: &mut Child, timeout: Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if pid_file.exists() {
             return Ok(());
         }
-        if let Some(pid) = child_pid {
-            if !process_is_alive(pid) {
-                bail!(
-                    "daemon process {pid} exited before PID file appeared at {}",
-                    pid_file.display()
-                );
-            }
+        if let Some(status) =
+            child.try_wait().context("checking daemon process while waiting for PID file")?
+        {
+            let pid =
+                child.id().map(|pid| pid.to_string()).unwrap_or_else(|| "<unknown>".to_string());
+            bail!(
+                "daemon process {pid} exited with {status} before PID file appeared at {}",
+                pid_file.display()
+            );
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(

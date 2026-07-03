@@ -537,10 +537,18 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                 harness.daemon_base_url()
             ))
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .with_context(|| {
+                format!(
+                    "requesting task sessions ({})",
+                    harness.daemon_liveness_summary()
+                )
+            })?
+            .error_for_status()
+            .context("task sessions status")?
             .json()
-            .await?;
+            .await
+            .context("parsing task sessions")?;
         let session_ids = sessions["sessions"]
             .as_array()
             .context("task sessions did not contain sessions[]")?

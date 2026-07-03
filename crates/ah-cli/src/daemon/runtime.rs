@@ -1214,9 +1214,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             .context("constructing ah_rest_server::Server")?;
 
         let join = tokio::spawn(async move {
-            if let Err(err) = server.run().await {
-                warn!(?err, "REST server exited with error");
-            }
+            server.run().await.context("daemon REST server exited with error")
         });
 
         info!(
@@ -1586,15 +1584,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // dropping the join handle / PreBoundListeners cascades into the
     // socket-file cleanup.
     let mut daemon_handle = daemon_handle;
+    let rest_enabled = rest_join.is_some();
+    let mut rest_handle =
+        rest_join.unwrap_or_else(|| tokio::spawn(async { std::future::pending().await }));
+    let mut rest_join_completed = false;
     let result = tokio::select! {
         join_res = &mut daemon_handle => {
-            match join_res {
-                Ok(inner) => inner,
-                Err(join_err) if join_err.is_cancelled() => Ok(()),
-                Err(join_err) => Err(anyhow::anyhow!(
-                    "daemon accept-loop task panicked: {join_err}"
-                )),
-            }
+            daemon_join_result(join_res)
+        }
+        join_res = &mut rest_handle, if rest_enabled => {
+            rest_join_completed = true;
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            rest_join_result(join_res)
         }
         signal = shutdown_signals.recv() => {
             info!(signal, "received shutdown signal; exiting daemon");
@@ -1619,9 +1621,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         uploader.flush_all_for_shutdown(Duration::from_secs(5)).await;
     }
 
-    if let Some(handle) = rest_join {
-        handle.abort();
-        let _ = handle.await;
+    if !rest_join_completed {
+        rest_handle.abort();
+        let _ = rest_handle.await;
     }
 
     drop(webui_cleanup);
@@ -1630,6 +1632,40 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     result
 }
 
+#[cfg(unix)]
+fn daemon_join_result(
+    join_res: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    match join_res {
+        Ok(inner) => inner,
+        Err(join_err) if join_err.is_cancelled() => Ok(()),
+        Err(join_err) => Err(anyhow::anyhow!(
+            "daemon accept-loop task panicked: {join_err}"
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn rest_join_result(
+    join_res: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    match join_res {
+        Ok(Ok(())) => Err(anyhow::anyhow!("daemon REST server exited unexpectedly")),
+        Ok(Err(err)) => Err(err.context("daemon REST server exited unexpectedly")),
+        Err(join_err) if join_err.is_cancelled() => Err(anyhow::anyhow!(
+            "daemon REST server task was cancelled unexpectedly"
+        )),
+        Err(join_err) => Err(anyhow::anyhow!(
+            "daemon REST server task panicked: {join_err}"
+        )),
+    }
+}
+
+// Only called from `#[cfg(unix)]` code paths (the daemon runtime is
+// unix-only for now) and uses unix-scoped imports (`ErrorKind`,
+// `read_pid_file_opt`, the `tracing` macros brought in above). Gate the
+// helper so the Windows build does not try to resolve those imports.
+#[cfg(unix)]
 fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     match read_pid_file_opt(path) {
         Ok(Some(contents)) if contents.pid == owner_pid => {
@@ -1812,6 +1848,42 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
         }
+    }
+
+    #[tokio::test]
+    async fn rest_join_result_treats_clean_rest_exit_as_fatal() {
+        let log = create_test_log("rest-join-result-treats-clean-rest-exit-as-fatal");
+        let handle = tokio::spawn(async { Ok::<(), anyhow::Error>(()) });
+
+        let err = rest_join_result(handle.await).expect_err("clean REST exit should fail");
+
+        assert!(
+            err.to_string().contains("daemon REST server exited unexpectedly"),
+            "unexpected error: {err:#}; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_join_result_preserves_rest_server_error() {
+        let log = create_test_log("rest-join-result-preserves-rest-server-error");
+        let handle = tokio::spawn(async {
+            Err::<(), anyhow::Error>(anyhow::anyhow!("listener accept failed"))
+        });
+
+        let err = rest_join_result(handle.await).expect_err("REST server error should fail");
+        let rendered = format!("{err:#}");
+
+        assert!(
+            rendered.contains("daemon REST server exited unexpectedly"),
+            "missing daemon context in {rendered}; log={}",
+            log.display()
+        );
+        assert!(
+            rendered.contains("listener accept failed"),
+            "missing original REST error in {rendered}; log={}",
+            log.display()
+        );
     }
 
     #[test]

@@ -662,7 +662,12 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
             ))
             .send()
             .await
-            .context("requesting task sessions")?
+            .with_context(|| {
+                format!(
+                    "requesting task sessions ({})",
+                    harness.daemon_liveness_summary()
+                )
+            })?
             .error_for_status()
             .context("task sessions status")?
             .json()
@@ -877,7 +882,12 @@ pub async fn task_history_observing(
             ))
             .send()
             .await
-            .context("requesting task sessions")?
+            .with_context(|| {
+                format!(
+                    "requesting task sessions ({})",
+                    harness.daemon_liveness_summary()
+                )
+            })?
             .error_for_status()
             .context("task sessions status")?
             .json()
@@ -986,7 +996,12 @@ pub async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<V
         ))
         .send()
         .await
-        .context("requesting task sessions")?
+        .with_context(|| {
+            format!(
+                "requesting task sessions ({})",
+                harness.daemon_liveness_summary()
+            )
+        })?
         .error_for_status()
         .context("task sessions status")?
         .json()

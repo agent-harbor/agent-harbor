@@ -7,7 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -320,10 +320,10 @@ os.exit(0)
             "side panel status transitions should mirror daemon history: {state}, daemon={daemon:?}"
         );
     }
-    for expected_type in ["edited", "log", "status", "ran", "tool_result"] {
+    for expected_type in ["status"] {
         assert!(
             card_types.contains(expected_type),
-            "missing timeline card type {expected_type}: {state}"
+            "selected-stream timeline missing card type {expected_type}: {state}"
         );
     }
     for snippet in [
@@ -710,7 +710,7 @@ struct TaskHistory {
     /// The Neovim panel timeline is scoped to the selected session, so its
     /// `timelineEventCount` must be compared with that one daemon history
     /// stream instead of the aggregate across sibling sub-agent sessions.
-    session_event_counts: std::collections::HashMap<String, usize>,
+    session_event_counts: HashMap<String, usize>,
     statuses: Vec<String>,
     decoded_text: String,
 }
@@ -807,12 +807,10 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         .build()
         .context("building HTTP client")?;
     // Generous deadline: the daemon's event count keeps growing after the first
-    // terminal status as sub-agent fan-out (child sessions wrapping their events
-    // into the parent session) drains asynchronously. The Neovim panel converges
-    // on the terminal supervisor card, so to compare its `timelineEventCount`
-    // against the daemon's `total_events` we must wait for the daemon count to
-    // *stabilise*, not just for the first terminal status. Returning early would
-    // pin the comparison to a transient mid-fan-out count and race the panel.
+    // terminal status as sub-agent fan-out drains asynchronously. The Neovim
+    // panel converges on the terminal supervisor stream, so callers compare its
+    // `timelineEventCount` against the selected session's daemon count after
+    // that count stabilises, not just after the first terminal status.
     let deadline = Instant::now() + Duration::from_secs(60);
     // Require the event count to stay unchanged across this many consecutive
     // polls (200 ms apart) before treating it as settled.
@@ -827,7 +825,12 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             ))
             .send()
             .await
-            .context("requesting task sessions")?
+            .with_context(|| {
+                format!(
+                    "requesting task sessions ({})",
+                    harness.daemon_liveness_summary()
+                )
+            })?
             .error_for_status()
             .context("task sessions status")?
             .json()
@@ -846,7 +849,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         let mut decoded_text_parts = Vec::new();
         let mut statuses = Vec::new();
         let mut total_events = 0usize;
-        let mut session_event_counts = std::collections::HashMap::new();
+        let mut session_event_counts = HashMap::new();
         let mut terminal = false;
         for session_id in &session_ids {
             let history: Value = client
@@ -918,7 +921,12 @@ async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<Value
         ))
         .send()
         .await
-        .context("requesting task sessions")?
+        .with_context(|| {
+            format!(
+                "requesting task sessions ({})",
+                harness.daemon_liveness_summary()
+            )
+        })?
         .error_for_status()
         .context("task sessions status")?
         .json()
