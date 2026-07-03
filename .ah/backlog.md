@@ -78,6 +78,17 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - Same command after `22e1c7d2b` passed with the test body finishing in 0.030s: 1 run, 1 passed, 527 skipped.
    - Additional verification: `git commit` pre-commit hooks passed for `22e1c7d2b`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
    - New issues uncovered: none added.
+1.7 completed - Session state visibility and stale daemon restart harness:
+   - Commit SHA(s): `6cf67eda9`.
+   - Closed: open item 1. `6cf67eda9` covers `crates/ah-rest-server/tests/session_liveness_state.rs` and `crates/ah-cli/tests/daemon_rest.rs`.
+   - Before/after counts: expected unresolved dropped from 10 to 8 before a fresh `just test-rust`; Section 5 open items dropped from 5 to 4.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-rest-server test_session_state_persisted_and_exposed` reproduced the stale M0 assertion: 1 run, 0 passed, 1 failed, 1145 skipped.
+     - Same command after `6cf67eda9` passed: 1 run, 1 passed, 1145 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli session_list_restarts_unhealthy_local_daemon_before_listing` first failed before the stale-daemon probe because the fake control socket exceeded Unix `sun_path`; after `6cf67eda9` passed: 1 run, 1 passed, 2203 skipped.
+     - `just fmt-rust-check` passed.
+   - Additional verification: `git commit` pre-commit hooks passed for `6cf67eda9`, including workspace `clippy`, `prettier`, `cargo fmt`, and SPDX checks.
+   - New issues uncovered: none added. The CLI rerun exposed a test-harness path-length layer, fixed in the same commit so the test reaches the stale-daemon restart behavior.
 
 # Active Passes
 
@@ -103,7 +114,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17845 nextest tests run; 17820 passed; 23 failed; 2 timed out; 78 nextest-skipped; 183 total skipped according to `.ci-skipped-tests/report.txt`.
 - Parsed JUnit summary: 17847 total; 17822 passed; 25 failed; 0 errors; 0 skipped; 13709.12s.
 - Current failed tests: 25 as of 2026-07-02T16:40:48+03:00.
-- Expected unresolved tests after completed passes: 10, before a fresh baseline rerun.
+- Expected unresolved tests after completed passes: 8, before a fresh baseline rerun.
 - Failure summary: `.ah/failed-tests-2026-07-02.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-02.txt`.
 - Rerun filter: `.ah/rerun-filter-2026-07-02.txt`.
@@ -124,11 +135,10 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Fix task/session state visibility and daemon restart failures in `ah-rest-server` and `ah-cli`: `session_list_restarts_unhealthy_local_daemon_before_listing` (`no such table: sessions` after stale daemon restart) and `test_session_state_persisted_and_exposed` (`running` vs `resuming`).
-2. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
-3. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
-4. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
-5. medium - Fix IDE saturation matrix selected-stream failure.
+1. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
+2. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
+3. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
+4. medium - Fix IDE saturation matrix selected-stream failure.
 
 # Campaign Conventions
 
