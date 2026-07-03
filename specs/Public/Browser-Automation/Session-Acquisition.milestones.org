@@ -114,7 +114,7 @@
 
 ** M4: Real-browser interactive login (OAuth-gated) — Linux
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :phase: 1 (Linux)
    :depends_on: M2, M3
    :END:
@@ -131,8 +131,8 @@
       status: passing
       file: electron-app/tests/session-crossread-linux.spec.ts
     - test_name: manual_google_oauth_accepted_linux
-      description: Manual/live — Google OAuth completes in the real-browser login window (not rejected as insecure). Still requires a credentialed operator-run session.
-      status: pending
+      description: Manual/live — Google OAuth completes in the real-browser login window (not rejected as insecure). Validated 2026-07-04: an operator completed a live Google login via =ah desktop login-session --service gemini= (real non-Electron Chromium, surfaced through the WebUI remote view); Google accepted the browser and =verifyLogin= reported authenticated.
+      status: passing
       file: (manual — live, credentialed)
 
 ** M5: Local vs remote surfacing — Linux
@@ -207,7 +207,7 @@
 *** Verification
     - test_name: import_macos_chromium_safari_firefox
       description: Import from macOS Chromium (Keychain key) + Firefox fixtures; Safari fail-closed when FDA absent; managed profile verifies authenticated
-      status: in_progress
+      status: pending
       file: crates/ah-cli/tests/session_import_macos.rs
 
 ** M9: Interactive login + local surfacing — macOS
@@ -225,7 +225,7 @@
 *** Verification
     - test_name: real_browser_session_readable_by_electron_macos
       description: Real-browser login → Electron automation verifyLogin passes on macOS (Keychain read-consistency)
-      status: planned
+      status: pending
       file: electron-app/tests/session-crossread-macos.spec.ts
 
 ** M10: Cookie/session layer — Windows (detection + import)
@@ -244,7 +244,7 @@
 *** Verification
     - test_name: import_windows_chromium_firefox_and_abe
       description: Import from Windows DPAPI Chromium + Firefox fixtures; App-Bound-Encrypted store detected and falls back to interactive login
-      status: planned
+      status: pending
       file: crates/ah-cli/tests/session_import_windows.rs
 
 ** M11: Interactive login + local surfacing — Windows
@@ -262,7 +262,7 @@
 *** Verification
     - test_name: real_browser_session_readable_by_electron_windows
       description: Real-browser login → Electron automation verifyLogin passes on Windows (DPAPI read-consistency, same user)
-      status: planned
+      status: pending
       file: electron-app/tests/session-crossread-windows.spec.ts
 
 ** M12: Browser-legitimacy follow-ups (cross-platform)
@@ -279,7 +279,7 @@
 *** Verification
     - test_name: client_hints_match_chrome
       description: navigator.userAgentData brands / high-entropy values present no "Electron" and match the presented Chrome UA
-      status: planned
+      status: pending
       file: electron-app/src/main/__tests__/automation-rpc.test.ts
 
 * Open decisions (to resolve as each phase starts)
