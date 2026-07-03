@@ -952,46 +952,49 @@ Keeping these levels distinct is the reason the prose prefers "planning
 ### Axis A — The Rigid↔Dynamic Spectrum (the OUTER loop)
 
 At **each** level, the *outer* loop that calls implementer/phase agents can sit at
-one of three selectable points. Making the point selectable lets a task be run at
-two different points and the results A/B compared. `ah implement` exposes this as
-`--orchestrator rigid|manager|agent` (see [CLI.md](CLI.md)); the task-level
-workflow orchestration exposes the same three choices for the phase loop
+one of four selectable points. Making the point selectable lets a task be run at
+different points and the results A/B compared. `ah implement` exposes this as
+`--loop rigid|smart|agentic|program` (see [CLI.md](CLI.md)); the task-level
+workflow orchestration exposes the same choices for the phase loop
 (research → plan → implement → deploy).
 
-1. **Rigid / fixed loop** — a hardcoded phase sequence encoded as deterministic
+1. **`rigid` — fixed loop** — a hardcoded phase sequence encoded as deterministic
    TypeScript control flow in the loop driver. At Level 2 this is the
    per-milestone `implementation → review → supervisor` loop of the
    [Execution Loop](#execution-loop); at Level 1 it is the fixed per-task
    `research → plan → implement → deploy` phase sequence. No agent judgment is
    injected between steps.
 
-2. **Fixed loop + Manager agent** — the same fixed loop, but a mostly-stateless
-   **Manager agent** injects judgment at decision points: continue / steer /
-   continue-while-asking-async / answer-a-blocked-question / make-a-product-
-   decision, governed by an autonomy bias. This corresponds to
+2. **`smart` — fixed loop + Manager agent** — the same fixed loop, but a
+   mostly-stateless **Manager agent** injects *some smarts* at decision points:
+   continue / steer / continue-while-asking-async / answer-a-blocked-question /
+   make-a-product-decision, governed by an autonomy bias. The loop skeleton stays
+   fixed; the Manager adds judgment. This corresponds to
    [**Opaque API Mode**](#opaque-api-mode) — the Manager orchestrates by calling
    `ah` commands as black boxes — plus the Manager decision templates in
    `ah-lib/agents/manager/` (`Heartbeat-Decision.md`,
    `Answer-Implementer-Question.md`).
 
-3. **Full agent-driven** — a capable agent **session drives the whole process
-   with no fixed loop**, using `ah` commands as its tools
-   (`ah implement <milestone>`, `ah review`, `ah milestone complete`,
+3. **`agentic` — live agent-driven** — a capable agent **session drives the whole
+   process with no fixed loop**, deciding each step live and using `ah` commands
+   as its tools (`ah implement <milestone>`, `ah review`, `ah milestone complete`,
    `ah session prompt`, `ah feedback respond`) and spawning sub-agents. This
-   corresponds to [**Transparent Workspace Mode**](#transparent-workspace-mode)
-   and the existing [**Sub-Agent Milestone Execution**](#sub-agent-milestone-execution)
-   pattern (`ah-lib/workflows/subagent-milestone-execution.md`).
+   corresponds to the existing
+   [**Sub-Agent Milestone Execution**](#sub-agent-milestone-execution) pattern
+   (`ah-lib/workflows/subagent-milestone-execution.md`). A human-supervised Claude
+   Code / Codex session handed a campaign prompt is the working example.
 
-**The Transparent-Mode nuance ("the Manager writes the loop").** Point 3 above is
-turn-by-turn agent-driven execution. But [Transparent Workspace
-Mode](#transparent-workspace-mode) also enables a *distinct* capability: because
-the Manager is given the automation SDK, the harness workspace (loop-driver
-code), the workflow examples, and the
-[AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md), it can
-**author or customize the (rigid) loop** for a novel task before running it —
-i.e. "the Manager writes the loop." That is a way of *producing* a point-1 rigid
-loop, and is not the same as point-3 turn-by-turn execution; both are reachable
-from Transparent Mode.
+4. **`program` — the Manager writes the loop** — instead of a dev-hardcoded loop
+   (`rigid`) or deciding each step live (`agentic`), the Manager is given the
+   automation SDK, the harness workspace (loop-driver code), the workflow
+   examples, and the
+   [AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md), and
+   **authors a deterministic loop program** matched to the task, which then runs.
+   This is [Transparent Workspace Mode](#transparent-workspace-mode)'s distinct
+   capability — a *prompt-recognition* step (recognize the task shape, emit a
+   matching loop). It is the closest analogue to an author-then-run orchestration
+   tool: the control flow is produced once, up front, rather than decided live
+   (`agentic`) or written by AH developers ahead of time (`rigid`).
 
 The spectrum applies at **both** levels: to the Level 1 task workflow
 orchestration (how the research/plan/implement/deploy phases are sequenced and

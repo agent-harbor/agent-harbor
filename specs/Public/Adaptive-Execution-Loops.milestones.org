@@ -1,0 +1,171 @@
+#+TITLE: Adaptive Execution Loops Implementation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1 (the ah milestone complete gate) first — every loop mode depends on it — then the Axis A/B scaffolding in M2.
+  :last_updated: 2026-07-03
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make `ah implement` (Level 2, single milestone-campaign execution) support the full rigid↔dynamic outer-loop spectrum (`--loop rigid|smart|agentic|program`) and a per-milestone inner strategy (`--milestone-strategy single|backlog|auto` driven by `:complexity:`), with milestone closure enforced through an integrity gate (`ah milestone complete`). The same spectrum is intended to apply at Level 1 (the task-level planning workflow), but this campaign scopes Level 2 first.
+  :related_specs: [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] (Execution Levels and the Rigid↔Dynamic Spectrum) ; [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] (:complexity:, ah milestone complete, wiki layout) ; [[file:Manager-Agent.md][Manager-Agent.md]] + [[file:Manager-Agent-Invocations.md][Manager-Agent-Invocations.md]] (smart/program loops) ; [[file:CLI.md][CLI.md]] (ah implement flags)
+  :END:
+
+  The design agreed with the user separates two orthogonal axes for `ah implement`:
+
+  - *Axis A — the outer loop* (`--loop`): =rigid= (dev-hardcoded phases), =smart=
+    (fixed loop + a mostly-stateless Manager injecting judgment), =agentic= (a live
+    agent session drives every step via =ah= commands + sub-agents, no fixed loop),
+    and =program= (the Manager, given the SDK + examples, *authors* a deterministic
+    loop program that then runs — the Transparent-Mode / prompt-recognition mode).
+  - *Axis B — the inner per-milestone strategy* (`--milestone-strategy`): =single=
+    (one implementer session), =backlog= (run the curated-backlog ralph-like
+    sub-agent loop on a single milestone, with the milestone file itself as the
+    backlog), and =auto= (pick from the milestone's =:complexity:=).
+
+  Milestone closure never trusts a hand-edited =:status:=; it goes through
+  =ah milestone complete=, which runs =ah lint= + =ah milestone check= and only then
+  flips the status. The milestone-wiki layout is the recommended plan model going
+  forward; both single-file and wiki layouts must be supported by every loop mode.
+
+  *Development policy:* prove each mode by using =ah= as a user (the whole surface
+  must work end to end); no raw process kills or hand-edited milestone files.
+
+* Milestones
+
+** M1: `ah milestone complete` integrity gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Implement =ah milestone complete <id>= as check-then-close: run =ah lint= + the =ah milestone check= gates (structural integrity, all deliverables =[x]=, verification criteria satisfied) and only on success flip that milestone's =:status:= to =completed= via the surgical writer
+    - [ ] Fail loudly with a non-zero exit and an actionable report when any gate fails; make NO status change in that case
+    - [ ] Support both single-file and milestone-wiki layouts (write status back to the correct detail page for wiki plans)
+    - [ ] Parse and expose the optional =:complexity: small|medium|large= milestone property in the milestones-file library
+
+*** Verification
+    - test_name: milestone_complete_gate_blocks_on_failures
+      description: complete refuses (non-zero, no status change) when lint errors, unchecked deliverables, or failing verification are present; succeeds and flips :status: to completed when all gates pass; wiki writeback targets the right detail page
+      status: pending
+      file: crates/ah-cli/tests/milestone_complete.rs
+    - test_name: complexity_property_parsed
+      description: :complexity: small|medium|large round-trips through the milestones-file parser/writer and is absent-tolerant
+      status: pending
+      file: js-libs/milestones-file/src/parser.test.ts
+
+** M2: `--loop` and `--milestone-strategy` scaffolding on `ah implement`
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add =--loop rigid|smart|agentic|program= (default =rigid=) and =--milestone-strategy single|backlog|auto= (default =auto=) to =ImplementArgs=, threaded to the loop driver and honored in config (=[implement] loop=, =milestone-strategy=)
+    - [ ] =rigid= preserves today's behavior exactly; =smart=/=agentic=/=program= dispatch to their implementations (stubbed with a clear "not yet implemented" error until M4–M6 land)
+    - [ ] =auto= resolves the inner strategy from =:complexity:= (large → backlog, small → single, absent → single) at selection time
+    - [ ] =ah implement --dry-run= reports the resolved outer loop mode and, per milestone, the resolved inner strategy
+
+*** Verification
+    - test_name: implement_loop_and_strategy_flags
+      description: flags parse, thread to the driver argv, honor config defaults, and dry-run prints the resolved loop mode + per-milestone inner strategy; rigid argv is unchanged from pre-flag baseline
+      status: pending
+      file: crates/ah-cli/src/implement.rs
+
+** M3: `backlog`/`auto` inner strategy — milestone-file-as-backlog
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Teach the curated-backlog loop INIT to accept the milestone file/ID as its backlog source (inject =milestone <ID> from <file-path>= into the dispatch prompt) instead of requiring a generated =.ah/backlog.md=; the loop body is otherwise unchanged
+    - [ ] Wire =--milestone-strategy backlog= (and =auto= for complex milestones) so a single milestone is driven closer to completion with sub-agents before review
+    - [ ] Support both single-file and wiki layouts as the backlog source
+    - [ ] Roll milestone learnings into =.ah/learned-context.md= exactly as the cross-milestone Synthesizer already does
+
+*** Verification
+    - test_name: backlog_loop_uses_milestone_file
+      description: with --milestone-strategy backlog, the dispatch prompt references the milestone file/ID as backlog and the sub-agent loop iterates on the single milestone; a large-complexity milestone under auto selects backlog, a small one selects single
+      status: pending
+      file: packages/loop-driver/tests/milestone-backlog-strategy.test.ts
+
+** M4: `smart` outer loop — Manager decision-making
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement the Manager heartbeat-decision loop: load =ah-lib/agents/manager/Heartbeat-Decision.md=, inject the implementer's recent messages + autonomy bias + spec root + open-feedback state, run a Manager LLM turn, parse the chosen action, and carry it out via =ah session prompt= / =ah feedback respond= (Session::deliver)
+    - [ ] Implement the Answer-Implementer-Question path: when a session parks (=SessionAwaitingInput=), the Manager decides whether/what to answer within the autonomy boundary and delivers or defers
+    - [ ] Add =--remote-server= to =ah manager heartbeat= (and the Manager) so it can supervise a standalone campaign REST server
+    - [ ] Wire =ah implement --loop smart= to run the fixed loop with Manager heartbeats supervising it
+
+*** Verification
+    - test_name: smart_loop_manager_decisions
+      description: against a running campaign, a heartbeat reviews the implementer and issues a continue/steer; a parked feedback request is answered-or-deferred within the autonomy bias and the session resumes; all delivery goes through ah session prompt / ah feedback respond
+      status: pending
+      file: packages/loop-driver/tests/smart-loop-manager.test.ts
+
+** M5: `agentic` outer loop — live agent-driven via the `ah` CLI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Provide the agentic driver: a prompt/harness that launches a capable supervising agent with the =ah= toolset (=ah implement <milestone>=, =ah review=, =ah milestone complete=, =ah session prompt=, =ah feedback respond=) and sub-agent spawning, driving the milestone file with no fixed loop
+    - [ ] Wire =ah implement --loop agentic=; the supervising agent reads the milestone file, selects the next milestone, drives implementation + review, and closes via =ah milestone complete=
+    - [ ] Formalize the existing Sub-Agent Milestone Execution workflow (=ah-lib/workflows/subagent-milestone-execution.md=) as this mode's canonical prompt
+
+*** Verification
+    - test_name: agentic_loop_completes_campaign
+      description: the agentic driver completes a small multi-milestone fixture end to end using only ah commands, closing each milestone through ah milestone complete, with no hand-edited status
+      status: pending
+      file: packages/loop-driver/tests/agentic-loop.test.ts
+
+** M6: `program` outer loop — the Manager writes the loop
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M5
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement Transparent-Mode loop authoring: give the Manager the automation SDK, the harness workspace (loop-driver code), the workflow examples, and the AI Development Guide, and have it emit a deterministic loop program matched to the task (prompt-recognition)
+    - [ ] Wire =ah implement --loop program=: author the loop, then run it against the milestone file
+    - [ ] Persist the authored loop as an inspectable artifact (under =.ah/=) so a human can review what the Manager wrote before/while it runs
+
+*** Verification
+    - test_name: program_loop_authors_and_runs
+      description: for a sample task the Manager authors a runnable loop program, the artifact is persisted and inspectable, and executing it completes the milestone fixture closing via ah milestone complete
+      status: pending
+      file: packages/loop-driver/tests/program-loop.test.ts
+
+** M7: A/B harness, wiki-recommended defaults, and dogfooding
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4, M5, M6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Make =ah milestone create= default to (and document) the milestone-wiki layout as the recommended model, single-file still supported
+    - [ ] Provide an A/B harness that runs the same milestone file under each =--loop= mode and captures comparable results (completion, review findings, token cost)
+    - [ ] Update the implementation dogfooding guide to use =--loop=/=--milestone-strategy=/=ah milestone complete= and the "use ah as a user" rule
+    - [ ] Ensure the whole surface is exercised as a user (=ah session prompt/stop=, =ah feedback respond=, =ah manager heartbeat --remote-server=) in the harness
+
+*** Verification
+    - test_name: ab_harness_runs_all_loop_modes
+      description: the same fixture runs under rigid/smart/agentic/program and produces a comparable results summary; the harness drives only through ah commands
+      status: pending
+      file: packages/loop-driver/tests/loop-ab-harness.test.ts
