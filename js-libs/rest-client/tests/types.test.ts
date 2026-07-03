@@ -14,6 +14,7 @@
 
 import { describe, it, expect } from 'vitest';
 import type {
+  Session,
   SessionEvent,
   StatusEvent,
   LogEvent,
@@ -34,6 +35,7 @@ import type {
   VoiceTtsBackendsResponse,
   VoiceTtsPreviewRequest,
   VoiceTtsPreviewResponse,
+  TaskSessionInfo,
 } from '../src/types.js';
 import {
   isStatusEvent,
@@ -891,6 +893,36 @@ describe('test_typescript_types_match_rust_contract', () => {
     expect('exit_code' in stage).toBe(true);
     expect('output_bytes' in stage).toBe(true);
     expect('skipped' in stage).toBe(true);
+  });
+
+  it('Session and TaskSessionInfo expose starting-point fallback reasons', () => {
+    const fallbackReason = 'no exact Layer-4 image artifact matched the requested starting point';
+    const session: Session = {
+      id: 'session-123',
+      status: 'running',
+      createdAt: '2026-01-20T12:00:00Z',
+      prompt: 'Run the task',
+      vcs: {},
+      runtime: { type: 'local' },
+      agent: { type: 'codex', version: 'latest' },
+      startingPointFallbackReason: fallbackReason,
+      links: {
+        self: '/api/v1/sessions/session-123',
+        events: '/api/v1/sessions/session-123/events',
+        logs: '/api/v1/sessions/session-123/logs',
+      },
+    };
+    const taskSession: TaskSessionInfo = {
+      id: session.id,
+      status: session.status,
+      started_at: session.createdAt,
+      startingPointFallbackReason: session.startingPointFallbackReason,
+    };
+
+    expect(session.startingPointFallbackReason).toBe(fallbackReason);
+    expect(taskSession.startingPointFallbackReason).toBe(fallbackReason);
+    expect('startingPointFallbackReason' in session).toBe(true);
+    expect('startingPointFallbackReason' in taskSession).toBe(true);
   });
 
   it('SessionUserInputEvent includes all Rust contract fields', () => {

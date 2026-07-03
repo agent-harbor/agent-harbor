@@ -164,6 +164,9 @@ function toTaskSessionInfo(session: Session): TaskSessionInfo {
   if (session.headSnapshot !== undefined) {
     info.headSnapshot = session.headSnapshot;
   }
+  if (session.startingPointFallbackReason !== undefined) {
+    info.startingPointFallbackReason = session.startingPointFallbackReason;
+  }
   return info;
 }
 

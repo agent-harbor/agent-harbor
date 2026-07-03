@@ -4208,8 +4208,9 @@
      - [-] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
        - Partial: REST branch-maintenance status exposes the completed build
          result and artifact; the Task Details ViewModel preserves
-         `starting-point-image` base snapshot metadata. Full live WebUI/TUI and
-         GC-status inspection are still outstanding.
+         `starting-point-image` base snapshot metadata and
+         `startingPointFallbackReason` for standalone parent/child session DAGs.
+         Full live WebUI/TUI and GC-status inspection are still outstanding.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
@@ -4262,10 +4263,17 @@
        status: passed
 
      - test_name: task-details-session-resolution-vm.test.ts
-       description: Task Details ViewModel preserves image-backed starting-point base snapshot metadata
+       description: Task Details ViewModel preserves image-backed starting-point base snapshot metadata and fallback reasons for standalone parent/child session DAGs
        test_type: WebUI unit/ViewModel
        mocks: REST session fixtures
        command: timeout 300s yarn test:run src/viewmodel/__tests__/task-details-session-resolution-vm.test.ts
+       status: passed
+
+     - test_name: rest-client types.test.ts
+       description: TypeScript REST client Session and TaskSessionInfo contract types expose starting-point fallback reasons
+       test_type: REST client unit/type-contract
+       mocks: static contract fixtures
+       command: yarn test:run tests/types.test.ts
        status: passed
 
      - check_name: rustfmt
@@ -4296,8 +4304,10 @@
        `RootFS` fields to defaults, matching real `docker image inspect` output
        where fields such as `Labels` or `Layers` can be `null`.
      - REST and WebUI coverage verifies selected artifact/status metadata
-       surfaces, but not the complete live Task Details/WebUI/TUI inspection
-       flow during a running session.
+       surfaces. Task Details standalone-session DAG conversion now preserves
+       both image-backed snapshot metadata and starting-point fallback reasons
+       for parent and child sessions, but the complete live WebUI/TUI inspection
+       flow during a running session remains outstanding.
 
 *** Outstanding Tasks
      - Add live task-launch validation from image-backed devcontainer and VM

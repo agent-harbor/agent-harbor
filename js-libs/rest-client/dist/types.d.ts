@@ -524,6 +524,8 @@ export interface Session {
     baseSnapshot?: SnapshotReference;
     /** Current head snapshot for the backing AgentFS branch when known. */
     headSnapshot?: SnapshotReference;
+    /** Reason the starting-point launch fell back from the selected artifact, when applicable. */
+    startingPointFallbackReason?: string;
     /** HATEOAS links for related resources */
     links: {
         /** Link to this session */
@@ -577,6 +579,8 @@ export interface TaskSessionInfo {
     baseSnapshot?: SnapshotReference;
     /** Current head snapshot for the backing AgentFS branch when known. */
     headSnapshot?: SnapshotReference;
+    /** Reason the starting-point launch fell back from the selected artifact, when applicable. */
+    startingPointFallbackReason?: string;
 }
 /**
  * Response from listing sessions belonging to a task.
