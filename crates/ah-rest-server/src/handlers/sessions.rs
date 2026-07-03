@@ -441,6 +441,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
+        SessionEvent::AgentQuestion(_) => "agent_question",
     }
 }
 
@@ -553,6 +554,13 @@ fn event_label(event: &SessionEvent) -> String {
             let target = String::from_utf8_lossy(&event.target_executor);
             let target_os = String::from_utf8_lossy(&event.target_os);
             format!("Session leadership migrated: {source} -> {target} ({target_os})")
+        }
+        SessionEvent::AgentQuestion(event) => {
+            let prompt = String::from_utf8_lossy(&event.prompt);
+            format!(
+                "Agent question: {}",
+                prompt.trim().chars().take(80).collect::<String>()
+            )
         }
     }
 }

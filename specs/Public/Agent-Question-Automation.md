@@ -98,16 +98,16 @@ below), the human fallback UI, and the analytics can reason about it distinctly 
 feedback. Earlier drafts folded `agentQuestion` onto the async feedback machinery; that
 conflation is corrected here.
 
-> **Proposed contract event.** There is no first-class timeline event for a live blocking
-> question today; production code detects async feedback and generic `SessionAwaitingInput`,
-> not "the native agent is blocked on a question of kind K". This spec proposes a new
-> `SessionEvent::AgentQuestion` variant (in `crates/ah-rest-api-contract`) carrying the
+> **Contract event (landed in M4).** The first-class timeline event for a live blocking
+> question is `SessionEvent::AgentQuestion` (in `crates/ah-rest-api-contract`), carrying the
 > originating **request id**, the **question kind** (`free_form` | `single_choice` |
 > `multi_choice` | `confirmation`), the **prompt**, and the **options** (mirroring the
-> `agentQuestion` event fields below). The inline human-answer card (§Human Fallback) and the
-> analytics key off this event. It is **new/proposed**; the wiring lands in the milestones
-> ([`Agent-Question-Automation.milestones.org`](Agent-Question-Automation.milestones.org)
-> M4).
+> `agentQuestion` event fields below). Production parks the session by emitting it alongside
+> the generic `SessionAwaitingInput` (correlated by the same request id) via
+> `Session::await_question`, and releases it only by delivering an answer through
+> `Session::deliver`. The inline human-answer card (§Human Fallback) and the analytics key
+> off this event. Landed in
+> [`Agent-Question-Automation.milestones.org`](Agent-Question-Automation.milestones.org) M4.
 
 ## Answering Policy: the `--auto-answer` Knob
 

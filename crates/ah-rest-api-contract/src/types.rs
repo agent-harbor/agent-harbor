@@ -139,6 +139,44 @@ mod session_event_json {
         value.map(value_to_json_bytes).transpose().map_err(serde::de::Error::custom)
     }
 
+    /// Serialize a JSON-array byte string as the array itself (always an array,
+    /// never a string). Unlike [`serialize_json_bytes`], this is dedicated to a
+    /// field whose bytes are *always* a JSON array, so an EMPTY array
+    /// round-trips as `[]` rather than being ambiguously read back as an empty
+    /// byte string.
+    pub fn serialize_json_array<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let value: Value =
+            serde_json::from_slice(bytes).unwrap_or_else(|_| Value::Array(Vec::new()));
+        let array = match value {
+            Value::Array(_) => value,
+            _ => Value::Array(Vec::new()),
+        };
+        array.serialize(serializer)
+    }
+
+    /// Deserialize a JSON array into its canonical JSON-array byte string. The
+    /// counterpart of [`serialize_json_array`]; a missing/empty array yields the
+    /// canonical `[]` bytes so the SSZ payload is stable under round-trip.
+    pub fn deserialize_json_array<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let array = match value {
+            Value::Array(items) => Value::Array(items),
+            Value::Null => Value::Array(Vec::new()),
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "expected a JSON array of options, got {other}"
+                )));
+            }
+        };
+        serde_json::to_vec(&array).map_err(serde::de::Error::custom)
+    }
+
     pub fn serialize_utf8_vec<S>(items: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -2695,6 +2733,121 @@ pub struct SessionLeadershipMigratedEvent {
     pub timestamp: u64,
 }
 
+/// The kind of a live blocking [`SessionEvent::AgentQuestion`], mirroring
+/// `QuestionKind` in `crates/ah-scenario-format/src/model.rs` so the contract
+/// timeline event and the scenario-format event agree on the taxonomy:
+///
+/// - `free_form` — a bare text prompt (no options);
+/// - `single_choice` — pick exactly one of `options`;
+/// - `multi_choice` — pick one or more of `options`;
+/// - `confirmation` — a yes/no approval.
+///
+/// See `specs/Public/Agent-Question-Automation.md` §"Synchronous Blocking
+/// Questions vs. Async Feedback Requests".
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum SessionAgentQuestionKind {
+    /// A bare free-form text prompt.
+    FreeForm,
+    /// Pick exactly one option.
+    SingleChoice,
+    /// Pick one or more options.
+    MultiChoice,
+    /// A yes/no approval.
+    Confirmation,
+}
+
+/// A single selectable option carried by a [`SessionAgentQuestionEvent`] for a
+/// choice-kind question, mirroring `QuestionOption` in
+/// `crates/ah-scenario-format/src/model.rs` (same field names / camelCase serde)
+/// so the contract event and the scenario-format event stay consistent.
+///
+/// This is the value-level shape the [`crate::SessionEvent::agent_question`]
+/// constructor takes; it is JSON-encoded into
+/// [`SessionAgentQuestionEvent::options_json`] for the SSZ wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAgentQuestionOption {
+    /// Optional stable id (used by Codex/ACP; else keyed by label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Human-readable label (required).
+    pub label: String,
+    /// Optional longer description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional example/artifact preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// Optional recommendation hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<bool>,
+}
+
+/// Session-lifecycle event: the native/third-party agent is **blocked on a
+/// question** and the session has parked awaiting an answer.
+///
+/// This is the first-class contract signal for a synchronous, blocking
+/// `agentQuestion` — a category distinct from an async feedback request. It is
+/// emitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session
+/// parks on a question (see [`crate::SessionEvent::agent_question`]) and is
+/// released **only** by delivering an answer through `Session::deliver` (which
+/// emits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)
+/// and the analytics key off this event; see
+/// `specs/Public/Agent-Question-Automation.md`.
+///
+/// The [`options`](Self::options) are stored as a JSON-encoded byte string (an
+/// array of `{ id?, label, description?, preview?, recommended? }` objects,
+/// mirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat
+/// list of byte-string / scalar fields while the JSON surface round-trips the
+/// structured option list.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAgentQuestionEvent {
+    /// The originating request that opened the wait — correlates with the
+    /// [`SessionAwaitingInputEvent::request`] emitted for the same park. UTF-8
+    /// encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// The kind of question the agent is blocked on.
+    pub kind: SessionAgentQuestionKind,
+    /// The question text shown to the user. UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub prompt: Vec<u8>,
+    /// The selectable options (for choice kinds), JSON-encoded (an array of
+    /// option objects). An empty array for `free_form` / `confirmation`. The
+    /// JSON surface renders this as the array itself, not a string.
+    #[serde(
+        rename = "options",
+        serialize_with = "session_event_json::serialize_json_array",
+        deserialize_with = "session_event_json::deserialize_json_array"
+    )]
+    pub options_json: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -2765,6 +2918,11 @@ pub enum SessionEvent {
     /// Session-leadership-migration: the session's leader execution was handed
     /// off to a target-OS executor via `ah agent command switch-os`.
     SessionLeadershipMigrated(SessionLeadershipMigratedEvent),
+    /// Session-lifecycle: the native/third-party agent parked on a **blocking
+    /// question** of a given kind, awaiting an answer delivered via
+    /// `Session::deliver`. Emitted alongside `SessionAwaitingInput`. See
+    /// `specs/Public/Agent-Question-Automation.md`.
+    AgentQuestion(SessionAgentQuestionEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -2814,6 +2972,7 @@ impl SessionEvent {
             SessionEvent::DispatcherRestarted(event) => event.timestamp,
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
+            SessionEvent::AgentQuestion(event) => event.timestamp,
         }
     }
 
@@ -3312,6 +3471,34 @@ impl SessionEvent {
             target_executor: target_executor.into().into_bytes(),
             target_os: target_os.into().into_bytes(),
             flushed_seq,
+            timestamp,
+        })
+    }
+
+    /// Create an `AgentQuestion` lifecycle event — the native/third-party agent
+    /// parked on a **blocking question** of `kind` with `prompt` and `options`,
+    /// correlated with the `request` that opened the wait (the same id carried by
+    /// the `SessionAwaitingInput` emitted for the same park). The `options` are
+    /// JSON-encoded into the event; pass an empty slice for `free_form` /
+    /// `confirmation` kinds. See `specs/Public/Agent-Question-Automation.md`.
+    pub fn agent_question(
+        request: impl Into<String>,
+        kind: SessionAgentQuestionKind,
+        prompt: impl Into<String>,
+        options: &[SessionAgentQuestionOption],
+        timestamp: u64,
+    ) -> Self {
+        // Normalize through `serde_json::Value` so the stored bytes match the
+        // canonical form the deserialize path produces (object keys sorted),
+        // keeping the SSZ payload stable under JSON round-trip.
+        let options_json = serde_json::to_value(options)
+            .and_then(|value| serde_json::to_vec(&value))
+            .unwrap_or_else(|_| b"[]".to_vec());
+        Self::AgentQuestion(SessionAgentQuestionEvent {
+            request: request.into().into_bytes(),
+            kind,
+            prompt: prompt.into().into_bytes(),
+            options_json,
             timestamp,
         })
     }

@@ -84,7 +84,10 @@ pub mod whatsapp_inbound;
 pub mod zulip_inbound;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};
-pub use acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHandler};
+pub use acp_client::{
+    BlockingAnswer, BlockingQuestion, BlockingQuestionPark, RestAcpClient, RestAcpClientConfig,
+    SessionNotificationHandler,
+};
 pub use config::{DeploymentMode, ServerConfig};
 pub use dependencies::{
     build_initial_channel_router_from_store, build_tenant_channel_router_from_store,

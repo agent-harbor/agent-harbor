@@ -5619,6 +5619,107 @@
           }
         }
       },
+      "SessionAgentQuestionEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the native/third-party agent is **blocked on a\nquestion** and the session has parked awaiting an answer.\n\nThis is the first-class contract signal for a synchronous, blocking\n`agentQuestion` — a category distinct from an async feedback request. It is\nemitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session\nparks on a question (see [`crate::SessionEvent::agent_question`]) and is\nreleased **only** by delivering an answer through `Session::deliver` (which\nemits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)\nand the analytics key off this event; see\n`specs/Public/Agent-Question-Automation.md`.\n\nThe [`options`](Self::options) are stored as a JSON-encoded byte string (an\narray of `{ id?, label, description?, preview?, recommended? }` objects,\nmirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat\nlist of byte-string / scalar fields while the JSON surface round-trips the\nstructured option list.",
+        "required": [
+          "request",
+          "kind",
+          "prompt",
+          "options",
+          "timestamp"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SessionAgentQuestionKind",
+            "description": "The kind of question the agent is blocked on."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The selectable options (for choice kinds), JSON-encoded (an array of\noption objects). An empty array for `free_form` / `confirmation`. The\nJSON surface renders this as the array itself, not a string."
+          },
+          "prompt": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The question text shown to the user. UTF-8 encoded for SSZ compatibility."
+          },
+          "request": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The originating request that opened the wait — correlates with the\n[`SessionAwaitingInputEvent::request`] emitted for the same park. UTF-8\nencoded for SSZ compatibility."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionAgentQuestionKind": {
+        "type": "string",
+        "description": "The kind of a live blocking [`SessionEvent::AgentQuestion`], mirroring\n`QuestionKind` in `crates/ah-scenario-format/src/model.rs` so the contract\ntimeline event and the scenario-format event agree on the taxonomy:\n\n- `free_form` — a bare text prompt (no options);\n- `single_choice` — pick exactly one of `options`;\n- `multi_choice` — pick one or more of `options`;\n- `confirmation` — a yes/no approval.\n\nSee `specs/Public/Agent-Question-Automation.md` §\"Synchronous Blocking\nQuestions vs. Async Feedback Requests\".",
+        "enum": [
+          "free_form",
+          "single_choice",
+          "multi_choice",
+          "confirmation"
+        ]
+      },
+      "SessionAgentQuestionOption": {
+        "type": "object",
+        "description": "A single selectable option carried by a [`SessionAgentQuestionEvent`] for a\nchoice-kind question, mirroring `QuestionOption` in\n`crates/ah-scenario-format/src/model.rs` (same field names / camelCase serde)\nso the contract event and the scenario-format event stay consistent.\n\nThis is the value-level shape the [`crate::SessionEvent::agent_question`]\nconstructor takes; it is JSON-encoded into\n[`SessionAgentQuestionEvent::options_json`] for the SSZ wire.",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional longer description."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional stable id (used by Codex/ACP; else keyed by label)."
+          },
+          "label": {
+            "type": "string",
+            "description": "Human-readable label (required)."
+          },
+          "preview": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional example/artifact preview."
+          },
+          "recommended": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Optional recommendation hint."
+          }
+        }
+      },
       "SessionAntiHaltingResumeConfirmedEvent": {
         "type": "object",
         "description": "Objective event: an anti-halting intervention **resumed forward progress**\nafter a detected stall — a recovery, not a detection.\n\nThe anti-halting subsystem historically emitted detections only\n(`StallDetected`, `TimeoutExtended`, …) with no session/incident identity.\nThis event closes an incident opened at stall-detection: it carries the\n`intervention_id` that identifies the stall incident and the session it kept\nalive. The metric counts it as an \"anti-halting intervention resumed\nprogress\" prevented halt, deduped by `(session_id, intervention_id)` — one\ncount per stall incident, not per retry.",
@@ -7005,6 +7106,29 @@
               }
             ],
             "description": "Session-leadership-migration: the session's leader execution was handed\noff to a target-OS executor via `ah agent command switch-os`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAgentQuestionEvent",
+                "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Public/Agent-Question-Automation.md`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "agent_question"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Public/Agent-Question-Automation.md`."
           }
         ]
       },

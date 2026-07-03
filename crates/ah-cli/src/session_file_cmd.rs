@@ -689,7 +689,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::ProxyRateLimitAbsorbed(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
-        | SessionEvent::SessionLeadershipMigrated(_) => None,
+        | SessionEvent::SessionLeadershipMigrated(_)
+        | SessionEvent::AgentQuestion(_) => None,
     }
 }
 

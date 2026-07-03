@@ -569,6 +569,17 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::AgentQuestion(event) => SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "agent blocking question ({:?}): {} [request {}]",
+                    event.kind,
+                    String::from_utf8_lossy(&event.prompt),
+                    String::from_utf8_lossy(&event.request)
+                ),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            },
         }
     }
 }

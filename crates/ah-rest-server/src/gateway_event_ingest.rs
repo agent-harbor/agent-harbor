@@ -345,5 +345,6 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
+        SessionEvent::AgentQuestion(_) => "agent_question",
     }
 }

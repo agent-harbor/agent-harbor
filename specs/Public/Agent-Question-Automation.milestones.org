@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0–M3 (agentQuestion event, per-agent translation + TUI model, real-agent matrix, Manager-reply capstone) are landed. A new phase (M4–M8) begins: promote the synchronous blocking agentQuestion to a first-class category with a contract SessionEvent::AgentQuestion + production park/release wiring, add the --auto-answer knob (config→env→CLI→REST → resolved ConsentBoundary) with an engine-derived default and the engine-default change for ah task/implement/plan/research, wire the WebUI and TUI inline question cards + inbox-on-stop, and land the Manager-stream golden-snapshot E2E (both auto-answer on/off modes). M4 is next.
+  :next_steps: M0–M4 are landed. M4 promoted the synchronous blocking agentQuestion to a first-class category: the contract SessionEvent::AgentQuestion event (request id + kind + prompt + options, serde/SSZ round-trip + timestamp accessor) and the production park/release seam — Session::await_question emits SessionAwaitingInput + AgentQuestion reusing the existing park machinery, and the live ACP request_permission handler parks the session and holds the RPC until an answer is delivered via Session::deliver (which counts a Manager release as a prevented halt, unchanged). M5 is next: plumb the single --auto-answer knob (config→env→CLI→REST → resolved ConsentBoundary) with an engine-derived default and the engine-default change for ah task/implement/plan/research; then M6/M7 (WebUI + TUI inline question cards + inbox-on-stop) and M8 (Manager-stream golden-snapshot E2E across both auto-answer modes).
   :last_updated: 2026-07-03
-  :current_milestone: M4
-  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4–M8 (planned) make the synchronous blocking question a first-class category and add the single --auto-answer knob that governs whether Agent Harbor answers questions/permissions/feedback/product-decisions automatically (via the Manager) or falls back to a human (inline activity-feed card + inbox-on-stop), verified by a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
+  :current_milestone: M5
+  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5–M8 (planned) add the single --auto-answer knob that governs whether Agent Harbor answers questions/permissions/feedback/product-decisions automatically (via the Manager) or falls back to a human (inline activity-feed card + inbox-on-stop), verified by a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
   :END:
 
 * Introduction
@@ -140,7 +140,7 @@
 
 ** M4: SessionEvent::AgentQuestion Contract + Production Park/Release
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
@@ -153,19 +153,41 @@
    native agent is blocked on a question of kind K"; this is the missing production seam.
 
 *** Deliverables
-    - [ ] Add =SessionEvent::AgentQuestion= to =crates/ah-rest-api-contract= carrying the originating request id, question kind (=free_form= | =single_choice= | =multi_choice= | =confirmation=), prompt, and options (mirroring the =agentQuestion= scenario event fields), with serde round-trip and timestamp accessor consistent with the other =SessionEvent= variants
-    - [ ] Production wiring: detect a live native/third-party agent asking a blocking question, park the session (emit =SessionAwaitingInput= + the new =SessionEvent::AgentQuestion=), and release it *only* by delivering an answer through [[file:Session-Lifecycle.md][Session::deliver]] (Live push or Dormant restore+resume); reuse the existing park/resume machinery rather than adding a parallel one
-    - [ ] Keep the category distinct from async feedback in analytics: an answered blocking question resumes the session and (when Manager-answered) counts as a =manager_resume= prevented halt exactly like today's M3 path
-    - [ ] Document the event in [[file:Scenario-Format.md][Scenario Format]] / the contract docs as the timeline event the inline human-answer card and the analytics key off
+    - [X] Add =SessionEvent::AgentQuestion= to =crates/ah-rest-api-contract= carrying the originating request id, question kind (=free_form= | =single_choice= | =multi_choice= | =confirmation=), prompt, and options (mirroring the =agentQuestion= scenario event fields), with serde round-trip and timestamp accessor consistent with the other =SessionEvent= variants — the =SessionAgentQuestionEvent= struct + =SessionAgentQuestionKind= (SSZ tag) + =SessionAgentQuestionOption= (mirrors =QuestionOption=) and the =SessionEvent::agent_question(...)= constructor; options are carried as a canonical JSON-array byte string so the SSZ union stays a flat field list while the JSON surface renders the option array. The new schema types are registered in the OpenAPI (=public-repo/api/openapi.json= regenerated). The exhaustive-match fan-out was resolved across every consumer the compiler flagged (=ah-core= local/rest task managers, =ah-acp-bridge= notification + JSON mappers, =ah-rest-server= ahr_events / executor / gateway_event_ingest / handlers::sessions / tray_metrics, =ah-cli= agent::status / in_vm_local_services / session_file_cmd, and the SSE filtering test).
+    - [X] Production wiring: park the session on a live blocking question and release it *only* by delivering an answer through [[file:Session-Lifecycle.md][Session::deliver]], reusing the existing park/resume machinery. =Session::await_question(request_id, kind, prompt, options)= mirrors =Session::await_input= (drop the live handle, set =awaiting_input=, persist =Paused=) but emits BOTH =SessionAwaitingInput= AND =SessionEvent::AgentQuestion= (same request id). The live ACP =request_permission= handler (=crates/ah-rest-server/src/acp_client.rs=) that previously auto-approved-first-option-or-cancelled now, when auto-approval is NOT selected and a =BlockingQuestionPark= seam is attached, parks the session (registers a pending question keyed by request id, emits the park events) and HOLDS the RPC response (a =oneshot=) until an answer is delivered through =RestAcpClient::answer_question(request_id, answer)= — at which point it responds Selected/Cancelled to release the real agent. The existing =auto_approve_permissions= flag/behavior is preserved (auto-approval is still the default for the current tests); the park path is the behavior only when auto-approval is off AND the seam is attached.
+    - [X] Keep the category distinct from async feedback in analytics: release is the existing =Session::deliver= path, so an answered blocking question resumes the session and (when the deliverer is the Manager) counts as a =manager_resume= prevented halt exactly like the M3 path. The =PreventedHaltsDerivation= already keys off =SessionResumed{deliverer=Manager}= and needs no change; =SessionEvent::AgentQuestion= is not itself a metric source (no double count).
+    - [X] Document the event in [[file:Scenario-Format.md][Scenario Format]] / the contract docs as the timeline event the inline human-answer card and the analytics key off — the =agentQuestion= section of Scenario-Format.md gained a "Contract timeline event" note, and the Agent-Question-Automation.md "Proposed contract event" note was updated to reflect the landed M4 event.
 
 *** Verification
     - test_name: test_session_event_agent_question_contract_roundtrip
       description: SessionEvent::AgentQuestion serializes/deserializes with request id, kind, prompt, and options, and reports its timestamp like the other SessionEvent variants
-      status: pending
+      status: passing
+      file: crates/ah-rest-api-contract/tests/agent_question_event_m4.rs
+      notes: >-
+        Asserts the SSE envelope tag (=agent_question=), the request/kind/prompt
+        fields, the options rendered as a JSON array, the timestamp accessor, and
+        lossless JSON + SSZ round-trip for all four kinds (free_form,
+        single_choice, multi_choice, confirmation). Passed via
+        `scripts/run-test-suite.sh cargo test -p ah-rest-api-contract --test
+        agent_question_event_m4`.
 
     - test_name: test_production_blocking_question_parks_and_releases_on_deliver
       description: A live native-agent blocking question parks the session (SessionAwaitingInput + SessionEvent::AgentQuestion) and is released only when an answer is delivered via Session::deliver, resuming the session if it went dormant
-      status: pending
+      status: passing
+      file: crates/ah-running-agent/tests/blocking_question_park_release.rs
+      notes: >-
+        Drives the production park/release seam at the Session layer (mocking only
+        the durable inbox + resume recipe): =Session::await_question= parks a live
+        session, emitting exactly one =SessionAwaitingInput= AND one
+        =SessionEvent::AgentQuestion= (correlated request id, kind, prompt, decoded
+        options) and going Dormant; the test asserts NO =SessionResumed= and NO
+        resume happen before an answer is delivered; then =Session::deliver(answer,
+        Manager)= releases it (=ResumedAndConsumed=), emitting
+        =SessionResumed{deliverer=Manager}=, clearing awaiting-input, and the
+        resumed real MockRunningAgent consumes the delivered answer — with the
+        question-park ordered before its release. Passed via
+        `scripts/run-test-suite.sh cargo test -p ah-running-agent --test
+        blocking_question_park_release`.
 
 ** M5: The --auto-answer Knob → Resolved ConsentBoundary
    :PROPERTIES:

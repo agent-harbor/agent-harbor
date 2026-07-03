@@ -30,7 +30,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::SessionLiveness;
-use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{
+    SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer, SessionEndOutcome,
+    SessionEvent, SessionStatus,
+};
 use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -379,6 +382,52 @@ impl Session {
         self.awaiting_input = true;
         self.persist_status(SessionStatus::Paused);
         self.emit(SessionEvent::session_awaiting_input(request, now_millis()));
+    }
+
+    /// Transition: the session parks on a **synchronous blocking question** the
+    /// native/third-party agent asked (Agent-Question-Automation M4).
+    ///
+    /// This is the production park/release seam for the first-class blocking
+    /// `agentQuestion` category. It reuses the exact same awaiting-input
+    /// machinery as [`Session::await_input`] — drop the live handle, set
+    /// `awaiting_input`, persist a `Dormant`-mapped status (`Paused`) — but emits
+    /// **both** [`SessionEvent::SessionAwaitingInput`] (the generic park signal
+    /// consumers already key off) **and** the first-class
+    /// [`SessionEvent::AgentQuestion`] (carrying the question `kind`, `prompt`,
+    /// and `options`), both correlated by the same `request` id.
+    ///
+    /// Release is the **existing** [`Session::deliver`] path: delivering an
+    /// answer clears `awaiting_input` and emits `SessionResumed{deliverer}`
+    /// (Live push or Dormant restore+resume). This method adds **no** parallel
+    /// release primitive — a blocking question is released only by `deliver`.
+    ///
+    /// See `specs/Public/Agent-Question-Automation.md` §"Synchronous Blocking
+    /// Questions vs. Async Feedback Requests".
+    pub fn await_question(
+        &mut self,
+        request: impl Into<String>,
+        kind: SessionAgentQuestionKind,
+        prompt: impl Into<String>,
+        options: &[SessionAgentQuestionOption],
+    ) {
+        let request = request.into();
+        self.mark_dormant();
+        self.awaiting_input = true;
+        self.persist_status(SessionStatus::Paused);
+        // Emit the generic park signal first (so consumers that only key off
+        // SessionAwaitingInput still see the park), then the first-class
+        // question event carrying the kind/prompt/options.
+        self.emit(SessionEvent::session_awaiting_input(
+            request.clone(),
+            now_millis(),
+        ));
+        self.emit(SessionEvent::agent_question(
+            request,
+            kind,
+            prompt,
+            options,
+            now_millis(),
+        ));
     }
 
     /// Transition: a queued/delivered message **resumes the session from

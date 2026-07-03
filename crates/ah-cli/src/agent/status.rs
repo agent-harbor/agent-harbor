@@ -481,6 +481,15 @@ impl AgentStatusArgs {
                     timestamp, source, target, target_os, e.flushed_seq
                 );
             }
+            SessionEvent::AgentQuestion(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let prompt = String::from_utf8_lossy(&e.prompt);
+                let request = String::from_utf8_lossy(&e.request);
+                println!(
+                    "[{}] AGENT_QUESTION ({:?}): {} [request {}]",
+                    timestamp, e.kind, prompt, request
+                );
+            }
         }
     }
 }

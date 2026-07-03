@@ -167,6 +167,11 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.target_os),
             evt.flushed_seq
         )),
+        ApiSessionEvent::AgentQuestion(evt) => agent_chunk(&format!(
+            "[agent question] ({:?}) {}",
+            evt.kind,
+            bytes_to_string(&evt.prompt)
+        )),
     };
 
     SessionNotification {
@@ -1149,6 +1154,15 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "targetExecutor": bytes_to_string(&evt.target_executor),
             "targetOs": bytes_to_string(&evt.target_os),
             "flushedSeq": evt.flushed_seq,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::AgentQuestion(evt) => json!({
+            "type": "agent_question",
+            "request": bytes_to_string(&evt.request),
+            "kind": evt.kind,
+            "prompt": bytes_to_string(&evt.prompt),
+            "options": serde_json::from_slice::<serde_json::Value>(&evt.options_json)
+                .unwrap_or(serde_json::Value::Array(vec![])),
             "timestamp": evt.timestamp,
         }),
     }

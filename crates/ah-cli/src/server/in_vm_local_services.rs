@@ -3160,7 +3160,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::ProxyRateLimitAbsorbed(_)
         | RestSessionEvent::DispatcherRestarted(_)
         | RestSessionEvent::AntiHaltingResumeConfirmed(_)
-        | RestSessionEvent::SessionLeadershipMigrated(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::SessionLeadershipMigrated(_)
+        | RestSessionEvent::AgentQuestion(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
         | RestSessionEvent::Error(_)
