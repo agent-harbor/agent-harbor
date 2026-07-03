@@ -1208,26 +1208,25 @@ impl TaskCreateArgs {
                 .build()
                 .map_err(|e| anyhow::anyhow!("Invalid launch parameters: {}", e))?;
 
-            // Launch task via task manager (local with mock fallback)
+            // Launch task via the local task manager unless tests explicitly
+            // request the mock manager. A real local launch failure must stay
+            // visible; otherwise callers such as `ah repo init` can report
+            // success without actually opening an agent pane.
             let force_mock = std::env::var("AH_TASK_FORCE_MOCK_MANAGER")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes"))
                 .unwrap_or(false);
-            let mut manager: Arc<dyn CoreTaskManager> = if force_mock {
+            let manager: Arc<dyn CoreTaskManager> = if force_mock {
                 Arc::new(MockRestClient::new())
             } else {
                 create_task_manager_no_recording()
                     .await
-                    .map_err(|e| anyhow::anyhow!(e))
-                    .unwrap_or_else(|err| {
-                        tracing::warn!(error = %err, "Falling back to mock task manager");
-                        Arc::new(MockRestClient::new()) as Arc<dyn CoreTaskManager>
-                    })
+                    .map_err(|err| anyhow::anyhow!("Failed to create local task manager: {err}"))?
             };
 
             // M13c Pass D: the headless task manager no longer drives the
             // multiplexer; build a `SessionLauncher` here using the same
             // auto-detection flow that `tui.rs` uses, and route the launch
-            // through it. The mock-task-manager fallback path keeps using
+            // through it. The explicit mock-task-manager path keeps using
             // `launch_task` directly (mocks never need a real multiplexer).
             let session_launcher: Option<
                 SessionLauncher<Box<dyn ah_mux_core::Multiplexer + Send + Sync>>,
@@ -1242,27 +1241,37 @@ impl TaskCreateArgs {
                         ah_domain_types::MultiplexerType::Tmux
                     }
                 };
-                match build_multiplexer(mux_pref) {
-                    Ok(mux) => Some(SessionLauncher::new(mux, None)),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Failed to build multiplexer; falling back to direct launch_task");
-                        None
+                let mux = match build_multiplexer(mux_pref.clone()) {
+                    Ok(mux) => mux,
+                    Err(err) if mux_pref != ah_domain_types::MultiplexerType::Tmux => {
+                        tracing::warn!(
+                            multiplexer_type = ?mux_pref,
+                            error = %err,
+                            "Failed to build auto-detected task multiplexer; falling back to tmux"
+                        );
+                        build_multiplexer(ah_domain_types::MultiplexerType::Tmux).map_err(
+                            |tmux_err| {
+                                anyhow::anyhow!(
+                                    "Failed to build task multiplexer {mux_pref:?}: {err}; \
+                                     tmux fallback also failed: {tmux_err}"
+                                )
+                            },
+                        )?
                     }
-                }
+                    Err(err) => {
+                        return Err(anyhow::anyhow!("Failed to build task multiplexer: {err}"));
+                    }
+                };
+                Some(SessionLauncher::new(mux, None))
             };
 
-            let mut launch_result = if let Some(launcher) = session_launcher.as_ref() {
+            let launch_result = if let Some(launcher) = session_launcher.as_ref() {
                 launcher
                     .launch_via_task_manager(&*manager, launch_params.clone())
                     .await
             } else {
                 manager.launch_task(launch_params.clone()).await
             };
-            if matches!(launch_result, TaskLaunchResult::Failure { .. }) && !force_mock {
-                let fallback = Arc::new(MockRestClient::new()) as Arc<dyn CoreTaskManager>;
-                launch_result = fallback.launch_task(launch_params.clone()).await;
-                manager = fallback;
-            }
 
             let session_ids = match launch_result {
                 TaskLaunchResult::Success { ref session_ids, .. } if !session_ids.is_empty() => {

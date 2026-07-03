@@ -254,6 +254,19 @@ target_session_arg() {
   printf '%s' "${target:-ah}"
 }
 
+log_launcher_script() {
+  local pane_cmd="$1"
+  case "$pane_cmd" in
+    sh\ */ah-env-*.sh)
+      local script="${pane_cmd#sh }"
+      if [[ -f "$script" ]]; then
+        printf 'launcher-script: %s\n' "$script" >> "$agent_log"
+        sed -n 's/^exec /launcher-exec: exec /p' "$script" >> "$agent_log"
+      fi
+      ;;
+  esac
+}
+
 case "$cmd" in
   -V)
     echo "tmux 3.4"
@@ -304,6 +317,7 @@ case "$cmd" in
     done
     pane_cmd="$*"
     touch "$(session_file "$target")"
+    log_launcher_script "$pane_cmd"
     if [[ "${AH_TEST_TMUX_CAPTURE_ONLY:-}" == "1" ]]; then
       printf 'capture-only: %s\n' "$pane_cmd" >> "$agent_log"
     else
