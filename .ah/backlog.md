@@ -44,6 +44,14 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_gutter_line_correspondence` first reproduced the stale status-bar assertion, then passed after the test update: 1 run, 1 passed, 1851 skipped.
      - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui request_capture_record_tests` passed: 14 run, 14 passed, 1838 skipped.
    - New issues uncovered: none added. `snapshot_indicator_gutter_line_correspondence` was a stale assertion against retired `Last snapshot at line N` / `Scroll:` status-bar copy; `a33bd1dac` keeps the assertion meaningful by validating compact `current/total ↕` gutter correspondence against replayed AHR snapshot lines.
+1.3 completed - Repo-init nextest timeout coverage:
+   - Commit SHA(s): `c026c2bd5`.
+   - Closed: former open item 1 timeout-before-diagnostics layer. `c026c2bd5` covers `.config/nextest.toml` and `crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs`.
+   - Before/after counts: expected unresolved remains 12 before a fresh `just test-rust`; the same test is still unresolved, but the nextest-timeout failure mode now has default-profile coverage and the focused target reaches its own log-path diagnostics.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` failed: 1 run, 0 passed, 1 failed, 2203 skipped. Evidence: `target/nextest/single/junit.xml`, `target/test-logs/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client-127386-1783038152766944052/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client.command.log`.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package cargo-test-catalog repo_init_mock_provider_matrix_has_default_timeout_budget` passed: 1 run, 1 passed, 764 skipped.
+   - New issues uncovered: Section 5 item 1 now tracks the focused repo-init launch failure exposed after timeout coverage.
 
 # Active Passes
 
@@ -90,7 +98,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Fix `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider` timing out before its own log-path diagnostics; align nextest timeout coverage with the 90s-per-cell harness in `crates/ah-cli/tests/repo_init_integration.rs` or prove a product hang with the focused `just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` target.
+1. high - Fix `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider` after timeout coverage: focused `just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` now fails in 36s at `repo init did not launch an agent window`, with no fake tmux/mock-agent logs in `target/test-logs/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client-127386-1783038152766944052/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client.command.log`; next step is to capture the `ah repo init` child exit/status/env before the launch path.
 2. high - Fix `llm-api-proxy::agent_request_fixtures::e2e_capture_command_updates_canonical_fixtures` timing out while `build_capture_binary()` performs an in-test `cargo build`; prefer reusing the nextest-built binary or add a targeted timeout override only after a focused rerun proves the command itself is healthy.
 3. high - Fix task/session state visibility and daemon restart failures in `ah-rest-server` and `ah-cli`: `session_list_restarts_unhealthy_local_daemon_before_listing` (`no such table: sessions` after stale daemon restart) and `test_session_state_persisted_and_exposed` (`running` vs `resuming`).
 4. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
