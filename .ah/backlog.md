@@ -52,6 +52,13 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` failed: 1 run, 0 passed, 1 failed, 2203 skipped. Evidence: `target/nextest/single/junit.xml`, `target/test-logs/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client-127386-1783038152766944052/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client.command.log`.
      - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package cargo-test-catalog repo_init_mock_provider_matrix_has_default_timeout_budget` passed: 1 run, 1 passed, 764 skipped.
    - New issues uncovered: Section 5 item 1 now tracks the focused repo-init launch failure exposed after timeout coverage.
+1.4 completed - Repo-init child launch diagnostics:
+   - Commit SHA(s): `5a0dcb9ce`.
+   - Closed: the child-exit/status/env evidence layer of open item 1. `5a0dcb9ce` covers `crates/tui-testing/src/runner.rs`, `crates/tui-testing/src/runner_stub.rs`, and `crates/ah-cli/tests/repo_init_integration.rs`.
+   - Before/after counts: expected unresolved remains 12 before a fresh `just test-rust`. Section 5 open items increased from 7 to 8 because the focused failure was narrowed by one layer but not closed.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` failed: 1 run, 0 passed, 1 failed, 2203 skipped. Evidence: `target/test-logs/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client-2994055-1783040598281466118/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client.command.log`.
+   - New issues uncovered: Section 5 item 8 tracks the next-layer product fix shape around silent mock fallback after a real local/session launch failure.
 
 # Active Passes
 
@@ -98,13 +105,14 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Fix `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider` after timeout coverage: focused `just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` now fails in 36s at `repo init did not launch an agent window`, with no fake tmux/mock-agent logs in `target/test-logs/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client-127386-1783038152766944052/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client.command.log`; next step is to capture the `ah repo init` child exit/status/env before the launch path.
+1. high - Fix `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider` after child diagnostics: focused `just test-rust-package ah-cli repo_init_runs_agent_session_with_mock_provider` still fails in 37s at `repo init did not launch an agent window`; `5a0dcb9ce` shows the `ah repo init` child exits `Exited(Pid(...), 0)` with a zero-byte CLI log, fake tmux first in `PATH`, and no fake tmux/mock-agent logs in `target/test-logs/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client-2994055-1783040598281466118/repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client.command.log`.
 2. high - Fix `llm-api-proxy::agent_request_fixtures::e2e_capture_command_updates_canonical_fixtures` timing out while `build_capture_binary()` performs an in-test `cargo build`; prefer reusing the nextest-built binary or add a targeted timeout override only after a focused rerun proves the command itself is healthy.
 3. high - Fix task/session state visibility and daemon restart failures in `ah-rest-server` and `ah-cli`: `session_list_restarts_unhealthy_local_daemon_before_listing` (`no such table: sessions` after stale daemon restart) and `test_session_state_persisted_and_exposed` (`running` vs `resuming`).
 4. high - Fix live ACP/OpenCode mode/model handling failures in `acp-client-runs-scenario::live_advanced::e2e_live_mode_change` (`mode not found: code`) and `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` (`opencode-local acp exited before signaling readiness`).
 5. medium - Fix terminal wait/release exit code handling in `ah-agents` and ambient recorder command-trace leakage in `ah-recorder`.
 6. medium - Reproduce and split service/environment singletons only after proving product vs harness vs host prerequisite: enrollment revocation status, addressed-only email delivery, IRC NAMES membership, and QEMU daemonization.
 7. medium - Fix IDE saturation matrix selected-stream failure.
+8. high - Fix silent successful `ah task`/`ah repo init` launch completion when `TaskCreateArgs::run` falls back to `MockRestClient` after a real local/session launch failure; next step is to inspect `crates/ah-cli/src/task.rs:1417`, `crates/ah-tui-multiplexer/src/session_launcher.rs:274`, and the local manager/prepare-session path, then add product coverage so repo-init cannot exit 0 without spawning an agent pane.
 
 # Campaign Conventions
 
