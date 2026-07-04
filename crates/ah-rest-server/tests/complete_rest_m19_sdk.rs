@@ -967,11 +967,14 @@ const result = {
   hasSdkBaseUrl: Boolean(process.env.AH_SDK_BASE_URL),
 };
 
-fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null, 2));
+setTimeout(() => {
+  fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null, 2));
+}, Number(process.env.M19_LOOP_DRIVER_HOLD_MS ?? '750'));
 "#,
     )?;
     let _script_guard = EnvGuard::set("AH_LOOP_DRIVER_SCRIPT", script_path.to_string_lossy());
     let _result_guard = EnvGuard::set("M19_LOOP_DRIVER_RESULT", result_path.to_string_lossy());
+    let _hold_guard = EnvGuard::set("M19_LOOP_DRIVER_HOLD_MS", "1500");
 
     let server = create_m19_server(temp.path(), true).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
@@ -1018,6 +1021,45 @@ fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null
         SessionStatus::Running,
         "agent-harbor startup session should be a running loop-driver anchor, not a queued agent run"
     );
+
+    let initial_task = Client::new()
+        .get(server.api_url(&format!("/tasks/{}", task.task_id)))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    log.record(serde_json::to_string_pretty(&initial_task)?);
+    assert_eq!(
+        initial_task["session_count"], 1,
+        "task details should count the running startup anchor while the loop driver is active"
+    );
+    assert_eq!(
+        initial_task["status"], "running",
+        "task should remain running while its startup anchor is running"
+    );
+
+    let initial_task_sessions = Client::new()
+        .get(format!(
+            "{}/api/v1/tasks/{}/sessions",
+            server.base_url, task.task_id
+        ))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    log.record(serde_json::to_string_pretty(&initial_task_sessions)?);
+    assert_eq!(initial_task_sessions["total"], 1);
+    assert_eq!(
+        initial_task_sessions["sessions"][0]["id"],
+        startup_session_id
+    );
+    assert_eq!(
+        initial_task_sessions["sessions"][0]["task_id"],
+        task.task_id
+    );
+    assert_eq!(initial_task_sessions["sessions"][0]["agent"], "codex");
+    assert_eq!(initial_task_sessions["sessions"][0]["role"], "startup");
+    assert_eq!(initial_task_sessions["sessions"][0]["status"], "running");
 
     let db_url = format!("sqlite:{}", temp.path().join("rest.sqlite").display());
     let db = Database::open(&db_url, &PoolConfig::default()).await?;

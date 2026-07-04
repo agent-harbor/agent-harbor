@@ -33,6 +33,10 @@ use std::{
 
 use ah_core::EventStoragePolicy;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{
+    CreateTaskParams, Database, PoolConfig, SessionRecord, SessionStore as DbSessionStore, TaskId,
+    TaskStore, TenantContext, UpdateTaskParams,
+};
 use ah_rest_api_contract::{
     SessionEvent,
     types::{SessionOrchestrationEvent, SessionStatus},
@@ -81,6 +85,7 @@ impl Drop for TestLog {
 
 struct RunningServer {
     base_url: String,
+    db_path: PathBuf,
     handle: JoinHandle<()>,
 }
 
@@ -95,8 +100,13 @@ async fn spawn_server(recordings_dir: &Path) -> RunningServer {
     let addr = listener.local_addr().expect("local addr");
     drop(listener);
 
+    let db_path = recordings_dir
+        .parent()
+        .expect("recordings dir has temp parent")
+        .join("rest.sqlite");
     let config = ServerConfig {
         bind_addr: addr,
+        database_path: db_path.to_string_lossy().to_string(),
         recordings_dir: Some(recordings_dir.to_path_buf()),
         ..Default::default()
     };
@@ -111,7 +121,11 @@ async fn spawn_server(recordings_dir: &Path) -> RunningServer {
         }
     });
     wait_for_health(&base_url).await;
-    RunningServer { base_url, handle }
+    RunningServer {
+        base_url,
+        db_path,
+        handle,
+    }
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -285,6 +299,258 @@ async fn rest_show_and_list_agree_on_legacy_reviewer_session() {
     assert_eq!(
         show_started, listed_started,
         "Bug A: list and show must agree on started_at; show={show_started} list={listed_started}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_show_and_list_reconcile_stale_sql_session_with_running_recording() {
+    let mut log = TestLog::new("reconcile-stale-sql-running-recording");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+
+    let session_id = "00000000-0000-4000-8000-000000beef10";
+    write_reviewer_metadata_events(&recordings_dir, session_id, Some("/home/me/agent-harbor"));
+
+    let server = spawn_server(&recordings_dir).await;
+    let db_url = format!("sqlite:{}", server.db_path.display());
+    let db = Database::open(&db_url, &PoolConfig::default()).await.expect("open server db");
+    let tenant = TenantContext::default();
+    let started_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_700_000_000_000)
+        .expect("started timestamp")
+        .to_rfc3339();
+    let ended_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_700_000_000_500)
+        .expect("ended timestamp")
+        .to_rfc3339();
+    DbSessionStore::new(db.pool(), &tenant)
+        .insert(&SessionRecord {
+            id: session_id.to_string(),
+            task_id: None,
+            repo_id: None,
+            workspace_id: None,
+            agent_id: None,
+            runtime_id: None,
+            multiplexer_kind: None,
+            mux_session: None,
+            mux_window: None,
+            pane_left: None,
+            pane_right: None,
+            pid_agent: None,
+            status: "completed".to_string(),
+            log_path: None,
+            workspace_path: Some("/home/me/agent-harbor".to_string()),
+            started_at,
+            ended_at: Some(ended_at),
+            agent_config: Some(serde_json::to_string(&reviewer_agent_choice()).unwrap()),
+            runtime_config: None,
+            parent_session_ids: None,
+            continues_from: None,
+            forked_from_session_id: None,
+            forked_from_moment_id: None,
+            forked_from_snapshot_id: None,
+            agentfs_branch_id: None,
+            base_snapshot_id: None,
+            head_snapshot_id: None,
+        })
+        .await
+        .expect("insert stale SQL session row");
+
+    let client = Client::new();
+    let show: Value = client
+        .get(format!(
+            "{}/api/v1/sessions/{}",
+            server.base_url, session_id
+        ))
+        .send()
+        .await
+        .expect("show send")
+        .json()
+        .await
+        .expect("show json");
+    log.record(format!("show body: {show}"));
+    assert_eq!(
+        show["status"].as_str(),
+        Some("running"),
+        "show must reconcile a stale completed SQL row with the live recording stream; got {show}"
+    );
+    assert!(
+        show["ended_at"].is_null(),
+        "running recording must clear stale SQL ended_at; got {show}"
+    );
+
+    let list: Value = client
+        .get(format!("{}/api/v1/sessions?perPage=0", server.base_url))
+        .send()
+        .await
+        .expect("list send")
+        .json()
+        .await
+        .expect("list json");
+    log.record(format!("unfiltered list body: {list}"));
+    let matching: Vec<&Value> = list["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter(|item| item["id"].as_str() == Some(session_id))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "unfiltered list must keep one reconciled copy, not a stale DB row plus AHR duplicate; got {list}"
+    );
+    assert_eq!(
+        matching[0]["status"].as_str(),
+        Some("running"),
+        "unfiltered list must expose the reconciled running state; got {list}"
+    );
+
+    let completed: Value = client
+        .get(format!(
+            "{}/api/v1/sessions?status=completed&perPage=0",
+            server.base_url
+        ))
+        .send()
+        .await
+        .expect("completed list send")
+        .json()
+        .await
+        .expect("completed list json");
+    log.record(format!("completed list body: {completed}"));
+    assert!(
+        completed["items"]
+            .as_array()
+            .expect("completed items array")
+            .iter()
+            .all(|item| item["id"].as_str() != Some(session_id)),
+        "completed filter must not retain a row whose recording has returned to running; got {completed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_recording() {
+    let mut log = TestLog::new("task-reconcile-stale-sql-running-recording");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+    let workspace_path = workspace.to_string_lossy().to_string();
+
+    let task_id = "00000000-0000-4000-8000-00000077feed";
+    let session_id = "00000000-0000-4000-8000-00000077beef";
+    write_reviewer_metadata_events(&recordings_dir, session_id, Some(&workspace_path));
+
+    let server = spawn_server(&recordings_dir).await;
+    let db_url = format!("sqlite:{}", server.db_path.display());
+    let db = Database::open(&db_url, &PoolConfig::default()).await.expect("open server db");
+    let tenant = TenantContext::default();
+    let task_store = TaskStore::new(db.pool(), &tenant);
+    task_store
+        .create(&CreateTaskParams {
+            id: Some(TaskId(task_id.to_string())),
+            prompt: "stale task row should follow live recording".to_string(),
+            workspace_path: Some(workspace_path.clone()),
+        })
+        .await
+        .expect("insert task row");
+    task_store
+        .update(
+            &TaskId(task_id.to_string()),
+            &UpdateTaskParams {
+                status: Some("completed".to_string()),
+                workspace_path: None,
+            },
+        )
+        .await
+        .expect("mark task completed");
+
+    let started_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_700_000_000_000)
+        .expect("started timestamp")
+        .to_rfc3339();
+    let ended_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_700_000_000_500)
+        .expect("ended timestamp")
+        .to_rfc3339();
+    DbSessionStore::new(db.pool(), &tenant)
+        .insert(&SessionRecord {
+            id: session_id.to_string(),
+            task_id: Some(task_id.to_string()),
+            repo_id: None,
+            workspace_id: None,
+            agent_id: None,
+            runtime_id: None,
+            multiplexer_kind: None,
+            mux_session: None,
+            mux_window: None,
+            pane_left: None,
+            pane_right: None,
+            pid_agent: None,
+            status: "completed".to_string(),
+            log_path: None,
+            workspace_path: Some(workspace_path),
+            started_at,
+            ended_at: Some(ended_at),
+            agent_config: Some(serde_json::to_string(&reviewer_agent_choice()).unwrap()),
+            runtime_config: None,
+            parent_session_ids: None,
+            continues_from: None,
+            forked_from_session_id: None,
+            forked_from_moment_id: None,
+            forked_from_snapshot_id: None,
+            agentfs_branch_id: None,
+            base_snapshot_id: None,
+            head_snapshot_id: None,
+        })
+        .await
+        .expect("insert stale SQL session row");
+
+    let client = Client::new();
+    let task: Value = client
+        .get(format!("{}/api/v1/tasks/{}", server.base_url, task_id))
+        .send()
+        .await
+        .expect("task detail send")
+        .json()
+        .await
+        .expect("task detail json");
+    log.record(format!("task detail body: {task}"));
+    assert_eq!(
+        task["status"].as_str(),
+        Some("running"),
+        "task detail must promote a stale completed task while a child recording is running; got {task}"
+    );
+    assert_eq!(
+        task["session_count"].as_i64(),
+        Some(1),
+        "task detail must count the linked stale SQL session once; got {task}"
+    );
+
+    let task_sessions: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{}/sessions",
+            server.base_url, task_id
+        ))
+        .send()
+        .await
+        .expect("task sessions send")
+        .json()
+        .await
+        .expect("task sessions json");
+    log.record(format!("task sessions body: {task_sessions}"));
+    let sessions = task_sessions["sessions"].as_array().expect("sessions array");
+    assert_eq!(
+        sessions.len(),
+        1,
+        "task sessions must return the linked session exactly once; got {task_sessions}"
+    );
+    assert_eq!(sessions[0]["id"].as_str(), Some(session_id));
+    assert_eq!(
+        sessions[0]["status"].as_str(),
+        Some("running"),
+        "task session listing must expose the reconciled running status; got {task_sessions}"
+    );
+    assert!(
+        sessions[0]["ended_at"].is_null(),
+        "running task session listing must clear stale SQL ended_at; got {task_sessions}"
     );
 }
 
