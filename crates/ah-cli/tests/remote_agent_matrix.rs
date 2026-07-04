@@ -2325,14 +2325,23 @@ async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
 }
 
 /// `remote_agent_matrix_grok_real_agent_over_ssh` (M12 / Layer 3, ssh-commands):
-/// the REAL grok agent. grok is not installed on this host's PATH, so
-/// `resolve_binary()` returns None and the shared helper silently early-returns
-/// (a genuine `which`-based environment skip). The cell is kept so grok runs
-/// automatically on any host where the `grok` binary is present.
+/// the REAL grok agent. `grok` (xAI's Grok Build) IS now provided by the
+/// devshell (nix/package-sets/tools.nix fetches the pinned static binary), so
+/// `resolve_binary()` finds it and the cell runs.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "grok-build 0.2.82 is packaged + present, but it exposes NO stdio Agent \
+            Client Protocol server the M12 harness can drive: `grok --help` is a \
+            \"Grok Build TUI\" (interactive-first; `--chat` connects to xAI's production \
+            gateway wss://grok.com/ws/gw/) with a headless mode but no `acp` subcommand. \
+            Launched as an ACP agent (bare `grok`, args=[]), it starts its interactive TUI \
+            instead of speaking ACP on stdio, so the ACP turn never completes and the \
+            120s ACP watchdog (AH_ACP_CLIENT_TEST_WATCHDOG_MS) force-exits it — no marker \
+            is produced (assertion got: \"\"). Same class as amp/cursor (no ACP server). \
+            Un-gate if grok gains a stdio-ACP entrypoint; a native-TUI cell would need the \
+            command-trace shim path, not this ACP path."]
 async fn remote_agent_matrix_grok_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
