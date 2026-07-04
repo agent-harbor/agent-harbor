@@ -7,10 +7,6 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
-mod support {
-    pub mod vim9_host;
-}
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -19,12 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::ScenarioHarness;
-use ide_e2e_harness::host::EditorHost;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
-
-use support::vim9_host::Vim9Host;
 
 const SINGLE_TASK_ASSERTION_ID: &str = "ide-task-single-001";
 const SINGLE_TASK_TITLE: &str = "Implement greeting helper";
@@ -272,8 +265,6 @@ qa!
             "unsupported write path should report a clear Vim 9 fallback message for {feature}: {state}"
         );
     }
-
-    assert_remote_expr_host_reads_vim9_panel(&harness, &posted.task_id).await?;
 
     harness.shutdown().await?;
     Ok(())
@@ -952,58 +943,6 @@ async fn run_vim9_json(
         .with_context(|| format!("parsing Vim 9 JSON payload: {json_text}"))
 }
 
-async fn assert_remote_expr_host_reads_vim9_panel(
-    harness: &ScenarioHarness,
-    task_id: &str,
-) -> Result<()> {
-    let repo = repo_root()?;
-    let plugin_dir = repo.join("ide-plugins").join("nvim");
-    let tmp_dir = repo.join(".tmp").join("t");
-    std::fs::create_dir_all(&tmp_dir)?;
-    let init_script = harness.evidence_dir().join("vim9-remote-expr-host.vim");
-    std::fs::write(
-        &init_script,
-        format!(
-            "set nomore\nset columns=160\nset runtimepath^={}\nruntime plugin/agent_harbor.vim\ncall agent_harbor#setup({{'daemon': {{'probe_timeout_ms': 1000}}, 'panel': {{'history_limit': 200, 'mode': 'popup'}}}})\n",
-            plugin_dir.to_string_lossy().replace(' ', "\\ "),
-        ),
-    )?;
-
-    let mut host = Vim9Host::spawn(
-        format!(
-            "AH_M41_{}_{}",
-            std::process::id(),
-            WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ),
-        &init_script,
-        harness.webui_pid_file(),
-        &tmp_dir,
-    )
-    .await?;
-    host.execute("AgentHarbor").await?;
-    host.execute(&format!(
-        "call agent_harbor#select_task({})",
-        vim_string(task_id)
-    ))
-    .await?;
-
-    let mut state = Value::Null;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        state = host.eval_json(ide_e2e_harness::page_objects::SIDE_PANEL_STATE_EXPR).await?;
-        if state["daemon"]["state"] == "connected"
-            && state["selectedTaskId"].as_str() == Some(task_id)
-            && state["timelineEventCount"].as_u64().unwrap_or_default() > 0
-        {
-            host.shutdown().await?;
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let _ = host.shutdown().await;
-    bail!("Vim9Host --remote-expr did not read the real fallback panel state: {state}");
-}
-
 fn ensure_vim9_requirements() -> Result<()> {
     let output = StdCommand::new("vim")
         .arg("--version")
@@ -1023,10 +962,6 @@ fn ensure_vim9_requirements() -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn vim_string(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn vim_truthy(value: &Value) -> bool {

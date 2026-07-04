@@ -1185,6 +1185,8 @@ async fn run_emacs_side_panel_state(
                         (> (or (alist-get 'sseEventCount candidate) 0) 0)
                         (member expected-file
                                 (append (alist-get 'modifiedFiles candidate) nil))
+                        (member expected-file
+                                (append (alist-get 'daemonDiffModifiedFiles candidate) nil))
                         (cl-every
                          (lambda (text)
                            (agent-harbor-e2e--state-has-timeline-text-p candidate text))
@@ -1200,7 +1202,15 @@ async fn run_emacs_side_panel_state(
           ;; the refresh resequenced the accordion and reassigned focus.
           (setq agent-harbor-sidebar--selected-task-id {task_id_json})
           (agent-harbor-sidebar-refresh)
-          (setq state (agent-harbor-test-side-panel-state))
+          (setq state
+                (agent-harbor-e2e--wait-state
+                 20.0
+                 (lambda (candidate)
+                   (and (equal (alist-get 'selectedTaskId candidate) {task_id_json})
+                        (member expected-file
+                                (append (alist-get 'modifiedFiles candidate) nil))
+                        (member expected-file
+                                (append (alist-get 'daemonDiffModifiedFiles candidate) nil))))))
           (agent-harbor-e2e-print-json state))
       (agent-harbor-sidebar-stop-refresh)
       (agent-harbor-daemon-stop-monitor))))

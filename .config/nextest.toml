@@ -66,6 +66,10 @@ store-failure-output = true
 # Cap parallelism for FUSE/FSKit tests sharing a pre-existing mount.
 # Each test gets its own subdirectory so there's no data conflict.
 agentfs-shared-mount = { max-threads = 8 }
+# macOS AgentFS interpose tests share a singleton daemon status endpoint and
+# mutable preload/socket state. `serial_test` only coordinates within a single
+# test binary, so nextest must serialize the cross-binary interpose family.
+agentfs-interpose-singleton = { max-threads = 1 }
 # Serialize tests that invoke nested Cargo/Just commands at runtime. These tests
 # contend on Cargo cache and build-directory locks under workspace-wide load.
 nested-cargo = { max-threads = 1 }
@@ -119,6 +123,10 @@ snapshot-indicator-heavy = { max-threads = 1 }
 # Manual remote smoke tests launch real REST/mock servers and set their own
 # 90-second orchestration timeout; nextest must not terminate them first.
 manual-remote-smoke = { max-threads = 1 }
+# Remote-session tests spawn loopback ssh/daemon processes and assert startup
+# handshakes. Serialize them so full-workspace load does not starve daemon
+# ready-line and SpawnAck deadlines.
+remote-session-e2e = { max-threads = 1 }
 # ah-tui fuzz + soak tests render the full terminal UI under proptest, each
 # allocating a ~3.76 GB RSS working set (observed during the M33 measurement
 # pass against the ah-test-runner Tart Ubuntu guest). Two concurrent fuzz/soak
@@ -206,15 +214,23 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 filter = '''
-package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)
+package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
 | package(ah-cli) & binary(/sandbox_workspace_agentfs/)
 '''
+test-group = 'agentfs-interpose-singleton'
 # 180s x 4 = 720s.  Bumped from 120s x 3 = 360s because
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox;
 # under full-suite parallelism it competes for cores with everything else
 # and crosses the 360s ceiling even though it runs in ~200s in isolation.
 slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# repo_init_integration drives a full mock-provider agent session. It completes
+# comfortably in focused runs, but the workspace-wide schedule can push it past
+# nextest's default 60-second inactivity window.
+filter = 'package(ah-cli) & binary(repo_init_integration)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Match sandboxed matrix tests that run across multiple working copy modes and sandbox profiles.
@@ -244,6 +260,15 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # the M8 mock cells in the same file, which finish fast anyway) are affected.
 filter = 'package(ah-cli) & binary(remote_agent_matrix)'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
+
+[[profile.default.overrides]]
+filter = '''
+package(ah-remote-session)
+| package(ah-remote-session-daemon)
+| package(agentfs-e2e-tests) & binary(m8_remote_session_fs_view)
+'''
+test-group = 'remote-session-e2e'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Match all VM tests in ah-harness-vm package.
@@ -392,9 +417,19 @@ test-group = 'agentfs-shared-mount'
 
 [[profile.single.overrides]]
 filter = '''
-package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)
+package(ah-remote-session)
+| package(ah-remote-session-daemon)
+| package(agentfs-e2e-tests) & binary(m8_remote_session_fs_view)
+'''
+test-group = 'remote-session-e2e'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.single.overrides]]
+filter = '''
+package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
 | package(ah-cli) & binary(/sandbox_workspace_agentfs/)
 '''
+test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.single.overrides]]
