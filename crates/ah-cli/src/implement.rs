@@ -411,6 +411,21 @@ impl ImplementArgs {
         std::fs::write(&prompt_path, &prompt)
             .with_context(|| format!("failed to write driver prompt to {}", prompt_path.display()))?;
 
+        // Ensure a dedicated campaign REST server exists and export its URL to
+        // the supervisor as `AH_REMOTE_SERVER`. Without this, the supervisor's
+        // monitoring commands (`ah session list/show/logs/prompt/stop`,
+        // `ah task`) — and every inner `ah implement` it spawns — fall back to
+        // the ambient local daemon (default port 3001), which may be a foreign
+        // or stale daemon that knows nothing about this campaign's sessions (and
+        // whose sessions surface the `/tmp/workspace` placeholder). Pointing the
+        // whole `ah` surface at one shared campaign server makes the supervisor
+        // able to observe the implementers it launches, all with the correct
+        // in-place `workspace_path`. `ensure_server` honors `--remote-server`
+        // first, so an operator-supplied server is respected; otherwise we
+        // auto-start one and own its lifetime for the campaign's duration.
+        let (campaign_api_url, campaign_server) = self.ensure_server()?;
+        println!("Agentic campaign REST server: {campaign_api_url}");
+
         let launch_args = build_agentic_launch_args(
             &self.agent,
             self.model.as_deref(),
@@ -420,6 +435,13 @@ impl ImplementArgs {
         let mut cmd = std::process::Command::new(&ah_bin);
         cmd.args(&launch_args);
         cmd.current_dir(&workspace);
+
+        // Share the campaign server with the supervisor and, transitively, with
+        // every inner `ah implement`/`ah session`/`ah task` it runs. Both env
+        // vars are honored by `rest_cli::configured_base_url` and by
+        // `ensure_server` (`inherited_campaign_server_url`).
+        cmd.env(CAMPAIGN_SERVER_ENV, &campaign_api_url);
+        cmd.env(CAMPAIGN_SERVER_ENV_ALT, &campaign_api_url);
 
         // The supervising agent drives the campaign by invoking bare `ah …`
         // subcommands (implement, review, milestone, session). Those must
@@ -437,9 +459,18 @@ impl ImplementArgs {
             }
         }
 
-        let status = cmd
-            .status()
-            .map_err(|e| anyhow::anyhow!("Failed to launch agentic supervisor ({}): {e}", self.agent))?;
+        let status =
+            cmd.status().map_err(|e| {
+                anyhow::anyhow!("Failed to launch agentic supervisor ({}): {e}", self.agent)
+            });
+
+        // Tear down the campaign server we own (if any) regardless of outcome.
+        if let Some(mut child) = campaign_server {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        let status = status?;
         if !status.success() {
             anyhow::bail!(
                 "Agentic supervisor exited with status: {}",
@@ -552,6 +583,22 @@ impl ImplementArgs {
             return Ok((url.clone(), None));
         }
 
+        // Otherwise honor an inherited campaign server URL from the environment
+        // (`AH_REMOTE_SERVER` / `AH_REST_BASE_URL`). The agentic outer loop
+        // exports `AH_REMOTE_SERVER` for the supervisor it launches (see
+        // `run_agentic`); every inner `ah implement` the supervisor spawns then
+        // inherits it and registers its sessions with the SAME campaign server.
+        // This is what lets the supervisor's `ah session`/`ah task` monitoring
+        // observe the implementers it spawned, and keeps every session's
+        // `workspace_path` on the one shared server (avoiding the `/tmp/workspace`
+        // fallback that a mismatched/foreign daemon would surface). We only
+        // treat these as a server we should reuse — never one we own — so we
+        // return `None` for the child handle (the launcher that started it owns
+        // its lifetime).
+        if let Some(url) = inherited_campaign_server_url() {
+            return Ok((url, None));
+        }
+
         // Auto-start a local REST API server on a random port.
         let port = find_available_port()?;
         let bind_addr = format!("127.0.0.1:{}", port);
@@ -608,6 +655,32 @@ impl ImplementArgs {
 // ---------------------------------------------------------------------------
 // Port discovery
 // ---------------------------------------------------------------------------
+
+/// The environment variable an outer loop (e.g. the agentic supervisor) exports
+/// to point every inner `ah` command at one shared campaign REST server. It
+/// mirrors the `AH_REMOTE_SERVER` variable already honored by `ah session` /
+/// `ah task` via `rest_cli::configured_base_url`, so a single export makes the
+/// whole `ah` surface — implement, session, task — agree on the server.
+const CAMPAIGN_SERVER_ENV: &str = "AH_REMOTE_SERVER";
+
+/// Fallback campaign-server env var (also honored by `rest_cli`).
+const CAMPAIGN_SERVER_ENV_ALT: &str = "AH_REST_BASE_URL";
+
+/// Read an inherited campaign REST server base URL from the environment, if any.
+///
+/// Returns the first non-empty of `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`. Used
+/// by `ensure_server` so an inner `ah implement` reuses the outer loop's shared
+/// campaign server instead of auto-starting its own isolated one.
+fn inherited_campaign_server_url() -> Option<String> {
+    std::env::var(CAMPAIGN_SERVER_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var(CAMPAIGN_SERVER_ENV_ALT)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
 
 /// Find an available TCP port by binding to port 0 and reading back the
 /// OS-assigned port number.
@@ -2811,5 +2884,84 @@ mod tests {
         a.normalize_positional_file(Path::new("/repo"));
         assert_eq!(a.file, PathBuf::from(DEFAULT_MILESTONE_FILE));
         assert_eq!(a.milestones, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared campaign REST server inheritance (agentic loop -> inner implement)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn inherited_campaign_server_url_prefers_ah_remote_server() {
+        // Ensure a clean slate.
+        std::env::remove_var(CAMPAIGN_SERVER_ENV);
+        std::env::remove_var(CAMPAIGN_SERVER_ENV_ALT);
+        assert_eq!(inherited_campaign_server_url(), None);
+
+        std::env::set_var(CAMPAIGN_SERVER_ENV, "http://127.0.0.1:9911");
+        std::env::set_var(CAMPAIGN_SERVER_ENV_ALT, "http://127.0.0.1:1234");
+        assert_eq!(
+            inherited_campaign_server_url().as_deref(),
+            Some("http://127.0.0.1:9911"),
+            "AH_REMOTE_SERVER must take precedence over AH_REST_BASE_URL"
+        );
+
+        std::env::remove_var(CAMPAIGN_SERVER_ENV);
+        std::env::remove_var(CAMPAIGN_SERVER_ENV_ALT);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn inherited_campaign_server_url_falls_back_to_rest_base_url() {
+        std::env::remove_var(CAMPAIGN_SERVER_ENV);
+        std::env::set_var(CAMPAIGN_SERVER_ENV_ALT, "http://127.0.0.1:5678");
+        assert_eq!(
+            inherited_campaign_server_url().as_deref(),
+            Some("http://127.0.0.1:5678")
+        );
+        std::env::remove_var(CAMPAIGN_SERVER_ENV_ALT);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn inherited_campaign_server_url_ignores_blank_values() {
+        std::env::set_var(CAMPAIGN_SERVER_ENV, "   ");
+        std::env::remove_var(CAMPAIGN_SERVER_ENV_ALT);
+        assert_eq!(
+            inherited_campaign_server_url(),
+            None,
+            "whitespace-only values must be ignored, not treated as a server"
+        );
+        std::env::remove_var(CAMPAIGN_SERVER_ENV);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn ensure_server_reuses_inherited_campaign_server_without_spawning() {
+        // With AH_REMOTE_SERVER set and no --remote-server flag, ensure_server
+        // must reuse the inherited URL and NOT spawn a child (child is None).
+        std::env::remove_var(CAMPAIGN_SERVER_ENV_ALT);
+        std::env::set_var(CAMPAIGN_SERVER_ENV, "http://127.0.0.1:8891");
+        let args = args_with_positionals(None, None, DEFAULT_MILESTONE_FILE);
+        let (url, child) = args.ensure_server().unwrap();
+        assert_eq!(url, "http://127.0.0.1:8891");
+        assert!(
+            child.is_none(),
+            "inherited campaign server must be reused, not owned/spawned"
+        );
+        std::env::remove_var(CAMPAIGN_SERVER_ENV);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn ensure_server_prefers_explicit_remote_over_inherited_env() {
+        // An explicit --remote-server wins over the inherited env var.
+        std::env::set_var(CAMPAIGN_SERVER_ENV, "http://127.0.0.1:8891");
+        let mut args = args_with_positionals(None, None, DEFAULT_MILESTONE_FILE);
+        args.remote_server = Some("http://explicit.example:8080".to_string());
+        let (url, child) = args.ensure_server().unwrap();
+        assert_eq!(url, "http://explicit.example:8080");
+        assert!(child.is_none());
+        std::env::remove_var(CAMPAIGN_SERVER_ENV);
     }
 }
