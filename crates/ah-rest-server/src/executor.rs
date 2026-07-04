@@ -7,6 +7,9 @@
 //! queued → provisioning → running → completed/failed
 
 use crate::models::{DatabaseSessionStore, SessionStore};
+use crate::starting_point_image_launcher::{
+    ProviderNativeImageLaunchOutcome, ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
+};
 use ah_agents::{
     CommandTraceBridge, CommandTraceBridgeConfig,
     session_watchers::{SessionEntryType, SessionFileEvent},
@@ -486,9 +489,13 @@ pub struct TaskExecutor {
     ///
     /// When configured, `--starting-point clean` and `auto` misses can reuse the
     /// branch-maintenance service's per-key serialization before re-querying the
-    /// durable starting-point artifact store. Provider-native runtime launch is
-    /// still intentionally handled by the fail-closed image path below.
+    /// durable starting-point artifact store.
     launch_layer4_build_service: Option<Arc<BranchMaintenanceService>>,
+    /// Optional provider-native launcher for image-backed starting points.
+    ///
+    /// Production/default dependencies leave this unset so selecting an image
+    /// artifact still fails closed until Docker, VM, or cloud launchers are wired.
+    provider_native_image_launcher: Option<Arc<dyn ProviderNativeImageLauncher>>,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
@@ -614,6 +621,7 @@ impl TaskExecutor {
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
             launch_layer4_build_service: None,
+            provider_native_image_launcher: None,
             provisioning_lock: Arc::new(Mutex::new(())),
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
@@ -652,6 +660,15 @@ impl TaskExecutor {
         service: Arc<BranchMaintenanceService>,
     ) -> Self {
         self.launch_layer4_build_service = Some(service);
+        self
+    }
+
+    /// Configure a provider-native launcher for image-backed starting points.
+    pub fn with_provider_native_image_launcher(
+        mut self,
+        launcher: Arc<dyn ProviderNativeImageLauncher>,
+    ) -> Self {
+        self.provider_native_image_launcher = Some(launcher);
         self
     }
 
@@ -1086,6 +1103,7 @@ impl TaskExecutor {
             max_concurrent_tasks: self.max_concurrent_tasks,
             starting_point_provider: Arc::clone(&self.starting_point_provider),
             launch_layer4_build_service: self.launch_layer4_build_service.clone(),
+            provider_native_image_launcher: self.provider_native_image_launcher.clone(),
             provisioning_lock: Arc::clone(&self.provisioning_lock),
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
@@ -2010,6 +2028,43 @@ impl TaskExecutor {
                 store.record_usage(selected_starting_point_id).await.with_context(|| {
                     format!("record starting point usage for {selected_starting_point_id}")
                 })?;
+                if let Some(launcher) = self.provider_native_image_launcher.as_ref() {
+                    let request = ProviderNativeImageLaunchRequest {
+                        session_id: Some(session.id.trim().to_string()).filter(|id| !id.is_empty()),
+                        tenant,
+                        project_id: session.project_id.clone(),
+                        runtime_type: session.runtime.runtime_type.clone(),
+                        source_workspace_path: PathBuf::from(&source_path),
+                        working_copy_mode: parse_working_copy_mode(&working_copy_mode),
+                        selected_starting_point_id: selected_starting_point_id.clone(),
+                        selected_artifact_id: selected_artifact_id.clone(),
+                        artifact_kind: *artifact_kind,
+                        provider_ref: provider_ref.clone(),
+                    };
+                    let ProviderNativeImageLaunchOutcome { workspace_path } =
+                        launcher.launch_image_starting_point(request).await.with_context(|| {
+                            format!(
+                                "launch image-backed starting point '{selected_starting_point_id}' \
+                                 artifact '{selected_artifact_id}' for runtime {:?}",
+                                session.runtime.runtime_type
+                            )
+                        })?;
+                    if workspace_path.as_os_str().is_empty() {
+                        anyhow::bail!(
+                            "provider-native image launcher returned an empty workspace path for \
+                             image-backed starting point '{}' selected artifact '{}'",
+                            selected_starting_point_id,
+                            selected_artifact_id
+                        );
+                    }
+                    info!(
+                        selected_starting_point_id = %selected_starting_point_id,
+                        selected_artifact_id = %selected_artifact_id,
+                        workspace_path = %workspace_path.display(),
+                        "Provider-native image launcher materialized starting-point workspace"
+                    );
+                    return Ok(Some(workspace_path));
+                }
                 anyhow::bail!(
                     "image-backed starting point '{}' selected artifact '{}' ({}:{}), but this \
                      REST executor has no provider-native image launcher wired for runtime {:?}",
@@ -7430,6 +7485,37 @@ mod tests {
         Ok(log_dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4())))
     }
 
+    struct M64FakeImageLauncher {
+        workspace_path: PathBuf,
+        requests: tokio::sync::Mutex<Vec<ProviderNativeImageLaunchRequest>>,
+    }
+
+    impl M64FakeImageLauncher {
+        fn new(workspace_path: PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                workspace_path,
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn requests(&self) -> Vec<ProviderNativeImageLaunchRequest> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderNativeImageLauncher for M64FakeImageLauncher {
+        async fn launch_image_starting_point(
+            &self,
+            request: ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            self.requests.lock().await.push(request);
+            Ok(ProviderNativeImageLaunchOutcome {
+                workspace_path: self.workspace_path.clone(),
+            })
+        }
+    }
+
     struct M64LaunchResolver {
         commit: String,
     }
@@ -8251,6 +8337,127 @@ mod tests {
                 "selected_starting_point_id={}\nselected_artifact_id={}\nlog_path={}\n",
                 base_snapshot.id,
                 base_snapshot.content_id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_specific_image_backed_starting_point_with_injected_launcher()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_specific_image_backed_starting_point_with_injected_launcher",
+        )?;
+        std::fs::write(&log_path, b"starting M64 injected image launcher test\n")?;
+
+        let repo_url = "https://example.test/m64-specific-injected.git";
+        let commit = "def456m64specificinjected";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let launched_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let expected = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:specific-injected",
+            ))
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::new(launched_dir.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request(repo_url, "main", commit, Some(expected.id.clone()));
+        request.project_id = Some("m64-project".to_string());
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor.provision_workspace(&mut internal.session).await?;
+        assert_eq!(
+            workspace.as_deref(),
+            Some(launched_dir.path()),
+            "launcher workspace path should be returned for execution"
+        );
+
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, expected.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            expected.artifact_identity.as_deref().unwrap_or_default()
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("selected image must be exposed as first-class metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, expected.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            expected.artifact_identity.as_deref()
+        );
+        assert!(selection.fallback_reason.is_none());
+        assert!(internal.session.starting_point_fallback_reason.is_none());
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(
+            launch_requests.len(),
+            1,
+            "exactly one provider-native launch should be requested"
+        );
+        let launch_request = &launch_requests[0];
+        assert_eq!(
+            launch_request.session_id.as_deref(),
+            Some(session_ids[0].as_str())
+        );
+        assert_eq!(launch_request.tenant, TenantContext::default());
+        assert_eq!(launch_request.project_id.as_deref(), Some("m64-project"));
+        assert_eq!(launch_request.runtime_type, RuntimeType::Local);
+        assert_eq!(launch_request.source_workspace_path, source_dir.path());
+        assert_eq!(launch_request.working_copy_mode, WorkingCopyMode::InPlace);
+        assert_eq!(launch_request.selected_starting_point_id, expected.id);
+        assert_eq!(
+            launch_request.selected_artifact_id.as_str(),
+            expected.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert_eq!(
+            launch_request.artifact_kind,
+            StartingPointArtifactKind::OciImage
+        );
+        assert_eq!(launch_request.provider_ref.provider, "mock-image");
+        assert_eq!(
+            launch_request.provider_ref.reference,
+            "mock/layer4:specific-injected"
+        );
+
+        let used = store.get(&expected.id).await?.expect("starting point exists");
+        assert_eq!(used.use_count, 1);
+        assert_eq!(used.artifact_use_count, Some(1));
+        assert!(used.last_used_at.is_some());
+        assert!(used.artifact_last_used_at.is_some());
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={}\nsource_path={}\nworkspace_path={}\nprovider_ref={}:{}\nuse_count={}\nlog_path={}\n",
+                session_ids[0],
+                launch_request.source_workspace_path.display(),
+                launched_dir.path().display(),
+                launch_request.provider_ref.provider,
+                launch_request.provider_ref.reference,
+                used.use_count,
                 log_path.display()
             ),
         )?;

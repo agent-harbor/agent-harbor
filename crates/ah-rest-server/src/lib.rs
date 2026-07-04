@@ -62,6 +62,7 @@ pub mod service_activator;
 pub mod services;
 pub mod session_delivery;
 pub mod slack_inbound;
+pub mod starting_point_image_launcher;
 pub mod state;
 pub mod sudo_approvals;
 /// Session-Leadership-Migration M1 — server-side `switch-os` handoff

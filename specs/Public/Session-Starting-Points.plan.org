@@ -3655,8 +3655,10 @@
      - [ ] Make `--starting-point dirty` use source-only deltas when host and target environment differ
        - Partial: same-environment dirty image artifacts can be selected; cross-environment dirty image selection now fails closed with an explicit source-only-delta unsupported error instead of silently using the wrong artifact.
        - Missing: compute/transfer/apply source-only delta during provider-native image launch.
-     - [ ] Support specific image-backed starting-point IDs
-       - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; runtime launch fails closed until a provider-native launcher is available.
+     - [-] Support specific image-backed starting-point IDs
+       - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; default runtime launch still fails closed when no provider-native launcher is configured.
+       - Partial: REST `TaskExecutor` now accepts an injected provider-native image launcher; with a fake launcher configured, a selected image-backed artifact is materialized to the returned workspace path while preserving `baseSnapshot`, `startingPointSelection`, tenant/project/runtime/source context, provider-native ref, and usage recording.
+       - Missing: no concrete Docker/QEMU/cloud provider-native launcher is wired into production/default dependencies.
      - [ ] Wire `ah task`, `ah agent start`, and `ah review`
        - Partial: `ah task` preserves `auto`/`clean`/`dirty`/specific selectors through REST task creation; `ah review` continues to forward starting-point selectors to child launcher commands.
        - Partial: legacy `ah agent start` now uses the shared starting-point selector grammar, so explicit `--starting-point auto`, `clean`, and `dirty` are forwarded as `auto:<repo>`, `clean:<repo>`, and `dirty:<repo>` instead of dropping `auto` or collapsing modes to bare tokens. `--from-snapshot` remains exact pass-through and has priority.
@@ -3667,11 +3669,11 @@
        - Partial: fallback reasons are persisted on sessions and exposed as the optional `startingPointFallbackReason` REST/session metadata field.
        - Completed: REST `Session` and `TaskSessionInfo` now expose optional first-class `startingPointSelection` metadata with `kind`, `startingPointId`, `selectedArtifactIdentity`, and `fallbackReason`, so clients no longer need to decode `baseSnapshot` to read the selected starting point.
        - Completed: DB-backed sessions restore `startingPointSelection` from persisted `base_snapshot_id`, `starting_point_selection_kind`, `starting_point_artifact_identity`, and `starting_point_fallback_reason` after a cold `DatabaseSessionStore` read; the durable selection-kind discriminator preserves filesystem starting points with no artifact/fallback metadata without confusing ordinary AgentFS snapshots for starting-point selections. Task-session list projections and standalone WebUI Task Details DAG conversion preserve the field.
-       - Missing: provider-native image launches are still not wired, so image-backed launch paths cannot yet expose runtime-specific successful launch metadata beyond the selected artifact identity and fallback reason.
+       - Missing: concrete provider-native image launches are still not wired, so image-backed launch paths cannot yet expose runtime-specific successful launch metadata beyond the selected artifact identity, fallback reason, and injected launcher's workspace path.
      - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
        - Partial: multiple sessions querying the same existing artifact will select the same artifact id.
        - Partial: same-key launch-time clean build requests share the branch-maintenance per-key coordination path and select the same built artifact in executor-level tests.
-       - Missing: provider-native isolated writable workspace launch and an end-to-end multi-agent task verification are not implemented.
+       - Missing: concrete provider-native isolated writable workspace launch and an end-to-end multi-agent task verification are not implemented.
 
 *** Verification
      - test_name: test_launch_auto_selects_tracked_branch_image
@@ -3679,21 +3681,21 @@
        test_type: integration (mock image backend + task executor)
        mocks: mock image backend
        status: passed
-       verification: `just test-rust-single test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
+       verification: `just test-rust-package ah-rest-server test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
 
      - test_name: test_launch_clean_builds_layer4_on_miss_and_fails_closed
        description: `--starting-point clean` with no existing matching Layer-4 image invokes the launch-time build service, records and selects one image-backed artifact, exposes `baseSnapshot` / `startingPointSelection`, and then fails closed because provider-native runtime launch is still absent.
        test_type: integration (mock launch-time Layer-4 builder + task executor)
        mocks: in-memory database, DB-backed fake Layer-4 catalog, fake branch resolver, fake Layer-4 builder
        status: passed
-       verification: `just test-rust-single test_launch_clean_builds_layer4_on_miss_and_fails_closed` passed 1 test, 0 ignored.
+       verification: `just test-rust-package ah-rest-server test_launch_clean_builds_layer4_on_miss_and_fails_closed` passed 1 test, 0 ignored.
 
      - test_name: test_launch_clean_same_key_build_requests_share_layer4_artifact
        description: Two same-key clean launch misses coordinate through `BranchMaintenanceService`, produce one builder call, record one Layer-4 artifact, and both sessions select the same artifact id before failing closed at provider-native launch.
        test_type: integration (mock launch-time Layer-4 builder + task executor)
        mocks: in-memory database, DB-backed fake Layer-4 catalog, gated fake Layer-4 builder
        status: passed
-       verification: `just test-rust-single test_launch_clean_same_key_build_requests_share_layer4_artifact` passed 1 test, 0 ignored.
+       verification: `just test-rust-package ah-rest-server test_launch_clean_same_key_build_requests_share_layer4_artifact` passed 1 test, 0 ignored.
 
      - test_name: test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata
        description: Launch-time Layer-4 build failure is exposed as an explicit fallback reason, records no misleading image artifact, and leaves image-backed selection metadata unset.
@@ -3707,7 +3709,14 @@
        test_type: integration
        mocks: mock image backend
        status: passed
-       verification: `just test-rust-single test_launch_specific_image_backed_starting_point` passed 1 test, 0 ignored.
+       verification: `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point` passed 2 matching tests, 0 ignored.
+
+     - test_name: test_launch_specific_image_backed_starting_point_with_injected_launcher
+       description: A selected image-backed starting-point artifact launches through an injected provider-native image launcher, returns the materialized workspace path, and passes runtime/source/provider ref context to the launcher while recording usage.
+       test_type: integration
+       mocks: mock image backend, fake provider-native image launcher
+       status: passed
+       verification: `just test-rust-single test_launch_specific_image_backed_starting_point_with_injected_launcher` passed 1 test, 0 ignored; `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point` passed both the default fail-closed and injected-launcher specific-ID tests.
 
      - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed
        description: A dirty image-backed starting point built for the host fails closed for a devcontainer target until source-only delta launch support exists
@@ -3860,6 +3869,11 @@
        verification: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
 
      Evidence run on 2026-07-04:
+      - Verifier: `just test-rust-single test_launch_specific_image_backed_starting_point_with_injected_launcher` passed 1 test, 0 ignored.
+      - Verifier: `just test-rust-single test_launch_clean_builds_layer4_on_miss_and_fails_closed` passed 1 test, 0 ignored.
+      - Verifier: `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point` passed 2 tests, 0 ignored.
+      - Verifier: `just fmt-rust-check`, `git diff --check -- . ':!platform'`, and `just lint-rust` passed.
+      - Verifier: `just test-rust-package ah-rest-server` completed with 1132 passed, 1 failed, 9 skipped; the lone failure was `test_capabilities_endpoint_local` timing out while opening a SQLite migration pool. Isolated rerun with `just test-rust-package ah-rest-server test_capabilities_endpoint_local` passed 1 test, 0 ignored.
       - Verifier: `just test-rust-single starting_point_selector` passed 7 tests, 0 ignored; this included shared selector encoding/parsing, workspace selector decoding, REST selector preservation, and related selector boundary tests.
       - Verifier: `just test-rust-single test_cli_agent_start_starting_point` passed 4 tests, 0 ignored.
       - Verifier: `just test-rust-single test_cli_agent_start_from_snapshot_priority` passed 1 test, 0 ignored.
@@ -3919,10 +3933,10 @@
 
 *** Outstanding Tasks
     - Wire concrete Docker/QEMU/cloud Layer-4 builders into daemon production launch dependencies; launch-time build-on-miss remains unconfigured by default until then.
-    - Add a provider-native image launcher abstraction to materialize OCI/local VM/cloud VM artifacts into isolated writable workspaces; keep the current typed fail-closed behavior until then.
+    - Wire concrete Docker/QEMU/cloud provider-native image launchers into REST/default production dependencies; default task-launch dependencies remain fail-closed until then.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Implement source-only dirty delta launch for cross-environment targets using `ah-workspace-delta` compute plus the remote `/delta/apply` endpoint.
-    - Add provider-native successful launch metadata once image-backed starting points can be materialized into isolated writable runtime workspaces; current REST metadata stops at selected starting point id, selected artifact identity, and fallback reason.
+    - Add provider-native successful launch metadata once concrete image-backed starting points can be materialized into isolated writable runtime workspaces; current REST metadata stops at selected starting point id, selected artifact identity, fallback reason, and the executor's injected workspace path handoff.
     - Add an end-to-end multi-agent verification that proves one build is shared and each agent receives an isolated writable workspace.
 
 ** M65: Image GC, Safety Persistence, and Cost/Size Telemetry
