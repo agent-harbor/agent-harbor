@@ -77,7 +77,7 @@ const ACP_SPAWN_HEAVY_FILTER_FRAGMENTS: &[&str] = &[
     "package(launcher-commands-e2e)",
     "package(acp-client-runs-scenario)",
     "binary(/sandboxed_matrix/)",
-    "binary(/^(agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)",
+    "binary(/^(agent_session_capture_matrix|cross_client_resume|deployed_version_real_adapter_activation|event_capture|interrupted_subagent_resume|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)",
     "test(/^matrix_/)",
     "test(/via_local_harness/)",
     "test(/local_task_harness/)",
@@ -637,7 +637,12 @@ fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
     );
 
     for profile in ["default"] {
-        let filter = filter_for_group(&config, profile, "acp-spawn-heavy");
+        let overrides = overrides_for_group(&config, profile, "acp-spawn-heavy");
+        let filter = overrides
+            .iter()
+            .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             !filter.is_empty(),
             "profile.{profile} must assign tests to acp-spawn-heavy"
@@ -647,6 +652,28 @@ fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
                 filter.contains(fragment),
                 "profile.{profile} acp-spawn-heavy filter is missing required \
                  fragment:\n{fragment}\n\nCurrent filter:\n{filter}"
+            );
+        }
+
+        for override_table in overrides {
+            let Some(slow_timeout) =
+                override_table.get("slow-timeout").and_then(toml::Value::as_table)
+            else {
+                continue;
+            };
+            let period = slow_timeout
+                .get("period")
+                .and_then(toml::Value::as_str)
+                .and_then(|value| parse_timeout_duration(value).ok())
+                .expect("acp-spawn-heavy slow-timeout period must parse");
+            let terminate_after = slow_timeout
+                .get("terminate-after")
+                .and_then(toml::Value::as_integer)
+                .expect("acp-spawn-heavy slow-timeout terminate-after missing");
+            assert!(
+                period.as_secs().saturating_mul(terminate_after as u64) >= 240,
+                "profile.{profile} acp-spawn-heavy needs at least a 240s \
+                 slow-timeout budget under full-suite load"
             );
         }
     }
