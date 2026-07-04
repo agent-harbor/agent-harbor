@@ -1116,25 +1116,85 @@ fn live_codex_session_file_for_session_impl(
         agent_record_cmdline_matches_session(&cmdline, session_id).then_some(pid)
     })?;
 
-    linux_descendant_pids(recorder_pid)
+    let candidates =
+        linux_descendant_pids_with_depth(recorder_pid)
+            .into_iter()
+            .filter_map(|(pid, depth)| {
+                let env = linux_process_env(pid)?;
+                let pwd = env.get("PWD").map(PathBuf::from);
+                if pwd.as_deref() != Some(workspace_path) {
+                    return None;
+                }
+                if let Some(session_file) = linux_codex_session_file_from_process(pid) {
+                    return Some(LiveCodexSessionCandidate::new(
+                        session_file,
+                        LiveCodexSessionSource::OpenFile,
+                        depth,
+                    ));
+                }
+                let home = env.get("HOME").map(PathBuf::from)?;
+                newest_codex_session_file(&home).map(|path| {
+                    LiveCodexSessionCandidate::new(path, LiveCodexSessionSource::HomeScan, depth)
+                })
+            });
+    select_live_codex_session_file(candidates)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LiveCodexSessionSource {
+    OpenFile,
+    HomeScan,
+}
+
+#[cfg(target_os = "linux")]
+impl LiveCodexSessionSource {
+    fn rank(self) -> u8 {
+        match self {
+            Self::OpenFile => 0,
+            Self::HomeScan => 1,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LiveCodexSessionCandidate {
+    path: PathBuf,
+    source: LiveCodexSessionSource,
+    depth: usize,
+    modified: SystemTime,
+}
+
+#[cfg(target_os = "linux")]
+impl LiveCodexSessionCandidate {
+    fn new(path: PathBuf, source: LiveCodexSessionSource, depth: usize) -> Self {
+        let modified = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        Self {
+            path,
+            source,
+            depth,
+            modified,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_live_codex_session_file(
+    candidates: impl IntoIterator<Item = LiveCodexSessionCandidate>,
+) -> Option<PathBuf> {
+    candidates
         .into_iter()
-        .filter_map(|pid| {
-            let env = linux_process_env(pid)?;
-            let pwd = env.get("PWD").map(PathBuf::from);
-            if pwd.as_deref() != Some(workspace_path) {
-                return None;
-            }
-            if let Some(session_file) = linux_codex_session_file_from_process(pid) {
-                return Some(session_file);
-            }
-            let home = env.get("HOME").map(PathBuf::from)?;
-            newest_codex_session_file(&home)
+        .min_by(|left, right| {
+            left.source
+                .rank()
+                .cmp(&right.source.rank())
+                .then_with(|| left.depth.cmp(&right.depth))
+                .then_with(|| right.modified.cmp(&left.modified))
         })
-        .max_by_key(|path| {
-            fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-        })
+        .map(|candidate| candidate.path)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1200,7 +1260,7 @@ fn linux_process_cmdlines() -> Vec<(u32, Vec<String>)> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_descendant_pids(root_pid: u32) -> Vec<u32> {
+fn linux_descendant_pids_with_depth(root_pid: u32) -> Vec<(u32, usize)> {
     let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -1216,14 +1276,15 @@ fn linux_descendant_pids(root_pid: u32) -> Vec<u32> {
     }
 
     let mut descendants = Vec::new();
-    let mut queue = VecDeque::from([root_pid]);
-    while let Some(parent_pid) = queue.pop_front() {
+    let mut queue = VecDeque::from([(root_pid, 0usize)]);
+    while let Some((parent_pid, parent_depth)) = queue.pop_front() {
         let Some(children) = children_by_parent.get(&parent_pid) else {
             continue;
         };
         for child in children {
-            descendants.push(*child);
-            queue.push_back(*child);
+            let depth = parent_depth + 1;
+            descendants.push((*child, depth));
+            queue.push_back((*child, depth));
         }
     }
     descendants
@@ -5979,7 +6040,7 @@ mod session_logs_tests {
         );
         let base = DateTime::<Utc>::from_timestamp_millis(1_783_159_000_000).unwrap();
         let ts = DateTime::<Utc>::from_timestamp_millis(1_783_159_789_567).unwrap();
-        let message = format!("[codex:agent] {}", vec!["live progress"; 12].join(" "));
+        let message = format!("[codex:agent] {}", ["live progress"; 12].join(" "));
         let events = live_native_session_log_entries_to_events(vec![LogEntry {
             level: LogLevel::Info,
             message: message.clone(),
@@ -6001,6 +6062,64 @@ mod session_logs_tests {
             moments[0].label,
             message.chars().take(80).collect::<String>(),
             "timeline label remains compact while description keeps full monitor text; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_codex_session_selection_prefers_open_rollout_over_wrapper_home_scan() {
+        let log_path = write_test_log(
+            "live-codex-session-selection-prefers-open-rollout",
+            "verifies live Codex monitoring follows the agent process file, not a wrapper HOME scan\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent_open_file = temp.path().join("rollout-2026-07-04T10-00-00-parent.jsonl");
+        let newer_home_scan = temp.path().join("rollout-2026-07-04T10-10-00-unrelated.jsonl");
+        fs::write(&parent_open_file, "{}\n").expect("write parent rollout");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&newer_home_scan, "{}\n").expect("write home scan rollout");
+
+        let selected = select_live_codex_session_file([
+            LiveCodexSessionCandidate::new(newer_home_scan, LiveCodexSessionSource::HomeScan, 1),
+            LiveCodexSessionCandidate::new(
+                parent_open_file.clone(),
+                LiveCodexSessionSource::OpenFile,
+                2,
+            ),
+        ]);
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(parent_open_file.as_path()),
+            "live Codex monitoring should prefer the session file opened by Codex over a shallower wrapper HOME scan; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_codex_session_selection_ignores_newer_nested_agent_rollout() {
+        let log_path = write_test_log(
+            "live-codex-session-selection-ignores-nested-agent",
+            "verifies nested test-agent Codex transcripts do not replace the monitored task transcript\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent = temp.path().join("rollout-2026-07-04T10-00-00-parent.jsonl");
+        let nested = temp.path().join("rollout-2026-07-04T10-10-00-nested.jsonl");
+        fs::write(&parent, "{}\n").expect("write parent rollout");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&nested, "{}\n").expect("write nested rollout");
+
+        let selected = select_live_codex_session_file([
+            LiveCodexSessionCandidate::new(parent.clone(), LiveCodexSessionSource::OpenFile, 2),
+            LiveCodexSessionCandidate::new(nested, LiveCodexSessionSource::OpenFile, 8),
+        ]);
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(parent.as_path()),
+            "live Codex monitoring should keep following the nearer task agent when tests launch nested Codex agents; {}",
             log_failure_hint(&log_path)
         );
     }
