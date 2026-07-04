@@ -6,7 +6,7 @@
 //! This module implements the task lifecycle state machine:
 //! queued → provisioning → running → completed/failed
 
-use crate::models::{DatabaseSessionStore, SessionStore};
+use crate::models::{DatabaseSessionStore, InternalSession, SessionStore};
 use crate::starting_point_image_launcher::{
     ProviderNativeImageLaunchHandoff, ProviderNativeImageLaunchOutcome,
     ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
@@ -99,6 +99,61 @@ fn rest_session_socket_path(session_id: &str) -> PathBuf {
     #[cfg(windows)]
     {
         std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkspaceProvisioningOutcome {
+    LocalExecution {
+        provisioned_workspace: Option<PathBuf>,
+    },
+    RemoteRestExecution {
+        target_rest_url: String,
+        target_workspace_identity: String,
+    },
+}
+
+impl WorkspaceProvisioningOutcome {
+    fn local(provisioned_workspace: Option<PathBuf>) -> Self {
+        Self::LocalExecution {
+            provisioned_workspace,
+        }
+    }
+
+    fn remote_rest(
+        target_rest_url: impl Into<String>,
+        target_workspace_identity: impl Into<String>,
+    ) -> Result<Self> {
+        let target_rest_url = target_rest_url.into().trim().to_string();
+        let target_workspace_identity = target_workspace_identity.into().trim().to_string();
+        if target_rest_url.is_empty() {
+            anyhow::bail!("remote provider-native launch returned an empty target REST URL");
+        }
+        if target_workspace_identity.is_empty() {
+            anyhow::bail!("remote provider-native launch returned an empty workspace identity");
+        }
+        Ok(Self::RemoteRestExecution {
+            target_rest_url,
+            target_workspace_identity,
+        })
+    }
+
+    #[cfg(test)]
+    fn into_local_workspace(self) -> Result<Option<PathBuf>> {
+        match self {
+            Self::LocalExecution {
+                provisioned_workspace,
+            } => Ok(provisioned_workspace),
+            Self::RemoteRestExecution {
+                target_rest_url,
+                target_workspace_identity,
+            } => anyhow::bail!(
+                "expected local workspace provisioning outcome, got target REST access point '{}' \
+                 with workspace identity '{}'",
+                target_rest_url,
+                target_workspace_identity
+            ),
+        }
     }
 }
 
@@ -1418,42 +1473,47 @@ impl TaskExecutor {
         // Provision workspace
         let provisioned_workspace =
             match self.provision_workspace(&mut internal_session.session).await {
-                Ok(workspace_path) => workspace_path,
+                Ok(WorkspaceProvisioningOutcome::LocalExecution {
+                    provisioned_workspace,
+                }) => provisioned_workspace,
+                Ok(WorkspaceProvisioningOutcome::RemoteRestExecution {
+                    target_rest_url,
+                    target_workspace_identity,
+                }) => {
+                    let error = anyhow::anyhow!(
+                        "remote provider-native launch succeeded at target REST access point '{}' \
+                         with workspace identity '{}', but target REST task dispatch is not wired \
+                         for this REST executor path; refusing to spawn a host-local agent process",
+                        target_rest_url,
+                        target_workspace_identity
+                    );
+                    error!(
+                        "Workspace routing failed for task {}: {}",
+                        session_id, error
+                    );
+                    self.fail_task_start_after_workspace_error(
+                        session_id,
+                        &mut internal_session,
+                        &working_copy_mode_str,
+                        needs_async_provisioning,
+                        &error,
+                    )
+                    .await?;
+                    return Err(error);
+                }
                 Err(e) => {
                     error!(
                         "Workspace provisioning failed for task {}: {}",
                         session_id, e
                     );
-                    internal_session.session.status = SessionStatus::Failed;
-                    self.session_store.update_session(session_id, &internal_session).await?;
-
-                    // Emit workspace error event if provisioning was attempted
-                    if needs_async_provisioning {
-                        let _ = self
-                            .session_store
-                            .add_session_event(
-                                session_id,
-                                SessionEvent::workspace_error(
-                                    &working_copy_mode_str,
-                                    None,
-                                    &e.to_string(),
-                                    chrono::Utc::now().timestamp_millis() as u64,
-                                ),
-                            )
-                            .await;
-                    }
-
-                    // Send status event so clients know the task failed
-                    let _ = self
-                        .session_store
-                        .add_session_event(
-                            session_id,
-                            SessionEvent::status(
-                                SessionStatus::Failed,
-                                chrono::Utc::now().timestamp_millis() as u64,
-                            ),
-                        )
-                        .await;
+                    self.fail_task_start_after_workspace_error(
+                        session_id,
+                        &mut internal_session,
+                        &working_copy_mode_str,
+                        needs_async_provisioning,
+                        &e,
+                    )
+                    .await?;
                     return Err(e);
                 }
             };
@@ -1827,6 +1887,48 @@ impl TaskExecutor {
         Ok(())
     }
 
+    async fn fail_task_start_after_workspace_error(
+        &self,
+        session_id: &str,
+        internal_session: &mut InternalSession,
+        working_copy_mode_str: &str,
+        needs_async_provisioning: bool,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        internal_session.session.status = SessionStatus::Failed;
+        self.session_store.update_session(session_id, internal_session).await?;
+
+        // Emit workspace error event if provisioning was attempted.
+        if needs_async_provisioning {
+            let _ = self
+                .session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::workspace_error(
+                        working_copy_mode_str,
+                        None,
+                        &error.to_string(),
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+        }
+
+        // Send status event so clients know the task failed.
+        let _ = self
+            .session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::status(
+                    SessionStatus::Failed,
+                    chrono::Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await;
+
+        Ok(())
+    }
+
     /// Start the command trace bridge for a session.
     ///
     /// Creates a Unix socket and starts a CommandTraceBridge that listens for
@@ -2114,8 +2216,11 @@ impl TaskExecutor {
     /// create the branch but the agent would then run in-place without binding, causing
     /// writes to leak to the source.
     ///
-    /// Returns the provisioned workspace path which should be stored in session.workspace.mount_path.
-    async fn provision_workspace(&self, session: &mut Session) -> Result<Option<PathBuf>> {
+    /// Returns where the task should execute after workspace provisioning.
+    async fn provision_workspace(
+        &self,
+        session: &mut Session,
+    ) -> Result<WorkspaceProvisioningOutcome> {
         let working_copy_mode = session.workspace.snapshot_provider.clone();
         let source_path = session.workspace.mount_path.clone();
         let launch_starting_point = self.resolve_session_starting_point_launch(session).await?;
@@ -2217,17 +2322,17 @@ impl TaskExecutor {
                             target_rest_url,
                             target_workspace_identity,
                         } => {
-                            anyhow::bail!(
-                                "remote provider-native launch succeeded for image-backed starting \
-                                 point '{}' selected artifact '{}' at target REST access point '{}' \
-                                 with workspace identity '{}', but task dispatch through target REST \
-                                 is not wired for this REST executor path; refusing to treat the \
-                                 remote workspace identity as a host-local workspace path",
-                                selected_starting_point_id,
-                                selected_artifact_id,
+                            return WorkspaceProvisioningOutcome::remote_rest(
                                 target_rest_url,
-                                target_workspace_identity
-                            );
+                                target_workspace_identity,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "validate remote provider-native handoff for image-backed \
+                                     starting point '{selected_starting_point_id}' selected \
+                                     artifact '{selected_artifact_id}'"
+                                )
+                            });
                         }
                     };
                     if workspace_path.as_os_str().is_empty() {
@@ -2244,7 +2349,7 @@ impl TaskExecutor {
                         workspace_path = %workspace_path.display(),
                         "Provider-native image launcher materialized starting-point workspace"
                     );
-                    return Ok(Some(workspace_path));
+                    return Ok(WorkspaceProvisioningOutcome::local(Some(workspace_path)));
                 }
                 anyhow::bail!(
                     "image-backed starting point '{}' selected artifact '{}' ({}:{}), but this \
@@ -2462,26 +2567,26 @@ impl TaskExecutor {
                     binary_files_written = outcome.binary_files_written,
                     "Applied source-only delta to cross-environment dirty starting-point workspace"
                 );
-                if let (Some(target_rest_url), Some(target_workspace_identity)) = (
-                    remote_target_rest_url.as_deref(),
-                    remote_target_workspace_identity.as_deref(),
-                ) {
-                    anyhow::bail!(
-                        "remote provider-native launch succeeded for dirty starting point '{}' \
-                         selected artifact '{}' by applying source-only delta to clean starting \
-                         point '{}' selected artifact '{}' through target REST access point '{}' \
-                         with workspace identity '{}', but task dispatch through target REST is not \
-                         wired for this REST executor path; refusing to treat the remote workspace \
-                         identity as a host-local workspace path",
-                        selected_dirty_starting_point_id,
-                        selected_dirty_artifact_id,
-                        selected_clean_starting_point_id,
-                        selected_clean_artifact_id,
+                if let (Some(target_rest_url), Some(target_workspace_identity)) =
+                    (remote_target_rest_url, remote_target_workspace_identity)
+                {
+                    return WorkspaceProvisioningOutcome::remote_rest(
                         target_rest_url,
-                        target_workspace_identity
-                    );
+                        target_workspace_identity,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "validate remote provider-native handoff for dirty starting point \
+                             '{selected_dirty_starting_point_id}' selected artifact \
+                             '{selected_dirty_artifact_id}' after applying source-only delta to \
+                             clean starting point '{selected_clean_starting_point_id}' selected \
+                             artifact '{selected_clean_artifact_id}'"
+                        )
+                    });
                 }
-                return Ok(Some(target_workspace_path));
+                return Ok(WorkspaceProvisioningOutcome::local(Some(
+                    target_workspace_path,
+                )));
             }
             ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
                 selected_starting_point_id,
@@ -2547,7 +2652,7 @@ impl TaskExecutor {
                     &working_copy_mode
                 }
             );
-            return Ok(None);
+            return Ok(WorkspaceProvisioningOutcome::local(None));
         }
 
         // For other modes, we need to call `ah agent workspace prepare` to provision
@@ -2662,7 +2767,9 @@ impl TaskExecutor {
             workspace_output.provider
         );
 
-        Ok(Some(workspace_output.exec_path))
+        Ok(WorkspaceProvisioningOutcome::local(Some(
+            workspace_output.exec_path,
+        )))
     }
 
     /// Checkout repository and prepare workspace for agent execution
@@ -8862,7 +8969,10 @@ mod tests {
         let mut internal =
             session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-        let workspace = executor.provision_workspace(&mut internal.session).await?;
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?;
         assert_eq!(
             workspace.as_deref(),
             Some(launched_dir.path()),
@@ -8935,14 +9045,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_launch_clean_remote_rest_handoff_fails_closed_before_host_execution()
+    async fn test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome()
     -> anyhow::Result<()> {
-        let log_path = m64_log_path(
-            "test_launch_clean_remote_rest_handoff_fails_closed_before_host_execution",
-        )?;
+        let log_path =
+            m64_log_path("test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome")?;
         std::fs::write(
             &log_path,
-            b"starting M64 remote REST handoff fail-closed test\n",
+            b"starting M64 remote REST handoff typed provisioning test\n",
         )?;
 
         let repo_url = "https://example.test/m64-clean-remote-rest-handoff.git";
@@ -8990,24 +9099,15 @@ mod tests {
         let mut internal =
             session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-        let err = executor
-            .provision_workspace(&mut internal.session)
-            .await
-            .expect_err("remote REST-only handoff must not be treated as host-local");
+        let outcome = executor.provision_workspace(&mut internal.session).await?;
 
-        assert!(
-            err.to_string().contains("remote provider-native launch succeeded"),
-            "unexpected error: {err:#}"
-        );
-        assert!(
-            err.to_string().contains("task dispatch through target REST is not wired"),
-            "error should identify the missing target REST dispatch path: {err:#}"
-        );
-        assert!(
-            err.to_string().contains(
-                "refusing to treat the remote workspace identity as a host-local workspace path"
-            ),
-            "error should reject host-local execution of the remote identity: {err:#}"
+        assert_eq!(
+            outcome,
+            WorkspaceProvisioningOutcome::RemoteRestExecution {
+                target_rest_url: target_rest_url.clone(),
+                target_workspace_identity: remote_workspace_identity.to_string_lossy().to_string(),
+            },
+            "provisioning should preserve remote REST handoff metadata without inventing a local path"
         );
         assert!(
             !remote_workspace_identity.exists(),
@@ -9042,11 +9142,118 @@ mod tests {
         std::fs::write(
             &log_path,
             format!(
-                "selected_starting_point_id={}\ntarget_rest_url={}\nremote_workspace_identity={}\nerror={}\nlog_path={}\n",
+                "selected_starting_point_id={}\ntarget_rest_url={}\nremote_workspace_identity={}\noutcome={:?}\nlog_path={}\n",
                 devcontainer_image.id,
                 target_rest_url,
                 remote_workspace_identity.display(),
-                err,
+                outcome,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_fails_closed_before_host_execution()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_fails_closed_before_host_execution",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff task routing fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-remote-rest-start-task.git";
+        let commit = "abc123m64cleanremotestarttask";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest-start-task",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = "http://127.0.0.1:65531".to_string();
+        let target_workspace_identity = "remote-workspace://clean-start-task".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            target_workspace_identity.clone(),
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        let err = executor
+            .start_task(session_id)
+            .await
+            .expect_err("remote REST-only handoff must fail closed at task routing");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("target REST task dispatch is not wired"),
+            "error should identify the missing target REST dispatch path: {message}"
+        );
+        assert!(
+            message.contains(&target_rest_url),
+            "error should include the target REST URL: {message}"
+        );
+        assert!(
+            message.contains(&target_workspace_identity),
+            "error should include the target workspace identity: {message}"
+        );
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("session should remain persisted after routing failure");
+        assert_eq!(internal.session.status, SessionStatus::Failed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&devcontainer_image.id)
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "start_task should persist a failed status event: {events:?}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "remote routing failure must not create a running task handle"
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nerror={message}\nevent_count={}\nlog_path={}\n",
+                events.len(),
                 log_path.display()
             ),
         )?;
@@ -9343,7 +9550,10 @@ mod tests {
         let mut internal =
             session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-        let workspace = executor.provision_workspace(&mut internal.session).await?;
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?;
         assert!(
             workspace.is_none(),
             "clean build failure should fall back to in-place filesystem selector"
@@ -9418,7 +9628,10 @@ mod tests {
         let mut internal =
             session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-        let workspace = executor.provision_workspace(&mut internal.session).await?;
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?;
         assert!(
             workspace.is_none(),
             "in-place provisioning should not prepare a filesystem path"
@@ -9566,7 +9779,10 @@ mod tests {
         let mut internal =
             session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-        let workspace = executor.provision_workspace(&mut internal.session).await?;
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?;
         assert_eq!(
             workspace.as_deref(),
             Some(launched_dir.path()),
@@ -9708,6 +9924,7 @@ mod tests {
             let workspace = executor
                 .provision_workspace(&mut internal.session)
                 .await?
+                .into_local_workspace()?
                 .expect("provider-native image launcher should return a workspace path");
             assert!(
                 workspace.starts_with(launched_root.path()),
@@ -10024,6 +10241,7 @@ mod tests {
         let workspace = executor
             .provision_workspace(&mut internal.session)
             .await?
+            .into_local_workspace()?
             .expect("cross-environment dirty launch should return a materialized workspace");
         assert_eq!(workspace, launched_workspace);
         assert_eq!(
@@ -10253,6 +10471,7 @@ mod tests {
         let workspace = executor
             .provision_workspace(&mut internal.session)
             .await?
+            .into_local_workspace()?
             .expect("cross-environment dirty launch should return a materialized workspace");
 
         assert_eq!(workspace, launched_workspace);
@@ -10315,6 +10534,181 @@ mod tests {
                 clean_image.id,
                 base_url,
                 workspace.display(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_dirty_remote_rest_source_only_delta_applies_then_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_dirty_remote_rest_source_only_delta_applies_then_fails_closed",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty remote REST source-only delta routing fail-closed test\n",
+        )?;
+
+        let source_dir = tempfile::tempdir()?;
+        let source_path = source_dir.path();
+        m64_git(source_path, &["init", "--quiet"])?;
+        m64_git(source_path, &["checkout", "-b", "main"])?;
+        m64_git(source_path, &["config", "user.email", "m64@example.test"])?;
+        m64_git(source_path, &["config", "user.name", "M64 Test"])?;
+        std::fs::write(source_path.join("src.txt"), "clean source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "clean staged\n")?;
+        m64_git(source_path, &["add", "src.txt", "staged.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "initial"])?;
+        let ancestor_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(
+            source_path.join("committed.txt"),
+            "committed dirty source\n",
+        )?;
+        m64_git(source_path, &["add", "committed.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "committed delta"])?;
+        let dirty_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+        std::fs::write(source_path.join("src.txt"), "dirty source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "dirty staged\n")?;
+        m64_git(source_path, &["add", "staged.txt"])?;
+
+        let repo_url = "https://example.test/m64-dirty-remote-rest-start-task.git";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                &dirty_commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-remote-rest-start-task",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    &ancestor_commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest-start-task",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let (base_url, remote_state, server_handle) =
+            start_m64_remote_delta_server(M64RemoteDeltaApplyResponse {
+                success: true,
+                layers_applied: 3,
+                untracked_files_written: 0,
+                binary_files_written: 0,
+                error: None,
+                conflict_layer: None,
+            })
+            .await?;
+        let target_workspace_identity = "remote-workspace://dirty-start-task".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            base_url.clone(),
+            target_workspace_identity.clone(),
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_source_only_delta_applier(Arc::new(RestSourceOnlyDeltaApplier::new()));
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            &dirty_commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_path.to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        let err = executor
+            .start_task(session_id)
+            .await
+            .expect_err("remote dirty handoff must fail closed at task routing");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("target REST task dispatch is not wired"),
+            "error should identify missing remote dispatch: {message}"
+        );
+        assert!(
+            message.contains(&base_url),
+            "error should include target REST URL: {message}"
+        );
+        assert!(
+            message.contains(&target_workspace_identity),
+            "error should include remote workspace identity: {message}"
+        );
+        let received = remote_state.received.lock().await;
+        assert_eq!(
+            received.len(),
+            1,
+            "dirty remote handoff should apply the source-only delta before routing failure"
+        );
+        let remote_request = &received[0];
+        assert_eq!(remote_request.workspace_path, target_workspace_identity);
+        assert_eq!(remote_request.delta.ancestor_commit, ancestor_commit);
+        assert_eq!(remote_request.delta.head_commit, dirty_commit);
+        assert!(
+            remote_request
+                .delta
+                .committed_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("committed dirty source")),
+            "remote delta request should include committed changes"
+        );
+        drop(received);
+
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("session should remain persisted after routing failure");
+        assert_eq!(internal.session.status, SessionStatus::Failed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&dirty_image.id)
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "start_task should persist a failed status event: {events:?}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "remote dirty routing failure must not create a running task handle"
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launch_requests[0].selected_starting_point_id,
+            clean_image.id
+        );
+
+        server_handle.abort();
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ndirty_starting_point_id={}\nclean_starting_point_id={}\nrest_url={base_url}\nworkspace_identity={}\nerror={message}\nevent_count={}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                target_workspace_identity,
+                events.len(),
                 log_path.display()
             ),
         )?;

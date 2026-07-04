@@ -3657,14 +3657,14 @@
        - Partial: same-environment dirty image artifacts can be selected; when no compatible dirty image exists but a source-matching dirty image exists for another execution environment, REST now uses the injected source-only delta launch path when a nearest compatible clean target-runtime ancestor, provider-native launcher, and delta applier are available, and otherwise fails closed with an explicit reason instead of silently falling back to a filesystem dirty selector.
        - Completed: executor-level cross-environment dirty launch now selects the nearest compatible clean image-backed ancestor for the target runtime, computes a source-only `ah-workspace-delta` payload from the host workspace against the selected clean ancestor commit, launches the clean image via the injected `ProviderNativeImageLauncher`, and applies the payload through an injected `SourceOnlyDeltaApplier`.
        - Completed: default REST task-launch dependencies now wire a concrete REST-backed source-only delta applier that calls the target environment's `/api/v1/delta/apply` endpoint using REST metadata returned by the provider-native launcher, and fails closed when that URL is absent or the remote response reports a conflict/failure.
-       - Completed: provider-native launch outcomes now distinguish executor-visible local workspace handoff from remote REST access-point handoff; remote dirty launches validate a usable target REST URL before remote delta application and do not return the remote workspace identity as a host-local path.
+       - Completed: provider-native launch outcomes now distinguish executor-visible local workspace handoff from remote REST access-point handoff; REST `TaskExecutor::provision_workspace` carries that distinction internally with a typed local-vs-remote provisioning outcome. Remote dirty launches validate a usable target REST URL and workspace identity before remote delta application, apply the source-only delta through `/api/v1/delta/apply`, and return the remote handoff without treating the remote workspace identity as a host-local path.
        - Completed: explicit cross-environment `--starting-point dirty` no longer falls through to the legacy filesystem `dirty` selector when no source-matching dirty image-backed record exists.
        - Missing: concrete Docker/QEMU/cloud provider-native launchers are not wired into production/default dependencies, so no production launcher yet materializes a runtime workspace or returns an actual target REST URL.
        - Missing: dispatching the task itself through the target environment's REST access point remains unwired after remote provider-native launch.
      - [-] Support specific image-backed starting-point IDs
        - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; default runtime launch still fails closed when no provider-native launcher is configured.
        - Partial: REST `TaskExecutor` now accepts an injected provider-native image launcher; with a fake launcher configured, a selected image-backed artifact is materialized to a typed local workspace handoff while preserving `baseSnapshot`, `startingPointSelection`, tenant/project/runtime/source context, provider-native ref, and usage recording.
-       - Completed: if an injected launcher returns a remote REST-only handoff, REST `TaskExecutor::provision_workspace` fails closed with an explicit "task dispatch through target REST is not wired" error instead of treating the remote workspace identity as a host-local path.
+       - Completed: if an injected launcher returns a remote REST-only handoff, REST `TaskExecutor::provision_workspace` returns a typed remote REST provisioning outcome; `TaskExecutor::start_task` now fails closed at the task routing layer with an explicit "target REST task dispatch is not wired" error, records a failed session status event, and does not spawn a host-local agent process.
        - Missing: no concrete Docker/QEMU/cloud provider-native launcher is wired into production/default dependencies.
      - [ ] Wire `ah task`, `ah agent start`, and `ah review`
        - Partial: `ah task` preserves `auto`/`clean`/`dirty`/specific selectors through REST task creation; `ah review` continues to forward starting-point selectors to child launcher commands.
@@ -3698,12 +3698,19 @@
        status: passed
        verification: `just test-rust-single test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
 
-     - test_name: test_launch_clean_remote_rest_handoff_fails_closed_before_host_execution
-       description: A selected image-backed devcontainer artifact whose launcher returns only target REST access metadata fails closed before host-local execution, with an explicit remote dispatch-not-wired error.
-       test_type: integration (executor-level fake provider-native remote REST handoff)
+     - test_name: test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome
+       description: A selected image-backed devcontainer artifact whose launcher returns only target REST access metadata produces a typed remote REST provisioning outcome without creating or returning a host-local workspace path.
+       test_type: integration (executor-level fake provider-native remote REST provisioning handoff)
        mocks: in-memory database, mock image backend, fake provider-native image launcher
        status: passed
-       verification: `just test-rust-package ah-rest-server test_launch_clean_remote_rest_handoff_fails_closed_before_host_execution` passed 1 test, 0 ignored.
+       verification: `just test-rust-package ah-rest-server --lib test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome` passed 1 test, 0 ignored.
+
+     - test_name: test_start_task_clean_remote_rest_handoff_fails_closed_before_host_execution
+       description: A selected image-backed devcontainer artifact whose launcher returns only target REST access metadata fails closed in `TaskExecutor::start_task` before host-local execution, with an explicit target REST dispatch-not-wired error, failed session status, failed status event, and no running task handle.
+       test_type: integration (executor-level task routing fail-closed verification)
+       mocks: in-memory database, mock image backend, fake provider-native image launcher
+       status: passed
+       verification: `just test-rust-package ah-rest-server --lib test_start_task_clean_remote_rest_handoff_fails_closed_before_host_execution` passed 1 test, 0 ignored.
 
      - test_name: test_launch_clean_builds_layer4_on_miss_and_fails_closed
        description: `--starting-point clean` with no existing matching Layer-4 image invokes the launch-time build service, records and selects one image-backed artifact, exposes `baseSnapshot` / `startingPointSelection`, and then fails closed because provider-native runtime launch is still absent.
@@ -3961,7 +3968,8 @@
       - `just test-rust-single test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata` passed 1 test, 0 ignored.
       - `just test-rust-single test_launch_clean_sets_fallback_reason_when_image_artifact_missing` passed 1 test, 0 ignored.
       - `just test-rust-single default_task_executor_does_not_wire_unsupported_launch_layer4_service` passed 1 test, 0 ignored.
-      - `just test-rust-package ah-rest-server test_launch_clean_remote_rest_handoff_fails_closed_before_host_execution` passed 1 test, 0 ignored.
+      - `just test-rust-package ah-rest-server --lib test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome` passed 1 test, 0 ignored.
+      - `just test-rust-package ah-rest-server --lib test_start_task_clean_remote_rest_handoff_fails_closed_before_host_execution` passed 1 test, 0 ignored.
       - `just test-rust-package ah-rest-server test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
       - `just test-rust-package ah-rest-server test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_applier` passed 1 test, 0 ignored.
       - `just fmt-rust-check` passed.
@@ -4005,7 +4013,7 @@
 *** Outstanding Tasks
     - Wire concrete Docker/QEMU/cloud Layer-4 builders into daemon production launch dependencies; launch-time build-on-miss remains unconfigured by default until then.
     - Wire concrete Docker/QEMU/cloud provider-native image launchers into REST/default production dependencies; default task-launch dependencies remain fail-closed until then.
-    - Wire task dispatch through target environment REST access points for provider-native remote handoffs; current `TaskExecutor::provision_workspace` rejects remote REST-only handoffs after launch instead of executing locally.
+    - Wire task dispatch through target environment REST access points for provider-native remote handoffs; current `TaskExecutor::provision_workspace` can represent remote REST handoffs, but `TaskExecutor::start_task` still fails closed before execution because target REST task dispatch is not wired.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Wire concrete provider-native launchers to expose target REST access metadata for `/api/v1/delta/apply`; the REST source-only delta client/applier path is implemented but remains fail-closed until launchers return actual URLs.
     - Add provider-native successful launch metadata once concrete image-backed starting points can be materialized into isolated writable runtime workspaces; current REST metadata stops at selected starting point id, selected artifact identity, fallback reason, and the executor's injected workspace path handoff.
