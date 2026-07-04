@@ -6,6 +6,53 @@ deciding each step live and driving everything through `ah` commands. It is the
 concrete realization of the `agentic` point on the rigid↔dynamic spectrum (see
 [Long-Horizon Task Execution → Execution Levels](../../specs/Public/Long-Horizon-Task-Execution.md#execution-levels-and-the-rigiddynamic-spectrum)).
 
+## Loop Mode and Milestone-Strategy Flags
+
+`ah implement` supports two orthogonal axes:
+
+- **`--loop rigid|smart|agentic|program`** (default `rigid`): selects the outer
+  loop mode. `rigid` runs hardcoded phases. `smart` adds a Manager heartbeat.
+  `agentic` (this workflow) lets an agent drive live. `program` has the Manager
+  _author_ a loop program that then runs.
+- **`--milestone-strategy single|backlog|auto`** (default `auto`): selects the
+  per-milestone inner strategy. `single` spawns one implementer session.
+  `backlog` drives the milestone through the curated-backlog sub-agent loop.
+  `auto` picks based on the milestone's `:complexity:` property (large →
+  backlog, otherwise → single).
+
+Example invocations:
+
+```sh
+# Recommended: agentic loop, auto inner strategy (driven by :complexity:)
+ah implement specs/Public/My-Feature.milestones.org --loop agentic
+
+# smart loop with backlog strategy for all milestones
+ah implement specs/Public/My-Feature.milestones.org --loop smart --milestone-strategy backlog
+
+# Dry-run to see what would run without executing
+ah implement specs/Public/My-Feature.milestones.org --loop agentic --dry-run
+```
+
+## The "Use `ah` as a User" Rule
+
+**All interaction with implementers and the campaign must go through `ah`
+commands.** This is not merely a convention — it ensures the tooling is
+continuously dogfooded and that integrations remain exercised end to end. The
+specific commands you must use:
+
+| Action                             | Command                                      |
+| ---------------------------------- | -------------------------------------------- |
+| Send guidance to a running session | `ah session prompt <id> "<message>"`         |
+| Stop a session that is off-track   | `ah session stop <id>`                       |
+| Answer a parked feedback request   | `ah feedback respond <requestId> "<answer>"` |
+| Supervise via Manager heartbeat    | `ah manager heartbeat --remote-server <url>` |
+| Close a milestone through the gate | `ah milestone complete <id>`                 |
+
+Never hand-edit `:status:` in a milestone file. Always use `ah milestone
+complete` (or `ah review`, which calls it on pass). This is the enforced
+integrity gate: it runs `ah lint` + `ah milestone check` and only flips
+`:status: completed` when all checks pass.
+
 The supervising agent runs **in-place, with no sandbox** — file operations and
 commands act directly on the real working copy. That is intentional: the point is
 to validate prompt engineering and loop orchestration, not workspace isolation.
@@ -133,11 +180,18 @@ tooling. Report every infra fix you make.
   Codex, OpenCode). The agent launches implementers via `ah implement` and
   reviews via `ah review` — it does not need a native sub-agent-spawn API,
   because the `ah` CLI provides that surface.
+- Pair with `--milestone-strategy backlog` (or let `--milestone-strategy auto`
+  pick it for large milestones) to drive each milestone through the
+  curated-backlog sub-agent loop instead of a single implementer session.
 
 ## Relationship to the Other Loop Modes
 
 This is the fully-dynamic end of the spectrum. `rigid` hardcodes the phases;
 `smart` keeps a fixed loop but lets a Manager inject judgment; `program` has the
-Manager *author* a deterministic loop. All four close milestones through the same
+Manager _author_ a deterministic loop. All four close milestones through the same
 `ah milestone complete` gate (invoked here via `ah review`) and honor the same
 milestone-file contract.
+
+Use the A/B harness (`packages/loop-driver/tests/loop-ab-harness.test.ts`) to
+compare modes on the same fixture and understand tradeoffs in token cost, elapsed
+time, and review findings before committing to a loop mode for a long campaign.

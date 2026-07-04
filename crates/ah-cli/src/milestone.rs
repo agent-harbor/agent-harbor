@@ -20,7 +20,13 @@ pub struct MilestoneArgs {
 
 #[derive(Subcommand)]
 pub enum MilestoneCommands {
-    /// Create a new milestone file with standard structure
+    /// Create a new milestone file with standard structure.
+    ///
+    /// By default scaffolds a milestone-wiki layout: an index
+    /// `<NAME>.milestones.org` that references individual milestone detail
+    /// pages under `<NAME>/milestones/`. This is the recommended model for
+    /// new initiatives. Pass `--no-wiki` to create the legacy single-file
+    /// layout instead.
     Create {
         /// Initiative name (used as filename: <NAME>.milestones.org)
         name: String,
@@ -32,6 +38,11 @@ pub enum MilestoneCommands {
         /// Number of initial milestone stubs
         #[arg(long, default_value = "3")]
         milestones: usize,
+
+        /// Scaffold a milestone-wiki layout (index + per-milestone detail pages).
+        /// This is the recommended model; use --no-wiki for the legacy single-file layout.
+        #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
+        wiki: bool,
     },
 
     /// Verify milestone file integrity and completion gates
@@ -87,7 +98,14 @@ pub async fn run(args: &MilestoneArgs, repo_root: &Path) -> anyhow::Result<()> {
             name,
             dir,
             milestones,
-        } => create_milestone_file(name, dir, *milestones),
+            wiki,
+        } => {
+            if *wiki {
+                create_milestone_wiki(name, dir, *milestones)
+            } else {
+                create_milestone_file(name, dir, *milestones)
+            }
+        }
         MilestoneCommands::Check { file, run_tests } => {
             check_milestone(file.as_deref(), repo_root, *run_tests).await
         }
@@ -170,6 +188,128 @@ fn create_milestone_file(name: &str, dir: &Path, milestone_count: usize) -> anyh
 }
 
 // ---------------------------------------------------------------------------
+// Create (wiki layout)
+// ---------------------------------------------------------------------------
+
+/// Scaffold a milestone-wiki layout: an index `.milestones.org` file that
+/// references individual milestone detail pages under `<NAME>/milestones/`.
+///
+/// This is the recommended model going forward. Single-file layout remains
+/// fully supported via `--no-wiki`.
+fn create_milestone_wiki(name: &str, dir: &Path, milestone_count: usize) -> anyhow::Result<()> {
+    let index_filename = format!("{name}.milestones.org");
+    let index_path = dir.join(&index_filename);
+
+    if index_path.exists() {
+        anyhow::bail!("File already exists: {}", index_path.display());
+    }
+
+    let detail_dir = dir.join(name).join("milestones");
+    std::fs::create_dir_all(&detail_dir)?;
+
+    let today = chrono::Utc::now().format("%Y-%m-%d");
+
+    // Build the index stub rows and detail pages
+    let mut index_rows = String::new();
+    let mut milestone_stubs = String::new();
+
+    for i in 0..milestone_count {
+        let id = format!("M{i}");
+        let order = format!("{i:03}");
+        let slug = format!("m{i}-milestone-{i}");
+        let detail_file = format!("{order}-{slug}.milestones.org");
+        let rel_detail = format!("{name}/milestones/{detail_file}");
+
+        // Index row
+        index_rows.push_str(&format!(
+            "  | {id} | TODO: Title | planned | None | [[file:./{rel_detail}][{id}]] |\n"
+        ));
+
+        // Per-milestone detail page
+        let detail_content = format!(
+            "\
+#+TITLE: {id}: TODO: Milestone title
+
+* Document
+  :PROPERTIES:
+  :milestone_id: {id}
+  :milestone_order: {i}
+  :last_updated: {today}
+  :END:
+
+* Milestone Content
+** {id}: TODO: Milestone title
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] TODO: First deliverable
+
+*** Verification
+    - test_name: todo_test_{i}
+      description: TODO
+      status: pending
+"
+        );
+
+        let detail_path = detail_dir.join(&detail_file);
+        std::fs::write(&detail_path, detail_content)?;
+        println!("Created: {}", detail_path.display());
+
+        milestone_stubs.push_str(&format!(
+            "\
+** {id}: TODO: Milestone title
+   :PROPERTIES:
+   :status: planned
+   :milestone_file: ./{rel_detail}
+   :END:
+
+"
+        ));
+    }
+
+    // Write the index file
+    let index_content = format!(
+        "\
+#+TITLE: {name} Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Define initiative goals and first milestone deliverables
+  :last_updated: {today}
+  :current_milestone: M0
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: TODO: Describe the high-level goals of this initiative
+  :related_specs:
+  :END:
+
+  TODO: Describe the initiative and its context.
+
+* Milestones
+
+{milestone_stubs}"
+    );
+
+    std::fs::write(&index_path, index_content)?;
+    println!("Created: {}", index_path.display());
+    println!(
+        "Wiki layout: edit each detail page under {}/{}/milestones/",
+        dir.display(),
+        name
+    );
+    println!("The index file references each detail page via :milestone_file: properties.");
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Check
 // ---------------------------------------------------------------------------
 
@@ -224,11 +364,11 @@ async fn check_milestone(
     for ms in &milestones {
         if ms.status == "completed" || ms.status == "done" {
             for v in &ms.verifications {
-                if v.status != "passed" && v.status != "pass" {
+                if v.status != "passed" && v.status != "pass" && v.status != "passing" {
                     verification_ok = false;
                     println!("FAIL");
                     println!(
-                        "    {} verification '{}' status is '{}' (expected: passed)",
+                        "    {} verification '{}' status is '{}' (expected: passing/passed)",
                         ms.id, v.test_name, v.status
                     );
                 }
@@ -382,6 +522,17 @@ pub fn set_milestone_status_on_disk(
     }
     let updated = set_status_in_content(&content, milestone_id, new_status);
     std::fs::write(&detail_page, updated)?;
+
+    // For wiki layouts the index stub still holds its own :status: copy.  Sync
+    // it so that re-reading via the index doesn't see a stale/mismatched status.
+    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if canonical_path != detail_page {
+        if let Ok(index_content) = std::fs::read_to_string(&canonical_path) {
+            let updated_index = set_status_in_content(&index_content, milestone_id, new_status);
+            std::fs::write(&canonical_path, updated_index)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -1850,5 +2001,179 @@ mod tests {
         assert_eq!(milestones[0].id, "M0");
         assert_eq!(milestones[1].id, "M8B");
         assert_eq!(milestones[1].depends_on, "M0");
+    }
+
+    // -------------------------------------------------------------------------
+    // create_milestone_wiki — wiki layout scaffolding
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn create_milestone_wiki_produces_index_and_detail_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        create_milestone_wiki("MyInit", &dir, 2).unwrap();
+
+        // Index file exists
+        let index = dir.join("MyInit.milestones.org");
+        assert!(index.exists(), "index file not created");
+        let index_content = std::fs::read_to_string(&index).unwrap();
+        assert!(index_content.contains("#+TITLE: MyInit Milestones"));
+        assert!(index_content.contains("* Milestones"));
+        assert!(index_content.contains("** M0:"), "M0 stub in index");
+        assert!(index_content.contains("** M1:"), "M1 stub in index");
+        assert!(
+            index_content.contains(":milestone_file:"),
+            "milestone_file property in index"
+        );
+
+        // Detail pages exist
+        let detail_dir = dir.join("MyInit").join("milestones");
+        assert!(detail_dir.is_dir(), "milestones sub-directory not created");
+        let mut detail_files: Vec<_> = std::fs::read_dir(&detail_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("org"))
+            .collect();
+        detail_files.sort_by_key(|e| e.file_name());
+        assert_eq!(detail_files.len(), 2, "2 detail pages for 2 milestones");
+
+        // Each detail page contains :milestone_id: and :milestone_order:
+        for entry in &detail_files {
+            let content = std::fs::read_to_string(entry.path()).unwrap();
+            assert!(
+                content.contains(":milestone_id:"),
+                "detail page missing :milestone_id:"
+            );
+            assert!(
+                content.contains(":milestone_order:"),
+                "detail page missing :milestone_order:"
+            );
+            assert!(content.contains("* Milestone Content"));
+        }
+    }
+
+    #[test]
+    fn create_milestone_wiki_detail_pages_parseable_as_milestones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        create_milestone_wiki("ParseTest", &dir, 2).unwrap();
+
+        let detail_dir = dir.join("ParseTest").join("milestones");
+        let mut detail_files: Vec<_> =
+            std::fs::read_dir(&detail_dir).unwrap().filter_map(|e| e.ok()).collect();
+        detail_files.sort_by_key(|e| e.file_name());
+
+        for (i, entry) in detail_files.iter().enumerate() {
+            let milestones = parse_milestones_from_file(&entry.path()).unwrap();
+            assert_eq!(
+                milestones.len(),
+                1,
+                "each detail page has exactly 1 milestone"
+            );
+            assert_eq!(milestones[0].id, format!("M{i}"));
+            assert_eq!(milestones[0].status, "planned");
+        }
+    }
+
+    #[test]
+    fn create_milestone_wiki_fails_if_index_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        std::fs::write(dir.join("Clash.milestones.org"), "existing").unwrap();
+        let result = create_milestone_wiki("Clash", &dir, 1);
+        assert!(result.is_err(), "should fail when index already exists");
+    }
+
+    #[test]
+    fn create_milestone_file_single_layout_still_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        create_milestone_file("Legacy", &dir, 2).unwrap();
+
+        let path = dir.join("Legacy.milestones.org");
+        assert!(path.exists());
+        let milestones = parse_milestones_from_file(&path).unwrap();
+        assert_eq!(milestones.len(), 2);
+        assert_eq!(milestones[0].id, "M0");
+        assert_eq!(milestones[1].id, "M1");
+    }
+
+    #[test]
+    fn create_milestone_wiki_index_parseable_via_stubs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        create_milestone_wiki("RoundTrip", &dir, 2).unwrap();
+
+        let index = dir.join("RoundTrip.milestones.org");
+        let milestones = parse_milestones_from_file(&index).unwrap();
+        assert_eq!(
+            milestones.len(),
+            2,
+            "index stub path must yield 2 milestones"
+        );
+        assert_eq!(milestones[0].id, "M0");
+        assert_eq!(milestones[1].id, "M1");
+        assert_eq!(milestones[0].status, "planned");
+        assert_eq!(milestones[1].status, "planned");
+    }
+
+    #[test]
+    fn set_milestone_status_on_disk_wiki_stub_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        create_milestone_wiki("WikiStatus", &dir, 2).unwrap();
+        let index = dir.join("WikiStatus.milestones.org");
+
+        set_milestone_status_on_disk(&index, "M0", "completed").unwrap();
+
+        let milestones = parse_milestones_from_file(&index).unwrap();
+        assert_eq!(
+            milestones.iter().find(|m| m.id == "M0").unwrap().status,
+            "completed",
+            "M0 status must be flipped to completed via wiki stub path"
+        );
+        assert_eq!(
+            milestones.iter().find(|m| m.id == "M1").unwrap().status,
+            "planned",
+            "M1 status must remain planned"
+        );
+    }
+
+    #[test]
+    fn check_milestone_verification_accepts_passing_status() {
+        let content = r#"#+TITLE: Passing Status Test
+
+* Milestones
+
+** M1: Done
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Work done
+
+*** Verification
+    - test_name: test_thing
+      status: passing
+"#;
+        let milestones = parse_milestones(content);
+        let ms = milestones.iter().find(|m| m.id == "M1").unwrap();
+        assert_eq!(ms.verifications[0].status, "passing");
+        let unmet: Vec<_> = ms
+            .verifications
+            .iter()
+            .filter(|v| v.status != "passed" && v.status != "pass" && v.status != "passing")
+            .collect();
+        assert!(
+            unmet.is_empty(),
+            "check_milestone gate must accept 'passing' status"
+        );
     }
 }

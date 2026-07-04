@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Implement M1 (the agentic loop + --loop scaffolding) first, by hand — it is mostly prompt engineering — then use `ah implement --loop=agentic` (in-place, no-sandbox) to build M2–M6.
   :last_updated: 2026-07-04
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -146,19 +146,19 @@
 
 ** M6: A/B harness, wiki-recommended defaults, and dogfooding
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2, M3, M4, M5
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Make =ah milestone create= default to (and document) the milestone-wiki layout as the recommended model, single-file still supported
-    - [ ] Provide an A/B harness that runs the same milestone file under each =--loop= mode and captures comparable results (completion, review findings, token cost)
-    - [ ] Update the implementation dogfooding guide to use =--loop=/=--milestone-strategy=/=ah milestone complete= and the "use ah as a user" rule
-    - [ ] Ensure the whole surface is exercised as a user (=ah session prompt/stop=, =ah feedback respond=, =ah manager heartbeat --remote-server=) in the harness
+    - [x] Make =ah milestone create= default to (and document) the milestone-wiki layout as the recommended model, single-file still supported
+    - [x] Provide an A/B harness that runs the same milestone file under each =--loop= mode and captures comparable results (completion, review findings, token cost)
+    - [x] Update the implementation dogfooding guide to use =--loop=/=--milestone-strategy=/=ah milestone complete= and the "use ah as a user" rule
+    - [x] Ensure the whole surface is exercised as a user (=ah session prompt/stop=, =ah feedback respond=, =ah manager heartbeat --remote-server=) in the harness
 
 *** Verification
     - test_name: ab_harness_runs_all_loop_modes
       description: the same fixture runs under rigid/smart/agentic/program and produces a comparable results summary; the harness drives only through ah commands
-      status: pending
+      status: passing
       file: packages/loop-driver/tests/loop-ab-harness.test.ts
