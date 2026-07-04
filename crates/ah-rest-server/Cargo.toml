@@ -188,6 +188,7 @@ proptest = "1.4"
 quinn = { workspace = true }
 
 # HTTP client for internal calls
+ah-rest-client = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "json",
@@ -274,7 +275,6 @@ ah-lib-loader = { workspace = true }
 # handlers run (the rest-server can't impersonate a second tenant via
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
-ah-rest-client = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }

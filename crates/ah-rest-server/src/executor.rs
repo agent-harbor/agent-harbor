@@ -42,7 +42,8 @@ use ah_local_db::starting_point_selection::{
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
-    LlmProviderConfig, RuntimeType, Session, SessionEvent, SessionStatus, SessionToolStatus,
+    CreateTaskRequest, CreateTaskResponse, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode,
+    RuntimeType, Session, SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
     SnapshotReference, StartingPointSelection,
 };
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
@@ -104,6 +105,46 @@ fn rest_session_socket_path(session_id: &str) -> PathBuf {
     #[cfg(windows)]
     {
         std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"))
+    }
+}
+
+/// Dispatches a task creation request to a remote REST executor access point.
+#[async_trait]
+pub trait RemoteRestTaskDispatcher: Send + Sync {
+    async fn dispatch_create_task(
+        &self,
+        target_rest_url: &str,
+        request: CreateTaskRequest,
+    ) -> Result<CreateTaskResponse>;
+}
+
+/// Production remote-task dispatcher backed by `ah-rest-client`.
+#[derive(Debug, Clone, Default)]
+pub struct RestClientRemoteRestTaskDispatcher {
+    auth_config: ah_rest_client::AuthConfig,
+}
+
+impl RestClientRemoteRestTaskDispatcher {
+    pub fn new(auth_config: ah_rest_client::AuthConfig) -> Self {
+        Self { auth_config }
+    }
+}
+
+#[async_trait]
+impl RemoteRestTaskDispatcher for RestClientRemoteRestTaskDispatcher {
+    async fn dispatch_create_task(
+        &self,
+        target_rest_url: &str,
+        request: CreateTaskRequest,
+    ) -> Result<CreateTaskResponse> {
+        let client =
+            ah_rest_client::RestClient::from_url(target_rest_url, self.auth_config.clone())
+                .with_context(|| {
+                    format!("create REST client for target access point '{target_rest_url}'")
+                })?;
+        client.create_task(&request).await.with_context(|| {
+            format!("POST /api/v1/tasks to target access point '{target_rest_url}'")
+        })
     }
 }
 
@@ -332,6 +373,70 @@ impl SourceOnlyDeltaApplier for RestSourceOnlyDeltaApplier {
 enum LaunchLayer4BuildOutcome {
     Selected(Box<StartingPointRecord>),
     Unavailable(String),
+}
+
+fn remote_rest_create_task_request_for_session(
+    session: &Session,
+    target_workspace_identity: &str,
+) -> Result<CreateTaskRequest> {
+    let repo_url =
+        session
+            .vcs
+            .repo_url
+            .as_deref()
+            .map(url::Url::parse)
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "parse repository URL from source session '{}' for remote REST dispatch",
+                    session.id
+                )
+            })?;
+    let repo_mode = if repo_url.is_some() {
+        RepoMode::Git
+    } else {
+        RepoMode::None
+    };
+    let mut agent = session.agent.clone();
+    agent.count = 1;
+    let output = OutputConfig {
+        non_interactive: true,
+        ..OutputConfig::default()
+    };
+
+    Ok(CreateTaskRequest {
+        tenant_id: session.tenant_id.clone(),
+        project_id: session.project_id.clone(),
+        prompt: session.task.prompt.clone(),
+        repo: RepoConfig {
+            mode: repo_mode,
+            url: repo_url,
+            branch: session.vcs.branch.clone(),
+            commit: session.vcs.commit.clone(),
+        },
+        runtime: session.runtime.clone(),
+        workspace: None,
+        workspace_path: Some(target_workspace_identity.to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: session.sandbox.clone(),
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![agent],
+        llm_provider: session.llm_provider.clone(),
+        statistics: None,
+        delivery: None,
+        output,
+        task_executor: None,
+        labels: session.task.labels.clone(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    })
 }
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
@@ -688,6 +793,9 @@ pub struct TaskExecutor {
     /// Optional boundary for applying a host-computed source-only delta to a
     /// provider-native workspace that was materialized from a compatible clean image.
     source_only_delta_applier: Option<Arc<dyn SourceOnlyDeltaApplier>>,
+    /// Boundary for delegating task execution to a provider-native workspace
+    /// exposed by another REST executor.
+    remote_rest_task_dispatcher: Option<Arc<dyn RemoteRestTaskDispatcher>>,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
@@ -815,6 +923,9 @@ impl TaskExecutor {
             launch_layer4_build_service: None,
             provider_native_image_launcher: None,
             source_only_delta_applier: None,
+            remote_rest_task_dispatcher: Some(Arc::new(
+                RestClientRemoteRestTaskDispatcher::default(),
+            )),
             provisioning_lock: Arc::new(Mutex::new(())),
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
@@ -876,6 +987,21 @@ impl TaskExecutor {
         applier: Arc<dyn SourceOnlyDeltaApplier>,
     ) -> Self {
         self.source_only_delta_applier = Some(applier);
+        self
+    }
+
+    /// Configure the dispatcher used for remote REST task handoffs.
+    pub fn with_remote_rest_task_dispatcher(
+        mut self,
+        dispatcher: Arc<dyn RemoteRestTaskDispatcher>,
+    ) -> Self {
+        self.remote_rest_task_dispatcher = Some(dispatcher);
+        self
+    }
+
+    #[cfg(test)]
+    fn without_remote_rest_task_dispatcher(mut self) -> Self {
+        self.remote_rest_task_dispatcher = None;
         self
     }
 
@@ -1330,6 +1456,7 @@ impl TaskExecutor {
             launch_layer4_build_service: self.launch_layer4_build_service.clone(),
             provider_native_image_launcher: self.provider_native_image_launcher.clone(),
             source_only_delta_applier: self.source_only_delta_applier.clone(),
+            remote_rest_task_dispatcher: self.remote_rest_task_dispatcher.clone(),
             provisioning_lock: Arc::clone(&self.provisioning_lock),
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
@@ -1491,26 +1618,16 @@ impl TaskExecutor {
                     target_rest_url,
                     target_workspace_identity,
                 }) => {
-                    let error = anyhow::anyhow!(
-                        "remote provider-native launch succeeded at target REST access point '{}' \
-                         with workspace identity '{}', but target REST task dispatch is not wired \
-                         for this REST executor path; refusing to spawn a host-local agent process",
-                        target_rest_url,
-                        target_workspace_identity
-                    );
-                    error!(
-                        "Workspace routing failed for task {}: {}",
-                        session_id, error
-                    );
-                    self.fail_task_start_after_workspace_error(
+                    self.dispatch_remote_rest_task(
                         session_id,
                         &mut internal_session,
                         &working_copy_mode_str,
                         needs_async_provisioning,
-                        &error,
+                        target_rest_url,
+                        target_workspace_identity,
                     )
                     .await?;
-                    return Err(error);
+                    return Ok(());
                 }
                 Err(e) => {
                     error!(
@@ -1896,6 +2013,163 @@ impl TaskExecutor {
         }
 
         Ok(())
+    }
+
+    async fn dispatch_remote_rest_task(
+        &self,
+        session_id: &str,
+        internal_session: &mut InternalSession,
+        working_copy_mode_str: &str,
+        needs_async_provisioning: bool,
+        target_rest_url: String,
+        target_workspace_identity: String,
+    ) -> Result<()> {
+        let target_request = match remote_rest_create_task_request_for_session(
+            &internal_session.session,
+            &target_workspace_identity,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    internal_session,
+                    working_copy_mode_str,
+                    needs_async_provisioning,
+                    &error,
+                )
+                .await?;
+                self.record_remote_rest_dispatch_error(session_id, &error).await?;
+                return Err(error);
+            }
+        };
+
+        let Some(dispatcher) = self.remote_rest_task_dispatcher.as_ref() else {
+            let error = anyhow::anyhow!(
+                "remote provider-native launch succeeded at target REST access point '{}' \
+                 with workspace identity '{}', but no remote REST task dispatcher is configured; \
+                 refusing to spawn a host-local agent process",
+                target_rest_url,
+                target_workspace_identity
+            );
+            error!(
+                "Workspace routing failed for task {}: {}",
+                session_id, error
+            );
+            self.fail_task_start_after_workspace_error(
+                session_id,
+                internal_session,
+                working_copy_mode_str,
+                needs_async_provisioning,
+                &error,
+            )
+            .await?;
+            self.record_remote_rest_dispatch_error(session_id, &error).await?;
+            return Err(error);
+        };
+
+        let response = match dispatcher.dispatch_create_task(&target_rest_url, target_request).await
+        {
+            Ok(response) => response,
+            Err(source) => {
+                let error = anyhow::anyhow!(
+                    "remote REST task dispatch to '{}' for workspace identity '{}' failed: {}",
+                    target_rest_url,
+                    target_workspace_identity,
+                    source
+                );
+                error!(
+                    "Remote REST task dispatch failed for task {}: {}",
+                    session_id, error
+                );
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    internal_session,
+                    working_copy_mode_str,
+                    needs_async_provisioning,
+                    &error,
+                )
+                .await?;
+                self.record_remote_rest_dispatch_error(session_id, &error).await?;
+                return Err(error);
+            }
+        };
+
+        let completed_at = chrono::Utc::now();
+        let completed_ts = completed_at.timestamp_millis() as u64;
+        internal_session.session.status = SessionStatus::Completed;
+        internal_session.session.ended_at = Some(completed_at);
+        self.session_store.update_session(session_id, internal_session).await?;
+
+        let remote_task_id = response.task_id;
+        let remote_session_ids = response.session_ids;
+        let remote_status = response.status;
+        let remote_session_count = remote_session_ids.len() as u32;
+        let payload = serde_json::json!({
+            "targetRestUrl": target_rest_url,
+            "targetWorkspaceIdentity": target_workspace_identity,
+            "remoteTaskId": remote_task_id,
+            "remoteSessionIds": remote_session_ids,
+            "remoteStatus": remote_status,
+        });
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::status(SessionStatus::Completed, completed_ts),
+            )
+            .await?;
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::delegation(
+                    "completed".to_string(),
+                    Some("Delegated task execution to remote REST executor".to_string()),
+                    0,
+                    remote_session_count,
+                    Some(payload.to_string()),
+                    completed_ts,
+                ),
+            )
+            .await?;
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    format!(
+                        "Delegated task to remote REST executor {}; remote task {}; remote sessions {:?}",
+                        payload["targetRestUrl"],
+                        payload["remoteTaskId"],
+                        payload["remoteSessionIds"]
+                    ),
+                    None,
+                    completed_ts,
+                ),
+            )
+            .await?;
+        info!(
+            session_id = %session_id,
+            target_rest_url = %payload["targetRestUrl"],
+            remote_task_id = %payload["remoteTaskId"],
+            "Delegated task execution to remote REST executor"
+        );
+
+        Ok(())
+    }
+
+    async fn record_remote_rest_dispatch_error(
+        &self,
+        session_id: &str,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::error(
+                    error.to_string(),
+                    chrono::Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await
     }
 
     async fn fail_task_start_after_workspace_error(
@@ -8228,6 +8502,65 @@ mod tests {
         Ok(log_dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4())))
     }
 
+    #[derive(Clone)]
+    struct M64CapturedRemoteRestTaskDispatch {
+        target_rest_url: String,
+        request: CreateTaskRequest,
+    }
+
+    struct M64FakeRemoteRestTaskDispatcher {
+        result: Result<CreateTaskResponse, String>,
+        requests: tokio::sync::Mutex<Vec<M64CapturedRemoteRestTaskDispatch>>,
+    }
+
+    impl M64FakeRemoteRestTaskDispatcher {
+        fn success(remote_task_id: &str, remote_session_ids: Vec<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                result: Ok(CreateTaskResponse {
+                    task_id: remote_task_id.to_string(),
+                    session_ids: remote_session_ids.into_iter().map(str::to_string).collect(),
+                    status: SessionStatus::Queued,
+                    links: ah_rest_api_contract::TaskLinks {
+                        self_link: format!("/api/v1/tasks/{remote_task_id}"),
+                        events: format!("/api/v1/tasks/{remote_task_id}/events"),
+                        logs: format!("/api/v1/tasks/{remote_task_id}/logs"),
+                    },
+                    fleet: None,
+                    phase: None,
+                    executive_summary: None,
+                    elapsed_ms: None,
+                }),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn failure(message: &str) -> Arc<Self> {
+            Arc::new(Self {
+                result: Err(message.to_string()),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn requests(&self) -> Vec<M64CapturedRemoteRestTaskDispatch> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl RemoteRestTaskDispatcher for M64FakeRemoteRestTaskDispatcher {
+        async fn dispatch_create_task(
+            &self,
+            target_rest_url: &str,
+            request: CreateTaskRequest,
+        ) -> Result<CreateTaskResponse> {
+            self.requests.lock().await.push(M64CapturedRemoteRestTaskDispatch {
+                target_rest_url: target_rest_url.to_string(),
+                request,
+            });
+            self.result.clone().map_err(anyhow::Error::msg)
+        }
+    }
+
     enum M64FakeImageLauncherWorkspace {
         Fixed(PathBuf),
         IsolatedRoot(PathBuf),
@@ -9024,18 +9357,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_start_task_clean_remote_rest_handoff_fails_closed_before_host_execution()
+    async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest()
     -> anyhow::Result<()> {
-        let log_path = m64_log_path(
-            "test_start_task_clean_remote_rest_handoff_fails_closed_before_host_execution",
-        )?;
+        let log_path =
+            m64_log_path("test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest")?;
         std::fs::write(
             &log_path,
-            b"starting M64 remote REST handoff task routing fail-closed test\n",
+            b"starting M64 remote REST handoff task dispatch test\n",
         )?;
 
         let repo_url = "https://example.test/m64-clean-remote-rest-start-task.git";
         let commit = "abc123m64cleanremotestarttask";
+        let tenant_id = "00000000-0000-0000-0000-000000000000";
         let tenant = TenantContext::default();
         let source_dir = tempfile::tempdir()?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -9063,9 +9396,187 @@ mod tests {
             target_rest_url.clone(),
             target_workspace_identity.clone(),
         );
+        let dispatcher =
+            M64FakeRemoteRestTaskDispatcher::success("remote-task-clean", vec!["remote-session-1"]);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
-            .with_provider_native_image_launcher(launcher.clone());
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.tenant_id = Some(tenant_id.to_string());
+        request.project_id = Some("project-m64".to_string());
+        request.labels.insert("purpose".to_string(), "remote-rest-dispatch".to_string());
+        request.llm_provider = Some(test_llm_provider(Some("remote-model")));
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        executor.start_task(session_id).await?;
+
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("session should remain persisted after remote dispatch");
+        assert_eq!(internal.session.status, SessionStatus::Completed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&devcontainer_image.id)
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("remote dispatch should preserve selected starting-point metadata");
+        assert_eq!(
+            selection.kind,
+            ah_rest_api_contract::StartingPointSelectionKind::ImageBacked
+        );
+        assert_eq!(selection.starting_point_id, devcontainer_image.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            internal
+                .session
+                .base_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content_id.as_str())
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Completed)),
+            "start_task should persist a completed status event after dispatch: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "remote dispatch success must not mark the source session failed: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                let SessionEvent::Delegation(delegation) = event else {
+                    return false;
+                };
+                let kind = std::str::from_utf8(&delegation.kind).unwrap_or_default();
+                let payload = delegation
+                    .payload
+                    .as_deref()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+                kind == "completed"
+                    && payload.as_ref().is_some_and(|payload| {
+                        payload.get("targetRestUrl").and_then(|value| value.as_str())
+                            == Some(target_rest_url.as_str())
+                            && payload
+                                .get("remoteSessionIds")
+                                .and_then(|value| value.as_array())
+                                .is_some_and(|ids| ids.iter().any(|id| id == "remote-session-1"))
+                    })
+            }),
+            "start_task should record delegation metadata with target URL and remote sessions: {events:?}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "remote dispatch must not create a host-local running task handle"
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        let dispatches = dispatcher.requests().await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].target_rest_url, target_rest_url);
+        let delegated = &dispatches[0].request;
+        assert_eq!(
+            delegated.workspace_path.as_deref(),
+            Some(target_workspace_identity.as_str())
+        );
+        assert_eq!(delegated.working_copy_mode.as_deref(), Some("in_place"));
+        assert_eq!(delegated.from_snapshot, None);
+        assert_eq!(delegated.tenant_id.as_deref(), Some(tenant_id));
+        assert_eq!(delegated.project_id.as_deref(), Some("project-m64"));
+        assert_eq!(delegated.prompt, request.prompt);
+        assert_eq!(
+            delegated.repo.url.as_ref().map(|url| url.as_str()),
+            Some(repo_url)
+        );
+        assert_eq!(delegated.repo.mode, RepoMode::Git);
+        assert_eq!(delegated.repo.branch.as_deref(), Some("main"));
+        assert_eq!(delegated.repo.commit.as_deref(), Some(commit));
+        assert_eq!(delegated.runtime.runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(delegated.agents.len(), 1);
+        assert_eq!(delegated.agents[0].count, 1);
+        assert_eq!(delegated.agents[0].agent, request.agents[0].agent);
+        assert_eq!(delegated.agents[0].model, request.agents[0].model);
+        assert_eq!(delegated.sandbox, request.sandbox);
+        assert_eq!(delegated.llm_provider, request.llm_provider);
+        assert_eq!(
+            delegated.labels.get("purpose").map(String::as_str),
+            Some("remote-rest-dispatch")
+        );
+        assert!(delegated.output.non_interactive);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nremote_task_id=remote-task-clean\nremote_session_id=remote-session-1\nevent_count={}\nlog_path={}\n",
+                events.len(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff missing dispatcher fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-remote-rest-missing-dispatcher.git";
+        let commit = "abc123m64cleanremotemissingdispatcher";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest-missing-dispatcher",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = "http://127.0.0.1:65531".to_string();
+        let target_workspace_identity = "remote-workspace://missing-dispatcher".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            target_workspace_identity.clone(),
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .without_remote_rest_task_dispatcher();
         let mut request = m64_request_with_runtime(
             repo_url,
             "main",
@@ -9080,20 +9591,20 @@ mod tests {
         let err = executor
             .start_task(session_id)
             .await
-            .expect_err("remote REST-only handoff must fail closed at task routing");
+            .expect_err("missing dispatcher must fail closed at task routing");
 
         let message = err.to_string();
         assert!(
-            message.contains("target REST task dispatch is not wired"),
-            "error should identify the missing target REST dispatch path: {message}"
+            message.contains("no remote REST task dispatcher is configured"),
+            "error should identify missing remote REST dispatcher: {message}"
         );
         assert!(
             message.contains(&target_rest_url),
-            "error should include the target REST URL: {message}"
+            "error should include target REST URL: {message}"
         );
         assert!(
             message.contains(&target_workspace_identity),
-            "error should include the target workspace identity: {message}"
+            "error should include target workspace identity: {message}"
         );
         let internal = session_store
             .get_session(session_id)
@@ -9112,12 +9623,142 @@ mod tests {
             "start_task should persist a failed status event: {events:?}"
         );
         assert!(
+            events.iter().any(|event| {
+                matches!(event, SessionEvent::Error(error) if std::str::from_utf8(&error.message).unwrap_or_default().contains("no remote REST task dispatcher is configured"))
+            }),
+            "start_task should persist an explicit dispatch error event: {events:?}"
+        );
+        assert!(
             !executor.running_tasks.read().await.contains_key(session_id),
-            "remote routing failure must not create a running task handle"
+            "missing remote dispatcher must not create a running task handle"
         );
 
         let launch_requests = launcher.requests().await;
         assert_eq!(launch_requests.len(), 1);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nerror={message}\nevent_count={}\nlog_path={}\n",
+                events.len(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff dispatch failure fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-remote-rest-dispatch-failure.git";
+        let commit = "abc123m64cleanremotedispatchfailure";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest-dispatch-failure",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = "http://127.0.0.1:65532".to_string();
+        let target_workspace_identity = "remote-workspace://dispatch-failure".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            target_workspace_identity.clone(),
+        );
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::failure("synthetic target outage");
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        let err = executor
+            .start_task(session_id)
+            .await
+            .expect_err("dispatcher failure must fail closed at task routing");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("remote REST task dispatch to"),
+            "error should identify remote REST dispatch failure: {message}"
+        );
+        assert!(
+            message.contains("synthetic target outage"),
+            "error should include dispatcher failure cause: {message}"
+        );
+        assert!(
+            message.contains(&target_rest_url),
+            "error should include target REST URL: {message}"
+        );
+        assert!(
+            message.contains(&target_workspace_identity),
+            "error should include target workspace identity: {message}"
+        );
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("session should remain persisted after dispatch failure");
+        assert_eq!(internal.session.status, SessionStatus::Failed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&devcontainer_image.id)
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "start_task should persist a failed status event: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                matches!(event, SessionEvent::Error(error) if std::str::from_utf8(&error.message).unwrap_or_default().contains("synthetic target outage"))
+            }),
+            "start_task should persist an explicit dispatch error event: {events:?}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "failed remote dispatch must not create a running task handle"
+        );
+
+        let dispatches = dispatcher.requests().await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].target_rest_url, target_rest_url);
+        assert_eq!(
+            dispatches[0].request.workspace_path.as_deref(),
+            Some(target_workspace_identity.as_str())
+        );
 
         std::fs::write(
             &log_path,
@@ -10411,14 +11052,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_start_task_dirty_remote_rest_source_only_delta_applies_then_fails_closed()
+    async fn test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
-            "test_start_task_dirty_remote_rest_source_only_delta_applies_then_fails_closed",
+            "test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches",
         )?;
         std::fs::write(
             &log_path,
-            b"starting M64 dirty remote REST source-only delta routing fail-closed test\n",
+            b"starting M64 dirty remote REST source-only delta dispatch test\n",
         )?;
 
         let source_dir = tempfile::tempdir()?;
@@ -10489,10 +11130,15 @@ mod tests {
             base_url.clone(),
             target_workspace_identity.clone(),
         );
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-dirty",
+            vec!["remote-session-dirty"],
+        );
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
             .with_provider_native_image_launcher(launcher.clone())
-            .with_source_only_delta_applier(Arc::new(RestSourceOnlyDeltaApplier::new()));
+            .with_source_only_delta_applier(Arc::new(RestSourceOnlyDeltaApplier::new()))
+            .with_remote_rest_task_dispatcher(dispatcher.clone());
         let mut request = m64_request_with_runtime(
             repo_url,
             "main",
@@ -10504,29 +11150,13 @@ mod tests {
         let session_ids = session_store.create_session(&request).await?;
         let session_id = &session_ids[0];
 
-        let err = executor
-            .start_task(session_id)
-            .await
-            .expect_err("remote dirty handoff must fail closed at task routing");
+        executor.start_task(session_id).await?;
 
-        let message = err.to_string();
-        assert!(
-            message.contains("target REST task dispatch is not wired"),
-            "error should identify missing remote dispatch: {message}"
-        );
-        assert!(
-            message.contains(&base_url),
-            "error should include target REST URL: {message}"
-        );
-        assert!(
-            message.contains(&target_workspace_identity),
-            "error should include remote workspace identity: {message}"
-        );
         let received = remote_state.received.lock().await;
         assert_eq!(
             received.len(),
             1,
-            "dirty remote handoff should apply the source-only delta before routing failure"
+            "dirty remote handoff should apply the source-only delta before task dispatch"
         );
         let remote_request = &received[0];
         assert_eq!(remote_request.workspace_path, target_workspace_identity);
@@ -10545,22 +11175,71 @@ mod tests {
         let internal = session_store
             .get_session(session_id)
             .await?
-            .expect("session should remain persisted after routing failure");
-        assert_eq!(internal.session.status, SessionStatus::Failed);
+            .expect("session should remain persisted after remote dispatch");
+        assert_eq!(internal.session.status, SessionStatus::Completed);
         assert_eq!(
             internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
             Some(&dirty_image.id)
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("dirty remote dispatch should preserve selected starting-point metadata");
+        assert_eq!(
+            selection.kind,
+            ah_rest_api_contract::StartingPointSelectionKind::ImageBacked
+        );
+        assert_eq!(selection.starting_point_id, dirty_image.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            internal
+                .session
+                .base_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content_id.as_str())
         );
         let events = session_store.get_session_events(session_id).await?;
         assert!(
             events
                 .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Completed)),
+            "start_task should persist a completed status event after dispatch: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
                 .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
-            "start_task should persist a failed status event: {events:?}"
+            "dirty remote dispatch success must not mark the source session failed: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                let SessionEvent::Delegation(delegation) = event else {
+                    return false;
+                };
+                let payload = delegation
+                    .payload
+                    .as_deref()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+                payload.as_ref().is_some_and(|payload| {
+                    payload.get("targetRestUrl").and_then(|value| value.as_str())
+                        == Some(base_url.as_str())
+                        && payload.get("targetWorkspaceIdentity").and_then(|value| value.as_str())
+                            == Some(target_workspace_identity.as_str())
+                        && payload.get("remoteTaskId").and_then(|value| value.as_str())
+                            == Some("remote-task-dirty")
+                        && payload
+                            .get("remoteSessionIds")
+                            .and_then(|value| value.as_array())
+                            .is_some_and(|ids| ids.iter().any(|id| id == "remote-session-dirty"))
+                })
+            }),
+            "dirty remote dispatch should record delegation metadata with target URL and remote sessions: {events:?}"
         );
         assert!(
             !executor.running_tasks.read().await.contains_key(session_id),
-            "remote dirty routing failure must not create a running task handle"
+            "remote dirty dispatch must not create a host-local running task handle"
         );
 
         let launch_requests = launcher.requests().await;
@@ -10569,12 +11248,27 @@ mod tests {
             launch_requests[0].selected_starting_point_id,
             clean_image.id
         );
+        let dispatches = dispatcher.requests().await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].target_rest_url, base_url);
+        let delegated = &dispatches[0].request;
+        assert_eq!(
+            delegated.workspace_path.as_deref(),
+            Some(target_workspace_identity.as_str())
+        );
+        assert_eq!(delegated.working_copy_mode.as_deref(), Some("in_place"));
+        assert_eq!(delegated.from_snapshot, None);
+        assert_eq!(delegated.runtime.runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(
+            delegated.repo.commit.as_deref(),
+            Some(dirty_commit.as_str())
+        );
 
         server_handle.abort();
         std::fs::write(
             &log_path,
             format!(
-                "session_id={session_id}\ndirty_starting_point_id={}\nclean_starting_point_id={}\nrest_url={base_url}\nworkspace_identity={}\nerror={message}\nevent_count={}\nlog_path={}\n",
+                "session_id={session_id}\ndirty_starting_point_id={}\nclean_starting_point_id={}\nrest_url={base_url}\nworkspace_identity={}\nremote_task_id=remote-task-dirty\nevent_count={}\nlog_path={}\n",
                 dirty_image.id,
                 clean_image.id,
                 target_workspace_identity,
