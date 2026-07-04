@@ -718,6 +718,22 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. Item 1 now continues with non-M3 daemon/control-socket readiness entries and any ACP recorder failures that still reproduce after the socket-path fix.
    - Remaining failures: expected unresolved drops from 94 to 87 before a fresh `just test-rust`.
 
+1.50 completed - Enrollment control-socket runtime roots:
+   - Root cause: the enrollment control-socket and idle-shutdown integration tests passed an explicit `--control-socket` under `tempdir()/agent-harbor/enrollment-daemon.ctl.sock`. During the July 4 campaign the test harness set `TMPDIR` to a deep `.agent-harbor/.aht-*` path, so the daemon exited before binding the Unix-domain socket and the tests observed that the socket never appeared.
+   - Closed: `ah-cli::enrollment_daemon_control_socket::control_socket_rejects_unauthenticated_pokes`, `ah-cli::enrollment_daemon_control_socket::control_socket_reload_picks_up_new_entries`, `ah-cli::idle_shutdown::idle_executor_self_terminates_after_window`, and `ah-cli::idle_shutdown::idle_shutdown_never_keeps_daemon_alive`.
+   - Changed files: `crates/ah-cli/tests/enrollment_daemon_control_socket.rs`, `crates/ah-cli/tests/idle_shutdown.rs`, `.ah/backlog.md`.
+   - Regression coverage: the existing enrollment control-socket and idle-shutdown integration tests now keep only their socket-bearing runtime roots under short `/tmp` temp directories while leaving state/log roots in per-test tempdirs, so they exercise the daemon bind, permissions, reload, status, and idle-shutdown behavior under the long outer campaign `TMPDIR`.
+   - Tests run:
+     - `cargo fmt --package ah-cli --check` passed.
+     - `git diff --check -- crates/ah-cli/tests/enrollment_daemon_control_socket.rs crates/ah-cli/tests/idle_shutdown.rs` passed.
+     - `just test-rust-package ah-cli control_socket_rejects_unauthenticated_pokes` reproduced the original socket-never-appeared failure before the fixture change.
+     - `just test-rust-package ah-cli control_socket` passed after the fixture change: 6 run, 6 passed, 2206 skipped.
+     - `just test-rust-package ah-cli idle_shutdown` passed: 1 run, 1 passed, 2211 skipped.
+     - `just test-rust-package ah-cli idle_executor_self_terminates_after_window` passed: 1 run, 1 passed, 2211 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the final focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none. Item 1 now continues with unified daemon startup marker / REST-listing readiness entries, and item 2 remains for ACP/local-task recorder readiness if it still reproduces.
+   - Remaining failures: expected unresolved drops from 87 to 83 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -728,7 +744,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 87 before a fresh full `just test-rust`; the remaining item-1 socket/daemon siblings are not counted as closed until focused reruns verify them.
+- Expected unresolved tests after completed passes: 83 before a fresh full `just test-rust`; the remaining item-1 socket/daemon siblings are not counted as closed until focused reruns verify them.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -752,8 +768,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 1. high - Remaining Unix socket path-budget and daemon/session startup cascade:
    - Closed in 1.48: explicit `task-manager-*.sock` `SUN_LEN` failures in `ah-core` and daemon RPC, M3 portable runner socket assertion, one representative M3 daemon PID-file timeout, and the VM recipe fake Nix daemon socket bind.
    - Closed in 1.49: all remaining M3 hot-upgrade timeout siblings from the July 4 baseline.
-   - Remaining evidence: idle shutdown/enrollment control-socket readiness, daemon serve alias startup marker, daemon REST restart/listing failures, and some ACP/recorder readiness failures may still be downstream.
-   - Next pass: rerun a daemon readiness singleton; if it passes, reduce this cluster, otherwise inspect the next explicit readiness error.
+   - Closed in 1.50: enrollment control-socket and idle-shutdown runtime-root socket path failures.
+   - Remaining evidence: daemon serve alias startup marker, daemon REST restart/listing failures, and some ACP/recorder readiness failures may still be downstream.
+   - Next pass: rerun the daemon serve alias startup marker or a daemon REST listing singleton; if it passes, reduce this cluster, otherwise inspect the next explicit readiness error.
 2. high - ACP/local-task recorder readiness cascade:
    - Evidence: multiple `acp-client-runs-scenario` local harness, matrix, session-writer, and event-capture tests fail with `Failed to forward prompt to launcher ... No recorder connection available`; REST harness tests time out after the server starts.
    - Next pass: after item 1, rerun a narrow local-task harness failure and determine whether recorder sockets/process startup still fail independently.

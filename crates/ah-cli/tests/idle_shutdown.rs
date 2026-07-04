@@ -25,10 +25,21 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 fn ah_bin() -> PathBuf {
     PathBuf::from(assert_cmd::cargo::cargo_bin!("ah"))
+}
+
+fn socket_safe_runtime_tempdir() -> TempDir {
+    // The campaign harness can set TMPDIR to a deep `.agent-harbor`
+    // path. Runtime roots here contain Unix-domain sockets, so keep
+    // them under a short directory and leave state/log isolation in
+    // the regular per-test tempdir.
+    tempfile::Builder::new()
+        .prefix("ah-enroll-idle-runtime-")
+        .tempdir_in("/tmp")
+        .expect("create socket-safe runtime tempdir")
 }
 
 struct DaemonGuard {
@@ -207,7 +218,7 @@ fn send_request(socket: &Path, req: Value, timeout: Duration) -> Result<Value, S
 #[test]
 fn idle_executor_self_terminates_after_window() {
     let xdg_state = tempdir().expect("tempdir");
-    let xdg_runtime = tempdir().expect("tempdir");
+    let xdg_runtime = socket_safe_runtime_tempdir();
 
     // Snapshot the (absent) on-disk registry before the daemon
     // starts; we assert it's untouched after the idle shutdown so
@@ -280,7 +291,7 @@ fn idle_executor_self_terminates_after_window() {
 #[test]
 fn idle_shutdown_never_keeps_daemon_alive() {
     let xdg_state = tempdir().expect("tempdir");
-    let xdg_runtime = tempdir().expect("tempdir");
+    let xdg_runtime = socket_safe_runtime_tempdir();
 
     let mut daemon = DaemonGuard::spawn(xdg_state.path(), xdg_runtime.path(), "never");
 
