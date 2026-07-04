@@ -3653,9 +3653,11 @@
        - Completed: REST `TaskExecutor` now accepts an injectable launch-time `BranchMaintenanceService`; on clean/auto image-backed misses it derives a session repo/ref/runtime key, invokes the service, re-queries the starting-point store, selects the built artifact when present, records `baseSnapshot` / `startingPointSelection`, and then preserves the existing fail-closed no-provider-native-launcher behavior.
        - Completed: default production task-launch dependencies deliberately leave launch-time build-on-miss unconfigured, so ordinary clean misses do not perform surprise git/network ref resolution through the unsupported branch-maintenance service.
        - Missing: concrete Docker/QEMU/cloud Layer-4 builders are not wired into daemon production launch dependencies.
-     - [ ] Make `--starting-point dirty` use source-only deltas when host and target environment differ
-       - Partial: same-environment dirty image artifacts can be selected; when no compatible dirty image exists but a source-matching dirty image exists for another execution environment, REST still fails closed with an explicit source-only-delta unsupported error instead of silently falling back to a filesystem dirty selector.
-       - Missing: compute/transfer/apply source-only delta during provider-native image launch.
+     - [-] Make `--starting-point dirty` use source-only deltas when host and target environment differ
+       - Partial: same-environment dirty image artifacts can be selected; when no compatible dirty image exists but a source-matching dirty image exists for another execution environment, REST now uses the injected source-only delta launch path when a nearest compatible clean target-runtime ancestor, provider-native launcher, and delta applier are available, and otherwise fails closed with an explicit reason instead of silently falling back to a filesystem dirty selector.
+       - Completed: executor-level cross-environment dirty launch now selects the nearest compatible clean image-backed ancestor for the target runtime, computes a source-only `ah-workspace-delta` payload from the host workspace against the selected clean ancestor commit, launches the clean image via the injected `ProviderNativeImageLauncher`, and applies the payload through an injected `SourceOnlyDeltaApplier`.
+       - Completed: explicit cross-environment `--starting-point dirty` no longer falls through to the legacy filesystem `dirty` selector when no source-matching dirty image-backed record exists.
+       - Missing: concrete Docker/QEMU/cloud provider-native launchers and live remote `/api/v1/delta/apply` wiring from materialized runtime metadata are not wired into production/default dependencies.
      - [-] Support specific image-backed starting-point IDs
        - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; default runtime launch still fails closed when no provider-native launcher is configured.
        - Partial: REST `TaskExecutor` now accepts an injected provider-native image launcher; with a fake launcher configured, a selected image-backed artifact is materialized to the returned workspace path while preserving `baseSnapshot`, `startingPointSelection`, tenant/project/runtime/source context, provider-native ref, and usage recording.
@@ -3734,12 +3736,40 @@
        status: passed
        verification: `just test-rust-package ah-rest-server test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces` passed 1 test, 0 ignored.
 
+     - test_name: test_launch_dirty_cross_environment_source_only_delta_success
+       description: A devcontainer dirty launch with only a local-host dirty image and a nearest compatible devcontainer clean ancestor image computes a source-only delta from a real temp git repo, launches the clean image through an injected launcher, applies the delta through an injected applier, preserves committed/staged/unstaged tracked changes, and excludes untracked host files.
+       test_type: integration (executor-level fake provider-native launcher/applier + temp git repo)
+       mocks: mock image backend, fake provider-native image launcher, fake source-only delta applier
+       status: passed
+       verification: `just test-rust-single test_launch_dirty_cross_environment_source_only_delta_success` passed 1 test, 0 ignored.
+
      - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed
-       description: A dirty image-backed starting point built for the host fails closed for a devcontainer target until source-only delta launch support exists
+       description: A dirty image-backed starting point built for the host fails closed for a devcontainer target when no compatible clean target-runtime ancestor image is available for source-only delta launch.
        test_type: integration
        mocks: mock image backend
        status: passed
        verification: `just test-rust-single test_launch_dirty_cross_environment_source_only_delta_fails_closed` passed 1 test, 0 ignored.
+
+     - test_name: test_launch_dirty_cross_environment_without_dirty_image_fails_closed
+       description: A cross-environment dirty launch with no source-matching dirty image-backed record fails closed instead of falling through to the legacy filesystem `dirty` selector.
+       test_type: integration
+       mocks: mock image backend
+       status: passed
+       verification: `just test-rust-package ah-rest-server test_launch_dirty_cross_environment` passed this test as part of 5 dirty cross-environment tests, 0 ignored.
+
+     - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_launcher
+       description: A cross-environment dirty launch with a dirty image and compatible clean target-runtime image fails closed when no provider-native image launcher is configured.
+       test_type: integration
+       mocks: mock image backend
+       status: passed
+       verification: `just test-rust-package ah-rest-server test_launch_dirty_cross_environment` passed this test as part of 5 dirty cross-environment tests, 0 ignored.
+
+     - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_applier
+       description: A cross-environment dirty launch with a dirty image, compatible clean target-runtime image, and injected launcher fails closed before launch when no source-only delta applier is configured.
+       test_type: integration
+       mocks: mock image backend, fake provider-native image launcher
+       status: passed
+       verification: `just test-rust-package ah-rest-server test_launch_dirty_cross_environment` passed this test as part of 5 dirty cross-environment tests, 0 ignored.
 
      - test_name: rest_task_manager_preserves_starting_point_selectors_for_rest
        description: REST task creation preserves auto/specific starting-point selectors so the server-side resolver can inspect image-backed artifacts

@@ -34,6 +34,7 @@ use ah_domain_types::starting_point::{
 };
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
+use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
     LlmProviderConfig, RuntimeType, Session, SessionEvent, SessionStatus, SessionToolStatus,
     SnapshotReference, StartingPointSelection,
@@ -43,7 +44,9 @@ use ah_starting_point::branch_maintenance::{
     BranchMaintenanceKey, BranchMaintenanceOutcome, BranchMaintenancePolicy,
     BranchMaintenanceService, RefreshTrigger,
 };
+use ah_workspace_delta::compute::{DeltaConfig, WorkspaceDelta, compute_workspace_delta};
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -116,11 +119,26 @@ enum ResolvedStartingPointLaunch {
         provider_ref: ProviderNativeArtifactRef,
         fallback_reason: Option<String>,
     },
+    DirtySourceOnlyDelta {
+        selected_dirty_starting_point_id: String,
+        selected_dirty_artifact_id: String,
+        dirty_artifact_kind: StartingPointArtifactKind,
+        dirty_provider_ref: ProviderNativeArtifactRef,
+        selected_clean_starting_point_id: String,
+        selected_clean_artifact_id: String,
+        clean_artifact_kind: StartingPointArtifactKind,
+        clean_provider_ref: ProviderNativeArtifactRef,
+        ancestor_commit: String,
+        fallback_reason: Option<String>,
+    },
     UnsupportedDirtySourceOnlyDelta {
         selected_starting_point_id: String,
         selected_artifact_id: String,
         artifact_kind: StartingPointArtifactKind,
         provider_ref: ProviderNativeArtifactRef,
+        reason: String,
+    },
+    UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
         reason: String,
     },
 }
@@ -134,10 +152,46 @@ impl ResolvedStartingPointLaunch {
             }
             | Self::ImageArtifact {
                 fallback_reason, ..
+            }
+            | Self::DirtySourceOnlyDelta {
+                fallback_reason, ..
             } => fallback_reason.as_deref(),
-            Self::UnsupportedDirtySourceOnlyDelta { .. } => None,
+            Self::UnsupportedDirtySourceOnlyDelta { .. }
+            | Self::UnsupportedCrossEnvironmentDirtySourceOnlyDelta { .. } => None,
         }
     }
+}
+
+const DIRTY_SOURCE_ONLY_DELTA_ANCESTOR_SEARCH_MAX_DEPTH: usize = 1000;
+
+#[derive(Debug, Clone)]
+pub struct SourceOnlyDeltaApplyRequest {
+    pub session_id: Option<String>,
+    pub tenant: TenantContext,
+    pub project_id: Option<String>,
+    pub runtime_type: RuntimeType,
+    pub source_workspace_path: PathBuf,
+    pub target_workspace_path: PathBuf,
+    pub selected_dirty_starting_point_id: String,
+    pub selected_dirty_artifact_id: String,
+    pub selected_clean_starting_point_id: String,
+    pub selected_clean_artifact_id: String,
+    pub delta: WorkspaceDelta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceOnlyDeltaApplyOutcome {
+    pub layers_applied: usize,
+    pub untracked_files_written: usize,
+    pub binary_files_written: usize,
+}
+
+#[async_trait]
+pub trait SourceOnlyDeltaApplier: Send + Sync {
+    async fn apply_source_only_delta(
+        &self,
+        request: SourceOnlyDeltaApplyRequest,
+    ) -> Result<SourceOnlyDeltaApplyOutcome>;
 }
 
 enum LaunchLayer4BuildOutcome {
@@ -496,6 +550,9 @@ pub struct TaskExecutor {
     /// Production/default dependencies leave this unset so selecting an image
     /// artifact still fails closed until Docker, VM, or cloud launchers are wired.
     provider_native_image_launcher: Option<Arc<dyn ProviderNativeImageLauncher>>,
+    /// Optional boundary for applying a host-computed source-only delta to a
+    /// provider-native workspace that was materialized from a compatible clean image.
+    source_only_delta_applier: Option<Arc<dyn SourceOnlyDeltaApplier>>,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
@@ -622,6 +679,7 @@ impl TaskExecutor {
             starting_point_provider,
             launch_layer4_build_service: None,
             provider_native_image_launcher: None,
+            source_only_delta_applier: None,
             provisioning_lock: Arc::new(Mutex::new(())),
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
@@ -672,6 +730,15 @@ impl TaskExecutor {
         self
     }
 
+    /// Configure source-only delta application for cross-environment dirty starts.
+    pub fn with_source_only_delta_applier(
+        mut self,
+        applier: Arc<dyn SourceOnlyDeltaApplier>,
+    ) -> Self {
+        self.source_only_delta_applier = Some(applier);
+        self
+    }
+
     async fn resolve_session_starting_point_launch(
         &self,
         session: &Session,
@@ -715,7 +782,19 @@ impl TaskExecutor {
                 } else if let Some(record) =
                     select_best_source_matching_image_record(&records, session, Some("dirty"))
                 {
-                    return unsupported_dirty_source_only_delta(record, session);
+                    return dirty_source_only_delta_launch(record, &records, session).await;
+                } else if dirty_mode_requires_source_only_delta(session) {
+                    return Ok(
+                        ResolvedStartingPointLaunch::UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
+                            reason: format!(
+                                "cross-environment dirty starting point for runtime {:?} requires \
+                                 source-only delta launch, but no source-matching dirty image-backed \
+                                 starting point is available; legacy filesystem dirty snapshots are \
+                                 not portable across execution environments",
+                                session.runtime.runtime_type
+                            ),
+                        },
+                    );
                 } else {
                     None
                 }
@@ -1104,6 +1183,7 @@ impl TaskExecutor {
             starting_point_provider: Arc::clone(&self.starting_point_provider),
             launch_layer4_build_service: self.launch_layer4_build_service.clone(),
             provider_native_image_launcher: self.provider_native_image_launcher.clone(),
+            source_only_delta_applier: self.source_only_delta_applier.clone(),
             provisioning_lock: Arc::clone(&self.provisioning_lock),
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
@@ -2075,6 +2155,165 @@ impl TaskExecutor {
                     session.runtime.runtime_type
                 );
             }
+            ResolvedStartingPointLaunch::DirtySourceOnlyDelta {
+                selected_dirty_starting_point_id,
+                selected_dirty_artifact_id,
+                dirty_artifact_kind,
+                dirty_provider_ref,
+                selected_clean_starting_point_id,
+                selected_clean_artifact_id,
+                clean_artifact_kind,
+                clean_provider_ref,
+                ancestor_commit,
+                fallback_reason,
+            } => {
+                session.base_snapshot = Some(starting_point_image_snapshot_reference(
+                    selected_dirty_starting_point_id,
+                    selected_dirty_artifact_id,
+                ));
+                session.starting_point_selection = Some(StartingPointSelection::image_backed(
+                    selected_dirty_starting_point_id.clone(),
+                    selected_dirty_artifact_id.clone(),
+                    fallback_reason.clone(),
+                ));
+                info!(
+                    selected_dirty_starting_point_id = %selected_dirty_starting_point_id,
+                    selected_dirty_artifact_id = %selected_dirty_artifact_id,
+                    dirty_artifact_kind = ?dirty_artifact_kind,
+                    dirty_provider = %dirty_provider_ref.provider,
+                    dirty_provider_reference = %dirty_provider_ref.reference,
+                    selected_clean_starting_point_id = %selected_clean_starting_point_id,
+                    selected_clean_artifact_id = %selected_clean_artifact_id,
+                    clean_artifact_kind = ?clean_artifact_kind,
+                    clean_provider = %clean_provider_ref.provider,
+                    clean_provider_reference = %clean_provider_ref.reference,
+                    ancestor_commit = %ancestor_commit,
+                    fallback_reason = ?fallback_reason,
+                    "Resolved cross-environment dirty starting point via source-only delta"
+                );
+
+                let Some(launcher) = self.provider_native_image_launcher.as_ref() else {
+                    anyhow::bail!(
+                        "cross-environment dirty starting point '{}' selected artifact '{}' \
+                         requires source-only delta launch from compatible clean starting point \
+                         '{}' selected artifact '{}', but this REST executor has no \
+                         provider-native image launcher wired for runtime {:?}",
+                        selected_dirty_starting_point_id,
+                        selected_dirty_artifact_id,
+                        selected_clean_starting_point_id,
+                        selected_clean_artifact_id,
+                        session.runtime.runtime_type
+                    );
+                };
+                let Some(delta_applier) = self.source_only_delta_applier.as_ref() else {
+                    anyhow::bail!(
+                        "cross-environment dirty starting point '{}' selected artifact '{}' \
+                         requires source-only delta application after launching clean starting \
+                         point '{}' selected artifact '{}', but this REST executor has no \
+                         source-only delta applier wired for runtime {:?}",
+                        selected_dirty_starting_point_id,
+                        selected_dirty_artifact_id,
+                        selected_clean_starting_point_id,
+                        selected_clean_artifact_id,
+                        session.runtime.runtime_type
+                    );
+                };
+
+                let tenant = tenant_context_for_launch(session)?;
+                let store = StartingPointStore::new(self.db.pool(), &tenant);
+                store.record_usage(selected_dirty_starting_point_id).await.with_context(|| {
+                    format!(
+                        "record dirty starting point usage for {selected_dirty_starting_point_id}"
+                    )
+                })?;
+                store.record_usage(selected_clean_starting_point_id).await.with_context(|| {
+                    format!(
+                        "record clean starting point usage for {selected_clean_starting_point_id}"
+                    )
+                })?;
+
+                let source_workspace_path = PathBuf::from(&source_path);
+                let ancestor_commit = ancestor_commit.clone();
+                let delta = compute_source_only_workspace_delta(
+                    source_workspace_path.clone(),
+                    ancestor_commit.clone(),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "compute source-only workspace delta from '{}' against ancestor commit '{}'",
+                        source_workspace_path.display(),
+                        ancestor_commit
+                    )
+                })?;
+
+                let request = ProviderNativeImageLaunchRequest {
+                    session_id: Some(session.id.trim().to_string()).filter(|id| !id.is_empty()),
+                    tenant: tenant.clone(),
+                    project_id: session.project_id.clone(),
+                    runtime_type: session.runtime.runtime_type.clone(),
+                    source_workspace_path: source_workspace_path.clone(),
+                    working_copy_mode: parse_working_copy_mode(&working_copy_mode),
+                    selected_starting_point_id: selected_clean_starting_point_id.clone(),
+                    selected_artifact_id: selected_clean_artifact_id.clone(),
+                    artifact_kind: *clean_artifact_kind,
+                    provider_ref: clean_provider_ref.clone(),
+                };
+                let ProviderNativeImageLaunchOutcome {
+                    workspace_path: target_workspace_path,
+                } = launcher
+                    .launch_image_starting_point(request)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "launch clean image-backed starting point '{selected_clean_starting_point_id}' \
+                             artifact '{selected_clean_artifact_id}' for cross-environment dirty source-only delta"
+                        )
+                    })?;
+                if target_workspace_path.as_os_str().is_empty() {
+                    anyhow::bail!(
+                        "provider-native image launcher returned an empty workspace path for \
+                         clean starting point '{}' selected artifact '{}' used by dirty \
+                         source-only delta launch",
+                        selected_clean_starting_point_id,
+                        selected_clean_artifact_id
+                    );
+                }
+
+                let outcome = delta_applier
+                    .apply_source_only_delta(SourceOnlyDeltaApplyRequest {
+                        session_id: Some(session.id.trim().to_string())
+                            .filter(|id| !id.is_empty()),
+                        tenant,
+                        project_id: session.project_id.clone(),
+                        runtime_type: session.runtime.runtime_type.clone(),
+                        source_workspace_path,
+                        target_workspace_path: target_workspace_path.clone(),
+                        selected_dirty_starting_point_id: selected_dirty_starting_point_id.clone(),
+                        selected_dirty_artifact_id: selected_dirty_artifact_id.clone(),
+                        selected_clean_starting_point_id: selected_clean_starting_point_id.clone(),
+                        selected_clean_artifact_id: selected_clean_artifact_id.clone(),
+                        delta,
+                    })
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "apply source-only delta for dirty starting point '{selected_dirty_starting_point_id}' \
+                             to clean starting point '{selected_clean_starting_point_id}' workspace '{}'",
+                            target_workspace_path.display()
+                        )
+                    })?;
+                info!(
+                    selected_dirty_starting_point_id = %selected_dirty_starting_point_id,
+                    selected_clean_starting_point_id = %selected_clean_starting_point_id,
+                    workspace_path = %target_workspace_path.display(),
+                    layers_applied = outcome.layers_applied,
+                    untracked_files_written = outcome.untracked_files_written,
+                    binary_files_written = outcome.binary_files_written,
+                    "Applied source-only delta to cross-environment dirty starting-point workspace"
+                );
+                return Ok(Some(target_workspace_path));
+            }
             ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
                 selected_starting_point_id,
                 selected_artifact_id,
@@ -2099,6 +2338,15 @@ impl TaskExecutor {
                     provider_reference = %provider_ref.reference,
                     reason = %reason,
                     "Dirty image-backed starting point requires source-only delta launch support"
+                );
+                anyhow::bail!("{reason}");
+            }
+            ResolvedStartingPointLaunch::UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
+                reason,
+            } => {
+                error!(
+                    reason = %reason,
+                    "Cross-environment dirty starting point requires source-only delta launch support"
                 );
                 anyhow::bail!("{reason}");
             }
@@ -4397,6 +4645,27 @@ fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
     }
 }
 
+async fn compute_source_only_workspace_delta(
+    source_workspace_path: PathBuf,
+    ancestor_commit: String,
+) -> Result<WorkspaceDelta> {
+    tokio::task::spawn_blocking(move || {
+        let repo = VcsRepo::new(&source_workspace_path).with_context(|| {
+            format!(
+                "open source workspace '{}' as VCS repository",
+                source_workspace_path.display()
+            )
+        })?;
+        let config = DeltaConfig {
+            include_untracked: false,
+            max_file_size: None,
+        };
+        compute_workspace_delta(&repo, &ancestor_commit, &config).map_err(anyhow::Error::from)
+    })
+    .await
+    .context("source-only delta computation task panicked")?
+}
+
 async fn resolve_specific_starting_point(
     store: &StartingPointStore<'_>,
     selector: &str,
@@ -4510,6 +4779,94 @@ fn select_best_image_record_with_runtime<'a>(
         })
 }
 
+async fn select_compatible_clean_ancestor_for_dirty<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+    dirty_record: &StartingPointRecord,
+    source_workspace_path: PathBuf,
+) -> Result<Option<&'a StartingPointRecord>> {
+    let dirty_commit = record_source_commit(dirty_record).to_string();
+
+    let candidates = records
+        .iter()
+        .filter(|record| record.kind == "clean-build")
+        .filter(|record| is_image_backed_layer4_record(record))
+        .filter(|record| image_record_matches_session_runtime(record, session))
+        .collect::<Vec<_>>();
+
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(exact) = best_clean_candidate_for_commit(&candidates, &dirty_commit) {
+        return Ok(Some(exact));
+    }
+
+    if source_workspace_path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+
+    let ancestors = source_workspace_ancestor_commits(
+        source_workspace_path,
+        dirty_commit,
+        DIRTY_SOURCE_ONLY_DELTA_ANCESTOR_SEARCH_MAX_DEPTH,
+    )
+    .await?;
+
+    for commit in ancestors {
+        if let Some(record) = best_clean_candidate_for_commit(&candidates, &commit) {
+            return Ok(Some(record));
+        }
+    }
+
+    Ok(None)
+}
+
+fn best_clean_candidate_for_commit<'a>(
+    candidates: &[&'a StartingPointRecord],
+    commit: &str,
+) -> Option<&'a StartingPointRecord> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|record| record_source_commit(record) == commit)
+        .max_by(|left, right| {
+            record_created_sort_key(left)
+                .cmp(record_created_sort_key(right))
+                .then_with(|| left.id.cmp(&right.id))
+        })
+}
+
+fn record_source_commit(record: &StartingPointRecord) -> &str {
+    record.resolved_source_commit.as_deref().unwrap_or(record.base_commit.as_str())
+}
+
+async fn source_workspace_ancestor_commits(
+    source_workspace_path: PathBuf,
+    from_commit: String,
+    max_depth: usize,
+) -> Result<Vec<String>> {
+    tokio::task::spawn_blocking(move || {
+        let repo = VcsRepo::new(&source_workspace_path).with_context(|| {
+            format!(
+                "open source workspace '{}' as VCS repository for dirty starting-point ancestor search",
+                source_workspace_path.display()
+            )
+        })?;
+        repo.ancestor_commits(&from_commit, max_depth)
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .context("dirty starting-point ancestor search task panicked")?
+}
+
+fn dirty_mode_requires_source_only_delta(session: &Session) -> bool {
+    matches!(
+        launch_layer4_environment_kind(session),
+        Some((kind, _)) if kind != StartingPointExecutionEnvironmentKind::LocalHost
+    )
+}
+
 fn is_image_backed_layer4_record(record: &StartingPointRecord) -> bool {
     if matches!(
         record.artifact_kind.as_deref(),
@@ -4561,8 +4918,9 @@ fn record_created_sort_key(record: &StartingPointRecord) -> &str {
     record.artifact_created_at.as_deref().unwrap_or(record.created_at.as_str())
 }
 
-fn unsupported_dirty_source_only_delta(
+async fn dirty_source_only_delta_launch(
     record: &StartingPointRecord,
+    records: &[StartingPointRecord],
     session: &Session,
 ) -> Result<ResolvedStartingPointLaunch> {
     let Some(artifact) = starting_point_record_artifact(record)? else {
@@ -4577,21 +4935,77 @@ fn unsupported_dirty_source_only_delta(
         });
     };
 
-    Ok(
-        ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
-            selected_starting_point_id: record.id.clone(),
-            selected_artifact_id: artifact.id.as_str().to_string(),
-            artifact_kind: artifact.kind,
-            provider_ref: artifact.provider_native_artifact_ref,
-            reason: format!(
-                "dirty image-backed starting point '{}' selected artifact '{}' for {:?}, but \
-             source-only delta launch for cross-environment dirty starting points is not wired",
-                record.id,
-                artifact.id.as_str(),
-                session.runtime.runtime_type
-            ),
-        },
+    let dirty_commit = record_source_commit(record).to_string();
+
+    let Some(clean_record) = select_compatible_clean_ancestor_for_dirty(
+        records,
+        session,
+        record,
+        PathBuf::from(&session.workspace.mount_path),
     )
+    .await
+    .with_context(|| {
+        format!(
+            "find nearest compatible clean image-backed ancestor for dirty starting point '{}' \
+             at commit '{}'",
+            record.id, dirty_commit
+        )
+    })?
+    else {
+        return Ok(
+            ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
+                selected_starting_point_id: record.id.clone(),
+                selected_artifact_id: artifact.id.as_str().to_string(),
+                artifact_kind: artifact.kind,
+                provider_ref: artifact.provider_native_artifact_ref,
+                reason: format!(
+                    "dirty image-backed starting point '{}' selected artifact '{}' for {:?} requires \
+                 source-only delta launch, but no compatible clean image-backed ancestor at \
+                 or before commit '{}' is available for the target runtime",
+                    record.id,
+                    artifact.id.as_str(),
+                    session.runtime.runtime_type,
+                    dirty_commit
+                ),
+            },
+        );
+    };
+
+    let Some(clean_artifact) = starting_point_record_artifact(clean_record)? else {
+        return Ok(
+            ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
+                selected_starting_point_id: record.id.clone(),
+                selected_artifact_id: artifact.id.as_str().to_string(),
+                artifact_kind: artifact.kind,
+                provider_ref: artifact.provider_native_artifact_ref,
+                reason: format!(
+                    "dirty image-backed starting point '{}' selected artifact '{}' for {:?} requires \
+                 source-only delta launch, but compatible clean starting point '{}' has no \
+                 artifact metadata",
+                    record.id,
+                    artifact.id.as_str(),
+                    session.runtime.runtime_type,
+                    clean_record.id
+                ),
+            },
+        );
+    };
+
+    Ok(ResolvedStartingPointLaunch::DirtySourceOnlyDelta {
+        selected_dirty_starting_point_id: record.id.clone(),
+        selected_dirty_artifact_id: artifact.id.as_str().to_string(),
+        dirty_artifact_kind: artifact.kind,
+        dirty_provider_ref: artifact.provider_native_artifact_ref,
+        selected_clean_starting_point_id: clean_record.id.clone(),
+        selected_clean_artifact_id: clean_artifact.id.as_str().to_string(),
+        clean_artifact_kind: clean_artifact.kind,
+        clean_provider_ref: clean_artifact.provider_native_artifact_ref,
+        ancestor_commit: record_source_commit(clean_record).to_string(),
+        fallback_reason: Some(
+            "selected cross-environment dirty starting point; launching compatible clean image and applying source-only delta"
+                .to_string(),
+        ),
+    })
 }
 
 fn starting_point_record_artifact(
@@ -4656,6 +5070,7 @@ mod tests {
     use clap::Parser;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tempfile;
@@ -7630,6 +8045,121 @@ mod tests {
         }
     }
 
+    struct M64CloningImageLauncher {
+        workspace_path: PathBuf,
+        checkout_commit: String,
+        requests: tokio::sync::Mutex<Vec<ProviderNativeImageLaunchRequest>>,
+    }
+
+    impl M64CloningImageLauncher {
+        fn new(workspace_path: PathBuf, checkout_commit: String) -> Arc<Self> {
+            Arc::new(Self {
+                workspace_path,
+                checkout_commit,
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn requests(&self) -> Vec<ProviderNativeImageLaunchRequest> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderNativeImageLauncher for M64CloningImageLauncher {
+        async fn launch_image_starting_point(
+            &self,
+            request: ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            let source = request.source_workspace_path.to_string_lossy().to_string();
+            let target = self.workspace_path.to_string_lossy().to_string();
+            m64_git_command(
+                None,
+                &["clone", "--quiet", source.as_str(), target.as_str()],
+            )?;
+            m64_git_command(
+                Some(&self.workspace_path),
+                &["checkout", "--quiet", self.checkout_commit.as_str()],
+            )?;
+            self.requests.lock().await.push(request);
+            Ok(ProviderNativeImageLaunchOutcome {
+                workspace_path: self.workspace_path.clone(),
+            })
+        }
+    }
+
+    struct M64FakeSourceOnlyDeltaApplier {
+        requests: tokio::sync::Mutex<Vec<SourceOnlyDeltaApplyRequest>>,
+    }
+
+    impl M64FakeSourceOnlyDeltaApplier {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn requests(&self) -> Vec<SourceOnlyDeltaApplyRequest> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl SourceOnlyDeltaApplier for M64FakeSourceOnlyDeltaApplier {
+        async fn apply_source_only_delta(
+            &self,
+            request: SourceOnlyDeltaApplyRequest,
+        ) -> Result<SourceOnlyDeltaApplyOutcome> {
+            let repo = VcsRepo::new(&request.target_workspace_path).with_context(|| {
+                format!(
+                    "open fake target workspace {}",
+                    request.target_workspace_path.display()
+                )
+            })?;
+            let result = ah_workspace_delta::apply_delta(&repo, &request.delta)?;
+            let outcome = SourceOnlyDeltaApplyOutcome {
+                layers_applied: result.layers.len(),
+                untracked_files_written: result.untracked_files_written,
+                binary_files_written: result.binary_files_written,
+            };
+            self.requests.lock().await.push(request);
+            Ok(outcome)
+        }
+    }
+
+    fn m64_git_command(cwd: Option<&std::path::Path>, args: &[&str]) -> anyhow::Result<String> {
+        let mut command = Command::new("git");
+        command
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "echo")
+            .env("SSH_ASKPASS", "echo");
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command.output().with_context(|| {
+            format!(
+                "run git {}{}",
+                args.join(" "),
+                cwd.map(|cwd| format!(" in {}", cwd.display())).unwrap_or_default()
+            )
+        })?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git {} failed with status {:?}: {}",
+                args.join(" "),
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    fn m64_git(cwd: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
+        m64_git_command(Some(cwd), args)
+    }
+
     struct M64LaunchResolver {
         commit: String,
     }
@@ -8885,6 +9415,227 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_success() -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_dirty_cross_environment_source_only_delta_success")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty cross-environment source-only delta success test\n",
+        )?;
+
+        let source_dir = tempfile::tempdir()?;
+        let source_path = source_dir.path();
+        m64_git(source_path, &["init", "--quiet"])?;
+        m64_git(source_path, &["checkout", "-b", "main"])?;
+        m64_git(source_path, &["config", "user.email", "m64@example.test"])?;
+        m64_git(source_path, &["config", "user.name", "M64 Test"])?;
+        std::fs::write(source_path.join("src.txt"), "clean source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "clean staged\n")?;
+        m64_git(source_path, &["add", "src.txt", "staged.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "initial"])?;
+        let ancestor_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(
+            source_path.join("committed.txt"),
+            "committed dirty source\n",
+        )?;
+        m64_git(source_path, &["add", "committed.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "committed delta"])?;
+        let dirty_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(source_path.join("src.txt"), "dirty source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "dirty staged\n")?;
+        m64_git(source_path, &["add", "staged.txt"])?;
+        std::fs::write(
+            source_path.join("untracked.txt"),
+            "not copied by source-only delta\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-success.git";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                &dirty_commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-success",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    &ancestor_commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-success",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let launched_root = tempfile::tempdir()?;
+        let launched_workspace = launched_root.path().join("workspace");
+        let launcher =
+            M64CloningImageLauncher::new(launched_workspace.clone(), ancestor_commit.clone());
+        let applier = M64FakeSourceOnlyDeltaApplier::new();
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_source_only_delta_applier(applier.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            &dirty_commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_path.to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .expect("cross-environment dirty launch should return a materialized workspace");
+        assert_eq!(workspace, launched_workspace);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("src.txt"))?,
+            "dirty source\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("staged.txt"))?,
+            "dirty staged\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("committed.txt"))?,
+            "committed dirty source\n"
+        );
+        assert!(
+            !workspace.join("untracked.txt").exists(),
+            "source-only delta should not copy untracked host files"
+        );
+        let status = m64_git(&workspace, &["status", "--short"])?;
+        let unstaged_diff = m64_git(&workspace, &["diff", "--", "src.txt"])?;
+        let staged_diff = m64_git(&workspace, &["diff", "--cached", "--", "staged.txt"])?;
+        assert!(
+            unstaged_diff.contains("dirty source"),
+            "unstaged source change should remain unstaged after apply: {unstaged_diff:?}"
+        );
+        assert!(
+            staged_diff.contains("dirty staged"),
+            "staged source change should remain staged after apply: {staged_diff:?}"
+        );
+
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected dirty image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, dirty_image.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            dirty_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("selected dirty image must be exposed as first-class metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, dirty_image.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            dirty_image.artifact_identity.as_deref()
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        let launch_request = &launch_requests[0];
+        assert_eq!(launch_request.runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(launch_request.selected_starting_point_id, clean_image.id);
+        assert_eq!(
+            launch_request.selected_artifact_id.as_str(),
+            clean_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert_eq!(
+            launch_request.provider_ref.reference,
+            "mock/layer4:clean-devcontainer-success"
+        );
+
+        let apply_requests = applier.requests().await;
+        assert_eq!(apply_requests.len(), 1);
+        let apply_request = &apply_requests[0];
+        assert_eq!(apply_request.delta.ancestor_commit, ancestor_commit);
+        assert_eq!(apply_request.delta.head_commit, dirty_commit);
+        assert_eq!(
+            apply_request.selected_dirty_starting_point_id,
+            dirty_image.id
+        );
+        assert_eq!(
+            apply_request.selected_clean_starting_point_id,
+            clean_image.id
+        );
+        assert!(
+            apply_request
+                .delta
+                .committed_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("committed dirty source")),
+            "computed delta should include committed changes since the nearest clean ancestor"
+        );
+        assert!(
+            apply_request
+                .delta
+                .unstaged_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("dirty source")),
+            "computed delta should include the unstaged tracked source change"
+        );
+        assert!(
+            apply_request
+                .delta
+                .staged_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("dirty staged")),
+            "computed delta should include the staged tracked source change"
+        );
+        assert!(
+            apply_request.delta.untracked_files.is_empty(),
+            "source-only delta should exclude untracked files"
+        );
+
+        let used_dirty = store.get(&dirty_image.id).await?.expect("dirty image exists");
+        let used_clean = store.get(&clean_image.id).await?.expect("clean image exists");
+        assert_eq!(used_dirty.use_count, 1);
+        assert_eq!(used_clean.use_count, 1);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "dirty_starting_point_id={}\nclean_starting_point_id={}\nancestor_commit={}\ndirty_commit={}\nworkspace_path={}\nstatus={:?}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                ancestor_commit,
+                dirty_commit,
+                workspace.display(),
+                status,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed()
     -> anyhow::Result<()> {
         let log_path =
@@ -8948,6 +9699,258 @@ mod tests {
                 "selected_starting_point_id={}\nselected_artifact_id={}\nerror={}\nlog_path={}\n",
                 base_snapshot.id,
                 base_snapshot.content_id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_without_dirty_image_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_dirty_cross_environment_without_dirty_image_fails_closed")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty cross-environment missing dirty image fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-no-dirty-image.git";
+        let commit = "abc123m64dirtymissing";
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-no-dirty-image",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+            "cross-environment dirty must not fall back to legacy filesystem dirty selector",
+        );
+
+        assert!(
+            err.to_string().contains("no source-matching dirty image-backed starting point"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            internal.session.starting_point_selection.is_none(),
+            "no starting-point selection should be exposed when no dirty image was selected"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "clean_starting_point_id={}\nerror={}\nlog_path={}\n",
+                clean_image.id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_launcher()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_launcher",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty source-only delta missing launcher fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-no-launcher.git";
+        let commit = "abc123m64dirtynolauncher";
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-no-launcher",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-no-launcher",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+            "cross-environment dirty launch must fail closed without provider-native launcher",
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected dirty image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, dirty_image.id);
+        assert!(
+            err.to_string().contains("provider-native image launcher"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            err.to_string().contains(&clean_image.id),
+            "error should identify the compatible clean image requirement: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "dirty_starting_point_id={}\nclean_starting_point_id={}\nerror={}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_applier()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_applier",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty source-only delta missing applier fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-no-applier.git";
+        let commit = "abc123m64dirtynoapplier";
+        let source_dir = tempfile::tempdir()?;
+        let launched_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-no-applier",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-no-applier",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::new(launched_dir.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+            "cross-environment dirty launch must fail closed without source-only delta applier",
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected dirty image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, dirty_image.id);
+        assert!(
+            err.to_string().contains("source-only delta applier"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            launcher.requests().await.is_empty(),
+            "executor must not launch a clean image when the delta applier is missing"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "dirty_starting_point_id={}\nclean_starting_point_id={}\nerror={}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
                 err,
                 log_path.display()
             ),
