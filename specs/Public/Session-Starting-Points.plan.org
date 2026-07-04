@@ -3649,11 +3649,12 @@
      - [X] Make `--starting-point auto` consider existing image-backed artifacts in REST task launch
      - [-] Make `--starting-point clean` build or select the best clean Layer-4 artifact
        - Completed: REST launch selects the best existing clean Layer-4 image-backed artifact.
+       - Completed: REST clean/auto image-backed selection now filters Layer-4 records by the session runtime's expected artifact kind and typed execution-environment kind before recency sorting, so a newer local-host image is not selected for a devcontainer launch.
        - Completed: REST `TaskExecutor` now accepts an injectable launch-time `BranchMaintenanceService`; on clean/auto image-backed misses it derives a session repo/ref/runtime key, invokes the service, re-queries the starting-point store, selects the built artifact when present, records `baseSnapshot` / `startingPointSelection`, and then preserves the existing fail-closed no-provider-native-launcher behavior.
        - Completed: default production task-launch dependencies deliberately leave launch-time build-on-miss unconfigured, so ordinary clean misses do not perform surprise git/network ref resolution through the unsupported branch-maintenance service.
        - Missing: concrete Docker/QEMU/cloud Layer-4 builders are not wired into daemon production launch dependencies.
      - [ ] Make `--starting-point dirty` use source-only deltas when host and target environment differ
-       - Partial: same-environment dirty image artifacts can be selected; cross-environment dirty image selection now fails closed with an explicit source-only-delta unsupported error instead of silently using the wrong artifact.
+       - Partial: same-environment dirty image artifacts can be selected; when no compatible dirty image exists but a source-matching dirty image exists for another execution environment, REST still fails closed with an explicit source-only-delta unsupported error instead of silently falling back to a filesystem dirty selector.
        - Missing: compute/transfer/apply source-only delta during provider-native image launch.
      - [-] Support specific image-backed starting-point IDs
        - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; default runtime launch still fails closed when no provider-native launcher is configured.
@@ -3683,6 +3684,13 @@
        mocks: mock image backend
        status: passed
        verification: `just test-rust-package ah-rest-server test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
+
+     - test_name: test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host
+       description: A devcontainer clean launch with both local-host and devcontainer Layer-4 OCI artifacts selects the compatible devcontainer artifact even when the local-host artifact is newer.
+       test_type: integration (executor-level fake provider-native launch verification)
+       mocks: in-memory database, mock image backend, fake provider-native image launcher
+       status: passed
+       verification: `just test-rust-single test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
 
      - test_name: test_launch_clean_builds_layer4_on_miss_and_fails_closed
        description: `--starting-point clean` with no existing matching Layer-4 image invokes the launch-time build service, records and selects one image-backed artifact, exposes `baseSnapshot` / `startingPointSelection`, and then fails closed because provider-native runtime launch is still absent.
@@ -3877,6 +3885,12 @@
        verification: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
 
      Evidence run on 2026-07-04:
+      - Verifier: `just test-rust-single test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
+      - Verifier: `just test-rust-single test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
+      - Verifier: `just test-rust-single test_launch_dirty_cross_environment_source_only_delta_fails_closed` passed 1 test, 0 ignored.
+      - Verifier: `just fmt-rust-check` passed.
+      - Verifier: `git diff --check -- . ':!platform'` passed.
+      - Verifier: `just lint-rust` passed.
       - Verifier: `just test-rust-package ah-rest-server test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces` passed 1 test, 0 ignored.
       - Verifier: `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point_with_injected_launcher` passed 1 test, 0 ignored.
       - Verifier: `just fmt-rust-check`, `git diff --check -- . ':!platform'`, and `just lint-rust` passed.

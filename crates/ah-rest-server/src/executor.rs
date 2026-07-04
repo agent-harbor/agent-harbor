@@ -711,11 +711,11 @@ impl TaskExecutor {
         let selection = match mode {
             "dirty" => {
                 if let Some(record) = select_best_image_record(&records, session, Some("dirty")) {
-                    if dirty_image_matches_target_environment(record, session) {
-                        Some(record)
-                    } else {
-                        return unsupported_dirty_source_only_delta(record, session);
-                    }
+                    Some(record)
+                } else if let Some(record) =
+                    select_best_source_matching_image_record(&records, session, Some("dirty"))
+                {
+                    return unsupported_dirty_source_only_delta(record, session);
                 } else {
                     None
                 }
@@ -4320,6 +4320,25 @@ fn launch_layer4_build_key(session: &Session, repo_url: &str) -> Option<BranchMa
     })
 }
 
+fn launch_layer4_environment_kind(
+    session: &Session,
+) -> Option<(
+    StartingPointExecutionEnvironmentKind,
+    StartingPointArtifactKind,
+)> {
+    match session.runtime.runtime_type {
+        RuntimeType::Local => Some((
+            StartingPointExecutionEnvironmentKind::LocalHost,
+            StartingPointArtifactKind::OciImage,
+        )),
+        RuntimeType::Devcontainer => Some((
+            StartingPointExecutionEnvironmentKind::Devcontainer,
+            StartingPointArtifactKind::OciImage,
+        )),
+        RuntimeType::Disabled => None,
+    }
+}
+
 fn launch_layer4_project(session: &Session, repo_url: &str) -> String {
     session
         .project_id
@@ -4353,23 +4372,19 @@ fn launch_layer4_ref_name(session: &Session) -> Option<String> {
 fn launch_layer4_environment(
     session: &Session,
 ) -> Option<(StartingPointExecutionEnvironment, StartingPointArtifactKind)> {
-    match session.runtime.runtime_type {
-        RuntimeType::Local => Some((
-            StartingPointExecutionEnvironment {
-                kind: StartingPointExecutionEnvironmentKind::LocalHost,
-                name: "host".to_string(),
-            },
-            StartingPointArtifactKind::OciImage,
-        )),
-        RuntimeType::Devcontainer => Some((
-            StartingPointExecutionEnvironment {
-                kind: StartingPointExecutionEnvironmentKind::Devcontainer,
-                name: "devcontainer".to_string(),
-            },
-            StartingPointArtifactKind::OciImage,
-        )),
-        RuntimeType::Disabled => None,
-    }
+    let (kind, artifact_kind) = launch_layer4_environment_kind(session)?;
+    let name = match kind {
+        StartingPointExecutionEnvironmentKind::LocalHost => "host",
+        StartingPointExecutionEnvironmentKind::Devcontainer => "devcontainer",
+        _ => return None,
+    };
+    Some((
+        StartingPointExecutionEnvironment {
+            kind,
+            name: name.to_string(),
+        },
+        artifact_kind,
+    ))
 }
 
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
@@ -4437,9 +4452,11 @@ fn select_auto_launch_record<'a>(
     session: &Session,
 ) -> Option<&'a StartingPointRecord> {
     select_best_image_record(records, session, Some("clean-build")).or_else(|| {
-        records
-            .iter()
-            .find(|record| record.kind == "clean-build" && matches_session_source(record, session))
+        records.iter().find(|record| {
+            record.kind == "clean-build"
+                && matches_session_source(record, session)
+                && !is_image_backed_layer4_record(record)
+        })
     })
 }
 
@@ -4448,9 +4465,11 @@ fn select_clean_launch_record<'a>(
     session: &Session,
 ) -> Option<&'a StartingPointRecord> {
     select_best_image_record(records, session, Some("clean-build")).or_else(|| {
-        records
-            .iter()
-            .find(|record| record.kind == "clean-build" && matches_session_source(record, session))
+        records.iter().find(|record| {
+            record.kind == "clean-build"
+                && matches_session_source(record, session)
+                && !is_image_backed_layer4_record(record)
+        })
     })
 }
 
@@ -4459,11 +4478,31 @@ fn select_best_image_record<'a>(
     session: &Session,
     kind: Option<&str>,
 ) -> Option<&'a StartingPointRecord> {
+    select_best_image_record_with_runtime(records, session, kind, true)
+}
+
+fn select_best_source_matching_image_record<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+    kind: Option<&str>,
+) -> Option<&'a StartingPointRecord> {
+    select_best_image_record_with_runtime(records, session, kind, false)
+}
+
+fn select_best_image_record_with_runtime<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+    kind: Option<&str>,
+    require_runtime_compatibility: bool,
+) -> Option<&'a StartingPointRecord> {
     records
         .iter()
         .filter(|record| kind.is_none_or(|kind| record.kind == kind))
         .filter(|record| is_image_backed_layer4_record(record))
         .filter(|record| matches_session_source(record, session))
+        .filter(|record| {
+            !require_runtime_compatibility || image_record_matches_session_runtime(record, session)
+        })
         .max_by(|left, right| {
             record_created_sort_key(left)
                 .cmp(record_created_sort_key(right))
@@ -4485,6 +4524,25 @@ fn is_image_backed_layer4_record(record: &StartingPointRecord) -> bool {
         && storage.get("layer").and_then(|value| value.as_u64()) == Some(4)
 }
 
+fn image_record_matches_session_runtime(record: &StartingPointRecord, session: &Session) -> bool {
+    let Some((expected_environment_kind, expected_artifact_kind)) =
+        launch_layer4_environment_kind(session)
+    else {
+        return false;
+    };
+    if record.artifact_kind.as_deref() != Some(expected_artifact_kind.as_str()) {
+        return false;
+    }
+    let Some(record_environment) = record
+        .execution_environment_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointExecutionEnvironment>(json).ok())
+    else {
+        return false;
+    };
+    record_environment.kind == expected_environment_kind
+}
+
 fn matches_session_source(record: &StartingPointRecord, session: &Session) -> bool {
     if let Some(commit) = session.vcs.commit.as_deref() {
         return record.base_commit == commit
@@ -4501,19 +4559,6 @@ fn matches_session_source(record: &StartingPointRecord, session: &Session) -> bo
 
 fn record_created_sort_key(record: &StartingPointRecord) -> &str {
     record.artifact_created_at.as_deref().unwrap_or(record.created_at.as_str())
-}
-
-fn dirty_image_matches_target_environment(record: &StartingPointRecord, session: &Session) -> bool {
-    let Some(execution_environment_json) = record.execution_environment_json.as_deref() else {
-        return false;
-    };
-    let record_environment = serde_json::from_str::<serde_json::Value>(execution_environment_json)
-        .ok()
-        .and_then(|value| value.get("kind").and_then(|kind| kind.as_str()).map(str::to_string));
-    matches!(
-        (&session.runtime.runtime_type, record_environment.as_deref()),
-        (RuntimeType::Local, Some("local-host"))
-    )
 }
 
 fn unsupported_dirty_source_only_delta(
@@ -7387,6 +7432,29 @@ mod tests {
         provider_reference: &str,
         created_at: chrono::DateTime<chrono::Utc>,
     ) -> RecordLayer4BranchStartingPointArtifactParams {
+        layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            source_ref,
+            mode,
+            provider_reference,
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalHost,
+                name: "host".to_string(),
+            },
+            created_at,
+        )
+    }
+
+    fn layer4_params_created_at_for_environment(
+        repo_url: &str,
+        commit: &str,
+        source_ref: Option<&str>,
+        mode: &str,
+        provider_reference: &str,
+        execution_environment: StartingPointExecutionEnvironment,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> RecordLayer4BranchStartingPointArtifactParams {
         RecordLayer4BranchStartingPointArtifactParams {
             repo_url: repo_url.to_string(),
             resolved_source_commit: commit.to_string(),
@@ -7398,10 +7466,7 @@ mod tests {
             artifact_kind: StartingPointArtifactKind::OciImage,
             provider: "mock-image".to_string(),
             provider_reference: provider_reference.to_string(),
-            execution_environment: StartingPointExecutionEnvironment {
-                kind: StartingPointExecutionEnvironmentKind::LocalHost,
-                name: "host".to_string(),
-            },
+            execution_environment,
             architecture: StartingPointArchitecture::current(),
             size_bytes: 4096,
             actual_size_bytes: Some(2048),
@@ -7909,6 +7974,141 @@ mod tests {
                 "selected_starting_point_id={}\nselected_artifact_id={}\nlog_path={}\n",
                 base_snapshot.id,
                 base_snapshot.content_id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 devcontainer image compatibility selection test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-devcontainer-compatible.git";
+        let commit = "abc123m64devcontainercompatible";
+        let now = chrono::Utc::now();
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let launched_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    now - chrono::Duration::seconds(60),
+                ),
+            )
+            .await?;
+        let local_host_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params_created_at(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:clean-local-host-newer",
+                now,
+            ))
+            .await?;
+        assert_ne!(local_host_image.id, devcontainer_image.id);
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::new(launched_dir.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor.provision_workspace(&mut internal.session).await?;
+        assert_eq!(
+            workspace.as_deref(),
+            Some(launched_dir.path()),
+            "launcher workspace path should be returned for execution"
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, devcontainer_image.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            devcontainer_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(
+            launch_requests.len(),
+            1,
+            "exactly one provider-native launch should be requested"
+        );
+        let launch_request = &launch_requests[0];
+        assert_eq!(launch_request.runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(
+            launch_request.selected_starting_point_id,
+            devcontainer_image.id
+        );
+        assert_eq!(
+            launch_request.selected_artifact_id.as_str(),
+            devcontainer_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert_eq!(launch_request.provider_ref.provider, "mock-image");
+        assert_eq!(
+            launch_request.provider_ref.reference,
+            "mock/layer4:clean-devcontainer"
+        );
+        assert_ne!(
+            launch_request.provider_ref.reference,
+            "mock/layer4:clean-local-host-newer"
+        );
+
+        let used_devcontainer = store
+            .get(&devcontainer_image.id)
+            .await?
+            .expect("devcontainer starting point exists");
+        let used_local_host = store
+            .get(&local_host_image.id)
+            .await?
+            .expect("local-host starting point exists");
+        assert_eq!(used_devcontainer.use_count, 1);
+        assert_eq!(used_devcontainer.artifact_use_count, Some(1));
+        assert_eq!(used_local_host.use_count, 0);
+        assert_eq!(used_local_host.artifact_use_count, Some(0));
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\nselected_artifact_id={}\nprovider_ref={}:{}\nignored_newer_local_host_id={}\nlog_path={}\n",
+                launch_request.selected_starting_point_id,
+                launch_request.selected_artifact_id,
+                launch_request.provider_ref.provider,
+                launch_request.provider_ref.reference,
+                local_host_image.id,
                 log_path.display()
             ),
         )?;
