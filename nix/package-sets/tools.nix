@@ -24,6 +24,7 @@
     {
       pkgs,
       system,
+      inputs',
       ...
     }:
     let
@@ -257,63 +258,21 @@
       '';
 
       # Grok Build is xAI's coding-agent CLI. nixpkgs does not package it, but
-      # xAI publishes the release binaries in a PUBLIC GCS bucket (no auth for
-      # the download; the subscription is enforced at runtime, not at fetch), and
-      # the Linux artifacts are statically-linked (static-pie ELF) so they run
-      # unmodified on NixOS with no interpreter/autoPatchelf fixup. Fetch the
-      # pinned artifact directly so the devshell provides a real `grok` binary
-      # deterministically. Only Linux is published at these paths (darwin 404s);
-      # on other systems fall back to the install-note stub so evaluation stays
-      # non-fatal. Bump `version` + the per-platform `hash` together; the channel
-      # pointer is https://storage.googleapis.com/grok-build-public-artifacts/cli/stable.
-      grok-build =
-        let
-          version = "0.2.82";
-          sources = {
-            x86_64-linux = {
-              platform = "linux-x86_64";
-              hash = "sha256-x0+vJ1FB4WVIgCQY6/EHY5R+uqAPJCe7gPAiq6Y2iP4=";
-            };
-            aarch64-linux = {
-              platform = "linux-aarch64";
-              hash = "sha256-tHJ8YAeG1ko++xn3OmyLlRsHWzXW+nypUZoIlBFQelg=";
-            };
-          };
-          entry = sources.${pkgs.system} or null;
-        in
-        if entry == null then
-          null
-        else
-          pkgs.stdenvNoCC.mkDerivation {
-            pname = "grok-build";
-            inherit version;
-            src = pkgs.fetchurl {
-              url = "https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-${version}-${entry.platform}";
-              inherit (entry) hash;
-            };
-            dontUnpack = true;
-            # Static-pie ELF — no dynamic loader/autoPatchelf fixup needed.
-            installPhase = ''
-              runHook preInstall
-              install -Dm755 "$src" "$out/bin/grok"
-              runHook postInstall
-            '';
-            meta = {
-              description = "xAI Grok Build coding-agent CLI (prebuilt static binary from xAI's public artifact bucket)";
-              homepage = "https://x.ai/cli";
-              platforms = [ "x86_64-linux" "aarch64-linux" ];
-              sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
-              license = lib.licenses.unfree;
-              mainProgram = "grok";
-            };
-          };
+      # numtide's `llm-agents.nix` flake does (a maintained `grok` package that
+      # fetches xAI's pinned public static binary). Consume that directly via the
+      # per-system-projected flake input rather than hand-rolling a `fetchurl`
+      # here, so version bumps + the binary cache come from upstream. `grok` is
+      # only published for the systems numtide provides (currently Linux); on
+      # other systems fall back to the install-note stub so evaluation stays
+      # non-fatal.
+      grok-build = inputs'.llm-agents.packages.grok or null;
 
-      # Fallback for systems where xAI does not publish a fetchable artifact
-      # (e.g. darwin, which 404s at the bucket paths above): document the
-      # user-level install path instead of failing evaluation.
+      # Fallback for systems where numtide's `llm-agents.nix` does not provide a
+      # `grok` package (e.g. darwin): document the user-level install path
+      # instead of failing evaluation.
       grok-install-note = pkgs.writeShellScriptBin "grok-install-note" ''
         cat >&2 <<'EOF'
-        Grok Build CLI is not packaged for this system.
+        Grok Build CLI is not packaged for this system by numtide/llm-agents.nix.
         Install the xAI CLI into your user profile so `grok --version` works
         (curl -fsSL https://x.ai/cli/install.sh | bash) before running Grok
         launcher or sandbox-matrix tests.
