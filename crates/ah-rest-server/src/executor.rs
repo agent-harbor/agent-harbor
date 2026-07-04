@@ -4609,7 +4609,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use clap::Parser;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -7485,15 +7485,30 @@ mod tests {
         Ok(log_dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4())))
     }
 
+    enum M64FakeImageLauncherWorkspace {
+        Fixed(PathBuf),
+        IsolatedRoot(PathBuf),
+    }
+
     struct M64FakeImageLauncher {
-        workspace_path: PathBuf,
+        workspace: M64FakeImageLauncherWorkspace,
+        launches: AtomicUsize,
         requests: tokio::sync::Mutex<Vec<ProviderNativeImageLaunchRequest>>,
     }
 
     impl M64FakeImageLauncher {
         fn new(workspace_path: PathBuf) -> Arc<Self> {
             Arc::new(Self {
-                workspace_path,
+                workspace: M64FakeImageLauncherWorkspace::Fixed(workspace_path),
+                launches: AtomicUsize::new(0),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn isolated_under(workspace_root: PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                workspace: M64FakeImageLauncherWorkspace::IsolatedRoot(workspace_root),
+                launches: AtomicUsize::new(0),
                 requests: tokio::sync::Mutex::new(Vec::new()),
             })
         }
@@ -7501,6 +7516,35 @@ mod tests {
         async fn requests(&self) -> Vec<ProviderNativeImageLaunchRequest> {
             self.requests.lock().await.clone()
         }
+
+        fn workspace_path_for(&self, request: &ProviderNativeImageLaunchRequest) -> PathBuf {
+            match &self.workspace {
+                M64FakeImageLauncherWorkspace::Fixed(path) => path.clone(),
+                M64FakeImageLauncherWorkspace::IsolatedRoot(root) => {
+                    let launch_index = self.launches.fetch_add(1, Ordering::SeqCst);
+                    let session_segment = request
+                        .session_id
+                        .as_deref()
+                        .map(sanitize_m64_workspace_segment)
+                        .filter(|segment| !segment.is_empty())
+                        .unwrap_or_else(|| format!("launch-{launch_index}"));
+                    root.join(session_segment)
+                }
+            }
+        }
+    }
+
+    fn sanitize_m64_workspace_segment(value: &str) -> String {
+        value
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect()
     }
 
     #[async_trait]
@@ -7509,10 +7553,15 @@ mod tests {
             &self,
             request: ProviderNativeImageLaunchRequest,
         ) -> Result<ProviderNativeImageLaunchOutcome> {
+            let workspace_path = self.workspace_path_for(&request);
+            std::fs::create_dir_all(&workspace_path).with_context(|| {
+                format!(
+                    "create fake provider-native workspace {}",
+                    workspace_path.display()
+                )
+            })?;
             self.requests.lock().await.push(request);
-            Ok(ProviderNativeImageLaunchOutcome {
-                workspace_path: self.workspace_path.clone(),
-            })
+            Ok(ProviderNativeImageLaunchOutcome { workspace_path })
         }
     }
 
@@ -8457,6 +8506,177 @@ mod tests {
                 launched_dir.path().display(),
                 launch_request.provider_ref.provider,
                 launch_request.provider_ref.reference,
+                used.use_count,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 multi-agent injected image launcher test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-multi-agent-injected.git";
+        let commit = "def456m64multiagent";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let launched_root = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let expected = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:multi-agent-injected",
+            ))
+            .await?;
+        let expected_artifact_id = expected
+            .artifact_identity
+            .as_deref()
+            .expect("test artifact should include an identity");
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::isolated_under(launched_root.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request(repo_url, "main", commit, Some("clean".to_string()));
+        request.project_id = Some("m64-multi-agent-project".to_string());
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        request.agents[0].count = 3;
+
+        let session_ids = session_store.create_session(&request).await?;
+        assert_eq!(
+            session_ids.len(),
+            3,
+            "agent count should expand into three sessions"
+        );
+
+        let mut workspace_paths = Vec::new();
+        for session_id in &session_ids {
+            let mut internal = session_store
+                .get_session(session_id)
+                .await?
+                .expect("multi-agent session exists");
+            let workspace = executor
+                .provision_workspace(&mut internal.session)
+                .await?
+                .expect("provider-native image launcher should return a workspace path");
+            assert!(
+                workspace.starts_with(launched_root.path()),
+                "fake launcher workspace should be under its isolated root: {}",
+                workspace.display()
+            );
+            assert!(
+                workspace.is_dir(),
+                "fake launcher should create a writable workspace directory: {}",
+                workspace.display()
+            );
+            let marker_path = workspace.join("session-marker.txt");
+            std::fs::write(&marker_path, session_id)?;
+            assert_eq!(std::fs::read_to_string(&marker_path)?, *session_id);
+            workspace_paths.push(workspace);
+
+            let base_snapshot = internal
+                .session
+                .base_snapshot
+                .as_ref()
+                .expect("selected image must be exposed as base snapshot metadata");
+            assert_eq!(base_snapshot.kind, "starting-point-image");
+            assert_eq!(base_snapshot.id, expected.id);
+            assert_eq!(base_snapshot.content_id, expected_artifact_id);
+
+            let selection = internal
+                .session
+                .starting_point_selection
+                .as_ref()
+                .expect("selected image must be exposed as first-class metadata");
+            assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+            assert_eq!(selection.starting_point_id, expected.id);
+            assert_eq!(
+                selection.selected_artifact_identity.as_deref(),
+                Some(expected_artifact_id)
+            );
+            assert!(selection.fallback_reason.is_none());
+            assert!(internal.session.starting_point_fallback_reason.is_none());
+        }
+
+        let unique_workspace_paths: HashSet<_> = workspace_paths.iter().collect();
+        assert_eq!(
+            unique_workspace_paths.len(),
+            session_ids.len(),
+            "each session should receive a distinct writable workspace path"
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(
+            launch_requests.len(),
+            session_ids.len(),
+            "each session should request exactly one provider-native launch"
+        );
+        let launch_requests_by_session: HashMap<_, _> = launch_requests
+            .iter()
+            .map(|request| {
+                (
+                    request
+                        .session_id
+                        .as_deref()
+                        .expect("launch request should include session id")
+                        .to_string(),
+                    request,
+                )
+            })
+            .collect();
+        for session_id in &session_ids {
+            let launch_request = launch_requests_by_session
+                .get(session_id)
+                .unwrap_or_else(|| panic!("missing launch request for session {session_id}"));
+            assert_eq!(launch_request.tenant, TenantContext::default());
+            assert_eq!(
+                launch_request.project_id.as_deref(),
+                Some("m64-multi-agent-project")
+            );
+            assert_eq!(launch_request.runtime_type, RuntimeType::Local);
+            assert_eq!(launch_request.source_workspace_path, source_dir.path());
+            assert_eq!(launch_request.working_copy_mode, WorkingCopyMode::InPlace);
+            assert_eq!(launch_request.selected_starting_point_id, expected.id);
+            assert_eq!(launch_request.selected_artifact_id, expected_artifact_id);
+            assert_eq!(
+                launch_request.artifact_kind,
+                StartingPointArtifactKind::OciImage
+            );
+            assert_eq!(launch_request.provider_ref.provider, "mock-image");
+            assert_eq!(
+                launch_request.provider_ref.reference,
+                "mock/layer4:multi-agent-injected"
+            );
+        }
+
+        let used = store.get(&expected.id).await?.expect("starting point exists");
+        let expected_usage_count =
+            i64::try_from(session_ids.len()).expect("session count fits i64");
+        assert_eq!(used.use_count, expected_usage_count);
+        assert_eq!(used.artifact_use_count, Some(expected_usage_count));
+        assert!(used.last_used_at.is_some());
+        assert!(used.artifact_last_used_at.is_some());
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "sessions={}\nshared_starting_point_id={}\nshared_artifact_id={}\nworkspace_paths={:?}\nuse_count={}\nlog_path={}\n",
+                session_ids.join(","),
+                expected.id,
+                expected_artifact_id,
+                workspace_paths,
                 used.use_count,
                 log_path.display()
             ),

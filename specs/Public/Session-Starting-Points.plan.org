@@ -3673,7 +3673,8 @@
      - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
        - Partial: multiple sessions querying the same existing artifact will select the same artifact id.
        - Partial: same-key launch-time clean build requests share the branch-maintenance per-key coordination path and select the same built artifact in executor-level tests.
-       - Missing: concrete provider-native isolated writable workspace launch and an end-to-end multi-agent task verification are not implemented.
+       - Partial: executor-level multi-agent coverage now creates three sessions from one task, selects one image-backed Layer-4 artifact through `--starting-point clean`, records one use per session, and verifies an injected fake provider-native launcher returns distinct per-session workspace directories while receiving the same provider/runtime/source artifact context.
+       - Missing: concrete provider-native isolated writable workspace launch and a live end-to-end multi-agent task verification are not implemented.
 
 *** Verification
      - test_name: test_launch_auto_selects_tracked_branch_image
@@ -3717,6 +3718,13 @@
        mocks: mock image backend, fake provider-native image launcher
        status: passed
        verification: `just test-rust-single test_launch_specific_image_backed_starting_point_with_injected_launcher` passed 1 test, 0 ignored; `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point` passed both the default fail-closed and injected-launcher specific-ID tests.
+
+     - test_name: test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces
+       description: A multi-agent task expands to three sessions, all select the same image-backed Layer-4 starting-point artifact, record one artifact use per session, and receive distinct writable workspace directories from an injected fake provider-native image launcher while preserving provider ref, runtime, tenant/project, working-copy, and source workspace context.
+       test_type: integration (executor-level fake provider-native launch verification)
+       mocks: mock image backend, fake provider-native image launcher with per-session workspace paths
+       status: passed
+       verification: `just test-rust-package ah-rest-server test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces` passed 1 test, 0 ignored.
 
      - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed
        description: A dirty image-backed starting point built for the host fails closed for a devcontainer target until source-only delta launch support exists
@@ -3869,6 +3877,9 @@
        verification: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
 
      Evidence run on 2026-07-04:
+      - Verifier: `just test-rust-package ah-rest-server test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces` passed 1 test, 0 ignored.
+      - Verifier: `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point_with_injected_launcher` passed 1 test, 0 ignored.
+      - Verifier: `just fmt-rust-check`, `git diff --check -- . ':!platform'`, and `just lint-rust` passed.
       - Verifier: `just test-rust-single test_launch_specific_image_backed_starting_point_with_injected_launcher` passed 1 test, 0 ignored.
       - Verifier: `just test-rust-single test_launch_clean_builds_layer4_on_miss_and_fails_closed` passed 1 test, 0 ignored.
       - Verifier: `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point` passed 2 tests, 0 ignored.
@@ -3937,7 +3948,7 @@
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Implement source-only dirty delta launch for cross-environment targets using `ah-workspace-delta` compute plus the remote `/delta/apply` endpoint.
     - Add provider-native successful launch metadata once concrete image-backed starting points can be materialized into isolated writable runtime workspaces; current REST metadata stops at selected starting point id, selected artifact identity, fallback reason, and the executor's injected workspace path handoff.
-    - Add an end-to-end multi-agent verification that proves one build is shared and each agent receives an isolated writable workspace.
+    - Add a live end-to-end multi-agent verification that proves one concrete build is shared and each agent receives an isolated provider-native writable workspace.
 
 ** M65: Image GC, Safety Persistence, and Cost/Size Telemetry
     :PROPERTIES:
