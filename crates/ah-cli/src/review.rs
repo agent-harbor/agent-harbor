@@ -3652,7 +3652,8 @@ fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
                 plan.output_file.display()
             )
         })?;
-        write_owner_only_file(&plan.archived_output_file, &report).with_context(|| {
+        let archived_report = enrich_archived_review_report(&report, plan)?;
+        write_owner_only_file(&plan.archived_output_file, &archived_report).with_context(|| {
             format!(
                 "failed to archive review report {} to {}",
                 plan.output_file.display(),
@@ -3661,6 +3662,60 @@ fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
         })?;
     }
     Ok(())
+}
+
+fn enrich_archived_review_report(
+    report: &[u8],
+    plan: &ParallelReviewerRun,
+) -> anyhow::Result<Vec<u8>> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(report) else {
+        return Ok(report.to_vec());
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Ok(report.to_vec());
+    };
+
+    let mut changed = false;
+    if let Some(task_branch) = non_empty(plan.workspace.task_branch.as_deref()) {
+        changed |= set_json_string_if_missing_or_null(object, "branch", task_branch);
+    }
+    if json_field_missing_or_null(object, "commit") {
+        if let Some(head_commit) = read_workspace_head(&plan.workspace.exec_path) {
+            changed |= set_json_string_if_missing_or_null(object, "commit", &head_commit);
+        }
+    }
+    if let Some(base_commit) = non_empty(plan.workspace.base_commit.as_deref()) {
+        changed |= set_json_string_if_missing_or_null(object, "baseCommit", base_commit);
+    }
+
+    if changed {
+        serde_json::to_vec_pretty(&value).context("failed to serialize enriched review report")
+    } else {
+        Ok(report.to_vec())
+    }
+}
+
+fn set_json_string_if_missing_or_null(
+    object: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: &str,
+) -> bool {
+    if !json_field_missing_or_null(object, key) {
+        return false;
+    }
+    object.insert(key.to_string(), Value::String(value.to_string()));
+    true
+}
+
+fn json_field_missing_or_null(object: &serde_json::Map<String, Value>, key: &str) -> bool {
+    object.get(key).is_none_or(Value::is_null)
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.and_then(|value| {
+        let value = value.trim();
+        if value.is_empty() { None } else { Some(value) }
+    })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -9064,6 +9119,51 @@ mod tests {
         assert_eq!(run_dir, PathBuf::from("/tmp/ah-review/run-123"));
     }
 
+    fn init_review_archive_metadata_repo(repo: &Path) -> String {
+        fs::create_dir_all(repo).expect("repo dir");
+        run_git_sync(repo, &["init", "-q", "-b", "main"]);
+        run_git_sync(
+            repo,
+            &["config", "user.email", "archive-metadata@example.invalid"],
+        );
+        run_git_sync(repo, &["config", "user.name", "Archive Metadata"]);
+        fs::write(repo.join("tracked.txt"), "base\n").expect("write base");
+        run_git_sync(repo, &["add", "tracked.txt"]);
+        run_git_sync(repo, &["commit", "-qm", "initial"]);
+        read_workspace_head(repo).expect("initial HEAD")
+    }
+
+    fn archive_test_plan(
+        reviewer: &str,
+        workspace: &Path,
+        output_file: PathBuf,
+        archived_output_file: PathBuf,
+        task_branch: Option<&str>,
+        base_commit: Option<&str>,
+    ) -> ParallelReviewerRun {
+        ParallelReviewerRun {
+            reviewer: reviewer.to_string(),
+            workspace: PreparedReviewWorkspace {
+                exec_path: workspace.to_path_buf(),
+                cleanup_token: None,
+                working_copy: "worktree".to_string(),
+                provider: "git".to_string(),
+                task_branch: task_branch.map(ToOwned::to_owned),
+                base_commit: base_commit.map(ToOwned::to_owned),
+            },
+            prompt_file: workspace.join(format!("{reviewer}.prompt.md")),
+            archived_prompt_file: workspace.join(format!("{reviewer}.archived.prompt.md")),
+            output_file,
+            archived_output_file,
+            remote_patch_file: None,
+            status_file: workspace.join(format!("ah-review-{reviewer}.status")),
+            agent: AgentSoftware::Codex,
+            args: Vec::new(),
+            command: String::new(),
+            recording_env: Vec::new(),
+        }
+    }
+
     /// Regression: when a campaign produces reviewer reports in disposable
     /// workspaces (the common `--working-copy isolated --multiplexer tmux`
     /// path), `archive_review_reports` must copy them into the run directory
@@ -9140,6 +9240,266 @@ mod tests {
                 assert_eq!(fs::read_to_string(&archived).expect("read archived"), *body);
             }
         }
+    }
+
+    #[test]
+    fn archive_review_reports_enriches_null_metadata_from_task_branch_head() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let workspace = run_dir.path().join("workspace");
+        let base_commit = init_review_archive_metadata_repo(&workspace);
+        let task_branch = "ah-review-security-secrets-805744fe";
+        run_git_sync(&workspace, &["checkout", "-qb", task_branch]);
+        fs::write(workspace.join("tracked.txt"), "review fix\n").expect("write fix");
+        run_git_sync(&workspace, &["add", "tracked.txt"]);
+        run_git_sync(
+            &workspace,
+            &["commit", "-qm", "review(security-secrets): fix"],
+        );
+        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
+        assert_ne!(base_commit, head_commit);
+
+        let workspace_run_dir = workspace.join("target/ah-review/run");
+        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
+        let output_file = workspace_run_dir.join("ah-review-security-secrets.json");
+        let archived_output_file = run_dir.path().join("reports/ah-review-security-secrets.json");
+        fs::write(
+            &output_file,
+            serde_json::json!({
+                "summary": "ok",
+                "branch": null,
+                "commit": null,
+                "blocking_issues": [],
+                "customReviewerField": {
+                    "nested": true
+                },
+                "verdict": "pass"
+            })
+            .to_string(),
+        )
+        .expect("write source report");
+        #[cfg(unix)]
+        fs::set_permissions(&output_file, fs::Permissions::from_mode(0o644))
+            .expect("make source broad");
+
+        let plan = archive_test_plan(
+            "security-secrets",
+            &workspace,
+            output_file,
+            archived_output_file.clone(),
+            Some(task_branch),
+            Some(&base_commit),
+        );
+
+        archive_review_reports(&[plan]).expect("archive report");
+
+        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
+        let log_path = write_test_log(
+            "archive_review_reports_enriches_null_metadata_from_task_branch_head",
+            &format!(
+                "workspace={}\narchive={}\ntask_branch={task_branch}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
+                workspace.display(),
+                archived_output_file.display()
+            ),
+        );
+        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
+            panic!(
+                "archived report should remain valid JSON: {err}; {}",
+                log_failure_hint(&log_path)
+            )
+        });
+        assert_eq!(
+            archived_json["branch"],
+            serde_json::json!(task_branch),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["commit"],
+            serde_json::json!(head_commit),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["baseCommit"],
+            serde_json::json!(base_commit),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["customReviewerField"]["nested"],
+            serde_json::json!(true),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            mode_bits(&archived_output_file),
+            0o600,
+            "{}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn archive_review_reports_enriches_commit_without_task_branch() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let workspace = run_dir.path().join("workspace");
+        let base_commit = init_review_archive_metadata_repo(&workspace);
+        fs::write(workspace.join("tracked.txt"), "in-place review fix\n").expect("write fix");
+        run_git_sync(&workspace, &["add", "tracked.txt"]);
+        run_git_sync(&workspace, &["commit", "-qm", "review(security-auth): fix"]);
+        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
+        assert_ne!(base_commit, head_commit);
+
+        let workspace_run_dir = workspace.join("target/ah-review/run");
+        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
+        let output_file = workspace_run_dir.join("ah-review-security-auth.json");
+        let archived_output_file = run_dir.path().join("reports/ah-review-security-auth.json");
+        fs::write(
+            &output_file,
+            serde_json::json!({
+                "summary": "ok",
+                "branch": null,
+                "commit": null,
+                "customReviewerField": "retained",
+                "verdict": "pass"
+            })
+            .to_string(),
+        )
+        .expect("write source report");
+
+        let plan = archive_test_plan(
+            "security-auth",
+            &workspace,
+            output_file,
+            archived_output_file.clone(),
+            None,
+            Some(&base_commit),
+        );
+
+        archive_review_reports(&[plan]).expect("archive report");
+
+        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
+        let log_path = write_test_log(
+            "archive_review_reports_enriches_commit_without_task_branch",
+            &format!(
+                "workspace={}\narchive={}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
+                workspace.display(),
+                archived_output_file.display()
+            ),
+        );
+        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
+            panic!(
+                "archived report should remain valid JSON: {err}; {}",
+                log_failure_hint(&log_path)
+            )
+        });
+        assert_eq!(
+            archived_json["branch"],
+            Value::Null,
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["commit"],
+            serde_json::json!(head_commit),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["baseCommit"],
+            serde_json::json!(base_commit),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["customReviewerField"],
+            serde_json::json!("retained"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn archive_review_reports_preserves_existing_non_null_metadata() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let workspace = run_dir.path().join("workspace");
+        let base_commit = init_review_archive_metadata_repo(&workspace);
+        let task_branch = "ah-review-security-auth-12345678";
+        run_git_sync(&workspace, &["checkout", "-qb", task_branch]);
+        fs::write(workspace.join("tracked.txt"), "review fix\n").expect("write fix");
+        run_git_sync(&workspace, &["add", "tracked.txt"]);
+        run_git_sync(&workspace, &["commit", "-qm", "review(security-auth): fix"]);
+        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
+
+        let workspace_run_dir = workspace.join("target/ah-review/run");
+        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
+        let output_file = workspace_run_dir.join("ah-review-security-auth.json");
+        let archived_output_file = run_dir.path().join("reports/ah-review-security-auth.json");
+        fs::write(
+            &output_file,
+            serde_json::json!({
+                "summary": "ok",
+                "branch": "reviewer-explicit-branch",
+                "commit": "reviewer-explicit-commit",
+                "baseCommit": "reviewer-explicit-base",
+                "customReviewerField": "retained",
+                "verdict": "pass"
+            })
+            .to_string(),
+        )
+        .expect("write source report");
+
+        let plan = archive_test_plan(
+            "security-auth",
+            &workspace,
+            output_file,
+            archived_output_file.clone(),
+            Some(task_branch),
+            Some(&base_commit),
+        );
+
+        archive_review_reports(&[plan]).expect("archive report");
+
+        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
+        let log_path = write_test_log(
+            "archive_review_reports_preserves_existing_non_null_metadata",
+            &format!(
+                "workspace={}\narchive={}\ntask_branch={task_branch}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
+                workspace.display(),
+                archived_output_file.display()
+            ),
+        );
+        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
+            panic!(
+                "archived report should remain valid JSON: {err}; {}",
+                log_failure_hint(&log_path)
+            )
+        });
+        assert_eq!(
+            archived_json["branch"],
+            serde_json::json!("reviewer-explicit-branch"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["commit"],
+            serde_json::json!("reviewer-explicit-commit"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["baseCommit"],
+            serde_json::json!("reviewer-explicit-base"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["customReviewerField"],
+            serde_json::json!("retained"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
     }
 
     #[test]
