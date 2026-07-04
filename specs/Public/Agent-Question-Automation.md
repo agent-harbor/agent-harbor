@@ -1,7 +1,7 @@
 ---
 title: Agent Question Automation & Test Design
 status: Draft
-last_updated: 2026-06-30
+last_updated: 2026-07-04
 ---
 
 # Agent Question Automation & Test Design
@@ -229,30 +229,40 @@ single one. The richest tools (Gemini CLI's `ask_user`, Claude Code's `AskUserQu
 (ACP `session/request_permission`, OpenCode/Continue policy gates), or pure free-form/TUI
 (Aider). Observed feature spread:
 
-| Mechanism (file evidence)                                                                                  | Multi-Q       | Kinds                                               | Option fields                                                                              | Answer transport                                               |
-| ---------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
-| Claude Code `AskUserQuestion` (captured fixture `crates/ah-tui/agent-requests/claude-code/*/request.json`) | 1–4           | single/**multi**-choice; free-form via auto-"Other" | `label`, `description`, **`preview`** (single-select), `header`, recommended-by-convention | structured tool result / TUI                                   |
-| OpenAI Codex `request_user_input` (fixture `agent-requests/codex/*/request.json`, Plan-mode)               | 1–3           | single-choice; free-form via auto-"Other"           | `id`, `label`, `description`, `header`                                                     | structured tool result / TUI keystrokes                        |
-| Gemini CLI `ask_user` (`gemini-cli/.../tools/ask-user.ts`, `confirmation-bus/types.ts`)                    | 1–4           | `choice` (single/**multi**), `text`, `yesno`        | `label`, `description`, `header`, `placeholder`                                            | structured (confirmation bus)                                  |
-| Cline `ask_followup_question`/`ask_question` (`cline/sdk/.../tools/schemas.ts`)                            | 1             | single-choice + free-text fallback                  | bare strings (no id/desc)                                                                  | structured tool result (option # or text)                      |
-| Goose elicitation + tool-confirmation (`goose/.../message.rs`)                                             | schema fields | schema-form free/enum; approval                     | JSON-schema `enum` (no desc)                                                               | structured MCP/ACP (`Accept(json)`/`Decline`/`Cancel`)         |
-| ACP `session/request_permission` (vendored `client.rs`)                                                    | 1             | approval only                                       | `optionId`, `name`, `kind` ∈ allow/reject × once/always                                    | structured JSON-RPC outcome                                    |
-| Continue / OpenCode(Go) policy gates                                                                       | —             | boolean approval                                    | n/a                                                                                        | structured bool; clarifying questions are plain assistant text |
-| Aider `confirm_ask`/`prompt_ask` (`aider/io.py`)                                                           | 1             | y/n; free-form                                      | n/a                                                                                        | **TUI only**                                                   |
+| Mechanism (file evidence)                                                                                 | Multi-Q       | Kinds                                               | Option fields                                                                              | Answer transport                                               |
+| --------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
+| Claude Code `AskUserQuestion` (captured fixture `agent-requests/claude-code/{2.1.77,2.1.137}/tools.json`) | 1–4           | single/**multi**-choice; free-form via auto-"Other" | `label`, `description`, **`preview`** (single-select), `header`, recommended-by-convention | structured tool result / TUI                                   |
+| OpenAI Codex `request_user_input` (fixture `agent-requests/codex/*/tools.json`, **Plan-mode-only**)       | 1–3           | single-choice; free-form via auto-"Other"           | `id`, `label`, `description`, `header` (≤12 chars)                                         | structured tool result / TUI keystrokes                        |
+| Gemini CLI `ask_user` (`gemini-cli/.../tools/ask-user.ts`, `confirmation-bus/types.ts`)                   | 1–4           | `choice` (single/**multi**), `text`, `yesno`        | `label`, `description`, `header`, `placeholder`                                            | structured (confirmation bus)                                  |
+| Cline `ask_followup_question`/`ask_question` (`cline/sdk/.../tools/schemas.ts`)                           | 1             | single-choice + free-text fallback                  | bare strings (no id/desc)                                                                  | structured tool result (option # or text)                      |
+| Grok `ask_user_question` (fixture `agent-requests/grok/0.2.73/request.json`)                              | 1+            | single/**multi**-choice; free-form via auto-"Other" | `label`, `description`, `header`, recommended-by-convention                                | structured tool result                                         |
+| OpenCode `question` (fixture `agent-requests/opencode/{1.2.27,8.14.1}/tools.json`; **absent in 1.14.35**) | 1+            | single/**multi**-choice; free-form via auto-"Other" | `label`, `description`, `header`, recommended-by-convention                                | structured tool result                                         |
+| Goose elicitation + tool-confirmation (`goose/.../message.rs`)                                            | schema fields | schema-form free/enum; approval                     | JSON-schema `enum` (no desc)                                                               | structured MCP/ACP (`Accept(json)`/`Decline`/`Cancel`)         |
+| ACP `session/request_permission` (vendored `client.rs`) — **approval gate, NOT a question**               | 1             | approval only                                       | `optionId`, `name`, `kind` ∈ allow/reject × once/always                                    | structured JSON-RPC outcome                                    |
+| Continue policy gates                                                                                     | —             | boolean approval                                    | n/a                                                                                        | structured bool; clarifying questions are plain assistant text |
+| Aider `confirm_ask`/`prompt_ask` (`aider/io.py`)                                                          | 1             | y/n; free-form                                      | n/a                                                                                        | **TUI only**                                                   |
 
-Key facts the event must respect: only **Claude/Gemini** support multi-select; only **Claude**
-carries an option **preview/example**; **`id`** exists on Codex/ACP options but Claude keys
-answers by question text and Cline by option index; **no agent** has an explicit
-"recommended/default" _field_ (it's a label convention, except ACP's `*_always` "remembered"
-kinds); confirmation/approval is a _distinct structured form_ (ACP `request_permission`, Goose
-ToolConfirmation, boolean gates); and several agents (Continue, OpenCode, Aider) have **no
-structured question-with-options channel** at all.
+Key facts the registry must respect: **Claude/Gemini/Grok/OpenCode** support multi-select; only
+**Claude** carries an option **preview/example**; **`id`** exists on Codex/ACP options but Claude
+keys answers by question text and Cline by option index; **no agent** has an explicit
+"recommended/default" _field_ (it's a first-option-`(Recommended)` label convention); the
+genuine question tools (Codex/Claude/Grok/OpenCode) auto-add a free-form **"Other"** option that
+carries `free_form` intent _inside_ a single/multi-choice call; confirmation/approval is a
+_distinct structured form_ (ACP `request_permission`, Goose ToolConfirmation, boolean gates) that
+is a **tool-approval capability, not an agent-initiated question**; and some agents (Continue,
+Aider, and OpenCode ≥1.14.35 where `question` was removed) have **no structured
+question-with-options channel** in the corresponding capture. Capabilities vary **version by
+version** — see the fixture-grounded registry below.
 
 ## The `agentQuestion` Scenario Event
 
 `agentQuestion` is an objectively-described timeline event: "at this point the agent asks the
 user one or more questions." It is **agent-agnostic** and is translated to each agent's
-concrete mechanism at playback; unsupported features degrade per the capability table below.
+**genuine** question tool at playback. Where an agent/version has no genuine tool that can
+realize the question, the cell is **invalid** for that agent/version and is skipped as
+inapplicable — the harness does **not** substitute another mechanism (e.g. a `request_permission`
+approval gate) or silently collapse an unsupported shape. See §"Fixture-Grounded Capability
+Registry & Validity (no substitution)" below.
 
 ```yaml
 agentQuestion:
@@ -283,34 +293,125 @@ through the **LLM API Proxy** (the scripted LLM response instructs the real agen
 its question mechanism) or via **`mock-agent`** (which emits the corresponding ACP request).
 The _answer_ flows through the same delivery path real answers use —
 [`Session::deliver`](Session-Lifecycle.md) — so the test exercises the production path, not a
-bespoke one. `confirmation`-kind questions map to the agent's approval mechanism and reuse the
-existing `agentPermissionRequest` modeling for pure ACP `request_permission` flows
-([`Scenario-Format.md`](Scenario-Format.md)); `agentQuestion[kind=confirmation]` is the
-agent-agnostic surface over them.
+bespoke one.
 
-## Per-Agent Mapping & Capability Degradation
+> **`confirmation` is not a `request_permission` gate.** A `confirmation`-kind `agentQuestion`
+> models an **agent-initiated yes/no question** — the agent chooses to ask it through its genuine
+> question tool. It is **not** the same thing as an ACP `session/request_permission` approval
+> gate: that gate is a **client-mediated tool-approval** the client can auto-approve or ignore by
+> configuration ([`Manager-Agent.md`](Manager-Agent.md) §autonomy, the `permissions`
+> `--auto-answer` category), and the agent did not "decide to ask" it. Earlier drafts of this
+> spec mapped `confirmation` onto `request_permission`; that conflation is **corrected** in
+> §"Fixture-Grounded Capability Registry & Validity (no substitution)". Pure approval-gate flows
+> continue to be modeled by `agentPermissionRequest` ([`Scenario-Format.md`](Scenario-Format.md))
+> as a **tool-approval** capability, tracked by the `permissions` category — never as a stand-in
+> for an agent-initiated question. A `confirmation` `agentQuestion` is realizable only on an
+> agent/version whose genuine question tool can express a yes/no question; otherwise the cell is
+> invalid (§below).
 
-The translation layer maps `agentQuestion` to each agent's mechanism, **degrading
-unsupported fields** rather than failing, and records the degradation so tests assert the
-right thing per agent:
+## Fixture-Grounded Capability Registry & Validity (no substitution)
 
-| Agent                    | Maps to                                      | Degradation when translating                                                           |
-| ------------------------ | -------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Claude Code              | `AskUserQuestion`                            | full fidelity (multi-select, description, `preview`, header, 1–4 questions)            |
-| Gemini CLI               | `ask_user`                                   | full except `preview` dropped; `recommended` → label convention                        |
-| Codex                    | `request_user_input`                         | single-select only; `preview` dropped; ≤3 questions; uses option `id`                  |
-| Cline                    | `ask_followup_question`                      | options collapse to bare strings (label only); single question; no multi-select        |
-| Goose                    | elicitation / tool-confirmation              | choices via JSON-schema `enum`; descriptions dropped; confirmation → tool-confirmation |
-| ACP `request_permission` | confirmation only                            | non-confirmation kinds N/A; options → allow/reject × once/always                       |
-| Continue / OpenCode(Go)  | policy gate (confirmation) or assistant text | choice/free-form answered via chat-text reply; no option metadata                      |
-| Aider                    | `confirm_ask` / `prompt_ask` (TUI)           | confirmation + free-form only; **TUI-driven answer**                                   |
+The earlier "Per-Agent Mapping & Capability Degradation" model was **wrong in two ways** that
+this section corrects:
 
-Two answer transports exist and the harness picks per agent/runtime (mirroring the
-per-agent transport policy in [`AHR-Event-Fusion.md`](AHR-Event-Fusion.md)):
+1. It used the ACP `session/request_permission` **approval gate** as a stand-in for a
+   `confirmation` question. `request_permission` is a **client-mediated tool-approval**
+   (auto-approvable or ignorable by config; the `permissions` `--auto-answer` category) — the
+   agent did **not** decide to ask it, so it is **not** an agent-initiated question and must
+   never be used as a question stand-in.
+2. It **substituted and degraded** rather than declining: free-form/choice on a policy-gate
+   agent became "assistant chat text", `multi_choice` silently collapsed to `single_choice`,
+   and unsupported option fields were dropped with a `DegradationNote`. That makes a test claim
+   an agent "answered a question" it never genuinely asked.
 
-- **Structured (ACP / tool result)** — when the agent asks via a tool/permission request, the
-  answer is delivered as the structured result. This is the cleanest path and is preferred
-  where the agent supports it.
+### Decision 1 — invalid, never substitute
+
+A genuine **agent-initiated question tool** is a distinct capability the agent chooses to call
+and presents as UI: Claude `AskUserQuestion`, Codex `request_user_input`, Cline
+`ask_followup_question`, Gemini `ask_user`, Grok `ask_user_question`, OpenCode `question`. When a
+scenario's `agentQuestion` **cannot be genuinely realized** on a given agent/version, the cell is
+**INVALID** for that agent/version and the real-agent matrix **SKIPS it as inapplicable** — not
+pass, not fail. Concretely, all of the following are **invalid** (no substitution, no collapse):
+
+- **Cross-mechanism substitution is forbidden.** `confirmation` → `request_permission` (a
+  permission gate is not a question), or free-form/choice → "assistant chat text", are invalid.
+- **Silent shape-collapse is forbidden.** `multi_choice` on a single-choice-only tool (e.g.
+  Codex `request_user_input`) is invalid; dropping an unsupported option field to force a fit is
+  invalid.
+- **No genuine tool ⇒ invalid.** A structured `agentQuestion` on an agent/version whose capture
+  has no genuine question tool (Continue; Aider has only a TUI y/n and free-form prompt; OpenCode
+  ≥`1.14.35` where `question` was removed) is invalid for that agent/version.
+- **`confirmation` on Codex is invalid** — `request_user_input` has no yes/no shape, and a
+  permission gate is not a question.
+- **Pure `free_form` on Codex** is realizable **only** via the tool's genuine auto-added
+  free-form **"Other"** single-choice option; a bare free-form text prompt is invalid.
+
+What is **kept** is only **genuine intra-tool behavior the real tool actually performs** — most
+importantly the auto-"Other" free-form option that Codex/Claude/Grok/OpenCode add inside a
+single/multi-choice call. Supported cells drive the **genuine tool** (e.g. Codex
+`request_user_input` in Plan mode); `request_permission` remains a **separate** tool-approval
+capability, tracked by the `permissions` category, never a question.
+
+### Decision 2 — an authored registry validated against the fixtures
+
+The **source of truth** is a curated, per-agent, **version-aware capability registry** (proposed
+type, landing in **M9** under `crates/ah-scenario-format/src/agent_question/`). It records, per
+agent and version range:
+
+- the **genuine agent-initiated question-tool name** (or _none_);
+- the **question kinds** genuinely supported (`free_form` via auto-"Other", `single_choice`,
+  `multi_choice`, `confirmation`);
+- **constraints** — `plan_mode_only`, `max_questions`, `option_descriptions` supported, header
+  character limit;
+- the **answer transport** (structured tool result / TUI keystrokes).
+
+A test (**M9**) asserts the registry stays **consistent with every captured
+`agent-requests/{agent}/{version}/tools.json`**, failing if a version's fixture contradicts the
+registry so a human updates the registry deliberately. This reuses the Agent-Request-Fixtures M2
+helpers (`present_question_tools` / `extract_question_tool`, `TRACKED_QUESTION_TOOLS`) — see
+[`Agent-Request-Fixtures.md`](Agent-Request-Fixtures.md), the fixture corpus + schema-drift check
+that is the **validation substrate** for this registry. A proposed validity gate (**M9**)
+`classify(agentQuestion, agent, version) -> Supported{mechanism} | Invalid{reason}` **replaces**
+the `DegradationNote` substitution/collapse logic in `translation.rs`.
+
+### Corrected per-agent capability table (grounded in the actual fixtures)
+
+Genuine question tools observed in the captured corpus. Capabilities are **version-aware**; the
+authored registry pins the exact ranges and the fixture-validation test keeps it honest.
+
+| Agent                    | Genuine question tool (fixture)                                                 | Kinds genuinely supported                                                             | Constraints                                              | Transport                     |
+| ------------------------ | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------- | ----------------------------- |
+| Codex                    | `request_user_input` (all `codex/*/tools.json`, incl. `-acp`)                   | `single_choice` (1–3); `free_form` via auto-"Other"                                   | **`plan_mode_only`**; `max_questions=3`; header ≤12      | tool result / TUI keystrokes  |
+| Claude Code              | `AskUserQuestion` (`claude-code/{2.1.77,2.1.137}`; **absent in `v0.16.1-acp`**) | `single_choice`, `multi_choice` (1–4); `free_form` via auto-"Other"; option `preview` | header; recommended-first convention                     | tool result / TUI             |
+| Gemini CLI               | `ask_user`                                                                      | `choice` (single/multi), `text`, `yesno`                                              | placeholder; header                                      | structured (confirmation bus) |
+| Cline                    | `ask_followup_question`                                                         | `single_choice` (1) + free-text fallback                                              | bare-string options (no id/description); no multi-select | tool result (option # / text) |
+| Grok                     | `ask_user_question` (`grok/0.2.73`)                                             | `single_choice`, `multi_choice`; `free_form` via auto-"Other"                         | header; recommended-first convention                     | tool result                   |
+| OpenCode                 | `question` (`opencode/{1.2.27,8.14.1}`; **removed in `1.14.35`**)               | `single_choice`, `multi_choice`; `free_form` via auto-"Other"                         | header; recommended-first convention                     | tool result                   |
+| Goose                    | elicitation / tool-confirmation                                                 | schema-form free/enum (choice); confirmation via tool-confirmation                    | descriptions not representable in `enum`                 | structured MCP/ACP            |
+| Continue                 | _none_                                                                          | — (structured `agentQuestion` → **invalid**)                                          | —                                                        | —                             |
+| Aider                    | _none_ (TUI `confirm_ask`/`prompt_ask` only)                                    | y/n + free-form via **TUI** (no structured options)                                   | **TUI only**; choice → **invalid**                       | TUI                           |
+| ACP `request_permission` | **NOT a question** — client-mediated approval gate                              | approval only (`permissions` category)                                                | auto-approvable/ignorable by config                      | JSON-RPC outcome              |
+
+> **Honesty note — fixture ABSENCE needs interpretation.** A tool missing from a capture does
+> **not** by itself prove the agent lacks the capability: the session may simply not have been in
+> the enabling mode (Codex `request_user_input` is Plan-mode-only, so a non-Plan capture omits
+> it; Claude `AskUserQuestion` is present in the CLI captures but absent from `v0.16.1-acp`,
+> which may reflect the ACP build's tool surface **or** the capture conditions). Ground truth is
+> therefore **fixtures + the documented capture conditions**, and the registry may need
+> **targeted Plan-mode (or ACP-mode) captures** before an agent/version can be marked Supported.
+> Earlier per-agent "no genuine tool" claims (Grok, OpenCode) were pre-fixture assumptions; the
+> corpus in fact shows genuine tools in specific versions (`grok/0.2.73` `ask_user_question`,
+> `opencode/{1.2.27,8.14.1}` `question`), which is exactly why the registry is **version-aware**
+> and validated against the fixtures rather than authored once.
+
+### Answer transports
+
+Two answer transports exist and the harness picks per agent/runtime (mirroring the per-agent
+transport policy in [`AHR-Event-Fusion.md`](AHR-Event-Fusion.md)):
+
+- **Structured (tool result)** — when the agent asks via its genuine question tool, the answer is
+  delivered as the structured tool result. This is the cleanest path and is preferred where the
+  agent supports it.
 - **TUI-driven** — when the agent only renders the question in its terminal UI, the answer is
   delivered by **simulating user input** through the recorder's `inject_message` PTY channel
   ([`ah-agent-record.md`](ah-agent-record.md)). This requires the TUI question model below.
@@ -357,9 +458,12 @@ choice kinds, `expectedAnswer` shape, `answeredBy`). Reject malformed events.
 ### Layer 3 — real-agent matrix (the core deliverable)
 
 A parametrized cell `(agent ∈ {claude, codex, opencode, gemini, goose, …})` running a
-canonical scenario: the agent asks an `agentQuestion`, the harness detects it (structured or
-TUI-driven), automates the `expectedAnswer`, and the test asserts the agent received the
-answer and continued. Lives under
+canonical scenario: the agent asks an `agentQuestion` through its **genuine question tool**, the
+harness detects it (structured or TUI-driven), automates the `expectedAnswer`, and the test
+asserts the agent received the answer and continued. The matrix drives the genuine tool for
+**Supported** cells and **SKIPS Invalid cells as inapplicable** (per the validity gate in
+§"Fixture-Grounded Capability Registry & Validity" — no substitution onto `request_permission`,
+no silent shape-collapse). Lives under
 [`tests/e2e-tests/acp-client-runs-scenario/`](../../tests/e2e-tests/acp-client-runs-scenario/)
 as a new `agent_question_matrix_*.rs` group, reusing the LLM API Proxy (mock **only** the LLM)
 so the real agent binary runs. Per-agent quirks (e.g. agents that only render in the TUI) are
@@ -413,24 +517,31 @@ Two modes are run per scenario:
   **manager-prompt golden matches** AND the real agent continues after the Manager-composed
   answer lands.
 
-**What this adds over the current M2/M3 tests (candid gap note).** The existing AQA M2/M3 tests
-are real-agent E2E and are valuable, but they cover a **narrower** slice than Layer 5:
+**What this adds over the current M2/M3/M8 tests (candid gap + correction note).** The existing
+AQA M2/M3/M8 tests are real-agent E2E and are valuable, but they cover a **narrower** slice than
+Layer 5 **and** — being written under the earlier substitution model — they drove an ACP
+`session/request_permission` **approval gate**, not a genuine agent-initiated question:
 
-- M2 (`agent_question_matrix_confirm.rs`) drives only the **confirmation/permission** shape
-  (ACP `session/request_permission`) and answers the real agent **via the harness's permission
-  handler** — not via a Manager LLM decision. It does not exercise free-form/choice questions
-  end-to-end against a real agent (those stay at the M1 pure-function layer), and it does not
-  involve the Manager at all.
+- M2 (`agent_question_matrix_confirm.rs`) drives only the **confirmation/permission** shape via
+  ACP `session/request_permission` and answers the real agent **via the harness's permission
+  handler** — not via a Manager LLM decision, and not via a genuine question tool. Under the
+  corrected model this is **tool-approval coverage** (the `permissions` category), being
+  **reclassified** as such; it does not exercise genuine free-form/choice questions end-to-end.
 - M3 (`manager_reply_multi_session_e2e.rs`) does route through the real Manager and asserts the
-  prevented-halt count, but the Manager's decision is a **scripted confirmation answer**; it
-  **does not golden-snapshot the Manager's assembled prompt**, and it does not run the
-  auto-answer OFF ↔ ON matrix against the same scenario.
+  prevented-halt count, but the Manager's decision is a **scripted answer to a
+  `request_permission` gate**, not to a genuine question; it does not golden-snapshot the
+  Manager's assembled prompt, nor run the auto-answer OFF ↔ ON matrix against the same scenario.
+- M8 (`manager_golden_snapshot_e2e.rs`) golden-snapshots the assembled manager prompt and runs
+  both auto-answer modes, but likewise parks on a held `request_permission` RPC — again an
+  **approval gate**, not a genuine agent-initiated question.
 
-Layer 5 is therefore the load-bearing verification for the `--auto-answer` feature: it
-golden-snapshots the assembled manager prompt, runs both auto-answer modes over the **same**
-real-agent scenario, and asserts the inline human-answer path and the Manager path both unblock
-the same real agent. See
-[`Agent-Question-Automation.milestones.org`](Agent-Question-Automation.milestones.org) M8.
+These are being **reclassified**: their `request_permission` coverage is genuine and valuable as
+**tool-approval** verification, but it is **not** genuine-question coverage. **M9** corrects the
+capability model + matrix (skip invalid cells; stop treating `request_permission` as a question),
+and **M10** adds the missing genuine-question E2E: a real Codex asks a genuine `single_choice`
+`request_user_input` question in Plan mode, parks through the same seam, and is unblocked by the
+answer (human path and Manager path with the M8 golden). See
+[`Agent-Question-Automation.milestones.org`](Agent-Question-Automation.milestones.org) M8–M10.
 
 ### Anti-patterns
 
@@ -442,7 +553,7 @@ the same real agent. See
 ## Cross-References
 
 - [`Scenario-Format.md`](Scenario-Format.md) / [`Scenario-Format.status.md`](../Scenario-Format.status.md) — where `agentQuestion` is added.
-- [`Agent-Request-Fixtures.md`](Agent-Request-Fixtures.md) — the tool-definition fixtures that capture and track each agent's question tool, keeping this spec's per-agent mapping honest.
+- [`Agent-Request-Fixtures.md`](Agent-Request-Fixtures.md) — the tool-definition fixture corpus + the M2 schema-drift check (`present_question_tools`/`extract_question_tool`/`TRACKED_QUESTION_TOOLS`) that is the **validation substrate** for the fixture-grounded capability registry (M9), keeping this spec's per-agent capability table honest.
 - [`Manager-Agent.md`](Manager-Agent.md), [`Session-Lifecycle.md`](Session-Lifecycle.md) — the Manager-reply behavior and the delivery path under test.
 - [`Configuration.md`](Configuration.md) — the `[manager] auto-answer` knob (CLI/env/TOML/REST surfaces, precedence, engine-derived default).
 - [`WebUI-PRD.md`](WebUI-PRD.md), [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md) — the inline blocking-question card and inbox-on-stop human fallback.
