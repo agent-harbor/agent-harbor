@@ -76,16 +76,16 @@ For an enrolled executor (Class 2), every VM has a per-instance
 SPIFFE SVID rotated by SPIRE, and credentials are bootstrapped
 once at first boot with a single-use JWT. None of that applies here:
 
-| Property                               | Class 2 (Cloud VM)               | Class 3 (Managed Sandbox)                                                 |
-| -------------------------------------- | -------------------------------- | ------------------------------------------------------------------------- |
-| AH controls VM provisioning            | yes                              | **no — provider does**                                                    |
-| Identity rotates per VM                | yes (per-boot SVID)              | **no — pre-shared, user-scoped**                                          |
-| Credential lives only in-VM            | yes (in-memory after enrollment) | **also in user's provider config**                                        |
-| AH starts the agent process            | yes (`LaunchSession` RPC)        | **no — provider starts it**                                               |
-| AH can record session start            | yes (RPC moment)                 | **no — only from preamble onward**                                        |
-| Agent compliance required              | no                               | **yes — agent must execute the preamble**                                 |
+| Property                               | Class 2 (Cloud VM)               | Class 3 (Managed Sandbox)                                                                                                                                                                                                                            |
+| -------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AH controls VM provisioning            | yes                              | **no — provider does**                                                                                                                                                                                                                               |
+| Identity rotates per VM                | yes (per-boot SVID)              | **no — pre-shared, user-scoped**                                                                                                                                                                                                                     |
+| Credential lives only in-VM            | yes (in-memory after enrollment) | **also in user's provider config**                                                                                                                                                                                                                   |
+| AH starts the agent process            | yes (`LaunchSession` RPC)        | **no — provider starts it**                                                                                                                                                                                                                          |
+| AH can record session start            | yes (RPC moment)                 | **no — only from preamble onward**                                                                                                                                                                                                                   |
+| Agent compliance required              | no                               | **yes — agent must execute the preamble**                                                                                                                                                                                                            |
 | Revocation latency                     | one SVID rotation (≤ 1 h)        | **immediate on `DELETE`: future attach rejected at once; active sessions flagged `terminating` and live transport torn down (sub-second, fail-closed); rotation is only a cached-snippet recovery mechanism, not the revocation latency** (see §5.2) |
-| Per-user token compromise blast radius | one VM                           | **all sandboxes for that user across all providers using the same token** |
+| Per-user token compromise blast radius | one VM                           | **all sandboxes for that user across all providers using the same token**                                                                                                                                                                            |
 
 The class's identity is a **long-lived, per-user bearer token**
 ("attach token") that:

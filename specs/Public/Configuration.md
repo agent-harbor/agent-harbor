@@ -70,7 +70,7 @@ Configuration keys are therefore split into two classes:
   constraint**, after the ordinary merge. The security-critical set is at least:
   - `[sandbox] mode`, `allow-network`, `debug`, `containers`, `vm`, `allow-kvm`;
   - filesystem mounts — `rw-paths`, `overlay-paths` (adding host read/write is a
-    relaxation; `blacklist-paths` may only be *extended*, never shrunk, by a lower scope);
+    relaxation; `blacklist-paths` may only be _extended_, never shrunk, by a lower scope);
   - `[secret-shielding] mode`, `patterns`, and its `secrets[]` **sources** (see
     [Trust-tiered secret-shielding sources](#trust-tiered-secret-shielding-sources));
   - request-capture / plaintext-artifact writers and `record_llm_bodies`-style options;
@@ -79,7 +79,7 @@ Configuration keys are therefore split into two classes:
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
 clamped by the enforced System/org/grant floor. A lower-trust scope that requests a
-*more permissive* value than an enforced higher-trust value is **ignored** (and, for a
+_more permissive_ value than an enforced higher-trust value is **ignored** (and, for a
 third-party grant, may cause launch refusal — see below). Concretely: `mode = "disabled"`
 or `allow-network = true` or `debug = true` or `secret-shielding mode = "off"` requested
 from **repo** or **repo-user** scope **cannot** downgrade a stricter user/system value or

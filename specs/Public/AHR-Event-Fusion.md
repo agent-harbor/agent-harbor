@@ -359,7 +359,7 @@ sensitive name (round-3 F6/N6).** A prior draft carried `secret_name` +
 `occurrences`, which leaked in two ways: (a) for an **undeclared** secret caught by the
 regex/entropy backstop there is no predefined name, so populating `secret_name` with the
 **matched string itself** would write the plaintext secret (e.g. an AWS key) into the
-immutable AHR record; and (b) even for **declared** secrets, the configured *name*
+immutable AHR record; and (b) even for **declared** secrets, the configured _name_
 (`AWS_PROD_ADMIN`, `STRIPE_LIVE_KEY`, `CUSTOMER_DB_PASSWORD`), its file-path source, and
 exact occurrence counts are **reconnaissance** about the user's infrastructure. Therefore
 in every AHR-visible and site-facing surface:
@@ -413,7 +413,7 @@ of events the third-party integration emits (`connect`, `consent`, `grant_create
   with a defined retention window; it is not editable in place.
 - **Cross-linked to AHR ids** — each AHR record that has a security-audit counterpart
   carries the corresponding `security_audit_id`, and vice versa, so an investigator can
-  pivot between the observability view and the evidence. **AHR is a *view* over the audit
+  pivot between the observability view and the evidence. **AHR is a _view_ over the audit
   evidence, not the evidence itself.**
 
 Exact secret names, file paths, and source labels (excluded from AHR-visible surfaces per
