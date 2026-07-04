@@ -794,6 +794,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 57 to 56 before a fresh `just test-rust`.
 
+1.55 completed - ACP REST harness timeout verification:
+   - Root cause: the July 4 REST harness timeout entries were downstream of the socket path-budget and runtime-root fixes from 1.48-1.54. Focused reruns now reach REST server health, SSE event replay, mock-agent tool execution, and Opencode real-agent completion under the long campaign paths.
+   - Closed: `acp-client-runs-scenario::rest_task_harness_tests::test_rest_task_harness_simple_text`, `test_rest_task_harness_tool_call`, `acp-client-runs-scenario::rest_task_tool_execution::test_rest_harness_file_write_execution`, `test_rest_harness_file_read_execution`, `test_rest_harness_terminal_execution`, `test_rest_harness_event_content`, `acp-client-runs-scenario::rest_harness_real_agent::test_opencode_real_agent`, and `test_real_agent_multi_turn`.
+   - Changed files: `.ah/backlog.md` only in this verification pass.
+   - Regression coverage: the existing REST harness tests now verify REST startup, session SSE replay, mock-agent tool execution, Opencode real-agent execution, and multi-turn REST harness behavior under the campaign's long outer socket/temp roots.
+   - Tests run:
+     - `RUST_LOG=debug CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario test_rest_task_harness_simple_text --no-capture` passed: 1 run, 1 passed, 966 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario -E '"test(/test_rest_task_harness_tool_call|test_rest_harness_file_write_execution|test_rest_harness_file_read_execution|test_rest_harness_terminal_execution|test_rest_harness_event_content/)"'` passed: 5 run, 5 passed, 962 skipped.
+     - `RUST_LOG=debug CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario -E '"test(/test_opencode_real_agent|test_real_agent_multi_turn/)"' --no-capture` passed: 2 run, 2 passed, 965 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the real-agent focused run reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 56 to 48 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -804,7 +817,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 56 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 48 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -833,13 +846,15 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Closed in 1.52: all four daemon REST listing/restart failures from the July 4 baseline.
    - Closed in 1.53: ACP local harness, matrix, session-writer, event-capture, and multi-turn recorder-readiness failures that were downstream of the socket/runtime-root fixes.
    - Closed in 1.54: expected-events proxy health failure from a too-long notification socket path.
-   - Remaining evidence: REST harness timeout and real-agent timeout entries still need focused reruns before they can be classified.
-   - Next pass: target the narrowest REST harness timeout, then rerun full Rust when the remaining clusters are exhausted.
+   - Closed in 1.55: REST harness mock-agent and real-agent timeout entries no longer reproduce after the socket/runtime-root fixes.
+   - Remaining evidence: no separately identified socket/daemon/ACP REST timeout entries remain from the July 4 baseline; continue with the resource and deterministic singleton clusters before the next full Rust refresh.
+   - Next pass: target the highest-signal remaining cluster, starting with focused SQLite/resource timeout reproduction.
 2. high - ACP/local-task recorder readiness cascade:
    - Closed in 1.53: local harness, matrix, session-writer, event-capture, and multi-turn entries no longer reproduce.
    - Closed in 1.54: expected-events proxy health failure caused by the same long harness socket path class.
-   - Remaining evidence: sparse REST harness / real-agent timeout entries from the July 4 baseline.
-   - Next pass: rerun the narrowest REST harness timeout to determine whether a separate TaskManager/proxy readiness issue remains.
+   - Closed in 1.55: REST harness mock-agent and Opencode real-agent timeout entries no longer reproduce.
+   - Remaining evidence: `acp-client-runs-scenario::real_agent_integration::e2e_all_agents_real_integration` still needs a focused rerun before it can be classified.
+   - Next pass: rerun the remaining real-agent integration entry, then move to the SQLite/resource timeout cluster if it passes.
 3. high - SQLite pool/resource timeout cluster:
    - Evidence: `interrupted_subagent_claude_code` and `matrix_permission_file` report SQLite pool migration/open-connection timeouts; activation-store, browser-cookie, AgentFS, and REST/browser tests timed out under the same baseline load. The former `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` evidence passed in 1.52 and is no longer counted here.
    - Next pass: classify which failures reproduce alone versus under full-suite resource pressure; do not mark as environment-only until focused reruns prove it.
