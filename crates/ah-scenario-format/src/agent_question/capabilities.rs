@@ -106,6 +106,28 @@ impl QuestionAgent {
     }
 }
 
+/// The transport Agent Harbor drives an agent's question round-trip over.
+///
+/// A genuine question tool may be *declared* by an agent's core (and therefore
+/// appear in the captured tool-definition fixtures) yet still be unreachable
+/// over a particular transport, because the adapter that Agent Harbor speaks to
+/// does not surface the request to the client and/or does not route the answer
+/// back. This axis is orthogonal to [`AnswerTransport`] (which describes the
+/// *shape* of the answer payload for a genuine tool): `QuestionTransport`
+/// records *which channel AH drives the round-trip through* so [`classify`] can
+/// mark a tool "exists in core but not surfaced over this transport".
+///
+/// See the Codex `request_user_input` case: the tool exists in codex-core and is
+/// advertised over ACP, but the codex-acp adapter (<= 0.16.0) drops the
+/// `RequestUserInput` event, so it is NOT surfaced over [`QuestionTransport::Acp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionTransport {
+    /// Driven via an ACP adapter (e.g. codex-acp, claude-agent-acp).
+    Acp,
+    /// Driven directly against the agent's native CLI/TUI.
+    Native,
+}
+
 /// How an answer is delivered back to a genuine question tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerTransport {
@@ -167,6 +189,17 @@ pub struct AgentCapability {
     pub header_char_limit: Option<usize>,
     /// The answer transport (`None` iff there is no question capability).
     pub transport: Option<AnswerTransport>,
+    /// The transports over which this agent's genuine question round-trip is
+    /// ACTUALLY surfaced — i.e. the request reaches the client AND the answer is
+    /// routed back. This is a *transport fact* that is NOT derivable from the
+    /// tool-definition fixtures (a tool can be declared over a transport yet
+    /// dropped by the adapter), so it is authored from transport evidence
+    /// (M10/zed) and is NOT checked by the fixture-validation test.
+    ///
+    /// For agents whose only mechanism is an approval gate (no genuine tool)
+    /// this is irrelevant and left empty (never consulted — [`classify`] returns
+    /// earlier via `ApprovalGateOnly` / `NoGenuineQuestionTool`).
+    pub surfaced_over: &'static [QuestionTransport],
     /// Whether this agent's ONLY user-consent mechanism is a client-mediated ACP
     /// `request_permission` approval gate. This is a SEPARATE tool-approval
     /// capability, never a question stand-in; a structured `agentQuestion` on an
@@ -184,6 +217,13 @@ impl AgentCapability {
     /// Whether the given question kind is genuinely supported.
     pub fn supports_kind(&self, kind: QuestionKind) -> bool {
         self.supported_kinds.contains(&kind)
+    }
+
+    /// Whether the genuine question round-trip is actually surfaced over the
+    /// given transport (request reaches the client AND the answer is routed
+    /// back).
+    pub fn is_surfaced_over(&self, transport: QuestionTransport) -> bool {
+        self.surfaced_over.contains(&transport)
     }
 }
 
@@ -238,6 +278,13 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: true,
         header_char_limit: Some(12),
         transport: Some(AnswerTransport::ToolResult),
+        // request_user_input exists in codex-core and is advertised over ACP, but
+        // the codex-acp adapter (<= 0.16.0) does NOT surface the RequestUserInput
+        // event to the ACP client nor plumb the answer back (it warn-logs it as an
+        // "Unexpected event"); the upstream PR that would add it (#206) is
+        // closed-unmerged as of the latest release v0.16.0. So the round-trip is
+        // ONLY surfaced natively, NOT over ACP — see M10 / zed-industries evidence.
+        surfaced_over: &[QuestionTransport::Native],
         request_permission_gate: false,
     },
     // --- Claude Code: AskUserQuestion, present in the CLI captures, ABSENT from
@@ -260,6 +307,7 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: true,
         header_char_limit: None,
         transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
     // The ACP build (v0.16.1-acp) does not surface AskUserQuestion: no genuine
@@ -275,6 +323,8 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: None,
+        // No genuine question tool → transport surfacing is irrelevant.
+        surfaced_over: &[],
         request_permission_gate: true,
     },
     // --- OpenCode: question, present in 1.2.27 and 8.14.1, DROPPED in 1.14.35.
@@ -296,6 +346,7 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
     // OpenCode >=1.14.35 dropped `question`: no genuine question capability; the
@@ -311,6 +362,8 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: None,
+        // No genuine question tool → transport surfacing is irrelevant.
+        surfaced_over: &[],
         request_permission_gate: true,
     },
     // --- Grok: ask_user_question, present in grok/0.2.73. single/multi choice +
@@ -333,6 +386,7 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
     // Grok versions without the tool captured (e.g. the `unknown` capture) have
@@ -348,6 +402,8 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: None,
+        // No genuine question tool → transport surfacing is irrelevant.
+        surfaced_over: &[],
         request_permission_gate: true,
     },
     // --- Gemini CLI: ask_user. TRACKED but no fixtures captured yet — recorded
@@ -372,6 +428,7 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: true,
         header_char_limit: None,
         transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
     // --- Cline: ask_followup_question. TRACKED but no fixtures captured yet.
@@ -389,6 +446,7 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
     // --- Goose: elicitation / tool-confirmation. No named question tool in the
@@ -408,6 +466,7 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: Some(AnswerTransport::StructuredMcp),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: true,
     },
     // --- Continue: no agent-initiated question tool. A structured agentQuestion
@@ -423,6 +482,8 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: None,
+        // No genuine question tool → transport surfacing is irrelevant.
+        surfaced_over: &[],
         request_permission_gate: true,
     },
     // --- Aider: TUI confirm_ask / prompt_ask only. y/n + free-form via TUI; no
@@ -438,6 +499,8 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: Some(AnswerTransport::Tui),
+        // Aider's only surface is the native TUI prompt.
+        surfaced_over: &[QuestionTransport::Native],
         request_permission_gate: false,
     },
 ];
@@ -559,6 +622,21 @@ pub enum InvalidReason {
         /// The agent label for diagnostics.
         agent: &'static str,
     },
+    /// The agent's genuine question tool exists in its core (and may even be
+    /// declared in the tool-definition fixtures), but the round-trip is NOT
+    /// surfaced over the transport Agent Harbor drives it through — the request
+    /// never reaches the client and/or the answer is not routed back. AH must
+    /// NOT attempt the question over this transport (no substitution, no
+    /// fallback). The worked example is Codex `request_user_input` over ACP:
+    /// codex-acp (<= 0.16.0) drops the `RequestUserInput` event.
+    TransportUnsupported {
+        /// The agent whose tool is not surfaced over the transport.
+        agent: QuestionAgent,
+        /// The transport over which the round-trip is not surfaced.
+        transport: QuestionTransport,
+        /// A specific human-readable detail (evidence citation).
+        detail: &'static str,
+    },
 }
 
 impl InvalidReason {
@@ -585,28 +663,30 @@ impl InvalidReason {
             InvalidReason::UnknownAgentVersion { agent } => {
                 format!("no capability descriptor for {agent} at this version")
             }
+            InvalidReason::TransportUnsupported {
+                agent,
+                transport,
+                detail,
+            } => format!(
+                "{}'s genuine question tool is not surfaced over the {:?} transport ({})",
+                agent.label(),
+                transport,
+                detail
+            ),
         }
     }
 }
 
-/// Classify a single question against an agent/version/mode — the **validity
-/// gate** that REPLACES the degradation logic. No substitution, no collapse.
-///
-/// Rules (spec §"Fixture-Grounded Capability Registry & Validity"):
-/// - No capability descriptor for the agent/version → `UnknownAgentVersion`.
-/// - The agent has no genuine question tool (only an approval gate) →
-///   `ApprovalGateOnly` / `NoGenuineQuestionTool`.
-/// - The question kind is not in the supported set → `UnsupportedKind` (NEVER
-///   collapse multi→single, NEVER map confirmation→request_permission).
-/// - The tool is Plan-mode-only and the agent is not in Plan mode →
-///   `PlanModeRequired`.
-/// - The batch exceeds `max_questions` → `TooManyQuestions` (NEVER truncate).
-/// - Otherwise `Supported { mechanism }`.
+/// Classify a single question against an agent/version/mode/transport — the
+/// **validity gate** that REPLACES the degradation logic. No substitution, no
+/// collapse. See [`classify`] for the full rule ordering (including the
+/// transport-surfacing check).
 pub fn classify_question(
     question: &QuestionSpec,
     agent: QuestionAgent,
     version: Option<&str>,
     mode: AgentMode,
+    transport: QuestionTransport,
 ) -> QuestionValidity {
     classify(
         &AgentQuestionData {
@@ -617,19 +697,40 @@ pub fn classify_question(
         agent,
         version,
         mode,
+        transport,
     )
 }
 
-/// Classify a whole `agentQuestion` batch against an agent/version/mode.
+/// Classify a whole `agentQuestion` batch against an agent/version/mode/transport.
 ///
-/// A batch is Supported only if EVERY question in it is genuinely realizable and
-/// the batch size is within the tool's `max_questions`. The first invalid
-/// question determines the reason (in question order).
+/// A batch is Supported only if EVERY question in it is genuinely realizable,
+/// the batch size is within the tool's `max_questions`, AND the round-trip is
+/// actually surfaced over the given `transport`. The first invalid question
+/// determines the reason (in question order).
+///
+/// Check ordering (spec §"Fixture-Grounded Capability Registry & Validity"):
+/// 1. No capability descriptor for the agent/version → `UnknownAgentVersion`.
+/// 2. No genuine question tool (only an approval gate) → `ApprovalGateOnly` /
+///    `NoGenuineQuestionTool`.
+/// 3. Plan-mode-only tool but not in Plan mode → `PlanModeRequired`.
+/// 4. The tool exists but is not surfaced over `transport` → `TransportUnsupported`
+///    (do NOT substitute, do NOT fall back). Checked BEFORE kind/batch shape
+///    because "AH cannot even reach the tool over this transport" dominates any
+///    shape mismatch.
+/// 5. The batch exceeds `max_questions` → `TooManyQuestions` (NEVER truncate).
+/// 6. A question kind is not in the supported set → `UnsupportedKind` (NEVER
+///    collapse multi→single, NEVER map confirmation→request_permission).
+/// 7. Otherwise `Supported { mechanism }`.
+///
+/// Callers that genuinely do not care about the transport can use
+/// [`classify_native`] (defaults to [`QuestionTransport::Native`], i.e. the
+/// tool's own core capability without an adapter in the way).
 pub fn classify(
     event: &AgentQuestionData,
     agent: QuestionAgent,
     version: Option<&str>,
     mode: AgentMode,
+    transport: QuestionTransport,
 ) -> QuestionValidity {
     let Some(cap) = capability_for(agent, version) else {
         return QuestionValidity::Invalid {
@@ -663,6 +764,19 @@ pub fn classify(
         };
     }
 
+    // Transport-surfacing precondition — the tool exists in the agent's core,
+    // but if AH cannot reach it over the transport it drives the agent through,
+    // the question is INVALID over that transport (no substitution, no fallback).
+    if !cap.is_surfaced_over(transport) {
+        return QuestionValidity::Invalid {
+            reason: InvalidReason::TransportUnsupported {
+                agent,
+                transport,
+                detail: transport_unsupported_detail(agent, transport),
+            },
+        };
+    }
+
     // Batch-size precondition — NEVER truncate to fit.
     if event.questions.len() > cap.max_questions {
         return QuestionValidity::Invalid {
@@ -688,6 +802,34 @@ pub fn classify(
 
     QuestionValidity::Supported {
         mechanism: mechanism.clone(),
+    }
+}
+
+/// Convenience wrapper for callers that do not care about the transport axis:
+/// classifies against [`QuestionTransport::Native`] (the tool's own core
+/// capability, with no adapter in the way). The real-agent matrix and the M10
+/// test MUST pass the actual transport instead (e.g. [`QuestionTransport::Acp`]).
+pub fn classify_native(
+    event: &AgentQuestionData,
+    agent: QuestionAgent,
+    version: Option<&str>,
+    mode: AgentMode,
+) -> QuestionValidity {
+    classify(event, agent, version, mode, QuestionTransport::Native)
+}
+
+/// The evidence citation for a [`InvalidReason::TransportUnsupported`] cell.
+fn transport_unsupported_detail(
+    agent: QuestionAgent,
+    transport: QuestionTransport,
+) -> &'static str {
+    match (agent, transport) {
+        (QuestionAgent::Codex, QuestionTransport::Acp) => {
+            "Codex's request_user_input exists in codex-core but is not surfaced over \
+             the ACP transport (codex-acp <= 0.16.0 drops the RequestUserInput event; \
+             upstream PR #206 closed-unmerged)"
+        }
+        _ => "the agent's genuine question tool is not surfaced over this transport",
     }
 }
 
@@ -749,6 +891,7 @@ mod tests {
             QuestionAgent::Codex,
             None,
             AgentMode::Plan,
+            QuestionTransport::Native,
         );
         assert!(matches!(
             v,
@@ -767,6 +910,7 @@ mod tests {
             QuestionAgent::Codex,
             None,
             AgentMode::Default,
+            QuestionTransport::Native,
         );
         assert!(matches!(
             v.invalid_reason(),
@@ -781,6 +925,7 @@ mod tests {
             QuestionAgent::Codex,
             None,
             AgentMode::Plan,
+            QuestionTransport::Native,
         );
         assert!(matches!(
             v.invalid_reason(),
@@ -798,6 +943,7 @@ mod tests {
             QuestionAgent::Codex,
             None,
             AgentMode::Plan,
+            QuestionTransport::Native,
         );
         assert!(matches!(
             v.invalid_reason(),
@@ -815,6 +961,7 @@ mod tests {
             QuestionAgent::Continue,
             None,
             AgentMode::Default,
+            QuestionTransport::Native,
         );
         assert!(matches!(
             v.invalid_reason(),
@@ -829,6 +976,7 @@ mod tests {
             QuestionAgent::Claude,
             Some("v0.16.1-acp"),
             AgentMode::Default,
+            QuestionTransport::Native,
         );
         assert!(matches!(
             v.invalid_reason(),
@@ -843,6 +991,7 @@ mod tests {
             QuestionAgent::Claude,
             Some("2.1.77"),
             AgentMode::Default,
+            QuestionTransport::Native,
         );
         assert!(v.is_supported());
     }
@@ -854,6 +1003,7 @@ mod tests {
             QuestionAgent::OpenCode,
             Some("1.14.35"),
             AgentMode::Default,
+            QuestionTransport::Native,
         );
         assert!(matches!(
             v.invalid_reason(),
@@ -864,6 +1014,7 @@ mod tests {
             QuestionAgent::OpenCode,
             Some("1.2.27"),
             AgentMode::Default,
+            QuestionTransport::Native,
         );
         assert!(v.is_supported());
     }

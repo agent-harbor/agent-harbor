@@ -807,12 +807,15 @@ mod tests {
     }
 
     /// The M10 `agentQuestion` is a GENUINE, supported question for Codex in Plan
-    /// mode (single_choice request_user_input) — NOT invalid, NOT an approval
-    /// gate. (Outside Plan mode it is invalid, matching the tool's constraint.)
+    /// mode over the NATIVE transport (single_choice request_user_input) — NOT
+    /// invalid, NOT an approval gate. (Outside Plan mode it is invalid, matching
+    /// the tool's constraint.) The ACP-transport case is covered by the M11 test
+    /// [`test_transport_unsupported_for_codex_request_user_input_over_acp`].
     #[test]
     fn m10_question_is_genuine_for_codex_in_plan_mode() {
         use ah_scenario_format::agent_question::{
-            AgentMode, QuestionAgent, QuestionMechanism, QuestionValidity, classify,
+            AgentMode, QuestionAgent, QuestionMechanism, QuestionTransport, QuestionValidity,
+            classify,
         };
         use ah_scenario_format::{Scenario, TimelineEvent};
         let scenario = Scenario::from_file(m10_scenario()).expect("scenario parses");
@@ -825,12 +828,13 @@ mod tests {
             })
             .expect("scenario contains an agentQuestion event");
 
-        // Plan mode: genuinely supported via request_user_input.
+        // Plan mode, native transport: genuinely supported via request_user_input.
         let plan = classify(
             &event,
             QuestionAgent::Codex,
             Some("v0.11.1-acp"),
             AgentMode::Plan,
+            QuestionTransport::Native,
         );
         assert!(
             matches!(
@@ -841,7 +845,7 @@ mod tests {
                     }
                 }
             ),
-            "genuine single_choice request_user_input is supported in Plan mode, got {plan:?}"
+            "genuine single_choice request_user_input is supported in Plan mode natively, got {plan:?}"
         );
 
         // Default mode: the tool is Plan-mode-only, so it is invalid there — the
@@ -851,10 +855,82 @@ mod tests {
             QuestionAgent::Codex,
             Some("v0.11.1-acp"),
             AgentMode::Default,
+            QuestionTransport::Native,
         );
         assert!(
             default.is_invalid(),
             "outside Plan mode the tool is invalid"
+        );
+    }
+
+    /// **M11**: the Codex `request_user_input` tool exists in codex-core (and is
+    /// declared in the ACP tool-definition fixtures) but the codex-acp adapter
+    /// (<= 0.16.0) does NOT surface the `RequestUserInput` event to the ACP
+    /// client nor plumb the answer back (upstream PR #206 closed-unmerged). This
+    /// M10 blocker is now a first-class MODEL fact: `classify(...)` over the ACP
+    /// transport returns `Invalid { TransportUnsupported { Codex, Acp } }`, while
+    /// over the NATIVE transport (in Plan mode) the same question is `Supported`.
+    ///
+    /// This is what lets AH "adapt behavior accordingly": it will NOT attempt a
+    /// question an agent cannot surface over the transport AH drives it through.
+    #[test]
+    fn test_transport_unsupported_for_codex_request_user_input_over_acp() {
+        use ah_scenario_format::agent_question::{
+            AgentMode, InvalidReason, QuestionAgent, QuestionMechanism, QuestionTransport,
+            QuestionValidity, classify,
+        };
+        use ah_scenario_format::{Scenario, TimelineEvent};
+        let scenario = Scenario::from_file(m10_scenario()).expect("scenario parses");
+        let event = scenario
+            .timeline
+            .iter()
+            .find_map(|tagged| match &tagged.event {
+                TimelineEvent::AgentQuestion { agent_question, .. } => Some(agent_question.clone()),
+                _ => None,
+            })
+            .expect("scenario contains an agentQuestion event");
+
+        // Over the ACP transport (how AH drives Codex): INVALID —
+        // TransportUnsupported { Codex, Acp }. The tool IS declared, but codex-acp
+        // <= 0.16.0 drops the event, so the round-trip is unreachable over ACP.
+        let over_acp = classify(
+            &event,
+            QuestionAgent::Codex,
+            Some("v0.11.1-acp"),
+            AgentMode::Plan,
+            QuestionTransport::Acp,
+        );
+        assert!(
+            matches!(
+                over_acp.invalid_reason(),
+                Some(InvalidReason::TransportUnsupported {
+                    agent: QuestionAgent::Codex,
+                    transport: QuestionTransport::Acp,
+                    ..
+                })
+            ),
+            "Codex request_user_input over ACP must be TransportUnsupported (codex-acp <= 0.16.0 drops the event), got {over_acp:?}"
+        );
+
+        // Over the NATIVE transport in Plan mode: the tool genuinely works —
+        // Supported via request_user_input.
+        let over_native = classify(
+            &event,
+            QuestionAgent::Codex,
+            Some("v0.11.1-acp"),
+            AgentMode::Plan,
+            QuestionTransport::Native,
+        );
+        assert!(
+            matches!(
+                over_native,
+                QuestionValidity::Supported {
+                    mechanism: QuestionMechanism::QuestionTool {
+                        tool_name: "request_user_input"
+                    }
+                }
+            ),
+            "Codex request_user_input genuinely works over the native transport in Plan mode, got {over_native:?}"
         );
     }
 

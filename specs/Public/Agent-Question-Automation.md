@@ -416,6 +416,43 @@ transport policy in [`AHR-Event-Fusion.md`](AHR-Event-Fusion.md)):
   delivered by **simulating user input** through the recorder's `inject_message` PTY channel
   ([`ah-agent-record.md`](ah-agent-record.md)). This requires the TUI question model below.
 
+### The transport dimension — declared ≠ reachable (M11)
+
+The registry records _which tool an agent's core declares_. But a tool can **exist in an agent's
+core (and appear in the captured tool-definition fixtures) yet not be surfaced over the transport
+Agent Harbor actually drives the agent through** — because the adapter in between drops the
+request and/or never routes the answer back. Declaration is not reachability. This is a distinct
+axis from the answer transports above (which describe the _shape_ of a genuine answer): it records
+_which channel AH drives the round-trip through_.
+
+**M11** adds this dimension to the model:
+
+- **`QuestionTransport`** — the channel AH drives the round-trip over: `Acp` (via an ACP adapter
+  like codex-acp / claude-agent-acp) or `Native` (direct CLI/TUI).
+- **`AgentCapability.surfaced_over`** — the transports over which the round-trip is **actually
+  surfaced** (request reaches the client **and** the answer is routed back). This is a **transport
+  fact NOT derivable from the tool-definition fixtures** (the tool _is_ declared), so it is
+  authored from transport evidence and is deliberately **not** checked by the fixture-validation
+  test.
+- **`classify(agentQuestion, agent, version, mode, transport)`** is now **transport-aware**. After
+  the tool exists + mode preconditions pass, if the `transport` is not in the matched capability's
+  `surfaced_over`, classify returns `Invalid { TransportUnsupported { agent, transport } }` — it
+  does **not** substitute and does **not** fall back. Ordering: `UnknownAgentVersion` →
+  `NoGenuineQuestionTool`/`ApprovalGateOnly` → `PlanModeRequired` → **`TransportUnsupported`** →
+  `TooManyQuestions` → `UnsupportedKind`.
+
+**Worked example — Codex `request_user_input` over ACP.** The tool exists in codex-core and is
+advertised in the ACP tool-definition fixtures (Plan-mode-only), yet the **codex-acp adapter
+(≤ 0.16.0) does NOT surface the `RequestUserInput` event to the ACP client nor plumb the answer
+back** — it warn-logs it as an "Unexpected event"; the upstream PR that would add it (#206) is
+closed-unmerged as of the latest release v0.16.0. Since AH drives Codex over ACP, a genuine
+`request_user_input` question is **unreachable over that transport**, even though the tool is
+declared. So `surfaced_over` for Codex is `[Native]` only, and
+`classify(<request_user_input>, Codex, "<acp-version>", Plan, Acp)` is
+`Invalid { TransportUnsupported { Codex, Acp } }`, while the same call with `Native` is
+`Supported`. This is exactly what lets AH **adapt behavior accordingly** — it will not attempt a
+question an agent cannot surface over the current transport.
+
 ## Third-Party-Agent TUI Question Model
 
 For TUI-driven agents, the harness needs more than byte capture: it must **recognize that a

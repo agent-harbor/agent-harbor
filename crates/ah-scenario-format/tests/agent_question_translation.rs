@@ -23,7 +23,7 @@
 
 use ah_scenario_format::agent_question::{
     AgentMode, InvalidReason, QuestionAgent, QuestionMechanism, QuestionValidity, build_tool_call,
-    classify,
+    classify_native as classify,
 };
 use ah_scenario_format::{AgentQuestionData, QuestionKind, Scenario};
 
