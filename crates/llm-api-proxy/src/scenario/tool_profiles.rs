@@ -357,6 +357,17 @@ impl ToolProfiles {
                     args,
                 })
             }
+            // Genuine agent-initiated question tool (Agent-Question-Automation
+            // M10): the proxy scripts Codex's `request_user_input` as a
+            // pass-through tool call. `map_tool_call_with_id`'s caller has
+            // already shaped the tool-input `args` (the `questions` array) via
+            // the capability shaper; emit them verbatim under the genuine tool
+            // name so a real Codex sees exactly the captured schema shape.
+            "request_user_input" => Some(super::ToolCall {
+                id,
+                name: "request_user_input".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }

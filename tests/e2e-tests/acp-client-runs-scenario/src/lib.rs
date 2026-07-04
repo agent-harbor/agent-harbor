@@ -252,6 +252,13 @@ pub struct TestContext {
     /// Permission requests received from the agent during the test
     pub permission_requests: Vec<PermissionRequest>,
 
+    /// Agent-Question-Automation M10: genuine `request_user_input` questions
+    /// recognized as inbound ACP tool calls, parked + released through the park
+    /// seam, with the tool RESULT the answer produced. Populated by
+    /// `TestAcpClient::session_notification` when a park-and-hold delegate is
+    /// installed.
+    pub request_user_input_answers: Vec<RequestUserInputAnswer>,
+
     /// Mode changes tracked during the test (both client-initiated and session updates)
     pub mode_changes: Vec<ModeChange>,
 
@@ -310,6 +317,24 @@ pub trait BlockingQuestionDelegate: Send + Sync {
         tool_call_id: &str,
         options: Vec<agent_client_protocol::PermissionOption>,
     ) -> anyhow::Result<agent_client_protocol::RequestPermissionOutcome>;
+
+    /// Agent-Question-Automation **M10**: park a GENUINE agent-initiated
+    /// `request_user_input` question (recognized from an inbound ACP tool call,
+    /// NOT a `request_permission`) into the SAME park seam, and hold until an
+    /// answer is delivered through `Session::deliver` → `answer_question`.
+    /// Returns the tool RESULT the agent expects (the `RequestUserInputResponse`
+    /// shape, keyed by question id).
+    ///
+    /// Defaulted so existing delegates that only cover the approval gate need not
+    /// change; a genuine-question delegate overrides it.
+    async fn park_question_and_await(
+        &self,
+        _session_id: &str,
+        _tool_call_id: &str,
+        _raw_input: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("this delegate does not support genuine request_user_input questions")
+    }
 }
 
 impl std::fmt::Debug for TestContext {
@@ -366,6 +391,22 @@ pub enum PermissionOutcome {
     Selected { option_id: String },
     /// User cancelled the request
     Cancelled,
+}
+
+/// Agent-Question-Automation M10: a genuine `request_user_input` question that
+/// was recognized as an inbound ACP tool call, parked through the seam, and
+/// released with an answer that was mapped back to the agent's tool RESULT.
+#[derive(Debug, Clone)]
+pub struct RequestUserInputAnswer {
+    /// Session id the question was parked under.
+    pub session_id: String,
+    /// The ACP tool-call id of the `request_user_input` call.
+    pub tool_call_id: String,
+    /// The tool RESULT JSON returned to the agent (the
+    /// `RequestUserInputResponse` shape, keyed by question id).
+    pub tool_result: serde_json::Value,
+    /// Timestamp.
+    pub timestamp: std::time::Instant,
 }
 
 /// Record of a mode change for validation
@@ -533,6 +574,7 @@ impl TestContext {
             filesystem_manager,
             file_operations: Vec::new(),
             permission_requests: Vec::new(),
+            request_user_input_answers: Vec::new(),
             mode_changes: Vec::new(),
             thought_chunks: Vec::new(),
             agent_message_chunks: Vec::new(),

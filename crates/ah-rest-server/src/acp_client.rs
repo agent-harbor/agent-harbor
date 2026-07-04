@@ -254,6 +254,113 @@ impl RestAcpClient {
         self.pending_questions.lock().await.contains_key(request_id)
     }
 
+    /// Recognize and PARK a genuine agent-initiated `request_user_input` tool
+    /// call (Agent-Question-Automation **M10**).
+    ///
+    /// Unlike a `request_permission` approval gate, Codex's genuine
+    /// `request_user_input` question arrives as an ACP tool call (the MCP/tool
+    /// surface), NOT as `session/request_permission`. This method RECOGNIZES that
+    /// inbound call from its raw tool-input, routes it into the SAME park seam
+    /// (`BlockingQuestionPark`) used for `request_permission`, HOLDS until an
+    /// answer is delivered through [`RestAcpClient::answer_question`] /
+    /// `Session::deliver`, and maps the selected option back to the tool RESULT
+    /// the agent expects — the `RequestUserInputResponse` shape
+    /// (`{ "answers": { "<question_id>": { "answers": ["<label>"] } } }`), keyed
+    /// by question `id`.
+    ///
+    /// The genuine question is surfaced as a `single_choice` (Codex
+    /// `request_user_input` presents 2–3 mutually-exclusive options plus a
+    /// client-added free-form "Other"). This reuses M4's machinery end-to-end; it
+    /// does NOT build a parallel path.
+    ///
+    /// Returns `Ok(tool_result_json)` on a delivered answer, or an error if the
+    /// tool-input is not a recognizable `request_user_input` call or no park seam
+    /// is attached.
+    pub async fn park_request_user_input(
+        &self,
+        session_id: &str,
+        _tool_call_id: &str,
+        raw_input: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let parsed = parse_request_user_input(raw_input)
+            .ok_or_else(|| anyhow::anyhow!("not a recognizable request_user_input tool call"))?;
+
+        let park = self.question_park.lock().await.clone();
+        let Some(park) = park else {
+            anyhow::bail!("request_user_input parked without a park seam configured");
+        };
+
+        // Park + hold the FIRST question (Codex presents 1–3; the single-question
+        // park is the common genuine case and matches the M4 seam's per-question
+        // request-id correlation). Multi-question batches would loop; kept single
+        // here to match the classify() max and the E2E scenario shape.
+        let question = parsed
+            .questions
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("request_user_input carried no questions"))?;
+
+        let request_id = format!(
+            "acp-question-{}-{}",
+            session_id,
+            self.next_question_id.fetch_add(1, Ordering::SeqCst)
+        );
+
+        let blocking = BlockingQuestion {
+            kind: SessionAgentQuestionKind::SingleChoice,
+            prompt: question.prompt.clone(),
+            options: question
+                .options
+                .iter()
+                .map(|o| SessionAgentQuestionOption {
+                    id: Some(o.label.clone()),
+                    label: o.label.clone(),
+                    description: o.description.clone(),
+                    preview: None,
+                    recommended: None,
+                })
+                .collect(),
+        };
+
+        let (tx, rx) = oneshot::channel::<BlockingAnswer>();
+        self.pending_questions.lock().await.insert(request_id.clone(), tx);
+
+        park.park(session_id, &request_id, &blocking);
+
+        info!(
+            session_id = %session_id,
+            request_id = %request_id,
+            "Parked session on genuine request_user_input question - holding until answered"
+        );
+
+        let answer = match rx.await {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.pending_questions.lock().await.remove(&request_id);
+                warn!(
+                    session_id = %session_id,
+                    request_id = %request_id,
+                    "request_user_input released without an answer"
+                );
+                anyhow::bail!("request_user_input released without an answer");
+            }
+        };
+
+        // Map the delivered answer (selected option label / free-form text) back
+        // to the tool RESULT the agent expects, keyed by the question id.
+        let selected_label = match answer {
+            BlockingAnswer::SelectOption(label) => label,
+            BlockingAnswer::Cancel => {
+                anyhow::bail!("request_user_input cancelled");
+            }
+        };
+
+        Ok(request_user_input_tool_result(
+            &question.id,
+            &selected_label,
+        ))
+    }
+
     /// Test-only: install a pending-question release sender directly, standing in
     /// for the one [`RestAcpClient::request_permission`] registers when a live
     /// agent parks. Lets the blocking-question bridge tests exercise the release
@@ -566,6 +673,98 @@ fn blocking_question_from_options(args: &acp::RequestPermissionRequest) -> Block
         prompt: format!("Permission requested for tool call {}", args.tool_call.id.0),
         options,
     }
+}
+
+/// A single parsed `request_user_input` question (Agent-Question-Automation
+/// M10), derived from the genuine tool's captured input schema.
+#[derive(Debug, Clone)]
+pub struct ParsedQuestion {
+    /// The stable question id (used to key the answer in the tool result).
+    pub id: String,
+    /// The single-sentence prompt shown to the user.
+    pub prompt: String,
+    /// The header/chip label.
+    pub header: String,
+    /// The offered options (labels + descriptions).
+    pub options: Vec<ParsedOption>,
+}
+
+/// A single parsed `request_user_input` option.
+#[derive(Debug, Clone)]
+pub struct ParsedOption {
+    /// The user-facing label.
+    pub label: String,
+    /// The one-sentence impact/tradeoff description, if present.
+    pub description: Option<String>,
+}
+
+/// A parsed `request_user_input` call.
+#[derive(Debug, Clone)]
+pub struct ParsedRequestUserInput {
+    /// The questions the agent asked (1–3).
+    pub questions: Vec<ParsedQuestion>,
+}
+
+/// Recognize + parse a genuine Codex `request_user_input` tool call from its
+/// raw tool-input JSON (Agent-Question-Automation M10).
+///
+/// The captured schema is `{ "questions": [ { "id", "header", "question",
+/// "options": [ { "label", "description" } ] } ] }`. Returns `None` when the
+/// input does not match this shape (so the caller can fall through to other tool
+/// handling rather than misclassifying a non-question call as a question).
+pub fn parse_request_user_input(raw_input: &serde_json::Value) -> Option<ParsedRequestUserInput> {
+    let questions = raw_input.get("questions")?.as_array()?;
+    if questions.is_empty() {
+        return None;
+    }
+    let mut parsed = Vec::new();
+    for q in questions {
+        let prompt = q.get("question").and_then(|v| v.as_str())?.to_string();
+        let id = q
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "question".to_string());
+        let header = q.get("header").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let options = q
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|o| {
+                        let label = o.get("label").and_then(|v| v.as_str())?.to_string();
+                        let description = o
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        Some(ParsedOption { label, description })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        parsed.push(ParsedQuestion {
+            id,
+            prompt,
+            header,
+            options,
+        });
+    }
+    Some(ParsedRequestUserInput { questions: parsed })
+}
+
+/// Build the `request_user_input` tool RESULT the agent expects for a selected
+/// option label, keyed by the question id — the `RequestUserInputResponse`
+/// shape (`{ "answers": { "<question_id>": { "answers": ["<label>"] } } }`).
+pub fn request_user_input_tool_result(
+    question_id: &str,
+    selected_label: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "answers": {
+            question_id: { "answers": [selected_label] }
+        }
+    })
 }
 
 impl Default for RestAcpClient {
@@ -1370,6 +1569,111 @@ mod tests {
                 assert_eq!(read_result.unwrap().content, "Nested content");
             })
             .await;
+    }
+
+    /// Agent-Question-Automation M10: a scripted/mock inbound `request_user_input`
+    /// tool call is RECOGNIZED, routed into the EXISTING park seam (parked +
+    /// held), released via `answer_question`, and mapped back to the tool RESULT
+    /// the agent expects (`RequestUserInputResponse`, keyed by question id).
+    #[tokio::test]
+    async fn test_request_user_input_recognized_parked_and_released() {
+        use crate::acp_client::{BlockingQuestion as _BQ, BlockingQuestionPark};
+        use std::sync::Mutex as StdMutex;
+
+        // A minimal recording park double: records the (session, request_id) it
+        // was parked with so the test can release it — the same contract the
+        // production ParkedQuestionRegistry satisfies.
+        #[derive(Default)]
+        struct RecordingPark {
+            parked: StdMutex<Vec<(String, String, _BQ)>>,
+        }
+        impl BlockingQuestionPark for RecordingPark {
+            fn park(&self, session_id: &str, request_id: &str, question: &_BQ) {
+                self.parked.lock().unwrap().push((
+                    session_id.to_string(),
+                    request_id.to_string(),
+                    question.clone(),
+                ));
+            }
+        }
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let client = RestAcpClient::with_config(RestAcpClientConfig {
+                    auto_approve_permissions: false,
+                    ..Default::default()
+                });
+                let park = Arc::new(RecordingPark::default());
+                client.set_question_park(park.clone()).await;
+
+                // The genuine Codex request_user_input tool-input (single_choice,
+                // 2 options + descriptions), matching the captured schema shape.
+                let raw_input = serde_json::json!({
+                    "questions": [{
+                        "id": "auth_method",
+                        "header": "Auth",
+                        "question": "Which auth method should I use?",
+                        "options": [
+                            { "label": "JWT (Recommended)", "description": "Stateless" },
+                            { "label": "Session", "description": "Server-side" }
+                        ]
+                    }]
+                });
+
+                // Drive the park + release concurrently: park_request_user_input
+                // holds until we deliver the answer via answer_question.
+                let client_for_park = client.clone();
+                let park_task = tokio::task::spawn_local(async move {
+                    client_for_park.park_request_user_input("sess-1", "call-1", &raw_input).await
+                });
+
+                // Wait for the park to register (request_id minted inside).
+                let request_id = loop {
+                    if let Some((_s, rid, q)) = park.parked.lock().unwrap().first().cloned() {
+                        assert_eq!(q.kind, SessionAgentQuestionKind::SingleChoice);
+                        assert_eq!(q.prompt, "Which auth method should I use?");
+                        assert_eq!(q.options.len(), 2);
+                        break rid;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                };
+
+                // Release with the selected option (as the deliver bridge does).
+                assert!(client.has_pending_question(&request_id).await);
+                let released = client
+                    .answer_question(
+                        &request_id,
+                        BlockingAnswer::SelectOption("JWT (Recommended)".into()),
+                    )
+                    .await;
+                assert!(released, "answer_question released the held question");
+
+                // The tool RESULT maps the selected label under the question id.
+                let result = park_task.await.unwrap().expect("park returned a tool result");
+                assert_eq!(
+                    result,
+                    serde_json::json!({
+                        "answers": {
+                            "auth_method": { "answers": ["JWT (Recommended)"] }
+                        }
+                    })
+                );
+            })
+            .await;
+    }
+
+    /// A non-question tool-input is NOT misclassified as a request_user_input.
+    #[test]
+    fn test_parse_request_user_input_rejects_non_question() {
+        assert!(parse_request_user_input(&serde_json::json!({ "cmd": "ls" })).is_none());
+        assert!(parse_request_user_input(&serde_json::json!({ "questions": [] })).is_none());
+        let parsed = parse_request_user_input(&serde_json::json!({
+            "questions": [{ "id": "q1", "header": "H", "question": "Q?", "options": [] }]
+        }))
+        .expect("recognized");
+        assert_eq!(parsed.questions[0].id, "q1");
+        assert_eq!(parsed.questions[0].prompt, "Q?");
     }
 
     #[tokio::test]

@@ -1,0 +1,29 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation M10 — scripted Manager answer for the genuine
+# request_user_input golden-snapshot E2E. The implementation agent parked on a
+# GENUINE single_choice question ("Which authentication method should I
+# implement?") asked through Codex's `request_user_input` tool; with auto-answer
+# ON for the category, the Manager composes the answer on the user's behalf.
+#
+# Served by the LLM API Proxy in test-server mode: the Manager's production
+# HttpManagerLlm POSTs the assembled AnswerImplementerQuestion prompt (which
+# embeds AQA-M10-MARKER-PARKED via the parked question text) and receives this
+# typed JSON action back. The manager's `answer` is the selected option label so
+# the release bridge selects that option and maps it to the tool result.
+#
+# The incoming manager request (the assembled prompt) is captured via the proxy
+# request log and asserted against the committed golden snapshot
+# (fixtures/manager_golden/manager_answer_request_user_input_prompt.json).
+name: Manager Answer request_user_input M10
+description: Scripted Manager answer selecting the JWT option for the genuine request_user_input question, via the LLM API Proxy
+tags: [manager, manager-decision, aqa, m10]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'AQA-M10-MARKER-PARKED'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: '{"action":"answer_blocking_question","answer":"JWT (Recommended)"}'

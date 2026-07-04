@@ -1429,6 +1429,86 @@ pub enum ResponsePart {
     Assistant(Vec<AssistantStep>),
 }
 
+/// Map the proxy's [`tool_profiles::AgentSoftware`] onto the capability
+/// registry's [`ah_scenario_format::agent_question::QuestionAgent`] axis, so a
+/// scenario `agentQuestion` can be scripted as the agent's *genuine*
+/// question-tool call (Agent-Question-Automation **M10**).
+///
+/// Returns `None` for agent families the question-capability registry does not
+/// describe.
+fn question_agent_for(
+    agent: tool_profiles::AgentSoftware,
+) -> Option<ah_scenario_format::agent_question::QuestionAgent> {
+    use ah_scenario_format::agent_question::QuestionAgent;
+    use tool_profiles::AgentSoftware;
+    Some(match agent {
+        AgentSoftware::Codex => QuestionAgent::Codex,
+        AgentSoftware::Claude => QuestionAgent::Claude,
+        AgentSoftware::Gemini => QuestionAgent::Gemini,
+        AgentSoftware::Grok => QuestionAgent::Grok,
+        AgentSoftware::Opencode => QuestionAgent::OpenCode,
+        // Copilot/Qwen have no captured genuine question tool in the registry.
+        _ => return None,
+    })
+}
+
+/// Shape a scenario `agentQuestion` into the agent's *genuine* question-tool
+/// call as a [`ToolUseData`] the proxy can emit like any other scripted tool
+/// call (Agent-Question-Automation **M10**).
+///
+/// This is the mock-LLM-proxy scripting seam for a genuine agent-initiated
+/// question: given the agent-agnostic [`AgentQuestionData`] event, it reuses the
+/// no-substitution shaper
+/// [`ah_scenario_format::agent_question::build_tool_call`] to produce the exact
+/// per-agent tool-input JSON (e.g. Codex `request_user_input`'s `questions`
+/// array, matching the captured schema) and wraps it in a `ToolUseData` named
+/// after the genuine tool. The proxy then emits it through the SAME
+/// `map_tool_call_for_declared` → API-response path used for `exec_command`,
+/// `AskUserQuestion`, etc.
+///
+/// Returns `None` when the agent family has no genuine question tool in the
+/// capability registry (e.g. Copilot), so the scenario author's `agentQuestion`
+/// is simply not scripted for that agent rather than being silently substituted.
+fn question_tool_use_for(
+    agent: tool_profiles::AgentSoftware,
+    event: &ah_scenario_format::AgentQuestionData,
+) -> Option<ToolUseData> {
+    use ah_scenario_format::agent_question::{QuestionMechanism, build_tool_call, capability_for};
+
+    let question_agent = question_agent_for(agent)?;
+    // Only agents whose genuine mechanism is a structured question TOOL can be
+    // scripted this way; Goose elicitation / Aider TUI are out of scope for the
+    // proxy tool-call seam.
+    let cap = capability_for(question_agent, None)?;
+    if !matches!(cap.mechanism, Some(QuestionMechanism::QuestionTool { .. })) {
+        return None;
+    }
+
+    let call = build_tool_call(question_agent, event);
+
+    // `build_tool_call` produces `{ "questions": [ ... ] }` (or the per-agent
+    // equivalent) as JSON; flatten the top-level object into the scenario
+    // `args` map (serde_yaml values) the proxy tool mapper consumes.
+    let mut args = HashMap::new();
+    if let serde_json::Value::Object(obj) = &call.input {
+        for (key, value) in obj {
+            let yaml = serde_yaml::to_value(value).ok()?;
+            args.insert(key.clone(), yaml);
+        }
+    }
+
+    Some(ToolUseData {
+        tool_name: call.tool_name.to_string(),
+        args,
+        tool_call_id: event.questions.first().and_then(|q| q.id.clone()),
+        progress: None,
+        result: None,
+        status: None,
+        tool_execution: None,
+        meta: None,
+    })
+}
+
 /// Active scenario session
 #[derive(Debug, Clone)]
 pub struct ScenarioSession {
@@ -1781,7 +1861,9 @@ impl ScenarioSession {
                         self.generate_api_response(aggregated, client_format)
                     };
                 }
-                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. } => {
+                TimelineEvent::AgentToolUse { .. }
+                | TimelineEvent::AgentEdits { .. }
+                | TimelineEvent::AgentQuestion { .. } => {
                     let mut response_parts = Vec::new();
                     let look_ahead_idx = self.collect_following_agent_actions(
                         scenario,
@@ -1847,7 +1929,12 @@ impl ScenarioSession {
                 continue;
             }
             match &tagged.event {
-                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. } => {
+                // AgentQuestion is scripted as a genuine question TOOL call
+                // (Agent-Question-Automation M10), so it counts as a future tool
+                // use for bundling purposes.
+                TimelineEvent::AgentToolUse { .. }
+                | TimelineEvent::AgentEdits { .. }
+                | TimelineEvent::AgentQuestion { .. } => {
                     has_future_tool = true;
                     break;
                 }
@@ -1896,6 +1983,13 @@ impl ScenarioSession {
                 }
                 TimelineEvent::AgentEdits { agent_edits, .. } => {
                     response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
+                    idx += 1;
+                    return self.collect_following_agent_actions(scenario, idx, response_parts);
+                }
+                TimelineEvent::AgentQuestion { agent_question, .. } => {
+                    if let Some(tool_use) = question_tool_use_for(self.agent_type, agent_question) {
+                        response_parts.push(ResponsePart::ToolUse(tool_use));
+                    }
                     idx += 1;
                     return self.collect_following_agent_actions(scenario, idx, response_parts);
                 }
@@ -1998,6 +2092,17 @@ impl ScenarioSession {
                 }
                 TimelineEvent::AgentEdits { agent_edits, .. } => {
                     response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
+                    idx += 1;
+                }
+                // Agent-Question-Automation M10: a scenario `agentQuestion` is
+                // scripted as the agent's genuine question-tool call (Codex
+                // `request_user_input`, …) so a real agent asks the genuine
+                // question on cue. Skip it silently for agents with no genuine
+                // question tool (no substitution).
+                TimelineEvent::AgentQuestion { agent_question, .. } => {
+                    if let Some(tool_use) = question_tool_use_for(self.agent_type, agent_question) {
+                        response_parts.push(ResponsePart::ToolUse(tool_use));
+                    }
                     idx += 1;
                 }
                 _ => break,
@@ -8452,5 +8557,104 @@ timeline: []
             scenario_session_key("test-key-main_agent", Some("sub_agent")),
             "main and sub-agent playback cursors must not share one API-key session"
         );
+    }
+
+    /// Agent-Question-Automation M10: a scenario `agentQuestion` is scripted into
+    /// a genuine Codex `request_user_input` tool call (single_choice, ids kept,
+    /// per-option descriptions), matching the captured schema shape — not a
+    /// `request_permission` and not a shape-collapse.
+    #[test]
+    fn question_tool_use_for_codex_scripts_request_user_input() {
+        use ah_scenario_format::{AgentQuestionData, AnsweredBy, ExpectedAnswer, QuestionKind};
+        use ah_scenario_format::{QuestionOption, QuestionSpec};
+
+        let event = AgentQuestionData {
+            answered_by: AnsweredBy::default(),
+            timeout_ms: None,
+            questions: vec![QuestionSpec {
+                id: Some("auth_method".into()),
+                prompt: "Which auth method?".into(),
+                header: Some("Auth".into()),
+                kind: QuestionKind::SingleChoice,
+                placeholder: None,
+                options: Some(vec![
+                    QuestionOption {
+                        id: Some("jwt".into()),
+                        label: "JWT".into(),
+                        description: Some("Stateless".into()),
+                        preview: None,
+                        recommended: Some(true),
+                    },
+                    QuestionOption {
+                        id: Some("session".into()),
+                        label: "Sessions".into(),
+                        description: Some("Server-side".into()),
+                        preview: None,
+                        recommended: None,
+                    },
+                ]),
+                expected_answer: ExpectedAnswer {
+                    option_ids: Some(vec!["jwt".into()]),
+                    ..Default::default()
+                },
+            }],
+        };
+
+        let tool_use = question_tool_use_for(tool_profiles::AgentSoftware::Codex, &event)
+            .expect("Codex scripts request_user_input");
+        assert_eq!(tool_use.tool_name, "request_user_input");
+
+        // The tool call maps through the same declared-tool path as any Codex
+        // tool call, keeping the genuine tool name + questions payload.
+        let profiles = tool_profiles::ToolProfiles::new();
+        let call = profiles
+            .map_tool_call_for_declared(
+                tool_profiles::AgentSoftware::Codex,
+                &tool_use.tool_name,
+                &tool_use.args,
+                tool_use.tool_call_id.as_deref(),
+                &tool_profiles::DeclaredTools::default(),
+            )
+            .expect("request_user_input maps as a Codex tool call");
+        assert_eq!(call.name, "request_user_input");
+
+        // The emitted arguments JSON carries the captured schema shape.
+        let args_json = serde_json::to_value(&call.args).expect("args to json");
+        let q0 = &args_json["questions"][0];
+        assert_eq!(q0["id"], "auth_method");
+        assert_eq!(q0["question"], "Which auth method?");
+        assert_eq!(q0["options"][0]["label"], "JWT (Recommended)");
+        assert_eq!(q0["options"][0]["description"], "Stateless");
+    }
+
+    /// An agent family with no genuine question tool (Copilot) is NOT scripted a
+    /// substitute — `question_tool_use_for` returns `None` (no substitution).
+    #[test]
+    fn question_tool_use_for_unsupported_agent_is_none() {
+        use ah_scenario_format::{AgentQuestionData, AnsweredBy, ExpectedAnswer, QuestionKind};
+        use ah_scenario_format::{QuestionOption, QuestionSpec};
+        let event = AgentQuestionData {
+            answered_by: AnsweredBy::default(),
+            timeout_ms: None,
+            questions: vec![QuestionSpec {
+                id: Some("q".into()),
+                prompt: "P?".into(),
+                header: None,
+                kind: QuestionKind::SingleChoice,
+                placeholder: None,
+                options: Some(vec![QuestionOption {
+                    id: Some("a".into()),
+                    label: "A".into(),
+                    description: None,
+                    preview: None,
+                    recommended: None,
+                }]),
+                expected_answer: ExpectedAnswer {
+                    option_ids: Some(vec!["a".into()]),
+                    ..Default::default()
+                },
+            }],
+        };
+        assert!(question_tool_use_for(tool_profiles::AgentSoftware::Copilot, &event).is_none());
     }
 }
