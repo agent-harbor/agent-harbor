@@ -706,6 +706,18 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. The remaining item-1 failures still need focused reruns before being closed: the other M3 hot-upgrade timeout entries, idle/enrollment/daemon readiness entries, and any ACP recorder failures that remain after the shared task-manager socket fix.
    - Remaining failures: expected unresolved drops from 99 to 94 before a fresh `just test-rust`; additional M3 timeout siblings may be fixed by the same root-cause change but are not counted until verified.
 
+1.49 completed - M3 hot-upgrade socket-cascade verification:
+   - Root cause: the remaining M3 failures were downstream of the same long `AH_SOCKET_DIR` / socket-bearing temp-root issue fixed in 1.48. Once the task-manager, REST executor, and M3 socket roots stayed within the Unix socket path budget, the remaining hot-upgrade handoff, rollback, compatibility, public activation, and SSE reconnect tests no longer reproduced their July 4 baseline timeouts.
+   - Closed: remaining M3 entries `ah-cli::daemon_hot_upgrade_m3::e2e_hot_upgrade_follower_socket_survives_daemon_handoff`, `e2e_hot_upgrade_multi_session_runner_survival`, `e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption`, `e2e_hot_upgrade_old_runner_compatibility_window`, `e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure`, `e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors`, and `e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption`.
+   - Changed files: `.ah/backlog.md` only in this verification pass.
+   - Regression coverage: the existing M3 end-to-end tests now verify daemon handoff, runner survival, rollback, compatibility-window, public activation rollback, and REST SSE ACP reconnect behavior under the documented long harness `AH_SOCKET_DIR`.
+   - Tests run:
+     - `just test-rust-package ah-cli e2e_hot_upgrade_follower_socket_survives_daemon_handoff` passed: 1 run, 1 passed, 2211 skipped.
+     - `just test-rust-package ah-cli -E '"test(/e2e_hot_upgrade_multi_session_runner_survival|e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption|e2e_hot_upgrade_old_runner_compatibility_window|e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure|e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors|e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption/)"'` passed: 6 run, 6 passed, 2206 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the M3 batch reported the auto-detected `single` profile green: 7 total, 7 passed, no failures.
+   - New issues uncovered: none. Item 1 now continues with non-M3 daemon/control-socket readiness entries and any ACP recorder failures that still reproduce after the socket-path fix.
+   - Remaining failures: expected unresolved drops from 94 to 87 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -716,7 +728,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 94 before a fresh full `just test-rust`; the remaining item-1 socket/daemon siblings are not counted as closed until focused reruns verify them.
+- Expected unresolved tests after completed passes: 87 before a fresh full `just test-rust`; the remaining item-1 socket/daemon siblings are not counted as closed until focused reruns verify them.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -739,8 +751,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 1. high - Remaining Unix socket path-budget and daemon/session startup cascade:
    - Closed in 1.48: explicit `task-manager-*.sock` `SUN_LEN` failures in `ah-core` and daemon RPC, M3 portable runner socket assertion, one representative M3 daemon PID-file timeout, and the VM recipe fake Nix daemon socket bind.
-   - Remaining evidence: unverified M3 hot-upgrade siblings, idle shutdown/enrollment control-socket readiness, daemon serve alias startup marker, daemon REST restart/listing failures, and some ACP/recorder readiness failures may still be downstream.
-   - Next pass: rerun the remaining M3 hot-upgrade filter or a daemon readiness singleton; if they pass, reduce this cluster, otherwise inspect the next explicit readiness error.
+   - Closed in 1.49: all remaining M3 hot-upgrade timeout siblings from the July 4 baseline.
+   - Remaining evidence: idle shutdown/enrollment control-socket readiness, daemon serve alias startup marker, daemon REST restart/listing failures, and some ACP/recorder readiness failures may still be downstream.
+   - Next pass: rerun a daemon readiness singleton; if it passes, reduce this cluster, otherwise inspect the next explicit readiness error.
 2. high - ACP/local-task recorder readiness cascade:
    - Evidence: multiple `acp-client-runs-scenario` local harness, matrix, session-writer, and event-capture tests fail with `Failed to forward prompt to launcher ... No recorder connection available`; REST harness tests time out after the server starts.
    - Next pass: after item 1, rerun a narrow local-task harness failure and determine whether recorder sockets/process startup still fail independently.
