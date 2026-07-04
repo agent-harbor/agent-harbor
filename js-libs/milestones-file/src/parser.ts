@@ -20,6 +20,7 @@ import { parse } from 'orga';
 import type {
   Deliverable,
   Milestone,
+  MilestoneComplexity,
   MilestoneStatus,
   MilestoneWikiEntry,
   SourceFileEntry,
@@ -327,6 +328,20 @@ function parseMilestoneHeading(headlineText: string): { id: string; name: string
 function asMilestoneStatus(status: string | undefined): MilestoneStatus {
   const leading = (status ?? 'planned').trim().split(/\s+/)[0] ?? 'planned';
   return leading as MilestoneStatus;
+}
+
+function asMilestoneComplexity(
+  complexity: string | undefined,
+): MilestoneComplexity | undefined {
+  const normalized = complexity?.trim().toLowerCase();
+  switch (normalized) {
+    case 'small':
+    case 'medium':
+    case 'large':
+      return normalized;
+    default:
+      return undefined;
+  }
 }
 
 function sectionRawContent(content: string, section: OrgaSection): string {
@@ -874,8 +889,9 @@ function parseMilestonesSection(section: OrgaSection): Milestone[] {
     if (props['depends_on']) {
       milestone.dependsOn = props['depends_on'];
     }
-    if (props['complexity']) {
-      milestone.complexity = props['complexity'];
+    const complexity = asMilestoneComplexity(props['complexity']);
+    if (complexity !== undefined) {
+      milestone.complexity = complexity;
     }
     milestones.push(milestone);
   }

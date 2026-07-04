@@ -81,6 +81,32 @@ const UNCHECKED_DELIVERABLE_FIXTURE: &str = r#"#+TITLE: Gate Test — Unchecked 
       status: passing
 "#;
 
+const LINT_FAIL_FIXTURE: &str = r#"#+TITLE: Gate Test — Structural Lint Failure
+
+* Document
+  :PROPERTIES:
+  :next_steps: close M1
+  :last_updated: 2026-07-03
+  :current_milestone: M1
+  :END:
+
+* Milestones
+
+** M1: Broken Structure
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] Work was attempted
+
+*** Verification
+    - test_name: test_broken
+      description: Should never reach close
+      status: passing
+"#;
+
 const FAILING_VERIFICATION_FIXTURE: &str = r#"#+TITLE: Gate Test — Failing Verification
 
 * Document
@@ -171,9 +197,9 @@ const ALL_GATES_PASS_FIXTURE: &str = r#"#+TITLE: Gate Test — All Gates Pass
 fn milestone_complete_gate_blocks_on_failures() {
     let tmp = tempfile::tempdir().unwrap();
 
-    // ---- Scenario A: unchecked deliverable ----
-    let file_a = tmp.path().join("unchecked.milestones.org");
-    std::fs::write(&file_a, UNCHECKED_DELIVERABLE_FIXTURE).unwrap();
+    // ---- Scenario A: structural lint failure ----
+    let file_a = tmp.path().join("lint_fail.milestones.org");
+    std::fs::write(&file_a, LINT_FAIL_FIXTURE).unwrap();
 
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", file_a.to_str().unwrap()])
@@ -188,6 +214,31 @@ fn milestone_complete_gate_blocks_on_failures() {
     assert_eq!(
         status_of(&file_a, "M1"),
         "planned",
+        "M1 status must remain unchanged when lint gate refuses"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("lint") || stderr.contains("structural"),
+        "error message should name the failing lint gate; got: {stderr}"
+    );
+
+    // ---- Scenario B: unchecked deliverable ----
+    let file_b = tmp.path().join("unchecked.milestones.org");
+    std::fs::write(&file_b, UNCHECKED_DELIVERABLE_FIXTURE).unwrap();
+
+    let out = Command::new(ah_bin())
+        .args(["milestone", "complete", "M1", file_b.to_str().unwrap()])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "gate must refuse M1 with unchecked deliverable; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        status_of(&file_b, "M1"),
+        "planned",
         "M1 status must remain unchanged when gate refuses"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -196,12 +247,12 @@ fn milestone_complete_gate_blocks_on_failures() {
         "error message should name the failing gate; got: {stderr}"
     );
 
-    // ---- Scenario B: failing/pending verification ----
-    let file_b = tmp.path().join("failing_verification.milestones.org");
-    std::fs::write(&file_b, FAILING_VERIFICATION_FIXTURE).unwrap();
+    // ---- Scenario C: failing/pending verification ----
+    let file_c = tmp.path().join("failing_verification.milestones.org");
+    std::fs::write(&file_c, FAILING_VERIFICATION_FIXTURE).unwrap();
 
     let out = Command::new(ah_bin())
-        .args(["milestone", "complete", "M1", file_b.to_str().unwrap()])
+        .args(["milestone", "complete", "M1", file_c.to_str().unwrap()])
         .current_dir(tmp.path())
         .output()
         .unwrap();
@@ -211,7 +262,7 @@ fn milestone_complete_gate_blocks_on_failures() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        status_of(&file_b, "M1"),
+        status_of(&file_c, "M1"),
         "planned",
         "M1 status must remain unchanged when verification gate refuses"
     );
@@ -221,12 +272,12 @@ fn milestone_complete_gate_blocks_on_failures() {
         "error message should name the failing gate; got: {stderr}"
     );
 
-    // ---- Scenario C: all gates pass — flip status to completed ----
-    let file_c = tmp.path().join("all_pass.milestones.org");
-    std::fs::write(&file_c, ALL_GATES_PASS_FIXTURE).unwrap();
+    // ---- Scenario D: all gates pass — flip status to completed ----
+    let file_d = tmp.path().join("all_pass.milestones.org");
+    std::fs::write(&file_d, ALL_GATES_PASS_FIXTURE).unwrap();
 
     let out = Command::new(ah_bin())
-        .args(["milestone", "complete", "M1", file_c.to_str().unwrap()])
+        .args(["milestone", "complete", "M1", file_d.to_str().unwrap()])
         .current_dir(tmp.path())
         .output()
         .unwrap();
@@ -236,13 +287,13 @@ fn milestone_complete_gate_blocks_on_failures() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        status_of(&file_c, "M1"),
+        status_of(&file_d, "M1"),
         "completed",
         "M1 status must be flipped to completed on success"
     );
     // M2 must be untouched.
     assert_eq!(
-        status_of(&file_c, "M2"),
+        status_of(&file_d, "M2"),
         "planned",
         "M2 must not be affected by closing M1"
     );
@@ -272,6 +323,32 @@ const WIKI_DETAIL: &str = r#"#+TITLE: M1: Wiki Ready
     - test_name: test_wiki_feature
       description: Feature works end to end
       status: passing
+"#;
+
+const WIKI_STUB_ROOT: &str = r#"#+TITLE: Wiki Stub Root Test
+
+* Document
+  :PROPERTIES:
+  :next_steps: close M1
+  :last_updated: 2026-07-03
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: wiki stub writeback test
+  :related_specs:
+  :END:
+
+  Wiki stub writeback fixture.
+
+* Milestones
+
+** M1: Wiki Ready
+   :PROPERTIES:
+   :status: planned
+   :milestone_file: milestones/M001-wiki-ready.milestones.org
+   :END:
 "#;
 
 fn write_wiki_fixture(tmp: &std::path::Path) -> (PathBuf, PathBuf) {
@@ -314,6 +391,19 @@ fn write_wiki_fixture(tmp: &std::path::Path) -> (PathBuf, PathBuf) {
     (root_file, detail_page)
 }
 
+fn write_wiki_stub_fixture(tmp: &std::path::Path) -> (PathBuf, PathBuf) {
+    let milestones_dir = tmp.join("milestones");
+    std::fs::create_dir_all(&milestones_dir).unwrap();
+
+    let detail_page = milestones_dir.join("M001-wiki-ready.milestones.org");
+    std::fs::write(&detail_page, WIKI_DETAIL).unwrap();
+
+    let root_file = tmp.join("wiki-stub-root.milestones.org");
+    std::fs::write(&root_file, WIKI_STUB_ROOT).unwrap();
+
+    (root_file, detail_page)
+}
+
 /// Wiki writeback: `ah milestone complete` with a wiki root index writes
 /// the updated `:status:` to the detail page, not the root index.
 #[test]
@@ -344,5 +434,34 @@ fn wiki_writeback_targets_detail_page() {
     assert!(
         !root_content.contains(":status: completed"),
         "root index must not be mutated — writeback belongs to the detail page"
+    );
+}
+
+#[test]
+fn wiki_stub_writeback_targets_detail_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root_file, detail_page) = write_wiki_stub_fixture(tmp.path());
+
+    let out = Command::new(ah_bin())
+        .args(["milestone", "complete", "M1", root_file.to_str().unwrap()])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "wiki-stub complete must close M1 when all gates pass; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(
+        status_of(&detail_page, "M1"),
+        "completed",
+        "detail page status must be flipped to completed"
+    );
+
+    assert_eq!(
+        status_of(&root_file, "M1"),
+        "planned",
+        "wiki root stub must keep its own status unchanged"
     );
 }

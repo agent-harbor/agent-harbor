@@ -283,17 +283,6 @@ pub async fn complete_milestone(
     let path = resolve_milestone_file(file, repo_root)?;
     println!("Completing milestone {id} in: {}\n", path.display());
 
-    let milestones = parse_milestones_from_file(&path)?;
-    let target = milestones
-        .iter()
-        .find(|m| m.id == id)
-        .ok_or_else(|| anyhow::anyhow!("Milestone {id} not found in {}", path.display()))?;
-
-    if target.status == "completed" || target.status == "done" {
-        println!("Milestone {id} is already completed; nothing to do.");
-        return Ok(());
-    }
-
     // Gate 1: structural lint of the whole file.
     print!("  [1/3] Structural lint... ");
     let lint_args = crate::lint::LintArgs {
@@ -307,10 +296,19 @@ pub async fn complete_milestone(
         Ok(()) => println!("PASS"),
         Err(e) => {
             println!("FAIL");
-            return Err(e.context(format!(
-                "milestone {id} not closed: structural lint failed"
-            )));
+            return Err(e.context(format!("milestone {id} not closed: structural lint failed")));
         }
+    }
+
+    let milestones = parse_milestones_from_file(&path)?;
+    let target = milestones
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| anyhow::anyhow!("Milestone {id} not found in {}", path.display()))?;
+
+    if target.status == "completed" || target.status == "done" {
+        println!("Milestone {id} is already completed; nothing to do.");
+        return Ok(());
     }
 
     // Gate 2: the target milestone's deliverables are all checked.
@@ -371,36 +369,108 @@ pub fn set_milestone_status_on_disk(
     milestone_id: &str,
     new_status: &str,
 ) -> anyhow::Result<()> {
-    // Single inline file: rewrite in place if the heading is present.
-    if path.is_file() {
-        let content = std::fs::read_to_string(path)?;
-        if content
-            .lines()
-            .any(|l| heading_matches_milestone(l, milestone_id))
-        {
-            let updated = set_status_in_content(&content, milestone_id, new_status);
-            std::fs::write(path, updated)?;
-            return Ok(());
+    // Resolve the authoritative detail page (or inline file) and rewrite the
+    // milestone heading there rather than scanning arbitrary files.
+    let detail_page = resolve_milestone_detail_page(path, milestone_id)?;
+    let content = std::fs::read_to_string(&detail_page)?;
+    if !content.lines().any(|line| heading_matches_milestone(line, milestone_id)) {
+        anyhow::bail!(
+            "resolved detail page {} does not contain milestone {}",
+            detail_page.display(),
+            milestone_id
+        );
+    }
+    let updated = set_status_in_content(&content, milestone_id, new_status);
+    std::fs::write(&detail_page, updated)?;
+    Ok(())
+}
+
+fn resolve_milestone_detail_page(path: &Path, milestone_id: &str) -> anyhow::Result<PathBuf> {
+    if path.is_dir() {
+        return resolve_split_directory_detail_page(path, milestone_id);
+    }
+
+    let content = std::fs::read_to_string(path)?;
+    let org = Org::parse(&content);
+
+    if let Some(section) = top_level_headline(&org, "Milestones") {
+        let refs: Vec<_> = section
+            .headlines()
+            .filter_map(|headline| {
+                let (id, title) = split_milestone_heading(&headline_title(&headline))?;
+                let page = headline_property(&headline, "milestone_file")?;
+                Some(WikiMilestoneRef {
+                    id,
+                    title: Some(title),
+                    status: headline_property(&headline, "status"),
+                    depends_on: headline_property(&headline, "depends_on"),
+                    page,
+                })
+            })
+            .collect();
+        if !refs.is_empty() {
+            return resolve_detail_page_from_refs(path, refs, milestone_id);
         }
     }
 
-    // Wiki / split layout: find the detail page carrying the milestone heading.
-    let root_dir: PathBuf = if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
-    };
+    if let Some(index) = top_level_headline(&org, "Milestone Index") {
+        if let Some(table) = headline_tables(&index).into_iter().next() {
+            let refs = parse_milestone_table_refs(&table, true)?;
+            if !refs.is_empty() {
+                return resolve_detail_page_from_refs(path, refs, milestone_id);
+            }
+        }
+    }
+
+    if let Some(groups) = top_level_headline(&org, "Milestone Groups") {
+        let mut refs = Vec::new();
+        for table in milestone_group_tables(&groups) {
+            refs.extend(parse_milestone_table_refs(&table, false)?);
+        }
+        if !refs.is_empty() {
+            return resolve_detail_page_from_refs(path, refs, milestone_id);
+        }
+    }
+
+    if content.lines().any(|line| heading_matches_milestone(line, milestone_id)) {
+        return Ok(path.to_path_buf());
+    }
+
+    anyhow::bail!(
+        "could not locate milestone {milestone_id} heading to update status under {}",
+        path.display()
+    )
+}
+
+fn resolve_detail_page_from_refs(
+    root_path: &Path,
+    refs: Vec<WikiMilestoneRef>,
+    milestone_id: &str,
+) -> anyhow::Result<PathBuf> {
+    let root_dir = root_path.parent().unwrap_or_else(|| Path::new("."));
+    let root_dir = root_dir.canonicalize().unwrap_or_else(|_| root_dir.to_path_buf());
+    let reference =
+        refs.into_iter().find(|reference| reference.id == milestone_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Milestone {milestone_id} not found in {}",
+                root_path.display()
+            )
+        })?;
+    resolve_wiki_page(&root_dir, &reference.page)
+}
+
+fn resolve_split_directory_detail_page(path: &Path, milestone_id: &str) -> anyhow::Result<PathBuf> {
+    let root = path.canonicalize()?;
     let mut pages = Vec::new();
-    discover_split_milestone_pages(&root_dir, &mut pages)?;
+    discover_split_milestone_pages(&root, &mut pages)?;
     for page in pages {
         let content = std::fs::read_to_string(&page)?;
-        if content
-            .lines()
-            .any(|l| heading_matches_milestone(l, milestone_id))
-        {
-            let updated = set_status_in_content(&content, milestone_id, new_status);
-            std::fs::write(&page, updated)?;
-            return Ok(());
+        let org = Org::parse(&content);
+        let Some(metadata) = split_milestone_page_metadata(&page, &org)? else {
+            continue;
+        };
+        if metadata.id == milestone_id {
+            return Ok(metadata.path);
         }
     }
 
@@ -446,8 +516,7 @@ fn set_status_in_content(content: &str, milestone_id: &str, new_status: &str) ->
                 break; // next heading — stop
             }
             if !replaced && trimmed.starts_with(":status:") {
-                let leading: String =
-                    peek.chars().take_while(|c| c.is_whitespace()).collect();
+                let leading: String = peek.chars().take_while(|c| c.is_whitespace()).collect();
                 out.push_str(&format!("{leading}:status: {new_status}\n"));
                 replaced = true;
             } else {
@@ -1463,8 +1532,14 @@ mod tests {
         std::fs::write(&path, GATE_ORG).unwrap();
         set_milestone_status_on_disk(&path, "M1", "completed").unwrap();
         let milestones = parse_milestones_from_file(&path).unwrap();
-        assert_eq!(milestones.iter().find(|m| m.id == "M1").unwrap().status, "completed");
-        assert_eq!(milestones.iter().find(|m| m.id == "M2").unwrap().status, "planned");
+        assert_eq!(
+            milestones.iter().find(|m| m.id == "M1").unwrap().status,
+            "completed"
+        );
+        assert_eq!(
+            milestones.iter().find(|m| m.id == "M2").unwrap().status,
+            "planned"
+        );
     }
 
     #[test]

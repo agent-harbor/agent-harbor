@@ -66,26 +66,26 @@
 
 ** M2: `ah milestone complete` integrity gate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Implement =ah milestone complete <id>= as check-then-close: run =ah lint= + the =ah milestone check= gates (structural integrity, all deliverables =[x]=, verification criteria satisfied) and only on success flip that milestone's =:status:= to =completed= via the surgical writer
-    - [ ] Fail loudly with a non-zero exit and an actionable report when any gate fails; make NO status change in that case
-    - [ ] Support both single-file and milestone-wiki layouts (write status back to the correct detail page for wiki plans)
-    - [ ] Parse and expose the optional =:complexity: small|medium|large= milestone property in the milestones-file library
+    - [x] Implement =ah milestone complete <id>= as check-then-close: run =ah lint= + the =ah milestone check= gates (structural integrity, all deliverables =[x]=, verification criteria satisfied) and only on success flip that milestone's =:status:= to =completed= via the surgical writer
+    - [x] Fail loudly with a non-zero exit and an actionable report when any gate fails; make NO status change in that case
+    - [x] Support both single-file and milestone-wiki layouts (write status back to the correct detail page for wiki plans)
+    - [x] Parse and expose the optional =:complexity: small|medium|large= milestone property in the milestones-file library
 
 *** Verification
     - test_name: milestone_complete_gate_blocks_on_failures
       description: complete refuses (non-zero, no status change) when lint errors, unchecked deliverables, or failing verification are present; succeeds and flips :status: to completed when all gates pass; wiki writeback targets the right detail page
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/milestone_complete.rs
     - test_name: complexity_property_parsed
       description: :complexity: small|medium|large round-trips through the milestones-file parser/writer and is absent-tolerant
-      status: pending
-      file: js-libs/milestones-file/src/parser.test.ts
+      status: passing
+      file: js-libs/milestones-file/tests/writer.test.ts
 
 ** M3: `backlog`/`auto` inner strategy — milestone-file-as-backlog
    :PROPERTIES:

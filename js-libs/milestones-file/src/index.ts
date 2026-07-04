@@ -40,6 +40,7 @@ export type {
   StatusFile,
   Milestone,
   MilestoneStatus,
+  MilestoneComplexity,
   Deliverable,
   VerificationEntry,
   VerificationStatus,

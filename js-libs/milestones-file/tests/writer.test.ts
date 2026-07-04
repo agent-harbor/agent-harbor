@@ -46,6 +46,7 @@ describe('writeStatusFile', () => {
         id: 'M0',
         name: 'Initial Setup',
         status: 'in_progress',
+        complexity: 'medium',
         deliverables: [
           { description: 'Create project structure', completed: true },
           { description: 'Add configuration', completed: false },
@@ -82,6 +83,7 @@ describe('writeStatusFile', () => {
     expect(parsed.milestones[0]?.id).toBe('M0');
     expect(parsed.milestones[0]?.name).toBe('Initial Setup');
     expect(parsed.milestones[0]?.status).toBe('in_progress');
+    expect(parsed.milestones[0]?.complexity).toBe('medium');
 
     expect(parsed.milestones[0]?.deliverables).toHaveLength(2);
     expect(parsed.milestones[0]?.verification).toHaveLength(1);
@@ -109,6 +111,28 @@ describe('writeStatusFile', () => {
 
     expect(content).toContain('*** Outstanding Tasks');
     expect(content).toContain('- [ ] Add error handling');
+  });
+
+  it('complexity_property_parsed: round-trips milestone complexity and keeps absence tolerant', () => {
+    const withComplexity = createTestStatusFile();
+    const withComplexityContent = writeStatusFile(withComplexity);
+    const withComplexityParsed = parseStatusFile(withComplexityContent);
+
+    expect(withComplexityContent).toContain(':complexity: medium');
+    expect(withComplexityParsed.milestones[0]?.complexity).toBe('medium');
+
+    const withoutComplexity: StatusFile = {
+      ...withComplexity,
+      milestones: withComplexity.milestones.map(milestone => {
+        const { complexity: _complexity, ...rest } = milestone;
+        return rest;
+      }),
+    };
+    const withoutComplexityContent = writeStatusFile(withoutComplexity);
+    const withoutComplexityParsed = parseStatusFile(withoutComplexityContent);
+
+    expect(withoutComplexityContent).not.toContain(':complexity:');
+    expect(withoutComplexityParsed.milestones[0]?.complexity).toBeUndefined();
   });
 });
 
