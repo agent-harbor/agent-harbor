@@ -127,7 +127,7 @@
 
 ** M5: `program` outer loop — the Manager writes the loop
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M4
    :complexity: large
    :END:
