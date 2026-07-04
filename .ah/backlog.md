@@ -902,6 +902,22 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 21 to 20 before a fresh `just test-rust`.
 
+1.64 completed - Remote matrix harness isolation:
+   - Root cause: the remote matrix local oracle inherited the `run-test-suite` daemon/socket environment (`AH_HOME`, `AH_DAEMON_*`, `AH_SOCKET_DIR`) into its standalone `ah agent record -> ah tui acp-client` subprocess. Under that inherited harness environment the mock-agent emitted the `runCmd` tool call, but the ACP client never started the terminal command, so no local marker was written. Focused reproduction also exposed two harness issues before the live assertion: relative `CARGO_TARGET_DIR=target/...` was resolved from nextest's package working directory instead of the workspace root, so `agentfs-e2e-test-helper` was missed; and the local oracle did not set a short `TMPDIR` before creating its temp workspace and command-trace sockets.
+   - Closed: `ah-cli::remote_agent_matrix::remote_agent_matrix_all_agents_ssh_localhost`, `remote_agent_matrix_command_io_is_remote_local`, and `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs`.
+   - Changed files: `crates/ah-cli/tests/remote_agent_matrix.rs`, `crates/ah-domain-types/src/task.rs`, `.ah/backlog.md`.
+   - Regression coverage: the existing remote matrix tests now cover the local oracle and remote command-routing paths under the long campaign harness environment. A new pure path-normalization test verifies relative `CARGO_TARGET_DIR` values resolve from the workspace root. A new `LogLevel` unit test verifies log levels can key deduplicated log rows; this unblocked a live dirty REST log-merge compile path without staging the unrelated REST server file.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ah-domain-types log_level_can_key_deduplicated_log_rows` passed: 1 run, 1 passed, 153 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ah-cli relative_cargo_target_dir_is_resolved_from_workspace_root` passed: 1 run, 1 passed, 2212 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ah-cli remote_agent_matrix_all_agents_ssh_localhost` reproduced the original local marker failure after the helper lookup was fixed, then passed after short `TMPDIR` plus harness env cleanup: 1 run, 1 passed, 2212 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ah-cli remote_agent_matrix_command_io_is_remote_local` passed: 1 run, 1 passed, 2212 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ah-cli remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs` passed: 1 run, 1 passed, 2212 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: the pre-existing dirty `crates/ah-rest-server/src/handlers/sessions.rs` log-merge work compiled only after `LogLevel` became `Hash`; the REST file remains unstaged and outside this pass.
+   - Remaining failures: expected unresolved drops from 20 to 17 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -912,7 +928,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 20 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 17 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -934,8 +950,8 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - Deterministic test/harness singleton failures:
-   - Evidence: `remote_agent_matrix_*` misses marker writes / remote-local routing.
-   - Next pass: rerun exact remote matrix filters to distinguish stale artifacts from live remote-local routing regressions.
+   - Evidence: remaining non-IDE singleton failures include ACP activation/session consistency, tray feed launch visibility, and TUI snapshot indicator regressions.
+   - Next pass: rerun exact filters for `deployed_version_real_adapter_activation`, `session_state_consistency`, `launch_via_session_launcher_surfaces_in_tray_feed`, and the `snapshot_indicator_*` group to split stale artifacts from live regressions.
 2. medium - IDE/unified/browser assertion failures:
    - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
    - Next pass: defer until daemon/session availability is stable, then rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.

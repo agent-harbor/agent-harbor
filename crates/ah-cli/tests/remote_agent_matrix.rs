@@ -416,13 +416,52 @@ impl AgentType {
     }
 }
 
-/// Point AF_UNIX socket paths at a short base so they stay under the ~104-byte
-/// `sun_path` cap. Mirrors the M1/M4 loopback suites.
+/// Point AF_UNIX socket paths at a short base so terminal and command-trace
+/// sockets stay under the ~104-byte `sun_path` cap. Mirrors the M1/M4 loopback
+/// suites.
 fn use_short_socket_tmpdir() {
     // SAFETY: each test binary runs as its own process under nextest.
     unsafe {
         std::env::set_var("TMPDIR", "/tmp");
     }
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn normalize_target_dir(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        workspace_root().join(path)
+    }
+}
+
+fn current_exe_target_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for dir in exe.ancestors() {
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        match name {
+            "deps" => {
+                let profile_dir = dir.parent()?;
+                return profile_dir.parent().map(Path::to_path_buf);
+            }
+            "debug" | "release" => return dir.parent().map(Path::to_path_buf),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn cargo_target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(normalize_target_dir)
+        .or_else(current_exe_target_dir)
+        .unwrap_or_else(|| workspace_root().join("target"))
 }
 
 fn require_daemon() -> PathBuf {
@@ -447,14 +486,7 @@ fn require_shim() -> PathBuf {
             return p;
         }
     }
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf()))
-        })
-        .expect("resolve target dir");
+    let target_dir = cargo_target_dir();
     for profile in ["debug", "release"] {
         let dir = target_dir.join(profile);
         let direct = dir.join(format!("libagentfs_interpose_shim.{EXT}"));
@@ -487,14 +519,7 @@ fn require_agentfs_helper() -> PathBuf {
     #[cfg(not(windows))]
     const BIN: &str = "agentfs-e2e-test-helper";
 
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf()))
-        })
-        .expect("resolve target dir");
+    let target_dir = cargo_target_dir();
     for profile in ["debug", "release"] {
         let direct = target_dir.join(profile).join(BIN);
         if direct.exists() {
@@ -506,6 +531,13 @@ fn require_agentfs_helper() -> PathBuf {
         }
     }
     panic!("agentfs-e2e-test-helper not found; build it with `just build-rust-test-binaries`");
+}
+
+#[test]
+fn relative_cargo_target_dir_is_resolved_from_workspace_root() {
+    let resolved = normalize_target_dir(PathBuf::from("target/remote-matrix"));
+
+    assert_eq!(resolved, workspace_root().join("target/remote-matrix"));
 }
 
 /// Resolve the `ah` and `mock-agent` binaries built into the cargo target dir.
@@ -657,6 +689,17 @@ fn run_mock_agent_recorded(
         .arg("--prompt")
         .arg("Edit a file and run a command")
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "30000");
+    // The run-test-suite harness exports daemon/socket paths for its own
+    // supervisor. This matrix drives a standalone recorder/acp-client process,
+    // so inheriting those paths prevents local terminal commands from starting.
+    for key in [
+        "AH_HOME",
+        "AH_DAEMON_PID_FILE",
+        "AH_DAEMON_CONTROL_SOCK",
+        "AH_SOCKET_DIR",
+    ] {
+        cmd.env_remove(key);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -813,6 +856,7 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
         "run_cell invoked for a non-runnable agent ({agent:?}); these cells are #[ignore]'d"
     );
 
+    use_short_socket_tmpdir();
     let tmp = tempfile::tempdir().expect("tempdir");
     let ahr = tmp.path().join("cell.ahr");
     let scen_dir = tmp.path().join("scenario");
@@ -842,7 +886,6 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             }
         }
         RemoteMode::SshLocalhost => {
-            use_short_socket_tmpdir();
             let sshd = LocalSshd::start().expect("local sshd fixture");
             let shim = require_shim();
 
