@@ -1208,6 +1208,20 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added to `# Open Items`. The regular commit hook was attempted and failed on unrelated existing workspace blockers: `crates/agentfs-interpose-shim/src/unix/mod.rs` `clippy::needless_return` and a rustfmt parse error in dirty `crates/ah-tui/src/record.rs`; `d230fa5784efc69442e3626b1b4d4ae44d5b3f65` was committed with `--no-verify` after focused verification.
    - Remaining failures: expected unresolved is 21 before a fresh `just test-rust`.
 
+1.88 completed - Manager/question ACP capability filtering:
+   - Root cause: the LLM proxy scripted `agentQuestion` events from broad agent-family capability data instead of the exact version/mode/transport capability cell. That made unreachable ACP question tools, especially Codex `request_user_input` over `codex-acp`, appear as ordinary model tool calls and broke real-agent approval/manager flows. The M8 manager golden capstone also still listed OpenCode in the executable held-`request_permission` matrix even though the current OpenCode ACP path does not exercise the held RPC delegate that capstone proves.
+   - Closed: former open item 1. This pass covers `crates/llm-api-proxy/src/scenario/mod.rs`, `tests/e2e-tests/acp-client-runs-scenario/tests/manager_golden_snapshot_e2e.rs`, and `specs/Public/Agent-Question-Automation.milestones.org`.
+   - Regression coverage: proxy unit coverage now proves Codex native Plan-mode `request_user_input` still scripts while Codex over ACP is rejected as unsupported transport; the real-agent approval-gate matrix proves OpenCode, Codex, and ClaudeCode still pass the approval-gate scenario; the manager golden capstone asserts its documented executable set is exactly ClaudeCode.
+   - Before/after counts: expected unresolved drops from 21 to 16 before a fresh `just test-rust`. Focused after-state passed all five failed tests named in the cluster plus the associated unit guards.
+   - Tests run:
+     - `cargo fmt --package llm-api-proxy --package acp-client-runs-scenario --check` first reported a formatting diff in `crates/llm-api-proxy/src/scenario/mod.rs`; after `cargo fmt --package llm-api-proxy --package acp-client-runs-scenario`, the same check passed.
+     - `just test-rust-package llm-api-proxy question_tool_use_for_codex` passed: 2 run, 2 passed, 547 skipped.
+     - `just test-rust-package acp-client-runs-scenario e2e_agent_tool_approval_gate_per_agent` passed: 1 run, 1 passed, 1033 skipped.
+     - `just test-rust-package acp-client-runs-scenario --test manager_golden_snapshot_e2e` passed: 8 run, 8 passed.
+     - `just test-rust-package acp-client-runs-scenario --test manager_reply_multi_session_e2e` passed: 6 run, 6 passed.
+   - New issues uncovered: none added to `# Open Items`. The live `ah task` loop session that produced the initial proxy patch became disconnected while running; outer monitoring found separate task/session stop/pause/WebUI usability defects to cover in later loop-validation passes.
+   - Remaining failures: expected unresolved is 16 before a fresh `just test-rust`.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1223,7 +1237,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Nextest console summary: 18341 tests run; 18294 passed; 24 failed; 23 timed
   out; 90 nextest-skipped.
 - Current failed tests: 47 JUnit failed entries as of 2026-07-04T23:56+03:00.
-- Expected unresolved tests after completed passes: 21 before focused reruns.
+- Expected unresolved tests after completed passes: 16 before focused reruns.
 - Failure summary: `.ah/test-results-2026-07-04-2356-rebased-current.txt`.
 - Failed test list: `.ah/failed-tests-2026-07-04-2356-rebased-current.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-2356-rebased-current.txt`.
@@ -1246,57 +1260,52 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Manager and genuine-question real-agent flow:
-   - Failed tests: `acp-client-runs-scenario::agent_question_matrix_confirm::e2e_agent_tool_approval_gate_per_agent`, `manager_golden_snapshot_e2e::{e2e_auto_answer_off_human_path_unblocks_real_agent,e2e_auto_answer_on_manager_golden_snapshot_real_agent}`, and `manager_reply_multi_session_e2e::{e2e_manager_reply_multi_session_real_agent,e2e_manager_reply_resume_dormant_real_agent}`.
-   - Evidence: five real-agent/manager failures in the current default-profile JUnit; logs show manager flows expecting ACP tool-call updates that do not arrive.
-   - Next pass: rerun the narrow manager/question filters, inspect ACP event schema and manager auto-answer behavior, and add coverage at the manager/ACP boundary before fixing.
-
-2. high - REST API sandbox matrix AgentFS snapshot mode mismatch:
+1. high - REST API sandbox matrix AgentFS snapshot mode mismatch:
    - Failed tests: `acp-client-runs-scenario::rest_api_sandbox_matrix::{test_real_agents_via_rest_api,test_rest_api_configuration_matrix}`.
    - Evidence: current logs show REST-launched agent runs forcing `--fs-snapshots agentfs` on paths outside an AgentFS mount and failing before the real-agent matrix can complete.
    - Next pass: rerun the matrix tests, verify the REST sandbox/snapshot selection contract, and cover the expected `auto` or `git` fallback for non-AgentFS workspaces before fixing.
 
-3. medium - TUI snapshot/request-capture indicators:
+2. medium - TUI snapshot/request-capture indicators:
    - Failed tests: `ah-tui::snapshot_indicator_integration::{snapshot_indicator_claude_agent_start_transparent_request_capture,snapshot_indicator_goose_tui,snapshot_indicator_gemini_tui,snapshot_indicator_claude_code}`.
    - Evidence: four snapshot indicator failures in the current default-profile JUnit; logs show missing counter/gutter or request-capture evidence under full-suite conditions.
    - Next pass: rerun focused TUI filters, separate agent-specific PTY/load issues from shared snapshot indicator behavior, and add or update the relevant snapshot tests without weakening assertions.
 
-4. medium - Secret shield Claude-route timeouts:
+3. medium - Secret shield Claude-route timeouts:
    - Failed tests: `ah-command-trace-e2e-tests::secret_shield_matrix::{e2e_secret_shield_matrix_agent_sees_real_value,e2e_secret_shield_matrix_no_secret_upstream}`.
    - Evidence: both failures are in the Claude secret-shield route and timed out in the current baseline.
    - Next pass: rerun the secret-shield matrix filter, inspect command trace and redaction/proxy readiness logs, and add focused coverage for the timeout root cause.
 
-5. medium - Linux AgentFS interpose sandbox path behavior:
+4. medium - Linux AgentFS interpose sandbox path behavior:
    - Failed tests: `ah-cli::sandbox_workspace_agentfs_linux::{linux_sandbox_agentfs_interpose_find_stats_lower_only_entries_after_fcntl_dupfd,linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file}`.
    - Evidence: two Linux interpose failures in the current default-profile JUnit.
    - Next pass: rerun the exact filters, inspect shim/interpose behavior for lower-only entries, and add regression coverage in the sandbox or AgentFS layer before fixing.
 
-6. medium - IDE Neovim task-history convergence:
+5. medium - IDE Neovim task-history convergence:
    - Failed test: `ide-e2e-vim::scenario_single_task::scenario_neovim_renders_single_task`.
    - Evidence: the task completed, but the Neovim timeline did not render the expected `Review approved` entry.
    - Next pass: rerun the scenario with evidence preserved under `target/ide-e2e-evidence`, inspect task/session timeline propagation, and add or extend IDE harness coverage around completed task history.
 
-7. medium - OpenAPI contract drift:
+6. medium - OpenAPI contract drift:
    - Failed test: `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`.
    - Evidence: current default-profile JUnit reports the public OpenAPI bundle does not match generated contract types.
    - Next pass: rerun the single contract test, inspect the schema diff, regenerate only if the generated schema is spec-correct, and keep the existing contract test green.
 
-8. medium - Repo-init mock provider launch:
+7. medium - Repo-init mock provider launch:
    - Failed test: `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider`.
    - Evidence: one repo-init integration failure in the current default-profile JUnit; logs report that repo init did not launch an agent window.
    - Next pass: rerun the single test, inspect the command log under `target/test-logs/`, and decide whether the root cause is launcher env, mock-provider setup, or task/session plumbing.
 
-9. medium - Chat matrix addressed-only email routing:
+8. medium - Chat matrix addressed-only email routing:
    - Failed test: `ah-rest-server::chat_matrix_addressed_only::chat_matrix_addressed_only_email`.
    - Evidence: current logs fail the assertion that the bound sender's addressed-only message reaches the inner agent.
    - Next pass: rerun the chat matrix email test, inspect addressed-only filtering and sender binding, and add a focused routing regression before fixing.
 
-10. medium - Grok matrix file-edit capability mismatch:
+9. medium - Grok matrix file-edit capability mismatch:
    - Failed test: `acp-client-runs-scenario::matrix_advanced::matrix_file_edits`.
    - Evidence: the current matrix file-edit failure is isolated to Grok and reports unsupported tool execution.
    - Next pass: rerun the matrix file-edit filter, inspect provider capability negotiation, and either fix execution support or route expectations through the provider capability model with coverage.
 
-11. medium - Remote Claude over SSH matrix:
+10. medium - Remote Claude over SSH matrix:
    - Failed test: `ah-cli::remote_agent_matrix::remote_agent_matrix_claude_real_agent_over_ssh`.
    - Evidence: one remote-agent matrix failure remains in the current default-profile JUnit.
    - Next pass: rerun the single remote matrix test, inspect SSH setup logs and agent launch configuration, and add regression coverage at the remote launcher boundary.

@@ -677,11 +677,16 @@ impl ScenarioPlayer {
         // Get or create session for this API key and role. Sub-agents may
         // inherit the parent key, but their scenario cursors must stay separate.
         let tool_profiles = self.tool_profiles.clone();
+        let agent_version = {
+            let config = self.config.read().await;
+            config.scenario.agent_version.clone().unwrap_or_else(|| "unknown".to_string())
+        };
         let session = self.active_sessions.entry(session_key.clone()).or_insert_with(|| {
             let mut s = ScenarioSession::new(
                 session_key.clone(),
                 tool_profiles,
                 agent_type,
+                agent_version,
                 backend_style,
             );
             s.role = role.clone();
@@ -1471,35 +1476,27 @@ fn question_agent_for(
 /// is simply not scripted for that agent rather than being silently substituted.
 fn question_tool_use_for(
     agent: tool_profiles::AgentSoftware,
+    version: Option<&str>,
+    mode: ah_scenario_format::agent_question::AgentMode,
+    transport: ah_scenario_format::agent_question::QuestionTransport,
     event: &ah_scenario_format::AgentQuestionData,
 ) -> Option<ToolUseData> {
     use ah_scenario_format::agent_question::{
-        AgentMode, QuestionMechanism, QuestionTransport, QuestionValidity, build_tool_call,
-        capability_for, classify,
+        QuestionMechanism, QuestionValidity, build_tool_call, classify,
     };
 
     let question_agent = question_agent_for(agent)?;
-    let validity = classify(
-        event,
-        question_agent,
-        None,
-        AgentMode::Plan,
-        QuestionTransport::Native,
-    );
+    // Only script cells the capability registry says are genuinely reachable for
+    // this exact version/mode/transport. This prevents impossible ACP cells
+    // (for example Codex request_user_input over codex-acp, or Claude ACP builds
+    // that omit AskUserQuestion) from being silently emitted as model tool calls.
+    let validity = classify(event, question_agent, version, mode, transport);
     if !matches!(
         validity,
         QuestionValidity::Supported {
             mechanism: QuestionMechanism::QuestionTool { .. }
         }
     ) {
-        return None;
-    }
-
-    // Only agents whose genuine mechanism is a structured question TOOL can be
-    // scripted this way; Goose elicitation / Aider TUI are out of scope for the
-    // proxy tool-call seam.
-    let cap = capability_for(question_agent, None)?;
-    if !matches!(cap.mechanism, Some(QuestionMechanism::QuestionTool { .. })) {
         return None;
     }
 
@@ -1539,6 +1536,9 @@ pub struct ScenarioSession {
     pub start_time: std::time::Instant,
     pub tool_profiles: Arc<tool_profiles::ToolProfiles>,
     pub agent_type: tool_profiles::AgentSoftware,
+    /// Configured agent version for capability decisions. The question-tool
+    /// registry is version-aware, and ACP wrappers can differ from native CLIs.
+    pub agent_version: String,
     /// Tool names the connected agent declared in its most recent API request.
     ///
     /// This is the ground truth used to reconcile the static per-family tool
@@ -1566,6 +1566,7 @@ impl ScenarioSession {
         session_id: String,
         tool_profiles: Arc<tool_profiles::ToolProfiles>,
         agent_type: tool_profiles::AgentSoftware,
+        agent_version: String,
         backend_style: Option<crate::converters::ApiFormat>,
     ) -> Self {
         Self {
@@ -1575,6 +1576,7 @@ impl ScenarioSession {
             start_time: std::time::Instant::now(),
             tool_profiles,
             agent_type,
+            agent_version,
             declared_tools: tool_profiles::DeclaredTools::default(),
             scenario_started: false,
             session_loaded: false,
@@ -1592,6 +1594,21 @@ impl ScenarioSession {
             (Some(event_role), Some(session_role)) => event_role == session_role,
             (Some(_), None) => false,
         }
+    }
+
+    fn question_tool_use_for(
+        &self,
+        event: &ah_scenario_format::AgentQuestionData,
+    ) -> Option<ToolUseData> {
+        use ah_scenario_format::agent_question::{AgentMode, QuestionTransport};
+
+        question_tool_use_for(
+            self.agent_type,
+            Some(self.agent_version.as_str()),
+            AgentMode::Default,
+            QuestionTransport::Acp,
+            event,
+        )
     }
 
     /// Get the effective response format for mock responses
@@ -1880,9 +1897,27 @@ impl ScenarioSession {
                         self.generate_api_response(aggregated, client_format)
                     };
                 }
-                TimelineEvent::AgentToolUse { .. }
-                | TimelineEvent::AgentEdits { .. }
-                | TimelineEvent::AgentQuestion { .. } => {
+                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. } => {
+                    let mut response_parts = Vec::new();
+                    let look_ahead_idx = self.collect_following_agent_actions(
+                        scenario,
+                        next_idx,
+                        &mut response_parts,
+                    );
+                    if look_ahead_idx > self.current_event_index {
+                        self.current_event_index = look_ahead_idx;
+                    }
+                    let aggregated = self.process_response_parts(response_parts)?;
+                    return if streaming {
+                        self.generate_streaming_response(aggregated, client_format)
+                    } else {
+                        self.generate_api_response(aggregated, client_format)
+                    };
+                }
+                TimelineEvent::AgentQuestion { agent_question, .. } => {
+                    if self.question_tool_use_for(agent_question).is_none() {
+                        continue;
+                    }
                     let mut response_parts = Vec::new();
                     let look_ahead_idx = self.collect_following_agent_actions(
                         scenario,
@@ -2014,7 +2049,7 @@ impl ScenarioSession {
                     return self.collect_following_agent_actions(scenario, idx, response_parts);
                 }
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
-                    if let Some(tool_use) = question_tool_use_for(self.agent_type, agent_question) {
+                    if let Some(tool_use) = self.question_tool_use_for(agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
                         idx += 1;
                         return self.collect_following_agent_actions(scenario, idx, response_parts);
@@ -2135,7 +2170,7 @@ impl ScenarioSession {
                 // question on cue. Skip it silently for agents with no genuine
                 // question tool (no substitution).
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
-                    if let Some(tool_use) = question_tool_use_for(self.agent_type, agent_question) {
+                    if let Some(tool_use) = self.question_tool_use_for(agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
                     }
                     idx += 1;
@@ -4675,6 +4710,7 @@ timeline:
             "test-session".to_string(),
             tp,
             tool_profiles::AgentSoftware::Claude,
+            "unknown".to_string(),
             None,
         );
         s.role = role.map(|r| r.to_string());
@@ -6661,6 +6697,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let request = ProxyRequest {
@@ -6720,6 +6757,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let title_request = ProxyRequest {
@@ -6807,6 +6845,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Goose,
+            "unknown".to_string(),
             None,
         );
         let title_request = ProxyRequest {
@@ -6887,6 +6926,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let title_request = ProxyRequest {
@@ -6970,6 +7010,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Claude,
+            "unknown".to_string(),
             None,
         );
         let title_request = ProxyRequest {
@@ -7117,6 +7158,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let request = opencode_responses_user_request_without_message_type(
@@ -7183,6 +7225,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let response = session
@@ -7234,6 +7277,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Gemini,
+            "unknown".to_string(),
             None,
         );
         let request = ProxyRequest {
@@ -7300,6 +7344,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Codex,
+            "unknown".to_string(),
             None,
         );
         let request = ProxyRequest {
@@ -7441,6 +7486,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Grok,
+            "unknown".to_string(),
             None,
         );
 
@@ -8825,8 +8871,14 @@ timeline: []
             }],
         };
 
-        let tool_use = question_tool_use_for(tool_profiles::AgentSoftware::Codex, &event)
-            .expect("Codex scripts request_user_input");
+        let tool_use = question_tool_use_for(
+            tool_profiles::AgentSoftware::Codex,
+            None,
+            ah_scenario_format::agent_question::AgentMode::Plan,
+            ah_scenario_format::agent_question::QuestionTransport::Native,
+            &event,
+        )
+        .expect("Codex scripts request_user_input");
         assert_eq!(tool_use.tool_name, "request_user_input");
 
         // The tool call maps through the same declared-tool path as any Codex
@@ -8880,6 +8932,60 @@ timeline: []
                 },
             }],
         };
-        assert!(question_tool_use_for(tool_profiles::AgentSoftware::Copilot, &event).is_none());
+        assert!(
+            question_tool_use_for(
+                tool_profiles::AgentSoftware::Copilot,
+                None,
+                ah_scenario_format::agent_question::AgentMode::Default,
+                ah_scenario_format::agent_question::QuestionTransport::Acp,
+                &event,
+            )
+            .is_none()
+        );
+    }
+
+    /// M10/M11 regression: Codex's genuine `request_user_input` exists in
+    /// codex-core, but current `codex-acp` does not surface it over ACP. The
+    /// proxy must not script that impossible live ACP cell as though the adapter
+    /// could round-trip the question.
+    #[test]
+    fn question_tool_use_for_codex_acp_transport_blocker_is_none() {
+        use ah_scenario_format::{AgentQuestionData, AnsweredBy, ExpectedAnswer, QuestionKind};
+        use ah_scenario_format::{QuestionOption, QuestionSpec};
+
+        let event = AgentQuestionData {
+            answered_by: AnsweredBy::default(),
+            timeout_ms: None,
+            questions: vec![QuestionSpec {
+                id: Some("auth_method".into()),
+                prompt: "Which auth method?".into(),
+                header: Some("Auth".into()),
+                kind: QuestionKind::SingleChoice,
+                placeholder: None,
+                options: Some(vec![QuestionOption {
+                    id: Some("jwt".into()),
+                    label: "JWT".into(),
+                    description: Some("Stateless".into()),
+                    preview: None,
+                    recommended: Some(true),
+                }]),
+                expected_answer: ExpectedAnswer {
+                    option_ids: Some(vec!["jwt".into()]),
+                    ..Default::default()
+                },
+            }],
+        };
+
+        assert!(
+            question_tool_use_for(
+                tool_profiles::AgentSoftware::Codex,
+                Some("v0.13.0-acp"),
+                ah_scenario_format::agent_question::AgentMode::Plan,
+                ah_scenario_format::agent_question::QuestionTransport::Acp,
+                &event,
+            )
+            .is_none(),
+            "codex-acp must not be scripted with a request_user_input cell it cannot surface"
+        );
     }
 }
