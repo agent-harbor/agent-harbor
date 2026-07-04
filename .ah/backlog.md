@@ -807,6 +807,17 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 56 to 48 before a fresh `just test-rust`.
 
+1.56 completed - ACP all-agents real integration verification:
+   - Root cause: the July 4 all-agents real integration timeout was downstream of the socket path-budget and recorder/runtime-root fixes already verified in 1.48-1.55. The focused rerun now reaches the real-agent integration body and completes under the campaign's long outer temp/socket roots.
+   - Closed: `acp-client-runs-scenario::real_agent_integration::e2e_all_agents_real_integration`.
+   - Changed files: `.ah/backlog.md` only in this verification pass.
+   - Regression coverage: the existing all-agents real integration test now verifies the real agent matrix completes under the long campaign harness paths after the daemon, socket, recorder, expected-events, and REST harness fixes.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario e2e_all_agents_real_integration` passed: 1 run, 1 passed, 966 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 48 to 47 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -817,7 +828,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 48 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 47 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -838,33 +849,16 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Remaining Unix socket path-budget and daemon/session startup cascade:
-   - Closed in 1.48: explicit `task-manager-*.sock` `SUN_LEN` failures in `ah-core` and daemon RPC, M3 portable runner socket assertion, one representative M3 daemon PID-file timeout, and the VM recipe fake Nix daemon socket bind.
-   - Closed in 1.49: all remaining M3 hot-upgrade timeout siblings from the July 4 baseline.
-   - Closed in 1.50: enrollment control-socket and idle-shutdown runtime-root socket path failures.
-   - Closed in 1.51: daemon serve alias deprecation/readiness smoke test.
-   - Closed in 1.52: all four daemon REST listing/restart failures from the July 4 baseline.
-   - Closed in 1.53: ACP local harness, matrix, session-writer, event-capture, and multi-turn recorder-readiness failures that were downstream of the socket/runtime-root fixes.
-   - Closed in 1.54: expected-events proxy health failure from a too-long notification socket path.
-   - Closed in 1.55: REST harness mock-agent and real-agent timeout entries no longer reproduce after the socket/runtime-root fixes.
-   - Remaining evidence: no separately identified socket/daemon/ACP REST timeout entries remain from the July 4 baseline; continue with the resource and deterministic singleton clusters before the next full Rust refresh.
-   - Next pass: target the highest-signal remaining cluster, starting with focused SQLite/resource timeout reproduction.
-2. high - ACP/local-task recorder readiness cascade:
-   - Closed in 1.53: local harness, matrix, session-writer, event-capture, and multi-turn entries no longer reproduce.
-   - Closed in 1.54: expected-events proxy health failure caused by the same long harness socket path class.
-   - Closed in 1.55: REST harness mock-agent and Opencode real-agent timeout entries no longer reproduce.
-   - Remaining evidence: `acp-client-runs-scenario::real_agent_integration::e2e_all_agents_real_integration` still needs a focused rerun before it can be classified.
-   - Next pass: rerun the remaining real-agent integration entry, then move to the SQLite/resource timeout cluster if it passes.
-3. high - SQLite pool/resource timeout cluster:
+1. high - SQLite pool/resource timeout cluster:
    - Evidence: `interrupted_subagent_claude_code` and `matrix_permission_file` report SQLite pool migration/open-connection timeouts; activation-store, browser-cookie, AgentFS, and REST/browser tests timed out under the same baseline load. The former `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` evidence passed in 1.52 and is no longer counted here.
    - Next pass: classify which failures reproduce alone versus under full-suite resource pressure; do not mark as environment-only until focused reruns prove it.
-4. medium - Deterministic test/harness singleton failures:
+2. medium - Deterministic test/harness singleton failures:
    - Evidence: `ah-cli::review::tests::hallucination_guard_handles_submodule_pointer_changes` lacks Git author identity; `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `ah-logging::exec_logging_*` logs miss parent messages; `remote_agent_matrix_*` misses marker writes / remote-local routing.
    - Next pass: pick these after the shared daemon/socket and recorder cascades, because they look narrower and less likely to unblock many tests.
-5. medium - IDE/unified/browser assertion failures:
+3. medium - IDE/unified/browser assertion failures:
    - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
    - Next pass: defer until daemon/session availability is stable, then rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
-6. medium - AgentFS/browser-profile/activation-store timeout cluster:
+4. medium - AgentFS/browser-profile/activation-store timeout cluster:
    - Evidence: AgentFS interpose/passthrough tests, agent-browser cookie checks, and activation-store hot-upgrade contracts time out in the fresh baseline.
    - Next pass: use focused package/test filters to see which are deterministic; if they only fail under full-suite load, add resource/concurrency evidence before changing product code.
 # Campaign Conventions
