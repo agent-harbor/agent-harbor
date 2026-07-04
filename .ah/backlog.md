@@ -818,6 +818,18 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 48 to 47 before a fresh `just test-rust`.
 
+1.57 completed - ACP SQLite-pool timeout verification:
+   - Root cause: the ACP SQLite-pool failures were downstream of the earlier daemon/socket/recorder runtime fixes rather than a live database-pool regression. Focused reruns now open the local database, run migrations, and complete the interrupted-subagent and permission-file harness flows under the campaign's long outer paths.
+   - Closed: `acp-client-runs-scenario::interrupted_subagent_resume::interrupted_subagent_claude_code`, `acp-client-runs-scenario::matrix_permission_file::test_permission_request_via_local_harness`, and `test_file_reads_via_local_harness`.
+   - Changed files: `.ah/backlog.md` only in this verification pass.
+   - Regression coverage: the existing interrupted-subagent and matrix permission-file integration tests now verify database migration/pool startup plus local harness file-read and permission-request flows after the socket/runtime-root fixes.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario test_permission_request_via_local_harness` passed: 1 run, 1 passed, 966 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario -E '"test(/test_file_reads_via_local_harness|interrupted_subagent_claude_code/)"'` passed: 2 run, 2 passed, 965 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the final focused run reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 47 to 44 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -828,7 +840,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 47 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 44 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -850,8 +862,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. high - SQLite pool/resource timeout cluster:
-   - Evidence: `interrupted_subagent_claude_code` and `matrix_permission_file` report SQLite pool migration/open-connection timeouts; activation-store, browser-cookie, AgentFS, and REST/browser tests timed out under the same baseline load. The former `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` evidence passed in 1.52 and is no longer counted here.
-   - Next pass: classify which failures reproduce alone versus under full-suite resource pressure; do not mark as environment-only until focused reruns prove it.
+   - Closed in 1.57: ACP interrupted-subagent and matrix permission-file SQLite migration/pool timeouts no longer reproduce after the earlier runtime-root fixes.
+   - Evidence: activation-store hot-upgrade contracts, browser-cookie checks, AgentFS interpose/passthrough checks, and REST/browser tests timed out under the July 4 baseline load.
+   - Next pass: classify remaining browser-cookie and activation-store failures with focused package filters before changing product code.
 2. medium - Deterministic test/harness singleton failures:
    - Evidence: `ah-cli::review::tests::hallucination_guard_handles_submodule_pointer_changes` lacks Git author identity; `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `ah-logging::exec_logging_*` logs miss parent messages; `remote_agent_matrix_*` misses marker writes / remote-local routing.
    - Next pass: pick these after the shared daemon/socket and recorder cascades, because they look narrower and less likely to unblock many tests.
