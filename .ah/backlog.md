@@ -830,6 +830,18 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 47 to 44 before a fresh `just test-rust`.
 
+1.58 completed - Browser-cookie timeout verification:
+   - Root cause: the July 4 browser-cookie failures were full-suite resource/lock side effects rather than live cookie-check regressions. The focused package rerun verifies all cookie database fixtures immediately once setup completes.
+   - Closed: `agent-browser-profiles-utils::cookie_check::tests::test_gemini_needs_two_google_cookies`, `test_chatgpt_verified`, `test_grok_verified`, `test_empty_cookie_db`, `test_claude_verified`, and `test_multiple_services`.
+   - Changed files: `.ah/backlog.md` only in this verification pass.
+   - Regression coverage: the existing browser-cookie unit tests now verify ChatGPT, Claude, Gemini, Grok, empty database, and multi-service cookie detection after the resource-heavy setup path completes.
+   - Tests run:
+     - `just test-rust-package agent-browser-profiles-utils cookie_check` was terminated during setup after blocking on the default Cargo artifact lock held by another Codex session.
+     - `CARGO_TARGET_DIR=target/agent-1-58-browser just test-rust-package agent-browser-profiles-utils cookie_check` passed: 7 run, 7 passed, 0 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the isolated focused run reported the auto-detected `single` profile green: 8 total, 8 passed, no failures.
+   - New issues uncovered: none. The default-target interruption was environment contention only; the isolated rerun reached the same selected tests and passed.
+   - Remaining failures: expected unresolved drops from 44 to 38 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -840,7 +852,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 44 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 38 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -863,8 +875,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 1. high - SQLite pool/resource timeout cluster:
    - Closed in 1.57: ACP interrupted-subagent and matrix permission-file SQLite migration/pool timeouts no longer reproduce after the earlier runtime-root fixes.
-   - Evidence: activation-store hot-upgrade contracts, browser-cookie checks, AgentFS interpose/passthrough checks, and REST/browser tests timed out under the July 4 baseline load.
-   - Next pass: classify remaining browser-cookie and activation-store failures with focused package filters before changing product code.
+   - Closed in 1.58: browser-cookie fixture checks no longer reproduce in an isolated focused run.
+   - Evidence: activation-store hot-upgrade contracts, AgentFS interpose/passthrough checks, and REST/browser tests timed out under the July 4 baseline load.
+   - Next pass: classify activation-store hot-upgrade contract failures with a focused package filter before changing product code.
 2. medium - Deterministic test/harness singleton failures:
    - Evidence: `ah-cli::review::tests::hallucination_guard_handles_submodule_pointer_changes` lacks Git author identity; `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `ah-logging::exec_logging_*` logs miss parent messages; `remote_agent_matrix_*` misses marker writes / remote-local routing.
    - Next pass: pick these after the shared daemon/socket and recorder cascades, because they look narrower and less likely to unblock many tests.
