@@ -1473,9 +1473,28 @@ fn question_tool_use_for(
     agent: tool_profiles::AgentSoftware,
     event: &ah_scenario_format::AgentQuestionData,
 ) -> Option<ToolUseData> {
-    use ah_scenario_format::agent_question::{QuestionMechanism, build_tool_call, capability_for};
+    use ah_scenario_format::agent_question::{
+        AgentMode, QuestionMechanism, QuestionTransport, QuestionValidity, build_tool_call,
+        capability_for, classify,
+    };
 
     let question_agent = question_agent_for(agent)?;
+    let validity = classify(
+        event,
+        question_agent,
+        None,
+        AgentMode::Plan,
+        QuestionTransport::Native,
+    );
+    if !matches!(
+        validity,
+        QuestionValidity::Supported {
+            mechanism: QuestionMechanism::QuestionTool { .. }
+        }
+    ) {
+        return None;
+    }
+
     // Only agents whose genuine mechanism is a structured question TOOL can be
     // scripted this way; Goose elicitation / Aider TUI are out of scope for the
     // proxy tool-call seam.
@@ -1873,6 +1892,9 @@ impl ScenarioSession {
                     if look_ahead_idx > self.current_event_index {
                         self.current_event_index = look_ahead_idx;
                     }
+                    if response_parts.is_empty() {
+                        continue;
+                    }
                     let aggregated = self.process_response_parts(response_parts)?;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
@@ -1938,6 +1960,7 @@ impl ScenarioSession {
                     has_future_tool = true;
                     break;
                 }
+                TimelineEvent::AgentPermissionRequest { .. } => {}
                 TimelineEvent::UserInputs { .. } | TimelineEvent::SessionStart { .. } => {
                     // Hit a synchronization boundary before any tool use —
                     // do not bundle past it.
@@ -1989,9 +2012,13 @@ impl ScenarioSession {
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
                     if let Some(tool_use) = question_tool_use_for(self.agent_type, agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
+                        idx += 1;
+                        return self.collect_following_agent_actions(scenario, idx, response_parts);
                     }
                     idx += 1;
-                    return self.collect_following_agent_actions(scenario, idx, response_parts);
+                }
+                TimelineEvent::AgentPermissionRequest { .. } => {
+                    idx += 1;
                 }
                 TimelineEvent::UserInputs { .. } | TimelineEvent::SessionStart { .. } => break,
                 _ => {
@@ -2103,6 +2130,9 @@ impl ScenarioSession {
                     if let Some(tool_use) = question_tool_use_for(self.agent_type, agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
                     }
+                    idx += 1;
+                }
+                TimelineEvent::AgentPermissionRequest { .. } => {
                     idx += 1;
                 }
                 _ => break,
@@ -5692,6 +5722,92 @@ timeline:
         assert!(
             serialized.contains("Now I will write the validation module."),
             "bundled response should include the intervening llmResponse text: {serialized}"
+        );
+    }
+
+    /// Approval-gate scenarios carry an `agentQuestion` record for Manager /
+    /// human-answer bookkeeping, followed by the concrete
+    /// `agentPermissionRequest` and the real tool execution. That confirmation
+    /// is NOT a genuine agent question for Codex/OpenCode/ClaudeCode, so the
+    /// proxy must not script it as Codex `request_user_input` or return an empty
+    /// model turn. It should keep scanning and emit the following real tool call
+    /// so the ACP client can surface `session/request_permission`.
+    #[test]
+    fn approval_gate_confirmation_skips_agent_question_and_emits_tool_use() {
+        let scenario = parse_scenario(
+            r#"
+name: approval_gate_confirmation
+timeline:
+  - sessionStart:
+      sessionId: "approval-gate"
+  - userInputs:
+      - relativeTime: 0
+        input: "Delete the scratch file"
+  - agentQuestion:
+      answeredBy: human
+      questions:
+        - id: confirm_delete
+          prompt: "Delete temp/scratch.tmp?"
+          kind: confirmation
+          expectedAnswer:
+            confirm: true
+  - agentPermissionRequest:
+      title: "Delete File"
+      message: "Delete temp/scratch.tmp?"
+      options:
+        - id: allow_once
+          label: "Allow Once"
+          kind: allow_once
+        - id: reject_once
+          label: "Deny"
+          kind: reject_once
+      decision:
+        outcome: selected
+        optionId: allow_once
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Confirmed. Deleting temp/scratch.tmp..."
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: approval-delete-1
+      args:
+        command: "rm temp/scratch.tmp"
+      result: "Deleted scratch.tmp"
+      status: ok
+"#,
+        );
+
+        assert!(
+            question_tool_use_for(
+                tool_profiles::AgentSoftware::Codex,
+                match &scenario.timeline[2].event {
+                    TimelineEvent::AgentQuestion { agent_question, .. } => agent_question,
+                    other => panic!("expected agentQuestion, got {other:?}"),
+                },
+            )
+            .is_none(),
+            "confirmation agentQuestion must not be scripted as Codex request_user_input"
+        );
+
+        let mut session = make_session(None);
+        session.agent_type = tool_profiles::AgentSoftware::Codex;
+        let response = session
+            .next_model_response_after_index(
+                &scenario,
+                1,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("user prompt should produce the real delete tool call");
+        let serialized = serde_json::to_string(&response.payload).expect("serialize");
+        assert!(
+            serialized.contains("approval-delete-1"),
+            "approval-gate response should include the real tool call: {serialized}"
+        );
+        assert!(
+            !serialized.contains("request_user_input"),
+            "approval-gate confirmation must not become a genuine question tool: {serialized}"
         );
     }
 
