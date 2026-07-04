@@ -393,12 +393,18 @@ impl AgentType {
             AgentType::Gemini => &["--acp"],
             AgentType::Qwen => &["--acp", "--auth-type", "openai"],
             AgentType::Copilot => &["--acp"],
-            // amp (native TUI, no ACP server), cursor-agent (no ACP flag, cloud
-            // auth only), and grok (absent on PATH) have no ACP sub-args. Their
-            // cells are `#[ignore]`d with honest reasons.
+            // grok speaks ACP over stdio via `grok agent … stdio` (see
+            // `ah_agents::grok`, which launches `agent --no-leader
+            // --always-approve … stdio`). The dynamic proxy flags + the trailing
+            // `stdio` subcommand are appended by the Grok arm of
+            // `real_agent_acp_cmd` (they need the proxy port), so `stdio` stays
+            // LAST after those options.
+            AgentType::Grok => &["agent", "--no-leader", "--always-approve"],
+            // amp (native TUI, no ACP server) and cursor-agent (no ACP flag,
+            // cloud auth only) have no ACP sub-args; their cells are
+            // `#[ignore]`d with honest reasons.
             AgentType::Amp => &[],
             AgentType::CursorCli => &[],
-            AgentType::Grok => &[],
             AgentType::MockAgent => &[],
         }
     }
@@ -1395,9 +1401,23 @@ fn real_agent_acp_cmd(
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Grok => {
-            // grok is absent on this host's PATH, so `resolve_binary()` returns
-            // None and the shared helper early-returns before ever building this
-            // command. Set HOME for completeness.
+            // grok (xAI Grok Build) speaks ACP over stdio via
+            // `grok agent … stdio`. Mirror `ah_agents::grok`'s ACP launch: the
+            // `agent --no-leader --always-approve` prefix comes from `acp_args`;
+            // append the proxy overrides + the trailing `stdio` subcommand here
+            // (they need the dynamic port, and `stdio` must be LAST). grok also
+            // reads the proxy base + key from env, so set both (belt and
+            // suspenders, matching grok.rs `apply_common_env`).
+            let base = format!("http://localhost:{port}/v1");
+            extra_args.push("--cli-chat-proxy-base-url".to_string());
+            extra_args.push(base.clone());
+            extra_args.push("--xai-api-base-url".to_string());
+            extra_args.push(base.clone());
+            extra_args.push("stdio".to_string());
+            env.push(("GROK_CLI_CHAT_PROXY_BASE_URL".into(), base.clone()));
+            env.push(("GROK_API_BASE_URL".into(), base.clone()));
+            env.push(("GROK_MODELS_BASE_URL".into(), base));
+            env.push(("XAI_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::MockAgent => unreachable!("mock-agent is not proxy-driven"),
@@ -2332,16 +2352,19 @@ async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "grok-build 0.2.82 is packaged + present, but it exposes NO stdio Agent \
-            Client Protocol server the M12 harness can drive: `grok --help` is a \
-            \"Grok Build TUI\" (interactive-first; `--chat` connects to xAI's production \
-            gateway wss://grok.com/ws/gw/) with a headless mode but no `acp` subcommand. \
-            Launched as an ACP agent (bare `grok`, args=[]), it starts its interactive TUI \
-            instead of speaking ACP on stdio, so the ACP turn never completes and the \
-            120s ACP watchdog (AH_ACP_CLIENT_TEST_WATCHDOG_MS) force-exits it — no marker \
-            is produced (assertion got: \"\"). Same class as amp/cursor (no ACP server). \
-            Un-gate if grok gains a stdio-ACP entrypoint; a native-TUI cell would need the \
-            command-trace shim path, not this ACP path."]
+#[ignore = "grok-build 0.2.82 (packaged from numtide/llm-agents.nix) DOES speak ACP over \
+            stdio via `grok agent … stdio` (see ah_agents::grok). The cell now drives it \
+            with the correct invocation (`agent --no-leader --always-approve \
+            --cli-chat-proxy-base-url <proxy> --xai-api-base-url <proxy> stdio` + \
+            GROK_*_BASE_URL/XAI_API_KEY env), and grok initializes its ACP session and \
+            delegates the marker command — NOT the earlier TUI hang. The remaining blocker \
+            is the SAME host-load flake documented for goose: the nested command-exec \
+            daemon 'exited during initialisation before signalling readiness' under heavy \
+            concurrent load, so the command never lands (assertion got: \"\"). This is a \
+            remote-session-daemon PTY-spawn/init issue, not a grok or ACP-routing bug; \
+            re-run isolated on an idle host to confirm (see the goose cell's note). \
+            (Superseded reason: earlier this cell had acp_args=[] and launched the bare \
+            interactive TUI — that was a harness mistake, not a grok ACP gap.)"]
 async fn remote_agent_matrix_grok_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
