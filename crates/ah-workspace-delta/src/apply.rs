@@ -1284,6 +1284,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_delta_application_stages_leading_dash_path_as_file() {
+        if !git_available() {
+            tracing::warn!("skipping test: git command not available");
+            return;
+        }
+        let log_path = write_test_log(
+            "delta-application-leading-dash-path",
+            "verifies malicious delta paths are not interpreted as git add options\n",
+        );
+
+        let test_repo = create_git_repo(None).await.unwrap();
+        let repo_path = &test_repo.path;
+        let ancestor_commit = git_cmd(repo_path, &["rev-parse", "HEAD"]);
+        std::fs::write(repo_path.join("README.md"), "unrelated local edit\n")
+            .expect("write unrelated tracked edit");
+
+        let delta = WorkspaceDelta {
+            ancestor_commit: ancestor_commit.clone(),
+            head_commit: ancestor_commit,
+            committed_patch: None,
+            staged_patch: None,
+            unstaged_patch: None,
+            untracked_files: Vec::new(),
+            binary_files: vec![BinaryFileEntry {
+                path: "--all".to_string(),
+                content: b"literal leading-dash file\n".to_vec(),
+                layer: DeltaLayer::Staged,
+            }],
+        };
+
+        let target_vcs = VcsRepo::new(repo_path).expect("failed to open target VcsRepo");
+        let result = apply_delta(&target_vcs, &delta).unwrap_or_else(|err| {
+            panic!(
+                "delta application should succeed: {err}; log={}",
+                log_path.display()
+            )
+        });
+        assert!(
+            result.success,
+            "delta application should succeed; log={}",
+            log_path.display()
+        );
+
+        let staged_dash_file = read_staged_file(repo_path, "--all");
+        assert_eq!(
+            staged_dash_file,
+            "literal leading-dash file\n",
+            "the leading-dash path should be staged as a literal file; log={}",
+            log_path.display()
+        );
+
+        let staged_readme = git_cmd(
+            repo_path,
+            &["diff", "--cached", "--name-only", "--", "README.md"],
+        );
+        assert!(
+            staged_readme.is_empty(),
+            "unrelated tracked file must not be staged after applying malicious delta path; staged={staged_readme:?}; log={}",
+            log_path.display()
+        );
+        let unstaged_readme = git_cmd(repo_path, &["diff", "--name-only", "--", "README.md"]);
+        assert_eq!(
+            unstaged_readme,
+            "README.md",
+            "unrelated tracked file should remain only in the working tree; log={}",
+            log_path.display()
+        );
+    }
+
     // =====================================================================
     // Verification Test 6: test_delta_application_conflict
     // =====================================================================

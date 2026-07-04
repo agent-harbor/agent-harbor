@@ -1132,7 +1132,12 @@ impl VcsRepo {
 
     fn get_add_file_command(&self, file_path: &str) -> Vec<String> {
         match self.vcs_type {
-            VcsType::Git => vec!["git".to_string(), "add".to_string(), file_path.to_string()],
+            VcsType::Git => vec![
+                "git".to_string(),
+                "add".to_string(),
+                "--".to_string(),
+                file_path.to_string(),
+            ],
             VcsType::Hg => vec!["hg".to_string(), "add".to_string(), file_path.to_string()],
             VcsType::Fossil => vec![
                 "fossil".to_string(),
