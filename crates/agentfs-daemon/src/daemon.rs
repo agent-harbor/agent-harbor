@@ -2580,7 +2580,7 @@ impl AgentFsDaemon {
             let _ = export;
             Ok(())
         } else {
-            Err(format!("unknown cleanup token: {}", cleanup_token))
+            Err("unknown cleanup token".to_string())
         }
     }
 

@@ -536,8 +536,8 @@ fn remember_active_vm(
             Ok(())
         }
         Entry::Occupied(_) => Err(format!(
-            "VM session '{}' with bootstrap token '{}' is already active",
-            spec.vm_name, spec.bootstrap_jti
+            "VM session '{}' with the same bootstrap credential is already active",
+            spec.vm_name
         )),
     }
 }
@@ -1057,6 +1057,12 @@ mod tests {
         assert!(
             err.contains("already active"),
             "duplicate launch should explain the active-session collision: {err}; log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            !err.contains(&spec.bootstrap_jti),
+            "duplicate launch errors must not expose bootstrap credential identifiers: {err}; log={} ({} bytes)",
             log_path.display(),
             fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
         );
