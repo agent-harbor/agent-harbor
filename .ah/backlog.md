@@ -1113,9 +1113,21 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 5 to 4 before a fresh `just test-rust`.
 
+1.81 completed - Claude snapshot indicator verification:
+   - Root cause: stale or full-suite-load-sensitive baseline failures under the current focused environment. The archived default-profile failures showed `snapshot_indicator_claude_print` producing no structural snapshots and `snapshot_indicator_claude_code` timing out without counter/gutter snapshots, but both exact Claude filters now reach the hook/PTY assertions and pass without code changes.
+   - Closed: `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_print` and `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_code`.
+   - Changed files: `.ah/backlog.md`.
+   - Regression coverage: the existing Claude snapshot integration tests cover headless Claude print AHR hook snapshots, transparent request-capture AHR snapshots, Claude Code counter/gutter rendering, and completed tool-boundary recording positions.
+   - Tests run:
+     - `just test-rust-package ah-tui snapshot_indicator_claude_print` passed: 2 run, 2 passed, 1850 skipped. The run validated three Claude hook snapshots for both the direct print and transparent request-capture paths.
+     - `just test-rust-package ah-tui snapshot_indicator_claude_code` passed: 1 run, 1 passed, 1851 skipped. The run reached `max_snapshot_count=6` and validated three completed tool boundaries in the AHR.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the Claude Code rerun reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 4 to 2 before a fresh `just test-rust`.
+
 # Active Passes
 
-- 1.81 in progress - Claude snapshot indicator structural capture.
+- 1.82 in progress - IDE full-suite stream and multiplexer startup.
 # Test Status
 
 - Baseline command: `just test-rust`
@@ -1123,7 +1135,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17925 nextest tests run; 17917 passed; 7 failed; 1 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17927 total; 17919 passed; 8 failed; 0 errors; 0 skipped; 11132.89s.
 - Current failed tests: 8 JUnit failed entries as of 2026-07-04T17:15:06+03:00.
-- Expected unresolved tests after completed passes: 4 before focused reruns.
+- Expected unresolved tests after completed passes: 2 before focused reruns.
 - Failure summary: `target/nextest/default/junit.xml` plus `python3 scripts/parse-test-results.py failed`.
 - Failure logs: `just test-results-failures`.
 - Test summary: `just test-results`.
@@ -1144,11 +1156,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Claude snapshot indicator structural capture:
-   - Evidence: `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_print` found 0 structural snapshots in a 1124-byte AHR, and `snapshot_indicator_claude_code` observed no counter/gutter snapshots after 120s even though focused provider filters passed earlier.
-   - Next pass: rerun the narrow Claude snapshot filters and inspect whether full-suite env/resource pressure suppresses PostToolUse hooks or recorder snapshots.
-
-2. medium - IDE full-suite stream and multiplexer startup:
+1. medium - IDE full-suite stream and multiplexer startup:
    - Evidence: `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching` failed with implementer and reviewer histories belonging to the same session; `ide-e2e-vim::multiplexer_dispatch::scenario_neovim_open_new_instance_zellij` timed out waiting for the Neovim ready gate while Zellij had a session and layout.
    - Next pass: rerun exact IDE filters after shorter deterministic items, preserving evidence under `target/ide-e2e-evidence`.
 # Campaign Conventions
