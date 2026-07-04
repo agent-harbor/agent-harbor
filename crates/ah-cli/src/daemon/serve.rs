@@ -9,6 +9,8 @@
 
 #[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -26,6 +28,8 @@ use super::is_pid_alive;
 const DEFAULT_REST_PORT: u16 = 3001;
 /// Maximum number of sequential ports to try before giving up.
 const MAX_REST_PORT_ATTEMPTS: u16 = 100;
+#[cfg(unix)]
+const DAEMON_SERVE_DEPRECATION_BANNER: &str = "`ah daemon serve` is deprecated; use `ah server start` instead. Auto-redispatching for backward compatibility - this alias will be removed in the next release.";
 
 /// Arguments for `ah daemon serve`.
 #[derive(Args, Debug, Clone)]
@@ -131,11 +135,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     // `ah server start --no-access-point-loop`. Surface that
     // prominently before doing anything else so operators see the
     // notice even when the daemon's own logs are not being tailed.
-    warn!(
-        "`ah daemon serve` is deprecated; use `ah server start` instead. \
-         Auto-redispatching for backward compatibility — this alias will be \
-         removed in the next release."
-    );
+    emit_daemon_serve_deprecation_banner();
 
     // Translate the legacy `ServeArgs` into the SC2
     // `AccessPointArgs` shape and delegate. The daemon-mode flags
@@ -208,6 +208,16 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     run_unified_server(config).await
 }
 
+#[cfg(unix)]
+fn emit_daemon_serve_deprecation_banner() {
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "{DAEMON_SERVE_DEPRECATION_BANNER}"
+    );
+    warn!("{DAEMON_SERVE_DEPRECATION_BANNER}");
+}
+
+#[cfg(unix)]
 pub(super) fn should_reconcile_stale_recordings_on_startup(upgrade_from: Option<&Path>) -> bool {
     if upgrade_from.is_some() {
         return false;
