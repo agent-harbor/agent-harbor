@@ -803,13 +803,13 @@ fn gemini_retrieve_user_quota_response() -> Vec<u8> {
 
 fn codex_models_response(default_model: &str) -> Vec<u8> {
     // Codex 0.118+ uses `prefer_websockets` to decide between the WebSocket
-    // and HTTP backend. The mock LLM backend in the test harness speaks the
-    // /v1/responses HTTP shape, so disable the WebSocket path.
+    // and HTTP backend. Keep this enabled so transparent request-capture tests
+    // exercise the raw MITM WebSocket interception path.
     let body = format!(
         r#"{{
   "models": [
     {{
-      "prefer_websockets": false,
+      "prefer_websockets": true,
       "support_verbosity": true,
       "default_verbosity": "low",
       "apply_patch_tool_type": "freeform",
@@ -2229,7 +2229,6 @@ impl TestHarness {
             }
             if agent_cmd == "codex" {
                 program = program
-                    .env("AH_CODEX_DISABLE_WEBSOCKETS", "1")
                     .env("AH_REQUEST_CAPTURE_CODEX_API_KEY", test_api_key)
                     .env("OPENAI_BASE_URL", "https://api.openai.com/v1")
                     .env("OPENAI_API_BASE", "https://api.openai.com/v1")

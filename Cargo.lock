@@ -2483,6 +2483,7 @@ dependencies = [
  "ah-recorder",
  "anyhow",
  "clap",
+ "futures",
  "libc",
  "nix 0.30.1",
  "signal-hook",

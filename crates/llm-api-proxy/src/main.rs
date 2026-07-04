@@ -4207,6 +4207,9 @@ async fn handle_openai_responses_websocket(
                             .lines()
                             .find_map(|line| line.strip_prefix("data: "))
                             .unwrap_or(chunk);
+                        if json_data.trim() == "[DONE]" {
+                            continue;
+                        }
                         if let Err(e) =
                             socket.send(Message::Text(json_data.to_string().into())).await
                         {
