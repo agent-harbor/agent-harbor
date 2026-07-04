@@ -34,6 +34,11 @@ use ah_domain_types::starting_point::{
     StartingPointExecutionEnvironmentKind,
 };
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
+use ah_local_db::starting_point_selection::{
+    StartingPointImageSelectionMode, StartingPointRuntimeSelector, StartingPointSourceSelector,
+    image_backed_layer4_record, record_created_sort_key, record_matches_runtime,
+    record_matches_source, select_image_backed_layer4_record,
+};
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
@@ -912,11 +917,17 @@ impl TaskExecutor {
         let mode = normalized_selector.unwrap_or("auto");
         let selection = match mode {
             "dirty" => {
-                if let Some(record) = select_best_image_record(&records, session, Some("dirty")) {
+                if let Some(record) = select_best_image_record(
+                    &records,
+                    session,
+                    StartingPointImageSelectionMode::Dirty,
+                ) {
                     Some(record)
-                } else if let Some(record) =
-                    select_best_source_matching_image_record(&records, session, Some("dirty"))
-                {
+                } else if let Some(record) = select_best_source_matching_image_record(
+                    &records,
+                    session,
+                    StartingPointImageSelectionMode::Dirty,
+                ) {
                     return dirty_source_only_delta_launch(record, &records, session).await;
                 } else if dirty_mode_requires_source_only_delta(session) {
                     return Ok(
@@ -4996,58 +5007,55 @@ fn select_auto_launch_record<'a>(
     records: &'a [StartingPointRecord],
     session: &Session,
 ) -> Option<&'a StartingPointRecord> {
-    select_best_image_record(records, session, Some("clean-build")).or_else(|| {
-        records.iter().find(|record| {
-            record.kind == "clean-build"
-                && matches_session_source(record, session)
-                && !is_image_backed_layer4_record(record)
-        })
-    })
+    select_best_image_record(records, session, StartingPointImageSelectionMode::Auto).or_else(
+        || {
+            let source = session_source_selector(session);
+            records.iter().find(|record| {
+                record.kind == "clean-build"
+                    && record_matches_source(record, &source)
+                    && !image_backed_layer4_record(record)
+            })
+        },
+    )
 }
 
 fn select_clean_launch_record<'a>(
     records: &'a [StartingPointRecord],
     session: &Session,
 ) -> Option<&'a StartingPointRecord> {
-    select_best_image_record(records, session, Some("clean-build")).or_else(|| {
-        records.iter().find(|record| {
-            record.kind == "clean-build"
-                && matches_session_source(record, session)
-                && !is_image_backed_layer4_record(record)
-        })
-    })
+    select_best_image_record(records, session, StartingPointImageSelectionMode::Clean).or_else(
+        || {
+            let source = session_source_selector(session);
+            records.iter().find(|record| {
+                record.kind == "clean-build"
+                    && record_matches_source(record, &source)
+                    && !image_backed_layer4_record(record)
+            })
+        },
+    )
 }
 
 fn select_best_image_record<'a>(
     records: &'a [StartingPointRecord],
     session: &Session,
-    kind: Option<&str>,
+    mode: StartingPointImageSelectionMode,
 ) -> Option<&'a StartingPointRecord> {
-    select_best_image_record_with_runtime(records, session, kind, true)
+    let runtime = session_runtime_selector(session)?;
+    let source = session_source_selector(session);
+    select_image_backed_layer4_record(records, mode, &source, &runtime)
 }
 
 fn select_best_source_matching_image_record<'a>(
     records: &'a [StartingPointRecord],
     session: &Session,
-    kind: Option<&str>,
+    mode: StartingPointImageSelectionMode,
 ) -> Option<&'a StartingPointRecord> {
-    select_best_image_record_with_runtime(records, session, kind, false)
-}
-
-fn select_best_image_record_with_runtime<'a>(
-    records: &'a [StartingPointRecord],
-    session: &Session,
-    kind: Option<&str>,
-    require_runtime_compatibility: bool,
-) -> Option<&'a StartingPointRecord> {
+    let source = session_source_selector(session);
     records
         .iter()
-        .filter(|record| kind.is_none_or(|kind| record.kind == kind))
-        .filter(|record| is_image_backed_layer4_record(record))
-        .filter(|record| matches_session_source(record, session))
-        .filter(|record| {
-            !require_runtime_compatibility || image_record_matches_session_runtime(record, session)
-        })
+        .filter(|record| record.kind == image_selection_record_kind(mode))
+        .filter(|record| image_backed_layer4_record(record))
+        .filter(|record| record_matches_source(record, &source))
         .max_by(|left, right| {
             record_created_sort_key(left)
                 .cmp(record_created_sort_key(right))
@@ -5062,12 +5070,15 @@ async fn select_compatible_clean_ancestor_for_dirty<'a>(
     source_workspace_path: PathBuf,
 ) -> Result<Option<&'a StartingPointRecord>> {
     let dirty_commit = record_source_commit(dirty_record).to_string();
+    let Some(runtime) = session_runtime_selector(session) else {
+        return Ok(None);
+    };
 
     let candidates = records
         .iter()
         .filter(|record| record.kind == "clean-build")
-        .filter(|record| is_image_backed_layer4_record(record))
-        .filter(|record| image_record_matches_session_runtime(record, session))
+        .filter(|record| image_backed_layer4_record(record))
+        .filter(|record| record_matches_runtime(record, &runtime))
         .collect::<Vec<_>>();
 
     if candidates.is_empty() {
@@ -5143,55 +5154,30 @@ fn dirty_mode_requires_source_only_delta(session: &Session) -> bool {
     )
 }
 
-fn is_image_backed_layer4_record(record: &StartingPointRecord) -> bool {
-    if matches!(
-        record.artifact_kind.as_deref(),
-        Some("filesystem-snapshot") | None
-    ) {
-        return false;
-    }
-    let Ok(storage) = serde_json::from_str::<serde_json::Value>(&record.storage_json) else {
-        return false;
-    };
-    storage.get("type").and_then(|value| value.as_str()) == Some("image-artifact")
-        && storage.get("layer").and_then(|value| value.as_u64()) == Some(4)
+fn session_source_selector(session: &Session) -> StartingPointSourceSelector<'_> {
+    StartingPointSourceSelector::new(
+        None,
+        session.vcs.commit.as_deref(),
+        session.vcs.branch.as_deref(),
+    )
 }
 
-fn image_record_matches_session_runtime(record: &StartingPointRecord, session: &Session) -> bool {
-    let Some((expected_environment_kind, expected_artifact_kind)) =
-        launch_layer4_environment_kind(session)
-    else {
-        return false;
-    };
-    if record.artifact_kind.as_deref() != Some(expected_artifact_kind.as_str()) {
-        return false;
-    }
-    let Some(record_environment) = record
-        .execution_environment_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<StartingPointExecutionEnvironment>(json).ok())
-    else {
-        return false;
-    };
-    record_environment.kind == expected_environment_kind
+fn session_runtime_selector(session: &Session) -> Option<StartingPointRuntimeSelector> {
+    let (expected_environment_kind, expected_artifact_kind) =
+        launch_layer4_environment_kind(session)?;
+    Some(StartingPointRuntimeSelector::new(
+        expected_artifact_kind,
+        expected_environment_kind,
+    ))
 }
 
-fn matches_session_source(record: &StartingPointRecord, session: &Session) -> bool {
-    if let Some(commit) = session.vcs.commit.as_deref() {
-        return record.base_commit == commit
-            || record.resolved_source_commit.as_deref() == Some(commit);
+fn image_selection_record_kind(mode: StartingPointImageSelectionMode) -> &'static str {
+    match mode {
+        StartingPointImageSelectionMode::Auto | StartingPointImageSelectionMode::Clean => {
+            "clean-build"
+        }
+        StartingPointImageSelectionMode::Dirty => "dirty",
     }
-    if let Some(branch) = session.vcs.branch.as_deref() {
-        return record.source_ref.as_deref().is_none_or(|source_ref| {
-            source_ref == branch
-                || source_ref.strip_prefix("refs/heads/").is_some_and(|short| short == branch)
-        });
-    }
-    true
-}
-
-fn record_created_sort_key(record: &StartingPointRecord) -> &str {
-    record.artifact_created_at.as_deref().unwrap_or(record.created_at.as_str())
 }
 
 async fn dirty_source_only_delta_launch(
@@ -8777,7 +8763,7 @@ mod tests {
         key: &BranchMaintenanceKey,
         resolved_source_commit: Option<&str>,
     ) -> bool {
-        if !is_image_backed_layer4_record(record) {
+        if !image_backed_layer4_record(record) {
             return false;
         }
         if record.artifact_kind.as_deref() != Some(key.artifact_kind.as_str()) {

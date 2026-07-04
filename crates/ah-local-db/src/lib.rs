@@ -32,6 +32,7 @@ pub mod schema;
 pub mod session_events;
 pub mod shard_coordinator;
 pub mod shards;
+pub mod starting_point_selection;
 pub mod team_membership;
 pub mod tenant;
 pub mod vm_lifecycle;
