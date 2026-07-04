@@ -36,8 +36,8 @@
 //!
 //! For tests that need a running container, we start `alpine:latest` with
 //! `sleep infinity` via the container runtime CLI and inject the container
-//! ID into the DevcontainerManager. This avoids the limitation that
-//! `ContainerConfig` does not expose a `command` field.
+//! ID into the DevcontainerManager. This keeps bootstrap exec/copy coverage
+//! focused on externally prepared containers.
 
 use std::io::Write;
 use std::path::PathBuf;

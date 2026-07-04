@@ -101,8 +101,8 @@ fn log_size(path: &std::path::Path) -> u64 {
 
 /// Build a minimal [`ContainerConfig`] suitable for integration testing.
 ///
-/// Uses `alpine:latest` with `sleep infinity` as the entrypoint (added by
-/// the caller via the command field or by using an appropriate image).
+/// Uses `alpine:latest` with a POSIX keepalive command override so detached
+/// starts remain running long enough to exercise lifecycle operations.
 /// For these tests we use the default bridge network since we only need
 /// basic container lifecycle, not inter-container networking.
 fn test_container_config(name: &str) -> ContainerConfig {
@@ -113,6 +113,11 @@ fn test_container_config(name: &str) -> ContainerConfig {
             build_context: None,
             import_path: None,
         },
+        command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "trap 'exit 0' TERM INT; while :; do sleep 2147483647 & wait $!; done".to_string(),
+        ],
         mounts: vec![],
         network: NetworkSpec {
             name: "bridge".to_string(),
@@ -175,26 +180,6 @@ async fn test_docker_container_manager_lifecycle() {
     let container_name = format!("ah-test-lifecycle-{}", uuid::Uuid::new_v4());
     writeln!(log_file, "Container name: {container_name}").ok();
 
-    // For the start test, we need the container to run a long-lived process.
-    // Alpine doesn't have a default CMD that keeps running, so we'll use
-    // the image `alpine:latest` with the command built into the docker run.
-    // Since our ContainerConfig doesn't have a command field, we'll use an
-    // image that runs `sleep infinity` — but alpine's sleep supports it.
-    //
-    // NOTE: We work around the lack of a `command` field in ContainerConfig
-    // by starting the container manually with the manager's start() and then
-    // relying on the fact that the alpine image's default CMD (/bin/sh) will
-    // exit immediately, which is fine for testing the lifecycle transitions.
-    // For a properly running container, we start it with docker run directly
-    // including the sleep command, but our trait-based start() is still tested.
-
-    // Actually, since ContainerConfig doesn't have a `command` field, the
-    // container will exit immediately with alpine. Let's verify the lifecycle
-    // still works correctly — start should succeed (container created and ran),
-    // and after it exits, is_running should show it as stopped.
-    //
-    // For a better test, let's pull alpine and use it with the manager's
-    // start, then check the full lifecycle.
     let config = test_container_config(&container_name);
 
     // --- START ---
@@ -215,21 +200,15 @@ async fn test_docker_container_manager_lifecycle() {
     };
 
     // --- IS_RUNNING check ---
-    // Note: Alpine with no command may exit quickly. Either "running" briefly
-    // or "exited" is acceptable — the key is that is_running() returns a valid
-    // HealthCheck without erroring.
     writeln!(log_file, "Checking is_running()...").ok();
     let health = manager.is_running(&container_id).await;
     match &health {
         Ok(h) => {
             writeln!(log_file, "Health check: {:?}", h).ok();
-            // Accept any valid status — the container may have already exited.
-            assert!(
-                matches!(
-                    h.status,
-                    ContainerStatus::Running | ContainerStatus::Stopped | ContainerStatus::Unknown
-                ),
-                "unexpected status: {:?}",
+            assert_eq!(
+                h.status,
+                ContainerStatus::Running,
+                "keepalive command should leave container running, got: {:?}",
                 h.status
             );
         }
@@ -295,10 +274,9 @@ async fn test_docker_container_manager_lifecycle() {
 ///
 /// Skipped at runtime if no Docker/Podman is available.
 ///
-/// Note: This test requires a long-running container (sleep infinity) to
-/// test pause/resume meaningfully. Since ContainerConfig doesn't expose a
-/// command field, we start the container directly via the CLI and then
-/// test pause/resume through the manager.
+/// Note: This test requires a long-running container to test pause/resume
+/// meaningfully. It starts the container directly via the CLI so pause/resume
+/// behavior is isolated from lifecycle start setup.
 #[tokio::test]
 async fn test_docker_container_pause_resume() {
     if cfg!(windows) {
@@ -348,9 +326,8 @@ async fn test_docker_container_pause_resume() {
         RuntimeKind::Incus => unreachable!("DockerContainerManager won't detect Incus"),
     };
 
-    // Start a long-running container directly via CLI so we can include
-    // `sleep infinity` as the command (our ContainerConfig doesn't have
-    // a command field yet).
+    // Start a long-running container directly via CLI to isolate pause/resume
+    // behavior from lifecycle start setup.
     let container_name = format!("ah-test-pause-{}", uuid::Uuid::new_v4());
     writeln!(log_file, "Container name: {container_name}").ok();
     writeln!(log_file, "Starting container with `sleep infinity`...").ok();

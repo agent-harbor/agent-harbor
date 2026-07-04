@@ -21,14 +21,13 @@
 //! path and size are included in the panic message so developers can
 //! inspect the full output.
 //!
-//! ## Container Startup Workaround
+//! ## Externally Managed Test Containers
 //!
-//! The [`ContainerConfig`] from `ah-container-runtime` does not expose a
-//! `command` field, so calling `start()` with alpine causes the container
-//! to exit immediately (alpine's default CMD is `/bin/sh` which exits in
-//! detached mode). Integration tests work around this by starting the
-//! container manually via CLI with `sleep infinity` and injecting the
-//! container ID into the manager via [`DevcontainerManager::set_container_id_for_testing`].
+//! Some tests start containers manually via CLI with `sleep infinity` and
+//! inject the container ID into the manager via
+//! [`DevcontainerManager::set_container_id_for_testing`]. This keeps
+//! exec/copy/stop coverage independent from the manager's start path when a
+//! test needs custom setup.
 
 use std::io::Write;
 use std::path::PathBuf;

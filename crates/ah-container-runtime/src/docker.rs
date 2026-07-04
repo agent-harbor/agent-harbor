@@ -278,6 +278,7 @@ impl DockerContainerManager {
 
         // Image reference (must be last before any CMD override).
         args.push(format!("{}:{}", config.image.name, config.image.reference));
+        args.extend(config.command.iter().cloned());
 
         (name, args)
     }
@@ -821,6 +822,7 @@ mod tests {
                 build_context: None,
                 import_path: None,
             },
+            command: vec![],
             mounts: vec![],
             network: NetworkSpec {
                 name: "test-net".to_string(),
@@ -846,6 +848,56 @@ mod tests {
     }
 
     #[test]
+    fn test_build_run_args_command_override_after_image_preserves_boundaries() {
+        use crate::{ImageSpec, NetworkSpec, ResourceLimits};
+
+        let mgr = DockerContainerManager {
+            runtime: RuntimeKind::Docker,
+            pause_state: tokio::sync::RwLock::new(HashMap::new()),
+        };
+
+        let command = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf '%s\n' \"$AH_VALUE\" && sleep 1".to_string(),
+        ];
+        let config = ContainerConfig {
+            image: ImageSpec {
+                name: "alpine".to_string(),
+                reference: "latest".to_string(),
+                build_context: None,
+                import_path: None,
+            },
+            command: command.clone(),
+            mounts: vec![],
+            network: NetworkSpec {
+                name: "test-net".to_string(),
+                subnet_cidr: None,
+                dns: vec![],
+                allow_egress: true,
+                published_ports: vec![],
+            },
+            environment: HashMap::new(),
+            limits: ResourceLimits::default(),
+            user: None,
+            name: Some("test-ctr".to_string()),
+            runtime: RuntimeKind::Docker,
+        };
+
+        let (_name, args) = mgr.build_run_args(&config, None);
+        let image_idx = args
+            .iter()
+            .position(|arg| arg == "alpine:latest")
+            .expect("image reference should be present");
+
+        assert_eq!(
+            &args[image_idx + 1..],
+            command.as_slice(),
+            "command override must be appended after the image as exact argv elements"
+        );
+    }
+
+    #[test]
     fn test_build_run_args_generates_uuid_name() {
         use crate::{ImageSpec, NetworkSpec, ResourceLimits};
 
@@ -861,6 +913,7 @@ mod tests {
                 build_context: None,
                 import_path: None,
             },
+            command: vec![],
             mounts: vec![],
             network: NetworkSpec {
                 name: "bridge".to_string(),
@@ -902,6 +955,7 @@ mod tests {
                 build_context: None,
                 import_path: None,
             },
+            command: vec![],
             mounts: vec![],
             network: NetworkSpec {
                 name: "mynet".to_string(),
@@ -957,6 +1011,7 @@ mod tests {
                 build_context: None,
                 import_path: None,
             },
+            command: vec![],
             mounts: vec![],
             network: NetworkSpec {
                 name: "bridge".to_string(),
@@ -1049,6 +1104,7 @@ mod tests {
                 build_context: None,
                 import_path: None,
             },
+            command: vec![],
             mounts: vec![],
             network: NetworkSpec {
                 name: "ignored".to_string(),

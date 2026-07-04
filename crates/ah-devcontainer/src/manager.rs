@@ -52,6 +52,15 @@ const WORKSPACE_CONTAINER_PATH: &str = "/workspace";
 /// explicit remote exposure mode with authentication.
 const LOCALHOST_BIND_IP: &str = "127.0.0.1";
 
+/// POSIX shell command used as PID 1 for managed devcontainers.
+///
+/// Many small OCI images, including `alpine`, exit immediately in detached
+/// mode when their image default `CMD` is used. Managed devcontainers need a
+/// stable process so the REST access point can be bootstrapped and subsequent
+/// task commands can be dispatched via `exec`.
+const DEVCONTAINER_KEEPALIVE_SCRIPT: &str =
+    "trap 'exit 0' TERM INT; while :; do sleep 2147483647 & wait $!; done";
+
 /// How the host workspace is exposed inside the devcontainer.
 ///
 /// The safe default is [`WorkspaceMountMode::ReadOnly`]. Direct host
@@ -634,6 +643,7 @@ impl DevcontainerManager {
 
         Ok(ContainerConfig {
             image,
+            command: devcontainer_keepalive_command(),
             mounts,
             network: NetworkSpec {
                 name: "bridge".to_string(),
@@ -824,18 +834,10 @@ impl DevcontainerManager {
 
     /// Set the container ID directly, bypassing `start()`.
     ///
-    /// This is intended for integration tests that start the container via CLI
-    /// (to include a custom command like `sleep infinity`) and then test the
-    /// manager's exec/copy/stop methods. Not exposed in the public API --
-    /// only accessible within the crate and its tests.
-    ///
-    /// # Why this exists
-    ///
-    /// The [`ContainerConfig`] from `ah-container-runtime` does not expose a
-    /// `command` field, so `start()` with alpine will cause the container to
-    /// exit immediately (alpine's default CMD is `/bin/sh` which exits in
-    /// detached mode). Integration tests work around this by starting the
-    /// container manually with `sleep infinity` and injecting the container ID.
+    /// This is intended for integration tests that start or provision the
+    /// container outside [`start`](Self::start) and then exercise the manager's
+    /// exec/copy/stop methods. Not exposed in the public API -- only
+    /// accessible within the crate and its tests.
     #[doc(hidden)]
     pub fn set_container_id_for_testing(&mut self, id: ContainerId) {
         self.container_id = Some(id);
@@ -849,6 +851,14 @@ impl DevcontainerManager {
     pub fn clear_container_id_for_testing(&mut self) {
         self.container_id = None;
     }
+}
+
+fn devcontainer_keepalive_command() -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        DEVCONTAINER_KEEPALIVE_SCRIPT.to_string(),
+    ]
 }
 
 /// Drop handler that performs best-effort container cleanup.
@@ -1234,6 +1244,48 @@ mod tests {
             workspace_mount.mode,
             MountMode::ReadOnly,
             "default devcontainer workspace mount must not allow host write-through. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn devcontainer_to_container_config_includes_keepalive_command_by_default() {
+        let (log_path, mut log_file) = create_test_log(
+            "devcontainer_to_container_config_includes_keepalive_command_by_default",
+        );
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        writeln!(
+            log_file,
+            "checking managed keepalive command for {}",
+            workspace.path().display()
+        )
+        .ok();
+
+        let manager = DevcontainerManager::with_runtime(
+            minimal_config(),
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker");
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+
+        let expected_command = devcontainer_keepalive_command();
+        assert_eq!(
+            &container_config.command,
+            &expected_command,
+            "managed devcontainers must override image default CMD with the keepalive command. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+        assert_eq!(container_config.command[0], "sh");
+        assert_eq!(container_config.command[1], "-c");
+        assert!(
+            container_config.command[2].contains("sleep 2147483647"),
+            "keepalive command should be long-lived and POSIX-shell compatible. \
              log={} ({} bytes)",
             log_path.display(),
             log_size(&log_path)

@@ -39,6 +39,15 @@ pub struct ContainerConfig {
     /// Container image to use.
     pub image: ImageSpec,
 
+    /// Optional command override to run as the container command.
+    ///
+    /// These argv elements are appended after the image reference in
+    /// `docker run`/`podman run` arguments. Leave empty to use the image's
+    /// default `CMD`. Values are passed as separate arguments and are not
+    /// shell-joined by the host runtime wrapper.
+    #[serde(default)]
+    pub command: Vec<String>,
+
     /// Filesystem mounts (workspace, caches, secrets).
     pub mounts: Vec<MountSpec>,
 
@@ -185,6 +194,7 @@ mod tests {
                 build_context: None,
                 import_path: None,
             },
+            command: vec![],
             mounts: vec![],
             network: NetworkSpec {
                 name: "test-net".to_string(),

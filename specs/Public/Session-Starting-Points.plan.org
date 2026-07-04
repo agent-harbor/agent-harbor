@@ -3661,6 +3661,7 @@
        - Completed: provider-native launch outcomes now distinguish executor-visible local workspace handoff from remote REST access-point handoff; REST `TaskExecutor::provision_workspace` carries that distinction internally with a typed local-vs-remote provisioning outcome. Remote dirty launches validate a usable target REST URL and workspace identity before remote delta application, apply the source-only delta through `/api/v1/delta/apply`, and return the remote handoff without treating the remote workspace identity as a host-local path.
        - Completed: after a remote dirty source-only delta handoff, REST `TaskExecutor::start_task` now dispatches task creation to the target REST access point, preserves the source session's selected dirty starting-point metadata, records completed status/delegation events, and avoids spawning a host-local agent process.
        - Completed: explicit cross-environment `--starting-point dirty` no longer falls through to the legacy filesystem `dirty` selector when no source-matching dirty image-backed record exists.
+       - Completed prerequisite: `ah-container-runtime::lifecycle::ContainerConfig` now carries an argv-preserving `command` override, Docker/Podman append it after the image reference, and managed devcontainer starts use a POSIX keepalive command so future concrete devcontainer provider-native launchers can keep the container alive while bootstrapping the REST access point.
        - Missing: concrete Docker/QEMU/cloud provider-native launchers are not wired into production/default dependencies, so no production launcher yet materializes a runtime workspace or returns an actual target REST URL.
      - [-] Support specific image-backed starting-point IDs
        - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; default runtime launch still fails closed when no provider-native launcher is configured.
@@ -3703,6 +3704,20 @@
        mocks: in-memory database, mock image backend, fake provider-native image launcher
        status: passed
        verification: `just test-rust-single test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
+
+     - test_name: test_build_run_args_command_override_after_image_preserves_boundaries
+       description: Docker/Podman `run` args append a `ContainerConfig.command` override after the image reference and preserve each command element as its own argv boundary.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-package ah-container-runtime build_run_args` passed 6 matching tests, 0 failed, 0 ignored; nextest reported 80 skipped by filter.
+
+     - test_name: devcontainer_to_container_config_includes_keepalive_command_by_default
+       description: Managed devcontainer config generation sets the default command override to the POSIX keepalive command needed before concrete provider-native devcontainer launchers bootstrap the REST access point.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-package ah-devcontainer keepalive` passed 1 matching test, 0 failed, 0 ignored; nextest reported 69 skipped by filter.
 
      - test_name: test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome
        description: A selected image-backed devcontainer artifact whose launcher returns only target REST access metadata produces a typed remote REST provisioning outcome without creating or returning a host-local workspace path.
@@ -4051,6 +4066,8 @@
       - `just test-rust-package ah-rest-server --lib test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches` passed 4 tests, 0 ignored.
       - `just test-rust-package ah-rest-server test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
       - `just test-rust-package ah-rest-server test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_applier` passed 1 test, 0 ignored.
+      - `just test-rust-package ah-container-runtime build_run_args` passed 6 matching tests, 0 failed, 0 ignored; nextest reported 80 skipped by filter.
+      - `just test-rust-package ah-devcontainer keepalive` passed 1 matching test, 0 failed, 0 ignored; nextest reported 69 skipped by filter.
       - `just fmt-rust-check` passed.
       - `just lint-rust` passed.
       - `cargo fmt --check` passed.
@@ -4086,12 +4103,16 @@
      - crates/ah-rest-server/src/dependencies.rs
      - crates/ah-rest-api-contract/src/types.rs
      - crates/ah-rest-server/src/models.rs
+     - crates/ah-container-runtime/src/lifecycle.rs
+     - crates/ah-container-runtime/src/docker.rs
+     - crates/ah-devcontainer/src/manager.rs
      - js-libs/rest-client/src/types.ts
      - webui/shared/src/viewmodel/task-details-session-resolution-vm.ts
 
 *** Outstanding Tasks
     - Wire concrete Docker/QEMU/cloud Layer-4 builders into daemon production branch-maintenance and launch dependencies; default services still use `UnsupportedLayer4ArtifactBuilder`, and launch-time build-on-miss remains unconfigured by default until then.
     - Wire concrete Docker/QEMU/cloud provider-native image launchers into REST/default production dependencies; default task-launch dependencies remain fail-closed until then.
+    - Use the new container command override and managed devcontainer keepalive support when wiring concrete Docker/Podman provider-native OCI launchers; this slice only enables reliable managed container lifetime and does not wire those launchers.
     - Wire concrete Docker/QEMU/cloud provider-native launchers to return real target REST access-point metadata and compatible workspace identities for remote handoffs; the REST executor dispatcher seam is wired and tested with fakes, but production launchers still do not provide concrete target access points.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Wire concrete provider-native launchers to expose target REST access metadata for `/api/v1/delta/apply`; the REST source-only delta client/applier path is implemented but remains fail-closed until launchers return actual URLs.
