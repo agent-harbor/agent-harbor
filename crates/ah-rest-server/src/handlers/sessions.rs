@@ -56,7 +56,7 @@ use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{self, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
@@ -566,6 +566,17 @@ fn event_label(event: &SessionEvent) -> String {
     }
 }
 
+fn event_timeline_description(event: &SessionEvent) -> Option<String> {
+    match event {
+        SessionEvent::Log(event) => {
+            let message = String::from_utf8_lossy(&event.message);
+            let trimmed = message.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
 fn slugify_label(label: &str) -> String {
     let mut slug = String::new();
     let mut previous_dash = false;
@@ -1039,6 +1050,17 @@ fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
     live_agent_record_out_file_impl(session_id)
 }
 
+fn live_codex_session_file_for_session(
+    session_id: &str,
+    workspace_path: &FsPath,
+) -> Option<PathBuf> {
+    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
+        return None;
+    }
+
+    live_codex_session_file_for_session_impl(session_id, workspace_path)
+}
+
 #[cfg(target_os = "linux")]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -1076,37 +1098,43 @@ fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return None;
-    };
-
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(pid_text) = file_name.to_str() else {
-            continue;
-        };
-        if pid_text.parse::<u32>().is_err() {
-            continue;
-        }
-
-        let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if bytes.is_empty() {
-            continue;
-        }
-
-        let cmdline = bytes
-            .split(|byte| *byte == 0)
-            .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect::<Vec<_>>();
+    for (_, cmdline) in linux_process_cmdlines() {
         if let Some(out_file) = agent_record_out_file_for_session(&cmdline, session_id) {
             return Some(out_file);
         }
     }
 
     None
+}
+
+#[cfg(target_os = "linux")]
+fn live_codex_session_file_for_session_impl(
+    session_id: &str,
+    workspace_path: &FsPath,
+) -> Option<PathBuf> {
+    let recorder_pid = linux_process_cmdlines().into_iter().find_map(|(pid, cmdline)| {
+        agent_record_cmdline_matches_session(&cmdline, session_id).then_some(pid)
+    })?;
+
+    linux_descendant_pids(recorder_pid)
+        .into_iter()
+        .filter_map(|pid| {
+            let env = linux_process_env(pid)?;
+            let pwd = env.get("PWD").map(PathBuf::from);
+            if pwd.as_deref() != Some(workspace_path) {
+                return None;
+            }
+            if let Some(session_file) = linux_codex_session_file_from_process(pid) {
+                return Some(session_file);
+            }
+            let home = env.get("HOME").map(PathBuf::from)?;
+            newest_codex_session_file(&home)
+        })
+        .max_by_key(|path| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1137,6 +1165,143 @@ fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
         let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
         agent_record_out_file_for_session(&args, session_id)
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_codex_session_file_for_session_impl(
+    _session_id: &str,
+    _workspace_path: &FsPath,
+) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_cmdlines() -> Vec<(u32, Vec<String>)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let bytes = fs::read(entry.path().join("cmdline")).ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            let cmdline = bytes
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect::<Vec<_>>();
+            Some((pid, cmdline))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_descendant_pids(root_pid: u32) -> Vec<u32> {
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(parent_pid) = linux_process_parent_pid(pid) else {
+            continue;
+        };
+        children_by_parent.entry(parent_pid).or_default().push(pid);
+    }
+
+    let mut descendants = Vec::new();
+    let mut queue = VecDeque::from([root_pid]);
+    while let Some(parent_pid) = queue.pop_front() {
+        let Some(children) = children_by_parent.get(&parent_pid) else {
+            continue;
+        };
+        for child in children {
+            descendants.push(*child);
+            queue.push_back(*child);
+        }
+    }
+    descendants
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_parent_pid(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("PPid:").and_then(|value| value.trim().parse::<u32>().ok())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_env(pid: u32) -> Option<HashMap<String, String>> {
+    let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let mut env = HashMap::new();
+    for item in bytes.split(|byte| *byte == 0).filter(|item| !item.is_empty()) {
+        let text = String::from_utf8_lossy(item);
+        let Some((name, value)) = text.split_once('=') else {
+            continue;
+        };
+        env.insert(name.to_string(), value.to_string());
+    }
+    Some(env)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_codex_session_file_from_process(pid: u32) -> Option<PathBuf> {
+    let entries = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .filter(|path| is_codex_native_session_file(path))
+        .max_by_key(|path| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        })
+}
+
+fn newest_codex_session_file(native_home: &FsPath) -> Option<PathBuf> {
+    let root = native_home.join(".codex").join("sessions");
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    collect_codex_session_files(&root, &mut newest);
+    newest.map(|(_, path)| path)
+}
+
+fn collect_codex_session_files(dir: &FsPath, newest: &mut Option<(SystemTime, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            collect_codex_session_files(&path, newest);
+            continue;
+        }
+        if !is_codex_native_session_file(&path) {
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(current, _)| modified > *current) {
+            *newest = Some((modified, path));
+        }
+    }
+}
+
+fn is_codex_native_session_file(path: &FsPath) -> bool {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+
+    (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
+        || file_name.ends_with(".rollout.jsonl")
 }
 
 fn agent_record_cmdline_matches_session(args: &[String], session_id: &str) -> bool {
@@ -1499,6 +1664,10 @@ async fn build_timeline_data(
     let internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
 
     let mut events = load_session_events(state, session_id).await;
+    events.extend(load_live_native_session_log_events(
+        session_id,
+        &internal_session.session,
+    ));
     events.sort_by_key(SessionEvent::timestamp);
 
     let mut snapshots = state
@@ -1609,27 +1778,8 @@ async fn build_timeline_data(
         });
     }
 
-    let mut moments = Vec::new();
-    let mut moment_ids = HashSet::new();
-    for (idx, event) in events.iter().enumerate() {
-        let timestamp = event.timestamp();
-        let event_time = session_event_datetime(event).unwrap_or(base_time);
-        let snapshot = nearest_snapshot_for_event(timestamp, &snapshots);
-        let id = format!("event-{idx}");
-        moment_ids.insert(id.clone());
-        moments.push(SessionMoment {
-            id,
-            ts: relative_seconds(base_time, event_time),
-            label: event_label(event),
-            kind: "event".to_string(),
-            type_: event_kind(event).to_string(),
-            description: None,
-            fs_snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
-            snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
-            event_index: Some(idx),
-            event_timestamp: Some(timestamp),
-        });
-    }
+    let mut moments = session_event_timeline_moments(&events, &snapshots, base_time);
+    let mut moment_ids = moments.iter().map(|moment| moment.id.clone()).collect::<HashSet<_>>();
 
     for snapshot in &fs_snapshots {
         let moment_id = snapshot.moment_id.clone().unwrap_or_else(|| snapshot.id.clone());
@@ -1677,6 +1827,34 @@ async fn build_timeline_data(
         base_time,
         duration_sec,
     })
+}
+
+fn session_event_timeline_moments(
+    events: &[SessionEvent],
+    snapshots: &[SnapshotMetadata],
+    base_time: DateTime<Utc>,
+) -> Vec<SessionMoment> {
+    events
+        .iter()
+        .enumerate()
+        .map(|(idx, event)| {
+            let timestamp = event.timestamp();
+            let event_time = session_event_datetime(event).unwrap_or(base_time);
+            let snapshot = nearest_snapshot_for_event(timestamp, snapshots);
+            SessionMoment {
+                id: format!("event-{idx}"),
+                ts: relative_seconds(base_time, event_time),
+                label: event_label(event),
+                kind: "event".to_string(),
+                type_: event_kind(event).to_string(),
+                description: event_timeline_description(event),
+                fs_snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
+                snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
+                event_index: Some(idx),
+                event_timestamp: Some(timestamp),
+            }
+        })
+        .collect()
 }
 
 fn timeline_elapsed_time(data: &TimelineData) -> f64 {
@@ -5286,19 +5464,19 @@ pub async fn get_session_logs(
     Path(session_id): Path<String>,
     Query(query): Query<LogQuery>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    let mut logs = state.session_store.get_session_logs(&session_id, &query).await?;
-    if logs.is_empty() {
-        logs = state
-            .session_store
-            .get_session_events(&session_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(session_event_log_entry)
-            .collect();
-    }
+    let stored_logs = state.session_store.get_session_logs(&session_id, &query).await?;
+    let event_logs = load_session_events(&state, &session_id)
+        .await
+        .into_iter()
+        .filter_map(session_event_log_entry)
+        .collect();
+    let mut logs = merge_session_log_sources(stored_logs, event_logs);
+    logs = merge_session_log_sources(
+        logs,
+        load_live_native_session_log_entries(&session_id, &internal_session.session),
+    );
     if logs.is_empty() {
         logs = load_conversation_export_events(&state, &session_id)
             .await
@@ -5429,6 +5607,95 @@ fn executor_session_log_to_entry(
     let payload = B64.decode(entry.payload_b64.as_bytes()).ok()?;
     let event = serde_json::from_slice::<SessionEvent>(&payload).ok()?;
     session_event_log_entry(event)
+}
+
+fn load_live_native_session_log_entries(session_id: &str, session: &Session) -> Vec<LogEntry> {
+    if session.agent.agent.software != AgentSoftware::Codex {
+        return Vec::new();
+    }
+
+    let workspace_path = FsPath::new(&session.workspace.mount_path);
+    live_codex_session_file_for_session(session_id, workspace_path)
+        .and_then(|path| codex_native_session_log_entries(&path).ok())
+        .unwrap_or_default()
+}
+
+fn load_live_native_session_log_events(session_id: &str, session: &Session) -> Vec<SessionEvent> {
+    live_native_session_log_entries_to_events(load_live_native_session_log_entries(
+        session_id, session,
+    ))
+}
+
+fn live_native_session_log_entries_to_events(logs: Vec<LogEntry>) -> Vec<SessionEvent> {
+    logs.into_iter()
+        .map(|log| {
+            SessionEvent::log(
+                session_log_level_from_domain(log.level),
+                log.message,
+                None,
+                u64::try_from(log.ts.timestamp_millis()).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn session_log_level_from_domain(level: LogLevel) -> SessionLogLevel {
+    match level {
+        LogLevel::Error => SessionLogLevel::Error,
+        LogLevel::Warn => SessionLogLevel::Warn,
+        LogLevel::Info => SessionLogLevel::Info,
+        LogLevel::Debug | LogLevel::Trace => SessionLogLevel::Debug,
+    }
+}
+
+fn codex_native_session_log_entries(path: &FsPath) -> std::io::Result<Vec<LogEntry>> {
+    let contents = fs::read_to_string(path)?;
+    Ok(contents.lines().filter_map(codex_native_session_log_entry).collect())
+}
+
+fn codex_native_session_log_entry(line: &str) -> Option<LogEntry> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("event_msg") {
+        return None;
+    }
+    let payload = value.get("payload")?;
+    if payload.get("type").and_then(serde_json::Value::as_str) != Some("agent_message") {
+        return None;
+    }
+    let message = payload.get("message")?.as_str()?.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let ts = value
+        .get("timestamp")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now);
+
+    Some(LogEntry {
+        level: LogLevel::Info,
+        message: format!("[codex:agent] {message}"),
+        ts,
+    })
+}
+
+fn merge_session_log_sources(
+    stored_logs: Vec<LogEntry>,
+    event_logs: Vec<LogEntry>,
+) -> Vec<LogEntry> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(stored_logs.len() + event_logs.len());
+
+    for log in stored_logs.into_iter().chain(event_logs) {
+        let key = (log.level.clone(), log.message.clone(), log.ts);
+        if seen.insert(key) {
+            merged.push(log);
+        }
+    }
+    merged.sort_by(|left, right| left.ts.cmp(&right.ts));
+
+    merged
 }
 
 fn apply_log_query(logs: &mut Vec<LogEntry>, query: &LogQuery) {
@@ -5609,6 +5876,180 @@ mod session_logs_tests {
 
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].message, "latest warn");
+    }
+
+    #[test]
+    fn session_logs_merge_event_rows_before_tailing() {
+        let log_path = write_test_log(
+            "session-logs-merge-event-rows-before-tailing",
+            "verifies ah session logs --tail can follow event-derived live rows when stale stored rows exist\n",
+        );
+        let base = DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let duplicate = LogEntry {
+            level: LogLevel::Info,
+            message: "[session-file:agent] stale stored row".to_string(),
+            ts: base,
+        };
+        let mut logs = merge_session_log_sources(
+            vec![duplicate.clone()],
+            vec![
+                duplicate.clone(),
+                LogEntry {
+                    level: LogLevel::Info,
+                    message: "[session-file:agent] live dogfood progress".to_string(),
+                    ts: base + chrono::Duration::seconds(30),
+                },
+            ],
+        );
+        logs = merge_session_log_sources(
+            logs,
+            vec![LogEntry {
+                level: LogLevel::Info,
+                message: "[codex:agent] older native row".to_string(),
+                ts: base - chrono::Duration::seconds(30),
+            }],
+        );
+
+        apply_log_query(
+            &mut logs,
+            &LogQuery {
+                tail: Some(1),
+                level: None,
+                since: None,
+            },
+        );
+
+        assert_eq!(
+            logs.len(),
+            1,
+            "unexpected merged logs; {}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            logs[0].message,
+            "[session-file:agent] live dogfood progress",
+            "tailing must not stop at stale stored log rows when newer session events exist; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn codex_native_session_log_entries_extract_agent_messages() {
+        let log_path = write_test_log(
+            "codex-native-session-log-entries",
+            "verifies live Codex JSONL agent messages become session log entries\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let session_file = temp.path().join("rollout-2026-07-04T10-09-49-session.jsonl");
+        fs::write(
+            &session_file,
+            r#"{"timestamp":"2026-07-04T10:09:48.000Z","type":"event_msg","payload":{"type":"token_count"}}"#
+                .to_string()
+                + "\n"
+                + r#"{"timestamp":"2026-07-04T10:09:49.567Z","type":"event_msg","payload":{"type":"agent_message","message":"I will verify the live log path."}}"#
+                + "\n",
+        )
+        .expect("write codex session file");
+
+        let logs = codex_native_session_log_entries(&session_file).unwrap_or_else(|err| {
+            panic!(
+                "Codex native log extraction should parse fixture: {err}; {}",
+                log_failure_hint(&log_path)
+            )
+        });
+
+        assert_eq!(
+            logs.len(),
+            1,
+            "unexpected log rows; {}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            logs[0].message,
+            "[codex:agent] I will verify the live log path."
+        );
+        assert_eq!(logs[0].ts.timestamp_millis(), 1_783_159_789_567);
+    }
+
+    #[test]
+    fn codex_native_log_events_render_as_timeline_log_moments() {
+        let log_path = write_test_log(
+            "codex-native-log-events-render-as-timeline-moments",
+            "verifies WebUI timeline hydration receives live Codex progress as log moments\n",
+        );
+        let base = DateTime::<Utc>::from_timestamp_millis(1_783_159_000_000).unwrap();
+        let ts = DateTime::<Utc>::from_timestamp_millis(1_783_159_789_567).unwrap();
+        let message = format!("[codex:agent] {}", vec!["live progress"; 12].join(" "));
+        let events = live_native_session_log_entries_to_events(vec![LogEntry {
+            level: LogLevel::Info,
+            message: message.clone(),
+            ts,
+        }]);
+
+        let moments = session_event_timeline_moments(&events, &[], base);
+
+        assert_eq!(
+            moments.len(),
+            1,
+            "unexpected timeline moments; {}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(moments[0].type_, "log");
+        assert_eq!(moments[0].event_timestamp, Some(1_783_159_789_567));
+        assert_eq!(moments[0].description.as_deref(), Some(message.as_str()));
+        assert_eq!(
+            moments[0].label,
+            message.chars().take(80).collect::<String>(),
+            "timeline label remains compact while description keeps full monitor text; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_codex_session_file_from_process_reads_open_rollout_fd() {
+        let log_path = write_test_log(
+            "linux-codex-session-file-from-process",
+            "verifies live Codex fallback prefers the rollout JSONL opened by the agent process\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let session_file = temp.path().join("rollout-2026-07-04T10-09-49-session.jsonl");
+        fs::write(&session_file, "{}\n").expect("write codex session file");
+        let _open_file = fs::File::open(&session_file).expect("open codex session file");
+
+        let selected = linux_codex_session_file_from_process(std::process::id());
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(session_file.as_path()),
+            "live Codex session discovery should use open file descriptors before scanning HOME; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn newest_codex_session_file_prefers_latest_rollout_under_isolated_home() {
+        let log_path = write_test_log(
+            "newest-codex-session-file",
+            "verifies live Codex fallback reads the latest rollout under the child HOME\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join(".codex/sessions/2026/07/04");
+        fs::create_dir_all(&root).expect("create codex session root");
+        let older = root.join("rollout-2026-07-04T10-00-00-old.jsonl");
+        let newer = root.join("rollout-2026-07-04T10-10-00-new.jsonl");
+        fs::write(&older, "{}\n").expect("write old rollout");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&newer, "{}\n").expect("write new rollout");
+
+        let selected = newest_codex_session_file(temp.path());
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(newer.as_path()),
+            "newest rollout selection should stay inside the isolated Codex home; {}",
+            log_failure_hint(&log_path)
+        );
     }
 
     /// Bug A regression (2026-05-30 platform security campaign):
