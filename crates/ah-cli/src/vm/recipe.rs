@@ -2503,9 +2503,11 @@ tags = ["latest"]
     }
 
     #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
     fn run_vm_build_against_mock_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
         write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
         // With the canonical `.ah/vm-recipe.toml` layout, `script =
         // "first.sh"` resolves against the project root (the parent
@@ -2532,9 +2534,11 @@ tags = ["latest"]
     }
 
     #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
     fn run_vm_build_json_reports_image_cache_key_and_stages() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
         write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
         write_file(&root.join("first.sh"), "#!/bin/sh\necho first\n");
 
