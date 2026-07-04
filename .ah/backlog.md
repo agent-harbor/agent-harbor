@@ -777,6 +777,23 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. The interrupted shared-target attempt was environment contention only; the isolated rerun reached the same selected tests and passed.
    - Remaining failures: expected unresolved drops from 78 to 57 before a fresh `just test-rust`.
 
+1.54 completed - Expected-events proxy notification socket path:
+   - Root cause: the expected-events proxy-chain tests created the notification socket under the campaign's long `TMPDIR`. In `e2e_expected_events_taskmanager_integration`, the frontend `llm-api-proxy proxy` process exited before its health endpoint started because `/home/.../.aht-*/run-*/.tmp*/expected-events-integration.sock` was 109 bytes and failed Unix-domain bind with `path must be shorter than SUN_LEN`.
+   - Closed: `acp-client-runs-scenario::expected_events::e2e_expected_events_taskmanager_integration`.
+   - Changed files: `tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs`, `.ah/backlog.md`.
+   - Regression coverage: the shared expected-events fixture now creates socket-bearing temp directories under short `/tmp` roots on Unix while preserving the existing non-Unix tempdir path; the full `expected_events` integration binary covers all four proxy-chain tests that use the notification socket helper.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario e2e_expected_events_taskmanager_integration` reproduced the original health-check failure: 1 run, 0 passed, 1 failed, 966 skipped.
+     - `RUST_LOG=debug CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario e2e_expected_events_taskmanager_integration --no-capture` confirmed the backend became healthy and the frontend proxy exited before health while using a long notification socket path.
+     - Direct proxy-mode startup with that notification socket path printed `Failed to bind notification socket: path must be shorter than SUN_LEN`.
+     - `cargo fmt --package acp-client-runs-scenario --check` passed.
+     - `git diff --check -- tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs` passed.
+     - `RUST_LOG=debug CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario e2e_expected_events_taskmanager_integration --no-capture` passed after the fixture change: 1 run, 1 passed, 966 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario --test expected_events` passed: 9 run, 9 passed, 0 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the final focused run reported the auto-detected `single` profile green: 10 total, 10 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 57 to 56 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -787,7 +804,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 57 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 56 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -815,12 +832,14 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Closed in 1.51: daemon serve alias deprecation/readiness smoke test.
    - Closed in 1.52: all four daemon REST listing/restart failures from the July 4 baseline.
    - Closed in 1.53: ACP local harness, matrix, session-writer, event-capture, and multi-turn recorder-readiness failures that were downstream of the socket/runtime-root fixes.
-   - Remaining evidence: expected-events proxy health, REST harness timeout, and real-agent timeout entries still need focused reruns before they can be classified.
-   - Next pass: target the expected-events proxy health or REST harness timeout layer, then rerun full Rust when the remaining clusters are exhausted.
+   - Closed in 1.54: expected-events proxy health failure from a too-long notification socket path.
+   - Remaining evidence: REST harness timeout and real-agent timeout entries still need focused reruns before they can be classified.
+   - Next pass: target the narrowest REST harness timeout, then rerun full Rust when the remaining clusters are exhausted.
 2. high - ACP/local-task recorder readiness cascade:
    - Closed in 1.53: local harness, matrix, session-writer, event-capture, and multi-turn entries no longer reproduce.
-   - Remaining evidence: `expected_events::e2e_expected_events_taskmanager_integration` proxy health failure and sparse REST harness / real-agent timeout entries from the July 4 baseline.
-   - Next pass: rerun the expected-events proxy health failure or the narrowest REST harness timeout to determine whether a separate TaskManager/proxy readiness issue remains.
+   - Closed in 1.54: expected-events proxy health failure caused by the same long harness socket path class.
+   - Remaining evidence: sparse REST harness / real-agent timeout entries from the July 4 baseline.
+   - Next pass: rerun the narrowest REST harness timeout to determine whether a separate TaskManager/proxy readiness issue remains.
 3. high - SQLite pool/resource timeout cluster:
    - Evidence: `interrupted_subagent_claude_code` and `matrix_permission_file` report SQLite pool migration/open-connection timeouts; activation-store, browser-cookie, AgentFS, and REST/browser tests timed out under the same baseline load. The former `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` evidence passed in 1.52 and is no longer counted here.
    - Next pass: classify which failures reproduce alone versus under full-suite resource pressure; do not mark as environment-only until focused reruns prove it.

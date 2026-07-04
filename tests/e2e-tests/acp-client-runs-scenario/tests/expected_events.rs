@@ -52,6 +52,25 @@ use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+/// Create a temporary directory suitable for Unix-domain socket paths.
+///
+/// The campaign harness can set `TMPDIR` to a deep `.agent-harbor/.aht-*`
+/// directory. Notification sockets created below that root can exceed Unix
+/// `sun_path` limits before the proxy starts, so Unix tests keep only the
+/// socket-bearing directory under `/tmp`.
+fn notification_socket_tempdir() -> Result<TempDir> {
+    #[cfg(unix)]
+    {
+        TempDir::with_prefix_in("ah-expected-events-", "/tmp")
+            .context("Failed to create short notification socket temp dir")
+    }
+
+    #[cfg(not(unix))]
+    {
+        TempDir::new().context("Failed to create notification socket temp dir")
+    }
+}
+
 /// Initialize logging for tests
 fn init_logging() {
     let _ = tracing_subscriber::fmt()
@@ -432,7 +451,7 @@ async fn e2e_proxy_chain_expected_events_simple() -> Result<()> {
     );
 
     // Create temp directory for notification socket
-    let temp_dir = TempDir::new().context("Failed to create temp dir")?;
+    let temp_dir = notification_socket_tempdir()?;
     let socket_path = temp_dir.path().join("expected-events.sock");
 
     // Allocate ports for both proxies
@@ -574,7 +593,7 @@ async fn e2e_proxy_chain_expected_events_multi_tool() -> Result<()> {
     );
 
     // Create temp directory for notification socket
-    let temp_dir = TempDir::new().context("Failed to create temp dir")?;
+    let temp_dir = notification_socket_tempdir()?;
     let socket_path = temp_dir.path().join("expected-events-multi.sock");
 
     // Allocate ports
@@ -702,7 +721,7 @@ async fn e2e_proxy_chain_expected_events_cross_style() -> Result<()> {
     );
 
     // Create temp directory for notification socket
-    let temp_dir = TempDir::new().context("Failed to create temp dir")?;
+    let temp_dir = notification_socket_tempdir()?;
     let socket_path = temp_dir.path().join("expected-events-cross.sock");
 
     // Allocate ports
@@ -853,7 +872,7 @@ async fn e2e_expected_events_taskmanager_integration() -> Result<()> {
     );
 
     // Create temp directory for notification socket
-    let temp_dir = TempDir::new().context("Failed to create temp dir")?;
+    let temp_dir = notification_socket_tempdir()?;
     let socket_path = temp_dir.path().join("expected-events-integration.sock");
 
     // Allocate ports
