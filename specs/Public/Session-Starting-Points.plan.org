@@ -3647,9 +3647,11 @@
 
 *** Deliverables
      - [X] Make `--starting-point auto` consider existing image-backed artifacts in REST task launch
-     - [ ] Make `--starting-point clean` build or select the best clean Layer-4 artifact
-       - Partial: REST launch selects the best existing clean Layer-4 image-backed artifact.
-       - Missing: build-on-miss is not wired because the executor has no Layer-4 builder dependency.
+     - [-] Make `--starting-point clean` build or select the best clean Layer-4 artifact
+       - Completed: REST launch selects the best existing clean Layer-4 image-backed artifact.
+       - Completed: REST `TaskExecutor` now accepts an injectable launch-time `BranchMaintenanceService`; on clean/auto image-backed misses it derives a session repo/ref/runtime key, invokes the service, re-queries the starting-point store, selects the built artifact when present, records `baseSnapshot` / `startingPointSelection`, and then preserves the existing fail-closed no-provider-native-launcher behavior.
+       - Completed: default production task-launch dependencies deliberately leave launch-time build-on-miss unconfigured, so ordinary clean misses do not perform surprise git/network ref resolution through the unsupported branch-maintenance service.
+       - Missing: concrete Docker/QEMU/cloud Layer-4 builders are not wired into daemon production launch dependencies.
      - [ ] Make `--starting-point dirty` use source-only deltas when host and target environment differ
        - Partial: same-environment dirty image artifacts can be selected; cross-environment dirty image selection now fails closed with an explicit source-only-delta unsupported error instead of silently using the wrong artifact.
        - Missing: compute/transfer/apply source-only delta during provider-native image launch.
@@ -3666,7 +3668,8 @@
        - Missing: provider-native image launches are still not wired, so image-backed launch paths cannot yet expose runtime-specific successful launch metadata beyond the selected artifact identity and fallback reason.
      - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
        - Partial: multiple sessions querying the same existing artifact will select the same artifact id.
-       - Missing: shared build-on-miss coordination and provider-native isolated writable workspace launch are not implemented.
+       - Partial: same-key launch-time clean build requests share the branch-maintenance per-key coordination path and select the same built artifact in executor-level tests.
+       - Missing: provider-native isolated writable workspace launch and an end-to-end multi-agent task verification are not implemented.
 
 *** Verification
      - test_name: test_launch_auto_selects_tracked_branch_image
@@ -3675,6 +3678,27 @@
        mocks: mock image backend
        status: passed
        verification: `just test-rust-single test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
+
+     - test_name: test_launch_clean_builds_layer4_on_miss_and_fails_closed
+       description: `--starting-point clean` with no existing matching Layer-4 image invokes the launch-time build service, records and selects one image-backed artifact, exposes `baseSnapshot` / `startingPointSelection`, and then fails closed because provider-native runtime launch is still absent.
+       test_type: integration (mock launch-time Layer-4 builder + task executor)
+       mocks: in-memory database, DB-backed fake Layer-4 catalog, fake branch resolver, fake Layer-4 builder
+       status: passed
+       verification: `just test-rust-single test_launch_clean_builds_layer4_on_miss_and_fails_closed` passed 1 test, 0 ignored.
+
+     - test_name: test_launch_clean_same_key_build_requests_share_layer4_artifact
+       description: Two same-key clean launch misses coordinate through `BranchMaintenanceService`, produce one builder call, record one Layer-4 artifact, and both sessions select the same artifact id before failing closed at provider-native launch.
+       test_type: integration (mock launch-time Layer-4 builder + task executor)
+       mocks: in-memory database, DB-backed fake Layer-4 catalog, gated fake Layer-4 builder
+       status: passed
+       verification: `just test-rust-single test_launch_clean_same_key_build_requests_share_layer4_artifact` passed 1 test, 0 ignored.
+
+     - test_name: test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata
+       description: Launch-time Layer-4 build failure is exposed as an explicit fallback reason, records no misleading image artifact, and leaves image-backed selection metadata unset.
+       test_type: integration (mock failing launch-time Layer-4 builder + task executor)
+       mocks: in-memory database, DB-backed fake Layer-4 catalog, failing fake Layer-4 builder
+       status: passed
+       verification: `just test-rust-single test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata` passed 1 test, 0 ignored.
 
      - test_name: test_launch_specific_image_backed_starting_point
        description: A specific image-backed starting-point ID resolves the expected artifact and fails closed at runtime until provider-native image launch support is wired
@@ -3778,11 +3802,11 @@
        status: passed
 
      - test_name: test_launch_clean_sets_fallback_reason_when_image_artifact_missing
-       description: `--starting-point clean` with no matching image-backed artifact falls back to the filesystem selector and sets first-class session fallback metadata without overloading snapshot IDs.
+       description: `--starting-point clean` with no matching image-backed artifact and no configured launch-time build service falls back to the filesystem selector and sets first-class session fallback metadata without overloading snapshot IDs.
        test_type: integration
        mocks: in-memory database / empty starting-point artifact store
        status: passed
-       verification: `just test-rust-single test_launch_clean_sets_fallback_reason_when_image_artifact_missing` passed 1 test, 0 ignored.
+       verification: `just test-rust-single test_launch_clean_sets_fallback_reason_when_image_artifact_missing` passed 1 test, 0 ignored after asserting the explicit unconfigured build-on-miss fallback reason.
 
      - test_name: test_cli_task_starting_point_auto_preserves_selector
        description: `ah task --starting-point auto` preserves the explicit auto selector instead of dropping to the repository-branch default before REST launch
@@ -3790,6 +3814,15 @@
        mocks: none
        status: passed
        verification: `just test-rust-single test_cli_task_starting_point_auto_preserves_selector` passed 1 test, 0 ignored.
+
+     Evidence run on 2026-07-04:
+      - `just test-rust-single test_launch_clean_builds_layer4_on_miss_and_fails_closed` passed 1 test, 0 ignored.
+      - `just test-rust-single test_launch_clean_same_key_build_requests_share_layer4_artifact` passed 1 test, 0 ignored.
+      - `just test-rust-single test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata` passed 1 test, 0 ignored.
+      - `just test-rust-single test_launch_clean_sets_fallback_reason_when_image_artifact_missing` passed 1 test, 0 ignored.
+      - `just test-rust-single default_task_executor_does_not_wire_unsupported_launch_layer4_service` passed 1 test, 0 ignored.
+      - `cargo fmt --check` passed.
+      - `git diff --check -- $(git diff --name-only | rg -v '^platform$')` passed.
 
      Evidence run on 2026-07-01:
       - Parent verification reported `just lint-rust` passed.
@@ -3815,13 +3848,14 @@
      - crates/ah-local-db/migrations/20260704000001_add_session_starting_point_selection_kind.up.sql
      - crates/ah-local-db/migrations/postgres/20260704000001_add_session_starting_point_selection_kind.up.sql
      - crates/ah-rest-server/src/executor.rs
+     - crates/ah-rest-server/src/dependencies.rs
      - crates/ah-rest-api-contract/src/types.rs
      - crates/ah-rest-server/src/models.rs
      - js-libs/rest-client/src/types.ts
      - webui/shared/src/viewmodel/task-details-session-resolution-vm.ts
 
 *** Outstanding Tasks
-    - Add a launch-time Layer-4 builder dependency or service call so `--starting-point clean` can build on miss and multi-agent launches can coordinate one shared build.
+    - Wire concrete Docker/QEMU/cloud Layer-4 builders into daemon production launch dependencies; launch-time build-on-miss remains unconfigured by default until then.
     - Add a provider-native image launcher abstraction to materialize OCI/local VM/cloud VM artifacts into isolated writable workspaces; keep the current typed fail-closed behavior until then.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Implement source-only dirty delta launch for cross-environment targets using `ah-workspace-delta` compute plus the remote `/delta/apply` endpoint.

@@ -25,7 +25,9 @@ use ah_core::{
     task_manager_wire::{TaskManagerMessage, portable_socket_path, socket_dir},
 };
 use ah_domain_types::starting_point::{
-    ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
+    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
+    StartingPointArtifactKind, StartingPointExecutionEnvironment,
+    StartingPointExecutionEnvironmentKind,
 };
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
@@ -34,6 +36,10 @@ use ah_rest_api_contract::{
     SnapshotReference, StartingPointSelection,
 };
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
+use ah_starting_point::branch_maintenance::{
+    BranchMaintenanceKey, BranchMaintenanceOutcome, BranchMaintenancePolicy,
+    BranchMaintenanceService, RefreshTrigger,
+};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -129,6 +135,11 @@ impl ResolvedStartingPointLaunch {
             Self::UnsupportedDirtySourceOnlyDelta { .. } => None,
         }
     }
+}
+
+enum LaunchLayer4BuildOutcome {
+    Selected(Box<StartingPointRecord>),
+    Unavailable(String),
 }
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
@@ -471,6 +482,13 @@ pub struct TaskExecutor {
     /// This replaces the old SnapshotCache and provides a unified API for creating,
     /// finding, and restoring workspace starting points backed by filesystem snapshots.
     starting_point_provider: Arc<dyn ah_starting_point::StartingPointProvider>,
+    /// Optional launch-time Layer-4 build coordinator for image-backed starts.
+    ///
+    /// When configured, `--starting-point clean` and `auto` misses can reuse the
+    /// branch-maintenance service's per-key serialization before re-querying the
+    /// durable starting-point artifact store. Provider-native runtime launch is
+    /// still intentionally handled by the fail-closed image path below.
+    launch_layer4_build_service: Option<Arc<BranchMaintenanceService>>,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
@@ -595,6 +613,7 @@ impl TaskExecutor {
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
+            launch_layer4_build_service: None,
             provisioning_lock: Arc::new(Mutex::new(())),
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
@@ -620,6 +639,20 @@ impl TaskExecutor {
     /// The actual integration with `provision_workspace()` is planned for a future milestone.
     pub fn starting_point_provider(&self) -> &dyn ah_starting_point::StartingPointProvider {
         self.starting_point_provider.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_launch_layer4_build_service(&self) -> bool {
+        self.launch_layer4_build_service.is_some()
+    }
+
+    /// Configure a launch-time Layer-4 build service for image-backed starts.
+    pub fn with_launch_layer4_build_service(
+        mut self,
+        service: Arc<BranchMaintenanceService>,
+    ) -> Self {
+        self.launch_layer4_build_service = Some(service);
+        self
     }
 
     async fn resolve_session_starting_point_launch(
@@ -679,14 +712,24 @@ impl TaskExecutor {
             return launch_from_record(record);
         }
 
+        let mut miss_reason = image_backed_miss_reason(mode);
+        if matches!(mode, "clean" | "auto") {
+            match self.build_layer4_on_launch_miss(&store, session, repo_url, mode).await? {
+                LaunchLayer4BuildOutcome::Selected(record) => {
+                    return launch_from_record(record.as_ref());
+                }
+                LaunchLayer4BuildOutcome::Unavailable(reason) => {
+                    miss_reason = format!("{miss_reason}; {reason}");
+                }
+            }
+        }
+
         let selector = match mode {
             "dirty" => "dirty",
             "clean" => "clean",
             _ => {
                 return Ok(ResolvedStartingPointLaunch::RepositoryBranch {
-                    fallback_reason: Some(
-                        "no matching image-backed starting point artifact found".to_string(),
-                    ),
+                    fallback_reason: Some(miss_reason),
                 });
             }
         };
@@ -695,10 +738,73 @@ impl TaskExecutor {
             selector: selector.to_string(),
             selected_starting_point_id: None,
             selected_artifact_id: None,
-            fallback_reason: Some(format!(
-                "no matching image-backed {mode} starting point artifact found; using filesystem snapshot selector"
-            )),
+            fallback_reason: Some(format!("{miss_reason}; using filesystem snapshot selector")),
         })
+    }
+
+    async fn build_layer4_on_launch_miss(
+        &self,
+        store: &StartingPointStore<'_>,
+        session: &Session,
+        repo_url: &str,
+        mode: &str,
+    ) -> Result<LaunchLayer4BuildOutcome> {
+        let Some(service) = self.launch_layer4_build_service.as_ref() else {
+            return Ok(LaunchLayer4BuildOutcome::Unavailable(
+                "launch-time Layer-4 build-on-miss is not configured".to_string(),
+            ));
+        };
+        let Some(key) = launch_layer4_build_key(session, repo_url) else {
+            return Ok(LaunchLayer4BuildOutcome::Unavailable(
+                "launch-time Layer-4 build-on-miss is not possible because the session has no supported runtime ref"
+                    .to_string(),
+            ));
+        };
+
+        let refresh = service
+            .refresh(
+                key,
+                BranchMaintenancePolicy::default(),
+                RefreshTrigger::Manual,
+            )
+            .await;
+        let Some(result) = refresh.status.last_result.as_ref() else {
+            return Ok(LaunchLayer4BuildOutcome::Unavailable(
+                "launch-time Layer-4 build-on-miss returned no status result".to_string(),
+            ));
+        };
+
+        match result.outcome {
+            BranchMaintenanceOutcome::Built | BranchMaintenanceOutcome::AlreadyCurrent => {
+                let records = store
+                    .list_by_repo(repo_url)
+                    .await
+                    .with_context(|| format!("re-query starting points for {repo_url}"))?;
+                let selection = match mode {
+                    "clean" => select_clean_launch_record(&records, session),
+                    "auto" => select_auto_launch_record(&records, session),
+                    _ => None,
+                };
+                if let Some(record) = selection {
+                    return Ok(LaunchLayer4BuildOutcome::Selected(Box::new(record.clone())));
+                }
+
+                let reported_artifact = result
+                    .artifact
+                    .as_ref()
+                    .map(|artifact| artifact.artifact_identity.as_str())
+                    .unwrap_or("<none>");
+                Ok(LaunchLayer4BuildOutcome::Unavailable(format!(
+                    "launch-time Layer-4 build-on-miss completed but reported artifact {reported_artifact} was not found as a matching active image-backed {mode} starting point after re-query"
+                )))
+            }
+            BranchMaintenanceOutcome::Failed | BranchMaintenanceOutcome::BackingOff => {
+                Ok(LaunchLayer4BuildOutcome::Unavailable(format!(
+                    "launch-time Layer-4 build-on-miss failed: {}",
+                    result.message
+                )))
+            }
+        }
     }
 
     /// Ensure the task manager socket listener is running to receive recorder connections.
@@ -979,6 +1085,7 @@ impl TaskExecutor {
             running_tasks: Arc::clone(&self.running_tasks),
             max_concurrent_tasks: self.max_concurrent_tasks,
             starting_point_provider: Arc::clone(&self.starting_point_provider),
+            launch_layer4_build_service: self.launch_layer4_build_service.clone(),
             provisioning_lock: Arc::clone(&self.provisioning_lock),
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
@@ -4138,6 +4245,78 @@ fn repo_from_selector(selector: Option<&str>) -> Option<&str> {
         .map(|(_, repo)| repo)
 }
 
+fn image_backed_miss_reason(mode: &str) -> String {
+    match mode {
+        "auto" => "no matching image-backed starting point artifact found".to_string(),
+        other => format!("no matching image-backed {other} starting point artifact found"),
+    }
+}
+
+fn launch_layer4_build_key(session: &Session, repo_url: &str) -> Option<BranchMaintenanceKey> {
+    let ref_name = launch_layer4_ref_name(session)?;
+    let (environment, artifact_kind) = launch_layer4_environment(session)?;
+    Some(BranchMaintenanceKey {
+        project: launch_layer4_project(session, repo_url),
+        repo_url: repo_url.to_string(),
+        ref_name,
+        environment,
+        architecture: StartingPointArchitecture::current(),
+        artifact_kind,
+    })
+}
+
+fn launch_layer4_project(session: &Session, repo_url: &str) -> String {
+    session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| repo_url.to_string())
+}
+
+fn launch_layer4_ref_name(session: &Session) -> Option<String> {
+    if let Some(branch) =
+        session.vcs.branch.as_deref().map(str::trim).filter(|branch| !branch.is_empty())
+    {
+        return Some(if branch.starts_with("refs/") {
+            branch.to_string()
+        } else {
+            format!("refs/heads/{branch}")
+        });
+    }
+
+    session
+        .vcs
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|commit| !commit.is_empty())
+        .map(str::to_string)
+}
+
+fn launch_layer4_environment(
+    session: &Session,
+) -> Option<(StartingPointExecutionEnvironment, StartingPointArtifactKind)> {
+    match session.runtime.runtime_type {
+        RuntimeType::Local => Some((
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalHost,
+                name: "host".to_string(),
+            },
+            StartingPointArtifactKind::OciImage,
+        )),
+        RuntimeType::Devcontainer => Some((
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                name: "devcontainer".to_string(),
+            },
+            StartingPointArtifactKind::OciImage,
+        )),
+        RuntimeType::Disabled => None,
+    }
+}
+
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
     match session.tenant_id.as_deref() {
         Some(tenant_id) => Ok(TenantContext::new(
@@ -4367,15 +4546,21 @@ mod tests {
     use ah_local_db::{Database, RecordLayer4BranchStartingPointArtifactParams};
     use ah_rest_api_contract::{
         CreateTaskRequest, LlmApiStyle, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-        SandboxConfig, SandboxLimits,
+        SandboxConfig, SandboxLimits, StartingPointSelectionKind,
     };
+    use ah_starting_point::branch_maintenance::{
+        BranchMaintenanceError, BranchMaintenanceService, BranchRefResolver, Layer4ArtifactBuilder,
+        Layer4ArtifactCatalog, Layer4ArtifactSummary, Layer4BuildRequest,
+    };
+    use async_trait::async_trait;
     use clap::Parser;
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tempfile;
     use tokio::io::AsyncWriteExt;
-    use tokio::sync::oneshot;
+    use tokio::sync::{Notify, oneshot};
     use tokio::time::timeout;
     use url::Url;
 
@@ -7245,6 +7430,280 @@ mod tests {
         Ok(log_dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4())))
     }
 
+    struct M64LaunchResolver {
+        commit: String,
+    }
+
+    #[async_trait]
+    impl BranchRefResolver for M64LaunchResolver {
+        async fn fetch_and_resolve(
+            &self,
+            _repo_url: &str,
+            _ref_name: &str,
+        ) -> Result<String, BranchMaintenanceError> {
+            Ok(self.commit.clone())
+        }
+    }
+
+    struct M64LaunchDbCatalog {
+        db: Arc<Database>,
+        tenant: TenantContext,
+    }
+
+    #[async_trait]
+    impl Layer4ArtifactCatalog for M64LaunchDbCatalog {
+        async fn find_valid_artifact(
+            &self,
+            key: &BranchMaintenanceKey,
+            resolved_source_commit: &str,
+            stale_after: Duration,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<Layer4ArtifactSummary>, BranchMaintenanceError> {
+            let store = StartingPointStore::new(self.db.pool(), &self.tenant);
+            let records = store.list_by_repo(&key.repo_url).await.map_err(|error| {
+                BranchMaintenanceError::Catalog {
+                    repo_url: key.repo_url.clone(),
+                    ref_name: key.ref_name.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+
+            Ok(records
+                .iter()
+                .filter(|record| {
+                    m64_record_matches_launch_key(record, key, Some(resolved_source_commit))
+                })
+                .filter_map(m64_summary_from_record)
+                .filter(|artifact| {
+                    now.signed_duration_since(artifact.created_at)
+                        <= chrono::Duration::from_std(stale_after).unwrap_or_default()
+                })
+                .max_by_key(|artifact| artifact.created_at))
+        }
+
+        async fn latest_valid_artifact(
+            &self,
+            key: &BranchMaintenanceKey,
+        ) -> Result<Option<Layer4ArtifactSummary>, BranchMaintenanceError> {
+            let store = StartingPointStore::new(self.db.pool(), &self.tenant);
+            let records = store.list_by_repo(&key.repo_url).await.map_err(|error| {
+                BranchMaintenanceError::Catalog {
+                    repo_url: key.repo_url.clone(),
+                    ref_name: key.ref_name.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+
+            Ok(records
+                .iter()
+                .filter(|record| m64_record_matches_launch_key(record, key, None))
+                .filter_map(m64_summary_from_record)
+                .max_by_key(|artifact| artifact.created_at))
+        }
+    }
+
+    struct M64BuildGate {
+        started: Notify,
+        release: Notify,
+    }
+
+    impl M64BuildGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                started: Notify::new(),
+                release: Notify::new(),
+            })
+        }
+
+        async fn wait_started(&self) {
+            self.started.notified().await;
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    struct M64LaunchLayer4Builder {
+        db: Arc<Database>,
+        tenant: TenantContext,
+        calls: AtomicUsize,
+        fail_message: tokio::sync::Mutex<Option<String>>,
+        gate: Option<Arc<M64BuildGate>>,
+    }
+
+    impl M64LaunchLayer4Builder {
+        fn new(db: Arc<Database>) -> Arc<Self> {
+            Self::with_options(db, None, None)
+        }
+
+        fn failing(db: Arc<Database>, message: impl Into<String>) -> Arc<Self> {
+            Self::with_options(db, Some(message.into()), None)
+        }
+
+        fn gated(db: Arc<Database>, gate: Arc<M64BuildGate>) -> Arc<Self> {
+            Self::with_options(db, None, Some(gate))
+        }
+
+        fn with_options(
+            db: Arc<Database>,
+            fail_message: Option<String>,
+            gate: Option<Arc<M64BuildGate>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                db,
+                tenant: TenantContext::default(),
+                calls: AtomicUsize::new(0),
+                fail_message: tokio::sync::Mutex::new(fail_message),
+                gate,
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl Layer4ArtifactBuilder for M64LaunchLayer4Builder {
+        async fn build_layer4_artifact(
+            &self,
+            request: Layer4BuildRequest,
+        ) -> Result<Layer4ArtifactSummary, BranchMaintenanceError> {
+            let call_index = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(gate) = self.gate.as_ref().filter(|_| call_index == 1) {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
+            if let Some(message) = self.fail_message.lock().await.clone() {
+                return Err(BranchMaintenanceError::Build {
+                    repo_url: request.key.repo_url,
+                    ref_name: request.key.ref_name,
+                    commit: request.resolved_source_commit,
+                    message,
+                });
+            }
+
+            let params = RecordLayer4BranchStartingPointArtifactParams {
+                repo_url: request.key.repo_url.clone(),
+                resolved_source_commit: request.resolved_source_commit.clone(),
+                source_ref: Some(request.key.ref_name.clone()),
+                recipe_cache_key: format!(
+                    "recipe-launch-build-on-miss-{}",
+                    request.resolved_source_commit
+                ),
+                recipe_name: "m64-launch-build-on-miss-test".to_string(),
+                mode: "clean".to_string(),
+                parent_artifact_identity: "sp-artifact-parent-launch-build-on-miss".to_string(),
+                artifact_kind: request.key.artifact_kind,
+                provider: "mock-image".to_string(),
+                provider_reference: format!(
+                    "mock/layer4:{}-call-{call_index}",
+                    request.resolved_source_commit
+                ),
+                execution_environment: request.key.environment.clone(),
+                architecture: request.key.architecture.clone(),
+                size_bytes: 8192,
+                actual_size_bytes: Some(4096),
+                logical_size_bytes: Some(8192),
+                build_duration: Duration::from_millis(300),
+                created_at: chrono::Utc::now(),
+            };
+            let store = StartingPointStore::new(self.db.pool(), &self.tenant);
+            let record = store
+                .record_layer4_branch_starting_point_artifact(&params)
+                .await
+                .map_err(|error| BranchMaintenanceError::Build {
+                    repo_url: request.key.repo_url,
+                    ref_name: request.key.ref_name,
+                    commit: request.resolved_source_commit,
+                    message: error.to_string(),
+                })?;
+
+            m64_summary_from_record(&record).ok_or_else(|| BranchMaintenanceError::Build {
+                repo_url: record.repo_url,
+                ref_name: record.source_ref.unwrap_or_default(),
+                commit: record.base_commit,
+                message: "recorded Layer-4 artifact row did not contain artifact metadata"
+                    .to_string(),
+            })
+        }
+    }
+
+    fn m64_launch_build_service(
+        db: Arc<Database>,
+        commit: &str,
+        builder: Arc<M64LaunchLayer4Builder>,
+    ) -> Arc<BranchMaintenanceService> {
+        let resolver: Arc<dyn BranchRefResolver> = Arc::new(M64LaunchResolver {
+            commit: commit.to_string(),
+        });
+        let catalog: Arc<dyn Layer4ArtifactCatalog> = Arc::new(M64LaunchDbCatalog {
+            db,
+            tenant: TenantContext::default(),
+        });
+        let builder: Arc<dyn Layer4ArtifactBuilder> = builder;
+        Arc::new(BranchMaintenanceService::new(resolver, catalog, builder))
+    }
+
+    fn m64_record_matches_launch_key(
+        record: &StartingPointRecord,
+        key: &BranchMaintenanceKey,
+        resolved_source_commit: Option<&str>,
+    ) -> bool {
+        if !is_image_backed_layer4_record(record) {
+            return false;
+        }
+        if record.artifact_kind.as_deref() != Some(key.artifact_kind.as_str()) {
+            return false;
+        }
+        if record
+            .source_ref
+            .as_deref()
+            .is_some_and(|source_ref| source_ref != key.ref_name.as_str())
+        {
+            return false;
+        }
+        if let Some(commit) = resolved_source_commit {
+            if record.base_commit != commit
+                && record.resolved_source_commit.as_deref() != Some(commit)
+            {
+                return false;
+            }
+        }
+        let environment_matches = record
+            .execution_environment_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<StartingPointExecutionEnvironment>(json).ok())
+            .as_ref()
+            == Some(&key.environment);
+        let architecture_matches = record
+            .architecture_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<StartingPointArchitecture>(json).ok())
+            .as_ref()
+            == Some(&key.architecture);
+        environment_matches && architecture_matches
+    }
+
+    fn m64_summary_from_record(record: &StartingPointRecord) -> Option<Layer4ArtifactSummary> {
+        let created_at = record
+            .artifact_created_at
+            .as_deref()
+            .and_then(|created_at| chrono::DateTime::parse_from_rfc3339(created_at).ok())
+            .map(|created_at| created_at.with_timezone(&chrono::Utc))
+            .unwrap_or_else(chrono::Utc::now);
+        Some(Layer4ArtifactSummary {
+            artifact_identity: record.artifact_identity.clone()?,
+            resolved_source_commit: record
+                .resolved_source_commit
+                .clone()
+                .unwrap_or_else(|| record.base_commit.clone()),
+            source_ref: record.source_ref.clone(),
+            created_at,
+        })
+    }
+
     #[tokio::test]
     async fn test_launch_auto_selects_tracked_branch_image() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_launch_auto_selects_tracked_branch_image")?;
@@ -7322,6 +7781,348 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_launch_clean_builds_layer4_on_miss_and_fails_closed() -> anyhow::Result<()> {
+        let log_path = m64_log_path("test_launch_clean_builds_layer4_on_miss_and_fails_closed")?;
+        std::fs::write(&log_path, b"starting M64 clean build-on-miss test\n")?;
+
+        let repo_url = "https://example.test/m64-clean-build-on-miss.git";
+        let commit = "abc123m64cleanbuildonmiss";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        assert!(
+            store.list_by_repo(repo_url).await?.is_empty(),
+            "test must start with no Layer-4 artifacts"
+        );
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let builder = M64LaunchLayer4Builder::new(Arc::clone(&db));
+        let service = m64_launch_build_service(Arc::clone(&db), commit, Arc::clone(&builder));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_launch_layer4_build_service(service);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("local runtime must fail closed after selecting built image artifact");
+        let records = store.list_by_repo(repo_url).await?;
+        assert_eq!(
+            records.len(),
+            1,
+            "build-on-miss should record exactly one Layer-4 artifact"
+        );
+        let built = &records[0];
+        let built_artifact_id = built
+            .artifact_identity
+            .as_deref()
+            .expect("built record should include artifact identity");
+        assert_eq!(builder.call_count(), 1);
+
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, built.id);
+        assert_eq!(base_snapshot.content_id, built_artifact_id);
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("selected image must be exposed as first-class metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, built.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            Some(built_artifact_id)
+        );
+        assert!(
+            selection.fallback_reason.is_none(),
+            "successful image selection should not carry a fallback reason"
+        );
+        assert!(
+            internal.session.starting_point_fallback_reason.is_none(),
+            "successful image selection should not set session fallback metadata"
+        );
+        assert!(
+            err.to_string().contains("no provider-native image launcher"),
+            "unexpected error: {err:#}"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "builder_calls={}\nselected_starting_point_id={}\nselected_artifact_id={}\nerror={}\nlog_path={}\n",
+                builder.call_count(),
+                base_snapshot.id,
+                base_snapshot.content_id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_same_key_build_requests_share_layer4_artifact() -> anyhow::Result<()>
+    {
+        let log_path =
+            m64_log_path("test_launch_clean_same_key_build_requests_share_layer4_artifact")?;
+        std::fs::write(&log_path, b"starting M64 clean build coalescing test\n")?;
+
+        let repo_url = "https://example.test/m64-clean-coalesced.git";
+        let commit = "abc123m64cleancoalesced";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let gate = M64BuildGate::new();
+        let builder = M64LaunchLayer4Builder::gated(Arc::clone(&db), Arc::clone(&gate));
+        let service = m64_launch_build_service(Arc::clone(&db), commit, Arc::clone(&builder));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_launch_layer4_build_service(service),
+        );
+
+        let first_session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut first_internal = session_store
+            .get_session(&first_session_ids[0])
+            .await?
+            .expect("first session exists");
+        let first_executor = Arc::clone(&executor);
+        let first = tokio::spawn(async move {
+            let err = first_executor
+                .provision_workspace(&mut first_internal.session)
+                .await
+                .expect_err("first launch should fail closed after image selection");
+            Ok::<_, anyhow::Error>((first_internal, err.to_string()))
+        });
+
+        timeout(Duration::from_secs(2), gate.wait_started())
+            .await
+            .context("first launch did not enter the fake Layer-4 builder")?;
+        assert!(
+            store.list_by_repo(repo_url).await?.is_empty(),
+            "first build is held open, so the second launch must miss the DB too"
+        );
+
+        let second_session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut second_internal = session_store
+            .get_session(&second_session_ids[0])
+            .await?
+            .expect("second session exists");
+        let second_executor = Arc::clone(&executor);
+        let (second_started_tx, second_started_rx) = oneshot::channel();
+        let (second_finished_tx, mut second_finished_rx) = oneshot::channel();
+        let second = tokio::spawn(async move {
+            let _ = second_started_tx.send(());
+            let err = second_executor
+                .provision_workspace(&mut second_internal.session)
+                .await
+                .expect_err("second launch should fail closed after image selection");
+            let _ = second_finished_tx.send(());
+            Ok::<_, anyhow::Error>((second_internal, err.to_string()))
+        });
+
+        timeout(Duration::from_secs(2), second_started_rx)
+            .await
+            .context("second launch task did not start")?
+            .context("second launch task dropped before provisioning")?;
+        tokio::task::yield_now().await;
+        match timeout(Duration::from_millis(100), &mut second_finished_rx).await {
+            Err(_) => {}
+            Ok(_) => panic!("second same-key launch completed while the first build was held open"),
+        }
+        assert_eq!(
+            builder.call_count(),
+            1,
+            "same-key launch should not start a second Layer-4 build while the first is in flight"
+        );
+        assert!(
+            store.list_by_repo(repo_url).await?.is_empty(),
+            "same-key launch should not record a second artifact while the first build is held open"
+        );
+        gate.release();
+
+        let (first_join, second_join) = tokio::join!(first, second);
+        let (first_internal, first_error) = first_join??;
+        let (second_internal, second_error) = second_join??;
+        let records = store.list_by_repo(repo_url).await?;
+        assert_eq!(
+            records.len(),
+            1,
+            "same-key launch builds should share one recorded artifact"
+        );
+        assert_eq!(
+            builder.call_count(),
+            1,
+            "BranchMaintenanceService should coalesce same-key build-on-miss requests"
+        );
+
+        let first_base = first_internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("first launch should expose selected image metadata");
+        let second_base = second_internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("second launch should expose selected image metadata");
+        assert_eq!(first_base.kind, "starting-point-image");
+        assert_eq!(second_base.kind, "starting-point-image");
+        assert_eq!(first_base.id, records[0].id);
+        assert_eq!(second_base.id, records[0].id);
+        assert_eq!(first_base.content_id, second_base.content_id);
+        assert_eq!(
+            first_base.content_id,
+            records[0].artifact_identity.as_deref().expect("recorded artifact identity")
+        );
+        assert_eq!(
+            first_internal
+                .session
+                .starting_point_selection
+                .as_ref()
+                .and_then(|selection| selection.selected_artifact_identity.as_deref()),
+            Some(first_base.content_id.as_str())
+        );
+        assert_eq!(
+            second_internal
+                .session
+                .starting_point_selection
+                .as_ref()
+                .and_then(|selection| selection.selected_artifact_identity.as_deref()),
+            Some(second_base.content_id.as_str())
+        );
+        assert!(first_error.contains("no provider-native image launcher"));
+        assert!(second_error.contains("no provider-native image launcher"));
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "builder_calls={}\nshared_starting_point_id={}\nshared_artifact_id={}\nfirst_error={}\nsecond_error={}\nlog_path={}\n",
+                builder.call_count(),
+                first_base.id,
+                first_base.content_id,
+                first_error,
+                second_error,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 clean build failure fallback test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-build-failure.git";
+        let commit = "abc123m64cleanbuildfailure";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let builder =
+            M64LaunchLayer4Builder::failing(Arc::clone(&db), "builder unsupported in test");
+        let service = m64_launch_build_service(Arc::clone(&db), commit, Arc::clone(&builder));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_launch_layer4_build_service(service);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor.provision_workspace(&mut internal.session).await?;
+        assert!(
+            workspace.is_none(),
+            "clean build failure should fall back to in-place filesystem selector"
+        );
+        assert_eq!(builder.call_count(), 1);
+        assert!(
+            store.list_by_repo(repo_url).await?.is_empty(),
+            "failing build service must not record an artifact"
+        );
+        let reason = internal
+            .session
+            .starting_point_fallback_reason
+            .as_deref()
+            .expect("build failure should be exposed as session fallback metadata");
+        assert!(
+            reason.contains("launch-time Layer-4 build-on-miss failed"),
+            "fallback reason should identify the build-on-miss failure: {reason}"
+        );
+        assert!(
+            reason.contains("builder unsupported in test"),
+            "fallback reason should include the builder failure: {reason}"
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("clean selector should remain visible as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point");
+        assert_eq!(base_snapshot.id, "clean");
+        assert_eq!(
+            base_snapshot.content_id, "",
+            "failed image build must not be exposed as selected image metadata"
+        );
+        assert!(
+            internal.session.starting_point_selection.is_none(),
+            "failed image build must not set first-class selected image metadata"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "builder_calls={}\nfallback_reason={reason}\nbase_snapshot_kind={}\nbase_snapshot_id={}\nlog_path={}\n",
+                builder.call_count(),
+                base_snapshot.kind,
+                base_snapshot.id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_launch_clean_sets_fallback_reason_when_image_artifact_missing()
     -> anyhow::Result<()> {
         let log_path =
@@ -7356,7 +8157,7 @@ mod tests {
             .expect("clean fallback reason should be first-class session metadata");
         assert_eq!(
             reason,
-            "no matching image-backed clean starting point artifact found; using filesystem snapshot selector"
+            "no matching image-backed clean starting point artifact found; launch-time Layer-4 build-on-miss is not configured; using filesystem snapshot selector"
         );
         let base_snapshot = internal
             .session

@@ -339,11 +339,10 @@ impl DefaultServerDependencies {
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
         ) = if start_executor {
-            let task_executor = Arc::new(TaskExecutor::with_agent_env_overrides(
+            let task_executor = Arc::new(build_default_task_executor(
                 Arc::clone(&db),
                 Arc::clone(&session_store),
-                config.config_file.clone(),
-                config.execution.agent_env_overrides.clone(),
+                &config,
             ));
             let executor_abort_handle = task_executor.start();
             let task_controller: Arc<dyn TaskController> = task_executor.clone();
@@ -436,6 +435,7 @@ impl DefaultServerDependencies {
                 .and_then(|starting_point| starting_point.tracked_refs.clone())
                 .unwrap_or_default(),
         );
+        let branch_maintenance_service = crate::state::default_branch_maintenance_service();
         let github_per_install_concurrency = config.github_per_install_concurrency;
         let db_for_enrollment = Arc::clone(&db);
         let state = AppState {
@@ -448,7 +448,7 @@ impl DefaultServerDependencies {
             mock_control_state: None,
             starting_point_provider: None,
             starting_point_ownership: Arc::new(crate::state::StartingPointOwnershipRegistry::new()),
-            branch_maintenance_service: Some(crate::state::default_branch_maintenance_service()),
+            branch_maintenance_service: Some(branch_maintenance_service),
             branch_maintenance_tracked_refs,
             branch_maintenance_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             host_registry: Arc::new(
@@ -741,6 +741,24 @@ impl DefaultServerDependencies {
     pub fn into_state_with_abort_handles(self) -> (AppState, Vec<tokio::task::AbortHandle>) {
         (self.state, self.executor_abort_handle.into_iter().collect())
     }
+}
+
+fn build_default_task_executor(
+    db: Arc<Database>,
+    session_store: Arc<DatabaseSessionStore>,
+    config: &ServerConfig,
+) -> TaskExecutor {
+    // Launch-time Layer-4 build-on-miss remains opt-in until production wires a
+    // concrete builder. The default branch-maintenance service uses the git ref
+    // resolver plus an unsupported builder for maintenance endpoints; injecting
+    // it here would make ordinary clean launch misses perform surprise ref
+    // resolution before falling back.
+    TaskExecutor::with_agent_env_overrides(
+        db,
+        session_store,
+        config.config_file.clone(),
+        config.execution.agent_env_overrides.clone(),
+    )
 }
 
 /// Build the shared `ChannelRouter` for the server at startup.
@@ -1087,6 +1105,26 @@ mod tests {
         assert!(
             abort_handles.is_empty(),
             "read-only dependencies should not start executor background tasks"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_does_not_wire_unsupported_launch_layer4_service()
+    -> anyhow::Result<()> {
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+        let executor = build_default_task_executor(db, session_store, &config);
+
+        assert!(
+            !executor.has_launch_layer4_build_service(),
+            "production default launch must not inject the unsupported branch-maintenance service"
         );
 
         Ok(())
