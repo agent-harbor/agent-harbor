@@ -129,17 +129,18 @@ pub fn default_webui_pid_shim_path() -> PathBuf {
     base_dir.join("agent-harbor").join("webui.pid")
 }
 
-/// Liveness check via `kill(pid, 0)` on Unix. Treats `EPERM` as alive
-/// (the process exists; we just lack permission to signal it). On
-/// Windows, returns `true` unconditionally for now — the proper
-/// `OpenProcess`/`GetExitCodeProcess` check lands when Windows daemon
-/// support arrives.
+/// Liveness check for daemon PID files.
+///
+/// Unix uses `kill(pid, 0)` and treats `EPERM` as alive (the process
+/// exists; we just lack permission to signal it). Windows opens the process
+/// with limited query access and verifies that its exit code is still active.
 pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+
     #[cfg(unix)]
     {
-        if pid == 0 {
-            return false;
-        }
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         if rc == 0 {
             return true;
@@ -147,10 +148,31 @@ pub fn is_pid_alive(pid: u32) -> bool {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         errno == libc::EPERM
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = pid;
-        true
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        const STILL_ACTIVE: u32 = 259;
+
+        // SAFETY: OpenProcess returns either a valid process handle or null.
+        // The handle is closed on every successful path before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
     }
 }
 
@@ -359,13 +381,11 @@ mod tests {
         assert!(read_pid_file_opt(&path).unwrap().is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn is_pid_alive_for_self() {
         assert!(is_pid_alive(std::process::id()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn is_pid_alive_rejects_invalid_pid() {
         assert!(!is_pid_alive(u32::MAX - 1));

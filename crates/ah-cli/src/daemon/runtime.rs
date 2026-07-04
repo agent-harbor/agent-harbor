@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Unified daemon/server runtime: the long-lived process that binds
-//! the REST listener, control socket, optional ACP UDS, recording
-//! aggregator's task-manager UDS, and (in SC3+) fleet QUIC endpoint
+//! the REST listener, control socket, optional ACP IPC endpoint, recording
+//! aggregator's task-manager IPC endpoint, and (in SC3+) fleet QUIC endpoint
 //! all in one process.
 //!
 //! The body of this module is the work `ah daemon serve` used to do
@@ -20,38 +20,32 @@
 //!   when the accept loop exits or a SIGTERM/SIGINT is received).
 
 use std::fs;
-#[cfg(unix)]
 use std::io::ErrorKind;
 use std::net::IpAddr;
-#[cfg(unix)]
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 
 use ah_rest_server::enrollment::svid::SvidIssuer;
 
-#[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, bail};
-#[cfg(unix)]
 use chrono::Utc;
-#[cfg(unix)]
 use tracing::{debug, info, warn};
 
 #[cfg(unix)]
+use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::{
     bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
-    pin_daemon_runtime_root_if_configured, resolve_active_threshold, resolve_webui_shim_path,
+    resolve_active_threshold, resolve_webui_shim_path,
     should_reconcile_stale_recordings_on_startup,
 };
+use super::upgrade::signal_readiness_if_requested;
 #[cfg(unix)]
 use super::upgrade::{
-    request_upgrade_drain, should_fail_upgrade_before_drain, signal_readiness_if_requested,
-    validate_upgrade_before_drain,
+    request_upgrade_drain, should_fail_upgrade_before_drain, validate_upgrade_before_drain,
 };
-#[cfg(unix)]
 use super::{
     DaemonPidFile, RestEndpoint, absolutize, is_pid_alive, read_pid_file_opt,
     write_pid_file_atomic, write_webui_pid_shim,
@@ -67,9 +61,9 @@ pub struct UnifiedServerConfig {
     pub pid_file_path: PathBuf,
     /// Control socket path. Already absolutized.
     pub control_sock_path: PathBuf,
-    /// ACP UDS path. `None` disables the ACP listener.
+    /// ACP IPC path. `None` disables the ACP listener.
     pub acp_sock_path: Option<PathBuf>,
-    /// Task-manager (recording aggregator) UDS path. `None` disables
+    /// Task-manager (recording aggregator) IPC path. `None` disables
     /// recording.
     pub task_manager_sock_path: Option<PathBuf>,
     /// REST bind host.
@@ -132,12 +126,6 @@ pub struct UnifiedServerConfig {
         Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
 }
 
-#[cfg(not(unix))]
-pub async fn run_unified_server(_config: UnifiedServerConfig) -> Result<()> {
-    bail!("ah server start is not yet supported on this platform");
-}
-
-#[cfg(unix)]
 fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -145,19 +133,54 @@ fn nonempty_env(name: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
+struct ShutdownSignals {
+    sigterm: tokio::signal::unix::Signal,
+    sigint: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn install() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            sigterm: signal(SignalKind::terminate()).context("install SIGTERM handler")?,
+            sigint: signal(SignalKind::interrupt()).context("install SIGINT handler")?,
+        })
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.sigterm.recv() => "SIGTERM",
+            _ = self.sigint.recv() => "SIGINT",
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn install() -> Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => "CTRL_C",
+            Err(_) => "CTRL_C_ERROR",
+        }
+    }
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // Install signal handlers FIRST, before any other work. The B5
-    // `sigterm_triggers_graceful_shutdown` integration test sends
-    // SIGTERM to the test process within ~40 ms of spawning the
-    // daemon — which can land before slow startup steps (e.g. the
-    // `LocalTaskManager` build) finish. Without an installed handler
-    // the kernel default action is process termination, killing the
-    // test runner. Registering `tokio::signal::Signal` here ensures
-    // the daemon catches SIGTERM/SIGINT throughout startup, not just
-    // once it reaches the accept loop.
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
-    let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+    // `sigterm_triggers_graceful_shutdown` integration test can send
+    // SIGTERM to the test process within ~40 ms of spawning the daemon,
+    // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
+    // on Windows we install the cross-platform Ctrl-C handler.
+    let mut shutdown_signals = ShutdownSignals::install()?;
+    #[cfg(unix)]
     let _runtime_root_pin =
         pin_daemon_runtime_root_if_configured().context("pinning daemon runtime root")?;
 
@@ -204,91 +227,100 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
         if is_pid_alive(existing.pid) {
             if upgrade_from.as_deref() == Some(pid_file_path.as_path()) {
-                validate_upgrade_before_drain()?;
-                if should_fail_upgrade_before_drain() {
-                    bail!("daemon hot-upgrade fault injection: failing before old daemon drain");
-                }
-
-                // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
-                // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
-                // a `running` cloud-session lease just because the daemon is
-                // bouncing. BEFORE we drain the predecessor, publish this
-                // successor's version in `server_nodes` AND extend the salvage
-                // window (durably, in DB time) for the drain interval, so the
-                // successor's reconciler startup pass salvages still-reachable
-                // executors/leases (they re-heartbeat over fleet QUIC) instead
-                // of reaping them. The extension survives the bounce precisely
-                // because it is durable. Best-effort: a failure here never
-                // blocks the upgrade — the reconciler still honours its
-                // configured salvage window, only the extra extension is lost.
+                #[cfg(not(unix))]
                 {
-                    let drain_interval = ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
-                    let upgrade_db_path = ah_daemon::recorder::default_daemon_db_path()
-                        .to_string_lossy()
-                        .into_owned();
-                    match ah_local_db::Database::open(
-                        &format!("sqlite:{upgrade_db_path}"),
-                        &Default::default(),
-                    )
-                    .await
+                    bail!("daemon hot-upgrade is not yet supported on this platform");
+                }
+                #[cfg(unix)]
+                {
+                    validate_upgrade_before_drain()?;
+                    if should_fail_upgrade_before_drain() {
+                        bail!(
+                            "daemon hot-upgrade fault injection: failing before old daemon drain"
+                        );
+                    }
+
+                    // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
+                    // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
+                    // a `running` cloud-session lease just because the daemon is
+                    // bouncing. BEFORE we drain the predecessor, publish this
+                    // successor's version in `server_nodes` AND extend the salvage
+                    // window (durably, in DB time) for the drain interval, so the
+                    // successor's reconciler startup pass salvages still-reachable
+                    // executors/leases (they re-heartbeat over fleet QUIC) instead
+                    // of reaping them. The extension survives the bounce precisely
+                    // because it is durable. Best-effort: a failure here never
+                    // blocks the upgrade — the reconciler still honours its
+                    // configured salvage window, only the extra extension is lost.
                     {
-                        Ok(db) => {
-                            let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                                .unwrap_or_else(|_| "ah-local".to_string());
-                            let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-                                format!(
-                                    "{}-{}",
-                                    gethostname::gethostname().to_string_lossy(),
-                                    std::process::id()
-                                )
-                            });
-                            let reattach_window = executor_presence
+                        let drain_interval = ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+                        let upgrade_db_path = ah_daemon::recorder::default_daemon_db_path()
+                            .to_string_lossy()
+                            .into_owned();
+                        match ah_local_db::Database::open(
+                            &format!("sqlite:{upgrade_db_path}"),
+                            &Default::default(),
+                        )
+                        .await
+                        {
+                            Ok(db) => {
+                                let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                                    .unwrap_or_else(|_| "ah-local".to_string());
+                                let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
+                                    format!(
+                                        "{}-{}",
+                                        gethostname::gethostname().to_string_lossy(),
+                                        std::process::id()
+                                    )
+                                });
+                                let reattach_window = executor_presence
                                 .as_ref()
                                 .map(|p| p.cfg().reattach_window)
                                 .unwrap_or(
                                     ah_rest_server::executor_presence::PresenceConfig::production()
                                         .reattach_window,
                                 );
-                            crate::agent::reconciler::publish_upgrade_salvage_extension(
-                                db.pool(),
-                                &deployment_id,
-                                &node_id,
-                                env!("CARGO_PKG_VERSION"),
-                                reattach_window,
-                                drain_interval,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                "M6: could not open the lease DB to extend the salvage window for hot upgrade; proceeding with the configured window"
-                            );
+                                crate::agent::reconciler::publish_upgrade_salvage_extension(
+                                    db.pool(),
+                                    &deployment_id,
+                                    &node_id,
+                                    env!("CARGO_PKG_VERSION"),
+                                    reattach_window,
+                                    drain_interval,
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "M6: could not open the lease DB to extend the salvage window for hot upgrade; proceeding with the configured window"
+                                );
+                            }
                         }
                     }
-                }
 
-                // Generous drain budget: the outgoing daemon must finish
-                // in-flight requests + flush recordings before exiting, which
-                // under heavy load takes well over 10s while still making
-                // progress. A tight budget aborts a hot upgrade that would
-                // otherwise succeed.
-                request_upgrade_drain(
-                    existing.pid,
-                    &pid_file_path,
-                    ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
-                )
-                .await?;
-                if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
-                    let delay_ms = raw
-                        .parse::<u64>()
-                        .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
-                    if delay_ms > 0 {
-                        info!(
-                            delay_ms,
-                            "delaying daemon rebind for deterministic hot-upgrade tests"
-                        );
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    // Generous drain budget: the outgoing daemon must finish
+                    // in-flight requests + flush recordings before exiting, which
+                    // under heavy load takes well over 10s while still making
+                    // progress. A tight budget aborts a hot upgrade that would
+                    // otherwise succeed.
+                    request_upgrade_drain(
+                        existing.pid,
+                        &pid_file_path,
+                        ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                    )
+                    .await?;
+                    if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
+                        let delay_ms = raw
+                            .parse::<u64>()
+                            .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
+                        if delay_ms > 0 {
+                            info!(
+                                delay_ms,
+                                "delaying daemon rebind for deterministic hot-upgrade tests"
+                            );
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
                     }
                 }
             } else {
@@ -1232,7 +1264,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("daemon failed to construct LocalTaskManager: {e}"))?;
 
-    // Phase 2a: pre-bind every UDS listener. The bind step is
+    // Phase 2a: pre-bind every IPC listener. The bind step is
     // synchronous and fast; once past it, every advertised socket path
     // is guaranteed to exist on disk and the kernel will queue
     // connections until accept() is invoked.
@@ -1240,7 +1272,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // Binds happen BEFORE the PID file write so a fast observer (e.g.
     // an integration test polling for the PID file) cannot read
     // `acp_sock`/`task_manager_sock` from the PID file before
-    // `UnixListener::bind` has taken hold. (M8 invariant —
+    // the IPC listener has taken hold. (M8 invariant —
     // `pid_file_carries_acp_sock`.)
     //
     // If bind fails we have NOT written the PID file yet, so the
@@ -1254,7 +1286,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         bind_paths.push(p.clone());
     }
     let mut pre_bound =
-        ah_daemon::lifecycle::bind_paths(bind_paths).context("binding daemon UDS listeners")?;
+        ah_daemon::lifecycle::bind_paths(bind_paths).context("binding daemon IPC listeners")?;
 
     // Phase 2b: pair each pre-bound listener with its accept handler in
     // the same input order used for `bind_paths` above. The
@@ -1372,7 +1404,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             move |stream| {
                 let agg = aggregator.clone();
                 async move {
-                    if let Err(err) = agg.handle_connection(Box::new(stream)).await {
+                    if let Err(err) = agg.handle_connection(stream).await {
                         warn!(?err, "task_manager_sock session ended with error");
                     }
                 }
@@ -1384,7 +1416,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // writing the PID file. Once `tokio::spawn` returns, the spawned
     // task is scheduled and the accept loop will start consuming queued
     // connections at the next runtime tick. Because every advertised
-    // UDS was already bound in Phase 2a, the kernel buffers any
+    // IPC endpoint was already bound in Phase 2a, the kernel buffers any
     // connections that arrive between `spawn` and the first poll of the
     // task — those connections are then drained by the accept loop, so
     // observers do not stall.
@@ -1414,10 +1446,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
 
     // Phase 4: write the PID file. At this point all three invariants
     // hold simultaneously:
-    //   - Every advertised UDS path is bound (M8 invariant —
+    //   - Every advertised IPC path is bound (M8 invariant —
     //     `pid_file_carries_acp_sock`).
     //   - The accept loop is spawned and will pump connections on every
-    //     advertised UDS (metrics-test invariant —
+    //     advertised IPC endpoint (metrics-test invariant —
     //     `idle_since_ms_set_when_no_active_sessions`).
     //   - REST is serving (existing invariant —
     //     `wait_for_pid_file_with_rest`).
@@ -1542,14 +1574,14 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     };
 
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
-    // Every readiness invariant now holds (PID file written, all UDS bound, the
+    // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
     // accept loop pumping, REST serving), so this is the precise "serving" point.
     // Best-effort and never fatal: a daemon that cannot signal must still serve,
     // and a launcher that predates this protocol simply never set the token.
     signal_readiness_if_requested();
 
     // Phase 5: race the daemon's accept-loop join handle against the OS
-    // shutdown signals so SIGTERM/SIGINT trigger a graceful exit. If
+    // shutdown signals so SIGTERM/SIGINT/Ctrl-C trigger a graceful exit. If
     // signals fire first we abort the accept-loop task; in both cases
     // dropping the join handle / PreBoundListeners cascades into the
     // socket-file cleanup.
@@ -1564,14 +1596,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 )),
             }
         }
-        _ = sigterm.recv() => {
-            info!(signal = "SIGTERM", "received shutdown signal; exiting daemon");
-            daemon_handle.abort();
-            let _ = daemon_handle.await;
-            Ok(())
-        }
-        _ = sigint.recv() => {
-            info!(signal = "SIGINT", "received shutdown signal; exiting daemon");
+        signal = shutdown_signals.recv() => {
+            info!(signal, "received shutdown signal; exiting daemon");
             daemon_handle.abort();
             let _ = daemon_handle.await;
             Ok(())
@@ -1604,11 +1630,6 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     result
 }
 
-// Only called from `#[cfg(unix)]` code paths (the daemon runtime is
-// unix-only for now) and uses unix-scoped imports (`ErrorKind`,
-// `read_pid_file_opt`, the `tracing` macros brought in above). Gate the
-// helper so the Windows build does not try to resolve those imports.
-#[cfg(unix)]
 fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     match read_pid_file_opt(path) {
         Ok(Some(contents)) if contents.pid == owner_pid => {
@@ -1638,7 +1659,6 @@ fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) 
     }
 }
 
-#[cfg(unix)]
 fn resolve_configured_webui_shim_path(
     override_path: Option<&std::path::Path>,
     pid_file_path: &std::path::Path,
@@ -1652,7 +1672,6 @@ fn resolve_configured_webui_shim_path(
         .unwrap_or_else(|| resolve_webui_shim_path(None))
 }
 
-#[cfg(unix)]
 fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -1733,6 +1752,12 @@ fn resolve_operations_worker_orchestrators_blocking()
         }
     }
     orchestrators
+}
+
+#[cfg(not(unix))]
+async fn resolve_operations_worker_orchestrators()
+-> std::collections::BTreeMap<String, Arc<dyn ah_cloud_vm::CloudOrchestrator>> {
+    std::collections::BTreeMap::new()
 }
 
 #[cfg(all(test, unix))]

@@ -2,39 +2,29 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `ah daemon serve` — the unified daemon's serve loop. Binds the
-//! control socket, REST listener, optional ACP UDS, and recording
-//! aggregator's task-manager UDS; writes the PID file once every
+//! control socket, REST listener, optional ACP IPC endpoint, and recording
+//! aggregator's task-manager IPC endpoint; writes the PID file once every
 //! advertised endpoint is bound; then races the accept loop against
 //! SIGTERM / SIGINT for graceful shutdown.
 
 #[cfg(unix)]
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-#[cfg(unix)]
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(not(unix))]
-use anyhow::bail;
 use clap::Args;
-#[cfg(unix)]
 use tracing::warn;
 
-#[cfg(unix)]
 use super::default_webui_pid_shim_path;
-#[cfg(unix)]
 use super::is_pid_alive;
 
 /// Default REST port. Mirrors the convention webui used historically.
-#[cfg(unix)]
 const DEFAULT_REST_PORT: u16 = 3001;
 /// Maximum number of sequential ports to try before giving up.
-#[cfg(unix)]
 const MAX_REST_PORT_ATTEMPTS: u16 = 100;
 
 /// Arguments for `ah daemon serve`.
@@ -82,17 +72,17 @@ pub struct ServeArgs {
     #[arg(long, hide = true)]
     pub webui_pid_file: Option<PathBuf>,
 
-    /// Override the ACP UDS path (test/dev helper). When unset, the
+    /// Override the ACP IPC path (test/dev helper). When unset, the
     /// `ah_acp_bridge::default_uds_path()` value is used.
     #[arg(long, hide = true)]
     pub acp_sock: Option<PathBuf>,
 
-    /// Disable the ACP UDS listener. When set the daemon does not bind
+    /// Disable the ACP IPC listener. When set the daemon does not bind
     /// `acp_sock` and the PID file's `acp_sock` field is left unset.
     #[arg(long, hide = true)]
     pub no_acp: bool,
 
-    /// Override the recording aggregator's task-manager UDS path
+    /// Override the recording aggregator's task-manager IPC path
     /// (test/dev helper). When unset, `task_manager_socket_path()` from
     /// `ah_core::task_manager_wire` is used.
     #[arg(long, hide = true)]
@@ -136,13 +126,6 @@ impl ServeArgs {
     }
 }
 
-#[cfg(not(unix))]
-async fn run_serve(args: ServeArgs) -> Result<()> {
-    let _ = args;
-    bail!("ah daemon serve is not yet supported on this platform");
-}
-
-#[cfg(unix)]
 async fn run_serve(args: ServeArgs) -> Result<()> {
     // SC2 (C): `ah daemon serve` is now a deprecation alias for
     // `ah server start --no-access-point-loop`. Surface that
@@ -225,7 +208,6 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     run_unified_server(config).await
 }
 
-#[cfg(unix)]
 pub(super) fn should_reconcile_stale_recordings_on_startup(upgrade_from: Option<&Path>) -> bool {
     if upgrade_from.is_some() {
         return false;
@@ -336,7 +318,6 @@ fn runtime_root_from_env(legacy_fallback: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[cfg(unix)]
 pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
     let paths = config_core::paths::discover_paths(None);
     match config_core::load_all(&paths, None) {
@@ -352,9 +333,8 @@ pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
     }
 }
 
-#[cfg(unix)]
 pub(super) async fn handle_acp_connection(
-    stream: tokio::net::UnixStream,
+    stream: ah_ipc::BoxedIpcStream,
     upstream: Option<crate::acp::DaemonUpstream>,
     auth: ah_rest_client::auth::AuthConfig,
     idle_timeout: u64,
@@ -368,7 +348,6 @@ pub(super) async fn handle_acp_connection(
     }
 }
 
-#[cfg(unix)]
 pub(super) fn resolve_rest_host(default_from_clap: IpAddr) -> Result<IpAddr> {
     if let Ok(s) = std::env::var("AH_REST_HOST") {
         let parsed: IpAddr =
@@ -378,7 +357,6 @@ pub(super) fn resolve_rest_host(default_from_clap: IpAddr) -> Result<IpAddr> {
     Ok(default_from_clap)
 }
 
-#[cfg(unix)]
 pub(super) fn resolve_active_threshold() -> Duration {
     if let Ok(s) = std::env::var("AH_TRAY_ACTIVE_THRESHOLD_MS") {
         if let Ok(ms) = s.parse::<u64>() {
@@ -388,7 +366,6 @@ pub(super) fn resolve_active_threshold() -> Duration {
     ah_rest_server::tray_metrics::DEFAULT_ACTIVE_THRESHOLD
 }
 
-#[cfg(unix)]
 pub(super) fn resolve_target_tokens_per_sec(cli: Option<f64>) -> f64 {
     if let Some(v) = cli {
         return v;
@@ -401,7 +378,6 @@ pub(super) fn resolve_target_tokens_per_sec(cli: Option<f64>) -> f64 {
     0.0
 }
 
-#[cfg(unix)]
 pub(super) fn resolve_rest_port_pref(default_from_clap: Option<u16>) -> Option<u16> {
     if let Ok(s) = std::env::var("AH_REST_PORT") {
         if let Ok(p) = s.parse::<u16>() {
@@ -411,7 +387,6 @@ pub(super) fn resolve_rest_port_pref(default_from_clap: Option<u16>) -> Option<u
     default_from_clap
 }
 
-#[cfg(unix)]
 pub(super) fn bind_rest_listener(
     host: IpAddr,
     port_pref: Option<u16>,
@@ -432,7 +407,6 @@ pub(super) fn bind_rest_listener(
     }))
 }
 
-#[cfg(unix)]
 pub(super) fn resolve_webui_shim_path(override_path: Option<&Path>) -> PathBuf {
     if let Some(p) = override_path {
         return p.to_path_buf();
