@@ -38,10 +38,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncRead;
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+#[cfg(unix)]
 use tracing::warn;
 use url::Url;
 
@@ -183,14 +182,12 @@ enum ResolvedTransport {
     RestBridge(String),
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub(crate) enum DaemonUpstream {
     WebSocket(String),
     Rest(String),
 }
 
-#[cfg(unix)]
 pub(crate) fn parse_upstream(remote: &str) -> DaemonUpstream {
     if remote.starts_with("http://") || remote.starts_with("https://") {
         DaemonUpstream::Rest(remote.to_string())
@@ -333,6 +330,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+    #[cfg(unix)]
+    use tokio::net::UnixStream;
     use tokio_tungstenite::tungstenite::Message;
 
     /// Verifies default ACP transport auto-discovers Unix domain socket.
@@ -1256,14 +1255,16 @@ where
     Ok(())
 }
 
-#[cfg(unix)]
-pub(crate) async fn handle_daemon_connection(
-    stream: UnixStream,
+pub(crate) async fn handle_daemon_connection<S>(
+    stream: S,
     upstream: DaemonUpstream,
     auth: AuthConfig,
     idle_timeout: u64,
-) -> Result<()> {
-    let (reader_half, writer_half) = stream.into_split();
+) -> Result<()>
+where
+    S: ah_ipc::IpcStream + 'static,
+{
+    let (reader_half, writer_half) = tokio::io::split(stream);
     match upstream {
         DaemonUpstream::WebSocket(url) => {
             forward_websocket_with_io(&url, BufReader::new(reader_half), writer_half).await
@@ -1293,11 +1294,10 @@ pub(crate) async fn handle_daemon_connection(
 /// per-connection ACP without a remote upstream should pass
 /// `--remote-server <local-REST-URL>` or run a foreground
 /// `ah acp server --daemonize=never`.
-#[cfg(unix)]
-pub(crate) async fn run_inline_acp_for_stream(
-    stream: tokio::net::UnixStream,
-    _idle_timeout: u64,
-) -> Result<()> {
+pub(crate) async fn run_inline_acp_for_stream<S>(stream: S, _idle_timeout: u64) -> Result<()>
+where
+    S: ah_ipc::IpcStream + 'static,
+{
     drop(stream);
     Ok(())
 }
