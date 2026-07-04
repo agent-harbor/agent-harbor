@@ -667,20 +667,59 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - Normal `git commit` hooks passed for `c9d7ccfd7`, including clippy, prettier, cargo fmt, and SPDX checks.
    - New issues uncovered: none.
 
+1.47 completed - Fresh July 4 Rust baseline refresh:
+   - Root cause: the previous campaign state was green by focused gates but had not been recomputed from a fresh full Rust baseline after the accumulated changes and dirty working-copy state.
+   - Changed files: `.ah/backlog.md`; generated evidence files `.ah/test-results-2026-07-04-baseline.txt`, `.ah/test-results-failures-2026-07-04-baseline.txt`, and `.ah/failed-tests-2026-07-04-baseline.txt`.
+   - Baseline command: `just test-rust` from the in-place working copy.
+   - Baseline result: 17901 nextest tests run in 1253.527s; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped. Skip collector reported 140 skipped tests.
+   - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
+   - Failure clusters opened below:
+     - Unix socket path-budget and daemon/session startup cascade: explicit `SUN_LEN` failures in task-manager, M3 runner, daemon RPC, and VM recipe sockets, plus daemon/control-socket readiness failures under the long `.aht-.../run-*` root.
+     - ACP/local-task recorder readiness cascade: many scenario and matrix tests fail with `No recorder connection available`, REST harness timeouts, or LocalTaskManager startup failures.
+     - Resource/pool/timeouts: browser cookie checks, AgentFS interpose/passthrough checks, activation-store hot-upgrade contracts, and SQLite pool timeouts.
+     - Deterministic singleton failures: missing Git identity in the review submodule test, sandbox no-sandbox compatibility, remote AgentFS/SSH marker routing, exec logging, IDE stream assertions, and unified E2E/browser assertions.
+   - Tests/results commands run:
+     - `just test-rust` failed as above.
+     - `just test-results` reported the parsed JUnit summary.
+     - `just test-results-failures` collected failure output.
+     - `python3 scripts/parse-test-results.py failed` listed the 99 failed JUnit entries.
+   - New issues uncovered: Section 5 is reopened with the July 4 baseline clusters. The first active pass should target the Unix socket path-budget cluster because it has explicit root-cause evidence and likely cascades into daemon/session/recorder readiness.
+
+1.48 completed - Task-manager socket path budget and socket-bearing test roots:
+   - Root cause: the July 4 runner sets `AH_SOCKET_DIR` and `TMPDIR` below a long `.agent-harbor/.../.aht-*/run-*` root. `LocalTaskManager` appended a long `task-manager-{pid}-{nanos}.sock` filename to that root, REST `TaskExecutor` still joined its socket filename to the same root, and two socket-bearing test fixtures inherited the long `TMPDIR`. These paths exceeded Unix `SUN_LEN` before the daemon/session code could start.
+   - Closed: verified entries `ah-core::local_task_manager::tests::register_external_session_records_session_visible_in_initial_tasks`, `ah-cli::daemon_rpc::register_external_session_round_trip_through_rpc`, `ah-cli::daemon_hot_upgrade_m3::m3_runner_session_socket_paths_stay_portable`, representative M3 timeout `ah-cli::daemon_hot_upgrade_m3::e2e_hot_upgrade_new_sessions_use_new_runner_version`, and `ah-vm-recipe::agent_harbor_recipe::agent_harbor_project_common_runs_nix_as_current_user_with_global_nix_state`.
+   - Changed files: `crates/ah-core/src/task_manager_wire.rs`, `crates/ah-core/src/local_task_manager.rs`, `crates/ah-rest-server/src/executor.rs`, `crates/ah-cli/tests/daemon_hot_upgrade_m3.rs`, `crates/ah-vm-recipe/tests/agent_harbor_recipe.rs`, `.ah/backlog.md`, plus generated July 4 baseline artifacts under `.ah/`.
+   - Regression coverage: new `ah-core::task_manager_wire` tests prove short `AH_SOCKET_DIR` values are preserved and too-long socket dirs relocate to an owner-only short fallback under `/tmp`; existing LocalTaskManager, daemon RPC, REST executor, M3, and VM recipe focused tests exercise the real bind paths through the documented `just` wrappers.
+   - Tests run:
+     - `just test-rust-package ah-core register_external_session_records_session_visible_in_initial_tasks` reproduced the original `task-manager-*.sock: path must be shorter than SUN_LEN` failure, then passed after the shared helper fix.
+     - `just test-rust-package ah-core portable_socket_path` passed: 2 run, 2 passed, 616 skipped.
+     - `cargo fmt --package ah-core --package ah-rest-server --check` passed.
+     - `just test-rust-package ah-cli register_external_session_round_trip_through_rpc` passed: 1 run, 1 passed, 2211 skipped.
+     - `just test-rust-package ah-cli m3_runner_session_socket_paths_stay_portable` reproduced the M3 root-path failure, then passed after moving the M3 socket-bearing root to `/tmp`.
+     - `cargo fmt --package ah-cli --check` passed.
+     - `just test-rust-package ah-cli e2e_hot_upgrade_new_sessions_use_new_runner_version` passed: 1 run, 1 passed, 2211 skipped.
+     - `just test-rust-package ah-vm-recipe agent_harbor_project_common_runs_nix_as_current_user_with_global_nix_state` reproduced the fake Nix daemon socket bind failure, then passed after moving that fixture to `/tmp`: 1 run, 1 passed, 125 skipped.
+     - `cargo fmt --package ah-vm-recipe --check` passed.
+     - `just test-rust-package ah-rest-server inject_message_forwards_to_recorder_socket` passed: 1 run, 1 passed, 1155 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the last focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+     - `git diff --check -- ...` for the touched files passed.
+   - New issues uncovered: none. The remaining item-1 failures still need focused reruns before being closed: the other M3 hot-upgrade timeout entries, idle/enrollment/daemon readiness entries, and any ACP recorder failures that remain after the shared task-manager socket fix.
+   - Remaining failures: expected unresolved drops from 99 to 94 before a fresh `just test-rust`; additional M3 timeout siblings may be fixed by the same root-cause change but are not counted until verified.
+
 # Active Passes
 
 - none.
 # Test Status
 
 - Baseline command: `just test-rust`
-- Baseline timestamp: 2026-07-03T13:15:00+03:00 after the first long-horizon loop completed.
-- Baseline result: 17881 nextest tests run; 17833 passed; 46 failed; 2 timed out; 78 nextest-skipped; 182 total skipped according to the skip collector.
-- Parsed JUnit summary: 17883 total; 17835 passed; 48 failed; 0 errors; 0 skipped; 15555.03s.
-- Current failed tests: 48 as of 2026-07-03T13:15:00+03:00.
-- Expected unresolved tests after completed passes: not recomputed from a fresh full `just test-rust`; item-1 focused reductions since the archived baseline now include the Emacs/Neovim page-object gates, `scenario_neovim_new_task_flow`, `scenario_neovim_share_task`, `scenario_neovim_voice_click_to_talk`, and `scenario_all_editors_presence_change`.
-- Failure summary: `.ah/failed-tests-2026-07-03-post-loop.txt`.
-- Failure logs: `.ah/test-results-failures-2026-07-03-post-loop.txt`.
-- Rerun filter: `.ah/rerun-filter-2026-07-03-post-loop.txt`.
+- Baseline timestamp: 2026-07-04T05:50:18+03:00 after a fresh full Rust run in the current in-place working copy.
+- Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
+- Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
+- Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
+- Expected unresolved tests after completed passes: 94 before a fresh full `just test-rust`; the remaining item-1 socket/daemon siblings are not counted as closed until focused reruns verify them.
+- Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
+- Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
+- Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
 
 # Working Tree Notes
 
@@ -698,7 +737,25 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-- none.
+1. high - Remaining Unix socket path-budget and daemon/session startup cascade:
+   - Closed in 1.48: explicit `task-manager-*.sock` `SUN_LEN` failures in `ah-core` and daemon RPC, M3 portable runner socket assertion, one representative M3 daemon PID-file timeout, and the VM recipe fake Nix daemon socket bind.
+   - Remaining evidence: unverified M3 hot-upgrade siblings, idle shutdown/enrollment control-socket readiness, daemon serve alias startup marker, daemon REST restart/listing failures, and some ACP/recorder readiness failures may still be downstream.
+   - Next pass: rerun the remaining M3 hot-upgrade filter or a daemon readiness singleton; if they pass, reduce this cluster, otherwise inspect the next explicit readiness error.
+2. high - ACP/local-task recorder readiness cascade:
+   - Evidence: multiple `acp-client-runs-scenario` local harness, matrix, session-writer, and event-capture tests fail with `Failed to forward prompt to launcher ... No recorder connection available`; REST harness tests time out after the server starts.
+   - Next pass: after item 1, rerun a narrow local-task harness failure and determine whether recorder sockets/process startup still fail independently.
+3. high - SQLite pool/resource timeout cluster:
+   - Evidence: `interrupted_subagent_claude_code`, `matrix_permission_file`, and `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` report SQLite pool migration/open-connection timeouts; activation-store, browser-cookie, AgentFS, and REST/browser tests timed out under the same baseline load.
+   - Next pass: classify which failures reproduce alone versus under full-suite resource pressure; do not mark as environment-only until focused reruns prove it.
+4. medium - Deterministic test/harness singleton failures:
+   - Evidence: `ah-cli::review::tests::hallucination_guard_handles_submodule_pointer_changes` lacks Git author identity; `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `ah-logging::exec_logging_*` logs miss parent messages; `remote_agent_matrix_*` misses marker writes / remote-local routing.
+   - Next pass: pick these after the shared daemon/socket and recorder cascades, because they look narrower and less likely to unblock many tests.
+5. medium - IDE/unified/browser assertion failures:
+   - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
+   - Next pass: defer until daemon/session availability is stable, then rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
+6. medium - AgentFS/browser-profile/activation-store timeout cluster:
+   - Evidence: AgentFS interpose/passthrough tests, agent-browser cookie checks, and activation-store hot-upgrade contracts time out in the fresh baseline.
+   - Next pass: use focused package/test filters to see which are deterministic; if they only fail under full-suite load, add resource/concurrency evidence before changing product code.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.

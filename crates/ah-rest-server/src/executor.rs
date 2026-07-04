@@ -22,7 +22,7 @@ use ah_core::{
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
     observed_events::{AgentType, ObservedEvent, ObservedEventKind, SessionMetadata},
     task_manager_ipc::{BoxedIpcStream, IpcListener},
-    task_manager_wire::{TaskManagerMessage, socket_dir},
+    task_manager_wire::{TaskManagerMessage, portable_socket_path, socket_dir},
 };
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_local_db::Database;
@@ -521,7 +521,7 @@ impl TaskExecutor {
         let short_uuid = uuid::Uuid::new_v4().as_simple().to_string();
         let short_uuid = &short_uuid[..8];
         let task_manager_socket_path =
-            socket_dir().join(format!("tm-{}-{}.sock", std::process::id(), short_uuid));
+            portable_socket_path(&format!("tm-{}-{}.sock", std::process::id(), short_uuid));
 
         // Debug: trace socket path creation to diagnose potential executor reuse issues
         debug!(

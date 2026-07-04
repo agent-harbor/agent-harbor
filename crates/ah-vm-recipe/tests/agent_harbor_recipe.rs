@@ -2094,7 +2094,10 @@ fn agent_harbor_project_common_runs_nix_as_current_user_with_global_nix_state() 
         .join("dev-vm")
         .join("stages")
         .join("agent-harbor-project-common.sh");
-    let temp = tempfile::tempdir().expect("create temp dir");
+    let temp = tempfile::Builder::new()
+        .prefix("ah-vm-recipe-nix-")
+        .tempdir_in("/tmp")
+        .expect("create socket-safe temp dir");
     let bin_dir = temp.path().join("bin");
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     let log_path = temp.path().join("invocations.log");

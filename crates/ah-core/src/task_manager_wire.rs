@@ -239,6 +239,55 @@ pub fn socket_dir() -> std::path::PathBuf {
     base_dir
 }
 
+#[cfg(unix)]
+const PORTABLE_UNIX_SOCKET_PATH_LIMIT: usize = 100;
+
+/// Build a Unix-domain-socket path for `file_name` that fits the conservative
+/// cross-platform socket path budget.
+///
+/// `AH_SOCKET_DIR` and platform runtime dirs are still preferred when the final
+/// path fits. When they are too deep, the socket is relocated to a short
+/// per-user/per-base fallback under `/tmp` so tests and nested daemons can bind
+/// sockets even when their checkout or harness temp roots are long.
+pub fn portable_socket_path(file_name: &str) -> std::path::PathBuf {
+    let base_dir = socket_dir();
+
+    #[cfg(unix)]
+    {
+        let candidate = base_dir.join(file_name);
+        if unix_socket_path_len(&candidate) < PORTABLE_UNIX_SOCKET_PATH_LIMIT {
+            return candidate;
+        }
+
+        let fallback_dir = short_socket_dir_for_base(&base_dir);
+        ensure_socket_dir(&fallback_dir);
+        fallback_dir.join(file_name)
+    }
+
+    #[cfg(not(unix))]
+    {
+        base_dir.join(file_name)
+    }
+}
+
+#[cfg(unix)]
+fn unix_socket_path_len(path: &std::path::Path) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+
+    path.as_os_str().as_bytes().len()
+}
+
+#[cfg(unix)]
+fn short_socket_dir_for_base(base_dir: &std::path::Path) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    base_dir.hash(&mut hasher);
+    let base_hash = hasher.finish();
+    let uid = unsafe { libc::geteuid() };
+    std::path::PathBuf::from("/tmp").join(format!("ah-uds-{uid}-{base_hash:08x}"))
+}
+
 fn ensure_socket_dir(base_dir: &std::path::Path) {
     if let Err(e) = std::fs::create_dir_all(base_dir) {
         tracing::warn!(
@@ -284,7 +333,7 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
     }
     #[cfg(not(windows))]
     {
-        socket_dir().join("task-manager.sock")
+        portable_socket_path("task-manager.sock")
     }
 }
 
@@ -453,6 +502,74 @@ mod tests {
         assert_eq!(
             mode, 0o700,
             "existing socket directory must be owner-only, got {mode:o}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_preserves_short_socket_dir() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let prior = std::env::var_os("AH_SOCKET_DIR");
+        let socket_base = std::path::PathBuf::from("/tmp").join(format!(
+            "ah-wire-short-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&socket_base);
+
+        std::env::set_var("AH_SOCKET_DIR", &socket_base);
+        let path = portable_socket_path("tm.sock");
+
+        match prior {
+            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&socket_base);
+
+        assert_eq!(path, socket_base.join("tm.sock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_relocates_long_socket_dir() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let prior = std::env::var_os("AH_SOCKET_DIR");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let long_component = "deep-socket-root-".repeat(8);
+        let socket_base = tmp.path().join(long_component).join("sockets");
+        std::fs::create_dir_all(&socket_base).expect("create long socket base");
+
+        std::env::set_var("AH_SOCKET_DIR", &socket_base);
+        let path = portable_socket_path("task-manager.sock");
+
+        match prior {
+            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
+        }
+
+        assert!(
+            !path.starts_with(&socket_base),
+            "long socket dir should relocate to short fallback: {}",
+            path.display()
+        );
+        assert!(
+            unix_socket_path_len(&path) < PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+            "fallback socket path should fit portable budget: {}",
+            path.display()
+        );
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("task-manager.sock")
+        );
+        let parent = path.parent().expect("fallback parent");
+        let mode = std::fs::metadata(parent)
+            .expect("fallback parent metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "fallback socket directory must be owner-only, got {mode:o}"
         );
     }
 

@@ -16,7 +16,7 @@ use crate::task_manager::{
     TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
 };
 use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
-use crate::task_manager_wire::{TaskManagerMessage, socket_dir};
+use crate::task_manager_wire::{TaskManagerMessage, portable_socket_path};
 use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
@@ -1304,14 +1305,11 @@ fn prefer_user_bin_dirs_in_path(original_path: &str) -> String {
 }
 
 fn unique_task_manager_socket_path() -> std::path::PathBuf {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
 
     let pid = std::process::id();
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    socket_dir().join(format!("task-manager-{}-{}.sock", pid, nonce))
+    let nonce = NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
+    portable_socket_path(&format!("tm-{pid}-{nonce:x}.sock"))
 }
 
 /// Headless Local task manager.

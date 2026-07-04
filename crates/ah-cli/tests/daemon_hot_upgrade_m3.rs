@@ -107,15 +107,11 @@ impl M3Env {
 }
 
 fn socket_safe_temp_base() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        PathBuf::from("/tmp")
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::env::temp_dir()
-    }
+    // The test suite deliberately points TMPDIR at a long per-run directory.
+    // These tests bind Unix sockets below their temp root, so use a short root
+    // everywhere instead of inheriting a path that can exceed SUN_LEN before
+    // the product code under test starts.
+    PathBuf::from("/tmp")
 }
 
 fn runner_session_sock_path(env: &M3Env, session_id: &str) -> PathBuf {
