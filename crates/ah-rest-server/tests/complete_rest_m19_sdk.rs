@@ -417,6 +417,69 @@ async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn test_sdk_sub_session_accepts_synthesizer_role() -> anyhow::Result<()> {
+    let mut log = TestLog::new("sub-session-synthesizer-role");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 synthesizer role task").await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+    let parent_session_id = task.session_ids.first().expect("parent session id").clone();
+
+    let created = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+        &token,
+        Some(json!({
+            "role": "synthesizer",
+            "prompt": "summarize completed milestone learnings",
+            "parentSessionIds": [parent_session_id.clone()],
+            "metadata": {
+                "strategy": "PLANNING",
+                "iteration": 1
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await?;
+    let session_id = created_json["id"].as_str().expect("sub-session id").to_string();
+    log.record(format!("task={} synthesizer={session_id}", task.task_id));
+    assert_eq!(created_json["task_id"], task.task_id);
+    assert_eq!(created_json["role"], "synthesizer");
+    assert_eq!(
+        created_json["parentSessionIds"],
+        json!([parent_session_id.clone()])
+    );
+
+    let session = http.get(server.api_url(&format!("/sessions/{session_id}"))).send().await?;
+    assert_eq!(session.status(), StatusCode::OK);
+    let session_json: Value = session.json().await?;
+    assert_eq!(session_json["task"]["labels"]["sdk.role"], "synthesizer");
+
+    let task_sessions = http
+        .get(server.api_url(&format!("/tasks/{}/sessions", task.task_id)))
+        .send()
+        .await?;
+    assert_eq!(task_sessions.status(), StatusCode::OK);
+    let task_sessions_json: Value = task_sessions.json().await?;
+    log.record(serde_json::to_string_pretty(&task_sessions_json)?);
+    let sessions = task_sessions_json["sessions"].as_array().expect("sessions array");
+    assert!(
+        sessions.iter().any(
+            |session| session["id"].as_str() == Some(session_id.as_str())
+                && session["role"].as_str() == Some("synthesizer")
+        ),
+        "synthesizer sub-session should be listed under the task: {task_sessions_json}"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_task_sessions_include_loop_state_only_session_ids() -> anyhow::Result<()> {
     let mut log = TestLog::new("task-sessions-loop-state-ids");
     let temp = tempfile::tempdir()?;

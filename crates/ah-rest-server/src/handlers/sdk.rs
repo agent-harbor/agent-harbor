@@ -783,9 +783,8 @@ fn default_runtime() -> RuntimeConfig {
 
 fn validate_sub_session_role(role: &str) -> ServerResult<()> {
     match role {
-        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning" => {
-            Ok(())
-        }
+        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning"
+        | "synthesizer" => Ok(()),
         _ => Err(ServerError::BadRequest(format!(
             "unsupported SDK sub-session role '{role}'"
         ))),

@@ -43,6 +43,36 @@ use uuid;
 const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
 
+#[cfg(unix)]
+fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+    let short_session_id = session_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>();
+    let suffix = if short_session_id.is_empty() {
+        uuid::Uuid::new_v4().as_simple().to_string()[..12].to_string()
+    } else {
+        short_session_id
+    };
+    PathBuf::from("/tmp").join(format!("ah-rest-{}-{suffix}", std::process::id()))
+}
+
+#[cfg(not(unix))]
+fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+    let short_session_id = session_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>();
+    let suffix = if short_session_id.is_empty() {
+        uuid::Uuid::new_v4().as_simple().to_string()[..12].to_string()
+    } else {
+        short_session_id
+    };
+    std::env::temp_dir().join(format!("ah-rest-{}-{suffix}", std::process::id()))
+}
+
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
 /// Supports the following modes:
@@ -1100,6 +1130,27 @@ impl TaskExecutor {
         // same env var. See `spawn_task_event_forwarder` in
         // `crates/ah-tui/src/acp_client.rs` for the runtime branch.
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
+
+        // The spawned `ah agent ...` process may create nested terminal
+        // session sockets for ACP `terminal/create` calls. Do not inherit a
+        // deeply nested runner `AH_SOCKET_DIR`: Unix-domain socket paths have a
+        // small SUN_LEN budget, and appending `sessions/<uuid>.sock` can exceed
+        // it before the terminal command starts. Give the child a short,
+        // per-session base; the explicit task-manager/session sockets above
+        // remain the REST server integration points.
+        let child_socket_dir = rest_child_socket_dir(session_id);
+        if let Err(err) = std::fs::create_dir_all(&child_socket_dir) {
+            warn!(
+                session_id = %session_id,
+                socket_dir = %child_socket_dir.display(),
+                error = %err,
+                "Failed to create short child socket directory; spawned agent will still receive it"
+            );
+        }
+        env_vars.push((
+            "AH_SOCKET_DIR".to_string(),
+            child_socket_dir.to_string_lossy().to_string(),
+        ));
 
         // Add ACP launch command if specified in the agent configuration.
         // This allows REST API clients to specify a custom ACP agent command like:
