@@ -1042,6 +1042,17 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 2 to 1 before a fresh `just test-rust`.
 
+1.75 completed - Ultimate E2E feedback verification:
+   - Root cause: stale baseline failure after the previous REST/session/browser fixes. The archived `test_ultimate_e2e` failure showed the feedback list endpoint returning zero items immediately after a successful feedback create, but the exact focused rerun now completes the full loop and feedback round-trip without code changes.
+   - Closed: `unified-e2e::ultimate_e2e::test_ultimate_e2e`.
+   - Changed files: `.ah/backlog.md`.
+   - Regression coverage: the existing ultimate E2E test verifies the feedback create, list, respond, withdraw, and final evidence paths as part of the full loop-driver journey.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package unified-e2e test_ultimate_e2e` passed: 1 run, 1 passed, 59 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused ultimate rerun reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 1 to 0 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -1052,7 +1063,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 1 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 0 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -1073,9 +1084,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Unified ultimate feedback assertion:
-   - Evidence: `test_ultimate_e2e` expects one feedback request but observes zero.
-   - Next pass: rerun the exact unified filter to distinguish a stale artifact from a live product regression.
+- none. Next gate is a fresh full `just test-rust`.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
