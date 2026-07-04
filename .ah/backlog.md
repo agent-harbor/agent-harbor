@@ -747,6 +747,20 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. Item 1 now continues with daemon REST listing/restart failures and any ACP recorder readiness failures that still reproduce.
    - Remaining failures: expected unresolved drops from 83 to 82 before a fresh `just test-rust`.
 
+1.52 completed - Daemon REST socket-safe fixtures:
+   - Root cause: the daemon REST integration fixtures still created explicit control, runtime, socket, and task-manager socket paths under the campaign's long `TMPDIR`. The product defaults had already been made portable, but these tests bypassed those defaults with explicit paths, so selected daemon startups could fail before writing a PID file with a REST endpoint.
+   - Closed: `ah-cli::daemon_rest::agent_record_autostarts_daemon_rest_for_session_discovery`, `ah-cli::daemon_rest::session_list_reconciles_disconnected_recorder_status`, `ah-cli::daemon_rest::session_list_reconciles_running_recordings_after_daemon_restart`, and `ah-cli::daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing`.
+   - Changed files: `crates/ah-cli/tests/daemon_rest.rs`, `.ah/backlog.md`.
+   - Regression coverage: the existing `daemon_rest` integration binary now keeps socket-bearing runtime roots under short `/tmp` temp directories while preserving normal per-test state/log/database paths, so local daemon REST discovery, autostart, stale daemon restart, foreground recording, and recorder disconnect/restart reconciliation all run under the long outer harness `TMPDIR`.
+   - Tests run:
+     - `cargo fmt --package ah-cli --check` passed.
+     - `git diff --check -- crates/ah-cli/tests/daemon_rest.rs` passed.
+     - `just test-rust-package ah-cli session_list_reconciles_disconnected_recorder_status` reproduced the original `daemon should advertise REST endpoint` failure before the fixture change, then passed after it: 1 run, 1 passed, 2211 skipped.
+     - `just test-rust-package ah-cli -E '"test(/agent_record_autostarts_daemon_rest_for_session_discovery|session_list_reconciles_running_recordings_after_daemon_restart|session_list_restarts_unhealthy_local_daemon_before_listing/)"'` passed: 3 run, 3 passed, 2209 skipped.
+     - `just test-rust-package ah-cli --test daemon_rest` passed: 16 run, 16 passed, 0 skipped.
+   - New issues uncovered: none. The former `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` SQLite-pool evidence did not reproduce in focused verification and is no longer counted in the resource bucket.
+   - Remaining failures: expected unresolved drops from 82 to 78 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -757,7 +771,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 82 before a fresh full `just test-rust`; the remaining item-1 socket/daemon siblings are not counted as closed until focused reruns verify them.
+- Expected unresolved tests after completed passes: 78 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -783,13 +797,14 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Closed in 1.49: all remaining M3 hot-upgrade timeout siblings from the July 4 baseline.
    - Closed in 1.50: enrollment control-socket and idle-shutdown runtime-root socket path failures.
    - Closed in 1.51: daemon serve alias deprecation/readiness smoke test.
-   - Remaining evidence: daemon REST restart/listing failures and some ACP/recorder readiness failures may still be downstream.
-   - Next pass: rerun a daemon REST listing singleton; if it passes, reduce this cluster, otherwise inspect the next explicit readiness error.
+   - Closed in 1.52: all four daemon REST listing/restart failures from the July 4 baseline.
+   - Remaining evidence: some ACP/recorder readiness failures may still be downstream.
+   - Next pass: rerun a narrow ACP/local-task recorder readiness failure and determine whether recorder sockets/process startup still fail independently.
 2. high - ACP/local-task recorder readiness cascade:
    - Evidence: multiple `acp-client-runs-scenario` local harness, matrix, session-writer, and event-capture tests fail with `Failed to forward prompt to launcher ... No recorder connection available`; REST harness tests time out after the server starts.
    - Next pass: after item 1, rerun a narrow local-task harness failure and determine whether recorder sockets/process startup still fail independently.
 3. high - SQLite pool/resource timeout cluster:
-   - Evidence: `interrupted_subagent_claude_code`, `matrix_permission_file`, and `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` report SQLite pool migration/open-connection timeouts; activation-store, browser-cookie, AgentFS, and REST/browser tests timed out under the same baseline load.
+   - Evidence: `interrupted_subagent_claude_code` and `matrix_permission_file` report SQLite pool migration/open-connection timeouts; activation-store, browser-cookie, AgentFS, and REST/browser tests timed out under the same baseline load. The former `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` evidence passed in 1.52 and is no longer counted here.
    - Next pass: classify which failures reproduce alone versus under full-suite resource pressure; do not mark as environment-only until focused reruns prove it.
 4. medium - Deterministic test/harness singleton failures:
    - Evidence: `ah-cli::review::tests::hallucination_guard_handles_submodule_pointer_changes` lacks Git author identity; `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `ah-logging::exec_logging_*` logs miss parent messages; `remote_agent_matrix_*` misses marker writes / remote-local routing.

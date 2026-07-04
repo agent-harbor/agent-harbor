@@ -91,8 +91,16 @@ fn seeded_daemon_db() -> &'static std::path::Path {
         .path()
 }
 
+fn socket_safe_tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .expect("create socket-safe daemon REST tempdir")
+}
+
 struct TestEnv {
     _tmp: tempfile::TempDir,
+    _runtime_tmp: tempfile::TempDir,
     /// Per-test copy of the migrated daemon DB template. `AH_DAEMON_DB_PATH`
     /// points the daemon at it so cold start skips the one-time migration
     /// cost. Kept alive for the test's duration.
@@ -105,8 +113,9 @@ struct TestEnv {
 impl TestEnv {
     fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tmpdir");
+        let runtime_tmp = socket_safe_tempdir("ah-daemon-rest-runtime-");
         let pid_file = tmp.path().join("daemon.pid");
-        let control_sock = tmp.path().join("daemon.sock");
+        let control_sock = runtime_tmp.path().join("daemon.sock");
         let webui_pid_file = tmp.path().join("webui.pid");
         // Seed this test's daemon DB from the migrated template and route the
         // daemon at it. These tests are `#[serial_test::serial]`, so the
@@ -116,6 +125,7 @@ impl TestEnv {
         std::env::set_var("AH_DAEMON_DB_PATH", db.path());
         Self {
             _tmp: tmp,
+            _runtime_tmp: runtime_tmp,
             _db: db,
             pid_file,
             control_sock,
@@ -760,22 +770,22 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
 async fn webui_command_cold_starts_local_daemon() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
-    let runtime_dir = env._tmp.path().join("runtime");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
     let data_home = env._tmp.path().join("data");
-    let socket_dir = env._tmp.path().join("sockets");
+    let socket_dir = socket_safe_tempdir("ah-daemon-rest-sockets-");
     let log_file = env._tmp.path().join("webui-cold-start.log");
     std::fs::create_dir_all(&ah_home)?;
-    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(runtime_dir.path())?;
     std::fs::create_dir_all(&data_home)?;
-    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(socket_dir.path())?;
 
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .arg("webui")
         .env("AH_HOME", &ah_home)
         .env("HOME", &ah_home)
-        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env("XDG_DATA_HOME", &data_home)
-        .env("AH_SOCKET_DIR", &socket_dir)
+        .env("AH_SOCKET_DIR", socket_dir.path())
         .env("AH_DAEMON_PID_FILE", &env.pid_file)
         .env("AH_DAEMON_CONTROL_SOCK", &env.control_sock)
         .env("AH_WEBUI_PID_FILE", &env.webui_pid_file)
@@ -830,22 +840,22 @@ async fn webui_command_cold_starts_local_daemon() -> Result<()> {
 async fn webui_command_rejects_unauthenticated_non_loopback_rest_bind() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
-    let runtime_dir = env._tmp.path().join("runtime");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
     let data_home = env._tmp.path().join("data");
-    let socket_dir = env._tmp.path().join("sockets");
+    let socket_dir = socket_safe_tempdir("ah-daemon-rest-sockets-");
     let log_file = env._tmp.path().join("webui-non-loopback.log");
     std::fs::create_dir_all(&ah_home)?;
-    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(runtime_dir.path())?;
     std::fs::create_dir_all(&data_home)?;
-    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(socket_dir.path())?;
 
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .args(["webui", "--host", "0.0.0.0"])
         .env("AH_HOME", &ah_home)
         .env("HOME", &ah_home)
-        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env("XDG_DATA_HOME", &data_home)
-        .env("AH_SOCKET_DIR", &socket_dir)
+        .env("AH_SOCKET_DIR", socket_dir.path())
         .env("AH_DAEMON_PID_FILE", &env.pid_file)
         .env("AH_DAEMON_CONTROL_SOCK", &env.control_sock)
         .env("AH_WEBUI_PID_FILE", &env.webui_pid_file)
@@ -959,9 +969,10 @@ fn log_file_ref(path: &std::path::Path) -> String {
 async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
     std::fs::create_dir_all(&ah_home)?;
     let pid_file = ah_home.join("daemon.pid");
-    let control_sock = ah_home.join("daemon.sock");
+    let control_sock = runtime_dir.path().join("daemon.sock");
     let webui_pid_file = ah_home.join("webui.pid");
 
     let handle = tokio::spawn(
@@ -1136,19 +1147,19 @@ async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result
 async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
-    let runtime_dir = env._tmp.path().join("runtime");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
     let data_home = env._tmp.path().join("data");
-    let socket_dir = env._tmp.path().join("sockets");
+    let socket_dir = socket_safe_tempdir("ah-daemon-rest-sockets-");
     let recordings_dir = env._tmp.path().join("recordings");
     std::fs::create_dir_all(&ah_home)?;
-    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(runtime_dir.path())?;
     std::fs::create_dir_all(&data_home)?;
-    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(socket_dir.path())?;
     std::fs::create_dir_all(&recordings_dir)?;
 
     let pid_file = ah_home.join("daemon.pid");
-    let control_sock = runtime_dir.join("agentharbor").join("daemon.sock");
-    let task_manager_sock = socket_dir.join("task-manager.sock");
+    let control_sock = runtime_dir.path().join("agentharbor").join("daemon.sock");
+    let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let recording_file = env._tmp.path().join("recording.ahr");
 
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
@@ -1170,9 +1181,9 @@ async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<(
         .arg("true")
         .env("AH_HOME", &ah_home)
         .env("HOME", &ah_home)
-        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env("XDG_DATA_HOME", &data_home)
-        .env("AH_SOCKET_DIR", &socket_dir)
+        .env("AH_SOCKET_DIR", socket_dir.path())
         .env("AH_DAEMON_PID_FILE", &pid_file)
         .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
         .env("AH_RECORDINGS_DIR", &recordings_dir)
@@ -1329,19 +1340,19 @@ async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() 
 async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
-    let runtime_dir = env._tmp.path().join("runtime");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
     let data_home = env._tmp.path().join("data");
-    let socket_dir = env._tmp.path().join("sockets");
+    let socket_dir = socket_safe_tempdir("ah-daemon-rest-sockets-");
     let recordings_dir = env._tmp.path().join("recordings");
     std::fs::create_dir_all(&ah_home)?;
-    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(runtime_dir.path())?;
     std::fs::create_dir_all(&data_home)?;
-    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(socket_dir.path())?;
     std::fs::create_dir_all(&recordings_dir)?;
 
     let pid_file = ah_home.join("daemon.pid");
-    let control_sock = runtime_dir.join("agentharbor").join("daemon.sock");
-    let task_manager_sock = socket_dir.join("task-manager.sock");
+    let control_sock = runtime_dir.path().join("agentharbor").join("daemon.sock");
+    let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let webui_pid_file = ah_home.join("webui.pid");
 
     let mut args = env.serve_args_with_rest(30);
@@ -1448,19 +1459,19 @@ async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
 async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
-    let runtime_dir = env._tmp.path().join("runtime");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
     let data_home = env._tmp.path().join("data");
-    let socket_dir = env._tmp.path().join("sockets");
+    let socket_dir = socket_safe_tempdir("ah-daemon-rest-sockets-");
     let recordings_dir = env._tmp.path().join("recordings");
     std::fs::create_dir_all(&ah_home)?;
-    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(runtime_dir.path())?;
     std::fs::create_dir_all(&data_home)?;
-    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(socket_dir.path())?;
     std::fs::create_dir_all(&recordings_dir)?;
 
     let pid_file = ah_home.join("daemon.pid");
-    let control_sock = runtime_dir.join("agentharbor").join("daemon.sock");
-    let task_manager_sock = socket_dir.join("task-manager.sock");
+    let control_sock = runtime_dir.path().join("agentharbor").join("daemon.sock");
+    let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let webui_pid_file = ah_home.join("webui.pid");
 
     let mut args = env.serve_args_with_rest(30);
@@ -1585,21 +1596,21 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
 async fn session_list_without_daemon_autostarts_local_daemon() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
-    let runtime_dir = env._tmp.path().join("runtime");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
     let data_home = env._tmp.path().join("data");
-    let socket_dir = env._tmp.path().join("sockets");
+    let socket_dir = socket_safe_tempdir("ah-daemon-rest-sockets-");
     std::fs::create_dir_all(&ah_home)?;
-    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(runtime_dir.path())?;
     std::fs::create_dir_all(&data_home)?;
-    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(socket_dir.path())?;
 
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .args(["--json", "session", "list"])
         .env("AH_HOME", &ah_home)
         .env("HOME", &ah_home)
-        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env("XDG_DATA_HOME", &data_home)
-        .env("AH_SOCKET_DIR", &socket_dir)
+        .env("AH_SOCKET_DIR", socket_dir.path())
         .env("AH_DAEMON_PID_FILE", &env.pid_file)
         .env("AH_DAEMON_CONTROL_SOCK", &env.control_sock)
         .env("AH_WEBUI_PID_FILE", &env.webui_pid_file)
