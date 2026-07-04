@@ -3659,7 +3659,9 @@
        - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; runtime launch fails closed until a provider-native launcher is available.
      - [ ] Wire `ah task`, `ah agent start`, and `ah review`
        - Partial: `ah task` preserves `auto`/`clean`/`dirty`/specific selectors through REST task creation; `ah review` continues to forward starting-point selectors to child launcher commands.
-       - Missing: legacy `ah agent start` is not unified with the REST artifact resolver/artifact store.
+       - Partial: legacy `ah agent start` now uses the shared starting-point selector grammar, so explicit `--starting-point auto`, `clean`, and `dirty` are forwarded as `auto:<repo>`, `clean:<repo>`, and `dirty:<repo>` instead of dropping `auto` or collapsing modes to bare tokens. `--from-snapshot` remains exact pass-through and has priority.
+       - Partial: `ah agent workspace prepare` decodes repository-qualified selectors while preserving legacy bare `clean`/`dirty` compatibility; explicit `auto:<repo>` keeps previous local workspace-preparation behavior until a concrete filesystem starting point is selected.
+       - Missing: legacy `ah agent start` still does not perform provider-native image launch through the REST artifact resolver/artifact store; it forwards encoded selectors through the existing workspace-prepare compatibility boundary.
      - [-] Expose selected artifact id and fallback reason in logs, REST, and session metadata
        - Partial: selected artifact ids are exposed as `baseSnapshot.contentId` for image-backed selections and in structured logs/errors.
        - Partial: fallback reasons are persisted on sessions and exposed as the optional `startingPointFallbackReason` REST/session metadata field.
@@ -3815,14 +3817,75 @@
        status: passed
        verification: `just test-rust-single test_cli_task_starting_point_auto_preserves_selector` passed 1 test, 0 ignored.
 
+     - test_name: starting_point_selector_encodes_modes_and_preserves_specific_ids
+       description: Shared starting-point selector encoding maps explicit auto/clean/dirty modes to repository-qualified selectors and leaves specific IDs unchanged.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-single starting_point_selector_encodes_modes_and_preserves_specific_ids` passed 1 test, 0 ignored.
+
+     - test_name: starting_point_selector_parses_repository_qualified_modes
+       description: Shared starting-point selector parsing extracts mode and repository from `auto:<repo>` / `clean:<repo>` / `dirty:<repo>` selectors without misclassifying specific IDs.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-single starting_point_selector_parses_repository_qualified_modes` passed 1 test, 0 ignored.
+
+     - test_name: test_cli_agent_start_starting_point
+       description: `ah agent start --starting-point auto|clean|dirty|<id>` preserves explicit intent: modes are encoded with repository context and specific IDs remain verbatim.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-single test_cli_agent_start_starting_point` passed 4 tests, 0 ignored.
+
+     - test_name: test_cli_agent_start_from_snapshot_priority
+       description: `ah agent start --from-snapshot <id>` remains exact pass-through and takes priority over any starting-point mode.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-single test_cli_agent_start_from_snapshot_priority` passed 1 test, 0 ignored.
+
+     - test_name: workspace_starting_point_selector_decodes_encoded_modes
+       description: `ah agent workspace prepare` decodes repository-qualified auto/clean selectors, preserves bare dirty compatibility, and treats specific IDs as non-mode selectors.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-single workspace_starting_point_selector_decodes_encoded_modes` passed 1 test, 0 ignored.
+
+     - test_name: workspace_prepare_in_place_guard_allows_explicit_auto_only
+       description: `ah agent workspace prepare --working-copy in-place` allows explicit `auto` selectors to keep default preparation behavior, while still rejecting clean, dirty, and specific snapshot selectors that require restoration.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
+
      Evidence run on 2026-07-04:
+      - Verifier: `just test-rust-single starting_point_selector` passed 7 tests, 0 ignored; this included shared selector encoding/parsing, workspace selector decoding, REST selector preservation, and related selector boundary tests.
+      - Verifier: `just test-rust-single test_cli_agent_start_starting_point` passed 4 tests, 0 ignored.
+      - Verifier: `just test-rust-single test_cli_agent_start_from_snapshot_priority` passed 1 test, 0 ignored.
+      - Verifier: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
+      - Verifier: `just test-rust-package ah-cli test_cli_task_starting_point` passed 5 tests, 0 ignored.
+      - Verifier: `just fmt-rust-check` passed.
+      - Verifier: `git diff --check -- $(git diff --name-only | rg -v '^platform$')` passed.
+      - Verifier: `just lint-rust` passed.
+      - Verifier: `prek run` passed on the staged relevant files; clippy, prettier, cargo fmt, SPDX headers, and plan lint all passed.
+      - `just test-rust-single starting_point_selector_encodes_modes_and_preserves_specific_ids` passed 1 test, 0 ignored.
+      - `just test-rust-single starting_point_selector_parses_repository_qualified_modes` passed 1 test, 0 ignored.
+      - `just test-rust-single test_cli_agent_start_starting_point` passed 4 tests, 0 ignored.
+      - `just test-rust-single test_cli_agent_start_from_snapshot_priority` passed 1 test, 0 ignored.
+      - `just test-rust-single workspace_starting_point_selector_decodes_encoded_modes` passed 1 test, 0 ignored.
+      - `just test-rust-single test_cli_task_starting_point_auto_preserves_selector` passed 1 test, 0 ignored.
+      - `just test-rust-single rest_task_manager_preserves_starting_point_selectors_for_rest` passed 1 test, 0 ignored.
       - `just test-rust-single test_launch_clean_builds_layer4_on_miss_and_fails_closed` passed 1 test, 0 ignored.
       - `just test-rust-single test_launch_clean_same_key_build_requests_share_layer4_artifact` passed 1 test, 0 ignored.
       - `just test-rust-single test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata` passed 1 test, 0 ignored.
       - `just test-rust-single test_launch_clean_sets_fallback_reason_when_image_artifact_missing` passed 1 test, 0 ignored.
       - `just test-rust-single default_task_executor_does_not_wire_unsupported_launch_layer4_service` passed 1 test, 0 ignored.
+      - `just lint-rust` passed.
       - `cargo fmt --check` passed.
       - `git diff --check -- $(git diff --name-only | rg -v '^platform$')` passed.
+      - `prek run` completed with all hooks skipped because the relevant changes were unstaged.
+      - `prek run --files crates/ah-cli/src/agent/start.rs crates/ah-cli/src/agent/workspace.rs crates/ah-cli/src/task.rs crates/ah-core/src/lib.rs crates/ah-core/src/rest_task_manager.rs crates/ah-core/src/starting_point_selector.rs specs/Public/Session-Starting-Points.plan.org` ran; clippy, prettier, cargo fmt, and plan lint passed, but the `spdx-addlicense` hook failed because it checks `git diff -- "$@"` against unstaged modified files. Direct `addlicense -l AGPL-3.0-only -s=only -c "Schelling Point Labs Inc"` plus checksum verification on the touched Rust files passed with no file changes.
 
      Evidence run on 2026-07-01:
       - Parent verification reported `just lint-rust` passed.

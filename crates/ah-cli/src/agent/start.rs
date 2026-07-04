@@ -40,6 +40,7 @@ use ah_agents::{
 };
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
+use ah_core::starting_point_selector::encode_starting_point_mode_selector;
 use ah_domain_types::AcpLaunchCommand;
 use ah_domain_types::starting_point::StartingPointMode;
 use ah_domain_types::{
@@ -697,7 +698,7 @@ pub struct AgentStartArgs {
     /// Starting point mode for workspace provisioning.
     ///
     /// Controls which starting point is used when provisioning the agent workspace:
-    /// - `auto`: Let the system choose the best starting point (default, same as omitting)
+    /// - `auto`: Explicitly let the system choose the best starting point
     /// - `clean`: Use a clean-build starting point
     /// - `dirty`: Use a dirty capture of the current working copy
     /// - `<id>`: Use a specific starting point by its ID
@@ -1075,21 +1076,23 @@ fn sandbox_agent_execution_context(allow_network: bool) -> &'static str {
 /// Resolve the effective starting point from `ah agent start` CLI flags.
 ///
 /// This is the `agent start` counterpart of [`crate::task::resolve_starting_point_from_args`].
-/// The resolved value, when `Some`, is forwarded as `--from-snapshot <id>` to the
-/// `ah agent workspace prepare` subprocess so that workspace provisioning starts
-/// from the requested snapshot.
+/// The resolved value, when `Some`, is forwarded as `--from-snapshot <selector>`
+/// to the `ah agent workspace prepare` subprocess so workspace provisioning can
+/// restore from the requested snapshot or preserve an explicit starting-point
+/// selector for downstream resolution.
 ///
 /// Resolution priority:
 /// 1. `--from-snapshot <id>` -- pass-through as-is.
 /// 2. `--starting-point <mode|id>`:
-///    - `Auto` => `None` (let the system decide).
-///    - `Clean` => `Some("clean")` (downstream maps this to the clean-build snapshot).
-///    - `Dirty` => `Some("dirty")` (downstream maps this to the dirty snapshot).
+///    - `Auto` => `Some("auto:<repo>")`.
+///    - `Clean` => `Some("clean:<repo>")`.
+///    - `Dirty` => `Some("dirty:<repo>")`.
 ///    - `Specific(id)` => `Some(id)` (verbatim starting-point ID).
-/// 3. Neither flag => `None` (auto behaviour, same as `--starting-point auto`).
+/// 3. Neither flag => `None` (legacy default workspace preparation).
 pub(crate) fn resolve_agent_starting_point(
     from_snapshot: &Option<String>,
     starting_point: &Option<StartingPointMode>,
+    repository: &str,
 ) -> Option<String> {
     // --from-snapshot takes highest priority.
     if let Some(id) = from_snapshot {
@@ -1098,16 +1101,19 @@ pub(crate) fn resolve_agent_starting_point(
 
     // --starting-point <mode|id>
     if let Some(mode) = starting_point {
-        return match mode {
-            StartingPointMode::Auto => None,
-            StartingPointMode::Clean => Some("clean".to_string()),
-            StartingPointMode::Dirty => Some("dirty".to_string()),
-            StartingPointMode::Specific(id) => Some(id.as_str().to_owned()),
-        };
+        return Some(encode_starting_point_mode_selector(mode, repository));
     }
 
-    // Default: auto behaviour.
+    // Default: preserve the existing workspace-prepare default.
     None
+}
+
+fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
+    cwd.map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl AgentStartArgs {
@@ -1397,9 +1403,12 @@ impl AgentStartArgs {
 
         // Forward the resolved starting point (if any) so that the workspace
         // prepare subprocess restores from the requested snapshot.
-        if let Some(ref sp) =
-            resolve_agent_starting_point(&self.from_snapshot, &self.starting_point)
-        {
+        let starting_point_repository = agent_starting_point_repository(self.cwd.as_deref());
+        if let Some(ref sp) = resolve_agent_starting_point(
+            &self.from_snapshot,
+            &self.starting_point,
+            &starting_point_repository,
+        ) {
             cmd.arg("--from-snapshot").arg(sp);
         }
 
@@ -12192,49 +12201,62 @@ trust_level = "trusted"
     // M16: --starting-point integration with `ah agent start`
     // ------------------------------------------------------------------
 
-    /// Verify `--starting-point clean` resolves to `Some("clean")` so that the
-    /// workspace prepare subprocess receives `--from-snapshot clean`.
+    /// Verify `--starting-point clean` preserves repository context for the
+    /// workspace prepare subprocess.
     #[test]
     fn test_cli_agent_start_starting_point_clean() {
-        let result = super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Clean));
+        let _log = create_test_log("agent-start-starting-point-clean-selector");
+        let result = super::resolve_agent_starting_point(
+            &None,
+            &Some(StartingPointMode::Clean),
+            "/repos/my-project",
+        );
         assert_eq!(
             result,
-            Some("clean".to_string()),
-            "--starting-point clean should resolve to Some(\"clean\")"
+            Some("clean:/repos/my-project".to_string()),
+            "--starting-point clean should preserve repository context"
         );
     }
 
-    /// Verify `--starting-point dirty` resolves to `Some("dirty")` so that the
-    /// workspace prepare subprocess receives `--from-snapshot dirty`.
+    /// Verify `--starting-point dirty` preserves repository context for the
+    /// workspace prepare subprocess.
     #[test]
     fn test_cli_agent_start_starting_point_dirty() {
-        let result = super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Dirty));
+        let _log = create_test_log("agent-start-starting-point-dirty-selector");
+        let result = super::resolve_agent_starting_point(
+            &None,
+            &Some(StartingPointMode::Dirty),
+            "/repos/my-project",
+        );
         assert_eq!(
             result,
-            Some("dirty".to_string()),
-            "--starting-point dirty should resolve to Some(\"dirty\")"
+            Some("dirty:/repos/my-project".to_string()),
+            "--starting-point dirty should preserve repository context"
         );
     }
 
-    /// Verify the auto-select behaviour: when `--starting-point auto` is
-    /// specified (or when neither `--starting-point` nor `--from-snapshot` is
-    /// provided), the resolver returns `None` so that the workspace prepare
-    /// subprocess uses its own default logic.
+    /// Verify the auto-select behaviour: explicit `--starting-point auto` is
+    /// preserved while omitting both flags keeps the legacy default.
     #[test]
     fn test_cli_agent_start_starting_point_auto() {
+        let _log = create_test_log("agent-start-starting-point-auto-selector");
         // Explicit --starting-point auto
-        let result_auto =
-            super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Auto));
+        let result_auto = super::resolve_agent_starting_point(
+            &None,
+            &Some(StartingPointMode::Auto),
+            "/repos/my-project",
+        );
         assert_eq!(
-            result_auto, None,
-            "--starting-point auto should resolve to None (system default)"
+            result_auto,
+            Some("auto:/repos/my-project".to_string()),
+            "--starting-point auto should preserve explicit selector intent"
         );
 
         // Omitted entirely (both flags None)
-        let result_default = super::resolve_agent_starting_point(&None, &None);
+        let result_default = super::resolve_agent_starting_point(&None, &None, "/repos/my-project");
         assert_eq!(
             result_default, None,
-            "omitting both flags should resolve to None (auto behaviour)"
+            "omitting both flags should keep the legacy workspace-prepare default"
         );
     }
 
@@ -12243,9 +12265,11 @@ trust_level = "trusted"
     /// be robust to it.)
     #[test]
     fn test_cli_agent_start_from_snapshot_priority() {
+        let _log = create_test_log("agent-start-from-snapshot-priority");
         let result = super::resolve_agent_starting_point(
             &Some("snap-42".to_string()),
             &Some(StartingPointMode::Clean),
+            "/repos/my-project",
         );
         assert_eq!(
             result,
@@ -12257,12 +12281,14 @@ trust_level = "trusted"
     /// Verify `--starting-point <specific-id>` passes through the ID verbatim.
     #[test]
     fn test_cli_agent_start_starting_point_specific() {
+        let _log = create_test_log("agent-start-starting-point-specific-selector");
         let specific_id = "sp-abc-123-deadbeef";
         let result = super::resolve_agent_starting_point(
             &None,
             &Some(StartingPointMode::Specific(
                 ah_domain_types::starting_point::StartingPointId::new(specific_id),
             )),
+            "/repos/my-project",
         );
         assert_eq!(
             result,

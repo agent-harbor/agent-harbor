@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
+use crate::starting_point_selector::selector_repository;
 use crate::{
     PlanEntry, PlanEntryStatus, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
     TaskStopResult,
@@ -864,10 +865,7 @@ fn starting_point_selector_repo(
     else {
         return None;
     };
-    snapshot_id
-        .split_once(':')
-        .filter(|(mode, repo)| matches!(*mode, "auto" | "clean" | "dirty") && !repo.is_empty())
-        .map(|(_, repo)| repo.to_string())
+    selector_repository(snapshot_id).map(str::to_string)
 }
 
 /// Type alias for the most common usage: RestTaskManager with a dynamic RestApiClient

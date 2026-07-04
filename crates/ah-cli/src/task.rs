@@ -8,6 +8,7 @@ use ah_config_types::repositories::RepositoriesConfig;
 use ah_core::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
 use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
+use ah_core::starting_point_selector::encode_starting_point_mode_selector;
 use ah_core::task_manager::StartingPoint;
 use ah_core::{
     AgentTasks, DatabaseManager, EditorError, PushHandler, PushOptions, TaskLaunchParams,
@@ -793,7 +794,7 @@ struct AgentSelection {
 ///    [`StartingPoint::RepositoryBranch`].
 ///
 /// The `repository` and `branch` parameters are used only for the default
-/// `RepositoryBranch` fallback and for the `clean:` / `dirty:` prefix.
+/// `RepositoryBranch` fallback and for repository-qualified mode selectors.
 pub(crate) fn resolve_starting_point_from_args(
     from_snapshot: &Option<String>,
     starting_point_mode: &Option<StartingPointMode>,
@@ -809,28 +810,9 @@ pub(crate) fn resolve_starting_point_from_args(
 
     // --starting-point <mode|id>
     if let Some(mode) = starting_point_mode {
-        match mode {
-            StartingPointMode::Auto => {
-                return StartingPoint::FilesystemSnapshot {
-                    snapshot_id: format!("auto:{repository}"),
-                };
-            }
-            StartingPointMode::Clean => {
-                return StartingPoint::FilesystemSnapshot {
-                    snapshot_id: format!("clean:{repository}"),
-                };
-            }
-            StartingPointMode::Dirty => {
-                return StartingPoint::FilesystemSnapshot {
-                    snapshot_id: format!("dirty:{repository}"),
-                };
-            }
-            StartingPointMode::Specific(id) => {
-                return StartingPoint::FilesystemSnapshot {
-                    snapshot_id: id.as_str().to_owned(),
-                };
-            }
-        }
+        return StartingPoint::FilesystemSnapshot {
+            snapshot_id: encode_starting_point_mode_selector(mode, repository),
+        };
     }
 
     // Default: start from the repository branch.
