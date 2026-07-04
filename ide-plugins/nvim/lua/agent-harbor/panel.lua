@@ -1589,6 +1589,25 @@ function M.select_task(id)
   end, { timeout_ms = 5000 })
 end
 
+function M.focus_task_session(id, session_id_value, sessions)
+  if not id then
+    return nil
+  end
+  state.selected_task_id = id
+  state.task_sessions[id] = sessions or state.task_sessions[id] or {}
+  state.selected_stream_session_id = nil
+  state.accordion_collapsed = false
+  M.refresh()
+  for _, sid in ipairs(session_ids_for_task(id)) do
+    if sid == session_id_value then
+      state.selected_stream_session_id = session_id_value
+      M.render()
+      return session_id_value
+    end
+  end
+  return nil
+end
+
 function M.select_stream(session_id_value)
   for _, sid in ipairs(session_ids_for_task(selected_task_id())) do
     if sid == session_id_value then

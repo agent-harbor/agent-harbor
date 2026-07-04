@@ -991,6 +991,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: the public `agent-harbor-sidebar-select-stream` validator can race the async sidebar refresh during URI dispatch; the final helper uses the daemon-validated session list fetched by the URI route and sets the sidebar override directly.
    - Remaining failures: expected unresolved drops from 6 to 5 before a fresh `just test-rust`.
 
+1.71 completed - Neovim URI task stream selection:
+   - Root cause: `agent-harbor.uri` resolved the branch-owning session for `:AgentHarborGoto agent-harbor://task/<id>` but only called `panel.select_task`, leaving `panel.state.selected_stream_session_id` unset. The panel auto-selected a different stream, so the URI wait observed the right task and branch but the wrong selected session.
+   - Closed: `ide-e2e-vim::scenario_single_task::scenario_neovim_uri_open`.
+   - Changed files: `ide-plugins/nvim/lua/agent-harbor/panel.lua`, `ide-plugins/nvim/lua/agent-harbor/uri.lua`, `tests/ide-e2e/vim/tests/smoke.rs`, `.ah/backlog.md`.
+   - Regression coverage: `neovim_uri_task_link_selects_branch_session_stream` stubs the Neovim URI route with multiple sessions and verifies the branch-owning session becomes the panel stream override. The original URI scenario verifies `:AgentHarborGoto` through the real daemon, panel, and workspace focus path.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-vim scenario_neovim_uri_open` reproduced the timeout with the correct task/branch but wrong selected session before the fix, then passed after the panel helper and URI wiring: 1 run, 1 passed, 39 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-vim neovim_uri_task_link_selects_branch_session_stream` passed: 1 run, 1 passed, 39 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused URI run reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 5 to 4 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -1001,7 +1014,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 5 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 4 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -1023,7 +1036,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - IDE/unified/browser assertion failures:
-   - Evidence: Neovim stream selection and scenario assertions fail (stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
+   - Evidence: IDE stream selection and scenario assertions fail (stream switching and saturation matrix); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
    - Next pass: rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
 # Campaign Conventions
 

@@ -285,6 +285,96 @@ os.exit(0)
 }
 
 #[tokio::test]
+async fn neovim_uri_task_link_selects_branch_session_stream() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-uri-task-link-selects-branch-session",
+        r#"
+local ah = require("agent-harbor")
+ah.setup({
+  daemon = { auto_start = false },
+  panel = { refresh_interval_ms = 1000 },
+})
+local daemon = require("agent-harbor.daemon")
+local rest = require("agent-harbor.rest")
+local panel = require("agent-harbor.panel")
+local workspace = require("agent-harbor.workspace")
+
+daemon.state = "connected"
+daemon.endpoint = "http://127.0.0.1:1"
+panel.state.tasks = {
+  { id = "task-1", status = "running", prompt = "URI task" },
+}
+panel.state.tasks_loaded = true
+panel.state.task_sessions = {}
+panel.state.selected_task_id = nil
+panel.state.selected_stream_session_id = nil
+panel.refresh = function() end
+panel.render = function() end
+
+local sessions = {
+  { id = "implementation", status = "running" },
+  { id = "reviewer", status = "completed", agentfsBranchId = "branch-reviewer" },
+}
+local branches = {
+  { id = "branch-reviewer", sessionId = "reviewer", workspacePath = "/tmp/branch-reviewer" },
+}
+local focused = nil
+rest.task_sessions = function(_endpoint, _task_id, _opts)
+  return sessions
+end
+rest.list_branches = function(_endpoint, _opts)
+  return branches
+end
+workspace.focus = function(task_id, opts)
+  focused = { taskId = task_id, branchId = opts and opts.branch_id or nil }
+  return focused
+end
+
+local result = require("agent-harbor.uri").open("agent-harbor://task/task-1")
+local state = panel.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode({
+  result = result,
+  selectedTaskId = state.selectedTaskId,
+  selectedSessionId = state.selectedSessionId,
+  selectedStreamOverride = panel.state.selected_stream_session_id,
+  focused = focused,
+}))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedTaskId"].as_str(),
+        Some("task-1"),
+        "URI task route should focus the linked task: {value}"
+    );
+    assert_eq!(
+        value["selectedStreamOverride"].as_str(),
+        Some("reviewer"),
+        "URI task route should set the panel stream override: {value}"
+    );
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("reviewer"),
+        "URI task route should keep the branch-owning session selected: {value}"
+    );
+    assert_eq!(
+        value["result"]["sessionId"].as_str(),
+        Some("reviewer"),
+        "URI result should report the branch-owning session: {value}"
+    );
+    assert_eq!(
+        value["focused"]["branchId"].as_str(),
+        Some("branch-reviewer"),
+        "URI task route should focus the branch associated with the selected session: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn neovim_task_status_prefers_terminal_task_over_running_child_session() -> Result<()> {
     let value = run_standalone_neovim_json(
         "neovim-task-status-terminal-task",
