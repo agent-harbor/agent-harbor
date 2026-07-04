@@ -41,6 +41,7 @@ test.describe('Complete REST M1 Task Details', () => {
           sessions: [
             {
               id: leafSessionId,
+              agent: 'codex',
               role: 'implementation',
               status: 'running',
               started_at: '2026-07-03T13:00:00Z',
@@ -177,7 +178,7 @@ test.describe('Complete REST M1 Task Details', () => {
       await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
         timeout: 45_000,
       });
-      await expect(page.getByTestId('task-details-loading')).toBeVisible();
+      await expect(page.getByText('Task not found').first()).toBeHidden();
 
       releaseSessionResponse?.();
       releaseSessionResponse = undefined;
@@ -185,6 +186,8 @@ test.describe('Complete REST M1 Task Details', () => {
       await expect(page.getByTestId('task-details-loading')).toBeHidden({ timeout: 10_000 });
       await expect(page.getByTestId('task-details')).toBeVisible();
       await expect(page.getByTestId(`breadcrumb-dropdown-${leafSessionId}`)).toHaveText(prompt);
+      await expect(page.getByTestId('task-details-agent-badge')).toContainText('Codex');
+      await expect(page.getByTestId(`task-list-item-agent-${leafSessionId}`)).toHaveText('Codex');
     } finally {
       releaseSessionResponse?.();
       const logPath = writeE2eLog(testInfo, 'direct-task-url-hydrates-client-resources', [

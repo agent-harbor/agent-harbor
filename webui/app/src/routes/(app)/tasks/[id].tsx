@@ -131,6 +131,9 @@ type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
   | AgentFsBranchDiffResponse
   | SessionDiffResponse;
+type RouteTaskSession = TaskSessionsResponse['sessions'][number] & {
+  agent?: string | null;
+};
 
 type TaskHistoryStatus = TaskListItemProps['status'];
 
@@ -157,6 +160,38 @@ function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
 function toSessionMomentId(cardId: string | undefined): string | undefined {
   if (!cardId) return undefined;
   return cardId.startsWith('card-') ? `moment-${cardId.slice('card-'.length)}` : cardId;
+}
+
+function formatAgentLabel(agent: string | null | undefined): string | undefined {
+  const normalized = agent?.trim();
+  if (!normalized) return undefined;
+  return normalized
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map(part => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function formatSessionAgentLabel(agent: unknown): string | undefined {
+  if (!agent || typeof agent !== 'object') return undefined;
+  const candidate = agent as {
+    type?: unknown;
+    agent?: {
+      software?: unknown;
+    };
+  };
+  if (typeof candidate.type === 'string') {
+    return formatAgentLabel(candidate.type);
+  }
+  if (typeof candidate.agent?.software === 'string') {
+    return formatAgentLabel(candidate.agent.software);
+  }
+  return undefined;
+}
+
+function taskSessionAgent(session: TaskSessionsResponse['sessions'][number]): string | undefined {
+  const agent = (session as RouteTaskSession).agent;
+  return typeof agent === 'string' ? agent : undefined;
 }
 
 function ExportButton(props: {
@@ -242,10 +277,13 @@ function describeApiError(error: unknown, fallback: string): string {
   return fallback;
 }
 
+// Keep `initialValue` present at runtime so CSR task-detail routes do not
+// suspend the entire page while optional resources are unresolved. The narrowed
+// type preserves createResource's non-initialized return type for callers.
 const clientOnlyResourceOptions = {
+  ssrLoadFrom: 'initial',
   initialValue: undefined,
-  ssrLoadFrom: 'initial' as const,
-};
+} as { ssrLoadFrom: 'initial' };
 
 export default function TaskDetailsPage() {
   const params = useParams();
@@ -594,6 +632,10 @@ export default function TaskDetailsPage() {
           isSelected: session.id === focused,
           onClick: id => setSelectedSessionId(id || null),
         };
+        const agentName = formatAgentLabel(taskSessionAgent(session));
+        if (agentName) {
+          item.agentName = agentName;
+        }
         if (session.id === focused && progress) {
           item.progressPercent = progress.percent;
           item.progressLabel = progress.label;
@@ -612,6 +654,10 @@ export default function TaskDetailsPage() {
       isSelected: true,
       onClick: id => setSelectedSessionId(id || null),
     };
+    const agentName = formatSessionAgentLabel(currentTask.agent);
+    if (agentName) {
+      item.agentName = agentName;
+    }
     if (progress) {
       item.progressPercent = progress.percent;
       item.progressLabel = progress.label;
@@ -1178,6 +1224,16 @@ export default function TaskDetailsPage() {
   });
 
   const sessionGraph = createMemo(() => buildSessionGraph(sessionInfos()));
+  const focusedTaskSession = createMemo(() => {
+    const focused = focusedSessionId();
+    if (!focused) return undefined;
+    return sessionOptions().find(session => session.id === focused);
+  });
+  const focusedAgentLabel = createMemo(() => {
+    const session = focusedTaskSession();
+    const taskSessionLabel = session ? formatAgentLabel(taskSessionAgent(session)) : undefined;
+    return taskSessionLabel ?? formatSessionAgentLabel(task()?.agent);
+  });
 
   // Ctrl+M ("Message manager"): opens the popup and focuses its textarea.
   // Scoped to this route — installed onMount, removed onCleanup.
@@ -1451,6 +1507,17 @@ export default function TaskDetailsPage() {
             {/* Session-Analytics M4: session-health chips (halts prevented +
                 changes recorded · disk). Halts deep-links to Session Analytics
                 (SA M5 seam); changes opens the Snapshot Browser. */}
+            <Show when={focusedAgentLabel()}>
+              <span
+                class="inline-flex flex-shrink-0 items-center gap-1 rounded border border-bdr-subtle bg-surface-hover px-2 py-1 text-xs font-medium text-secondary"
+                title={`Agent: ${focusedAgentLabel()}`}
+                data-testid="task-details-agent-badge"
+              >
+                <span class="text-muted">Agent</span>
+                <span class="text-primary">{focusedAgentLabel()}</span>
+              </span>
+            </Show>
+
             <Show when={healthChips()}>
               <TaskHealthChips chips={healthChips()!} onActivate={handleHealthChipActivate} />
             </Show>
