@@ -172,6 +172,7 @@ pub struct SourceOnlyDeltaApplyRequest {
     pub runtime_type: RuntimeType,
     pub source_workspace_path: PathBuf,
     pub target_workspace_path: PathBuf,
+    pub delta_apply_rest_url: Option<String>,
     pub selected_dirty_starting_point_id: String,
     pub selected_dirty_artifact_id: String,
     pub selected_clean_starting_point_id: String,
@@ -192,6 +193,79 @@ pub trait SourceOnlyDeltaApplier: Send + Sync {
         &self,
         request: SourceOnlyDeltaApplyRequest,
     ) -> Result<SourceOnlyDeltaApplyOutcome>;
+}
+
+#[derive(Debug, Default)]
+pub struct RestSourceOnlyDeltaApplier;
+
+impl RestSourceOnlyDeltaApplier {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl SourceOnlyDeltaApplier for RestSourceOnlyDeltaApplier {
+    async fn apply_source_only_delta(
+        &self,
+        request: SourceOnlyDeltaApplyRequest,
+    ) -> Result<SourceOnlyDeltaApplyOutcome> {
+        let rest_url = request
+            .delta_apply_rest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .with_context(|| {
+                format!(
+                    "source-only delta application for dirty starting point '{}' selected artifact '{}' \
+                     to clean starting point '{}' selected artifact '{}' requires a target REST URL",
+                    request.selected_dirty_starting_point_id,
+                    request.selected_dirty_artifact_id,
+                    request.selected_clean_starting_point_id,
+                    request.selected_clean_artifact_id
+                )
+            })?;
+        let target_workspace_path = request.target_workspace_path.to_str().with_context(|| {
+            format!(
+                "target workspace path '{}' for source-only delta application is not valid UTF-8",
+                request.target_workspace_path.display()
+            )
+        })?;
+
+        let response = ah_workspace_delta::apply_delta_remote(
+            rest_url,
+            target_workspace_path,
+            &request.delta,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "apply source-only delta through remote REST endpoint '{}' for workspace '{}'",
+                rest_url,
+                request.target_workspace_path.display()
+            )
+        })?;
+        if !response.success {
+            let mut diagnostic = response
+                .error
+                .unwrap_or_else(|| "remote delta application reported success=false".to_string());
+            if let Some(conflict_layer) = response.conflict_layer {
+                diagnostic.push_str(&format!(" (conflict layer: {conflict_layer})"));
+            }
+            anyhow::bail!(
+                "remote source-only delta application failed for workspace '{}' via '{}': {}",
+                request.target_workspace_path.display(),
+                rest_url,
+                diagnostic
+            );
+        }
+
+        Ok(SourceOnlyDeltaApplyOutcome {
+            layers_applied: response.layers_applied,
+            untracked_files_written: response.untracked_files_written,
+            binary_files_written: response.binary_files_written,
+        })
+    }
 }
 
 enum LaunchLayer4BuildOutcome {
@@ -710,6 +784,11 @@ impl TaskExecutor {
     #[cfg(test)]
     pub(crate) fn has_launch_layer4_build_service(&self) -> bool {
         self.launch_layer4_build_service.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_source_only_delta_applier(&self) -> bool {
+        self.source_only_delta_applier.is_some()
     }
 
     /// Configure a launch-time Layer-4 build service for image-backed starts.
@@ -2121,14 +2200,16 @@ impl TaskExecutor {
                         artifact_kind: *artifact_kind,
                         provider_ref: provider_ref.clone(),
                     };
-                    let ProviderNativeImageLaunchOutcome { workspace_path } =
-                        launcher.launch_image_starting_point(request).await.with_context(|| {
-                            format!(
-                                "launch image-backed starting point '{selected_starting_point_id}' \
+                    let ProviderNativeImageLaunchOutcome {
+                        workspace_path,
+                        delta_apply_rest_url: _,
+                    } = launcher.launch_image_starting_point(request).await.with_context(|| {
+                        format!(
+                            "launch image-backed starting point '{selected_starting_point_id}' \
                                  artifact '{selected_artifact_id}' for runtime {:?}",
-                                session.runtime.runtime_type
-                            )
-                        })?;
+                            session.runtime.runtime_type
+                        )
+                    })?;
                     if workspace_path.as_os_str().is_empty() {
                         anyhow::bail!(
                             "provider-native image launcher returned an empty workspace path for \
@@ -2261,6 +2342,7 @@ impl TaskExecutor {
                 };
                 let ProviderNativeImageLaunchOutcome {
                     workspace_path: target_workspace_path,
+                    delta_apply_rest_url,
                 } = launcher
                     .launch_image_starting_point(request)
                     .await
@@ -2289,6 +2371,7 @@ impl TaskExecutor {
                         runtime_type: session.runtime.runtime_type.clone(),
                         source_workspace_path,
                         target_workspace_path: target_workspace_path.clone(),
+                        delta_apply_rest_url,
                         selected_dirty_starting_point_id: selected_dirty_starting_point_id.clone(),
                         selected_dirty_artifact_id: selected_dirty_artifact_id.clone(),
                         selected_clean_starting_point_id: selected_clean_starting_point_id.clone(),
@@ -7972,6 +8055,7 @@ mod tests {
 
     struct M64FakeImageLauncher {
         workspace: M64FakeImageLauncherWorkspace,
+        delta_apply_rest_url: Option<String>,
         launches: AtomicUsize,
         requests: tokio::sync::Mutex<Vec<ProviderNativeImageLaunchRequest>>,
     }
@@ -7980,6 +8064,7 @@ mod tests {
         fn new(workspace_path: PathBuf) -> Arc<Self> {
             Arc::new(Self {
                 workspace: M64FakeImageLauncherWorkspace::Fixed(workspace_path),
+                delta_apply_rest_url: None,
                 launches: AtomicUsize::new(0),
                 requests: tokio::sync::Mutex::new(Vec::new()),
             })
@@ -7988,6 +8073,7 @@ mod tests {
         fn isolated_under(workspace_root: PathBuf) -> Arc<Self> {
             Arc::new(Self {
                 workspace: M64FakeImageLauncherWorkspace::IsolatedRoot(workspace_root),
+                delta_apply_rest_url: None,
                 launches: AtomicUsize::new(0),
                 requests: tokio::sync::Mutex::new(Vec::new()),
             })
@@ -8041,13 +8127,17 @@ mod tests {
                 )
             })?;
             self.requests.lock().await.push(request);
-            Ok(ProviderNativeImageLaunchOutcome { workspace_path })
+            Ok(ProviderNativeImageLaunchOutcome {
+                workspace_path,
+                delta_apply_rest_url: self.delta_apply_rest_url.clone(),
+            })
         }
     }
 
     struct M64CloningImageLauncher {
         workspace_path: PathBuf,
         checkout_commit: String,
+        delta_apply_rest_url: Option<String>,
         requests: tokio::sync::Mutex<Vec<ProviderNativeImageLaunchRequest>>,
     }
 
@@ -8056,8 +8146,16 @@ mod tests {
             Arc::new(Self {
                 workspace_path,
                 checkout_commit,
+                delta_apply_rest_url: None,
                 requests: tokio::sync::Mutex::new(Vec::new()),
             })
+        }
+
+        fn with_delta_apply_rest_url(mut self: Arc<Self>, rest_url: String) -> Arc<Self> {
+            Arc::get_mut(&mut self)
+                .expect("fake cloning launcher must not be shared before configuration")
+                .delta_apply_rest_url = Some(rest_url);
+            self
         }
 
         async fn requests(&self) -> Vec<ProviderNativeImageLaunchRequest> {
@@ -8084,6 +8182,7 @@ mod tests {
             self.requests.lock().await.push(request);
             Ok(ProviderNativeImageLaunchOutcome {
                 workspace_path: self.workspace_path.clone(),
+                delta_apply_rest_url: self.delta_apply_rest_url.clone(),
             })
         }
     }
@@ -8124,6 +8223,65 @@ mod tests {
             };
             self.requests.lock().await.push(request);
             Ok(outcome)
+        }
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    struct M64RemoteDeltaApplyResponse {
+        success: bool,
+        layers_applied: usize,
+        untracked_files_written: usize,
+        binary_files_written: usize,
+        error: Option<String>,
+        conflict_layer: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct M64RemoteDeltaServerState {
+        received: Arc<tokio::sync::Mutex<Vec<crate::handlers::delta::ApplyDeltaRequest>>>,
+        response: M64RemoteDeltaApplyResponse,
+    }
+
+    async fn m64_remote_delta_apply_handler(
+        axum::extract::State(state): axum::extract::State<M64RemoteDeltaServerState>,
+        axum::Json(request): axum::Json<crate::handlers::delta::ApplyDeltaRequest>,
+    ) -> axum::Json<M64RemoteDeltaApplyResponse> {
+        state.received.lock().await.push(request);
+        axum::Json(state.response.clone())
+    }
+
+    async fn start_m64_remote_delta_server(
+        response: M64RemoteDeltaApplyResponse,
+    ) -> anyhow::Result<(
+        String,
+        M64RemoteDeltaServerState,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    )> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let state = M64RemoteDeltaServerState {
+            received: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            response,
+        };
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/delta/apply",
+                axum::routing::post(m64_remote_delta_apply_handler),
+            )
+            .with_state(state.clone());
+        let handle = tokio::spawn(async move { axum::serve(listener, router).await });
+        Ok((base_url, state, handle))
+    }
+
+    fn m64_empty_workspace_delta() -> WorkspaceDelta {
+        WorkspaceDelta {
+            ancestor_commit: "ancestor".to_string(),
+            head_commit: "head".to_string(),
+            committed_patch: None,
+            staged_patch: None,
+            unstaged_patch: None,
+            untracked_files: Vec::new(),
+            binary_files: Vec::new(),
         }
     }
 
@@ -9415,6 +9573,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_rest_source_only_delta_applier_requires_target_rest_url() -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_rest_source_only_delta_applier_requires_target_rest_url")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 REST source-only delta missing URL fail-closed test\n",
+        )?;
+
+        let source_dir = tempfile::tempdir()?;
+        let target_dir = tempfile::tempdir()?;
+        let applier = RestSourceOnlyDeltaApplier::new();
+
+        let err = applier
+            .apply_source_only_delta(SourceOnlyDeltaApplyRequest {
+                session_id: Some("m64-rest-missing-url".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("m64-rest-project".to_string()),
+                runtime_type: RuntimeType::Devcontainer,
+                source_workspace_path: source_dir.path().to_path_buf(),
+                target_workspace_path: target_dir.path().to_path_buf(),
+                delta_apply_rest_url: None,
+                selected_dirty_starting_point_id: "dirty-sp".to_string(),
+                selected_dirty_artifact_id: "dirty-artifact".to_string(),
+                selected_clean_starting_point_id: "clean-sp".to_string(),
+                selected_clean_artifact_id: "clean-artifact".to_string(),
+                delta: m64_empty_workspace_delta(),
+            })
+            .await
+            .expect_err("REST source-only delta applier must require a target REST URL");
+
+        assert!(
+            err.to_string().contains("requires a target REST URL"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!("error={}\nlog_path={}\n", err, log_path.display()),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rest_source_only_delta_applier_fails_closed_on_remote_conflict()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_rest_source_only_delta_applier_fails_closed_on_remote_conflict")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 REST source-only delta remote conflict fail-closed test\n",
+        )?;
+
+        let (base_url, state, server_handle) =
+            start_m64_remote_delta_server(M64RemoteDeltaApplyResponse {
+                success: false,
+                layers_applied: 1,
+                untracked_files_written: 0,
+                binary_files_written: 0,
+                error: Some("patch failed".to_string()),
+                conflict_layer: Some("unstaged".to_string()),
+            })
+            .await?;
+        let source_dir = tempfile::tempdir()?;
+        let target_dir = tempfile::tempdir()?;
+        let applier = RestSourceOnlyDeltaApplier::new();
+
+        let err = applier
+            .apply_source_only_delta(SourceOnlyDeltaApplyRequest {
+                session_id: Some("m64-rest-conflict".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("m64-rest-project".to_string()),
+                runtime_type: RuntimeType::Devcontainer,
+                source_workspace_path: source_dir.path().to_path_buf(),
+                target_workspace_path: target_dir.path().to_path_buf(),
+                delta_apply_rest_url: Some(base_url),
+                selected_dirty_starting_point_id: "dirty-sp".to_string(),
+                selected_dirty_artifact_id: "dirty-artifact".to_string(),
+                selected_clean_starting_point_id: "clean-sp".to_string(),
+                selected_clean_artifact_id: "clean-artifact".to_string(),
+                delta: m64_empty_workspace_delta(),
+            })
+            .await
+            .expect_err("REST source-only delta applier must fail closed on success=false");
+
+        assert!(
+            err.to_string().contains("remote source-only delta application failed"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("conflict layer: unstaged"),
+            "error should include conflict layer: {err:#}"
+        );
+        let received = state.received.lock().await;
+        assert_eq!(
+            received.len(),
+            1,
+            "mock remote endpoint should be called once"
+        );
+        assert_eq!(
+            received[0].workspace_path,
+            target_dir.path().to_string_lossy().to_string()
+        );
+        drop(received);
+        server_handle.abort();
+        std::fs::write(
+            &log_path,
+            format!("error={}\nlog_path={}\n", err, log_path.display()),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_launch_dirty_cross_environment_source_only_delta_success() -> anyhow::Result<()> {
         let log_path =
             m64_log_path("test_launch_dirty_cross_environment_source_only_delta_success")?;
@@ -9629,6 +9898,173 @@ mod tests {
                 dirty_commit,
                 workspace.display(),
                 status,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_applier()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_applier",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty cross-environment REST source-only delta test\n",
+        )?;
+
+        let source_dir = tempfile::tempdir()?;
+        let source_path = source_dir.path();
+        m64_git(source_path, &["init", "--quiet"])?;
+        m64_git(source_path, &["checkout", "-b", "main"])?;
+        m64_git(source_path, &["config", "user.email", "m64@example.test"])?;
+        m64_git(source_path, &["config", "user.name", "M64 Test"])?;
+        std::fs::write(source_path.join("src.txt"), "clean source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "clean staged\n")?;
+        m64_git(source_path, &["add", "src.txt", "staged.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "initial"])?;
+        let ancestor_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(
+            source_path.join("committed.txt"),
+            "committed dirty source\n",
+        )?;
+        m64_git(source_path, &["add", "committed.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "committed delta"])?;
+        let dirty_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(source_path.join("src.txt"), "dirty source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "dirty staged\n")?;
+        m64_git(source_path, &["add", "staged.txt"])?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-rest-success.git";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                &dirty_commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-rest-success",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    &ancestor_commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-rest-success",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let (base_url, remote_state, server_handle) =
+            start_m64_remote_delta_server(M64RemoteDeltaApplyResponse {
+                success: true,
+                layers_applied: 3,
+                untracked_files_written: 0,
+                binary_files_written: 0,
+                error: None,
+                conflict_layer: None,
+            })
+            .await?;
+        let launched_root = tempfile::tempdir()?;
+        let launched_workspace = launched_root.path().join("workspace");
+        let launcher =
+            M64CloningImageLauncher::new(launched_workspace.clone(), ancestor_commit.clone())
+                .with_delta_apply_rest_url(base_url.clone());
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_source_only_delta_applier(Arc::new(RestSourceOnlyDeltaApplier::new()));
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            &dirty_commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_path.to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .expect("cross-environment dirty launch should return a materialized workspace");
+
+        assert_eq!(workspace, launched_workspace);
+        let received = remote_state.received.lock().await;
+        assert_eq!(
+            received.len(),
+            1,
+            "remote delta endpoint should receive one request"
+        );
+        let remote_request = &received[0];
+        assert_eq!(
+            remote_request.workspace_path,
+            launched_workspace.to_string_lossy().to_string()
+        );
+        assert_eq!(remote_request.delta.ancestor_commit, ancestor_commit);
+        assert_eq!(remote_request.delta.head_commit, dirty_commit);
+        assert!(
+            remote_request
+                .delta
+                .committed_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("committed dirty source")),
+            "remote delta request should include committed source-only changes"
+        );
+        assert!(
+            remote_request
+                .delta
+                .staged_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("dirty staged")),
+            "remote delta request should include staged source-only changes"
+        );
+        assert!(
+            remote_request
+                .delta
+                .unstaged_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("dirty source")),
+            "remote delta request should include unstaged source-only changes"
+        );
+        drop(received);
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launch_requests[0].selected_starting_point_id,
+            clean_image.id
+        );
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|s| &s.id),
+            Some(&dirty_image.id)
+        );
+
+        server_handle.abort();
+        std::fs::write(
+            &log_path,
+            format!(
+                "dirty_starting_point_id={}\nclean_starting_point_id={}\nrest_url={}\nworkspace_path={}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                base_url,
+                workspace.display(),
                 log_path.display()
             ),
         )?;

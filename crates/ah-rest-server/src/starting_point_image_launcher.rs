@@ -45,6 +45,9 @@ pub struct ProviderNativeImageLaunchRequest {
 pub struct ProviderNativeImageLaunchOutcome {
     /// Writable workspace or mount path the agent should execute in.
     pub workspace_path: PathBuf,
+    /// Base REST URL for the materialized target environment, when the
+    /// launcher exposes an access point capable of handling `/api/v1/delta/apply`.
+    pub delta_apply_rest_url: Option<String>,
 }
 
 /// Launches image-backed starting-point artifacts into writable workspaces.

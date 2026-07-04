@@ -759,6 +759,7 @@ fn build_default_task_executor(
         config.config_file.clone(),
         config.execution.agent_env_overrides.clone(),
     )
+    .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
 }
 
 /// Build the shared `ChannelRouter` for the server at startup.
@@ -1125,6 +1126,25 @@ mod tests {
         assert!(
             !executor.has_launch_layer4_build_service(),
             "production default launch must not inject the unsupported branch-maintenance service"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_wires_rest_source_only_delta_applier() -> anyhow::Result<()> {
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+        let executor = build_default_task_executor(db, session_store, &config);
+
+        assert!(
+            executor.has_source_only_delta_applier(),
+            "production default launch must wire the REST source-only delta applier"
         );
 
         Ok(())
