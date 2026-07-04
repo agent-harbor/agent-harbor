@@ -918,6 +918,17 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: the pre-existing dirty `crates/ah-rest-server/src/handlers/sessions.rs` log-merge work compiled only after `LogLevel` became `Hash`; the REST file remains unstaged and outside this pass.
    - Remaining failures: expected unresolved drops from 20 to 17 before a fresh `just test-rust`.
 
+1.65 completed - ACP session state consistency verification:
+   - Root cause: stale baseline failure after prior harness fixes. The baseline `session_state_consistency` failure showed client 2 missing the `plan` backlog notification while client 3 received it, but the exact focused test now passes without additional code changes.
+   - Closed: `ah-cli::acp_session_joining::session_state_consistency`.
+   - Changed files: `.ah/backlog.md`.
+   - Regression coverage: the existing session-joining integration test covers completed-session joins for two clients and asserts both clients receive notifications, tool calls, and the plan.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ah-cli session_state_consistency` passed: 1 run, 1 passed, 2212 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 17 to 16 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -928,7 +939,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 17 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 16 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -950,8 +961,8 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - Deterministic test/harness singleton failures:
-   - Evidence: remaining non-IDE singleton failures include ACP activation/session consistency, tray feed launch visibility, and TUI snapshot indicator regressions.
-   - Next pass: rerun exact filters for `deployed_version_real_adapter_activation`, `session_state_consistency`, `launch_via_session_launcher_surfaces_in_tray_feed`, and the `snapshot_indicator_*` group to split stale artifacts from live regressions.
+   - Evidence: remaining non-IDE singleton failures include ACP activation, tray feed launch visibility, and TUI snapshot indicator regressions.
+   - Next pass: rerun exact filters for `deployed_version_real_adapter_activation`, `launch_via_session_launcher_surfaces_in_tray_feed`, and the `snapshot_indicator_*` group to split stale artifacts from live regressions.
 2. medium - IDE/unified/browser assertion failures:
    - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
    - Next pass: defer until daemon/session availability is stable, then rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
