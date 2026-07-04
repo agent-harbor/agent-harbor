@@ -978,6 +978,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. The direct daemon probe showed `AH_LOG_FILE` plus an inherited `RUST_LOG=error` still suppresses INFO startup markers by design; the IDE harness now passes an explicit log file and `RUST_LOG=info` for its required evidence process.
    - Remaining failures: expected unresolved drops from 7 to 6 before a fresh `just test-rust`.
 
+1.70 completed - Emacs URI task stream selection:
+   - Root cause: `agent-harbor-uri--open-route` focused the linked task but left `agent-harbor-sidebar--selected-stream-session-id` unset. The sidebar then auto-selected the first running implementation stream, so `[[ah:task/<id>]]` displayed task metadata from the linked task but timeline/session metadata from a different session than the local AgentFS branch target.
+   - Closed: `ide-e2e-emacs::scenario_single_task::scenario_emacs_org_link`.
+   - Changed files: `ide-plugins/emacs/agent-harbor-uri.el`, `tests/ide-e2e/emacs/tests/smoke.rs`, `.ah/backlog.md`.
+   - Regression coverage: `emacs_uri_task_link_selects_branch_session_stream` stubs the URI route with multiple sessions and verifies the branch-owning session is selected even when another running session would win automatic stream selection. The original org-link scenario verifies the same behavior through Org, the real daemon, and workspace rerooting.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-emacs scenario_emacs_org_link` reproduced the selected-session mismatch before the fix and an intermediate validation-race failure after the first patch, then passed after the URI helper selected the validated stream directly: 1 run, 1 passed, 24 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-emacs emacs_uri_task_link_selects_branch_session_stream` passed after both patches: 1 run, 1 passed, 24 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused org-link run reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: the public `agent-harbor-sidebar-select-stream` validator can race the async sidebar refresh during URI dispatch; the final helper uses the daemon-validated session list fetched by the URI route and sets the sidebar override directly.
+   - Remaining failures: expected unresolved drops from 6 to 5 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -988,7 +1001,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 6 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 5 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -1010,7 +1023,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - IDE/unified/browser assertion failures:
-   - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
+   - Evidence: Neovim stream selection and scenario assertions fail (stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
    - Next pass: rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
 # Campaign Conventions
 

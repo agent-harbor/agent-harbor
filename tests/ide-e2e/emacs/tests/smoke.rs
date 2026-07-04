@@ -293,6 +293,80 @@ async fn emacs_selected_session_prefers_agent_stream_over_startup_anchor() -> Re
 }
 
 #[tokio::test]
+async fn emacs_uri_task_link_selects_branch_session_stream() -> Result<()> {
+    let value = run_standalone_emacs_json(
+        "emacs-uri-task-link-selects-branch-session",
+        r#"
+(progn
+  (require 'cl-lib)
+  (require 'json)
+  (require 'agent-harbor-uri)
+  (setq agent-harbor-sidebar--tasks
+        '(((id . "task-1") (status . "running") (prompt . "URI task"))))
+  (setq agent-harbor-sidebar--selected-task-id nil)
+  (setq agent-harbor-sidebar--selected-stream-session-id nil)
+  (setq agent-harbor-sidebar--task-sessions (make-hash-table :test 'equal))
+  (setq agent-harbor-sidebar--session-events (make-hash-table :test 'equal))
+  (let* ((sessions '(((id . "implementation") (status . "running"))
+                     ((id . "reviewer") (status . "completed")
+                      (agentfsBranchId . "branch-reviewer"))))
+         (branches '(((id . "branch-reviewer")
+                      (sessionId . "reviewer")
+                      (workspacePath . "/tmp/branch-reviewer"))))
+         (reroot nil))
+    (cl-letf (((symbol-function 'agent-harbor-uri--ensure-daemon) (lambda () t))
+              ((symbol-function 'agent-harbor-rest-task-sessions)
+               (lambda (_task-id) sessions))
+              ((symbol-function 'agent-harbor-rest-list-branches-raw)
+               (lambda (&rest _args) branches))
+              ((symbol-function 'agent-harbor-sidebar-open) (lambda () nil))
+              ((symbol-function 'agent-harbor-sidebar-refresh) (lambda () nil))
+              ((symbol-function 'agent-harbor-sidebar-render) (lambda () nil))
+              ((symbol-function 'agent-harbor-workspace-reroot)
+               (lambda (&rest args) (setq reroot args))))
+      (let* ((result (agent-harbor-uri--open-route
+                      '((kind . task) (taskId . "task-1"))))
+             (payload `((result . ,result)
+                        (selectedTaskId . ,agent-harbor-sidebar--selected-task-id)
+                        (selectedStreamOverride . ,agent-harbor-sidebar--selected-stream-session-id)
+                        (selectedSessionId . ,(agent-harbor-sidebar--selected-session-id))
+                        (reroot . ,(vconcat reroot)))))
+        (princ "AH_JSON_BEGIN\n")
+        (princ (json-encode payload))
+        (princ "\nAH_JSON_END\n")))))
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedTaskId"].as_str(),
+        Some("task-1"),
+        "URI task route should focus the linked task: {value}"
+    );
+    assert_eq!(
+        value["selectedStreamOverride"].as_str(),
+        Some("reviewer"),
+        "URI task route should set the sidebar stream override: {value}"
+    );
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("reviewer"),
+        "URI task route should keep the branch-owning session selected: {value}"
+    );
+    assert_eq!(
+        value["result"]["sessionId"].as_str(),
+        Some("reviewer"),
+        "URI result should report the branch-owning session: {value}"
+    );
+    assert_eq!(
+        value["reroot"][2].as_str(),
+        Some("branch-reviewer"),
+        "URI task route should reroot to the branch associated with the selected session: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn emacs_task_status_prefers_terminal_task_over_running_child_session() -> Result<()> {
     let value = run_standalone_emacs_json(
         "emacs-task-status-terminal-task",
