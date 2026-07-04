@@ -31,8 +31,7 @@ use std::sync::atomic::AtomicBool;
 /// Message returned by every stub method that would touch the broker
 /// transport. Callers surface this to users so it must be self-explanatory
 /// out of context.
-const NOT_SUPPORTED_MSG: &str =
-    "ah-sudo-broker: the Windows implementation is not yet available (Sudo-Broker Windows milestone).";
+const NOT_SUPPORTED_MSG: &str = "ah-sudo-broker: the Windows implementation is not yet available (Sudo-Broker Windows milestone).";
 
 fn unsupported<T>() -> std::io::Result<T> {
     Err(std::io::Error::new(

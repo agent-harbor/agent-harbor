@@ -3231,6 +3231,7 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[allow(dead_code)]
 fn compute_branch_root_exec_path(mount_root: &Path, branch_id: &str) -> PathBuf {
     mount_root.join("branches").join(branch_id)
 }

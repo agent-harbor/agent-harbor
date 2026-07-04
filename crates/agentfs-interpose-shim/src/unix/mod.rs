@@ -3543,7 +3543,7 @@ mod interpose {
         #[cfg(target_os = "linux")]
         {
             let name = c"agentfs-remote-handle";
-            return unsafe { libc::memfd_create(name.as_ptr(), 0) };
+            unsafe { libc::memfd_create(name.as_ptr(), 0) }
         }
 
         #[cfg(target_os = "macos")]

@@ -14,17 +14,25 @@ export { OneOffStrategy, createOneOffStrategy } from './one-off.js';
 export { PlanningStrategy, createPlanningStrategy } from './planning.js';
 export { CuratedBacklogStrategy, createCuratedBacklogStrategy } from './curated-backlog.js';
 export { SmartLoopStrategy, createSmartLoopStrategy } from './smart-loop.js';
+export { ProgramLoopStrategy, createProgramLoopStrategy } from './program-loop.js';
 
 // Re-export types
 export type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';
 export type { BacklogItem, ParsedBacklog } from './curated-backlog.js';
 export type { PhaseResult } from './planning.js';
+export type {
+  ProgramAuthorContext,
+  ProgramAuthorLlmClient,
+  ProgramArtifactPersister,
+  ProgramExecutor,
+} from './program-loop.js';
 
 import type { Strategy, ExecutionStrategy } from '../types.js';
 import { OneOffStrategy } from './one-off.js';
 import { PlanningStrategy } from './planning.js';
 import { CuratedBacklogStrategy } from './curated-backlog.js';
 import { createSmartLoopStrategy } from './smart-loop.js';
+import { createProgramLoopStrategy } from './program-loop.js';
 
 /**
  * Gets the appropriate strategy class for a given strategy type.
@@ -44,6 +52,10 @@ export function getStrategy(strategy: Strategy, apiBaseUrl?: string): ExecutionS
     case 'SMART':
       // Fixed PLANNING loop supervised by Manager heartbeats (M4).
       return createSmartLoopStrategy(apiBaseUrl ?? 'http://127.0.0.1:3001/api/v1');
+
+    case 'PROGRAM':
+      // Manager-authored loop program — Transparent Mode (M5).
+      return createProgramLoopStrategy(apiBaseUrl ?? 'http://127.0.0.1:3001/api/v1');
 
     case 'RESEARCH':
       // RESEARCH will be implemented in a future milestone
@@ -81,6 +93,7 @@ export function isStrategyImplemented(strategy: Strategy): boolean {
     case 'PLANNING':
     case 'SMART':
     case 'CUSTOM':
+    case 'PROGRAM':
       return true;
 
     case 'RESEARCH':

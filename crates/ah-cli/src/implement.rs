@@ -285,10 +285,8 @@ impl ImplementArgs {
                 // heartbeat after each implementation phase).
             }
             LoopMode::Program => {
-                anyhow::bail!(
-                    "--loop=program is not yet implemented (milestone M5). Use --loop=rigid \
-                     (default) or --loop=agentic."
-                );
+                // M5: Manager-authored loop program — delegates to the TypeScript
+                // driver with --strategy PROGRAM, exactly like SMART.
             }
         }
 
@@ -1385,6 +1383,7 @@ fn build_loop_driver_args(
     //   backlog (or auto→backlog) → CUSTOM (curated-backlog sub-agent loop)
     let ts_strategy = match loop_mode {
         LoopMode::Smart => "SMART",
+        LoopMode::Program => "PROGRAM",
         _ => {
             if use_backlog {
                 "CUSTOM"
@@ -3026,6 +3025,37 @@ mod tests {
             args_backlog[strat_pos2 + 1],
             "SMART",
             "--loop smart overrides backlog strategy"
+        );
+    }
+
+    #[test]
+    fn test_program_loop_mode_emits_program_strategy() {
+        // --loop program must emit --strategy PROGRAM.
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            None,
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Program,
+        );
+        let strat_pos = args.iter().position(|a| a == "--strategy").expect("--strategy");
+        assert_eq!(
+            args[strat_pos + 1],
+            "PROGRAM",
+            "--loop program must use PROGRAM driver strategy"
         );
     }
 

@@ -65,6 +65,8 @@ export type { Runtime };
  * - RESEARCH: Extended research phase before implementation
  * - CUSTOM: User-defined loop modifications
  * - SPEC_WRITING: Focus on specification and design before implementation
+ * - SMART: Fixed PLANNING loop supervised by Manager heartbeats (M4)
+ * - PROGRAM: Manager authors a deterministic loop program that then runs (M5)
  */
 export const Strategy = z.enum([
   'ONE_OFF',
@@ -74,6 +76,8 @@ export const Strategy = z.enum([
   'SPEC_WRITING',
   /** Fixed PLANNING loop supervised by Manager heartbeats (M4). */
   'SMART',
+  /** Manager-authored loop program — Transparent Mode (M5). */
+  'PROGRAM',
 ]);
 export type Strategy = z.infer<typeof Strategy>;
 
