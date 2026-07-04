@@ -734,6 +734,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. Item 1 now continues with unified daemon startup marker / REST-listing readiness entries, and item 2 remains for ACP/local-task recorder readiness if it still reproduces.
    - Remaining failures: expected unresolved drops from 87 to 83 before a fresh `just test-rust`.
 
+1.51 completed - Daemon serve alias readiness contract:
+   - Root cause: `ah_daemon_serve_alias_warns_and_redispatches` inherited the campaign parent `AH_LOG_FILE`, so the child daemon's user-visible warning and startup logs were redirected away from the stderr pipe the test was capturing. The test also gated on the late operations-worker log marker even though its documented behavioral contract is the deprecation banner plus PID-file REST endpoint and health readiness. Its per-test control socket also lived under the long harness temp root.
+   - Closed: `ah-cli::ah_daemon_serve_alias_warns_and_redispatches::ah_daemon_serve_alias_warns_and_redispatches`.
+   - Changed files: `crates/ah-cli/tests/ah_daemon_serve_alias_warns_and_redispatches.rs`, `.ah/backlog.md`.
+   - Regression coverage: the existing alias smoke test now clears `AH_LOG_FILE`, uses a short `/tmp` runtime root for the control socket, detects early child exit while waiting for the PID file with REST endpoint, verifies `/api/v1/healthz`, and still asserts the deprecation banner was captured from stderr.
+   - Tests run:
+     - `cargo fmt --package ah-cli --check` passed.
+     - `git diff --check -- crates/ah-cli/tests/ah_daemon_serve_alias_warns_and_redispatches.rs` passed.
+     - `just test-rust-package ah-cli ah_daemon_serve_alias_warns_and_redispatches` reproduced the original 30s operations-worker marker timeout before the test fix, then passed after the readiness/logging/socket-root update: 1 run, 1 passed, 2211 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the final focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none. Item 1 now continues with daemon REST listing/restart failures and any ACP recorder readiness failures that still reproduce.
+   - Remaining failures: expected unresolved drops from 83 to 82 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -744,7 +757,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 83 before a fresh full `just test-rust`; the remaining item-1 socket/daemon siblings are not counted as closed until focused reruns verify them.
+- Expected unresolved tests after completed passes: 82 before a fresh full `just test-rust`; the remaining item-1 socket/daemon siblings are not counted as closed until focused reruns verify them.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -769,8 +782,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Closed in 1.48: explicit `task-manager-*.sock` `SUN_LEN` failures in `ah-core` and daemon RPC, M3 portable runner socket assertion, one representative M3 daemon PID-file timeout, and the VM recipe fake Nix daemon socket bind.
    - Closed in 1.49: all remaining M3 hot-upgrade timeout siblings from the July 4 baseline.
    - Closed in 1.50: enrollment control-socket and idle-shutdown runtime-root socket path failures.
-   - Remaining evidence: daemon serve alias startup marker, daemon REST restart/listing failures, and some ACP/recorder readiness failures may still be downstream.
-   - Next pass: rerun the daemon serve alias startup marker or a daemon REST listing singleton; if it passes, reduce this cluster, otherwise inspect the next explicit readiness error.
+   - Closed in 1.51: daemon serve alias deprecation/readiness smoke test.
+   - Remaining evidence: daemon REST restart/listing failures and some ACP/recorder readiness failures may still be downstream.
+   - Next pass: rerun a daemon REST listing singleton; if it passes, reduce this cluster, otherwise inspect the next explicit readiness error.
 2. high - ACP/local-task recorder readiness cascade:
    - Evidence: multiple `acp-client-runs-scenario` local harness, matrix, session-writer, and event-capture tests fail with `Failed to forward prompt to launcher ... No recorder connection available`; REST harness tests time out after the server starts.
    - Next pass: after item 1, rerun a narrow local-task harness failure and determine whether recorder sockets/process startup still fail independently.

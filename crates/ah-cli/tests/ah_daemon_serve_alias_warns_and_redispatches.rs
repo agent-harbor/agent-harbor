@@ -35,7 +35,6 @@ use anyhow::{Context, Result, bail};
 use tempfile::Builder;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
-const OPERATIONS_WORKER_READY_MARKER: &str = "M4: operations-outbox worker running";
 type SharedLog = Arc<Mutex<File>>;
 
 fn ah_bin() -> PathBuf {
@@ -65,22 +64,39 @@ fn captured_tail(captured: &Arc<Mutex<Vec<String>>>, max_lines: usize) -> Vec<St
     captured[start..].to_vec()
 }
 
-async fn wait_for_pid_file_with_rest(
+async fn wait_for_pid_file_with_rest_or_child_exit(
+    child: &mut Child,
     path: &std::path::Path,
     timeout: Duration,
-) -> Option<DaemonPidFile> {
+    captured: &Arc<Mutex<Vec<String>>>,
+    log_path: &Path,
+) -> Result<DaemonPidFile> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
                 if parsed.rest.is_some() {
-                    return Some(parsed);
+                    return Ok(parsed);
                 }
             }
         }
+        if let Some(status) = child.try_wait().context("poll daemon child")? {
+            bail!(
+                "daemon exited before publishing REST endpoint; status={status}; log={} size={} bytes; tail={:?}",
+                log_path.display(),
+                log_size(log_path),
+                captured_tail(captured, 20)
+            );
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    None
+    bail!(
+        "timed out waiting for PID file with REST endpoint {}; log={} size={} bytes; tail={:?}",
+        path.display(),
+        log_path.display(),
+        log_size(log_path),
+        captured_tail(captured, 20)
+    )
 }
 
 async fn wait_for_health_ok(host: &str, port: u16, timeout: Duration) -> Result<()> {
@@ -102,45 +118,20 @@ async fn wait_for_health_ok(host: &str, port: u16, timeout: Duration) -> Result<
     bail!("REST /api/v1/healthz never returned 200 at {url}: last_err={last_err:?}")
 }
 
-async fn wait_for_captured_line_or_child_exit(
-    child: &mut Child,
-    captured: &Arc<Mutex<Vec<String>>>,
-    needle: &str,
-    timeout: Duration,
-    log_path: &Path,
-) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if captured.lock().unwrap().iter().any(|line| line.contains(needle)) {
-            return Ok(());
-        }
-        if let Some(status) = child.try_wait().context("poll daemon child")? {
-            bail!(
-                "daemon exited before marker `{needle}`; status={status}; log={} size={} bytes; tail={:?}",
-                log_path.display(),
-                log_size(log_path),
-                captured_tail(captured, 20)
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    bail!(
-        "timed out waiting for marker `{needle}`; log={} size={} bytes; tail={:?}",
-        log_path.display(),
-        log_size(log_path),
-        captured_tail(captured, 20)
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
     let tmp = tempfile::tempdir().context("create tempdir")?;
+    let runtime_tmp = Builder::new()
+        .prefix("ah-daemon-serve-alias-runtime-")
+        .tempdir_in("/tmp")
+        .context("create socket-safe runtime tempdir")?;
     let ah_home = tmp.path();
+    let runtime_root = runtime_tmp.path();
     let daemon_db = ah_home.join("daemon.sqlite");
     let pid_file = ah_home.join("daemon.pid");
-    let control_sock = ah_home.join("daemon.sock");
-    let socket_dir = ah_home.join("sockets");
+    let control_sock = runtime_root.join("daemon.sock");
+    let socket_dir = runtime_root.join("sockets");
     std::fs::create_dir_all(&socket_dir).context("create per-test socket dir")?;
     let (log, log_path) = create_log_file("ah-daemon-serve-alias-")?;
     log_line(&log, format!("pid_file={}", pid_file.display()));
@@ -166,6 +157,10 @@ async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
         .env("AH_OPERATIONS_WORKER_INTERVAL_SECS", "3600")
         .env("AH_RECONCILE_INTERVAL_SECS", "3600")
         .env("RUST_LOG", "info")
+        // The campaign harness sets AH_LOG_FILE for the parent process.
+        // This test verifies the user-visible deprecation warning on stderr,
+        // so keep the child on console logging instead of inheriting that file.
+        .env_remove("AH_LOG_FILE")
         .env_remove("AH_PLATFORM_BOT_TOKEN")
         .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
         .env_remove("NOMAD_ADDR")
@@ -201,25 +196,15 @@ async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
     }
     let mut guard = Guard(Some(child));
 
-    wait_for_captured_line_or_child_exit(
+    let pid = wait_for_pid_file_with_rest_or_child_exit(
         guard.0.as_mut().context("daemon child guard")?,
+        &pid_file,
+        READY_TIMEOUT,
         &captured,
-        OPERATIONS_WORKER_READY_MARKER,
-        Duration::from_secs(30),
         &log_path,
     )
     .await
-    .with_context(|| {
-        format!(
-            "daemon must reach operations-worker startup marker; log={} size={} bytes",
-            log_path.display(),
-            log_size(&log_path)
-        )
-    })?;
-
-    let pid = wait_for_pid_file_with_rest(&pid_file, READY_TIMEOUT)
-        .await
-        .context("PID file with REST endpoint should appear within readiness budget")?;
+    .context("PID file with REST endpoint should appear within readiness budget")?;
     let rest = pid.rest.clone().context("PID file should carry a REST endpoint")?;
 
     wait_for_health_ok(&rest.host, rest.port, Duration::from_secs(30))
