@@ -109,6 +109,31 @@ impl LoginService {
     }
 }
 
+/// CLI override for which browser the interactive login uses.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
+pub enum LoginBrowserChoice {
+    /// Auto-select by provider class (Gemini → real Chromium; others → embedded).
+    #[default]
+    Auto,
+    /// Force a real (non-Electron) Chromium. Needed when a provider's login
+    /// routes through an embedded-framework-blocking identity provider — e.g.
+    /// Google SSO on ChatGPT's "Continue with Google" (Google rejects Electron).
+    RealChromium,
+    /// Force the embedded Electron automation browser.
+    Embedded,
+}
+
+impl LoginBrowserChoice {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn resolve(self, service: LoginService) -> LoginSessionBrowser {
+        match self {
+            LoginBrowserChoice::Auto => service.login_browser(),
+            LoginBrowserChoice::RealChromium => LoginSessionBrowser::RealChromium,
+            LoginBrowserChoice::Embedded => LoginSessionBrowser::EmbeddedAutomation,
+        }
+    }
+}
+
 /// Open an interactive login browser on Linux and surface it either locally or
 /// through the WebUI remote viewer, depending on runtime detection.
 #[derive(Args, Clone, Debug)]
@@ -133,6 +158,14 @@ pub struct LoginSessionArgs {
     /// VNC server bind address (`host:port`).
     #[arg(long, default_value = "127.0.0.1:5900")]
     pub vnc: String,
+
+    /// Override which browser the interactive login uses. `auto` selects by
+    /// provider class (Gemini → real Chromium; others → embedded Electron). Use
+    /// `real-chromium` when a provider's login routes through Google SSO / another
+    /// identity provider that blocks embedded frameworks (e.g. ChatGPT "Continue
+    /// with Google") — the embedded Electron browser is rejected there.
+    #[arg(long, value_enum, default_value_t = LoginBrowserChoice::Auto)]
+    pub browser: LoginBrowserChoice,
 }
 
 impl LoginSessionArgs {
@@ -176,7 +209,7 @@ impl LoginSessionArgs {
         run_login_session_with_profile_dir(
             profile_dir,
             self.service,
-            self.service.login_browser(),
+            self.browser.resolve(self.service),
             surface,
             &self.novnc,
             &self.vnc,
