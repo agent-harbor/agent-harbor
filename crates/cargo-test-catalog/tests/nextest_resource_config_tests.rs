@@ -19,8 +19,11 @@ use cargo_test_catalog::yaml::parse_timeout_duration;
 
 const PTY_GROUP: &str = "pty-terminal-sessions";
 const UNIFIED_E2E_ORCHESTRATOR_GROUP: &str = "unified-e2e-orchestrator";
+const DELEGATED_AGENT_LIFECYCLE_GROUP: &str = "delegated-agent-lifecycle";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
+const DELEGATED_AGENT_LIFECYCLE_SELECTOR: &str =
+    "package(ah-delegated-agent-session) & binary(lifecycle_integration)";
 const REPO_INIT_MOCK_PROVIDER_TEST: &str = "repo_init_runs_agent_session_with_mock_provider";
 const IDE_E2E_HARNESS_EDITOR_SELECTOR: &str = "package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)";
 const IDE_E2E_SATURATION_MATRIX_SELECTOR: &str =
@@ -677,6 +680,57 @@ fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
             );
         }
     }
+}
+
+#[test]
+fn delegated_agent_lifecycle_group_caps_default_burst_and_has_timeout_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(DELEGATED_AGENT_LIFECYCLE_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| {
+            panic!("{DELEGATED_AGENT_LIFECYCLE_GROUP} group must declare max-threads")
+        });
+    assert!(
+        (2..=4).contains(&max_threads),
+        "{DELEGATED_AGENT_LIFECYCLE_GROUP} max-threads must stay in 2..=4 \
+         (got {max_threads}); higher values recreate the full-suite SQLite \
+         migration burst, while lower values serialize healthy isolated tests"
+    );
+
+    let override_table = overrides_for_group(&config, "default", DELEGATED_AGENT_LIFECYCLE_GROUP)
+        .into_iter()
+        .find(|override_table| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(DELEGATED_AGENT_LIFECYCLE_SELECTOR)
+        })
+        .expect("default profile must assign lifecycle_integration to delegated-agent-lifecycle");
+
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("delegated-agent lifecycle override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("delegated-agent lifecycle slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("delegated-agent lifecycle slow-timeout terminate-after missing");
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 240,
+        "delegated-agent lifecycle needs at least a 240s default-profile \
+         slow-timeout budget for SQLite migration and workspace materialization \
+         under full-suite load"
+    );
 }
 
 #[test]

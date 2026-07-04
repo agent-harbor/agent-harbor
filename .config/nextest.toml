@@ -151,6 +151,11 @@ hosted-rls-boot = { max-threads = 1 }
 # binaries. Let nextest queue them before process start so lock wait time does
 # not count against the per-test timeout.
 scheduled-tasks-runtime = { max-threads = 1 }
+# Delegated-agent lifecycle integration tests each open and migrate an isolated
+# SQLite database, then materialize a workspace. A full-suite default-profile
+# burst of the whole binary can saturate disk/SQLite startup enough that healthy
+# tests hit nextest's slow timeout before assertions run.
+delegated-agent-lifecycle = { max-threads = 4 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -174,6 +179,15 @@ test-group = 'hosted-rls-boot'
 # the same lock and hit the 60s timeout before the test body runs.
 filter = 'package(ah-scheduled-tasks-runtime) & binary(/^(runner_integration|policy_integration|cross_host_wakeup_integration|failure_reason_integration)$/)'
 test-group = 'scheduled-tasks-runtime'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The lifecycle integration binary is healthy in focused runs but expensive
+# when nextest launches every DB-backed case at once under full-workspace load.
+# Keep the binary in parallel with the rest of the suite while bounding its own
+# burst and giving each case enough time to reach its Rust assertions.
+filter = 'package(ah-delegated-agent-session) & binary(lifecycle_integration)'
+test-group = 'delegated-agent-lifecycle'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]

@@ -52,7 +52,16 @@ async fn build_harness() -> Harness {
     let db_dir = tempfile::tempdir().expect("tempdir");
     let path = db_dir.path().join("sessions.sqlite");
     let url = format!("sqlite:{}", path.display());
-    let db = Database::open(&url, &PoolConfig::default()).await.expect("open db");
+    let db = Database::open(
+        &url,
+        &PoolConfig {
+            min_connections: 1,
+            max_connections: 1,
+            ..PoolConfig::default()
+        },
+    )
+    .await
+    .expect("open db");
     let pool = db.pool().clone();
 
     let ws_dir = tempfile::tempdir().expect("ws tempdir");
@@ -185,6 +194,19 @@ fn inputs(thread: &str) -> ScopeKeyInputs<'_> {
 // ===================================================================
 // Tests
 // ===================================================================
+
+#[tokio::test]
+async fn lifecycle_harness_uses_single_connection_sqlite_pool() {
+    let h = build_harness().await;
+
+    assert_eq!(
+        h.pool.options().get_max_connections(),
+        1,
+        "lifecycle integration tests use one isolated SQLite database per test; \
+         keeping a single runtime connection avoids a full-suite burst of idle \
+         SQLite handles without reducing test coverage"
+    );
+}
 
 #[tokio::test]
 async fn get_or_create_creates_when_none_exists() {
