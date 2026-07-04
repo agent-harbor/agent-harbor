@@ -27,7 +27,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { PlanningStrategy, type PhaseResult } from './planning.js';
-import type { StrategyExecutionContext, Milestone } from '../types.js';
+import type { StrategyExecutionContext, Milestone, Strategy } from '../types.js';
 import {
   ManagerHeartbeatRunner,
   type HeartbeatRestClient,
@@ -35,6 +35,7 @@ import {
   type HeartbeatLlmClient,
   type HeartbeatTemplateLoader,
   type HeartbeatOptions,
+  type SessionSummary,
 } from '../manager-heartbeat.js';
 
 const execFileAsync = promisify(execFile);
@@ -53,13 +54,13 @@ const execFileAsync = promisify(execFile);
  */
 function createDefaultRestClient(apiBaseUrl: string): HeartbeatRestClient {
   return {
-    async getActiveSessions() {
+    async getActiveSessions(remoteServer?: string) {
       try {
         const { stdout } = await execFileAsync('ah', [
           'session',
           'list',
           '--remote-server',
-          apiBaseUrl,
+          remoteServer ?? apiBaseUrl,
           '--json',
         ]);
         const parsed = JSON.parse(stdout) as unknown[];
@@ -68,13 +69,21 @@ function createDefaultRestClient(apiBaseUrl: string): HeartbeatRestClient {
             (s): s is { id: string; state: string; recentMessages?: string } =>
               typeof s === 'object' && s !== null && 'id' in s,
           )
-          .map(s => ({
-            id: s.id,
-            state: (['active', 'parked', 'completed', 'failed'].includes(s.state)
-              ? s.state
-              : 'active') as 'active' | 'parked' | 'completed' | 'failed',
-            recentMessages: s.recentMessages,
-          }));
+          .map(s => {
+            const summary: SessionSummary = {
+              id: s.id,
+              state: (['active', 'parked', 'completed', 'failed'].includes(s.state)
+                ? s.state
+                : 'active') as 'active' | 'parked' | 'completed' | 'failed',
+            };
+            // `recentMessages` is an optional property; under
+            // `exactOptionalPropertyTypes` we must omit it rather than assign
+            // `undefined`.
+            if (typeof s.recentMessages === 'string') {
+              summary.recentMessages = s.recentMessages;
+            }
+            return summary;
+          });
       } catch {
         return [];
       }
@@ -196,7 +205,7 @@ function createDefaultTemplateLoader(): HeartbeatTemplateLoader {
  * wires the default subprocess-based implementations.
  */
 export class SmartLoopStrategy extends PlanningStrategy {
-  readonly name = 'SMART' as const;
+  override readonly name: Strategy = 'SMART';
 
   constructor(
     private readonly heartbeatRunner: ManagerHeartbeatRunner,
@@ -216,7 +225,7 @@ export class SmartLoopStrategy extends PlanningStrategy {
 
     const opts: HeartbeatOptions = {
       ...this.heartbeatOptions,
-      currentPlan: `Milestone ${milestone.id}: ${milestone.title}`,
+      currentPlan: `Milestone ${milestone.id}: ${milestone.name}`,
       workspacePath: context.config.workspace,
     };
 
@@ -245,9 +254,15 @@ export function createSmartLoopStrategy(
     createDefaultTemplateLoader(),
   );
 
-  return new SmartLoopStrategy(runner, {
+  // Build the options object incrementally so optional properties are omitted
+  // (not set to `undefined`) under `exactOptionalPropertyTypes`.
+  const heartbeatOptions: HeartbeatOptions = {
     autonomyBias: options?.autonomyBias ?? 0.5,
-    specRoot: options?.specRoot,
     remoteServer: options?.remoteServer ?? apiBaseUrl,
-  });
+  };
+  if (typeof options?.specRoot === 'string') {
+    heartbeatOptions.specRoot = options.specRoot;
+  }
+
+  return new SmartLoopStrategy(runner, heartbeatOptions);
 }

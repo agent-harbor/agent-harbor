@@ -186,12 +186,17 @@ export class ManagerHeartbeatRunner {
       };
     }
 
-    return {
+    const result: HeartbeatDecisionResult = {
       sessionId: session.id,
       action: decision.action ?? 'continue',
-      message: decision.message,
       deliveredVia: 'none',
     };
+    // `message` is optional; under `exactOptionalPropertyTypes` omit it rather
+    // than assign `undefined`.
+    if (typeof decision.message === 'string') {
+      result.message = decision.message;
+    }
+    return result;
   }
 
   // ---------------------------------------------------------------------------
@@ -209,7 +214,9 @@ export class ManagerHeartbeatRunner {
 
     const prompt = renderAnswerQuestionPrompt(template, {
       question: request.question,
-      options: request.options,
+      // `options` is optional; under `exactOptionalPropertyTypes` include the
+      // key only when the request actually carries structured options.
+      ...(request.options ? { options: request.options } : {}),
       askingAgentMessages: session.recentMessages ?? '',
       currentPlan: options.currentPlan ?? '',
       autonomyBias: perRequestBias,

@@ -57,6 +57,7 @@ import type {
   SupervisorDecision,
   SessionRole,
   CreateTaskRequest,
+  Strategy,
 } from '../types.js';
 import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
 import { execFile } from 'node:child_process';
@@ -260,7 +261,11 @@ interface SupervisorOutput {
  * ```
  */
 export class PlanningStrategy implements ExecutionStrategy {
-  readonly name = 'PLANNING' as const;
+  // Typed as the full `Strategy` union (not the `'PLANNING'` literal) so that
+  // subclasses such as `SmartLoopStrategy` can override it with another strategy
+  // id (e.g. `'SMART'`) without violating the base type. Instances constructed
+  // directly are still `'PLANNING'`.
+  readonly name: Strategy = 'PLANNING';
 
   /**
    * When true, the status file was synthesized from the user prompt because
