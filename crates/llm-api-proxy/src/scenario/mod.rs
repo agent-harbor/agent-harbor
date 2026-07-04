@@ -5840,6 +5840,9 @@ timeline:
         assert!(
             question_tool_use_for(
                 tool_profiles::AgentSoftware::Codex,
+                None,
+                ah_scenario_format::agent_question::AgentMode::Plan,
+                ah_scenario_format::agent_question::QuestionTransport::Native,
                 match &scenario.timeline[2].event {
                     TimelineEvent::AgentQuestion { agent_question, .. } => agent_question,
                     other => panic!("expected agentQuestion, got {other:?}"),
