@@ -6,6 +6,7 @@
 use crate::{
     agentfs_snapshots::AgentFsSnapshotManager,
     ahr_events::AhrEventWriterRegistry,
+    branch_maintenance_catalog::DbLayer4ArtifactCatalog,
     config::ServerConfig,
     dependencies::{ConversationPdfRenderer, TaskController},
     fleet_assignment::DynamicHostRegistry,
@@ -22,7 +23,7 @@ use ah_starting_point::{
     StartingPointProvider,
     branch_maintenance::{
         BranchMaintenanceService, EmptyLayer4ArtifactCatalog, GitBranchRefResolver,
-        UnsupportedLayer4ArtifactBuilder,
+        Layer4ArtifactCatalog, UnsupportedLayer4ArtifactBuilder,
     },
 };
 use argon2::{
@@ -2971,16 +2972,40 @@ pub struct AppState {
     pub sudo_approvals: crate::sudo_approvals::SudoApprovalBridge,
 }
 
-/// Default branch-maintenance service used by production server wiring.
+/// Default branch-maintenance service used when no database is available.
 ///
 /// Concrete Layer-4 builders are provided by later substrate-specific image
 /// adapters. Until then, refreshes still fetch and resolve refs, coalesce per
 /// key, update observable status, and fail with an explicit unsupported-builder
 /// error instead of silently doing nothing.
 pub fn default_branch_maintenance_service() -> Arc<BranchMaintenanceService> {
+    branch_maintenance_service_with_catalog(Arc::new(EmptyLayer4ArtifactCatalog))
+}
+
+/// Default production branch-maintenance service backed by the starting-point DB.
+///
+/// The catalog can discover already-recorded Layer-4 artifacts, but the builder
+/// remains deliberately unsupported until substrate-specific image builders are
+/// wired.
+pub fn default_branch_maintenance_service_with_database(
+    db: Arc<Database>,
+) -> Arc<BranchMaintenanceService> {
+    default_branch_maintenance_service_with_database_for_tenant(db, TenantContext::default())
+}
+
+pub fn default_branch_maintenance_service_with_database_for_tenant(
+    db: Arc<Database>,
+    tenant: TenantContext,
+) -> Arc<BranchMaintenanceService> {
+    branch_maintenance_service_with_catalog(Arc::new(DbLayer4ArtifactCatalog::new(db, tenant)))
+}
+
+fn branch_maintenance_service_with_catalog(
+    catalog: Arc<dyn Layer4ArtifactCatalog>,
+) -> Arc<BranchMaintenanceService> {
     Arc::new(BranchMaintenanceService::new(
         Arc::new(GitBranchRefResolver),
-        Arc::new(EmptyLayer4ArtifactCatalog),
+        catalog,
         Arc::new(UnsupportedLayer4ArtifactBuilder),
     ))
 }

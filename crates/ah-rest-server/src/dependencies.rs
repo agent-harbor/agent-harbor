@@ -435,7 +435,8 @@ impl DefaultServerDependencies {
                 .and_then(|starting_point| starting_point.tracked_refs.clone())
                 .unwrap_or_default(),
         );
-        let branch_maintenance_service = crate::state::default_branch_maintenance_service();
+        let branch_maintenance_service =
+            crate::state::default_branch_maintenance_service_with_database(Arc::clone(&db));
         let github_per_install_concurrency = config.github_per_install_concurrency;
         let db_for_enrollment = Arc::clone(&db);
         let state = AppState {

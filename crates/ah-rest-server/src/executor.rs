@@ -5312,6 +5312,7 @@ fn starting_point_filesystem_snapshot_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::branch_maintenance_catalog::{DbLayer4ArtifactCatalog, layer4_summary_from_record};
     use crate::models::{DatabaseSessionStore, InMemorySessionStore};
     use ah_core::task_manager_ipc::connect as ipc_connect;
     use ah_domain_types::starting_point::{
@@ -8557,63 +8558,6 @@ mod tests {
         }
     }
 
-    struct M64LaunchDbCatalog {
-        db: Arc<Database>,
-        tenant: TenantContext,
-    }
-
-    #[async_trait]
-    impl Layer4ArtifactCatalog for M64LaunchDbCatalog {
-        async fn find_valid_artifact(
-            &self,
-            key: &BranchMaintenanceKey,
-            resolved_source_commit: &str,
-            stale_after: Duration,
-            now: chrono::DateTime<chrono::Utc>,
-        ) -> Result<Option<Layer4ArtifactSummary>, BranchMaintenanceError> {
-            let store = StartingPointStore::new(self.db.pool(), &self.tenant);
-            let records = store.list_by_repo(&key.repo_url).await.map_err(|error| {
-                BranchMaintenanceError::Catalog {
-                    repo_url: key.repo_url.clone(),
-                    ref_name: key.ref_name.clone(),
-                    message: error.to_string(),
-                }
-            })?;
-
-            Ok(records
-                .iter()
-                .filter(|record| {
-                    m64_record_matches_launch_key(record, key, Some(resolved_source_commit))
-                })
-                .filter_map(m64_summary_from_record)
-                .filter(|artifact| {
-                    now.signed_duration_since(artifact.created_at)
-                        <= chrono::Duration::from_std(stale_after).unwrap_or_default()
-                })
-                .max_by_key(|artifact| artifact.created_at))
-        }
-
-        async fn latest_valid_artifact(
-            &self,
-            key: &BranchMaintenanceKey,
-        ) -> Result<Option<Layer4ArtifactSummary>, BranchMaintenanceError> {
-            let store = StartingPointStore::new(self.db.pool(), &self.tenant);
-            let records = store.list_by_repo(&key.repo_url).await.map_err(|error| {
-                BranchMaintenanceError::Catalog {
-                    repo_url: key.repo_url.clone(),
-                    ref_name: key.ref_name.clone(),
-                    message: error.to_string(),
-                }
-            })?;
-
-            Ok(records
-                .iter()
-                .filter(|record| m64_record_matches_launch_key(record, key, None))
-                .filter_map(m64_summary_from_record)
-                .max_by_key(|artifact| artifact.created_at))
-        }
-    }
-
     struct M64BuildGate {
         started: Notify,
         release: Notify,
@@ -8732,7 +8676,7 @@ mod tests {
                     message: error.to_string(),
                 })?;
 
-            m64_summary_from_record(&record).ok_or_else(|| BranchMaintenanceError::Build {
+            layer4_summary_from_record(&record).ok_or_else(|| BranchMaintenanceError::Build {
                 repo_url: record.repo_url,
                 ref_name: record.source_ref.unwrap_or_default(),
                 commit: record.base_commit,
@@ -8750,70 +8694,10 @@ mod tests {
         let resolver: Arc<dyn BranchRefResolver> = Arc::new(M64LaunchResolver {
             commit: commit.to_string(),
         });
-        let catalog: Arc<dyn Layer4ArtifactCatalog> = Arc::new(M64LaunchDbCatalog {
-            db,
-            tenant: TenantContext::default(),
-        });
+        let catalog: Arc<dyn Layer4ArtifactCatalog> =
+            Arc::new(DbLayer4ArtifactCatalog::new(db, TenantContext::default()));
         let builder: Arc<dyn Layer4ArtifactBuilder> = builder;
         Arc::new(BranchMaintenanceService::new(resolver, catalog, builder))
-    }
-
-    fn m64_record_matches_launch_key(
-        record: &StartingPointRecord,
-        key: &BranchMaintenanceKey,
-        resolved_source_commit: Option<&str>,
-    ) -> bool {
-        if !image_backed_layer4_record(record) {
-            return false;
-        }
-        if record.artifact_kind.as_deref() != Some(key.artifact_kind.as_str()) {
-            return false;
-        }
-        if record
-            .source_ref
-            .as_deref()
-            .is_some_and(|source_ref| source_ref != key.ref_name.as_str())
-        {
-            return false;
-        }
-        if let Some(commit) = resolved_source_commit {
-            if record.base_commit != commit
-                && record.resolved_source_commit.as_deref() != Some(commit)
-            {
-                return false;
-            }
-        }
-        let environment_matches = record
-            .execution_environment_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<StartingPointExecutionEnvironment>(json).ok())
-            .as_ref()
-            == Some(&key.environment);
-        let architecture_matches = record
-            .architecture_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<StartingPointArchitecture>(json).ok())
-            .as_ref()
-            == Some(&key.architecture);
-        environment_matches && architecture_matches
-    }
-
-    fn m64_summary_from_record(record: &StartingPointRecord) -> Option<Layer4ArtifactSummary> {
-        let created_at = record
-            .artifact_created_at
-            .as_deref()
-            .and_then(|created_at| chrono::DateTime::parse_from_rfc3339(created_at).ok())
-            .map(|created_at| created_at.with_timezone(&chrono::Utc))
-            .unwrap_or_else(chrono::Utc::now);
-        Some(Layer4ArtifactSummary {
-            artifact_identity: record.artifact_identity.clone()?,
-            resolved_source_commit: record
-                .resolved_source_commit
-                .clone()
-                .unwrap_or_else(|| record.base_commit.clone()),
-            source_ref: record.source_ref.clone(),
-            created_at,
-        })
     }
 
     #[tokio::test]
