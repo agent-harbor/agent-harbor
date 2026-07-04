@@ -1053,20 +1053,31 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 1 to 0 before a fresh `just test-rust`.
 
+1.76 partial - Fresh full Rust baseline refresh:
+   - Root cause: after all previously tracked focused failures were closed, the required fresh `just test-rust` baseline exposed a smaller live failure set under full-suite resource pressure and shared default-profile state.
+   - Closed: none. This pass refreshed the campaign state from the new full baseline.
+   - Changed files: `.ah/backlog.md`.
+   - Regression coverage: none added in this bookkeeping pass.
+   - Tests run:
+     - `just test-rust` failed after the full default profile run: 17925 nextest tests run; 17917 passed, 7 failed, 1 timed out, 78 nextest-skipped, 140 total skipped. Parsed JUnit summary: 17927 total, 17919 passed, 8 failed, 0 errors, 0 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` reported 8 failing JUnit entries in the default profile.
+   - New issues uncovered: VM recipe cache contamination, daemon alias stderr capture, REST diff executor readiness/routing, deployed-version activation default-profile timeout, Claude snapshot capture under full-suite pressure, IDE stream-switching session identity, and Neovim/Zellij ready-gate startup.
+   - Remaining failures: expected unresolved is 8 before focused reruns.
+
 # Active Passes
 
-- none.
+- 1.77 in progress - VM recipe mock cache isolation.
 # Test Status
 
 - Baseline command: `just test-rust`
-- Baseline timestamp: 2026-07-04T05:50:18+03:00 after a fresh full Rust run in the current in-place working copy.
-- Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
-- Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
-- Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 0 before a fresh full `just test-rust`.
-- Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
-- Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
-- Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
+- Baseline timestamp: 2026-07-04T17:15:06+03:00 after a fresh full Rust run in the current in-place working copy.
+- Baseline result: 17925 nextest tests run; 17917 passed; 7 failed; 1 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
+- Parsed JUnit summary: 17927 total; 17919 passed; 8 failed; 0 errors; 0 skipped; 11132.89s.
+- Current failed tests: 8 JUnit failed entries as of 2026-07-04T17:15:06+03:00.
+- Expected unresolved tests after completed passes: 8 before focused reruns.
+- Failure summary: `target/nextest/default/junit.xml` plus `python3 scripts/parse-test-results.py failed`.
+- Failure logs: `just test-results-failures`.
+- Test summary: `just test-results`.
 
 # Working Tree Notes
 
@@ -1084,7 +1095,29 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-- none. Next gate is a fresh full `just test-rust`.
+1. high - VM recipe mock cache isolation:
+   - Evidence: `ah-cli::vm::recipe::tests::run_vm_build_against_mock_succeeds` failed in 1.075s at `crates/ah-cli/src/vm/recipe.rs:2528` because the mock build path returned `cache hit: image ah-macos-tahoe-demo (...)` instead of the expected build output.
+   - Next pass: rerun the exact ah-cli filter and inspect the recipe cache fixture/key isolation before changing code.
+
+2. high - Daemon serve alias stderr capture:
+   - Evidence: `ah-cli::ah_daemon_serve_alias_warns_and_redispatches::ah_daemon_serve_alias_warns_and_redispatches` failed because captured stderr did not contain the deprecation banner; the log file existed with size 164 bytes but an empty captured tail.
+   - Next pass: rerun the exact ah-cli integration test and inspect child process stderr/log redirection.
+
+3. high - REST session diff executor routing readiness:
+   - Evidence: `ah-rest-server::session_diff_executor_routing::session_diff_routes_to_executor_when_executor_resident` failed with `ConnectionRefused` for `GET /api/v1/sessions/sess-routed/diff` on the test server port after 0.348s.
+   - Next pass: rerun the exact ah-rest-server filter and inspect server readiness/lifetime handling in the fixture.
+
+4. medium - Deployed-version real adapter activation timeout:
+   - Evidence: `acp-client-runs-scenario::deployed_version_real_adapter_activation::e2e_linux_local_installed_version_real_acp_adapters_survive_activation` timed out at the default profile 60s limit. The focused installed-version target passed earlier in the campaign.
+   - Next pass: rerun the exact installed-version target and compare single/default timeout configuration before changing product code.
+
+5. medium - Claude snapshot indicator structural capture:
+   - Evidence: `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_print` found 0 structural snapshots in a 1124-byte AHR, and `snapshot_indicator_claude_code` observed no counter/gutter snapshots after 120s even though focused provider filters passed earlier.
+   - Next pass: rerun the narrow Claude snapshot filters and inspect whether full-suite env/resource pressure suppresses PostToolUse hooks or recorder snapshots.
+
+6. medium - IDE full-suite stream and multiplexer startup:
+   - Evidence: `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching` failed with implementer and reviewer histories belonging to the same session; `ide-e2e-vim::multiplexer_dispatch::scenario_neovim_open_new_instance_zellij` timed out waiting for the Neovim ready gate while Zellij had a session and layout.
+   - Next pass: rerun exact IDE filters after shorter deterministic items, preserving evidence under `target/ide-e2e-evidence`.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
