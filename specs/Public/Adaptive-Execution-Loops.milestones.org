@@ -133,15 +133,15 @@
    :END:
 
 *** Deliverables
-    - [ ] Implement Transparent-Mode loop authoring: give the Manager the automation SDK, the harness workspace (loop-driver code), the workflow examples, and the AI Development Guide, and have it emit a deterministic loop program matched to the task (prompt-recognition)
-    - [ ] The SDK + examples handed to the authoring Manager MUST be sufficient to author a =smart=-style loop — expose the Manager decision-injection / heartbeat / feedback building blocks (the same ones =smart= uses, from M4), and include the =smart= loop itself as a reference example so =program= can reproduce and exceed it
-    - [ ] Wire =ah implement --loop program=: author the loop, then run it against the milestone file
-    - [ ] Persist the authored loop as an inspectable artifact (under =.ah/=) so a human can review what the Manager wrote before/while it runs
+    - [x] Implement Transparent-Mode loop authoring: give the Manager the automation SDK, the harness workspace (loop-driver code), the workflow examples, and the AI Development Guide, and have it emit a deterministic loop program matched to the task (prompt-recognition)
+    - [x] The SDK + examples handed to the authoring Manager MUST be sufficient to author a =smart=-style loop — expose the Manager decision-injection / heartbeat / feedback building blocks (the same ones =smart= uses, from M4), and include the =smart= loop itself as a reference example so =program= can reproduce and exceed it
+    - [x] Wire =ah implement --loop program=: author the loop, then run it against the milestone file
+    - [x] Persist the authored loop as an inspectable artifact (under =.ah/=) so a human can review what the Manager wrote before/while it runs
 
 *** Verification
     - test_name: program_loop_authors_and_runs
       description: for a sample task the Manager authors a runnable loop program, the artifact is persisted and inspectable, and executing it completes the milestone fixture closing via ah milestone complete
-      status: pending
+      status: passing
       file: packages/loop-driver/tests/program-loop.test.ts
 
 ** M6: A/B harness, wiki-recommended defaults, and dogfooding
