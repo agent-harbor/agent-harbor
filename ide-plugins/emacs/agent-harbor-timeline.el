@@ -67,37 +67,48 @@
 
 Sub-agent envelopes are fan-out wrappers the daemon places into a parent
 session's history when a child session emits an event.  The wrapped inner
-event is serialized as a JSON byte vector in the `innerEvent` field.  This
-helper round-trips it through `agent-harbor-timeline--bytes-to-string` and
-`json-read-from-string' to recover the original event, returning nil if
+event may arrive as either a decoded JSON object or a JSON byte vector in
+the `innerEvent' field.  This helper returns decoded objects directly, or
+round-trips serialized payloads through `agent-harbor-timeline--bytes-to-string`
+and `json-read-from-string' to recover the original event, returning nil if
 the field is missing or malformed."
   (let* ((raw (or (agent-harbor-timeline--get "innerEvent" event)
                   (agent-harbor-timeline--get "inner_event" event)))
-         (json (cond
-                ((null raw) nil)
-                ((stringp raw) raw)
-                ((listp raw) (agent-harbor-timeline--bytes-to-string raw))
-                (t nil))))
-    (when (and (stringp json) (not (string-empty-p json)))
+         (decoded (cond
+                   ((null raw) nil)
+                   ((stringp raw) raw)
+                   ((listp raw) (agent-harbor-timeline--bytes-to-string raw))
+                   (t nil))))
+    (cond
+     ((and (listp decoded) (not (stringp decoded))) decoded)
+     ((and (stringp decoded) (not (string-empty-p decoded)))
       (condition-case nil
           (let ((json-object-type 'alist)
                 (json-array-type 'list)
                 (json-key-type 'symbol))
-            (json-read-from-string json))
-        (error nil)))))
+            (json-read-from-string decoded))
+        (error nil)))
+     (t nil))))
 
 (defun agent-harbor-timeline-effective-event (event)
   "Return the effective event for rendering EVENT.
 
 For sub_agent envelopes (fan-out from a child session into the parent
-task's timeline), this returns the inner SessionEvent so the rest of the
+task's timeline), this returns the innermost SessionEvent so the rest of the
 rendering pipeline acts on the actual agent output (\"Review approved\",
 \"Supervisor marked …\", file_edit, tool_use, …).  For non-sub_agent
 events it returns EVENT unchanged."
-  (let ((raw-type (agent-harbor-timeline--text-field "type" event)))
-    (or (when (equal raw-type "sub_agent")
-          (agent-harbor-timeline-unwrap-sub-agent event))
-        event)))
+  (let ((current event)
+        (remaining 16))
+    (while (and (> remaining 0)
+                (equal (agent-harbor-timeline--text-field "type" current)
+                       "sub_agent"))
+      (let ((inner (agent-harbor-timeline-unwrap-sub-agent current)))
+        (if inner
+            (setq current inner
+                  remaining (1- remaining))
+          (setq remaining 0))))
+    current))
 
 (defun agent-harbor-timeline--event-type (event)
   "Return EVENT type as a string."

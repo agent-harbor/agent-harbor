@@ -1015,6 +1015,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 4 to 3 before a fresh `just test-rust`.
 
+1.73 completed - Nested sub-agent timeline rendering:
+   - Root cause: the Emacs and Neovim timeline renderers only unwrapped one `sub_agent` envelope and only treated byte/string `innerEvent` payloads as renderable. Parent task streams can receive nested `sub_agent` fan-out envelopes, and REST/API paths can expose `innerEvent` as either serialized bytes/string or an already-decoded JSON object. The saturation matrix therefore selected the correct stream but rendered placeholder `sub_agent` cards instead of the innermost checkpoint log text.
+   - Closed: `ide-e2e-harness::scenarios_saturation_matrix::scenario_all_editors_saturation_matrix`.
+   - Changed files: `ide-plugins/nvim/lua/agent-harbor/timeline.lua`, `ide-plugins/emacs/agent-harbor-timeline.el`, `ide-plugins/emacs/tests/agent-harbor-timeline-test.el`, `tests/ide-e2e/vim/tests/smoke.rs`, `tests/ide-e2e/emacs/tests/smoke.rs`, `.ah/backlog.md`.
+   - Regression coverage: new Neovim and Emacs smoke tests verify nested `sub_agent` envelopes render the innermost log event for both byte-encoded and object-shaped `innerEvent` payloads. The Emacs ERT timeline test covers the same byte/object shapes at the renderer layer.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-vim neovim_timeline_unwraps_nested_sub_agent_events` passed after the standalone test was adjusted to call the timeline renderer directly: 1 run, 1 passed, 40 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-emacs emacs_timeline_unwraps_nested_sub_agent_events` passed: 1 run, 1 passed, 25 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-harness scenario_all_editors_saturation_matrix` reproduced the nested/object-shaped timeline failure before the renderer fix, then passed: 1 run, 1 passed, 30 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the saturation rerun reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 3 to 2 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -1025,7 +1038,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 3 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 2 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -1046,9 +1059,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - IDE/unified/browser assertion failures:
-   - Evidence: IDE saturation matrix still needs a focused rerun; unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
-   - Next pass: rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
+1. medium - Unified/browser assertion failures:
+   - Evidence: unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
+   - Next pass: rerun exact unified filters to distinguish stale artifacts from live product regressions.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.

@@ -293,6 +293,81 @@ async fn emacs_selected_session_prefers_agent_stream_over_startup_anchor() -> Re
 }
 
 #[tokio::test]
+async fn emacs_timeline_unwraps_nested_sub_agent_events() -> Result<()> {
+    let value = run_standalone_emacs_json(
+        "emacs-timeline-nested-sub-agent",
+        r#"
+(progn
+  (require 'json)
+  (require 'agent-harbor-sidebar)
+  (let* ((inner '((type . "log")
+                  (timestamp . 3)
+                  (message . "Checkpoint phase 3 complete")))
+         (middle `((type . "sub_agent")
+                   (timestamp . 2)
+                   (innerEvent . ,(string-to-list (json-encode inner)))))
+         (outer `((type . "sub_agent")
+                  (timestamp . 1)
+                  (innerEvent . ,(string-to-list (json-encode middle)))))
+         (object-outer `((type . "sub_agent")
+                         (timestamp . 4)
+                         (innerEvent . ((type . "sub_agent")
+                                        (timestamp . 5)
+                                        (innerEvent . ,inner))))))
+    (setq agent-harbor-sidebar--tasks
+          '(((id . "task-1") (status . "completed") (prompt . "Long running checkpoints"))))
+    (setq agent-harbor-sidebar--selected-task-id "task-1")
+    (setq agent-harbor-sidebar--selected-stream-session-id "supervisor")
+    (setq agent-harbor-sidebar--task-sessions (make-hash-table :test 'equal))
+    (setq agent-harbor-sidebar--session-events (make-hash-table :test 'equal))
+    (setq agent-harbor-sidebar--session-history-counts (make-hash-table :test 'equal))
+    (setq agent-harbor-sidebar--history-loaded (make-hash-table :test 'equal))
+    (puthash "task-1"
+             '(((id . "supervisor") (role . "supervisor") (status . "completed")))
+             agent-harbor-sidebar--task-sessions)
+    (puthash "supervisor" (list outer object-outer) agent-harbor-sidebar--session-events)
+    (puthash "supervisor" 2 agent-harbor-sidebar--session-history-counts)
+    (puthash "supervisor" t agent-harbor-sidebar--history-loaded)
+    (let ((payload (agent-harbor-test-side-panel-state)))
+      (princ "AH_JSON_BEGIN\n")
+      (princ (json-encode payload))
+      (princ "\nAH_JSON_END\n"))))
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("supervisor"),
+        "fixture should keep the nested supervisor stream selected: {value}"
+    );
+    let cards = value["timelineCards"].as_array().context("timelineCards should be an array")?;
+    assert_eq!(
+        cards.len(),
+        2,
+        "fixture should render both nested payload shapes: {value}"
+    );
+    let visible_text = cards
+        .iter()
+        .filter_map(|card| card["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for card in cards {
+        assert_eq!(
+            card["eventType"].as_str(),
+            Some("log"),
+            "nested sub-agent card should expose the innermost event type: {value}"
+        );
+    }
+    assert_eq!(
+        visible_text.matches("Checkpoint phase 3 complete").count(),
+        2,
+        "nested sub-agent cards should render the innermost event text: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn emacs_uri_task_link_selects_branch_session_stream() -> Result<()> {
     let value = run_standalone_emacs_json(
         "emacs-uri-task-link-selects-branch-session",
