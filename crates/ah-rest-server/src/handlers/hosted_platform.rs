@@ -1214,7 +1214,8 @@ pub struct SessionRotateRequest {
     /// The privilege transition that triggered the rotation (login / step_up /
     /// org_switch).
     event: String,
-    /// Optional new role set to apply (privilege change).
+    /// Legacy test harness field. Role changes are server-owned and must never
+    /// be accepted from a browser session rotation request.
     #[serde(default)]
     roles: Option<Vec<String>>,
 }
@@ -1235,11 +1236,16 @@ pub async fn session_rotate(
         return Err(ServerError::Forbidden("CSRF token is invalid".to_string()));
     }
     if let Some(roles) = request.roles {
-        state
-            .hosted_platform
-            .set_user_roles(&user.id, roles)
-            .await
-            .map_err(ServerError::BadRequest)?;
+        tracing::warn!(
+            target: "ah_audit",
+            event = "hosted_role_mass_assignment_rejected",
+            user_id = %user.id,
+            requested_roles = ?roles,
+            "rejected browser-supplied role change on session rotation"
+        );
+        return Err(ServerError::Forbidden(
+            "role changes must be performed by a trusted server-side control plane".to_string(),
+        ));
     }
     let new_session = state
         .hosted_platform
