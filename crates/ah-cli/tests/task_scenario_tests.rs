@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serial_test::serial;
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -95,8 +96,8 @@ struct AssertGit {
 }
 
 struct ScenarioContext {
-    _home_dir: TempDir,
-    _ah_home: TempDir,
+    home_dir: TempDir,
+    ah_home: TempDir,
     _remote_dir: TempDir,
     repo_dir: TempDir,
     ah_bin: PathBuf,
@@ -158,6 +159,46 @@ fn scenario_task_follow_tmux() -> Result<()> {
     run_task_scenario("task_follow_tmux")
 }
 
+#[test]
+#[serial]
+fn scenario_command_env_uses_isolated_daemon_db_path() -> Result<()> {
+    let poisoned_home = TempDir::new().context("failed to create poisoned DB dir")?;
+    std::env::set_var(
+        "AH_DAEMON_DB_PATH",
+        poisoned_home.path().join("host-daemon.sqlite"),
+    );
+
+    let ctx = setup_context()?;
+    let command = build_user_command(
+        &UserCommand {
+            program: Some("ah".to_string()),
+            args: Vec::new(),
+            env: HashMap::new(),
+            expect: None,
+        },
+        &ctx,
+    );
+    let expected_db_path = ctx.ah_home.path().join("daemon.sqlite");
+
+    assert_eq!(
+        command_env_value(&command, "AH_HOME"),
+        Some(ctx.ah_home.path().as_os_str()),
+        "scenario commands must receive the isolated AH_HOME"
+    );
+    assert_eq!(
+        command_env_value(&command, "AH_DAEMON_DB_PATH"),
+        Some(expected_db_path.as_os_str()),
+        "scenario commands must not inherit a host daemon database path"
+    );
+    assert_eq!(
+        std::env::var_os("AH_DAEMON_DB_PATH").as_deref(),
+        Some(expected_db_path.as_os_str()),
+        "setup_context should also isolate in-process database helpers"
+    );
+
+    Ok(())
+}
+
 fn run_task_scenario(name: &str) -> Result<()> {
     let scenario_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -203,8 +244,8 @@ fn setup_context() -> Result<ScenarioContext> {
     let ah_bin = ah_binary_path();
 
     Ok(ScenarioContext {
-        _home_dir: home_dir,
-        _ah_home: ah_home,
+        home_dir,
+        ah_home,
         _remote_dir: remote_dir,
         repo_dir,
         ah_bin,
@@ -228,6 +269,7 @@ fn ah_binary_path() -> PathBuf {
 fn reset_ah_home() -> Result<TempDir> {
     let temp_dir = TempDir::new().context("failed to create AH_HOME dir")?;
     std::env::set_var("AH_HOME", temp_dir.path());
+    std::env::set_var("AH_DAEMON_DB_PATH", temp_dir.path().join("daemon.sqlite"));
     Ok(temp_dir)
 }
 
@@ -286,34 +328,7 @@ fn init_git_repo() -> Result<(TempDir, TempDir)> {
 }
 
 fn run_user_command(cmd: &UserCommand, ctx: &ScenarioContext) -> Result<()> {
-    let program = cmd.program.clone().unwrap_or_else(|| "ah".to_string());
-
-    let mut command = if program == "ah" {
-        Command::new(&ctx.ah_bin)
-    } else {
-        Command::new(&program)
-    };
-
-    command
-        .current_dir(ctx.repo_dir.path())
-        .env("AH_HOME", std::env::var("AH_HOME").unwrap_or_default())
-        .env("HOME", std::env::var("HOME").unwrap_or_default())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "echo")
-        .env("SSH_ASKPASS", "echo")
-        .env("AH_TASK_FORCE_MOCK_MANAGER", "1")
-        .env("AH_BIN", &ctx.ah_bin);
-
-    for (k, v) in &cmd.env {
-        command.env(k, v);
-    }
-
-    for arg in &cmd.args {
-        command.arg(arg);
-    }
-
-    let output = command.output().context("failed to execute userCommand")?;
+    let output = build_user_command(cmd, ctx).output().context("failed to execute userCommand")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -344,6 +359,47 @@ fn run_user_command(cmd: &UserCommand, ctx: &ScenarioContext) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn build_user_command(cmd: &UserCommand, ctx: &ScenarioContext) -> Command {
+    let program = cmd.program.clone().unwrap_or_else(|| "ah".to_string());
+
+    let mut command = if program == "ah" {
+        Command::new(&ctx.ah_bin)
+    } else {
+        Command::new(&program)
+    };
+
+    command
+        .current_dir(ctx.repo_dir.path())
+        .env("AH_HOME", ctx.ah_home.path())
+        .env(
+            "AH_DAEMON_DB_PATH",
+            ctx.ah_home.path().join("daemon.sqlite"),
+        )
+        .env("HOME", ctx.home_dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "echo")
+        .env("SSH_ASKPASS", "echo")
+        .env("AH_TASK_FORCE_MOCK_MANAGER", "1")
+        .env("AH_BIN", &ctx.ah_bin);
+
+    for (k, v) in &cmd.env {
+        command.env(k, v);
+    }
+
+    for arg in &cmd.args {
+        command.arg(arg);
+    }
+
+    command
+}
+
+fn command_env_value<'a>(command: &'a Command, key: &str) -> Option<&'a OsStr> {
+    command
+        .get_envs()
+        .find_map(|(name, value)| (name == OsStr::new(key)).then_some(value).flatten())
 }
 
 fn check_fs(expect: &FsExpect, repo_root: &Path) -> Result<()> {
