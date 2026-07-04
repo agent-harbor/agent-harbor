@@ -761,6 +761,22 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. The former `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` SQLite-pool evidence did not reproduce in focused verification and is no longer counted in the resource bucket.
    - Remaining failures: expected unresolved drops from 82 to 78 before a fresh `just test-rust`.
 
+1.53 completed - ACP local recorder cascade verification:
+   - Root cause: the local ACP recorder failures were downstream of the socket path-budget and daemon/runtime-root fixes from 1.48-1.52 rather than an independent recorder-launch bug. Focused reruns under the campaign's long outer harness `TMPDIR` no longer reproduce `No recorder connection available` or the baseline multi-turn timeouts.
+   - Closed: `acp-client-runs-scenario::local_task_harness_tests::test_local_task_harness_send_prompt_round_trip`, `test_local_task_harness_event_verification`, `matrix_harness_parity_terminal_execution`, `matrix_harness_parity_with_tool_execution`, `e2e_mock_agent_session_file_generation`, `e2e_session_file_with_file_edits`, `e2e_acp_file_write_event_capture`, `e2e_acp_multi_tool_event_capture`, `e2e_acp_tool_event_capture`, `test_agent_combined_actions`, `test_agent_file_edit_via_local_harness`, `test_agent_tool_use_via_local_harness`, `test_llm_response_combined_events`, `test_llm_response_text_via_local_harness`, `test_llm_response_thinking_via_local_harness`, `test_session_status_events_via_local_harness`, `test_session_combined_events`, `test_user_cancel_via_local_harness`, `test_user_inputs_via_local_harness`, `matrix_multi_turn_basic`, and `matrix_multi_turn_context`.
+   - Changed files: `.ah/backlog.md` only in this verification pass.
+   - Regression coverage: the existing ACP local harness, matrix, session-writer, event-capture, and multi-turn integration tests now verify prompt forwarding, recorder connection readiness, and multi-turn task progress under the long campaign harness paths after the socket/runtime-root fixes.
+   - Tests run:
+     - `just test-rust-package acp-client-runs-scenario test_local_task_harness_send_prompt_round_trip` passed: 1 run, 1 passed, 966 skipped.
+     - `just test-rust-package acp-client-runs-scenario -E '"test(/test_local_task_harness_event_verification|matrix_harness_parity_terminal_execution|matrix_harness_parity_with_tool_execution|e2e_mock_agent_session_file_generation|e2e_session_file_with_file_edits|e2e_acp_file_write_event_capture|e2e_acp_multi_tool_event_capture|e2e_acp_tool_event_capture/)"'` passed: 8 run, 8 passed, 959 skipped.
+     - `just test-rust-package acp-client-runs-scenario -E '"test(/test_agent_combined_actions|test_agent_file_edit_via_local_harness|test_agent_tool_use_via_local_harness|test_llm_response_combined_events|test_llm_response_text_via_local_harness|test_llm_response_thinking_via_local_harness|test_session_status_events_via_local_harness|test_session_combined_events|test_user_cancel_via_local_harness|test_user_inputs_via_local_harness/)"'` passed: 10 run, 10 passed, 957 skipped.
+     - `just test-rust-package acp-client-runs-scenario -E '"test(/matrix_multi_turn_basic|matrix_multi_turn_context/)"'` was interrupted before test execution after blocking on unrelated default-target Cargo artifact locks.
+     - `CARGO_TARGET_DIR=target/agent-1-53-acp just test-rust-package acp-client-runs-scenario -E '"test(/matrix_multi_turn_basic|matrix_multi_turn_context/)"'` passed: 2 run, 2 passed, 965 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the final focused run reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+     - `git diff --check -- .ah/backlog.md` passed.
+   - New issues uncovered: none. The interrupted shared-target attempt was environment contention only; the isolated rerun reached the same selected tests and passed.
+   - Remaining failures: expected unresolved drops from 78 to 57 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -771,7 +787,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 78 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 57 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -798,11 +814,13 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Closed in 1.50: enrollment control-socket and idle-shutdown runtime-root socket path failures.
    - Closed in 1.51: daemon serve alias deprecation/readiness smoke test.
    - Closed in 1.52: all four daemon REST listing/restart failures from the July 4 baseline.
-   - Remaining evidence: some ACP/recorder readiness failures may still be downstream.
-   - Next pass: rerun a narrow ACP/local-task recorder readiness failure and determine whether recorder sockets/process startup still fail independently.
+   - Closed in 1.53: ACP local harness, matrix, session-writer, event-capture, and multi-turn recorder-readiness failures that were downstream of the socket/runtime-root fixes.
+   - Remaining evidence: expected-events proxy health, REST harness timeout, and real-agent timeout entries still need focused reruns before they can be classified.
+   - Next pass: target the expected-events proxy health or REST harness timeout layer, then rerun full Rust when the remaining clusters are exhausted.
 2. high - ACP/local-task recorder readiness cascade:
-   - Evidence: multiple `acp-client-runs-scenario` local harness, matrix, session-writer, and event-capture tests fail with `Failed to forward prompt to launcher ... No recorder connection available`; REST harness tests time out after the server starts.
-   - Next pass: after item 1, rerun a narrow local-task harness failure and determine whether recorder sockets/process startup still fail independently.
+   - Closed in 1.53: local harness, matrix, session-writer, event-capture, and multi-turn entries no longer reproduce.
+   - Remaining evidence: `expected_events::e2e_expected_events_taskmanager_integration` proxy health failure and sparse REST harness / real-agent timeout entries from the July 4 baseline.
+   - Next pass: rerun the expected-events proxy health failure or the narrowest REST harness timeout to determine whether a separate TaskManager/proxy readiness issue remains.
 3. high - SQLite pool/resource timeout cluster:
    - Evidence: `interrupted_subagent_claude_code` and `matrix_permission_file` report SQLite pool migration/open-connection timeouts; activation-store, browser-cookie, AgentFS, and REST/browser tests timed out under the same baseline load. The former `daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing` evidence passed in 1.52 and is no longer counted here.
    - Next pass: classify which failures reproduce alone versus under full-suite resource pressure; do not mark as environment-only until focused reruns prove it.
