@@ -1457,9 +1457,11 @@ async fn task_response_from_record(
             session_statuses_by_id.insert(session_id, internal.session.status);
         }
     }
+    let active_session_id = active_task_session_id(&session_statuses_by_id).map(ToOwned::to_owned);
     let session_statuses = session_statuses_by_id.into_values().collect::<Vec<_>>();
     response.status =
         reconcile_task_status_with_session_statuses(response.status, &session_statuses);
+    reconcile_task_loop_state_with_active_session(&mut response, active_session_id.as_deref());
     response
 }
 
@@ -1618,6 +1620,57 @@ fn session_status_keeps_task_active(status: &SessionStatus) -> bool {
             | SessionStatus::Pausing
             | SessionStatus::Resuming
             | SessionStatus::Stopping
+    )
+}
+
+fn active_task_session_id(
+    session_statuses_by_id: &BTreeMap<String, SessionStatus>,
+) -> Option<&str> {
+    session_statuses_by_id.iter().find_map(|(session_id, status)| {
+        session_status_keeps_task_active(status).then_some(session_id.as_str())
+    })
+}
+
+fn reconcile_task_loop_state_with_active_session(
+    response: &mut LongHorizonTaskResponse,
+    active_session_id: Option<&str>,
+) {
+    let Some(active_session_id) = active_session_id else {
+        return;
+    };
+
+    if loop_phase_is_terminal(response.phase.as_deref()) {
+        response.phase = Some("implementation".to_string());
+    }
+
+    let Some(object) = response.loop_state.as_object_mut() else {
+        return;
+    };
+
+    if loop_phase_is_terminal(object.get("phase").and_then(serde_json::Value::as_str)) {
+        object.insert(
+            "phase".to_string(),
+            serde_json::Value::String("implementation".to_string()),
+        );
+    }
+
+    let current_active_session = object.get("activeSessionId").and_then(serde_json::Value::as_str);
+    if current_active_session.is_none_or(str::is_empty) {
+        object.insert(
+            "activeSessionId".to_string(),
+            serde_json::Value::String(active_session_id.to_string()),
+        );
+    }
+
+    if object.contains_key("endedAt") {
+        object.insert("endedAt".to_string(), serde_json::Value::Null);
+    }
+}
+
+fn loop_phase_is_terminal(phase: Option<&str>) -> bool {
+    matches!(
+        phase,
+        Some("completed" | "failed" | "cancelled" | "stopped")
     )
 }
 
@@ -3117,6 +3170,51 @@ mod tests {
             ),
             ah_rest_api_contract::TaskStatus::Completed
         );
+    }
+
+    #[test]
+    fn task_loop_state_reopens_terminal_phase_while_session_is_active() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-04T02-16-54Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "CUSTOM",
+                "iteration": 0,
+                "phase": "completed",
+                "activeSessionId": null,
+                "endedAt": "2026-07-04T02:16:54.788Z",
+                "sessionIds": ["startup-session"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "completed".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        let mut response = task_response_from_parts(task, 0, Vec::new());
+        response.status =
+            reconcile_task_status_with_session_statuses(response.status, &[SessionStatus::Running]);
+        reconcile_task_loop_state_with_active_session(&mut response, Some("startup-session"));
+
+        assert_eq!(response.status, ah_rest_api_contract::TaskStatus::Running);
+        assert_eq!(response.phase.as_deref(), Some("implementation"));
+        assert_eq!(response.loop_state["phase"], "implementation");
+        assert_eq!(response.loop_state["activeSessionId"], "startup-session");
+        assert_eq!(response.loop_state["endedAt"], serde_json::Value::Null);
     }
 
     #[test]
