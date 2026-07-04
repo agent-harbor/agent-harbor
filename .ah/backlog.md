@@ -1004,6 +1004,17 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 5 to 4 before a fresh `just test-rust`.
 
+1.72 completed - IDE stream switching verification:
+   - Root cause: stale baseline failure after the Emacs and Neovim URI stream-selection fixes. The archived `scenario_all_editors_stream_switching` failure showed the Emacs reviewer stream leaking implementer card text, but the exact harness scenario now passes without additional code changes.
+   - Closed: `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching`.
+   - Changed files: `.ah/backlog.md`.
+   - Regression coverage: the existing cross-editor stream-switching harness verifies Emacs and Neovim selected streams against daemon session histories and checks that reviewer/implementer snippets stay isolated.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-harness scenario_all_editors_stream_switching` passed: 1 run, 1 passed, 30 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 4 to 3 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -1014,7 +1025,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 4 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 3 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -1036,7 +1047,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - IDE/unified/browser assertion failures:
-   - Evidence: IDE stream selection and scenario assertions fail (stream switching and saturation matrix); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
+   - Evidence: IDE saturation matrix still needs a focused rerun; unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
    - Next pass: rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
 # Campaign Conventions
 
