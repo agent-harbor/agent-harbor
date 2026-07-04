@@ -10877,6 +10877,12 @@ mod tests {
         if !add.status.success() {
             return None;
         }
+        let sub_checkout = parent.join("sub");
+        run_git_sync(
+            &sub_checkout,
+            &["config", "user.email", "sub@example.invalid"],
+        );
+        run_git_sync(&sub_checkout, &["config", "user.name", "Sub"]);
         run_git_sync(&parent, &["commit", "-qm", "parent: add sub submodule"]);
         let base = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])

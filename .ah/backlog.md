@@ -865,6 +865,18 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 29 to 24 before a fresh `just test-rust`.
 
+1.61 completed - Hallucination guard submodule fixture identity:
+   - Root cause: the submodule hallucination-guard regression fixture configured a local Git identity for the source submodule repo and parent repo, but not for the checked-out submodule clone created by `git submodule add`. Hosts without global `user.name` / `user.email` therefore failed before the guard behavior was exercised.
+   - Closed: `ah-cli::review::tests::hallucination_guard_handles_submodule_pointer_changes`.
+   - Changed files: `crates/ah-cli/src/review.rs`, `.ah/backlog.md`.
+   - Regression coverage: the existing submodule-pointer hallucination-guard test now verifies the full path under a self-contained Git setup, including committing inside the submodule checkout and validating the parent diff accepts the submodule-internal claimed path.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-58-browser just test-rust-package ah-cli hallucination_guard_handles_submodule_pointer_changes` reproduced the original `Author identity unknown` failure before the fixture fix, then passed after it: 1 run, 1 passed, 2211 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 24 to 23 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -875,7 +887,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 24 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 23 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -897,7 +909,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - Deterministic test/harness singleton failures:
-   - Evidence: `ah-cli::review::tests::hallucination_guard_handles_submodule_pointer_changes` lacks Git author identity; `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `ah-logging::exec_logging_*` logs miss parent messages; `remote_agent_matrix_*` misses marker writes / remote-local routing.
+   - Evidence: `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `ah-logging::exec_logging_*` logs miss parent messages; `remote_agent_matrix_*` misses marker writes / remote-local routing.
    - Next pass: pick a narrow deterministic singleton now that the shared daemon/socket/recorder/resource cascades are drained.
 2. medium - IDE/unified/browser assertion failures:
    - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
