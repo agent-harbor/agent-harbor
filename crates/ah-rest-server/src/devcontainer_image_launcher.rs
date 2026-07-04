@@ -37,6 +37,14 @@ impl DevcontainerImageLaunchRegistry {
         self.launches.lock().await.insert(launch_id, launch);
     }
 
+    pub async fn remove_launch(&self, launch_id: &str) -> bool {
+        let removed = {
+            let mut launches = self.launches.lock().await;
+            launches.remove(launch_id)
+        };
+        removed.is_some()
+    }
+
     pub async fn len(&self) -> usize {
         self.launches.lock().await.len()
     }
@@ -165,6 +173,14 @@ impl ProviderNativeImageLauncher for DevcontainerOciImageLauncher {
             target_workspace_identity,
         ))
     }
+
+    async fn cleanup_image_launch(&self, session_id: &str) -> Result<bool> {
+        let launch_id = session_id.trim();
+        if launch_id.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.registry.remove_launch(launch_id).await)
+    }
 }
 
 #[derive(Clone)]
@@ -278,6 +294,7 @@ mod tests {
     use std::io::Write as _;
     use std::path::Path;
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TestLog {
         path: PathBuf,
@@ -322,6 +339,7 @@ mod tests {
         calls: StdMutex<Vec<DevcontainerOciLaunchSpec>>,
         fail_message: StdMutex<Option<String>>,
         bootstrap_success: StdMutex<bool>,
+        retained_handle_drops: Arc<AtomicUsize>,
         host_port: u16,
     }
 
@@ -345,6 +363,10 @@ mod tests {
         fn set_bootstrap_success(&self, success: bool) {
             *self.bootstrap_success.lock().expect("bootstrap mutex") = success;
         }
+
+        fn retained_handle_drop_count(&self) -> usize {
+            self.retained_handle_drops.load(Ordering::SeqCst)
+        }
     }
 
     #[async_trait]
@@ -362,12 +384,22 @@ mod tests {
             Ok(DevcontainerOciRuntimeLaunch {
                 host_port: self.host_port,
                 bootstrap_success: *self.bootstrap_success.lock().expect("bootstrap mutex"),
-                retained_handle: Box::new(FakeRetainedHandle),
+                retained_handle: Box::new(FakeRetainedHandle {
+                    drops: Arc::clone(&self.retained_handle_drops),
+                }),
             })
         }
     }
 
-    struct FakeRetainedHandle;
+    struct FakeRetainedHandle {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for FakeRetainedHandle {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     fn provider_ref(provider: &str, reference: &str) -> ProviderNativeArtifactRef {
         ProviderNativeArtifactRef {
@@ -494,6 +526,74 @@ mod tests {
         assert_eq!(
             infos[0].target_workspace_identity,
             IMAGE_WORKSPACE_IDENTITY,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_retained_launch_and_drops_handle_idempotently() {
+        let mut log =
+            TestLog::create("cleanup_removes_retained_launch_and_drops_handle_idempotently");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49153));
+        let registry = Arc::new(DevcontainerImageLaunchRegistry::new());
+        let launcher =
+            DevcontainerOciImageLauncher::with_runtime_for_testing(runtime.clone(), registry);
+
+        launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                "oci",
+                "registry.example.test/app:cleanup",
+            ))
+            .await
+            .expect("launch should be retained before cleanup");
+        assert!(
+            launcher
+                .retained_launch_registry()
+                .contains_launch("session-devcontainer-oci")
+                .await,
+            "{}",
+            log.context()
+        );
+        assert_eq!(runtime.retained_handle_drop_count(), 0, "{}", log.context());
+
+        let removed = launcher
+            .cleanup_image_launch("session-devcontainer-oci")
+            .await
+            .expect("cleanup should succeed");
+        log.record(format!("first_cleanup_removed={removed}"));
+
+        assert!(removed, "{}", log.context());
+        assert!(
+            !launcher
+                .retained_launch_registry()
+                .contains_launch("session-devcontainer-oci")
+                .await,
+            "{}",
+            log.context()
+        );
+        assert_eq!(runtime.retained_handle_drop_count(), 1, "{}", log.context());
+
+        let removed_again = launcher
+            .cleanup_image_launch("session-devcontainer-oci")
+            .await
+            .expect("repeated cleanup should be idempotent");
+        let removed_unknown = launcher
+            .cleanup_image_launch("unknown-session")
+            .await
+            .expect("unknown cleanup should be idempotent");
+        log.record(format!(
+            "removed_again={removed_again} removed_unknown={removed_unknown}"
+        ));
+
+        assert!(!removed_again, "{}", log.context());
+        assert!(!removed_unknown, "{}", log.context());
+        assert_eq!(runtime.retained_handle_drop_count(), 1, "{}", log.context());
+        assert_eq!(
+            launcher.retained_launch_count().await,
+            0,
             "{}",
             log.context()
         );

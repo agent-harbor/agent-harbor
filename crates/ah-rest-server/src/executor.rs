@@ -1296,6 +1296,28 @@ impl TaskExecutor {
         }
     }
 
+    async fn cleanup_provider_native_image_launch(&self, session_id: &str) -> Result<bool> {
+        let Some(launcher) = self.provider_native_image_launcher.as_ref() else {
+            return Ok(false);
+        };
+
+        let removed = launcher.cleanup_image_launch(session_id).await.with_context(|| {
+            format!("cleanup provider-native image launch for session '{session_id}'")
+        })?;
+        if removed {
+            info!(
+                session_id = %session_id,
+                "Cleaned up provider-native image launch"
+            );
+        } else {
+            debug!(
+                session_id = %session_id,
+                "No provider-native image launch retained for cleanup"
+            );
+        }
+        Ok(removed)
+    }
+
     async fn send_runtime_signal(&self, session_id: &str, signal: u32) -> anyhow::Result<bool> {
         let sender = {
             let guard = self.recorder_senders.lock().await;
@@ -1572,8 +1594,21 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Start a specific task by transitioning it through the state machine
+    /// Start a specific task by transitioning it through the state machine.
     async fn start_task(&self, session_id: &str) -> Result<()> {
+        let result = self.start_task_inner(session_id).await;
+        if result.is_err() {
+            self.cleanup_provider_native_image_launch(session_id).await.with_context(|| {
+                format!(
+                    "cleanup provider-native image launch after failed task start for \
+                         session '{session_id}'"
+                )
+            })?;
+        }
+        result
+    }
+
+    async fn start_task_inner(&self, session_id: &str) -> Result<()> {
         // Get the session
         let Some(mut internal_session) = self.session_store.get_session(session_id).await? else {
             return Ok(()); // Session not found
@@ -3132,23 +3167,28 @@ impl TaskExecutor {
 
     /// Clean up completed tasks
     async fn cleanup_completed_tasks(&self) -> Result<()> {
-        let mut running_tasks = self.running_tasks.write().await;
-        let completed_sessions: Vec<String> = running_tasks
-            .iter()
-            .filter_map(|(session_id, handle)| {
-                if handle.is_finished() {
-                    Some(session_id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let completed_sessions: Vec<String> = {
+            let mut running_tasks = self.running_tasks.write().await;
+            let completed_sessions: Vec<String> = running_tasks
+                .iter()
+                .filter_map(|(session_id, handle)| {
+                    if handle.is_finished() {
+                        Some(session_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for session_id in &completed_sessions {
+                running_tasks.remove(session_id);
+            }
+            completed_sessions
+        };
 
         for session_id in completed_sessions {
             info!("Cleaning up completed task {}", session_id);
 
-            // Remove from running tasks
-            running_tasks.remove(&session_id);
             self.cleanup_session_socket(&session_id).await;
 
             // Clean up command trace bridge if it exists
@@ -3174,6 +3214,8 @@ impl TaskExecutor {
                     )
                     .await;
             }
+
+            self.cleanup_provider_native_image_launch(&session_id).await?;
 
             // TODO: Clean up workspace, logs, etc.
         }
@@ -3207,6 +3249,7 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_provider_native_image_launch(session_id).await?;
             return Ok(());
         }
 
@@ -3221,6 +3264,7 @@ impl TaskExecutor {
 
         // Clean up command trace bridge if it exists
         self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_provider_native_image_launch(session_id).await?;
 
         Ok(())
     }
@@ -3258,6 +3302,7 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_provider_native_image_launch(session_id).await?;
             return Ok(());
         }
 
@@ -3270,6 +3315,7 @@ impl TaskExecutor {
 
         self.cleanup_session_socket(session_id).await;
         self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_provider_native_image_launch(session_id).await?;
 
         Ok(())
     }
@@ -6161,6 +6207,36 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
+    struct RecordingCleanupImageLauncher {
+        cleanups: tokio::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingCleanupImageLauncher {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        async fn cleanups(&self) -> Vec<String> {
+            self.cleanups.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderNativeImageLauncher for RecordingCleanupImageLauncher {
+        async fn launch_image_starting_point(
+            &self,
+            _request: ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            anyhow::bail!("recording cleanup launcher should not be used for launch")
+        }
+
+        async fn cleanup_image_launch(&self, session_id: &str) -> Result<bool> {
+            self.cleanups.lock().await.push(session_id.to_string());
+            Ok(true)
+        }
+    }
+
     #[tokio::test]
     async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
@@ -6316,7 +6392,9 @@ mod tests {
             parent_session_id: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+            .with_provider_native_image_launcher(cleanup_launcher.clone());
 
         let (started_tx, started_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
@@ -6344,6 +6422,11 @@ mod tests {
                 .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Stopped)),
             "stop_task should persist a terminal stopped status event: {events:?}"
         );
+        assert_eq!(
+            cleanup_launcher.cleanups().await,
+            vec![session_id.clone()],
+            "stop_task should clean up provider-native launches for the stopped session"
+        );
 
         Ok(())
     }
@@ -6352,6 +6435,8 @@ mod tests {
     async fn stop_task_aborts_lingering_handle_for_terminal_session() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Completed).await?;
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
 
         let (started_tx, started_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
@@ -6373,6 +6458,41 @@ mod tests {
             session.session.status,
             SessionStatus::Completed,
             "cleanup of a terminal session should not rewrite its final status"
+        );
+        assert_eq!(
+            cleanup_launcher.cleanups().await,
+            vec![session_id.clone()],
+            "stop_task should clean up provider-native launches even for terminal sessions"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_cleans_provider_native_launch() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
+        let handle = tokio::spawn(async {});
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+        executor.cleanup_completed_tasks().await?;
+
+        assert!(
+            !executor.running_tasks.read().await.contains_key(&session_id),
+            "completed cleanup should remove the finished task handle"
+        );
+        let session =
+            store.get_session(&session_id).await?.expect("session should remain persisted");
+        assert_eq!(session.session.status, SessionStatus::Completed);
+        assert_eq!(
+            cleanup_launcher.cleanups().await,
+            vec![session_id.clone()],
+            "completed task cleanup should release provider-native launches"
         );
 
         Ok(())
@@ -6475,6 +6595,8 @@ mod tests {
     -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
         let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
 
         let (started_tx, started_rx) = oneshot::channel();
@@ -6507,6 +6629,11 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Cancelled)),
             "cancel should persist a cancelled status event: {events:?}"
+        );
+        assert_eq!(
+            cleanup_launcher.cleanups().await,
+            vec![session_id.clone()],
+            "cancel_task should clean up provider-native launches for the cancelled session"
         );
 
         Ok(())
@@ -8581,6 +8708,7 @@ mod tests {
         delta_apply_rest_url: Option<String>,
         launches: AtomicUsize,
         requests: tokio::sync::Mutex<Vec<ProviderNativeImageLaunchRequest>>,
+        cleanups: tokio::sync::Mutex<Vec<String>>,
     }
 
     impl M64FakeImageLauncher {
@@ -8590,6 +8718,7 @@ mod tests {
                 delta_apply_rest_url: None,
                 launches: AtomicUsize::new(0),
                 requests: tokio::sync::Mutex::new(Vec::new()),
+                cleanups: tokio::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -8599,6 +8728,7 @@ mod tests {
                 delta_apply_rest_url: None,
                 launches: AtomicUsize::new(0),
                 requests: tokio::sync::Mutex::new(Vec::new()),
+                cleanups: tokio::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -8614,11 +8744,16 @@ mod tests {
                 delta_apply_rest_url: None,
                 launches: AtomicUsize::new(0),
                 requests: tokio::sync::Mutex::new(Vec::new()),
+                cleanups: tokio::sync::Mutex::new(Vec::new()),
             })
         }
 
         async fn requests(&self) -> Vec<ProviderNativeImageLaunchRequest> {
             self.requests.lock().await.clone()
+        }
+
+        async fn cleanups(&self) -> Vec<String> {
+            self.cleanups.lock().await.clone()
         }
 
         fn launch_outcome_for(
@@ -8691,6 +8826,11 @@ mod tests {
                 }
                 None => outcome,
             })
+        }
+
+        async fn cleanup_image_launch(&self, session_id: &str) -> Result<bool> {
+            self.cleanups.lock().await.push(session_id.to_string());
+            Ok(true)
         }
     }
 
@@ -9495,6 +9635,11 @@ mod tests {
 
         let launch_requests = launcher.requests().await;
         assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "successful remote dispatch must keep the provider-native launch retained for the target task lifecycle"
+        );
         let dispatches = dispatcher.requests().await;
         assert_eq!(dispatches.len(), 1);
         assert_eq!(dispatches[0].target_rest_url, target_rest_url);
@@ -9641,6 +9786,11 @@ mod tests {
 
         let launch_requests = launcher.requests().await;
         assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launcher.cleanups().await,
+            vec![session_id.to_string()],
+            "missing dispatcher after provider launch should clean up the retained image launch"
+        );
 
         std::fs::write(
             &log_path,
@@ -9764,6 +9914,13 @@ mod tests {
         assert_eq!(
             dispatches[0].request.workspace_path.as_deref(),
             Some(target_workspace_identity.as_str())
+        );
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launcher.cleanups().await,
+            vec![session_id.to_string()],
+            "failed remote dispatch after provider launch should clean up the retained image launch"
         );
 
         std::fs::write(
@@ -11253,6 +11410,11 @@ mod tests {
         assert_eq!(
             launch_requests[0].selected_starting_point_id,
             clean_image.id
+        );
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "successful dirty remote dispatch must keep the provider-native launch retained for the target task lifecycle"
         );
         let dispatches = dispatcher.requests().await;
         assert_eq!(dispatches.len(), 1);

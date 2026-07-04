@@ -99,4 +99,12 @@ pub trait ProviderNativeImageLauncher: Send + Sync {
         &self,
         request: ProviderNativeImageLaunchRequest,
     ) -> Result<ProviderNativeImageLaunchOutcome>;
+
+    /// Release a provider-owned launch for a terminal or failed session.
+    ///
+    /// Implementations return `Ok(true)` when a retained launch was found and
+    /// removed, `Ok(false)` when this launcher owns no launch for the session.
+    async fn cleanup_image_launch(&self, _session_id: &str) -> Result<bool> {
+        Ok(false)
+    }
 }

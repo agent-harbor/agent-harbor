@@ -3663,6 +3663,7 @@
        - Completed: explicit cross-environment `--starting-point dirty` no longer falls through to the legacy filesystem `dirty` selector when no source-matching dirty image-backed record exists.
        - Completed prerequisite: `ah-container-runtime::lifecycle::ContainerConfig` now carries an argv-preserving `command` override, Docker/Podman append it after the image reference, and managed devcontainer starts use a POSIX keepalive command so future concrete devcontainer provider-native launchers can keep the container alive while bootstrapping the REST access point.
        - Completed: default REST task-launch dependencies now wire a concrete devcontainer/OCI provider-native launcher for `RuntimeType::Devcontainer` + `StartingPointArtifactKind::OciImage`. It validates supported OCI provider refs, starts a managed devcontainer without a host `/workspace` bind mount, bootstraps the REST access point, retains the running manager, and returns the target REST URL plus `/workspace` image-workspace identity.
+       - Completed: provider-native launchers now expose an idempotent cleanup hook. The devcontainer/OCI launcher removes retained launches by session id, dropping the retained manager handle, and `TaskExecutor` calls the hook from completed-handle cleanup, stop, cancel, and failed start paths after provider-native launch or remote dispatch errors. Unit tests cover retained-handle drop, unknown-id idempotency, terminal executor cleanup, remote dispatch failure cleanup, and the successful remote-dispatch non-cleanup guard with fakes.
        - Missing: QEMU/local-VM and cloud provider-native launchers remain outstanding; live cross-environment dirty E2E against a real devcontainer/OCI image was not run in this slice.
      - [-] Support specific image-backed starting-point IDs
        - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; default runtime launch still fails closed when no provider-native launcher is configured.
@@ -4047,6 +4048,25 @@
        status: passed
        verification: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
 
+     Evidence run on 2026-07-05:
+      - `just test-rust-package ah-rest-server devcontainer_image_launcher`
+        passed 8 tests, 0 failed, 0 ignored; nextest reported 1164 skipped
+        by filter.
+      - `just test-rust-package ah-rest-server --lib
+        stop_task_aborts_running_handle_and_marks_session_stopped
+        stop_task_aborts_lingering_handle_for_terminal_session
+        cleanup_completed_tasks_cleans_provider_native_launch
+        task_executor_cancel_sends_runtime_signal_aborts_handle_and_updates_state
+        test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest
+        test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed
+        test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed
+        test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches`
+        passed 8 tests, 0 failed, 0 ignored; nextest reported 460 skipped
+        by filter.
+      - `just fmt-rust-check` passed.
+      - `git diff --check -- . ':!platform'` passed.
+      - `just lint-rust` passed.
+
      Evidence run on 2026-07-04:
       - Verifier: `just test-rust-single test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
       - Verifier: `just test-rust-single test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
@@ -4138,7 +4158,8 @@
 *** Outstanding Tasks
     - Wire concrete Docker/QEMU/cloud Layer-4 builders into daemon production branch-maintenance and launch dependencies; default services still use `UnsupportedLayer4ArtifactBuilder`, and launch-time build-on-miss remains unconfigured by default until then.
     - Wire QEMU/local-VM and cloud provider-native image launchers into REST/default production dependencies; this slice wires only devcontainer/OCI.
-    - Add live Docker/Podman E2E coverage for the devcontainer/OCI launcher; unit tests cover validation, launch construction, no-host-mount semantics, and retention without requiring a daemon.
+    - Add live Docker/Podman E2E coverage for the devcontainer/OCI launcher; unit tests cover validation, launch construction, no-host-mount semantics, retention, and executor cleanup hooks without requiring a daemon.
+    - Add successful remote-dispatch lifecycle cleanup/reconciliation for retained target launches. The source session currently completes immediately after delegation, so this slice intentionally keeps the retained devcontainer/OCI launch alive on successful remote REST handoff instead of cleaning it up by source-session completion.
     - Wire QEMU/local-VM and cloud provider-native launchers to return real target REST access-point metadata and compatible workspace identities for remote handoffs; the REST executor dispatcher seam is wired, and the devcontainer/OCI launcher now returns concrete REST handoff metadata.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Wire QEMU/local-VM and cloud provider-native launchers to expose target REST access metadata for `/api/v1/delta/apply`; the REST source-only delta client/applier path is implemented, and devcontainer/OCI now has a concrete target URL path.
@@ -4584,8 +4605,10 @@
      - [-] E2E test: local devcontainer Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the Docker-backed package test exercises real Docker Layer-3
          and Layer-4 image builds, artifact recording, and exact no-work cache
-         reuse. It does not yet launch a real task from the image or assert
-         provider cleanup.
+         reuse. Deterministic unit coverage now proves devcontainer/OCI
+         retained-launch cleanup hooks and executor terminal cleanup calls with
+         fakes. It does not yet launch a real task from the image or assert live
+         provider cleanup after delegated remote task completion.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
