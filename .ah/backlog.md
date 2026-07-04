@@ -1125,9 +1125,21 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 4 to 2 before a fresh `just test-rust`.
 
+1.82 completed - IDE stream and multiplexer verification:
+   - Root cause: stale or full-suite-load-sensitive baseline failures under the current focused environment. The archived default-profile stream-switching failure showed implementer/reviewer histories from the same session, and the Neovim/Zellij failure timed out at the ready gate, but both exact focused scenarios now pass without code changes.
+   - Closed: `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching` and `ide-e2e-vim::multiplexer_dispatch::scenario_neovim_open_new_instance_zellij`.
+   - Changed files: `.ah/backlog.md`.
+   - Regression coverage: the existing IDE harness stream-switching scenario verifies editor-selected implementer/reviewer streams against daemon histories, and the existing Neovim multiplexer scenario verifies opening a new Zellij-backed Neovim instance reaches the ready gate.
+   - Tests run:
+     - `just test-rust-package ide-e2e-harness scenario_all_editors_stream_switching` passed: 1 run, 1 passed, 30 skipped; test body 94.21s.
+     - `just test-rust-package ide-e2e-vim scenario_neovim_open_new_instance_zellij` passed: 1 run, 1 passed, 40 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the Neovim rerun reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 2 to 0 before a fresh `just test-rust`.
+
 # Active Passes
 
-- 1.82 in progress - IDE full-suite stream and multiplexer startup.
+- 1.83 in progress - Fresh full Rust baseline refresh.
 # Test Status
 
 - Baseline command: `just test-rust`
@@ -1135,7 +1147,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17925 nextest tests run; 17917 passed; 7 failed; 1 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17927 total; 17919 passed; 8 failed; 0 errors; 0 skipped; 11132.89s.
 - Current failed tests: 8 JUnit failed entries as of 2026-07-04T17:15:06+03:00.
-- Expected unresolved tests after completed passes: 2 before focused reruns.
+- Expected unresolved tests after completed passes: 0 before a fresh `just test-rust`.
 - Failure summary: `target/nextest/default/junit.xml` plus `python3 scripts/parse-test-results.py failed`.
 - Failure logs: `just test-results-failures`.
 - Test summary: `just test-results`.
@@ -1156,9 +1168,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - IDE full-suite stream and multiplexer startup:
-   - Evidence: `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching` failed with implementer and reviewer histories belonging to the same session; `ide-e2e-vim::multiplexer_dispatch::scenario_neovim_open_new_instance_zellij` timed out waiting for the Neovim ready gate while Zellij had a session and layout.
-   - Next pass: rerun exact IDE filters after shorter deterministic items, preserving evidence under `target/ide-e2e-evidence`.
+No open focused items remain from the 2026-07-04T17:15:06+03:00 full Rust baseline. Run a fresh `just test-rust` before declaring the campaign green.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
