@@ -8,7 +8,8 @@
 
 use crate::models::{DatabaseSessionStore, SessionStore};
 use crate::starting_point_image_launcher::{
-    ProviderNativeImageLaunchOutcome, ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
+    ProviderNativeImageLaunchHandoff, ProviderNativeImageLaunchOutcome,
+    ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
 };
 use ah_agents::{
     CommandTraceBridge, CommandTraceBridgeConfig,
@@ -2200,16 +2201,35 @@ impl TaskExecutor {
                         artifact_kind: *artifact_kind,
                         provider_ref: provider_ref.clone(),
                     };
-                    let ProviderNativeImageLaunchOutcome {
-                        workspace_path,
-                        delta_apply_rest_url: _,
-                    } = launcher.launch_image_starting_point(request).await.with_context(|| {
-                        format!(
-                            "launch image-backed starting point '{selected_starting_point_id}' \
+                    let outcome =
+                        launcher.launch_image_starting_point(request).await.with_context(|| {
+                            format!(
+                                "launch image-backed starting point '{selected_starting_point_id}' \
                                  artifact '{selected_artifact_id}' for runtime {:?}",
-                            session.runtime.runtime_type
-                        )
-                    })?;
+                                session.runtime.runtime_type
+                            )
+                        })?;
+                    let workspace_path = match outcome.handoff {
+                        ProviderNativeImageLaunchHandoff::LocalWorkspace { workspace_path } => {
+                            workspace_path
+                        }
+                        ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                            target_rest_url,
+                            target_workspace_identity,
+                        } => {
+                            anyhow::bail!(
+                                "remote provider-native launch succeeded for image-backed starting \
+                                 point '{}' selected artifact '{}' at target REST access point '{}' \
+                                 with workspace identity '{}', but task dispatch through target REST \
+                                 is not wired for this REST executor path; refusing to treat the \
+                                 remote workspace identity as a host-local workspace path",
+                                selected_starting_point_id,
+                                selected_artifact_id,
+                                target_rest_url,
+                                target_workspace_identity
+                            );
+                        }
+                    };
                     if workspace_path.as_os_str().is_empty() {
                         anyhow::bail!(
                             "provider-native image launcher returned an empty workspace path for \
@@ -2341,7 +2361,7 @@ impl TaskExecutor {
                     provider_ref: clean_provider_ref.clone(),
                 };
                 let ProviderNativeImageLaunchOutcome {
-                    workspace_path: target_workspace_path,
+                    handoff,
                     delta_apply_rest_url,
                 } = launcher
                     .launch_image_starting_point(request)
@@ -2352,6 +2372,53 @@ impl TaskExecutor {
                              artifact '{selected_clean_artifact_id}' for cross-environment dirty source-only delta"
                         )
                     })?;
+                let (
+                    target_workspace_path,
+                    delta_apply_rest_url,
+                    remote_target_rest_url,
+                    remote_target_workspace_identity,
+                ) = match handoff {
+                    ProviderNativeImageLaunchHandoff::LocalWorkspace { workspace_path } => {
+                        (workspace_path, delta_apply_rest_url, None, None)
+                    }
+                    ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                        target_rest_url,
+                        target_workspace_identity,
+                    } => {
+                        let target_rest_url = target_rest_url.trim().to_string();
+                        let target_workspace_identity =
+                            target_workspace_identity.trim().to_string();
+                        if target_rest_url.is_empty() {
+                            anyhow::bail!(
+                                "remote provider-native launch succeeded for clean starting point \
+                                 '{}' selected artifact '{}' used by dirty source-only delta launch, \
+                                 but it did not return a usable target REST URL for remote delta \
+                                 application",
+                                selected_clean_starting_point_id,
+                                selected_clean_artifact_id
+                            );
+                        }
+                        if target_workspace_identity.is_empty() {
+                            anyhow::bail!(
+                                "remote provider-native launch succeeded for clean starting point \
+                                 '{}' selected artifact '{}' used by dirty source-only delta launch, \
+                                 but it did not return a target workspace identity",
+                                selected_clean_starting_point_id,
+                                selected_clean_artifact_id
+                            );
+                        }
+                        let delta_apply_rest_url = delta_apply_rest_url
+                            .map(|url| url.trim().to_string())
+                            .filter(|url| !url.is_empty())
+                            .or_else(|| Some(target_rest_url.clone()));
+                        (
+                            PathBuf::from(target_workspace_identity.clone()),
+                            delta_apply_rest_url,
+                            Some(target_rest_url),
+                            Some(target_workspace_identity),
+                        )
+                    }
+                };
                 if target_workspace_path.as_os_str().is_empty() {
                     anyhow::bail!(
                         "provider-native image launcher returned an empty workspace path for \
@@ -2395,6 +2462,25 @@ impl TaskExecutor {
                     binary_files_written = outcome.binary_files_written,
                     "Applied source-only delta to cross-environment dirty starting-point workspace"
                 );
+                if let (Some(target_rest_url), Some(target_workspace_identity)) = (
+                    remote_target_rest_url.as_deref(),
+                    remote_target_workspace_identity.as_deref(),
+                ) {
+                    anyhow::bail!(
+                        "remote provider-native launch succeeded for dirty starting point '{}' \
+                         selected artifact '{}' by applying source-only delta to clean starting \
+                         point '{}' selected artifact '{}' through target REST access point '{}' \
+                         with workspace identity '{}', but task dispatch through target REST is not \
+                         wired for this REST executor path; refusing to treat the remote workspace \
+                         identity as a host-local workspace path",
+                        selected_dirty_starting_point_id,
+                        selected_dirty_artifact_id,
+                        selected_clean_starting_point_id,
+                        selected_clean_artifact_id,
+                        target_rest_url,
+                        target_workspace_identity
+                    );
+                }
                 return Ok(Some(target_workspace_path));
             }
             ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
@@ -8051,6 +8137,10 @@ mod tests {
     enum M64FakeImageLauncherWorkspace {
         Fixed(PathBuf),
         IsolatedRoot(PathBuf),
+        RemoteRestAccessPoint {
+            target_rest_url: String,
+            target_workspace_identity: String,
+        },
     }
 
     struct M64FakeImageLauncher {
@@ -8079,13 +8169,38 @@ mod tests {
             })
         }
 
+        fn remote_rest_access_point(
+            target_rest_url: impl Into<String>,
+            target_workspace_identity: impl Into<String>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                workspace: M64FakeImageLauncherWorkspace::RemoteRestAccessPoint {
+                    target_rest_url: target_rest_url.into(),
+                    target_workspace_identity: target_workspace_identity.into(),
+                },
+                delta_apply_rest_url: None,
+                launches: AtomicUsize::new(0),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
         async fn requests(&self) -> Vec<ProviderNativeImageLaunchRequest> {
             self.requests.lock().await.clone()
         }
 
-        fn workspace_path_for(&self, request: &ProviderNativeImageLaunchRequest) -> PathBuf {
+        fn launch_outcome_for(
+            &self,
+            request: &ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
             match &self.workspace {
-                M64FakeImageLauncherWorkspace::Fixed(path) => path.clone(),
+                M64FakeImageLauncherWorkspace::Fixed(path) => {
+                    std::fs::create_dir_all(path).with_context(|| {
+                        format!("create fake provider-native workspace {}", path.display())
+                    })?;
+                    Ok(ProviderNativeImageLaunchOutcome::local_workspace(
+                        path.clone(),
+                    ))
+                }
                 M64FakeImageLauncherWorkspace::IsolatedRoot(root) => {
                     let launch_index = self.launches.fetch_add(1, Ordering::SeqCst);
                     let session_segment = request
@@ -8094,8 +8209,24 @@ mod tests {
                         .map(sanitize_m64_workspace_segment)
                         .filter(|segment| !segment.is_empty())
                         .unwrap_or_else(|| format!("launch-{launch_index}"));
-                    root.join(session_segment)
+                    let workspace_path = root.join(session_segment);
+                    std::fs::create_dir_all(&workspace_path).with_context(|| {
+                        format!(
+                            "create fake provider-native workspace {}",
+                            workspace_path.display()
+                        )
+                    })?;
+                    Ok(ProviderNativeImageLaunchOutcome::local_workspace(
+                        workspace_path,
+                    ))
                 }
+                M64FakeImageLauncherWorkspace::RemoteRestAccessPoint {
+                    target_rest_url,
+                    target_workspace_identity,
+                } => Ok(ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+                    target_rest_url.clone(),
+                    target_workspace_identity.clone(),
+                )),
             }
         }
     }
@@ -8119,17 +8250,13 @@ mod tests {
             &self,
             request: ProviderNativeImageLaunchRequest,
         ) -> Result<ProviderNativeImageLaunchOutcome> {
-            let workspace_path = self.workspace_path_for(&request);
-            std::fs::create_dir_all(&workspace_path).with_context(|| {
-                format!(
-                    "create fake provider-native workspace {}",
-                    workspace_path.display()
-                )
-            })?;
+            let outcome = self.launch_outcome_for(&request)?;
             self.requests.lock().await.push(request);
-            Ok(ProviderNativeImageLaunchOutcome {
-                workspace_path,
-                delta_apply_rest_url: self.delta_apply_rest_url.clone(),
+            Ok(match self.delta_apply_rest_url.as_deref() {
+                Some(delta_apply_rest_url) => {
+                    outcome.with_delta_apply_rest_url(delta_apply_rest_url.to_string())
+                }
+                None => outcome,
             })
         }
     }
@@ -8180,9 +8307,13 @@ mod tests {
                 &["checkout", "--quiet", self.checkout_commit.as_str()],
             )?;
             self.requests.lock().await.push(request);
-            Ok(ProviderNativeImageLaunchOutcome {
-                workspace_path: self.workspace_path.clone(),
-                delta_apply_rest_url: self.delta_apply_rest_url.clone(),
+            let outcome =
+                ProviderNativeImageLaunchOutcome::local_workspace(self.workspace_path.clone());
+            Ok(match self.delta_apply_rest_url.as_deref() {
+                Some(delta_apply_rest_url) => {
+                    outcome.with_delta_apply_rest_url(delta_apply_rest_url.to_string())
+                }
+                None => outcome,
             })
         }
     }
@@ -8797,6 +8928,125 @@ mod tests {
                 launch_request.provider_ref.provider,
                 launch_request.provider_ref.reference,
                 local_host_image.id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_remote_rest_handoff_fails_closed_before_host_execution()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_clean_remote_rest_handoff_fails_closed_before_host_execution",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-remote-rest-handoff.git";
+        let commit = "abc123m64cleanremotehandoff";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let remote_workspace_root = tempfile::tempdir()?;
+        let remote_workspace_identity = remote_workspace_root.path().join("remote-workspace");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = "http://127.0.0.1:65530".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            remote_workspace_identity.to_string_lossy().to_string(),
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("remote REST-only handoff must not be treated as host-local");
+
+        assert!(
+            err.to_string().contains("remote provider-native launch succeeded"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("task dispatch through target REST is not wired"),
+            "error should identify the missing target REST dispatch path: {err:#}"
+        );
+        assert!(
+            err.to_string().contains(
+                "refusing to treat the remote workspace identity as a host-local workspace path"
+            ),
+            "error should reject host-local execution of the remote identity: {err:#}"
+        );
+        assert!(
+            !remote_workspace_identity.exists(),
+            "remote REST-only fake launcher must not create a host-local workspace"
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, devcontainer_image.id);
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(
+            launch_requests.len(),
+            1,
+            "exactly one provider-native launch should be requested"
+        );
+        assert_eq!(launch_requests[0].runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(
+            launch_requests[0].selected_starting_point_id,
+            devcontainer_image.id
+        );
+        let used = store
+            .get(&devcontainer_image.id)
+            .await?
+            .expect("devcontainer starting point exists");
+        assert_eq!(used.use_count, 1);
+        assert_eq!(used.artifact_use_count, Some(1));
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\ntarget_rest_url={}\nremote_workspace_identity={}\nerror={}\nlog_path={}\n",
+                devcontainer_image.id,
+                target_rest_url,
+                remote_workspace_identity.display(),
+                err,
                 log_path.display()
             ),
         )?;

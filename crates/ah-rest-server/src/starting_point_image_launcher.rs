@@ -40,14 +40,56 @@ pub struct ProviderNativeImageLaunchRequest {
     pub provider_ref: ProviderNativeArtifactRef,
 }
 
+/// Handoff returned after materializing an image-backed starting point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderNativeImageLaunchHandoff {
+    /// Writable workspace path visible to this executor process.
+    LocalWorkspace { workspace_path: PathBuf },
+    /// Writable workspace exists behind a target REST access point.
+    RemoteRestAccessPoint {
+        target_rest_url: String,
+        target_workspace_identity: String,
+    },
+}
+
 /// Result of materializing an image-backed starting point for execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderNativeImageLaunchOutcome {
-    /// Writable workspace or mount path the agent should execute in.
-    pub workspace_path: PathBuf,
+    /// How the launched workspace must be handed off for task execution.
+    pub handoff: ProviderNativeImageLaunchHandoff,
     /// Base REST URL for the materialized target environment, when the
     /// launcher exposes an access point capable of handling `/api/v1/delta/apply`.
     pub delta_apply_rest_url: Option<String>,
+}
+
+impl ProviderNativeImageLaunchOutcome {
+    pub fn local_workspace(workspace_path: impl Into<PathBuf>) -> Self {
+        Self {
+            handoff: ProviderNativeImageLaunchHandoff::LocalWorkspace {
+                workspace_path: workspace_path.into(),
+            },
+            delta_apply_rest_url: None,
+        }
+    }
+
+    pub fn remote_rest_access_point(
+        target_rest_url: impl Into<String>,
+        target_workspace_identity: impl Into<String>,
+    ) -> Self {
+        let target_rest_url = target_rest_url.into();
+        Self {
+            handoff: ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                target_rest_url: target_rest_url.clone(),
+                target_workspace_identity: target_workspace_identity.into(),
+            },
+            delta_apply_rest_url: Some(target_rest_url),
+        }
+    }
+
+    pub fn with_delta_apply_rest_url(mut self, rest_url: impl Into<String>) -> Self {
+        self.delta_apply_rest_url = Some(rest_url.into());
+        self
+    }
 }
 
 /// Launches image-backed starting-point artifacts into writable workspaces.
