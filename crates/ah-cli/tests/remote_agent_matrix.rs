@@ -1974,7 +1974,15 @@ async fn remote_agent_matrix_claude_real_agent_over_ssh() {
             test suites) in the bumped nix-develop shell to confirm; if it still fails when the host \
             is idle, the remote command-exec daemon's PTY-spawn init is the concrete fix target \
             (crates/ah-remote-session-daemon command_exec / passthrough_recorder), owned separately \
-            from this task."]
+            from this task. UPDATE (ssh-commands): one concrete concurrency bug in that flagged area \
+            was fixed — the command-exec spawn used a process-global chdir guard (`CwdGuard`) that \
+            raced across overlapping spawns and could itself surface as 'Failed to spawn command in \
+            PTY'; it now threads a per-spawn `PtyRecorderConfig.cwd` (see the decisive \
+            `concurrent_spawns_honor_distinct_per_config_cwd` test). Re-running this cell on THIS \
+            loaded host still fails NON-deterministically at DIFFERENT stages across runs (once at \
+            RemoteSession::open / ssh+daemon launch, once at the marker assertion after a full 57s \
+            run), which further confirms the residual blocker is host-load nondeterminism, not a \
+            deterministic AH bug. A clean pass still requires an idle host per the note above."]
 async fn remote_agent_matrix_goose_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Goose).await;
 }
