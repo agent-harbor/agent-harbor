@@ -303,6 +303,7 @@ fn session_list_command_with_autostart(
     control_sock: &std::path::Path,
     webui_pid_file: &std::path::Path,
     db_path: &std::path::Path,
+    log_file: &std::path::Path,
 ) -> Command {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("ah"));
     cmd.args(["--json", "session", "list"])
@@ -312,6 +313,9 @@ fn session_list_command_with_autostart(
         .env("AH_DAEMON_CONTROL_SOCK", control_sock)
         .env("AH_WEBUI_PID_FILE", webui_pid_file)
         .env("AH_DAEMON_DB_PATH", db_path)
+        .env("AH_LOG_FILE", log_file)
+        .env("AH_REST_HOST", "127.0.0.1")
+        .env("AH_REST_PORT", "0")
         .env_remove("AH_DAEMON_INPROC")
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
@@ -1015,12 +1019,11 @@ async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Re
 async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home-stale-daemon");
-    let runtime_dir = env._tmp.path().join("runtime-stale-daemon");
     std::fs::create_dir_all(&ah_home)?;
-    std::fs::create_dir_all(&runtime_dir)?;
     let pid_file = ah_home.join("daemon.pid");
-    let control_sock = runtime_dir.join("agentharbor").join("daemon.sock");
+    let control_sock = env._tmp.path().join("stale.sock");
     let webui_pid_file = ah_home.join("webui.pid");
+    let log_file = ah_home.join("stale-daemon-restart.log");
 
     let stale_rest = spawn_unhealthy_sessions_rest().await?;
     let stale_rest_endpoint = stale_rest.0;
@@ -1084,16 +1087,20 @@ async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result
         &control_sock,
         &webui_pid_file,
         env._db.path(),
+        &log_file,
     )
     .output()
     .context("run ah session list against stale local daemon")?;
 
     assert!(
         output.status.success(),
-        "ah session list should restart stale local daemon and succeed, got status {:?}\nstdout:\n{}\nstderr:\n{}",
+        "ah session list should restart stale local daemon and succeed, got status {:?}\nlog: {log}\nlog contents:\n{}\nstdout:\n{}\nstderr:\n{}",
         output.status.code(),
+        std::fs::read_to_string(&log_file)
+            .unwrap_or_else(|err| format!("<failed to read log: {err}>")),
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
+        log = log_file_ref(&log_file)
     );
     let json: Value = serde_json::from_slice(&output.stdout).with_context(|| {
         format!(

@@ -12,6 +12,7 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    let stderr = stderr_for_log_file(&args)?;
     let mut iter = args.into_iter();
     let program = iter
         .next()
@@ -20,7 +21,7 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
     for arg in iter {
         cmd.arg(arg);
     }
-    cmd.envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
 
     unsafe {
         cmd.pre_exec(|| {
@@ -48,6 +49,7 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
+    let stderr = stderr_for_log_file(&args)?;
     let mut iter = args.into_iter();
     let program = iter
         .next()
@@ -59,7 +61,7 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
     cmd.envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
 
     let _child = cmd.spawn().context("spawning detached daemon child")?;
@@ -69,4 +71,23 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
 #[cfg(not(any(unix, windows)))]
 pub fn spawn_detached(_args: Vec<OsString>, _env: Vec<(OsString, OsString)>) -> Result<()> {
     anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
+}
+
+#[cfg(any(unix, windows))]
+fn stderr_for_log_file(args: &[OsString]) -> Result<std::process::Stdio> {
+    let Some(log_file) = args.windows(2).find_map(|window| {
+        (window[0] == "--log-file").then(|| std::path::PathBuf::from(&window[1]))
+    }) else {
+        return Ok(std::process::Stdio::null());
+    };
+    if let Some(parent) = log_file.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating daemon log parent {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+        .with_context(|| format!("opening daemon stderr log {}", log_file.display()))?;
+    Ok(std::process::Stdio::from(file))
 }

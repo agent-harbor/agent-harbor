@@ -1766,16 +1766,15 @@ tags = ["latest"]
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let pgid_file = root.join("watchdog-pgid.txt");
-        let script = root.join("record-pgid.sh");
-        write(
-            &script,
-            "#!/bin/sh\nps -o pgid= -p $$ | tr -d ' ' > \"$1\"\n",
-        );
 
         let command = BuildVmCleanupWatchdogCommand {
-            executable: PathBuf::from("sh"),
+            executable: PathBuf::from("perl"),
             args_before_vm_id: vec![
-                script.as_os_str().to_os_string(),
+                OsString::from("-MPOSIX=getpgrp"),
+                OsString::from("-e"),
+                OsString::from(
+                    "open my $fh, '>', $ARGV[0] or die $!; print {$fh} getpgrp(), qq(\\n);",
+                ),
                 pgid_file.as_os_str().to_os_string(),
             ],
             args_after_vm_id: Vec::new(),

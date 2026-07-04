@@ -258,7 +258,7 @@ impl RemoteSession {
             mode: mode_flag.to_string(),
             workdir: workdir.clone(),
             command_exec_nonce: command_exec_nonce.clone(),
-            ready_timeout: Duration::from_secs(20),
+            ready_timeout: launch::DEFAULT_READY_TIMEOUT,
         };
         let launched = launch::launch_daemon(&executor, &launch_opts).await?;
 

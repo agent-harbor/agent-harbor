@@ -737,7 +737,17 @@ fn incoming_until_shutdown<'a>(
                 return None;
             }
             match listener.accept() {
-                Ok((stream, _addr)) => return Some(stream),
+                Ok((stream, _addr)) => {
+                    if let Err(e) = stream.set_nonblocking(false) {
+                        error!(
+                            component = COMPONENT,
+                            error = %e,
+                            "failed to restore accepted stream to blocking mode"
+                        );
+                        continue;
+                    }
+                    return Some(stream);
+                }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(25));
                     continue;
@@ -883,5 +893,72 @@ mod tests {
     fn derive_command_exec_socket_sits_beside_fs_socket() {
         let derived = derive_command_exec_socket(Path::new("/run/session/fs.sock"));
         assert_eq!(derived, PathBuf::from("/run/session/command-exec.sock"));
+    }
+
+    /// @tag ah-remote-session-daemon ssh-remote-sessions m2
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[cfg(unix)]
+    #[test]
+    fn agentfs_remote_socket_accepts_stat_then_fsrequest() {
+        use agentfs_client::{AgentFsClient, ClientConfig};
+        use agentfs_proto::Response;
+        use agentfs_proto::messages::{FsRequest, FsResponse};
+
+        let scratch = tempfile::tempdir().expect("scratch");
+        let fs_socket = scratch.path().join("fs.sock");
+        let command_exec_socket = scratch.path().join("command-exec.sock");
+        let workdir = scratch.path().join("ws");
+        std::fs::create_dir(&workdir).expect("workdir");
+
+        let daemon = RemoteSessionDaemon::bind(RemoteSessionConfig {
+            fs_socket: fs_socket.clone(),
+            command_exec_socket: Some(command_exec_socket),
+            lower_dir: Some(workdir.clone()),
+            upper_dir: None,
+            workdir: Some(workdir.clone()),
+            idle_timeout: None,
+            fs_shim_path: None,
+            cleanup_scratch_dir: None,
+            mode: ServerMode::Agentfs,
+            confine: true,
+            command_exec_nonce: None,
+        })
+        .expect("bind remote-session daemon");
+        let shutdown = daemon.shutdown_handle();
+        let server = std::thread::spawn(move || daemon.run().expect("daemon run"));
+
+        let config = ClientConfig::builder("remote-session-socket-test", env!("CARGO_PKG_VERSION"))
+            .feature("remote")
+            .read_timeout(Duration::from_secs(5))
+            .write_timeout(Duration::from_secs(5))
+            .build()
+            .expect("client config");
+        let mut client = AgentFsClient::connect(&fs_socket, &config).expect("connect");
+        assert_eq!(
+            std::str::from_utf8(client.handshake_ack()).unwrap(),
+            "OK remote fdless command-exec\n"
+        );
+
+        let file_path = workdir.join("socket.txt").to_string_lossy().to_string();
+        match client
+            .send_request(agentfs_proto::Request::stat(file_path.clone()))
+            .expect("stat request")
+        {
+            Response::Stat(_) | Response::Error(_) => {}
+            other => panic!("expected Stat/Error response, got {other:?}"),
+        }
+        let response = client
+            .send_request(agentfs_proto::Request::fs(FsRequest::create(
+                file_path, true, true,
+            )))
+            .expect("FsRequest create");
+        match response {
+            Response::Fs(FsResponse::Handle(handle)) => assert_ne!(handle.handle, 0),
+            other => panic!("expected Fs Handle response, got {other:?}"),
+        }
+
+        drop(client);
+        shutdown.request_shutdown();
+        server.join().expect("server join");
     }
 }

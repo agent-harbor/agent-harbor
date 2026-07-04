@@ -38,7 +38,8 @@ use std::time::Duration;
 struct TestHttpServer {
     port: u16,
     hits: Arc<AtomicUsize>,
-    _shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TestHttpServer {
@@ -53,7 +54,7 @@ impl TestHttpServer {
         let shutdown_thread = Arc::clone(&shutdown);
         // The listener is non-blocking-polled so the thread can exit on shutdown.
         listener.set_nonblocking(true)?;
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let route = format!("GET /{name} ");
             loop {
                 if shutdown_thread.load(Ordering::SeqCst) {
@@ -66,7 +67,10 @@ impl TestHttpServer {
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    Err(_) => return,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
         });
@@ -74,7 +78,8 @@ impl TestHttpServer {
         Ok(Self {
             port,
             hits,
-            _shutdown: shutdown,
+            shutdown,
+            thread: Some(thread),
         })
     }
 
@@ -127,7 +132,11 @@ impl TestHttpServer {
 
 impl Drop for TestHttpServer {
     fn drop(&mut self) {
-        self._shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
