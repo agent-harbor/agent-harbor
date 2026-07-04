@@ -84,7 +84,7 @@ once at first boot with a single-use JWT. None of that applies here:
 | AH starts the agent process            | yes (`LaunchSession` RPC)        | **no — provider starts it**                                               |
 | AH can record session start            | yes (RPC moment)                 | **no — only from preamble onward**                                        |
 | Agent compliance required              | no                               | **yes — agent must execute the preamble**                                 |
-| Revocation latency                     | one SVID rotation (≤ 1 h)        | one attach-token rotation (operator-controlled)                           |
+| Revocation latency                     | one SVID rotation (≤ 1 h)        | **immediate on `DELETE`: future attach rejected at once; active sessions flagged `terminating` and live transport torn down (sub-second, fail-closed); rotation is only a cached-snippet recovery mechanism, not the revocation latency** (see §5.2) |
 | Per-user token compromise blast radius | one VM                           | **all sandboxes for that user across all providers using the same token** |
 
 The class's identity is a **long-lived, per-user bearer token**
@@ -108,7 +108,14 @@ user's. They cannot read prior recordings (different scope), they
 cannot launch tasks (different scope), and the server SHOULD mark
 attached sessions whose attach-token issuance is "unfamiliar"
 (new sandbox host, large geographic jump, anomalous setup
-fingerprint) for human review.
+fingerprint) for human review. **When the user revokes the token,
+revocation is immediate — not "effective next rotation":** the
+`DELETE` endpoint (§5.2) rejects future attach at once **and**
+proactively tears down the token's active sessions' live transport,
+so a stolen token's in-flight session cannot run to completion. The
+"Revocation latency" row above and §5.2 are the same model; rotation
+(§5.2 `/rotate`) is only a cached-snippet recovery convenience, never
+the revocation mechanism.
 
 **MITM CA keys are sandbox-local, never central.** The interpose proxy terminates TLS with a
 CA the agent's clients trust, so it must control a CA private key.

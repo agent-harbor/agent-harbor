@@ -27,6 +27,43 @@ Profile types (predefined):
 - firejail: Linux Firejail profile with caps/seccomp filters.
 - disabled: Run directly on host (policy‑gated, for already isolated environments like dedicated VMs).
 
+Named, versioned confinement profiles (enforceable, conformance‑gated):
+
+- `third_party_native_minimal_v1`: the **only** profile a third-party BYOS grant may use
+  for local/native execution. The generic `local`, `container`, and `disabled` profiles
+  are **explicitly rejected** for third-party grants (they permit host-home mounts, ambient
+  network, or ptrace and are therefore not a sufficient boundary for untrusted-site-driven
+  prompts). This is a **named, versioned** profile with **exact per-OS implementations** and
+  a **required conformance artifact**; it enforces the concrete minimum profile mandated by
+  [Third-Party-Web-Integration.md → Host-execution confinement for third-party grants](../../platform/specs/Third-Party-Web-Integration.md#host-execution-confinement-for-third-party-grants):
+  - **No host home / user-profile mount** — `$HOME`, `~/.ssh`, `~/.aws`, keychains and
+    other user profiles are not present in the sandbox filesystem view.
+  - **Scratch-only filesystem** — fresh ephemeral writable scratch + read-only minimal
+    runtime; no host-path passthrough except an explicitly consented, narrowly-scoped
+    project mount.
+  - **Brokered egress only** — no direct network; all outbound traffic goes through the
+    credential broker/egress proxy allowlist; no local-network/link-local/loopback
+    reachability.
+  - **No inherited credentials or ambient authority**; **no cross-process reach** — no
+    `ptrace`, no shared PID/IPC/mount namespace with host or broker, no host clipboard,
+    keychain/keyring, ssh-agent socket, or host D-Bus.
+  - **Per-OS realization (pinned by the conformance artifact):** Linux = user namespaces +
+    `seccomp` allowlist + **Landlock** filesystem rules + a network namespace with
+    brokered-egress-only routing (or a microVM/gVisor); macOS = App Sandbox / a maintained
+    `sandbox-exec` profile with the above denials (or a VM where the OS version's profile is
+    insufficient); Windows = a **VM or container with an actual fs/network sandbox** (job
+    objects alone are **insufficient** and MUST NOT be presented as the isolation boundary).
+  - **Conformance artifact + grant-router gate.** Each supported OS/build ships a
+    **versioned conformance artifact** (the profile + a test that proves it drops host-fs,
+    local-network, and non-brokered syscalls, and blocks ptrace/host-home/keychain). The
+    **grant router requires a matching, non-stale artifact** for the exact OS/build/profile
+    before routing a third-party grant to native/local execution; if the artifact is absent
+    or failing, **native/local routing for third-party grants is disabled on that platform**
+    (the grant falls back to a stronger executor or is refused — never silently downgraded).
+    A generic `local`/`container`/`disabled` selection for a third-party grant is rejected
+    unless it is aliased to a **passing** `third_party_native_minimal_v1` conformance
+    artifact.
+
 Configuration:
 
 - See [Configuration](Configuration.md) for `[[sandbox]]` entries (name, type, and options) and selecting a profile via `--sandbox`/fleet or by name in config.

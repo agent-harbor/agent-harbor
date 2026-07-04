@@ -255,6 +255,15 @@ and re-emitted by the server, preserving formatting). Cheaper and
 safer than fetching the whole file, mutating it in the Manager's
 context window, and writing it back.
 
+**Privileged entry types are role-gated.** Entries of type
+`supervisor_decision`, `milestone_completed`, `milestone_started`, and
+`manager_note` are authoritative loop-driver signals and may be appended
+**only** by a `manager`/`supervisor` role (enforced at both the supervisor
+and API layers — see [Authentication and scope](#authentication-and-scope));
+implementation/reviewer sub-sessions may append only
+`deliverable_marked_done` and localized notes. This prevents a
+prompt-injected implementer from forging a human/supervisor approval.
+
 ### Context files
 
 The Manager has full access to the [Context Files API](REST-Service/API.md#task-context-files).
@@ -414,7 +423,21 @@ following orchestration capabilities unless the caller's role ∈
 - `channels.notify` — only a manager/supervisor may emit user
   notifications (an implementer must not spoof the user's channel);
 - `writeLoopState` — only a manager/supervisor may mutate loop-driver
-  state (`readLoopState` remains available to sub-sessions).
+  state (`readLoopState` remains available to sub-sessions);
+- `appendMilestoneEntry` **for privileged entry types** — only a
+  manager/supervisor may append entries of type `supervisor_decision`,
+  `milestone_completed`, `milestone_started`, or `manager_note`. These
+  entry types are consumed by the loop driver as authoritative signals
+  (e.g. a human/supervisor approval, a completed milestone), so a
+  prompt-injected implementer/reviewer session that inherited
+  `AH_SDK_SOCK` could otherwise append
+  `type: "supervisor_decision", userApproved: true` and **forge a
+  human/supervisor approval**, driving the loop to merge malicious code
+  or mark the task done, bypassing the human-in-the-loop and the
+  supervisor agent entirely. Implementation/reviewer sub-sessions may
+  append **only** `deliverable_marked_done` and localized notes; any
+  attempt to append a privileged type gets `role_forbidden` at both the
+  supervisor and the API layer.
 
 An implementer/reviewer/coordinator/research session calling any of these
 gets a terminal `role_forbidden` error at **both** layers (the supervisor
@@ -424,9 +447,12 @@ in-force in M19**, regardless of whether per-sub-session tokens exist yet;
 narrower per-sub-session **tokens** remain a later refinement, but the
 **capability gate does not wait for them**. Conformance: a prompt-injected
 `implementation` session that inherited `AH_SDK_SOCK` and calls
-`spawnSession` / `channels.notify` / `writeLoopState` MUST be rejected
-with `role_forbidden` at the supervisor and again at the API; a `manager`
-caller succeeds.
+`spawnSession` / `channels.notify` / `writeLoopState` — or
+`appendMilestoneEntry` with a privileged type
+(`supervisor_decision` / `milestone_completed` / `milestone_started` /
+`manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
+and again at the API; the same implementer appending
+`deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
 
 Multi-tenant isolation is mandatory:
 `AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint

@@ -311,7 +311,29 @@ an event, or the shim doesn't detect a side effect for a read-only tool):
 Events that don't modify the filesystem (thinking blocks, user messages,
 assistant text) don't need snapshot correlation. The fusion layer writes
 these as `RecAgentEvent` records immediately when received from the session
-watcher, without waiting for any snapshot.
+watcher, without waiting for any snapshot — **subject to the monotonic-ordering
+rule below.**
+
+**Monotonic ordering: non-filesystem events MUST NOT jump ahead of a pending
+buffered event.** Because agents update their JSONL session files
+asynchronously, a naive "write non-filesystem events immediately, buffer
+`ToolResult`s until the shim completes" policy corrupts the replay timeline: an
+agent can finish a long-running tool, write its `ToolResult`, and immediately
+write a subsequent `Thought`; the fusion layer buffers the `ToolResult` (waiting
+for the shim's snapshot) but flushes the `Thought` at once, so the AHR stream
+shows the `Thought` **before** the `ToolResult` — reversing the causal order.
+Therefore the fusion layer enforces **strict monotonic ordering per session
+stream**: if a `ToolResult` (or any event) is **pending** (buffered awaiting shim
+completion / snapshot correlation), **every subsequent session event — including
+non-filesystem `Thought`/`UserMessage`/assistant-text events — MUST also be
+buffered behind it** and flushed **only after** the blocking operation completes
+and the pending event is written. A non-filesystem event is written immediately
+**only when no earlier event for that session is still pending**. This preserves
+the session's original event order in the AHR stream. Conformance: a
+`ToolResult` followed by a `Thought`, where the shim completion arrives **after**
+the `Thought` is observed, MUST replay as `ToolResult` then `Thought` (never
+reversed); and a `Thought` with no preceding pending event still flushes
+immediately.
 
 #### Outbound Secret Shielding Events
 
@@ -320,20 +342,88 @@ When Outbound Secret Shielding is active (see
 [LLM-Request-Capture](LLM-Request-Capture.md)), the proxy/request-capture layer
 emits shielding notifications that the fusion layer writes as immediate
 `RecAgentEvent` records (no snapshot correlation). The secret **value is never
-recorded** — only its name/source and counts:
+recorded**, and the identifier in these events is **never the matched text**:
 
-- `SecretShielded { secret_name, occurrences, direction }` — known/detected
+- `SecretShielded { secret_id, secret_class, count_bucket, direction }` — known/detected
   secret values were tokenized on an outbound request (or rehydrated on a
   response). Used for UI indicators and audit.
-- `SecretLeakBlocked { secret_name, reason }` — in `strict` mode, an outbound
+- `SecretLeakBlocked { secret_id, secret_class, reason }` — in `strict` mode, an outbound
   body could not be fully scanned and the request was blocked rather than risk
   forwarding a secret unshielded.
 - `SecretShieldDegraded { reason }` — `on` mode forwarded a body it could not
   fully scan, or the pattern backstop was disabled; also sets the session's
   `secret_shielding: "degraded"` capability.
 
+**`secret_id` MUST be a static, safe identifier — never the matched value or a
+sensitive name (round-3 F6/N6).** A prior draft carried `secret_name` +
+`occurrences`, which leaked in two ways: (a) for an **undeclared** secret caught by the
+regex/entropy backstop there is no predefined name, so populating `secret_name` with the
+**matched string itself** would write the plaintext secret (e.g. an AWS key) into the
+immutable AHR record; and (b) even for **declared** secrets, the configured *name*
+(`AWS_PROD_ADMIN`, `STRIPE_LIVE_KEY`, `CUSTOMER_DB_PASSWORD`), its file-path source, and
+exact occurrence counts are **reconnaissance** about the user's infrastructure. Therefore
+in every AHR-visible and site-facing surface:
+
+- **`secret_id`** MUST be a **static signature ID** (e.g. `pattern:aws_access_key_id`), an
+  **opaque, deterministic salted hash** of the value, or a config-assigned opaque handle —
+  **never** the matched text and **never** the operator-chosen secret name.
+- **`secret_class`** is a coarse category (`cloud_credential`, `db_password`,
+  `api_token`, `generic_high_entropy`, …), never the specific name.
+- **`count_bucket`** replaces raw occurrence counts with coarse buckets
+  (`1` | `2-5` | `many`).
+- **Exact names, file paths, and source labels appear ONLY in an owner-local audit view**
+  (the tamper-evident security audit stream below, or a local operator-only report), and
+  are **never** included in site-facing session-event streams or in shared/exported AHR
+  files by default.
+
 Because AHR records persist only the shielded form, replaying a session shows
-placeholders in the captured request/response payloads, never the real secret.
+placeholders in the captured request/response payloads, never the real secret. Conformance:
+an undeclared backstop hit MUST emit `SecretShielded` with a `pattern:*` signature id (or
+salted hash), never the matched value; a declared-secret event MUST NOT carry the
+operator-chosen name or a raw count in any AHR-visible or site-facing surface; a scan of
+exported AHR files for known sentinel secret values and names finds none.
+
+### Security Audit Stream (tamper-evident) vs. AHR (observability)
+
+AHR is **append-only in file-writing behavior**, but it is **not tamper-evident** and is
+**not an authority-grade audit ledger**: it has no cryptographic chaining, no independent
+server-side sequence, and no component signatures. A compromised relay, recorder, managed
+sandbox, or operator could **silently delete** security-relevant records —
+`origin_check_fail`, `SecretLeakBlocked`, a stale-epoch connector call, a `revoke` — and a
+later incident review would see an **internally consistent** AHR file with no sign that
+anything was removed. AHR is therefore treated as **strong observability, not security
+evidence**.
+
+For grant/relay/connector/shielding **security decisions**, a **separate, tamper-evident
+security audit stream** is the authoritative record (round-3 N5). It records the same class
+of events the third-party integration emits (`connect`, `consent`, `grant_create`,
+`relay_attach`, `tool_invoke`, `fallback`, `revoke`, `origin_check_fail`,
+`SecretShielded`/`SecretLeakBlocked` decisions) with these properties:
+
+- **Hash- or Merkle-chained records** — each entry commits to the previous entry's hash, so
+  deleting or reordering any record breaks the chain and is detectable.
+- **Component signatures** — each record is signed by the emitting component (relay,
+  recorder, connector, shield) with its own key, so a record cannot be forged or silently
+  substituted by a different component.
+- **Monotonic per-session/per-grant sequence numbers** — assigned server-side, so a gap
+  (a deleted record) is detectable independently of the chain.
+- **Periodic signed checkpoints** — the server co-signs the chain head on a fixed cadence,
+  bounding how far back an attacker could rewrite even with a component key.
+- **WORM / immutability retention** — the stream is written to append-only/WORM storage
+  with a defined retention window; it is not editable in place.
+- **Cross-linked to AHR ids** — each AHR record that has a security-audit counterpart
+  carries the corresponding `security_audit_id`, and vice versa, so an investigator can
+  pivot between the observability view and the evidence. **AHR is a *view* over the audit
+  evidence, not the evidence itself.**
+
+Exact secret names, file paths, and source labels (excluded from AHR-visible surfaces per
+the shielding-event rule above) MAY appear **only** in this owner-local audit stream. The
+tamper-evident stream is the authoritative source for revocation, origin-check-failure, and
+secret-leak-blocked evidence during incident review. Conformance: deleting or mutating any
+security-audit record MUST be detectable via chain/sequence/checkpoint verification; an AHR
+record's `security_audit_id` MUST resolve to a matching, signature-valid audit entry; and a
+`revoke`/`origin_check_fail`/`SecretLeakBlocked` event removed from the AHR file MUST still
+be present and verifiable in the audit stream.
 
 ### Snapshot Trigger Policy
 
@@ -582,6 +672,31 @@ This capability model is used by UI code and tests to distinguish expected
 degradation from regressions. For example, snapshot indicators being absent
 under `--no-monitoring` is valid only if the session metadata says that
 snapshot indicators were unavailable for that mode.
+
+**`--no-monitoring` and degraded monitoring are FORBIDDEN for third-party BYOS grants
+(round-3 R3).** A third-party grant depends on the monitoring/shielding data plane for its
+security evidence — `SecretShielded`/`SecretLeakBlocked` records, the tamper-evident
+security audit stream, and request-capture-derived usage/budget enforcement. Disabling or
+degrading monitoring would silently remove that evidence and let budget/usage enforcement
+degrade. Therefore a **grant-type invariant** is enforced **after config merge** and is
+**not** overridable by CLI flags (including `--no-monitoring`), repo/repo-user config, or
+environment variables:
+
+```
+third_party_grant  ⇒  monitoring.profile == "third_party_no_store"
+                  AND  monitoring.enabled == true
+                  AND  secret_shielding   != "off"
+```
+
+A third-party grant launched with `--no-monitoring`, a `monitoring.enabled == false`
+profile, any monitoring profile other than `third_party_no_store`, or `secret_shielding =
+off` (from any scope) MUST **fail launch** with a typed `third_party_monitoring_required`
+error rather than run degraded. This mirrors the third-party spec's floor (see
+[Third-Party-Web-Integration.md → Data handling, no-store, and redaction](../../platform/specs/Third-Party-Web-Integration.md#data-handling-no-store-and-redaction)
+and its [policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable))
+and the Outbound-Secret-Shielding rule that `strict` mode is incompatible with
+`--no-monitoring`. Conformance: a third-party grant with `--no-monitoring` or a degraded
+monitoring profile fails launch; a non-third-party session is unaffected.
 
 ### LLM Request Capture Dependency
 

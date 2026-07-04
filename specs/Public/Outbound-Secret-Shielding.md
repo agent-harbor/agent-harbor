@@ -148,8 +148,17 @@ known-value path.
   [LLM-Request-Capture](LLM-Request-Capture.md) and
   [AHR-Event-Fusion](AHR-Event-Fusion.md).
 - Observability events (`SecretShielded`, `SecretLeakBlocked`,
-  `SecretShieldDegraded`) carry the secret _name_/source and counts, never the
-  value. See [AHR-Event-Fusion](AHR-Event-Fusion.md).
+  `SecretShieldDegraded`) MUST carry a **static, safe `secret_id`** — a signature ID
+  (`pattern:aws_access_key_id`), an opaque salted hash, or a config-assigned opaque
+  handle — a coarse `secret_class`, and a coarse `count_bucket` (`1` | `2-5` | `many`),
+  **never the matched value and never the operator-chosen secret name or file path**. For
+  an **undeclared** backstop hit there is no predefined name, so the id MUST be the
+  signature/hash — populating it with the matched string would write the plaintext secret
+  into the AHR record. Exact names, paths, and source labels appear **only** in an
+  owner-local audit view (the tamper-evident security audit stream), never in site-facing
+  streams or shared/exported AHR files. See
+  [AHR-Event-Fusion → Outbound Secret Shielding Events](AHR-Event-Fusion.md#outbound-secret-shielding-events)
+  and its [Security Audit Stream](AHR-Event-Fusion.md#security-audit-stream-tamper-evident-vs-ahr-observability).
 
 ## Capability model
 

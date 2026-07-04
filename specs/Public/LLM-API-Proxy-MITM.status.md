@@ -152,6 +152,21 @@ Useful environment variables:
   request/response bodies when mitmproxy successfully intercepts the agent
   traffic. Default `ah` mode writes its plaintext artifacts under
   `<capture-output-directory>/plaintext`.
+- **The `plaintext/` artifact writer is a local-debugging capability only and MUST be
+  structurally unreachable for third-party BYOS sessions (round-3 N8).** The plaintext
+  request/response artifacts under `--out-dir/plaintext/` (and the mitmproxy-mode plaintext
+  dumps) are intended for local debugging. They are **dangerous if a smoke/test preset is
+  reused in a third-party grant session**, where sensitive MCP/provider payloads would be
+  written to disk and could be picked up by AHR, crash reports, support bundles, or repo
+  artifacts. The plaintext writer is therefore gated behind a **session-trust-class check**,
+  not merely a runtime flag: for a `third_party_no_store` session the writer is
+  **rejected at config/type-validation time** (a config or preset that selects a plaintext
+  `--out-dir/plaintext/` path fails before launch), **asserted absent at boot** (a
+  registered plaintext writer aborts a `third_party_no_store` launch, fail-closed), and
+  covered by **sentinel scans** over the filesystem, support bundle, logs, traces, and crash
+  dumps. See [Third-Party-Web-Integration.md → Data handling, no-store, and redaction](../../platform/specs/Third-Party-Web-Integration.md#data-handling-no-store-and-redaction).
+  A conformance test that reuses a plaintext-writing smoke preset under a third-party grant
+  MUST fail at config-validation or boot and MUST NOT write any `plaintext/` artifact.
 - Auto-resolved connect-shim origins are best-effort because real provider DNS
   can return multiple IPs and agents may resolve a different address. Use
   `ORIGIN=IP:PORT` for deterministic manual runs.

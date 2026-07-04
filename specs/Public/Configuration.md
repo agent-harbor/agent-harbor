@@ -48,6 +48,66 @@ Configuration values are resolved from multiple sources with the following prece
 6. **User scope** - `~/.config/agent-harbor/config.toml` (or `$AH_HOME/config.toml`)
 7. **System scope** - `/etc/agent-harbor/config.toml` (or equivalent platform location)
 
+### Security-critical keys and the monotonic policy floor
+
+The precedence order above (CLI > `--config` > ENV > repo-user > repo > user > system)
+is correct for **ordinary preferences**, but it is **unsafe for security controls**: it
+places CLI flags, `--config`, environment variables, and the repo/repo-user scopes
+**above** the System (and org/grant) scopes. A workspace is untrusted input — a malicious
+repository can ship an `.agents/config.toml` that sets `[sandbox] mode = "disabled"`,
+`allow-network = true`, `sandbox.debug = true`, `rw-paths = ["~/.ssh"]`,
+`[secret-shielding] mode = "off"`, or a plaintext request-capture preset, and ordinary
+precedence would let that repo scope **relax** the user's secure defaults before any
+higher-trust policy (or a third-party grant's stronger invariants) applies.
+
+Configuration keys are therefore split into two classes:
+
+- **Ordinary preferences** — resolved by the normal precedence order above. Examples:
+  `ui`, `editor`, `terminal-multiplexer`, `browser-profile`, `log-level`, timeouts.
+- **Security-critical keys** — resolved by a **monotonic policy lattice**: a lower-trust
+  scope may only make policy **stricter (narrow)**, never **weaker (relax)**. An
+  enforced System / org / grant policy is applied **last**, as a **non-overridable
+  constraint**, after the ordinary merge. The security-critical set is at least:
+  - `[sandbox] mode`, `allow-network`, `debug`, `containers`, `vm`, `allow-kvm`;
+  - filesystem mounts — `rw-paths`, `overlay-paths` (adding host read/write is a
+    relaxation; `blacklist-paths` may only be *extended*, never shrunk, by a lower scope);
+  - `[secret-shielding] mode`, `patterns`, and its `secrets[]` **sources** (see
+    [Trust-tiered secret-shielding sources](#trust-tiered-secret-shielding-sources));
+  - request-capture / plaintext-artifact writers and `record_llm_bodies`-style options;
+  - third-party mode and any monitoring-profile selection.
+
+**Monotonic evaluation.** For a security-critical key, the effective value is the
+**most restrictive** value across the scopes that are permitted to set it, and then
+clamped by the enforced System/org/grant floor. A lower-trust scope that requests a
+*more permissive* value than an enforced higher-trust value is **ignored** (and, for a
+third-party grant, may cause launch refusal — see below). Concretely: `mode = "disabled"`
+or `allow-network = true` or `debug = true` or `secret-shielding mode = "off"` requested
+from **repo** or **repo-user** scope **cannot** downgrade a stricter user/system value or
+a third-party-grant floor; it may only ever be honored if **no** higher-trust scope
+mandates something stricter and the session trust class permits it.
+
+**Third-party grants have a hard, non-overridable floor.** When a session runs under a
+third-party BYOS grant, the grant applies a **policy floor after config merge** that
+**cannot** be relaxed by CLI flags, `--config`, environment variables, or repo/repo-user
+config: sandbox enforced (generic `disabled`/`local`/`container` rejected in favor of the
+named `third_party_native_minimal_v1` profile), `allow-network` brokered-only,
+`debug = false`, secret shielding `!= off`, plaintext writers unreachable, and monitoring
+pinned to `third_party_no_store`. A merged config that would violate the floor causes the
+launch to be **refused**, never silently downgraded. The normative floor lives in
+[Third-Party-Web-Integration.md → Third-party-grant policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable).
+
+**`ah config --explain-security`.** In addition to `ah config <key> --explain` (which
+shows scope resolution and admin-enforcement for a single key), `ah config
+--explain-security` prints, for **every** security-critical key: the **requested** value,
+the **scope** that requested it, whether that scope is **permitted** to set it, and the
+**effective constrained** value after the monotonic lattice and any System/org/grant floor
+are applied — so a would-be downgrade is visible, auditable, and testable. Conformance: a
+repo `.agents/config.toml` that requests `mode = "disabled"`, `allow-network = true`,
+`secret-shielding mode = "off"`, `debug = true`, and `rw-paths = ["~/.ssh"]` MUST resolve
+(for a normal session) to no-weaker-than the user/system value, and (for a third-party
+grant) to the enforced floor or a refused launch — never to the relaxed repo values; and
+`--explain-security` MUST show both the requested and the effective constrained values.
+
 ### Mapping Rules (Flags ↔ Config ↔ ENV/JSON)
 
 To keep things mechanical and predictable:
@@ -369,6 +429,42 @@ min-length = 8           # ignore trivially short/low-entropy declared values
 only in proxy memory; they are never written to AHR records (only the tokenized form
 is persisted) and never appear in logs or events.
 
+#### Trust-tiered secret-shielding sources
+
+`secrets[]` sources instruct the proxy to **read host secret material into memory**.
+`from-files` with paths like `~/.aws/credentials`, `**/*.pem`, or `**/id_rsa`,
+`from-env` sources, and wide globs are acceptable **only from trusted user/org/system
+configuration** — they are dangerous from **repo** (or third-party-provided) scope,
+because a malicious repository could turn the proxy into a **host-secret ingestion
+oracle**, making it read `~/.ssh/id_rsa`, `~/.aws/credentials`, or `/Users/alice/**`
+into memory it would otherwise never touch, so that any bug in shielding-event emission,
+crash handling, degraded-mode logging, or memory inspection becomes a broad host-secret
+exposure. Secret sources are therefore **trust-tiered** (this is a security-critical key
+class — see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+
+- **Repo / repo-user scope** may reference **only** paths that are
+  **workspace-relative**, **canonicalized**, **non-symlink**, and resolve to a location
+  **under the task workspace root**. Absolute paths, `~`/home expansion,
+  parent-directory traversal (`..`), environment-variable sources (`from-env`), and wide
+  globs (`**`, root-anchored globs) are **rejected** from repo scope.
+- **Absolute / `~` / parent-traversal / `from-env` / wide-glob sources** require
+  **user, org, or system** scope **plus explicit user consent** (the same consent needed
+  to broaden a third-party grant's secret-source set).
+- **Canonicalization + symlink-race safety.** Each source path is canonicalized
+  (`realpath`) and re-checked to be non-symlink and inside the workspace **at open time**,
+  not just at config-load time, to close a **TOCTOU/symlink-race** where a repo swaps a
+  workspace-relative path for a symlink to `~/.ssh/id_rsa` between validation and read.
+  Reads enforce a per-file **size cap** so a hostile repo cannot force the proxy to slurp
+  an enormous file into memory.
+- **Provenance audit field.** Every loaded secret source carries a **"which scope
+  introduced this source"** audit field so an operator can see whether a source came from
+  a trusted scope or an untrusted workspace.
+- Conformance: a repo-scope `from-files = ["~/.ssh/id_rsa", "../secrets", "**/*.pem"]`
+  MUST be rejected; a workspace-relative repo-scope source that is a **symlink** out of the
+  workspace (including one swapped in after validation) MUST be rejected at open time; an
+  over-cap file MUST be rejected; and the provenance audit field MUST record the
+  introducing scope for each accepted source.
+
 ### Filesystem Snapshots
 
 Control snapshotting and working‑copy strategy. Defaults are `auto`.
@@ -405,7 +501,7 @@ TOML keys (top-level section):
 ```toml
 [sandbox]
 mode = "dynamic"         # dynamic|static - Interactive read allow-list vs RO with blacklists
-debug = true             # Enable debugging/ptrace inside sandbox (default: true)
+debug = false            # Enable debugging/ptrace inside sandbox (default: false — see security note)
 allow-network = false    # Enable internet egress via slirp4netns (default: false)
 containers = false       # Allow rootless containers inside sandbox (default: false)
 vm = false               # Allow VMs inside sandbox (default: false)
@@ -435,6 +531,7 @@ Behavior:
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentFS branch. Every VFS access consults this policy per [`AgentFS-Per-process-FS-mounts.md`](AgentFS/AgentFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
+- **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
 
 ### Example TOML (partial)
 
