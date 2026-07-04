@@ -65,7 +65,9 @@ describe('Task details live wiring', () => {
         `declares_sessionFilesError=${source.includes('const [sessionFilesError')}`,
         `declares_diffError=${source.includes('const [diffError')}`,
         `uses_describeApiError=${source.includes('describeApiError(error')}`,
-        `uses_fileInspectionEmptyState=${source.includes('fileInspectionEmptyState(fileInspectionError())')}`,
+        `uses_fileInspectionEmptyState=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())')}`,
+        `declares_fileInspectionLoading=${source.includes('const fileInspectionLoading = createMemo')}`,
+        `passes_fileInspectionLoading=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())')}`,
         `passes_emptyMessage=${source.includes('emptyMessage={modifiedFilesEmptyState().message}')}`,
         `passes_emptyTone=${source.includes('emptyTone={modifiedFilesEmptyState().tone}')}`,
       ].join('\n'),
@@ -74,7 +76,10 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('const [sessionFilesError');
     expect(source, `log: ${logPath}`).toContain('const [diffError');
     expect(source, `log: ${logPath}`).toContain('describeApiError(error');
-    expect(source, `log: ${logPath}`).toContain('fileInspectionEmptyState(fileInspectionError())');
+    expect(source, `log: ${logPath}`).toContain('const fileInspectionLoading = createMemo');
+    expect(source, `log: ${logPath}`).toContain(
+      'fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())',
+    );
     expect(source, `log: ${logPath}`).toContain('emptyMessage={modifiedFilesEmptyState().message}');
     expect(source, `log: ${logPath}`).toContain('emptyTone={modifiedFilesEmptyState().tone}');
   });

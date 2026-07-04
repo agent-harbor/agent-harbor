@@ -20,6 +20,15 @@ function writeTestLog(name: string, body: string): string {
 }
 
 describe('fileInspectionEmptyState', () => {
+  it('shows inspection progress while files are loading', () => {
+    const logPath = writeTestLog('file-inspection-loading', 'loading=true');
+
+    const state = fileInspectionEmptyState(null, true);
+
+    expect(state.message, `log: ${logPath}`).toBe('Inspecting session files...');
+    expect(state.tone, `log: ${logPath}`).toBe('muted');
+  });
+
   it('treats remote executor routing gaps as a pending workspace state', () => {
     const rawError =
       "session 'abc' uses remote workspace provider 'remote-devcontainer' on 'unknown host'; cannot inspect files or diffs without a live executor route";

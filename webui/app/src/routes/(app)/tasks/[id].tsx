@@ -1374,7 +1374,15 @@ export default function TaskDetailsPage() {
     return sessionFilesError() ?? diffError();
   });
 
-  const modifiedFilesEmptyState = createMemo(() => fileInspectionEmptyState(fileInspectionError()));
+  const fileInspectionLoading = createMemo((): boolean => {
+    if (hasLiveFiles() || (diffModifiedFiles()?.length ?? 0) > 0) return false;
+    if (sessionFilesError() || diffError()) return false;
+    return sessionFilesData.loading || diffData.loading;
+  });
+
+  const modifiedFilesEmptyState = createMemo(() =>
+    fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading()),
+  );
 
   const handleFileClick = (filePath: string) => {
     const anchorId = filePath.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
