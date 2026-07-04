@@ -1642,7 +1642,7 @@ impl FsSnapshotProvider for AgentFsProvider {
 
                         let cleanup_token = generate_unique_id();
                         let branch_exec_path =
-                            compute_branch_exec_path(&mount_point, &mount_point, &branch.id);
+                            compute_branch_root_exec_path(&mount_point, &branch.id);
 
                         let new_session = FSKitSession {
                             fskit_mode: None,
@@ -2390,6 +2390,7 @@ impl AgentFsProvider {
     ) -> Result<PreparedWorkspace> {
         let workspace_path =
             harness.workspace_path().map_err(|e| Error::provider(e.to_string()))?;
+        let exec_path = harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
         let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
 
         // Create a blank branch (empty upper-VFS root, reads fall through
@@ -2403,8 +2404,22 @@ impl AgentFsProvider {
         // branch saw a stale upper-VFS entry for csources_v3/.git from
         // a prior run even though the host workspace was empty.
         let branch_name = generate_unique_id();
+        let mut branch_path_policy = self.path_policy.clone().unwrap_or_default();
+        if !branch_path_policy.workspace_roots.iter().any(|root| root == &workspace_path) {
+            branch_path_policy.workspace_roots.push(workspace_path.clone());
+        }
+        if !branch_path_policy.workspace_roots.iter().any(|root| root == &exec_path) {
+            branch_path_policy.workspace_roots.push(exec_path.clone());
+        }
+        let branch_path_policy_json = Some(
+            serde_json::to_vec(&branch_path_policy)
+                .map_err(|e| Error::provider(format!("serialising AgentFS path policy: {e}")))?,
+        );
         let branch = client
-            .branch_create_blank(Some(branch_name.clone()))
+            .branch_create_blank_with_policy_json(
+                Some(branch_name.clone()),
+                branch_path_policy_json,
+            )
             .map_err(|e| Error::provider(e.to_string()))?;
 
         // Note: Process binding should happen when the actual process is spawned,
@@ -2428,6 +2443,8 @@ impl AgentFsProvider {
 
         // Set the branch ID environment variable so interposition binds processes to this branch
         harness.set_branch_id_env(&branch.id);
+        std::env::set_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT", &workspace_path);
+        std::env::set_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT", &exec_path);
 
         self._state
             .lock()
@@ -2468,8 +2485,6 @@ impl AgentFsProvider {
         // fall back to returning the workspace path so we don't
         // regress callers — the isolation guarantee is degraded for
         // that path but writes still succeed.
-        let exec_path = harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
-
         tracing::info!(
             provider = "AgentFS",
             mode = ?requested_mode,
@@ -2835,7 +2850,7 @@ impl AgentFsProvider {
             .sessions
             .insert(cleanup_token.clone(), MacOsSession::FSKit(session));
 
-        let branch_exec_path = compute_branch_exec_path(&mount_point, &mount_point, &branch.id);
+        let branch_exec_path = compute_branch_root_exec_path(&mount_point, &branch.id);
 
         tracing::info!(
             provider = "AgentFS",
@@ -3215,6 +3230,11 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
     mount_root.join("branches").join(branch_id).join(&relative_path)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn compute_branch_root_exec_path(mount_root: &Path, branch_id: &str) -> PathBuf {
+    mount_root.join("branches").join(branch_id)
+}
+
 /// Drive-relative components of an absolute path: drops the drive-letter
 /// `Prefix` and the root separator, keeps everything else.
 ///
@@ -3255,7 +3275,9 @@ fn drive_relative_components(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod compute_branch_exec_path_tests {
-    use super::{compute_branch_exec_path, drive_relative_components};
+    use super::{
+        compute_branch_exec_path, compute_branch_root_exec_path, drive_relative_components,
+    };
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -3267,6 +3289,13 @@ mod compute_branch_exec_path_tests {
             out,
             PathBuf::from("/tmp/agentfs-fuse/mount/branches/br1/project")
         );
+    }
+
+    #[test]
+    fn branch_root_exec_path_does_not_append_mount_root() {
+        let mount = Path::new("/tmp/agentfs-fskit/mount");
+        let out = compute_branch_root_exec_path(mount, "br1");
+        assert_eq!(out, PathBuf::from("/tmp/agentfs-fskit/mount/branches/br1"));
     }
 
     #[test]

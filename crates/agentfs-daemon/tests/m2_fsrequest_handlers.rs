@@ -25,9 +25,11 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use agentfs_daemon::AgentFsDaemon;
-use agentfs_daemon::handle_fs_request;
+use agentfs_client::{AgentFsClient, ClientConfig};
+use agentfs_daemon::{AgentFsDaemon, ConnectionOptions};
+use agentfs_daemon::{handle_client_connection_with_options, handle_fs_request};
 use agentfs_proto::Response;
 use agentfs_proto::messages::{FsRequest, FsResponse};
 
@@ -49,6 +51,61 @@ fn fs(resp: Response) -> FsResponse {
         Response::Fs(inner) => inner,
         other => panic!("expected Response::Fs, got {:?}", other),
     }
+}
+
+#[test]
+fn remote_socket_handshake_accepts_first_fsrequest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    std::fs::create_dir(&lower).unwrap();
+    let socket_path = tmp.path().join("agentfs.sock");
+
+    let daemon = AgentFsDaemon::new_with_overlay(Some(lower.clone()), None, None).expect("daemon");
+    let daemon = Arc::new(Mutex::new(daemon));
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    let server_daemon = Arc::clone(&daemon);
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept remote client");
+        handle_client_connection_with_options(
+            stream,
+            server_daemon,
+            ConnectionOptions { remote_mode: true },
+        );
+    });
+
+    let config = ClientConfig::builder("remote-socket-test", env!("CARGO_PKG_VERSION"))
+        .feature("remote")
+        .read_timeout(Duration::from_secs(5))
+        .write_timeout(Duration::from_secs(5))
+        .build()
+        .expect("client config");
+    let mut client = AgentFsClient::connect(&socket_path, &config).expect("connect remote client");
+    assert_eq!(
+        std::str::from_utf8(client.handshake_ack()).unwrap(),
+        "OK remote fdless command-exec\n"
+    );
+
+    let file_path = lower.join("socket.txt").to_string_lossy().to_string();
+    let stat_response = client
+        .send_request(agentfs_proto::Request::stat(file_path.clone()))
+        .expect("send stat before first FsRequest");
+    match stat_response {
+        Response::Stat(_) | Response::Error(_) => {}
+        other => panic!("expected Stat/Error response before FsRequest, got {other:?}"),
+    }
+
+    let response = client
+        .send_request(agentfs_proto::Request::fs(FsRequest::create(
+            file_path, true, true,
+        )))
+        .expect("send first FsRequest after remote handshake");
+    match fs(response) {
+        FsResponse::Handle(handle) => assert_ne!(handle.handle, 0),
+        other => panic!("expected Handle response, got {other:?}"),
+    }
+
+    drop(client);
+    server.join().expect("server thread");
 }
 
 #[test]

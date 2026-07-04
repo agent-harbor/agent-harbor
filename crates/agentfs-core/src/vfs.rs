@@ -4124,6 +4124,14 @@ impl FsCore {
     /// wrote to the default branch (e.g., when their processes weren't
     /// branch-bound and writes leaked to BranchId::DEFAULT).
     pub fn branch_create_blank(&self, name: Option<&str>) -> FsResult<BranchId> {
+        self.branch_create_blank_with_policy(name, None)
+    }
+
+    pub fn branch_create_blank_with_policy(
+        &self,
+        name: Option<&str>,
+        path_policy: Option<crate::config::PathPolicyConfig>,
+    ) -> FsResult<BranchId> {
         let root_node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
         let root_node = Node {
@@ -4165,7 +4173,7 @@ impl FsCore {
             sealed_from_lower: false,
             whiteouts: HashSet::new(),
             workspace_prefix: None,
-            path_policy: None,
+            path_policy,
         };
         self.branches.lock().unwrap().insert(branch_id, branch);
 

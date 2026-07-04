@@ -44,10 +44,11 @@ use agentfs_proto::messages::{
     LchflagsRequest, SetattrlistRequest, SynthesizedKevent, WatchRegisterFSEventsRequest,
 };
 
+use agentfs_proto::messages::{FsRequest, FsResponse};
+
 #[cfg(target_os = "linux")]
 use agentfs_proto::messages::{
-    FsRequest, FsResponse, LgetxattrRequest, LlistxattrRequest, LremovexattrRequest,
-    LsetxattrRequest,
+    LgetxattrRequest, LlistxattrRequest, LremovexattrRequest, LsetxattrRequest,
 };
 
 // Error codes for interpose forwarding failures
@@ -627,9 +628,6 @@ const ENV_BRANCH_ID: &str = "AGENTFS_BRANCH_ID";
 /// are forwarded as `FsRequest::{Read,Write,Close}`.  Metadata ops
 /// (stat/lstat/readlink/dir enumeration/xattrs) keep their existing FD-less
 /// path-based round-trips.
-// Only read by the Linux-only `remote_mode_enabled` (FD-less remote mode); the
-// non-Linux stub returns false without consulting it.
-#[cfg(target_os = "linux")]
 const ENV_REMOTE: &str = "AGENTFS_INTERPOSE_REMOTE";
 const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
 
@@ -647,7 +645,6 @@ fn is_socket_configured() -> bool {
 /// file I/O to the daemon's handle-based `FsRequest` verbs and never uses
 /// SCM_RIGHTS fd-passing.  Cached on first read since the env var is fixed
 /// for the process lifetime.
-#[cfg(target_os = "linux")]
 fn remote_mode_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
     static CACHE: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = off, 2 = on
@@ -662,20 +659,11 @@ fn remote_mode_enabled() -> bool {
     }
 }
 
-// FD-less remote mode is a Linux-only facility (SSH-Remote-Sessions), but the
-// client-config builder that queries it is compiled on every unix. Provide a
-// non-Linux stub so the shim builds on macOS, where remote mode is never active.
-#[cfg(not(target_os = "linux"))]
-fn remote_mode_enabled() -> bool {
-    false
-}
-
 /// A daemon-side filesystem handle that the shim tracks behind a local
 /// placeholder fd in remote mode.  `handle` is the opaque `FsCore` handle
 /// id returned by `FsRequest::{Open,Create}`; `offset` is the shim-side
 /// file position used to translate the seekable `read`/`write`/`lseek`
 /// POSIX API onto the daemon's positional `FsRequest::{Read,Write}` verbs.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 struct RemoteHandle {
     handle: u64,
@@ -691,7 +679,6 @@ struct RemoteHandle {
 /// the caller; the real file lives in the remote `FsCore` behind
 /// `RemoteHandle::handle`.  read/pread/write/pwrite/lseek/close consult
 /// this map to decide whether to forward to the daemon or pass through.
-#[cfg(target_os = "linux")]
 static REMOTE_HANDLE_MAP: std::sync::LazyLock<Mutex<HashMap<c_int, RemoteHandle>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -3118,6 +3105,26 @@ mod interpose {
             assert_eq!(parse(Some("999999")), 300_000);
         }
 
+        #[test]
+        fn device_paths_bypass_daemon_even_when_writable() {
+            assert!(
+                should_fastpath_open("/dev/null", libc::O_WRONLY | libc::O_CREAT),
+                "/dev/null redirection must not be routed through AgentFS overlay policy"
+            );
+            assert!(
+                should_fastpath_open("/dev/tty", libc::O_RDWR),
+                "/dev/tty should remain a real device open"
+            );
+            assert!(
+                should_fastpath_open("/dev/fd/1", libc::O_WRONLY),
+                "/dev/fd streams should remain real descriptor aliases"
+            );
+            assert!(
+                !should_fastpath_open("/dev/not-a-standard-device", libc::O_WRONLY),
+                "do not turn arbitrary /dev paths into writable passthroughs"
+            );
+        }
+
         /// Regression test for bench-nim koch-boot's `mkdir -p` chain:
         /// the chdir hook must compute the new cwd from string ops only,
         /// not via `Path::canonicalize`. canonicalize re-enters the shim's
@@ -3261,7 +3268,21 @@ mod interpose {
     /// exact file the sandbox's mount namespace exposes, which is the
     /// same host inode the daemon would have opened anyway — just
     /// without the IPC round-trip.
+    fn should_fastpath_device_open(path_str: &str) -> bool {
+        path_str == "/dev/null"
+            || path_str == "/dev/zero"
+            || path_str == "/dev/tty"
+            || path_str == "/dev/stdin"
+            || path_str == "/dev/stdout"
+            || path_str == "/dev/stderr"
+            || path_str.starts_with("/dev/fd/")
+    }
+
     fn should_fastpath_open(path_str: &str, flags: c_int) -> bool {
+        if should_fastpath_device_open(path_str) {
+            return true;
+        }
+
         let is_readonly_only = (flags
             & (libc::O_WRONLY
                 | libc::O_RDWR
@@ -3360,7 +3381,6 @@ mod interpose {
         // that read/pread/write/pwrite/lseek/close route to `FsRequest`
         // verbs.  There is no SCM_RIGHTS and no local mount to fall back
         // to, so a daemon error is an explicit errno, never a bypass.
-        #[cfg(target_os = "linux")]
         if remote_mode_enabled() {
             return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
         }
@@ -3401,7 +3421,6 @@ mod interpose {
     /// [`FsResponse::Error`] is returned to the caller as `Ok(Error)` so the
     /// hook can set the daemon-supplied errno faithfully, while a transport
     /// failure is `Err`.
-    #[cfg(target_os = "linux")]
     fn send_fs_request(request: FsRequest) -> Result<FsResponse, String> {
         send_request(Request::fs(request), |response| match response {
             Response::Fs(inner) => Some(inner),
@@ -3411,7 +3430,6 @@ mod interpose {
 
     /// Translate an [`FsResponse::Error`] into a libc errno, preferring the
     /// daemon-supplied numeric `code` and falling back to string matching.
-    #[cfg(target_os = "linux")]
     fn fs_error_response_to_errno(err: &agentfs_proto::messages::FsErrorResponse) -> c_int {
         if let Some(code) = err.code {
             return code as c_int;
@@ -3428,7 +3446,6 @@ mod interpose {
     /// the daemon handle recorded in [`REMOTE_HANDLE_MAP`].  Returns -1 with
     /// errno set on any failure; there is NO fallback to a real syscall in
     /// remote mode (no local mount exists).
-    #[cfg(target_os = "linux")]
     unsafe fn remote_open(path: &CStr, resolved_path: &Path, flags: c_int) -> c_int {
         let path_str = match path.to_str() {
             Ok(s) => s.to_string(),
@@ -3488,13 +3505,13 @@ mod interpose {
             }
         };
 
-        // Mint a unique local fd to represent the remote handle.  An
-        // anonymous memfd is never visible in the workspace and gives us a
-        // real fd number that the caller can pass around, dup, and close.
-        let name = c"agentfs-remote-handle";
-        let placeholder = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        // Mint a unique local fd to represent the remote handle.  On Linux an
+        // anonymous memfd is never visible in the workspace.  On macOS there is
+        // no memfd_create, so /dev/null gives us a harmless kernel-valid fd;
+        // all I/O for this fd is intercepted and forwarded through FsRequest.
+        let placeholder = unsafe { create_remote_placeholder_fd() };
         if placeholder < 0 {
-            log_message("remote open: memfd_create failed; closing daemon handle");
+            log_message("remote open: placeholder fd allocation failed; closing daemon handle");
             let _ = send_fs_request(FsRequest::close(handle));
             unsafe { set_errno(libc::EMFILE) };
             return -1;
@@ -3520,6 +3537,20 @@ mod interpose {
             path_str, handle, placeholder
         ));
         placeholder
+    }
+
+    unsafe fn create_remote_placeholder_fd() -> c_int {
+        #[cfg(target_os = "linux")]
+        {
+            let name = c"agentfs-remote-handle";
+            return unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let path = c"/dev/null";
+            unsafe { libc::open(path.as_ptr(), libc::O_RDWR) }
+        }
     }
 
     stackable_hooks::hook! {
@@ -3636,7 +3667,6 @@ mod interpose {
             }
 
             // FD-less remote mode (SSH-Remote-Sessions M2).
-            #[cfg(target_os = "linux")]
             if remote_mode_enabled() {
                 return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
             }
@@ -3871,12 +3901,9 @@ mod interpose {
                 };
 
             // FD-less remote mode (SSH-Remote-Sessions M2).
-            #[cfg(target_os = "linux")]
             if remote_mode_enabled() {
                 return unsafe { remote_open(&resolved_cpath, &resolved_path, flags) };
             }
-            #[cfg(not(target_os = "linux"))]
-            let _ = &resolved_path;
 
             match send_fd_open_request(&resolved_cpath, flags, mode) {
                 Ok(fd) => {
@@ -4443,6 +4470,26 @@ mod interpose {
                     match send_dir_open_request(&c_path) {
                         Ok(fscore_handle) => {
                             log_message(&format!("fdopendir({}) got FsCore directory handle {}", fd, fscore_handle));
+                            #[cfg(target_os = "macos")]
+                            {
+                                // Darwin's libc commonly dispatches directory iteration through
+                                // private `$INODE64` symbols. If we return our synthetic DIR*
+                                // here, those unhooked paths can dereference it as a native DIR
+                                // before our public readdir hook runs. The daemon already opened
+                                // the directory and transferred a real fd via SCM_RIGHTS, so hand
+                                // that fd to libc on macOS and forget shim ownership.
+                                let _ = send_dir_close_request(fscore_handle);
+                                with_dirfd_mapping(|mapping| {
+                                    mapping.remove_path(fd);
+                                    log_message(&format!(
+                                        "fdopendir({}) removing dirfd tracking before Darwin libc handoff",
+                                        fd
+                                    ));
+                                });
+                                FD_HANDLE_MAP.lock().unwrap().remove(&fd);
+                                return stackable_hooks::call_real!(fdopendir, fd);
+                            }
+                            #[cfg(not(target_os = "macos"))]
                             allocate_dir_handle(fscore_handle, Some(fd))
                         }
                         Err(err) => {
@@ -5035,11 +5082,24 @@ mod interpose {
     fn absolutize_path_for_daemon(path: &CStr) -> String {
         let raw = path.to_string_lossy().into_owned();
         let p = Path::new(&raw);
-        if p.is_absolute() {
-            return raw;
+        let absolute = if p.is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            let cwd = with_dirfd_mapping(|mapping| mapping.cwd.clone());
+            cwd.join(p)
+        };
+
+        if let (Ok(backstore_root), Ok(workspace_root)) = (
+            std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT"),
+            std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT"),
+        ) {
+            let backstore_root = Path::new(&backstore_root);
+            if let Ok(rel) = absolute.strip_prefix(backstore_root) {
+                return Path::new(&workspace_root).join(rel).to_string_lossy().into_owned();
+            }
         }
-        let cwd = with_dirfd_mapping(|mapping| mapping.cwd.clone());
-        cwd.join(p).to_string_lossy().into_owned()
+
+        absolute.to_string_lossy().into_owned()
     }
 
     /// Send stat request and receive file status.
@@ -6527,7 +6587,6 @@ mod interpose {
             // token map below would miss it and the fallback would truncate the
             // empty placeholder memfd.  Forward truncate-by-handle to the
             // daemon's FsCore instead.
-            #[cfg(target_os = "linux")]
             if let Some(h) = remote_handle_for(fd) {
                 let len = if length < 0 { 0 } else { length as u64 };
                 return match send_fs_request(FsRequest::truncate(h.handle, len)) {
@@ -7842,7 +7901,6 @@ mod interpose {
 
     /// Forward a positional `read` to the daemon, returning the byte count or
     /// -1 with errno set.  Shared by `read`/`pread` hooks.
-    #[cfg(target_os = "linux")]
     unsafe fn remote_read_at(handle: u64, offset: u64, buf: *mut c_void, count: usize) -> isize {
         match send_fs_request(FsRequest::read(handle, offset, count)) {
             Ok(FsResponse::Data(d)) => {
@@ -7870,7 +7928,6 @@ mod interpose {
 
     /// Forward a positional `write` to the daemon, returning the byte count or
     /// -1 with errno set.  Shared by `write`/`pwrite` hooks.
-    #[cfg(target_os = "linux")]
     unsafe fn remote_write_at(handle: u64, offset: u64, buf: *const c_void, count: usize) -> isize {
         let data = if count > 0 {
             unsafe { std::slice::from_raw_parts(buf as *const u8, count) }.to_vec()
@@ -7896,21 +7953,18 @@ mod interpose {
     }
 
     /// Look up the current shim-side offset for a remote placeholder fd.
-    #[cfg(target_os = "linux")]
     fn remote_handle_for(fd: c_int) -> Option<RemoteHandle> {
         REMOTE_HANDLE_MAP.lock().unwrap().get(&fd).cloned()
     }
 
     /// Advance the shim-side offset for a remote placeholder fd after a
     /// stream `read`/`write`.
-    #[cfg(target_os = "linux")]
     fn remote_advance_offset(fd: c_int, by: u64) {
         if let Some(h) = REMOTE_HANDLE_MAP.lock().unwrap().get_mut(&fd) {
             h.offset = h.offset.saturating_add(by);
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize => my_read_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -7924,7 +7978,6 @@ mod interpose {
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn write(fd: c_int, buf: *const c_void, count: usize) -> isize => my_write_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -7938,7 +7991,6 @@ mod interpose {
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: libc::off_t) -> isize => my_pread_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -7958,7 +8010,6 @@ mod interpose {
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn pwrite(fd: c_int, buf: *const c_void, count: usize, offset: libc::off_t) -> isize => my_pwrite_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -7982,7 +8033,6 @@ mod interpose {
     /// updating the shim-side offset in [`REMOTE_HANDLE_MAP`].  Returns the
     /// new position, or -1 with errno set.  `SEEK_END` queries the daemon for
     /// the current length via `FsRequest::GetAttr`.
-    #[cfg(target_os = "linux")]
     fn remote_lseek(fd: c_int, h: &RemoteHandle, offset: i64, whence: c_int) -> i64 {
         let base: i64 = match whence {
             libc::SEEK_SET => 0,
@@ -8017,7 +8067,6 @@ mod interpose {
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn lseek(fd: c_int, offset: libc::off_t, whence: c_int) -> libc::off_t => my_lseek_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -8047,7 +8096,6 @@ mod interpose {
     // not in REMOTE_HANDLE_MAP pass straight through unchanged.
 
     /// Gather the iovec array into a single owned buffer.
-    #[cfg(target_os = "linux")]
     unsafe fn gather_iov(iov: *const libc::iovec, iovcnt: c_int) -> Vec<u8> {
         let mut out = Vec::new();
         if iov.is_null() || iovcnt <= 0 {
@@ -8065,7 +8113,6 @@ mod interpose {
     }
 
     /// Total length of the iovec array (for a no-op short-circuit).
-    #[cfg(target_os = "linux")]
     unsafe fn iov_total_len(iov: *const libc::iovec, iovcnt: c_int) -> usize {
         if iov.is_null() || iovcnt <= 0 {
             return 0;
@@ -8076,7 +8123,6 @@ mod interpose {
 
     /// Scatter up to `data.len()` bytes from `data` across the iovec array,
     /// returning the number of bytes actually placed.
-    #[cfg(target_os = "linux")]
     unsafe fn scatter_iov(iov: *const libc::iovec, iovcnt: c_int, data: &[u8]) -> usize {
         if iov.is_null() || iovcnt <= 0 {
             return 0;
@@ -8101,7 +8147,6 @@ mod interpose {
 
     /// Forward a vectored read at `offset` for a remote handle, scattering the
     /// returned bytes into the iovec.  Returns the byte count or -1/errno.
-    #[cfg(target_os = "linux")]
     unsafe fn remote_readv_at(
         handle: u64,
         offset: u64,
@@ -8135,7 +8180,6 @@ mod interpose {
 
     /// Forward a vectored write at `offset` for a remote handle, gathering the
     /// iovec first.  Returns the byte count or -1/errno.
-    #[cfg(target_os = "linux")]
     unsafe fn remote_writev_at(
         handle: u64,
         offset: u64,
@@ -8164,7 +8208,6 @@ mod interpose {
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn readv(fd: c_int, iov: *const libc::iovec, iovcnt: c_int) -> isize => my_readv_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -8178,7 +8221,6 @@ mod interpose {
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn writev(fd: c_int, iov: *const libc::iovec, iovcnt: c_int) -> isize => my_writev_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -8192,7 +8234,6 @@ mod interpose {
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn preadv(fd: c_int, iov: *const libc::iovec, iovcnt: c_int, offset: libc::off_t) -> isize => my_preadv_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -8202,7 +8243,6 @@ mod interpose {
         }
     }
 
-    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn pwritev(fd: c_int, iov: *const libc::iovec, iovcnt: c_int, offset: libc::off_t) -> isize => my_pwritev_remote {
             if let Some(h) = remote_handle_for(fd) {
@@ -8266,7 +8306,6 @@ mod interpose {
             // placeholder for a remote daemon handle, forward `FsRequest::Close`
             // and close the local memfd.  Done first so the daemon-side handle
             // is always released even if later cleanup paths early-return.
-            #[cfg(target_os = "linux")]
             if let Some(remote) = REMOTE_HANDLE_MAP.lock().unwrap().remove(&fd) {
                 let _ = send_fs_request(FsRequest::close(remote.handle));
                 let rc = stackable_hooks::call_real!(close, fd);

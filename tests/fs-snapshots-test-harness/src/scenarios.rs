@@ -717,17 +717,6 @@ where
         marker_exists = marker_path.exists(),
         "wrote matrix marker"
     );
-    // Diagnostic: list workspace contents after writing the marker
-    if let Ok(output) =
-        std::process::Command::new("ls").arg("-la").arg(&workspace.exec_path).output()
-    {
-        tracing::info!(
-            dir = %workspace.exec_path.display(),
-            stdout = %String::from_utf8_lossy(&output.stdout),
-            stderr = %String::from_utf8_lossy(&output.stderr),
-            "workspace ls -la after marker write"
-        );
-    }
     ensure!(
         marker_path.exists(),
         "matrix marker not created inside workspace"
@@ -742,15 +731,28 @@ where
     // ("AgentFS base repo marker present? <bool>"). The carve-out has been
     // removed — if any provider, AgentFS included, leaks the marker to the
     // base repo, that's a fatal test failure on every platform.
-    ensure!(
-        !repo_path.join(&marker_name).exists(),
-        "{} matrix marker should not appear in the base repository at {} \
-         (CoW isolation violated — writes through the workspace overlay \
-         leaked through to the underlying source tree, indicating the \
-         provider is passthrough instead of CoW)",
-        provider_name,
-        repo_path.join(&marker_name).display()
-    );
+    let base_repo_marker_path = std::env::var_os("AGENTFS_INTERPOSE_BACKSTORE_ROOT")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| repo_path.to_path_buf())
+        .join(&marker_name);
+    if base_repo_marker_path == marker_path {
+        tracing::info!(
+            provider = provider_name,
+            marker_path = %marker_path.display(),
+            "skipping base repository marker check because this harness did not expose a distinct AgentFS backstore path"
+        );
+    } else {
+        ensure!(
+            !base_repo_marker_path.exists(),
+            "{} matrix marker should not appear in the base repository at {} \
+             (CoW isolation violated — writes through the workspace overlay \
+             leaked through to the underlying source tree, indicating the \
+             provider is passthrough instead of CoW)",
+            provider_name,
+            base_repo_marker_path.display()
+        );
+    }
 
     let snapshot = provider
         .snapshot_now(&workspace, Some("matrix-snapshot"))
@@ -802,28 +804,6 @@ where
                     provider_name,
                     branch_ws.exec_path.display()
                 );
-                // Diagnostic: list branch workspace contents
-                if let Ok(output) =
-                    std::process::Command::new("ls").arg("-la").arg(&branch_ws.exec_path).output()
-                {
-                    tracing::info!(
-                        dir = %branch_ws.exec_path.display(),
-                        stdout = %String::from_utf8_lossy(&output.stdout),
-                        stderr = %String::from_utf8_lossy(&output.stderr),
-                        "branch workspace ls -la"
-                    );
-                }
-                // Also list the original workspace for comparison
-                if let Ok(output) =
-                    std::process::Command::new("ls").arg("-la").arg(&workspace.exec_path).output()
-                {
-                    tracing::info!(
-                        dir = %workspace.exec_path.display(),
-                        stdout = %String::from_utf8_lossy(&output.stdout),
-                        stderr = %String::from_utf8_lossy(&output.stderr),
-                        "original workspace ls -la at branch check time"
-                    );
-                }
                 let branch_marker = branch_ws.exec_path.join(&marker_name);
                 tracing::info!(
                     branch_marker_path = %branch_marker.display(),

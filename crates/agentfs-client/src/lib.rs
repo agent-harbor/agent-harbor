@@ -551,7 +551,21 @@ impl AgentFsClient {
     /// preparation — it guarantees the new session can't inherit ghost
     /// upper-VFS entries from a previously-polluted default branch.
     pub fn branch_create_blank(&mut self, name: Option<String>) -> Result<BranchRecord> {
-        let response = self.send_request(Request::branch_create(String::new(), name))?;
+        self.branch_create_blank_with_policy_json(name, None)
+    }
+
+    /// Create a fresh blank branch and attach serialized per-branch path policy.
+    pub fn branch_create_blank_with_policy_json(
+        &mut self,
+        name: Option<String>,
+        path_policy_json: Option<Vec<u8>>,
+    ) -> Result<BranchRecord> {
+        let response = self.send_request(Request::branch_create_with_prefix_and_policy(
+            String::new(),
+            name,
+            None,
+            path_policy_json,
+        ))?;
         match response {
             Response::BranchCreate(BranchCreateResponse {
                 branch,
