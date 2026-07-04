@@ -3116,13 +3116,17 @@ and therefore defaults `--auto-answer` to `all`. See the `ah task` notes above,
 #### ah implement (milestone execution)
 
 ```text
-ah implement [OPTIONS] [MILESTONE_RANGE]
+ah implement [OPTIONS] [FILE] [MILESTONE_RANGE] [GUIDANCE]
 
 SYNOPSIS
   ah implement
   ah implement M3
   ah implement M3-M5
   ah implement --dry-run
+  ah implement <file>                       # plan file as first positional
+  ah implement <file> M3                     # file + single milestone
+  ah implement <file> M3 "<guidance>"        # file + milestone + sub-agent brief
+  ah implement --loop=agentic <file>         # agentic campaign over <file>
 
 DESCRIPTION
   Run the standard implementation loop for a milestones plan. Orchestrates:
@@ -3139,10 +3143,19 @@ DESCRIPTION
   inline file.
 
 ARGUMENTS
+  FILE                  Optional milestone file (or wiki root / split dir) as
+                        the FIRST positional. Recognized when the token is a
+                        path or carries a `.org` extension. Equivalent to
+                        `-f <FILE>`; the documented agentic inner-spawn form
+                        `ah implement <file> <milestone> "<guidance>"` relies on
+                        this. When `-f/--file` is given explicitly, the leading
+                        positional is treated as MILESTONE_RANGE instead.
   MILESTONE_RANGE       Specific milestone (M3) or range (M3-M5).
                         For wiki roots, ranges are resolved against the
                         extracted ordered milestone list. Omit to run all
                         pending milestones.
+  GUIDANCE              Optional trailing sub-agent brief for a single-milestone
+                        run (ignored for ranges / whole-plan runs).
 
 OPTIONS
   -f, --file <PATH>     Milestone file or split milestone directory to execute

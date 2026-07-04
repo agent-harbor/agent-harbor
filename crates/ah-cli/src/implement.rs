@@ -83,8 +83,17 @@ pub struct ImplementArgs {
     #[arg()]
     pub guidance: Option<String>,
 
+    /// Third positional slot, present ONLY to accept the documented
+    /// `ah implement <file> <milestone> "<guidance>"` (file-first) calling form
+    /// that the agentic driver prompt uses to spawn implementers. When the first
+    /// positional is a milestone *file*, `normalize_positional_file` shifts
+    /// `{milestones, guidance, brief}` → `{file, milestones, guidance}` so the
+    /// three-positional spawn parses. It is never meaningful on its own.
+    #[arg(hide = true)]
+    pub brief: Option<String>,
+
     /// Path to milestones file (auto-discovers if omitted)
-    #[arg(short, long, default_value = "plan.milestones.org")]
+    #[arg(short, long, default_value = DEFAULT_MILESTONE_FILE)]
     pub file: PathBuf,
 
     /// Outer-loop mode (Axis A): rigid|smart|agentic|program.
@@ -198,7 +207,62 @@ impl ImplementArgs {
     pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
         crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
     }
-    pub async fn run(self, repo_root: &Path) -> anyhow::Result<()> {
+    /// Reconcile the positional arguments with the documented
+    /// `ah implement <file> [<milestone>] ["<guidance>"]` calling convention.
+    ///
+    /// `clap` binds the first bare positional to `milestones` (the selector) and
+    /// the second to `guidance`, with the milestone file arriving via `-f/--file`
+    /// (default `plan.milestones.org`). However, both the agentic driver prompt
+    /// (`ah implement <file> <milestone> "<guidance>"`) and the campaign launch
+    /// command (`ah implement --loop=agentic <file> ...`) pass the milestone file
+    /// as the FIRST bare positional. Without reconciliation those invocations
+    /// mis-parse: the file path is treated as a milestone selector and `--file`
+    /// falls back to the non-existent default, triggering spurious
+    /// auto-discovery ("Multiple milestone files found").
+    ///
+    /// This only fires when the user did NOT pass an explicit `-f/--file`
+    /// (i.e. `file` is still the clap default) AND the first positional clearly
+    /// denotes a milestone file (see [`looks_like_milestone_file`]). In that
+    /// case the positionals shift left by one:
+    /// `{milestones, guidance, brief}` → `{file, milestones, guidance}`. So:
+    /// - `ah implement <file>` → `file=<file>` (whole-plan / campaign form);
+    /// - `ah implement <file> M3` → `file=<file>`, `milestones=Some("M3")`;
+    /// - `ah implement <file> M3 "brief"` → `file=<file>`,
+    ///   `milestones=Some("M3")`, `guidance=Some("brief")` (the agentic
+    ///   inner-spawn form).
+    fn normalize_positional_file(&mut self, repo_root: &Path) {
+        // Respect an explicit `-f/--file`: if it points at something other than
+        // the clap default, the operator chose it deliberately.
+        if self.file != Path::new(DEFAULT_MILESTONE_FILE) {
+            // A stray third positional with an explicit `-f` is a usage error;
+            // clap would not have bound `brief` unless three positionals were
+            // supplied. Surface nothing here — downstream selector validation
+            // handles a bogus selector — but do not silently drop the brief.
+            return;
+        }
+        let Some(first) = self.milestones.clone() else {
+            return;
+        };
+        if !looks_like_milestone_file(&first, repo_root) {
+            return;
+        }
+        // First positional is really the file. Shift the rest left by one.
+        self.file = PathBuf::from(first);
+        self.milestones = self.guidance.take();
+        self.guidance = self.brief.take();
+    }
+
+    pub async fn run(mut self, repo_root: &Path) -> anyhow::Result<()> {
+        // 0. Reconcile positionals with the documented
+        //    `ah implement <file> [<milestone>] ["<guidance>"]` calling form.
+        //    The agentic driver prompt and CLI docs spell inner spawns as
+        //    `ah implement <file> <milestone> "<guidance>"` (file FIRST), and the
+        //    campaign launch command passes the milestone file as a bare
+        //    positional too. But the first positional is declared as the
+        //    milestone *selector* and the file must otherwise arrive via `-f`.
+        //    Detect the mismatch and shift positionals so both forms work.
+        self.normalize_positional_file(repo_root);
+
         // 1. Resolve and read the milestones file
         let path = resolve_file(&self.file, repo_root)?;
         let all_milestones = milestone::parse_milestones_from_file(&path)?;
@@ -569,6 +633,40 @@ fn resolve_file(file: &Path, repo_root: &Path) -> anyhow::Result<PathBuf> {
     }
     // Fall back to auto-discovery
     milestone::resolve_milestone_file(None, repo_root)
+}
+
+/// The clap default for `-f/--file` — used both as the arg default and as the
+/// sentinel that tells [`ImplementArgs::normalize_positional_file`] the operator
+/// did not pass an explicit file.
+const DEFAULT_MILESTONE_FILE: &str = "plan.milestones.org";
+
+/// Decide whether a bare positional token denotes a milestone *file* rather than
+/// a milestone *selector* (`M3`, `M1-M5`, `all`, `pending`, ...).
+///
+/// A milestone selector is a short token made of milestone ids and ranges and
+/// never contains a path separator or a file extension. A file, by contrast,
+/// either exists on disk (absolute, or relative to `repo_root` / the current
+/// dir), carries a `.org` extension, or contains a path separator. Being
+/// conservative here matters: mis-classifying a real selector as a file would
+/// break the legacy `ah implement M3 -f file` form, so we only treat a token as
+/// a file when it has a strong file signal.
+fn looks_like_milestone_file(token: &str, repo_root: &Path) -> bool {
+    // Strongest signal: it resolves to an existing file.
+    let p = Path::new(token);
+    if p.is_file() || repo_root.join(token).is_file() {
+        return true;
+    }
+    // A `.org` (or `.milestones.org`) extension is an unambiguous file signal;
+    // milestone selectors never carry one.
+    if token.ends_with(".org") {
+        return true;
+    }
+    // A path separator (or an obvious directory/relative prefix) means the
+    // operator typed a path, not a selector. Milestone selectors are bare ids.
+    if token.contains('/') || token.contains(std::path::MAIN_SEPARATOR) {
+        return true;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2209,6 +2307,7 @@ mod tests {
         let args = ImplementArgs {
             milestones: None,
             guidance: None,
+            brief: None,
             file: PathBuf::from("plan.milestones.org"),
             loop_mode: LoopMode::Rigid,
             milestone_strategy: MilestoneStrategy::Auto,
@@ -2556,5 +2655,161 @@ mod tests {
         );
         assert_eq!(m1.verifications[0].test_name, "test_tokenizer");
         assert_eq!(m1.verifications[1].test_name, "test_ast");
+    }
+
+    // -----------------------------------------------------------------------
+    // Positional-file normalization (the `ah implement <file> ...` calling form)
+    // -----------------------------------------------------------------------
+
+    /// Build an `ImplementArgs` with the given positionals and the clap-default
+    /// file, mirroring how clap binds a bare `ah implement <a> <b>` invocation.
+    fn args_with_positionals(
+        milestones: Option<&str>,
+        guidance: Option<&str>,
+        file: &str,
+    ) -> ImplementArgs {
+        args_with_positionals3(milestones, guidance, None, file)
+    }
+
+    /// Like [`args_with_positionals`] but also sets the third `brief` slot, used
+    /// to model the three-positional `ah implement <file> <milestone> "<brief>"`
+    /// inner-spawn form clap produces.
+    fn args_with_positionals3(
+        milestones: Option<&str>,
+        guidance: Option<&str>,
+        brief: Option<&str>,
+        file: &str,
+    ) -> ImplementArgs {
+        ImplementArgs {
+            milestones: milestones.map(str::to_string),
+            guidance: guidance.map(str::to_string),
+            brief: brief.map(str::to_string),
+            file: PathBuf::from(file),
+            loop_mode: LoopMode::Rigid,
+            milestone_strategy: MilestoneStrategy::Auto,
+            agent: "claude".to_string(),
+            model: None,
+            dry_run: false,
+            mode: "opaque".to_string(),
+            non_interactive: false,
+            remote_server: None,
+            no_sandbox: false,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            max_retries: None,
+            timeout: 7_200_000,
+            auto_answer: None,
+        }
+    }
+
+    #[test]
+    fn looks_like_milestone_file_recognizes_paths_not_selectors() {
+        let repo = Path::new("/nonexistent-repo-root");
+        // Selectors: never files.
+        for sel in ["M3", "M1-M5", "all", "pending", "M12", "m3"] {
+            assert!(
+                !looks_like_milestone_file(sel, repo),
+                "selector {sel:?} must not be classified as a file"
+            );
+        }
+        // File signals: extension or path separator.
+        for f in [
+            "specs/Public/Adaptive-Execution-Loops.milestones.org",
+            "plan.milestones.org",
+            "foo.org",
+            "./relative/thing.org",
+            "sub/dir/plan", // path separator, even without .org
+        ] {
+            assert!(
+                looks_like_milestone_file(f, repo),
+                "path {f:?} must be classified as a file"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_shifts_bare_file_positional_to_file() {
+        // `ah implement <file>` — the campaign launch / whole-plan form.
+        let mut a = args_with_positionals(
+            Some("specs/Public/Adaptive-Execution-Loops.milestones.org"),
+            None,
+            DEFAULT_MILESTONE_FILE,
+        );
+        a.normalize_positional_file(Path::new("/repo"));
+        assert_eq!(
+            a.file,
+            PathBuf::from("specs/Public/Adaptive-Execution-Loops.milestones.org")
+        );
+        assert_eq!(a.milestones, None);
+        assert_eq!(a.guidance, None);
+    }
+
+    #[test]
+    fn normalize_maps_file_milestone_pair() {
+        // `ah implement <file> M3` — file + selector, no brief.
+        let mut a = args_with_positionals(
+            Some("specs/Public/Adaptive-Execution-Loops.milestones.org"),
+            Some("M3"),
+            DEFAULT_MILESTONE_FILE,
+        );
+        a.normalize_positional_file(Path::new("/repo"));
+        assert_eq!(
+            a.file,
+            PathBuf::from("specs/Public/Adaptive-Execution-Loops.milestones.org")
+        );
+        assert_eq!(a.milestones.as_deref(), Some("M3"));
+        assert_eq!(a.guidance, None);
+    }
+
+    #[test]
+    fn normalize_maps_file_milestone_guidance_triplet() {
+        // `ah implement <file> M3 "brief"` — the agentic inner-spawn form, with
+        // all three positionals bound by clap (milestones=file, guidance=M3,
+        // brief="do X"). After normalization the brief becomes guidance.
+        let mut a = args_with_positionals3(
+            Some("specs/Public/Adaptive-Execution-Loops.milestones.org"),
+            Some("M3"),
+            Some("focus the gate in one place; add a regression test"),
+            DEFAULT_MILESTONE_FILE,
+        );
+        a.normalize_positional_file(Path::new("/repo"));
+        assert_eq!(
+            a.file,
+            PathBuf::from("specs/Public/Adaptive-Execution-Loops.milestones.org")
+        );
+        assert_eq!(a.milestones.as_deref(), Some("M3"));
+        assert_eq!(
+            a.guidance.as_deref(),
+            Some("focus the gate in one place; add a regression test")
+        );
+        assert_eq!(a.brief, None, "brief slot must be consumed by the shift");
+    }
+
+    #[test]
+    fn normalize_leaves_selector_only_form_untouched() {
+        // `ah implement M3 -f <file>` — legacy form: explicit `-f`, selector
+        // positional. Must NOT be rewritten.
+        let mut a = args_with_positionals(Some("M3"), None, "specs/plan.milestones.org");
+        a.normalize_positional_file(Path::new("/repo"));
+        assert_eq!(a.file, PathBuf::from("specs/plan.milestones.org"));
+        assert_eq!(a.milestones.as_deref(), Some("M3"));
+    }
+
+    #[test]
+    fn normalize_respects_explicit_file_flag() {
+        // Explicit `-f` present (file != default) AND a selector positional:
+        // even though the selector is a bare id, we must not clobber `-f`.
+        let mut a = args_with_positionals(Some("M3"), None, "explicit.milestones.org");
+        a.normalize_positional_file(Path::new("/repo"));
+        assert_eq!(a.file, PathBuf::from("explicit.milestones.org"));
+        assert_eq!(a.milestones.as_deref(), Some("M3"));
+    }
+
+    #[test]
+    fn normalize_no_positionals_is_noop() {
+        // `ah implement` (auto-discover) — nothing to shift.
+        let mut a = args_with_positionals(None, None, DEFAULT_MILESTONE_FILE);
+        a.normalize_positional_file(Path::new("/repo"));
+        assert_eq!(a.file, PathBuf::from(DEFAULT_MILESTONE_FILE));
+        assert_eq!(a.milestones, None);
     }
 }
