@@ -964,6 +964,20 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: the grouped `-E 'test(/^snapshot_indicator_...$/)'` attempt did not reach nextest because the `test-rust-package` wrapper embeds extra args in a single-quoted `bash -c` command; positional filters were used instead.
    - Remaining failures: expected unresolved drops from 14 to 7 before a fresh `just test-rust`.
 
+1.69 completed - IDE evidence daemon log isolation:
+   - Root cause: the M1 IDE evidence contract inherited the campaign shell's quiet `RUST_LOG=error` into the daemon process, so required daemon startup evidence was filtered out and `daemon.log` stayed empty. Focused investigation also exposed that `scripts/rust-test-binary-env.sh` hard-coded workspace `target/debug`, allowing focused runs with `CARGO_TARGET_DIR=target/...` to execute stale helper binaries.
+   - Closed: `ide-e2e-harness::m1_verification::test_editor_e2e_evidence_bundle_contract`.
+   - Changed files: `crates/ah-cli/src/main.rs`, `crates/ah-logging/src/lib.rs`, `crates/cargo-test-catalog/tests/just_integration_tests.rs`, `scripts/rust-test-binary-env.sh`, `tests/ide-e2e/harness/src/harness/daemon.rs`, `.ah/backlog.md`.
+   - Regression coverage: the existing M1 evidence contract now verifies the required daemon log is populated under the long campaign harness path and a quiet parent logging environment. `ah-logging::tests::test_cli_logging_args_defaults` covers `AH_LOG_FILE` opting non-TUI commands into file logging, and `cargo-test-catalog::just_integration_tests::rust_test_binary_env_respects_cargo_target_dir` covers relative and absolute `CARGO_TARGET_DIR` handling in the wrapper.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ide-e2e-harness test_editor_e2e_evidence_bundle_contract` reproduced the empty `daemon.log` failure before the harness/logging fix, then passed after it: 1 run, 1 passed, 30 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package cargo-test-catalog rust_test_binary_env_respects_cargo_target_dir` passed: 1 run, 1 passed, 766 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package ah-logging test_cli_logging_args_defaults` passed: 1 run, 1 passed, 15 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after focused runs reported the auto-detected `single` profile green with no failures.
+   - New issues uncovered: none. The direct daemon probe showed `AH_LOG_FILE` plus an inherited `RUST_LOG=error` still suppresses INFO startup markers by design; the IDE harness now passes an explicit log file and `RUST_LOG=info` for its required evidence process.
+   - Remaining failures: expected unresolved drops from 7 to 6 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -974,7 +988,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 7 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 6 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -997,7 +1011,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 1. medium - IDE/unified/browser assertion failures:
    - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
-   - Next pass: defer until daemon/session availability is stable, then rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
+   - Next pass: rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.

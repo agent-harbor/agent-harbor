@@ -98,6 +98,8 @@ impl AhWebuiDaemon {
 
         let mut command = Command::new(binary);
         command
+            .arg("--log-file")
+            .arg(&daemon_log)
             .arg("daemon")
             .arg("serve")
             .arg("--daemon-child")
@@ -116,6 +118,9 @@ impl AhWebuiDaemon {
             .env("AH_DAEMON_PID_FILE", &pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
             .env("AH_WEBUI_PID_FILE", &webui_pid_file)
+            // The IDE evidence contract requires a real daemon log even when
+            // the parent test environment is quiet, e.g. `RUST_LOG=error`.
+            .env("RUST_LOG", "info")
             .env("AH_HOME", &ah_home)
             // Isolate the daemon's session-reconciliation SQLite per test. The
             // daemon's DB resolver only honors AH_DAEMON_DB_PATH (not AH_HOME)

@@ -237,8 +237,8 @@ impl CliLoggingArgs {
     ) -> anyhow::Result<()> {
         let level = self.log_level.unwrap_or(default_level).into();
 
-        // Determine if we should log to file
-        let should_log_to_file = is_tui || self.log_file.is_some() || self.log_dir.is_some();
+        // Determine if we should log to file.
+        let should_log_to_file = self.should_log_to_file(is_tui);
 
         if should_log_to_file {
             // File logging
@@ -307,6 +307,13 @@ impl CliLoggingArgs {
             && self.log_format.is_none()
             && self.log_dir.is_none()
             && self.log_file.is_none()
+    }
+
+    fn should_log_to_file(&self, is_tui: bool) -> bool {
+        is_tui
+            || self.log_file.is_some()
+            || self.log_dir.is_some()
+            || std::env::var_os(AH_LOG_FILE_ENV).is_some()
     }
 }
 
@@ -810,7 +817,13 @@ pub mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, OnceLock};
     use tracing::{debug, error, info, trace, warn};
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
 
     /// Verifies that redact() masks sensitive data in Display and Debug.
     #[test]
@@ -957,28 +970,36 @@ mod tests {
     /// Verifies that CliLoggingArgs has correct file logging defaults.
     #[test]
     fn test_cli_logging_args_defaults() {
+        let _guard = env_lock().lock().expect("env lock poisoned");
+        let prev_log_file = std::env::var_os(AH_LOG_FILE_ENV);
+        std::env::remove_var(AH_LOG_FILE_ENV);
+
         // Test that CliLoggingArgs has sensible defaults
         let args = CliLoggingArgs::default();
 
         // Non-TUI binary with no file options should log to console
-        let is_tui = false;
-        let should_log_to_file = is_tui || args.log_file.is_some() || args.log_dir.is_some();
-        assert!(!should_log_to_file); // Should be false for non-TUI with no file options
+        assert!(!args.should_log_to_file(false)); // Should be false for non-TUI with no file options
 
         // TUI binary should always log to file
-        let is_tui = true;
-        let should_log_to_file_tui = is_tui || args.log_file.is_some() || args.log_dir.is_some();
-        assert!(should_log_to_file_tui); // Should be true for TUI
+        assert!(args.should_log_to_file(true)); // Should be true for TUI
 
         // Non-TUI with log_file should log to file
-        let is_tui = false;
         let args_with_file = CliLoggingArgs {
             log_file: Some("test.log".to_string()),
             ..Default::default()
         };
-        let should_log_to_file_with_file =
-            is_tui || args_with_file.log_file.is_some() || args_with_file.log_dir.is_some();
-        assert!(should_log_to_file_with_file); // Should be true when log_file is provided
+        assert!(args_with_file.should_log_to_file(false)); // Should be true when log_file is provided
+
+        // AH_LOG_FILE is the exec-boundary path override used by agent and
+        // daemon subprocesses, so it must also opt non-TUI commands into file
+        // logging when no CLI file flags are present.
+        std::env::set_var(AH_LOG_FILE_ENV, "env-provided.log");
+        assert!(CliLoggingArgs::default().should_log_to_file(false));
+
+        match prev_log_file {
+            Some(value) => std::env::set_var(AH_LOG_FILE_ENV, value),
+            None => std::env::remove_var(AH_LOG_FILE_ENV),
+        }
     }
 
     /// Verifies that component log paths use platform-specific directories.

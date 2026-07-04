@@ -161,6 +161,103 @@ fn cargo_test_catalog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_cargo-test-catalog")
 }
 
+/// Verifies that the integration-test binary wrapper points spawned helpers at
+/// the active Cargo target directory, including relative target dirs used by
+/// focused campaign runs.
+#[test]
+fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "rust-test-binary-env-cargo-target-dir");
+
+    append_to_log(
+        &log,
+        "Testing rust-test-binary-env.sh CARGO_TARGET_DIR handling...",
+    )?;
+
+    let workspace_root = match find_workspace_root() {
+        Ok(root) => root,
+        Err(e) => {
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this regression test", &log);
+        }
+    };
+    let script = workspace_root.join("scripts/rust-test-binary-env.sh");
+
+    let relative_target = "target/catalog-script-contract";
+    let absolute_target = tmp.path().join("absolute-target");
+    let cases = [
+        (
+            "relative",
+            relative_target.to_owned(),
+            workspace_root.join(relative_target),
+        ),
+        (
+            "absolute",
+            absolute_target.to_string_lossy().into_owned(),
+            absolute_target.clone(),
+        ),
+    ];
+
+    for (case_name, target_dir, expected_target_root) in cases {
+        append_to_log(
+            &log,
+            &format!("case={case_name} CARGO_TARGET_DIR={target_dir}"),
+        )?;
+
+        let output = Command::new(&script)
+            .arg("env")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(tmp.path())
+            .output()?;
+        append_to_log(
+            &log,
+            &format!(
+                "status={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )?;
+
+        if !output.status.success() {
+            panic_with_log("rust-test-binary-env.sh env should exit successfully", &log);
+        }
+
+        let stdout = String::from_utf8(output.stdout)?;
+        let expected_debug = expected_target_root.join("debug");
+        let expected_ah = expected_debug.join("ah").display().to_string();
+        let expected_mock_agent = expected_debug.join("mock-agent").display().to_string();
+
+        for (key, expected) in [
+            ("AH_CLI_BINARY", expected_ah.as_str()),
+            ("CARGO_BIN_EXE_ah", expected_ah.as_str()),
+            ("CARGO_BIN_EXE_mock-agent", expected_mock_agent.as_str()),
+        ] {
+            let Some(actual) =
+                stdout.lines().find_map(|line| line.strip_prefix(&format!("{key}=")))
+            else {
+                append_to_log(&log, &format!("ERROR: missing {key} in env output"))?;
+                panic_with_log("rust-test-binary-env.sh should inject binary path", &log);
+            };
+
+            if actual != expected {
+                append_to_log(
+                    &log,
+                    &format!("ERROR: {key} expected {expected}, got {actual}"),
+                )?;
+                panic_with_log("rust-test-binary-env.sh used wrong target root", &log);
+            }
+        }
+    }
+
+    append_to_log(
+        &log,
+        "rust_test_binary_env_respects_cargo_target_dir: PASSED",
+    )?;
+
+    Ok(())
+}
+
 /// Verifies the pre-commit hook runner used by Justfile recipes matches the
 /// Nix-managed developer environment, which packages `prek` rather than the
 /// Python `pre-commit` executable.

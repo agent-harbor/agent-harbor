@@ -95,6 +95,9 @@ async fn main() -> Result<()> {
         Some(Commands::BrowserProfiles(_)) => true,
         // browser automation lifecycle/doctor checks may launch Electron.
         Some(Commands::Browser(_)) => true,
+        // Daemon runs are long-lived services; harnesses and service managers
+        // pass AH_LOG_FILE so startup and health evidence lands in a file.
+        Some(Commands::Daemon(_)) => true,
         Some(Commands::Agent { subcommand }) => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
