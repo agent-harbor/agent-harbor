@@ -24,6 +24,7 @@
     {
       pkgs,
       system,
+      inputs',
       ...
     }:
     let
@@ -256,16 +257,25 @@
         exec ${pkgs.goose-cli}/bin/goose "$@"
       '';
 
-      # Grok Build is distributed by xAI as a closed-source CLI. Newer nixpkgs
-      # revisions may expose it as `pkgs.grok`; older pins do not. Keep the
-      # devshell deterministic by adding the package when available and a hook
-      # that documents the required user-level install path otherwise.
+      # Grok Build is xAI's coding-agent CLI. nixpkgs does not package it, but
+      # numtide's `llm-agents.nix` flake does (a maintained `grok` package that
+      # fetches xAI's pinned public static binary). Consume that directly via the
+      # per-system-projected flake input rather than hand-rolling a `fetchurl`
+      # here, so version bumps + the binary cache come from upstream. `grok` is
+      # only published for the systems numtide provides (currently Linux); on
+      # other systems fall back to the install-note stub so evaluation stays
+      # non-fatal.
+      grok-build = inputs'.llm-agents.packages.grok or null;
+
+      # Fallback for systems where numtide's `llm-agents.nix` does not provide a
+      # `grok` package (e.g. darwin): document the user-level install path
+      # instead of failing evaluation.
       grok-install-note = pkgs.writeShellScriptBin "grok-install-note" ''
         cat >&2 <<'EOF'
-        Grok Build CLI is not exposed by this nixpkgs pin as pkgs.grok.
-        Install a newer nixpkgs/home-manager package that provides `grok`, or
-        install the xAI CLI into your user profile so `grok --version` works
-        before running Grok launcher or sandbox-matrix tests.
+        Grok Build CLI is not packaged for this system by numtide/llm-agents.nix.
+        Install the xAI CLI into your user profile so `grok --version` works
+        (curl -fsSL https://x.ai/cli/install.sh | bash) before running Grok
+        launcher or sandbox-matrix tests.
         EOF
         exit 1
       '';
@@ -300,8 +310,8 @@
             claude-code-acp-alias
             pkgs.codex-acp
           ]
-          ++ lib.optional (pkgs ? grok) pkgs.grok
-          ++ lib.optional (!(pkgs ? grok)) grok-install-note;
+          ++ lib.optional (grok-build != null) grok-build
+          ++ lib.optional (grok-build == null) grok-install-note;
 
         # AI-powered coding assistants and related tools
         # Prefer nixpkgs packages so flake input bumps reuse the official binary

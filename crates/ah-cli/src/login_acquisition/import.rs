@@ -19,6 +19,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
 pub(super) fn import_linux_session(
     service: ChatService,
     profile_path: &Path,
@@ -993,18 +994,14 @@ mod tests {
             .expect("import result");
 
         assert!(result.imported);
-        let target =
-            ChromiumCookieStore::new(fixture.target_root.path().join("browsers").join("chromium"));
-        let cookies = target.read_cookies(&[".chatgpt.com"]).expect("read target cookies");
-        assert_eq!(cookies.len(), 1);
-        assert_eq!(cookies[0].name, "__Secure-next-auth.session-token");
+        let chromium_root = fixture.target_root.path().join("browsers").join("chromium");
+        let cookie_db = find_imported_cookie_store(&chromium_root).expect("imported cookie db");
+        let cookie_names =
+            read_chromium_cookie_names(&cookie_db, ".chatgpt.com").expect("read target cookies");
+        assert_eq!(cookie_names, vec!["__Secure-next-auth.session-token"]);
 
         #[cfg(unix)]
         {
-            let cookie_db = find_imported_cookie_store(
-                &fixture.target_root.path().join("browsers").join("chromium"),
-            )
-            .expect("imported cookie db");
             let mode =
                 std::fs::metadata(&cookie_db).expect("cookie db metadata").permissions().mode()
                     & 0o777;
@@ -1108,13 +1105,14 @@ mod tests {
             )
         );
 
-        let target =
-            ChromiumCookieStore::new(fixture.target_root.path().join("browsers").join("chromium"));
-        let cookies = target
-            .read_cookies(&[".google.com"])
-            .expect("read target cookies after rejected import");
+        let chromium_root = fixture.target_root.path().join("browsers").join("chromium");
+        let cookie_names = find_imported_cookie_store(&chromium_root)
+            .map(|cookie_db| read_chromium_cookie_names(&cookie_db, ".google.com"))
+            .transpose()
+            .expect("read target cookies after rejected import")
+            .unwrap_or_default();
         assert!(
-            cookies.is_empty(),
+            cookie_names.is_empty(),
             "fail-closed import should not write partial Gemini cookies"
         );
     }
@@ -1489,11 +1487,22 @@ mod tests {
 
     fn find_imported_cookie_store(chromium_root: &Path) -> Option<PathBuf> {
         [
+            chromium_root.join("Cookies"),
             chromium_root.join("Default/Cookies"),
             chromium_root.join("Default/Network/Cookies"),
         ]
         .into_iter()
         .find(|path| path.is_file())
+    }
+
+    fn read_chromium_cookie_names(cookie_db: &Path, domain: &str) -> Result<Vec<String>> {
+        let connection = Connection::open(cookie_db)
+            .with_context(|| format!("open imported cookie db {}", cookie_db.display()))?;
+        let mut statement = connection
+            .prepare("SELECT name FROM cookies WHERE host_key = ?1 ORDER BY name")
+            .with_context(|| format!("query imported cookie db {}", cookie_db.display()))?;
+        let rows = statement.query_map([domain], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     struct ImportFixture {

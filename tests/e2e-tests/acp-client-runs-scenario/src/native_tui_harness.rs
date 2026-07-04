@@ -2614,22 +2614,17 @@ mod tests {
             return Ok(());
         }
 
-        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+        let result = NativeTuiHarnessBuilder::new(scenario_path)
             .agent_type(AgentType::MockAgent)
             .working_dir(temp_dir.path().to_path_buf())
             .build()
-            .await?;
+            .await;
 
-        let result = harness.build_agent_command_string();
-
-        // MockAgent should fail because it doesn't support native TUI mode
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("MockAgent does not support native TUI mode")
-        );
+        // MockAgent should fail because it doesn't support native TUI mode.
+        let Err(err) = result else {
+            panic!("MockAgent should not build a NativeTuiHarness");
+        };
+        assert!(err.to_string().contains("MockAgent does not support NativeTuiHarness"));
 
         Ok(())
     }

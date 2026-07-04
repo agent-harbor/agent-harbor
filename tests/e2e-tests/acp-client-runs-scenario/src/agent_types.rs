@@ -219,17 +219,28 @@ impl AgentType {
     }
 
     /// Classify a scenario `agentQuestion` against this agent's ACP-build
-    /// capability via the M9 validity gate. The matrix drives agents in their
-    /// default (non-Plan) mode, so `AgentMode::Default` is used.
+    /// capability via the M9/M11 validity gate. The matrix drives agents in their
+    /// default (non-Plan) mode over an ACP adapter, so `AgentMode::Default` and
+    /// `QuestionTransport::Acp` are used — a tool that exists in core but is not
+    /// surfaced over ACP is INVALID (`TransportUnsupported`).
     ///
     /// Returns `None` for agents the registry does not describe.
     pub fn classify_agent_question(
         &self,
         event: &ah_scenario_format::AgentQuestionData,
     ) -> Option<ah_scenario_format::agent_question::QuestionValidity> {
-        use ah_scenario_format::agent_question::{AgentMode, classify};
+        use ah_scenario_format::agent_question::{AgentMode, QuestionTransport, classify};
         let (agent, version) = self.registry_agent()?;
-        Some(classify(event, agent, Some(version), AgentMode::Default))
+        // The matrix drives these agents over an ACP adapter, so classify with
+        // the ACP transport: a tool that exists in core but is not surfaced over
+        // ACP (e.g. Codex request_user_input via codex-acp <= 0.16.0) is INVALID.
+        Some(classify(
+            event,
+            agent,
+            Some(version),
+            AgentMode::Default,
+            QuestionTransport::Acp,
+        ))
     }
 
     /// Get the preferred binary name for this agent type

@@ -1178,7 +1178,14 @@ let
     emacs = pkg "emacs";
   };
   module = import @TOOLS_PATH@ { inherit lib; };
-  result = module.perSystem { inherit pkgs; system = "x86_64-linux"; };
+  inputs' = {
+    llm-agents = {
+      packages = {
+        grok = pkg "grok";
+      };
+    };
+  };
+  result = module.perSystem { inherit pkgs inputs'; system = "x86_64-linux"; };
 in {
   review = builtins.isList result.legacyPackages.reviewCodingAgents;
   ai = builtins.isList result.legacyPackages.aiCodingAgents;

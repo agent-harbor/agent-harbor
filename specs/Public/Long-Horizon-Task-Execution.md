@@ -696,8 +696,8 @@ For complex tasks requiring structured development with milestones and iterative
 
 > **Level disambiguation.** "PLANNING" names a **task-level workflow** here — the
 > outer orchestration for novel/complex/from-scratch projects that intermixes the
-> phases *preliminary research → initial planning → implementation & refinement →
-> (optionally) deploying* and is driven by the `ah research`, `ah plan`,
+> phases _preliminary research → initial planning → implementation & refinement →
+> (optionally) deploying_ and is driven by the `ah research`, `ah plan`,
 > `ah implement`, and `ah review` commands. This is a **different, higher level**
 > than the `ah implement` **milestone-execution engine** (the per-milestone loop
 > the loop driver runs, historically also selected with the `--strategy PLANNING`
@@ -918,7 +918,7 @@ This enables the research agent to conduct deep research across multiple platfor
 The [Execution Strategies](#execution-strategies) above and the [Manager Agent
 Execution Modes](#manager-agent-execution-modes) below are two views of the same
 machinery. This section provides the unifying frame: there are **two execution
-levels**, and a single **rigid↔dynamic spectrum** applies at *both* of them. It
+levels**, and a single **rigid↔dynamic spectrum** applies at _both_ of them. It
 also introduces the **inner per-milestone strategy** axis and the enforced
 `ah milestone complete` boundary gate. Nothing here replaces the sections it
 references — it names and connects pieces the spec already describes.
@@ -944,14 +944,14 @@ file/wiki, or a single milestone selected by ID/range. It is invoked either by t
 planning workflow's implementation phase (Level 1) **or directly by a user**. This
 is the `ah implement` **milestone-execution engine** referenced throughout the
 [PLANNING Strategy](#planning-strategy-the-planning-workflow) prose; it is a
-*different, lower level* than the task-level planning workflow that calls it.
+_different, lower level_ than the task-level planning workflow that calls it.
 Keeping these levels distinct is the reason the prose prefers "planning
 **workflow**" (Level 1) versus "the `ah implement` execution engine" /
 "milestone-execution loop" (Level 2).
 
 ### Axis A — The Rigid↔Dynamic Spectrum (the OUTER loop)
 
-At **each** level, the *outer* loop that calls implementer/phase agents can sit at
+At **each** level, the _outer_ loop that calls implementer/phase agents can sit at
 one of four selectable points. Making the point selectable lets a task be run at
 different points and the results A/B compared. `ah implement` exposes this as
 `--loop rigid|smart|agentic|program` (see [CLI.md](CLI.md)); the task-level
@@ -966,7 +966,7 @@ workflow orchestration exposes the same choices for the phase loop
    injected between steps.
 
 2. **`smart` — fixed loop + Manager agent** — the same fixed loop, but a
-   mostly-stateless **Manager agent** injects *some smarts* at decision points:
+   mostly-stateless **Manager agent** injects _some smarts_ at decision points:
    continue / steer / continue-while-asking-async / answer-a-blocked-question /
    make-a-product-decision, governed by an autonomy bias. The loop skeleton stays
    fixed; the Manager adds judgment. This corresponds to
@@ -991,7 +991,7 @@ workflow orchestration exposes the same choices for the phase loop
    [AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md), and
    **authors a deterministic loop program** matched to the task, which then runs.
    This is [Transparent Workspace Mode](#transparent-workspace-mode)'s distinct
-   capability — a *prompt-recognition* step (recognize the task shape, emit a
+   capability — a _prompt-recognition_ step (recognize the task shape, emit a
    matching loop). It is the closest analogue to an author-then-run orchestration
    tool: the control flow is produced once, up front, rather than decided live
    (`agentic`) or written by AH developers ahead of time (`rigid`). The SDK and
@@ -1018,7 +1018,7 @@ can be implemented in one of three ways. `ah implement` exposes this as
 - **curated-backlog loop** — the ralph-like learning loop (the
   [CUSTOM LOOP Strategy](#custom-loop-strategy) / "Curated Backlog Loop" engine)
   run on a **single milestone**, iterating with sub-agents so the milestone is
-  more complete *before* review. **Key insight: the milestone file IS the
+  more complete _before_ review. **Key insight: the milestone file IS the
   backlog.** The Curated Backlog loop body is unchanged; only its INIT differs. At
   init, the driver decides whether the "backlog" parameter injected into the
   prompt template is a generated `.ah/backlog.md` or the milestone file/ID itself
@@ -1050,13 +1050,13 @@ checks). See [CLI.md](CLI.md) for the command specification.
 The execution phases can be driven manually via CLI commands, each producing
 a well-defined set of output files:
 
-| Phase          | Command              | Input                                          | Output Files                                                    |
-| -------------- | -------------------- | ---------------------------------------------- | --------------------------------------------------------------- |
-| Research       | `ah research "idea"` | Project description                            | Feature map files (`specs/features/*.org`), `Feature-Index.org` |
-| Specification  | `ah spec "idea"`     | Description + feature catalog                  | PRD.md, Architecture.md, API.md, Spec-Index.md                  |
-| Planning       | `ah plan`            | Specs + features                               | `.milestones.org` with deliverables and verification            |
+| Phase          | Command              | Input                                          | Output Files                                                                                                                                                     |
+| -------------- | -------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Research       | `ah research "idea"` | Project description                            | Feature map files (`specs/features/*.org`), `Feature-Index.org`                                                                                                  |
+| Specification  | `ah spec "idea"`     | Description + feature catalog                  | PRD.md, Architecture.md, API.md, Spec-Index.md                                                                                                                   |
+| Planning       | `ah plan`            | Specs + features                               | `.milestones.org` with deliverables and verification                                                                                                             |
 | Implementation | `ah implement`       | `.milestones.org` or split milestone directory | Code changes, test results, milestone status updates (one milestone-campaign; Level 2 — see [Execution Levels](#execution-levels-and-the-rigiddynamic-spectrum)) |
-| Review         | `ah review`          | Code changes (git diff)                        | Review JSON per reviewer type                                   |
+| Review         | `ah review`          | Code changes (git diff)                        | Review JSON per reviewer type                                                                                                                                    |
 
 ### Workflow Pipeline
 

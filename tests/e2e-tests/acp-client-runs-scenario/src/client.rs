@@ -184,6 +184,59 @@ impl acp::Client for TestAcpClient {
                 "Recorded tool call event (total: {})",
                 ctx.tool_call_updates.len()
             );
+
+            // Agent-Question-Automation M10: RECOGNIZE a genuine agent-initiated
+            // `request_user_input` question. Unlike a `request_permission`
+            // approval gate, Codex's genuine question arrives as an ACP tool call
+            // (this ToolCall notification), NOT as `request_permission`. When a
+            // park-and-hold delegate is installed, route it into the SAME park
+            // seam and hold until an answer is delivered through
+            // `Session::deliver` → `answer_question`, then map the answer back to
+            // the tool RESULT the agent expects.
+            //
+            // NOTE (M10 blocker): current `codex-acp` builds treat the
+            // `RequestUserInput` core event as an "Unexpected event" and never
+            // surface it to the ACP client as a tool call or submit the answer
+            // `Op::UserInputAnswer` back — so a real Codex will not reach this
+            // recognition path over ACP. This wiring is therefore exercised by a
+            // scripted/mock inbound tool call, not a live agent. See the M10
+            // milestone `notes:` for the precise blocker.
+            if let Some(raw_input) = call.raw_input.as_ref() {
+                if is_request_user_input_tool_call(&call.title, raw_input) {
+                    let delegate = ctx.blocking_question_delegate.clone();
+                    let session_id = args.session_id.0.to_string();
+                    let tool_call_id = call.id.0.to_string();
+                    let raw_input = raw_input.clone();
+                    drop(ctx);
+                    if let Some(delegate) = delegate {
+                        debug!(
+                            "Parking genuine request_user_input via M10 delegate: session_id={session_id}, tool_call={tool_call_id}"
+                        );
+                        // Hold until the answer is delivered; the tool result is
+                        // recorded for test validation.
+                        match delegate
+                            .park_question_and_await(&session_id, &tool_call_id, &raw_input)
+                            .await
+                        {
+                            Ok(tool_result) => {
+                                let mut ctx = self.context.lock().await;
+                                ctx.request_user_input_answers.push(
+                                    crate::RequestUserInputAnswer {
+                                        session_id,
+                                        tool_call_id,
+                                        tool_result,
+                                        timestamp: std::time::Instant::now(),
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                debug!("request_user_input delegate failed: {e:#}");
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
         }
 
         // Track tool call update events
@@ -668,6 +721,31 @@ impl acp::Client for TestAcpClient {
     async fn ext_notification(&self, _args: acp::ExtNotification) -> Result<(), acp::Error> {
         Ok(())
     }
+}
+
+/// Recognize a genuine agent-initiated `request_user_input` tool call
+/// (Agent-Question-Automation M10) from an inbound ACP tool-call notification.
+///
+/// Codex's genuine question tool is `request_user_input`; its input is
+/// `{ "questions": [ { "id", "header", "question", "options": [...] } ] }`. We
+/// key on that captured shape (a `questions` array whose entries carry a
+/// `question` prompt), optionally corroborated by the tool-call title, so a
+/// non-question tool call is never misclassified as a question.
+fn is_request_user_input_tool_call(title: &str, raw_input: &serde_json::Value) -> bool {
+    if title.contains("request_user_input") {
+        return true;
+    }
+    raw_input
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .map(|qs| {
+            !qs.is_empty()
+                && qs.iter().all(|q| {
+                    q.get("question").and_then(|v| v.as_str()).is_some()
+                        && q.get("options").map(|o| o.is_array()).unwrap_or(false)
+                })
+        })
+        .unwrap_or(false)
 }
 
 fn record_synthetic_completion_for_file_write(ctx: &mut TestContext, path: &Path, content: &str) {

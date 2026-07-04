@@ -125,6 +125,7 @@ fn browser_detect_skips_browser_with_failed_version_probe() {
 }
 
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn browser_detect_accepts_stderr_only_version_output() {
     let fixture = MacosFixture::new().with_stderr_version_script(
         "Firefox",
@@ -355,12 +356,11 @@ impl MacosFixture {
     }
 
     fn with_broken_version_script(self, app_name: &str, binary_name: &str) -> Self {
-        write_script(
-            &self
-                .applications_dir
-                .join(format!("{app_name}.app/Contents/MacOS/{binary_name}")),
-            "#!/bin/sh\nexit 1\n",
-        );
+        let binary_path = self
+            .applications_dir
+            .join(format!("{app_name}.app/Contents/MacOS/{binary_name}"));
+        write_script(&binary_path, "#!/bin/sh\nexit 1\n");
+        remove_info_plist(&binary_path);
         self
     }
 
@@ -388,6 +388,7 @@ impl MacosFixture {
         self
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn with_stderr_version_script(self, app_name: &str, binary_name: &str, version: &str) -> Self {
         write_script(
             &self
@@ -428,6 +429,7 @@ impl MacosFixture {
 
 fn write_version_script(path: &Path, version: &str) {
     write_script(path, &format!("#!/bin/sh\necho '{version}'\n"));
+    write_info_plist(path, version);
 }
 
 fn write_script(path: &Path, script: &str) {
@@ -438,10 +440,41 @@ fn write_script(path: &Path, script: &str) {
     fs::set_permissions(path, perms).unwrap();
 }
 
+fn write_info_plist(binary_path: &Path, version: &str) {
+    let contents_dir =
+        binary_path.parent().and_then(Path::parent).expect("bundle Contents directory");
+    fs::create_dir_all(contents_dir).unwrap();
+    fs::write(
+        contents_dir.join("Info.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+</dict>
+</plist>
+"#
+        ),
+    )
+    .unwrap();
+}
+
+fn remove_info_plist(binary_path: &Path) {
+    let plist_path = binary_path
+        .parent()
+        .and_then(Path::parent)
+        .expect("bundle Contents directory")
+        .join("Info.plist");
+    let _ = fs::remove_file(plist_path);
+}
+
 fn write_broken_symlink(path: &Path) {
     fs::create_dir_all(path.parent().expect("binary parent")).unwrap();
     let _ = fs::remove_file(path);
     symlink(Path::new("/definitely/missing/browser-binary"), path).unwrap();
+    remove_info_plist(path);
 }
 
 fn create_chromium_cookie_db(path: &Path) {

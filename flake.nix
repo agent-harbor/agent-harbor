@@ -121,6 +121,17 @@
     # in nix/package-sets/rust-toolchain.nix that overrides ONLY those four agent
     # attrs, so the rest of the build stays on the nixos-modules pin.
     nixpkgs-agents.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
+    # xAI's Grok Build CLI (`grok`) is packaged by numtide's `llm-agents.nix`.
+    # `nixos-modules` already pulls this flake transitively, but at a rev that
+    # predates the `grok` package, so pin it as a direct input new enough to
+    # expose `grok` (consumed in nix/package-sets/tools.nix). It deliberately does
+    # NOT follow our nixpkgs: numtide's HEAD packages target a newer nixpkgs than
+    # our nixos-modules pin (e.g. they need `pnpm_11`), so forcing our older
+    # nixpkgs breaks evaluation of their package set. `grok` itself is a static
+    # prebuilt binary (fetchurl), so the extra nixpkgs is only eval overhead.
+    llm-agents.url = "github:numtide/llm-agents.nix";
+
     # TODO: Replace with fenix
     rust-overlay = {
       url = "github:oxalica/rust-overlay";

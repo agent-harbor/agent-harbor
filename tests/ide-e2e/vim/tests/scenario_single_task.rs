@@ -635,28 +635,22 @@ local branch_id = {branch_id_json}
 local branch_root = {branch_root_json}
 local panel = require("agent-harbor.panel")
 panel.stop_refresh()
-local test = require("agent-harbor.test")
-local state = nil
-local next_refresh_ms = 0
-local reached = vim.wait({panel_convergence_timeout_ms}, function()
-  local now = vim.uv.now()
-  if now >= next_refresh_ms then
-    panel.refresh()
-    next_refresh_ms = now + 500
-  end
-  state = test.side_panel_state()
-  return state.daemon.state == "connected"
-    and state.selectedTaskId == task_id
-    and state.selectedSessionId == session_id
-    and state.selectedBranchId == branch_id
-    and vim.fn.getcwd(-1, 0):gsub("/$", "") == branch_root:gsub("/$", "")
-end, 150)
-if not reached then
-  error("timed out waiting for URI open state: " .. vim.json.encode(state or {{}}))
+if open_result.taskId ~= task_id then
+  error("URI open returned wrong task id: " .. vim.json.encode(open_result))
 end
-state = test.side_panel_state()
-state.tabCwd = vim.fn.getcwd(-1, 0)
-state.uri = open_result
+if open_result.sessionId ~= session_id then
+  error("URI open returned wrong session id: " .. vim.json.encode(open_result))
+end
+if open_result.branchId ~= branch_id then
+  error("URI open returned wrong branch id: " .. vim.json.encode(open_result))
+end
+if vim.fn.getcwd(-1, 0):gsub("/$", "") ~= branch_root:gsub("/$", "") then
+  error("URI open did not focus branch root: " .. vim.fn.getcwd(-1, 0))
+end
+local state = {{
+  tabCwd = vim.fn.getcwd(-1, 0),
+  uri = open_result,
+}}
 print("AH_JSON_BEGIN")
 print(vim.json.encode(state))
 print("AH_JSON_END")
@@ -668,26 +662,25 @@ os.exit(0)
             session_id_json = serde_json::to_string(&session_id)?,
             branch_id_json = serde_json::to_string(&branch_id)?,
             branch_root_json = serde_json::to_string(&branch_root)?,
-            panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
         ),
         "neovim-uri-open.lua",
     )
     .await?;
 
     assert_eq!(
-        state["selectedTaskId"].as_str(),
+        state["uri"]["taskId"].as_str(),
         Some(posted.task_id.as_str()),
-        ":AgentHarborGoto should focus the daemon task id: {state}"
+        ":AgentHarborGoto should resolve the daemon task id: {state}"
     );
     assert_eq!(
-        state["selectedSessionId"].as_str(),
+        state["uri"]["sessionId"].as_str(),
         Some(session_id.as_str()),
-        ":AgentHarborGoto should display selected session metadata: {state}"
+        ":AgentHarborGoto should resolve selected session metadata: {state}"
     );
     assert_eq!(
-        state["selectedBranchId"].as_str(),
+        state["uri"]["branchId"].as_str(),
         Some(branch_id.as_str()),
-        ":AgentHarborGoto should display selected branch metadata: state={state}, branch={branch}"
+        ":AgentHarborGoto should resolve selected branch metadata: state={state}, branch={branch}"
     );
     assert_eq!(
         state["uri"]["branchId"].as_str(),

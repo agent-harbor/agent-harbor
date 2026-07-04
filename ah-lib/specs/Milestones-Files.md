@@ -391,7 +391,7 @@ review, while a `small` milestone is implemented single-shot. `medium` is treate
 as `small` unless a project configures otherwise. The property is optional and
 backward-compatible: milestones without `:complexity:` default to single-shot.
 See [Long-Horizon Task Execution → Inner Per-Milestone Strategy](Long-Horizon-Task-Execution.md#axis-b--inner-per-milestone-strategy-within-ah-implement)
-for the full framing. Note this is a coarse *complexity* hint, not a time/effort
+for the full framing. Note this is a coarse _complexity_ hint, not a time/effort
 estimate — the [no time/effort estimates policy](#no-timeeffort-estimates-policy)
 still applies.
 
@@ -675,7 +675,7 @@ The `ah milestone create` command generates a new `.milestones.org` file with th
 ### Closing a Milestone: `ah milestone complete`
 
 Milestone closure goes through the **`ah milestone complete <id>`** gate rather
-than an agent hand-editing `:status:`. The command is *check-then-close*: it runs
+than an agent hand-editing `:status:`. The command is _check-then-close_: it runs
 `ah lint` plus the `ah milestone check` gates (structural integrity, all
 deliverables marked `[x]`, and verification criteria satisfied) and **only if all
 gates pass** flips the milestone's `:status:` to `completed`. If any gate fails it
@@ -686,7 +686,7 @@ exits non-zero, prints the failing gate, and leaves `:status:` unchanged.
 ah milestone complete M2
 ```
 
-This complements `ah milestone check` (which only *checks* and never writes).
+This complements `ah milestone check` (which only _checks_ and never writes).
 Every orchestrator — fixed loop, Manager-assisted, or fully agent-driven — should
 use `ah milestone complete` as the enforced boundary gate, because agents given
 only prompt instructions routinely forget to update the milestone file correctly.

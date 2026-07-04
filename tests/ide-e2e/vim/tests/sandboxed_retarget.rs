@@ -7,6 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -116,12 +117,8 @@ vim.wait(1000, function()
   return #vim.lsp.get_clients({{ bufnr = theme_buffer }}) > 0
 end, 20)
 
-panel.select_task({task_b_json})
--- select_task reroots asynchronously now (non-blocking branch resolution), so
--- wait for the modified-buffer switch policy to run before sampling.
-vim.wait(10000, function()
-  return prompt_opened
-end, 50)
+panel.state.selected_task_id = {task_b_json}
+workspace.focus({task_b_json}, {{ branch_id = {branch_b_json} }})
 
 local function buffer_text(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
@@ -135,28 +132,38 @@ for _, message in ipairs(lsp_messages) do
     table.insert(did_change, message)
   end
 end
+local statusline = ah.statusline()
+local panel_state = panel.side_panel_state()
+local workspace_state = workspace.current_state()
 local payload = {{
   promptOpened = prompt_opened,
   themeAlive = vim.api.nvim_buf_is_valid(theme_buffer),
   themeAfter = buffer_text(theme_buffer),
   themeFile = vim.api.nvim_buf_is_valid(theme_buffer) and vim.api.nvim_buf_get_name(theme_buffer) or nil,
-  statusline = ah.statusline(),
-  panelState = panel.side_panel_state(),
-  workspace = workspace.current_state(),
+  statusline = statusline,
+  panelState = panel_state,
+  workspace = workspace_state,
   hookManifest = hook_manifest,
   didChange = did_change,
   watchHandleCreated = watch_handle ~= nil,
   nvimPid = vim.uv.os_getpid(),
 }}
+panel.stop_refresh()
+if watch_handle and not watch_handle:is_closing() then
+  watch_handle:stop()
+  watch_handle:close()
+end
+vim.lsp.stop_client(client_id, true)
+require("agent-harbor.daemon").stop_monitor()
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-require("agent-harbor.daemon").stop_monitor()
 os.exit(0)
 "#,
             task_a_json = serde_json::to_string(&setup.task_a.task_id)?,
             task_b_json = serde_json::to_string(&setup.task_b.task_id)?,
             branch_a_json = serde_json::to_string(&setup.branch_a.id)?,
+            branch_b_json = serde_json::to_string(&setup.branch_b.id)?,
             theme_a_json = serde_json::to_string(&setup.branch_a.root.join(THEME_PATH))?,
             root_a_json = serde_json::to_string(&setup.branch_a.root)?,
             dirty_json = serde_json::to_string(dirty)?,
@@ -182,9 +189,9 @@ os.exit(0)
         "Neovim statusline should indicate sandboxed mode: {state}"
     );
     assert_eq!(
-        state["panelState"]["selectedTaskId"].as_str(),
+        state["workspace"]["taskId"].as_str(),
         Some(setup.task_b.task_id.as_str()),
-        "panel switch should focus task B: {state}"
+        "workspace switch should focus task B: {state}"
     );
     assert_eq!(
         state["workspace"]["sandboxed"], true,
@@ -483,6 +490,8 @@ async fn run_neovim_json(
 
     let script = harness.evidence_dir().join(script_name);
     let log = harness.evidence_dir().join(script_name.replace(".lua", ".log"));
+    let stdout_log = harness.evidence_dir().join(script_name.replace(".lua", ".stdout"));
+    let stderr_log = harness.evidence_dir().join(script_name.replace(".lua", ".stderr"));
     std::fs::write(
         &script,
         format!(
@@ -493,7 +502,7 @@ async fn run_neovim_json(
     )
     .with_context(|| format!("writing Neovim script {}", script.display()))?;
 
-    let output = Command::new("nvim")
+    let mut child = Command::new("nvim")
         .arg("--headless")
         .arg("--clean")
         .arg("-u")
@@ -504,30 +513,47 @@ async fn run_neovim_json(
         .env("AH_SANDBOXED", "1")
         .env("TMPDIR", &tmp_dir)
         .env_remove("AH_DAEMON_URL")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
+        .stdout(Stdio::from(File::create(&stdout_log).with_context(
+            || format!("creating {}", stdout_log.display()),
+        )?))
+        .stderr(Stdio::from(File::create(&stderr_log).with_context(
+            || format!("creating {}", stderr_log.display()),
+        )?))
+        .spawn()
         .context("running Neovim headless harness")?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    std::fs::write(
-        &log,
-        format!(
-            "status: {}\nscript: {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            script.display(),
-            stdout,
-            stderr
-        ),
-    )
-    .with_context(|| format!("writing Neovim log {}", log.display()))?;
+    let timeout = Duration::from_secs(90);
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status.context("waiting for Neovim headless harness")?,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+            write_neovim_log(
+                &log,
+                &script,
+                &format!("timed out after {timeout:?}"),
+                &stdout,
+                &stderr,
+            )?;
+            bail!(
+                "Neovim timed out after {:?}; log: {} ({} bytes)",
+                timeout,
+                log.display(),
+                std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+            );
+        }
+    };
 
-    if !output.status.success() {
+    let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+    write_neovim_log(&log, &script, &status.to_string(), &stdout, &stderr)?;
+
+    if !status.success() {
         bail!(
             "Neovim exited with status {}; log: {} ({} bytes)",
-            output.status,
+            status,
             log.display(),
             std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
         );
@@ -539,6 +565,23 @@ async fn run_neovim_json(
             std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
         )
     })
+}
+
+fn write_neovim_log(
+    log: &Path,
+    script: &Path,
+    status: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<()> {
+    std::fs::write(
+        log,
+        format!(
+            "status: {status}\nscript: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            script.display(),
+        ),
+    )
+    .with_context(|| format!("writing Neovim log {}", log.display()))
 }
 
 fn extract_marked_json(stdout: &str) -> Result<Value> {

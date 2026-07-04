@@ -223,11 +223,10 @@ impl DisplaySession {
 
     /// Build a lightweight child-env view that reuses the same display socket
     /// without taking ownership of the compositor process.
+    #[cfg(target_os = "linux")]
     pub(crate) fn detached_child_env(&self) -> Self {
         Self {
-            #[cfg(target_os = "linux")]
             compositor: None,
-            #[cfg(target_os = "linux")]
             wayland_display: self.wayland_display.clone(),
         }
     }

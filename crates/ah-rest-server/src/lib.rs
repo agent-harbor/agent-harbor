@@ -86,8 +86,9 @@ pub mod zulip_inbound;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};
 pub use acp_client::{
-    BlockingAnswer, BlockingQuestion, BlockingQuestionPark, RestAcpClient, RestAcpClientConfig,
-    SessionNotificationHandler,
+    BlockingAnswer, BlockingQuestion, BlockingQuestionPark, ParsedOption, ParsedQuestion,
+    ParsedRequestUserInput, RestAcpClient, RestAcpClientConfig, SessionNotificationHandler,
+    parse_request_user_input, request_user_input_tool_result,
 };
 pub use blocking_question_bridge::{
     BlockingQuestionAgent, BlockingQuestionReleaseController, ParkedQuestion,

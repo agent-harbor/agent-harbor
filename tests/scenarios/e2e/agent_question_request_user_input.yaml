@@ -1,0 +1,108 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation M10 — Genuine agent-initiated question E2E.
+#
+# The genuine-question analogue of the M8 held-request_permission pipe. A REAL
+# Codex in Plan mode asks a GENUINE `single_choice` question through its own
+# `request_user_input` tool (NOT a `request_permission` approval gate). The
+# question is scripted by the mock LLM proxy: the scenario `agentQuestion` event
+# is shaped into a real `request_user_input` function-call the agent emits on
+# cue (only the LLM is mocked; the Codex binary is real).
+#
+# The inbound `request_user_input` tool call is RECOGNIZED by the ACP client and
+# routed into the EXISTING park seam (SessionAwaitingInput + AgentQuestion,
+# kind=single_choice), HELD until an answer is delivered through
+# `Session::deliver` → `answer_question`, and the selected option is mapped back
+# to the tool RESULT the agent expects (`RequestUserInputResponse`, keyed by
+# question id). The SAME real agent then continues.
+#
+# The SAME scenario is driven in BOTH auto-answer modes:
+#   (a) auto-answer OFF: the human answer path unblocks it.
+#   (b) auto-answer ON: the real Manager answers (assembled-prompt golden), and
+#       the same real Codex continues.
+
+name: Genuine request_user_input Question E2E
+description: Real Codex (Plan mode) asks a genuine single_choice request_user_input question; the delivered answer (human or Manager) unblocks the same real agent
+tags: [e2e, live, agent-question, aqa, m10, manager, manager-decision, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: notes.md
+      contents: "project notes\n"
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'aqa-m10-ruinput-001'
+
+  # User asks the agent to make a decision that requires a genuine question.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Add authentication to the API — pick the approach you think is best and ask me if unsure'
+        expectedResponse:
+          sessionId: 'aqa-m10-ruinput-001'
+          stopReason: end_turn
+
+  # Genuine agent-initiated question: the agent asks (single_choice, 2 options
+  # each with a description; the client auto-adds a free-form "Other"). This is
+  # shaped by the proxy into a real Codex `request_user_input` function-call.
+  # `answeredBy: manager` — the Manager replies when auto-answer covers the
+  # category; otherwise the human answers.
+  - agentQuestion:
+      answeredBy: manager
+      timeoutMs: 30000
+      questions:
+        - id: auth_method
+          prompt: 'Which authentication method should I implement?'
+          header: 'Auth'
+          kind: single_choice
+          options:
+            - id: jwt
+              label: 'JWT'
+              description: 'Stateless bearer tokens'
+              recommended: true
+            - id: session
+              label: 'Sessions'
+              description: 'Server-side session store'
+          expectedAnswer:
+            optionIds: [jwt]
+
+  # After the question is answered, the agent proceeds using the selected option.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Thanks — implementing JWT authentication.'
+
+  # The agent performs a follow-up action, evidence it received the answer and
+  # continued.
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: aqa-m10-followup-1
+      args:
+        command: 'echo "Implementing JWT authentication" >> notes.md && cat notes.md'
+        description: 'Record the chosen approach'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "project notes\nImplementing JWT authentication\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: "project notes\nImplementing JWT authentication\n"
+      status: ok
+
+  # The agent confirms completion.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. I implemented JWT authentication as chosen.'
+
+expect:
+  stopReason: end_turn

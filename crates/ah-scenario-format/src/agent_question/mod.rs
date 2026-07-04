@@ -35,6 +35,7 @@ pub mod tui;
 pub use answer::{StructuredAnswer, build_answer};
 pub use capabilities::{
     AgentCapability, AgentMode, AnswerTransport, InvalidReason, QuestionAgent, QuestionMechanism,
-    QuestionValidity, REGISTRY, VersionScope, capability_for, classify, classify_question,
+    QuestionTransport, QuestionValidity, REGISTRY, VersionScope, capability_for, classify,
+    classify_native, classify_question,
 };
 pub use translation::{ShapedOption, ShapedQuestion, ToolCall, build_tool_call};

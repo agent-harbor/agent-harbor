@@ -44,12 +44,12 @@ Common failure cases:
 
 ## Options
 
-| Option | Description | Default |
-| --- | --- | --- |
-| `--profile <NAME>` | Agent-owned browser profile to update | `default` |
-| `--service <chatgpt\|claude\|gemini\|grok>` | Service whose login page to open | `chatgpt` |
-| `--novnc <HOST:PORT>` | noVNC bind address for remote-view mode | `127.0.0.1:6080` |
-| `--vnc <HOST:PORT>` | VNC bind address for remote-view mode | `127.0.0.1:5900` |
+| Option                                      | Description                             | Default          |
+| ------------------------------------------- | --------------------------------------- | ---------------- |
+| `--profile <NAME>`                          | Agent-owned browser profile to update   | `default`        |
+| `--service <chatgpt\|claude\|gemini\|grok>` | Service whose login page to open        | `chatgpt`        |
+| `--novnc <HOST:PORT>`                       | noVNC bind address for remote-view mode | `127.0.0.1:6080` |
+| `--vnc <HOST:PORT>`                         | VNC bind address for remote-view mode   | `127.0.0.1:5900` |
 
 Set `AH_LOGIN_TIMEOUT_SECS` to an integer from `0` to `3600` to enforce a timeout. `0` or an unset variable means no timeout. By default the session remains open until login is detected or the user aborts with Ctrl-C.
 

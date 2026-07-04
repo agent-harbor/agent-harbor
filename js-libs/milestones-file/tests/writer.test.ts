@@ -512,7 +512,9 @@ describe('surgical single-file updates (non-destructive)', () => {
     expect(out).toContain(':phase: 0');
     expect(out).toContain(':phase: 1 (Linux)');
     expect(out).toContain('[[file:README.md][Browser-Automation/README.md]] (Session Acquisition)');
-    expect(out).toContain('while the managed profile holds a valid session. Acquiring it is the hard');
+    expect(out).toContain(
+      'while the managed profile holds a valid session. Acquiring it is the hard',
+    );
   });
 
   it('setMilestoneStatusInText changes only the targeted status', () => {

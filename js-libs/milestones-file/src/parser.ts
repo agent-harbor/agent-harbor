@@ -330,9 +330,7 @@ function asMilestoneStatus(status: string | undefined): MilestoneStatus {
   return leading as MilestoneStatus;
 }
 
-function asMilestoneComplexity(
-  complexity: string | undefined,
-): MilestoneComplexity | undefined {
+function asMilestoneComplexity(complexity: string | undefined): MilestoneComplexity | undefined {
   const normalized = complexity?.trim().toLowerCase();
   switch (normalized) {
     case 'small':

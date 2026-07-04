@@ -1492,7 +1492,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // Legacy `webui.pid` shim — only when REST is enabled, per the spec
     // (no shim should exist if no REST endpoint is being advertised).
     let webui_shim_path = if let Some(rest) = rest_endpoint.as_ref() {
-        let path = resolve_webui_shim_path(webui_pid_file.as_deref());
+        let path = resolve_configured_webui_shim_path(webui_pid_file.as_deref(), &pid_file_path);
         ah_daemon::paths::ensure_parent_dir(&path)
             .with_context(|| format!("creating parent dir for webui shim {}", path.display()))?;
         write_webui_pid_shim(
@@ -1639,6 +1639,20 @@ fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) 
 }
 
 #[cfg(unix)]
+fn resolve_configured_webui_shim_path(
+    override_path: Option<&std::path::Path>,
+    pid_file_path: &std::path::Path,
+) -> PathBuf {
+    if let Some(path) = override_path {
+        return path.to_path_buf();
+    }
+    pid_file_path
+        .parent()
+        .map(|parent| parent.join("webui.pid"))
+        .unwrap_or_else(|| resolve_webui_shim_path(None))
+}
+
+#[cfg(unix)]
 fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -1736,6 +1750,22 @@ mod tests {
         std::fs::write(&path, format!("test={test_name}\n"))
             .expect("write daemon runtime test log");
         path
+    }
+
+    #[test]
+    fn webui_shim_defaults_next_to_configured_pid_file() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let pid_file = dir.path().join("isolated-ah-home").join("daemon.pid");
+        let explicit = dir.path().join("explicit-webui.pid");
+
+        assert_eq!(
+            resolve_configured_webui_shim_path(None, &pid_file),
+            pid_file.parent().expect("pid parent").join("webui.pid")
+        );
+        assert_eq!(
+            resolve_configured_webui_shim_path(Some(&explicit), &pid_file),
+            explicit
+        );
     }
 
     fn different_pid(pid: u32) -> u32 {

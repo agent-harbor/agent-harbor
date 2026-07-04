@@ -1291,10 +1291,11 @@ mod viewmodel_tests {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    // Should have all available agents from the catalog.
-                    // The catalog has per-model entries for Claude (5 variants) and Codex
-                    // (9 variants), plus Copilot, Gemini, OpenCode, Cursor CLI, Goose, Amp.
-                    assert_eq!(options.len(), 20);
+                    assert_eq!(
+                        options.len(),
+                        vm.available_models.len(),
+                        "modal should expose every agent loaded from the catalog"
+                    );
                     // Find the "Claude Opus 4.6" that was selected
                     let test_model =
                         options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();

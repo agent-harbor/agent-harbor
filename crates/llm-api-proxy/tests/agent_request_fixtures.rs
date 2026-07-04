@@ -253,28 +253,9 @@ fn collect_fixtures(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
     }
 }
 
-/// Build the capture binary via cargo and return its path.
+/// Return the capture binary built by Cargo for this integration test.
 fn build_capture_binary() -> std::path::PathBuf {
-    let status = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "-p",
-            "llm-api-proxy",
-            "--bin",
-            "capture-agent-request-fixtures",
-        ])
-        .current_dir(repo_root())
-        .status()
-        .expect("failed to invoke cargo build");
-    assert!(status.success(), "cargo build of capture binary failed");
-
-    // The binary lands in the workspace target dir alongside the test binary.
-    // The test binary is at .../target/<profile>/deps/<test-bin>; the built
-    // binary is at .../target/<profile>/capture-agent-request-fixtures.
-    let mut dir = std::env::current_exe().expect("test exe path");
-    dir.pop(); // drop the test binary name -> .../target/<profile>/deps
-    dir.pop(); // drop `deps` -> .../target/<profile>
-    let candidate = dir.join("capture-agent-request-fixtures");
+    let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_capture-agent-request-fixtures"));
     assert!(
         candidate.exists(),
         "capture binary not found at {}",

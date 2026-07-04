@@ -907,6 +907,7 @@ fn default_runtime_import_session_reports_deferred_backend_for_non_empty_survey(
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn login_session_browser_mapping_covers_real_browser_runtime_branch() {
     assert_eq!(

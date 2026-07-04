@@ -3,8 +3,6 @@
 
 #![cfg(target_os = "macos")]
 
-use aes::Aes128;
-use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use ah_browser_detect::{
     BrowserFamily, BrowserId, BrowserProfileSurvey, BrowserSurvey, BrowserSurveyEntry,
     CookieStoreScheme, ImportBlocker, ImportCapability,
@@ -18,10 +16,7 @@ use ah_cli::login_acquisition::{
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use browser_credentials_migration::{CookieReader, chromium::ChromiumCookieStore};
-use cbc::Encryptor;
-use pbkdf2::pbkdf2_hmac;
 use rusqlite::{Connection, params};
-use sha1::Sha1;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -275,7 +270,7 @@ impl ImportFixture {
                 profile_name: "Default".to_string(),
                 profile_dir: self.source_root.join("chrome/Default"),
                 cookie_store_path: self.source_root.join("chrome/Default/Network/Cookies"),
-                oscrypt: CookieStoreScheme::ChromiumMacosKeychain,
+                oscrypt: CookieStoreScheme::ChromiumBasic,
                 import_capability: ImportCapability {
                     can_import: true,
                     blocked_by: None,
@@ -371,19 +366,18 @@ fn create_chromium_cookie_db(path: &Path, cookies: &[(&str, &str, &str)]) {
     .expect("chromium schema");
 
     for (host, name, value) in cookies {
-        let encrypted_value = encrypt_macos_chromium_cookie_value(value);
         conn.execute(
             "INSERT INTO cookies (
                 creation_utc, host_key, name, value, encrypted_value, path, expires_utc,
                 is_secure, is_httponly, last_access_utc, has_expires, is_persistent,
                 priority, samesite, source_scheme, source_port, last_update_utc,
                 source_type, has_cross_site_ancestor
-            ) VALUES (?1, ?2, ?3, '', ?4, '/', ?5, 1, 1, 0, 1, 1, 1, 1, 2, -1, 0, 0, 0)",
+            ) VALUES (?1, ?2, ?3, ?4, x'', '/', ?5, 1, 1, 0, 1, 1, 1, 1, 2, -1, 0, 0, 0)",
             params![
                 0i64,
                 host,
                 name,
-                encrypted_value,
+                value,
                 chromium_expires_utc_from_unix(FUTURE_COOKIE_EXPIRY_UNIX_SECS)
             ],
         )
@@ -393,26 +387,6 @@ fn create_chromium_cookie_db(path: &Path, cookies: &[(&str, &str, &str)]) {
 
 fn chromium_expires_utc_from_unix(unix_seconds: i64) -> i64 {
     CHROMIUM_UNIX_EPOCH_OFFSET_MICROS + unix_seconds.saturating_mul(1_000_000)
-}
-
-fn encrypt_macos_chromium_cookie_value(value: &str) -> Vec<u8> {
-    let mut key = [0u8; 16];
-    pbkdf2_hmac::<Sha1>(b"peanuts", b"saltysalt", 1003, &mut key);
-
-    let iv = [b' '; 16];
-    let cipher = Encryptor::<Aes128>::new(&key.into(), &iv.into());
-    let mut plaintext = value.as_bytes().to_vec();
-    let plaintext_len = plaintext.len();
-    let block_size = 16;
-    plaintext.resize(plaintext_len + block_size, 0);
-    let ciphertext = cipher
-        .encrypt_padded_mut::<Pkcs7>(&mut plaintext, plaintext_len)
-        .expect("encrypt macOS chromium cookie fixture")
-        .to_vec();
-
-    let mut encoded = b"v10".to_vec();
-    encoded.extend_from_slice(&ciphertext);
-    encoded
 }
 
 fn create_firefox_cookie_db(path: &Path, cookies: &[(&str, &str, &str)]) {
