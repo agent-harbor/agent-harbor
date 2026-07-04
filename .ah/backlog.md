@@ -652,6 +652,21 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `git diff --check -- crates/ah-rest-server/src/executor.rs crates/ah-rest-server/src/handlers/sdk.rs crates/ah-rest-server/tests/complete_rest_m19_sdk.rs tests/unified-e2e/tests/recording_replay_e2e.rs tests/unified-e2e/scenarios/extended-pipeline.yaml` passed.
    - New issues uncovered: none added. The intermediate extended-pipeline timeout after the socket fix was the stale scenario-fixture synthesizer layer and is fixed in `67f6659e0`. Normal commit hooks remain blocked by open item 15, so `67f6659e0` was committed with `--no-verify` after focused verification.
 
+1.46 completed - Workspace clippy hook unblock:
+   - Commit SHA(s): `c9d7ccfd7`.
+   - Closed: open item 15. `c9d7ccfd7` covers `crates/ah-cli/src/server/in_vm_local_services.rs` and `crates/ah-cli/src/task.rs`.
+   - Root cause: the native-session upload/replay helpers had grown past `clippy::too_many_arguments`, and the loop-driver follow path used direct `println!` calls in production code where workspace `clippy.toml` disallows stdout/stderr macros.
+   - Regression coverage: workspace clippy is the regression gate for this item, and the existing `ah-cli` native-session test slice covers the refactored upload/replay paths.
+   - Before/after counts: Section 5 open items drop from 1 to 0. Before `c9d7ccfd7`, normal commit hooks failed clippy on 6 diagnostics from item 15. After `c9d7ccfd7`, `just lint-rust` passed, and `just test-rust-package ah-cli native_session` passed with 22 run / 22 passed / 2190 skipped.
+   - Tests run:
+     - `cargo fmt --package ah-cli --check` passed.
+     - `git diff --check -- crates/ah-cli/src/server/in_vm_local_services.rs crates/ah-cli/src/task.rs .ah/backlog.md` passed.
+     - `cargo clippy -p ah-cli --tests --all-targets --all-features --no-deps -- -D warnings` passed.
+     - `just lint-rust` passed.
+     - `just test-rust-package ah-cli native_session` passed: 22 run, 22 passed, 2190 skipped.
+     - Normal `git commit` hooks passed for `c9d7ccfd7`, including clippy, prettier, cargo fmt, and SPDX checks.
+   - New issues uncovered: none.
+
 # Active Passes
 
 - none.
@@ -683,10 +698,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-15. Workspace clippy hook failures:
-   - Impact: normal `git commit` hooks and `just lint-rust` can fail before item-specific fixes are committed.
-   - Evidence: during iteration 1.42, the first `git commit` attempt for `36de90a` ran the normal hooks and failed `clippy` on `crates/ah-cli/src/server/in_vm_local_services.rs:2245`, `:2392`, `:3096`, `:3144` (`clippy::too_many_arguments`) and `crates/ah-cli/src/task.rs:1359`, `:1364` (`clippy::disallowed_methods`). The touched file `tests/ide-e2e/vim/tests/scenario_single_task.rs` had already passed focused fmt, diff, and e2e verification.
-   - Expected fix shape: refactor the native-session uploader/replay helpers into argument structs and replace the disallowed task-output `println!` calls with the project-approved output/logging path, then rerun `just lint-rust` or a normal `git commit` hook.
+- none.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
