@@ -1390,15 +1390,15 @@ impl TaskCreateArgs {
 
                 if self.follow {
                     if let Some(session_id) = response.session_ids.first() {
-                        println!(
+                        write_stdout_line(format!(
                             "Task {} started via loop driver. Follow startup session: ah session show {}",
                             response.task_id, session_id
-                        );
+                        ))?;
                     } else {
-                        println!(
+                        write_stdout_line(format!(
                             "Task {} started via loop driver. Follow it with: ah task get {}",
                             response.task_id, response.task_id
-                        );
+                        ))?;
                     }
                 }
 

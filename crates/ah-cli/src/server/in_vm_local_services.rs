@@ -2212,7 +2212,7 @@ impl Drop for NativeSessionUploadGuard {
     }
 }
 
-fn spawn_native_session_event_uploader(
+struct NativeSessionUploadConfig {
     session_id: String,
     agent: AgentSoftware,
     session_root: PathBuf,
@@ -2220,21 +2220,24 @@ fn spawn_native_session_event_uploader(
     uploader: Arc<AhrUploader>,
     upload_seq: Arc<AtomicU64>,
     drop_target: Option<AgentPrivilegeWrapper>,
+}
+
+struct NativeSessionUploadWorker {
+    config: NativeSessionUploadConfig,
+    stop: Arc<AtomicBool>,
+}
+
+fn spawn_native_session_event_uploader(
+    config: NativeSessionUploadConfig,
 ) -> Option<NativeSessionUploadGuard> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_task = stop.clone();
+    let worker = NativeSessionUploadWorker {
+        config,
+        stop: stop_for_task,
+    };
     let handle = tokio::spawn(async move {
-        run_native_session_event_uploader(
-            session_id,
-            agent,
-            session_root,
-            expected_cwd,
-            uploader,
-            upload_seq,
-            stop_for_task,
-            drop_target,
-        )
-        .await;
+        run_native_session_event_uploader(worker).await;
     });
     Some(NativeSessionUploadGuard {
         stop,
@@ -2242,33 +2245,24 @@ fn spawn_native_session_event_uploader(
     })
 }
 
-async fn run_native_session_event_uploader(
-    session_id: String,
-    agent: AgentSoftware,
-    session_root: PathBuf,
-    expected_cwd: Option<PathBuf>,
-    uploader: Arc<AhrUploader>,
-    upload_seq: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    drop_target: Option<AgentPrivilegeWrapper>,
-) {
-    if let Some(target) = drop_target {
-        run_native_session_event_uploader_via_child(
-            session_id,
-            agent,
-            session_root,
-            expected_cwd,
-            uploader,
-            upload_seq,
-            stop,
-            target,
-        )
-        .await;
+async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
+    if worker.config.drop_target.is_some() {
+        run_native_session_event_uploader_via_child(worker).await;
         return;
     }
 
     use ah_agents::session_watchers::SessionFileWatcher;
 
+    let NativeSessionUploadWorker { config, stop } = worker;
+    let NativeSessionUploadConfig {
+        session_id,
+        agent,
+        session_root,
+        expected_cwd,
+        uploader,
+        upload_seq,
+        drop_target: _,
+    } = config;
     let upload_started_at = std::time::SystemTime::now();
     if !wait_for_native_session_root(&session_id, agent, &session_root, &stop).await {
         return;
@@ -2366,17 +2360,17 @@ async fn run_native_session_event_uploader(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
     }
 
-    let replayed = replay_native_session_files(
-        &session_id,
+    let replayed = replay_native_session_files(NativeSessionReplayConfig {
+        session_id: &session_id,
         agent,
-        &session_root,
-        uploader.as_ref(),
-        upload_seq.as_ref(),
+        session_root: &session_root,
+        uploader: uploader.as_ref(),
+        upload_seq: upload_seq.as_ref(),
         seen_events,
-        Some(upload_started_at),
-        &replay_start_offsets,
-        expected_cwd.as_deref(),
-    )
+        replay_cutoff: Some(upload_started_at),
+        replay_start_offsets: &replay_start_offsets,
+        expected_cwd: expected_cwd.as_deref(),
+    })
     .await;
     if replayed > 0 {
         info!(
@@ -2389,16 +2383,20 @@ async fn run_native_session_event_uploader(
     }
 }
 
-async fn run_native_session_event_uploader_via_child(
-    session_id: String,
-    agent: AgentSoftware,
-    session_root: PathBuf,
-    expected_cwd: Option<PathBuf>,
-    uploader: Arc<AhrUploader>,
-    upload_seq: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    drop_target: AgentPrivilegeWrapper,
-) {
+async fn run_native_session_event_uploader_via_child(worker: NativeSessionUploadWorker) {
+    let NativeSessionUploadWorker { config, stop } = worker;
+    let NativeSessionUploadConfig {
+        session_id,
+        agent,
+        session_root,
+        expected_cwd,
+        uploader,
+        upload_seq,
+        drop_target,
+    } = config;
+    let Some(drop_target) = drop_target else {
+        return;
+    };
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
     let upload_started_at = std::time::SystemTime::now();
     let replay_cutoff_ms = native_session_replay_cutoff_ms(upload_started_at);
@@ -2492,17 +2490,17 @@ async fn run_native_session_event_uploader_via_child(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
     }
 
-    let replayed = replay_native_session_files_via_child(
-        &session_id,
+    let replayed = replay_native_session_files_via_child(NativeSessionReplayViaChildConfig {
+        session_id: &session_id,
         agent,
-        &session_root,
-        uploader.as_ref(),
-        upload_seq.as_ref(),
+        session_root: &session_root,
+        uploader: uploader.as_ref(),
+        upload_seq: upload_seq.as_ref(),
         seen_events,
-        &drop_target,
+        drop_target: &drop_target,
         replay_cutoff_ms,
-        expected_cwd.as_deref(),
-    )
+        expected_cwd: expected_cwd.as_deref(),
+    })
     .await;
     if replayed > 0 {
         info!(
@@ -3093,35 +3091,53 @@ fn native_session_cwd_matches(declared_cwd: &Path, expected_cwd: &Path) -> bool 
     }
 }
 
-async fn replay_native_session_files(
-    session_id: &str,
+struct NativeSessionReplayConfig<'a> {
+    session_id: &'a str,
     agent: AgentSoftware,
-    session_root: &Path,
-    uploader: &AhrUploader,
-    upload_seq: &AtomicU64,
+    session_root: &'a Path,
+    uploader: &'a AhrUploader,
+    upload_seq: &'a AtomicU64,
     seen_events: NativeSessionSeenSet,
     replay_cutoff: Option<std::time::SystemTime>,
-    replay_start_offsets: &HashMap<PathBuf, u64>,
-    expected_cwd: Option<&Path>,
-) -> usize {
+    replay_start_offsets: &'a HashMap<PathBuf, u64>,
+    expected_cwd: Option<&'a Path>,
+}
+
+async fn replay_native_session_files(config: NativeSessionReplayConfig<'_>) -> usize {
     let mut uploaded = 0usize;
-    for path in find_vm_native_session_files(session_root, agent, expected_cwd, replay_cutoff) {
-        let replay_start_offset = replay_start_offsets
+    for path in find_vm_native_session_files(
+        config.session_root,
+        config.agent,
+        config.expected_cwd,
+        config.replay_cutoff,
+    ) {
+        let replay_start_offset = config
+            .replay_start_offsets
             .get(&path)
             .copied()
-            .unwrap_or_else(|| native_session_replay_start_offset(&path, replay_cutoff));
-        match collect_unseen_native_session_file_events(agent, &path, seen_events.clone()).await {
+            .unwrap_or_else(|| native_session_replay_start_offset(&path, config.replay_cutoff));
+        match collect_unseen_native_session_file_events(
+            config.agent,
+            &path,
+            config.seen_events.clone(),
+        )
+        .await
+        {
             Ok(events) => {
                 for event in
                     native_session_filter_replay_events_after_offset(events, replay_start_offset)
                 {
-                    match upload_native_session_file_event(uploader, session_id, upload_seq, &event)
-                    {
+                    match upload_native_session_file_event(
+                        config.uploader,
+                        config.session_id,
+                        config.upload_seq,
+                        &event,
+                    ) {
                         Ok(Some(_)) => uploaded += 1,
                         Ok(None) => {}
                         Err(err) => warn!(
                             component = "in-vm-local-services",
-                            session_id,
+                            session_id = config.session_id,
                             path = %path.display(),
                             error = %err,
                             "SC8: failed to encode native session event during final replay"
@@ -3131,7 +3147,7 @@ async fn replay_native_session_files(
             }
             Err(err) => warn!(
                 component = "in-vm-local-services",
-                session_id,
+                session_id = config.session_id,
                 path = %path.display(),
                 error = %err,
                 "SC8: failed to replay native session file during final sweep"
@@ -3141,32 +3157,36 @@ async fn replay_native_session_files(
     uploaded
 }
 
-async fn replay_native_session_files_via_child(
-    session_id: &str,
+struct NativeSessionReplayViaChildConfig<'a> {
+    session_id: &'a str,
     agent: AgentSoftware,
-    session_root: &Path,
-    uploader: &AhrUploader,
-    upload_seq: &AtomicU64,
+    session_root: &'a Path,
+    uploader: &'a AhrUploader,
+    upload_seq: &'a AtomicU64,
     seen_events: NativeSessionSeenSet,
-    drop_target: &AgentPrivilegeWrapper,
+    drop_target: &'a AgentPrivilegeWrapper,
     replay_cutoff_ms: Option<u64>,
-    expected_cwd: Option<&Path>,
+    expected_cwd: Option<&'a Path>,
+}
+
+async fn replay_native_session_files_via_child(
+    config: NativeSessionReplayViaChildConfig<'_>,
 ) -> usize {
     let mut child = match spawn_native_session_events_child(
-        agent,
-        session_root,
+        config.agent,
+        config.session_root,
         false,
-        Some(drop_target),
+        Some(config.drop_target),
         std::process::Stdio::piped(),
-        replay_cutoff_ms,
-        expected_cwd,
+        config.replay_cutoff_ms,
+        config.expected_cwd,
     ) {
         Ok(child) => child,
         Err(err) => {
             warn!(
                 component = "in-vm-local-services",
-                session_id,
-                agent = ?agent,
+                session_id = config.session_id,
+                agent = ?config.agent,
                 error = %err,
                 "SC8: failed to spawn dropped native session replay reader"
             );
@@ -3176,7 +3196,8 @@ async fn replay_native_session_files_via_child(
     let Some(stdout) = child.stdout.take() else {
         warn!(
             component = "in-vm-local-services",
-            session_id, "SC8: dropped native session replay reader started without stdout pipe"
+            session_id = config.session_id,
+            "SC8: dropped native session replay reader started without stdout pipe"
         );
         let _ = child.start_kill();
         let _ = child.wait().await;
@@ -3184,8 +3205,8 @@ async fn replay_native_session_files_via_child(
     };
     let stderr_task = child.stderr.take().map(|stderr| {
         tokio::spawn(log_native_session_child_stderr(
-            session_id.to_string(),
-            agent,
+            config.session_id.to_string(),
+            config.agent,
             stderr,
         ))
     });
@@ -3195,10 +3216,10 @@ async fn replay_native_session_files_via_child(
         match lines.next_line().await {
             Ok(Some(line)) => {
                 match upload_native_session_event_line_once(
-                    uploader,
-                    session_id,
-                    upload_seq,
-                    seen_events.as_ref(),
+                    config.uploader,
+                    config.session_id,
+                    config.upload_seq,
+                    config.seen_events.as_ref(),
                     &line,
                 )
                 .await
@@ -3207,7 +3228,7 @@ async fn replay_native_session_files_via_child(
                     Ok(false) => {}
                     Err(err) => warn!(
                         component = "in-vm-local-services",
-                        session_id,
+                        session_id = config.session_id,
                         error = %err,
                         "SC8: failed to replay native event from dropped reader"
                     ),
@@ -3217,7 +3238,7 @@ async fn replay_native_session_files_via_child(
             Err(err) => {
                 warn!(
                     component = "in-vm-local-services",
-                    session_id,
+                    session_id = config.session_id,
                     error = %err,
                     "SC8: failed to read dropped native session replay stdout"
                 );
@@ -3229,13 +3250,13 @@ async fn replay_native_session_files_via_child(
         Ok(Ok(status)) if status.success() => {}
         Ok(Ok(status)) => warn!(
             component = "in-vm-local-services",
-            session_id,
+            session_id = config.session_id,
             status = %status,
             "SC8: dropped native session replay reader exited unsuccessfully"
         ),
         Ok(Err(err)) => warn!(
             component = "in-vm-local-services",
-            session_id,
+            session_id = config.session_id,
             error = %err,
             "SC8: failed to wait for dropped native session replay reader"
         ),
@@ -3243,7 +3264,8 @@ async fn replay_native_session_files_via_child(
             let _ = child.start_kill();
             warn!(
                 component = "in-vm-local-services",
-                session_id, "SC8: timed out waiting for dropped native session replay reader"
+                session_id = config.session_id,
+                "SC8: timed out waiting for dropped native session replay reader"
             );
         }
     }
@@ -4498,15 +4520,15 @@ impl LocalServices for InVmLocalServices {
         };
         let native_session_upload = live_uploader.as_ref().and_then(|uploader| {
             native_session_agent.zip(native_session_root).and_then(|(agent, session_root)| {
-                spawn_native_session_event_uploader(
-                    session_id.clone(),
+                spawn_native_session_event_uploader(NativeSessionUploadConfig {
+                    session_id: session_id.clone(),
                     agent,
                     session_root,
-                    cwd_override.clone(),
-                    uploader.clone(),
-                    upload_seq.clone(),
-                    drop_target.clone(),
-                )
+                    expected_cwd: cwd_override.clone(),
+                    uploader: uploader.clone(),
+                    upload_seq: upload_seq.clone(),
+                    drop_target: drop_target.clone(),
+                })
             })
         });
         let live_ahr_upload = live_uploader.as_ref().map(|uploader| {
