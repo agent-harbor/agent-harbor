@@ -181,39 +181,19 @@ async fn probe_agent_models_inner(
                 // Check if this is the response to our request
                 if val.get("id") == Some(&json!(2)) {
                     if let Some(result) = val.get("result") {
-                        if let Some(models_block) = result.get("models") {
-                            if let Some(arr) =
-                                models_block.get("availableModels").and_then(|v| v.as_array())
-                            {
-                                for m in arr {
-                                    if let Some(model_id) =
-                                        m.get("modelId").and_then(|v| v.as_str())
-                                    {
-                                        let name = m
-                                            .get("name")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or(model_id)
-                                            .to_string();
-                                        let description = m
-                                            .get("description")
-                                            .and_then(|v| v.as_str())
-                                            .map(|s| s.to_string());
-                                        models.push(ModelInfo {
-                                            model_id: model_id.to_string(),
-                                            name,
-                                            description,
-                                        });
-                                    }
-                                }
-                            } else {
-                                tracing::warn!(
-                                    %prefix,
-                                    ?models_block,
-                                    "models.availableModels missing or not array"
-                                );
-                            }
+                        models = extract_models_from_session_result(result);
+                        if models.is_empty() {
+                            tracing::warn!(
+                                %prefix,
+                                ?result,
+                                "session/new result did not include models or model configOptions"
+                            );
                         } else {
-                            tracing::warn!(%prefix, "models field missing in session/new result");
+                            tracing::debug!(
+                                %prefix,
+                                count = models.len(),
+                                "extracted models from session/new result"
+                            );
                         }
                     } else {
                         tracing::warn!(%prefix, ?val, "result field missing in session/new response");
@@ -241,6 +221,46 @@ async fn probe_agent_models_inner(
     Ok((models, agent_name))
 }
 
+fn extract_models_from_session_result(result: &Value) -> Vec<ModelInfo> {
+    if let Some(arr) = result
+        .get("models")
+        .and_then(|models| models.get("availableModels"))
+        .and_then(|v| v.as_array())
+    {
+        return arr.iter().filter_map(model_info_from_acp_model).collect();
+    }
+
+    result
+        .get("configOptions")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .find(|option| option.get("id").and_then(|v| v.as_str()) == Some("model"))
+        .and_then(|option| option.get("options").and_then(|v| v.as_array()))
+        .into_iter()
+        .flatten()
+        .filter_map(model_info_from_config_option)
+        .collect()
+}
+
+fn model_info_from_acp_model(value: &Value) -> Option<ModelInfo> {
+    let model_id = value.get("modelId").and_then(|v| v.as_str())?;
+    Some(ModelInfo {
+        model_id: model_id.to_string(),
+        name: value.get("name").and_then(|v| v.as_str()).unwrap_or(model_id).to_string(),
+        description: value.get("description").and_then(|v| v.as_str()).map(str::to_string),
+    })
+}
+
+fn model_info_from_config_option(value: &Value) -> Option<ModelInfo> {
+    let model_id = value.get("value").and_then(|v| v.as_str())?;
+    Some(ModelInfo {
+        model_id: model_id.to_string(),
+        name: value.get("name").and_then(|v| v.as_str()).unwrap_or(model_id).to_string(),
+        description: value.get("description").and_then(|v| v.as_str()).map(str::to_string),
+    })
+}
+
 /// Ensure the probe child process is terminated before returning.
 /// Uses a timeout to prevent hanging if the process doesn't respond to SIGKILL.
 async fn shutdown_probe_child(child: &mut tokio::process::Child) {
@@ -251,5 +271,62 @@ async fn shutdown_probe_child(child: &mut tokio::process::Child) {
     // Wait with timeout to prevent hanging on zombie processes or slow cleanup
     if timeout(SHUTDOWN_TIMEOUT, child.wait()).await.is_err() {
         tracing::warn!("Timed out waiting for probe child to exit after kill");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_models_from_acp_models_state() {
+        let result = json!({
+            "models": {
+                "currentModelId": "provider/model-a",
+                "availableModels": [
+                    {
+                        "modelId": "provider/model-a",
+                        "name": "Model A",
+                        "description": "Primary model"
+                    }
+                ]
+            }
+        });
+
+        let models = extract_models_from_session_result(&result);
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "provider/model-a");
+        assert_eq!(models[0].name, "Model A");
+        assert_eq!(models[0].description.as_deref(), Some("Primary model"));
+    }
+
+    #[test]
+    fn extracts_models_from_opencode_config_options() {
+        let result = json!({
+            "configOptions": [
+                {
+                    "id": "mode",
+                    "options": [{"value": "build", "name": "build"}]
+                },
+                {
+                    "id": "model",
+                    "currentValue": "test-proxy/test-model",
+                    "options": [
+                        {
+                            "value": "test-proxy/test-model",
+                            "name": "Test Provider/test-model"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let models = extract_models_from_session_result(&result);
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "test-proxy/test-model");
+        assert_eq!(models[0].name, "Test Provider/test-model");
+        assert_eq!(models[0].description, None);
     }
 }

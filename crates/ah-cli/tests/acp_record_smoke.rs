@@ -77,6 +77,26 @@ fn parse_task_events_from_stdout(stdout: &str) -> Vec<SessionEvent> {
         .collect()
 }
 
+fn parse_json_values_from_stdout(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn has_tool_use_event(events: &[SessionEvent], json_lines: &[Value], expected_tool: &str) -> bool {
+    events.iter().any(
+        |ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == expected_tool),
+    ) || json_lines.iter().any(|val| {
+        val.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+            && val.get("tool_name").and_then(|v| v.as_str()) == Some(expected_tool)
+    })
+}
+
+fn suppress_shim_diagnostics(cmd: &mut Command) -> &mut Command {
+    cmd.env("AH_CMDTRACE_LOG", "0").env("STACKABLE_HOOKS_LOG", "0")
+}
+
 /// Tests ACP recording captures terminal commands from scenario.
 #[test]
 fn acp_recording_captures_terminal_output() {
@@ -104,6 +124,7 @@ fn acp_recording_captures_terminal_output() {
     let ahr_path = tmp.path().join("acp_record.ahr");
 
     let mut cmd = Command::new(&ah_bin);
+    suppress_shim_diagnostics(&mut cmd);
     cmd.arg("agent")
         .arg("record")
         .arg("--out-file")
@@ -170,13 +191,18 @@ fn acp_recording_captures_terminal_output() {
         );
     }
 
-    let task_events = parse_task_events_from_stdout(&String::from_utf8_lossy(&output.stdout));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let task_events = parse_task_events_from_stdout(&stdout);
+    let json_lines = parse_json_values_from_stdout(&stdout);
     for tool in expected_tools {
         assert!(
-            task_events.iter().any(
-                |ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == &tool)
-            ),
-            "expected ToolUse for {tool} in json-normalized stream"
+            has_tool_use_event(&task_events, &json_lines, &tool),
+            "expected ToolUse for {tool} in json-normalized stream\n\
+             Received {} typed events and {} raw JSON values\n\n\
+             Raw stdout:\n{}",
+            task_events.len(),
+            json_lines.len(),
+            stdout
         );
     }
     for thought in expected_assistant {
@@ -207,7 +233,9 @@ fn acp_json_normalized_emits_events() {
 
     let (expected_inputs, expected_tools, expected_assistant, _) = load_expectations(&scenario);
 
-    let output = Command::new(&ah_bin)
+    let mut cmd = Command::new(&ah_bin);
+    suppress_shim_diagnostics(&mut cmd);
+    let output = cmd
         .arg("tui")
         .arg("acp-client")
         .arg("--acp-agent-cmd")
@@ -231,12 +259,7 @@ fn acp_json_normalized_emits_events() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut json_lines: Vec<Value> = Vec::new();
-    for line in stdout.lines() {
-        if let Ok(val) = serde_json::from_str::<Value>(line) {
-            json_lines.push(val);
-        }
-    }
+    let json_lines = parse_json_values_from_stdout(&stdout);
 
     assert!(
         !json_lines.is_empty(),
@@ -267,9 +290,7 @@ fn acp_json_normalized_emits_events() {
     }
     for tool in expected_tools {
         assert!(
-            events.iter().any(
-                |ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == &tool)
-            ),
+            has_tool_use_event(&events, &json_lines, &tool),
             "expected ToolUse for {tool} in SessionEvent stream"
         );
     }

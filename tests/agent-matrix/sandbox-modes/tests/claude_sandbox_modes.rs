@@ -75,6 +75,7 @@ fn prepare_workspace() -> anyhow::Result<TempDir> {
 }
 
 /// Identifier for the columns of the sandbox-mode matrix.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 enum SandboxMode {
     /// Default: `ah claude` with no extra sandbox flags. Sandbox is ON by
@@ -220,9 +221,10 @@ fn run_cell(mode: SandboxMode) {
 // on Windows — the shim crate is not in the Windows build's
 // `CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS` list, so the binary isn't
 // present and the tests panic with "claude-uid-check-shim missing".
-// Cfg-gate the whole sandbox-mode cell trio to unix so the Windows
-// build can stay green; they continue to run on Linux/macOS.
-#[cfg(unix)]
+// Cfg-gate the sandboxed cells to Linux: they assert user-namespace
+// behavior and rely on the Linux sandbox implementation, not macOS
+// Seatbelt.
+#[cfg(target_os = "linux")]
 #[test]
 fn cell_claude_default_sandbox() {
     run_cell(SandboxMode::Default);
@@ -238,7 +240,7 @@ fn cell_claude_no_sandbox() {
 
 /// Reviewer-style cell: sandbox on, network allowed via slirp4netns. Verifies
 /// the network-allow path still wraps claude correctly.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn cell_claude_allow_network() {
     run_cell(SandboxMode::AllowNetwork);
@@ -261,11 +263,9 @@ fn cell_claude_allow_network() {
 // invariant (`real_uid real_uid 1` identity mapping vs the older
 // `0 real_uid 1` flip).  That mapping concept does not exist on
 // Windows, and `nix::unistd::getuid()` does not compile in the
-// Windows build of the `nix` crate.  Gate the cell to `cfg(unix)` so
-// the Windows build is green; the cell continues to exercise the
-// invariant on the Linux/macOS paths that actually have user
-// namespaces.
-#[cfg(unix)]
+// Windows build of the `nix` crate. Gate the cell to Linux, where the
+// user-namespace invariant exists.
+#[cfg(target_os = "linux")]
 #[test]
 fn cell_claude_default_sandbox_runs_as_real_uid() {
     let Some(stdout) = run_cell_capturing_opt(SandboxMode::Default) else {

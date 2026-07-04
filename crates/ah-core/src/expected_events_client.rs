@@ -170,8 +170,10 @@ impl ShieldingEventData {
 
 /// Data for an LLM API call notification (full request tracking).
 ///
-/// This mirrors the type in llm-api-proxy for SSZ compatibility.
-/// Currently only used to keep the SSZ union index aligned.
+/// This mirrors the type in llm-api-proxy for SSZ compatibility. Keep this
+/// struct in lockstep with the proxy-side wire type; SSZ struct decoding is
+/// positional, so missing fields cause the recorder to drop live LLM request
+/// notifications before they can be written to AHR.
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct LlmApiCallData {
     /// Session identifier (UTF-8 encoded)
@@ -210,6 +212,33 @@ pub struct LlmApiCallData {
     /// proxy may switch credentials mid-session under throttling, so the
     /// account is per-request and drives per-subscription cost attribution.
     pub serving_credential_account: Vec<u8>,
+}
+
+impl LlmApiCallData {
+    /// Get the session ID as a string.
+    pub fn session_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.session_id)
+    }
+
+    /// Get the model as a string.
+    pub fn model_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.model)
+    }
+
+    /// Get the response summary as a string.
+    pub fn response_summary_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.response_summary)
+    }
+
+    /// Proxy-attributable wait time for this request, in milliseconds.
+    pub fn proxy_wait_ms(&self) -> u64 {
+        self.credential_wait_ms.saturating_add(self.rate_limit_wait_ms)
+    }
+
+    /// Model-attributable wait time for this request, in milliseconds.
+    pub fn model_wait_ms(&self) -> u64 {
+        self.latency_ms.saturating_sub(self.proxy_wait_ms())
+    }
 }
 
 /// Data for a sub-agent boundary notification.
@@ -597,6 +626,47 @@ mod tests {
         } else {
             panic!("Expected Shielding variant");
         }
+    }
+
+    /// Test SSZ encoding and decoding of ExpectedEventRequest::LlmApiCall.
+    ///
+    /// The proxy emits this variant on the live notification socket. The
+    /// recorder-side mirror must include the timing fields the proxy added for
+    /// wait-time analytics, otherwise SSZ decode fails and the recorder silently
+    /// loses the request event.
+    #[test]
+    fn test_expected_event_request_llm_api_call_roundtrip_with_timing_fields() {
+        let data = LlmApiCallData {
+            session_id: b"api.anthropic.com".to_vec(),
+            model: b"claude-3-5-sonnet-20241022".to_vec(),
+            message_count: 1,
+            has_tool_calls: false,
+            input_tokens: 11,
+            output_tokens: 7,
+            raw_usage_json: br#"{"input_tokens":11,"output_tokens":7}"#.to_vec(),
+            response_summary: b"hi".to_vec(),
+            received_at_ns: 1_706_400_002_000_000_000,
+            request_started_at_ns: 1_706_400_000_000_000_000,
+            latency_ms: 2_000,
+            credential_wait_ms: 300,
+            rate_limit_wait_ms: 500,
+            serving_credential_account: b"primary".to_vec(),
+        };
+        let request = ExpectedEventRequest::LlmApiCall(data.clone());
+
+        let encoded = request.as_ssz_bytes();
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode LlmApiCall");
+
+        assert_eq!(decoded, request);
+        let ExpectedEventRequest::LlmApiCall(decoded) = decoded else {
+            panic!("expected LlmApiCall variant");
+        };
+        assert_eq!(decoded.session_id_str().unwrap(), "api.anthropic.com");
+        assert_eq!(decoded.model_str().unwrap(), "claude-3-5-sonnet-20241022");
+        assert_eq!(decoded.response_summary_str().unwrap(), "hi");
+        assert_eq!(decoded.proxy_wait_ms(), 800);
+        assert_eq!(decoded.model_wait_ms(), 1_200);
+        assert_eq!(decoded.serving_credential_account, b"primary");
     }
 
     /// Test SSZ encoding and decoding of ExpectedEventResponse::Ack.

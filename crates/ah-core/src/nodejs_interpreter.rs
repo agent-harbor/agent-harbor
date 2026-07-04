@@ -521,43 +521,61 @@ fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
 /// Returns the path to the `electron-app/` directory if it exists and is built
 /// (i.e., contains `dist-electron/index.js`).
 fn find_dev_app_dir() -> Option<PathBuf> {
-    // Try walking up from the current executable (works for `cargo run`)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = walk_up_for_app_dir(&exe) {
-            return Some(dir);
+    // Prefer CWD so an unbuilt checkout cannot accidentally borrow a built
+    // app directory from the current executable's checkout.
+    if let Ok(cwd) = std::env::current_dir() {
+        match find_app_dir_from(cwd.as_path()) {
+            AppDirSearch::Found(dir) => return Some(dir),
+            AppDirSearch::Unbuilt => return None,
+            AppDirSearch::Missing => {}
         }
     }
 
-    // Also try from CWD (works when running binary directly from workspace)
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(dir) = check_dir_for_app(&cwd) {
-            return Some(dir);
-        }
-        if let Some(dir) = walk_up_for_app_dir(cwd.as_path()) {
+    // Try walking up from the current executable (works for `cargo run`).
+    if let Ok(exe) = std::env::current_exe() {
+        if let AppDirSearch::Found(dir) = find_app_dir_from(&exe) {
             return Some(dir);
         }
     }
 
     None
+}
+
+enum AppDirSearch {
+    Found(PathBuf),
+    Unbuilt,
+    Missing,
 }
 
 /// Walk up from a starting path looking for an electron-app/ directory.
-fn walk_up_for_app_dir(start: &Path) -> Option<PathBuf> {
-    let mut dir = start.parent()?;
+fn find_app_dir_from(start: &Path) -> AppDirSearch {
+    let mut dir = if start.is_dir() {
+        start
+    } else {
+        let Some(parent) = start.parent() else {
+            return AppDirSearch::Missing;
+        };
+        parent
+    };
+
     for _ in 0..6 {
-        if let Some(app_dir) = check_dir_for_app(dir) {
-            return Some(app_dir);
+        match check_dir_for_app(dir) {
+            AppDirSearch::Missing => {}
+            result => return result,
         }
-        dir = dir.parent()?;
+        let Some(parent) = dir.parent() else {
+            return AppDirSearch::Missing;
+        };
+        dir = parent;
     }
-    None
+    AppDirSearch::Missing
 }
 
 /// Check if a directory contains a built electron-app/.
-fn check_dir_for_app(dir: &Path) -> Option<PathBuf> {
+fn check_dir_for_app(dir: &Path) -> AppDirSearch {
     let electron_app_dir = dir.join("electron-app");
     if !electron_app_dir.is_dir() {
-        return None;
+        return AppDirSearch::Missing;
     }
 
     let app_entry = electron_app_dir.join("dist-electron").join("index.js");
@@ -567,10 +585,10 @@ fn check_dir_for_app(dir: &Path) -> Option<PathBuf> {
              Run: cd electron-app && npm run build:dev",
             electron_app_dir.display()
         );
-        return None;
+        return AppDirSearch::Unbuilt;
     }
 
-    Some(electron_app_dir)
+    AppDirSearch::Found(electron_app_dir)
 }
 
 /// Find the Electron binary from node_modules in a dev workspace.

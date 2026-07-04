@@ -1259,10 +1259,10 @@ mod request_capture_record_tests {
             raw_usage_json: serde_json::to_vec(&raw_usage_json).expect("usage json"),
             response_summary: b"ok".to_vec(),
             received_at_ns: 2_000_000_000,
-            request_started_at_ns: 0,
-            latency_ms: 0,
-            credential_wait_ms: 0,
-            rate_limit_wait_ms: 0,
+            request_started_at_ns: 1_000_000_000,
+            latency_ms: 250,
+            credential_wait_ms: 25,
+            rate_limit_wait_ms: 50,
             serving_credential_account: b"primary".to_vec(),
         }
     }
