@@ -254,6 +254,19 @@ impl RestAcpClient {
         self.pending_questions.lock().await.contains_key(request_id)
     }
 
+    /// Test-only: install a pending-question release sender directly, standing in
+    /// for the one [`RestAcpClient::request_permission`] registers when a live
+    /// agent parks. Lets the blocking-question bridge tests exercise the release
+    /// path without a real ACP agent holding the RPC.
+    #[cfg(test)]
+    pub(crate) async fn insert_pending_question_for_test(
+        &self,
+        request_id: &str,
+        sender: oneshot::Sender<BlockingAnswer>,
+    ) {
+        self.pending_questions.lock().await.insert(request_id.to_string(), sender);
+    }
+
     /// Register a working directory for a session.
     ///
     /// This must be called before the session can perform file or terminal operations.

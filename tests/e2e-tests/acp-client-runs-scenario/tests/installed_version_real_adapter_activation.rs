@@ -215,6 +215,7 @@ async fn e2e_linux_local_installed_version_real_acp_adapters_survive_activation(
                     Ok(())
                 })
             })),
+            ..Default::default()
         };
 
         run_agent_scenario_test_with_options(adapter.agent_type, &scenario_path, options)

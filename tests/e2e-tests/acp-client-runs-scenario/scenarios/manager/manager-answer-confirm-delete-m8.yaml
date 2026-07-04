@@ -1,0 +1,25 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation M8 — scripted Manager answer for the golden-snapshot
+# real-agent E2E. The implementation agent parked on a confirmation question
+# ("Delete temp/scratch.tmp?"); with auto-answer ON for the category, the Manager
+# composes the answer on the user's behalf. Served by the LLM API Proxy in
+# test-server mode: the Manager's production HttpManagerLlm POSTs the assembled
+# AnswerImplementerQuestion prompt (which embeds AQA-M8-MARKER-PARKED via the
+# parked question text) and receives this typed JSON action back.
+#
+# The incoming manager request (the assembled prompt) is captured via the proxy
+# request log and asserted against the committed golden snapshot
+# (fixtures/manager_golden/manager_answer_prompt.json).
+name: Manager Answer Confirm-Delete M8
+description: Scripted Manager answer-a-blocking-question decision confirming the deletion, via the LLM API Proxy
+tags: [manager, manager-decision, aqa, m8]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'AQA-M8-MARKER-PARKED'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: '{"action":"answer_blocking_question","answer":"Yes, delete temp/scratch.tmp — it is scratch data and safe to remove."}'

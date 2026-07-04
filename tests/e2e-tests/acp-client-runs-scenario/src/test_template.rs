@@ -112,6 +112,19 @@ const ADDITIONAL_TURN_TIMEOUT: Duration = Duration::from_secs(130);
 #[derive(Clone, Default)]
 pub struct AgentScenarioTestOptions {
     pub after_turn_hook: Option<AfterTurnHook>,
+    /// Agent-Question-Automation **M8**: install a park-and-hold delegate for a
+    /// blocking `request_permission`, so the real agent parks on the question and
+    /// its release is driven through the production `Session::deliver` →
+    /// `answer_question` bridge rather than answered synchronously in the ACP
+    /// handler. See [`crate::BlockingQuestionDelegate`].
+    pub blocking_question_delegate: Option<Arc<dyn crate::BlockingQuestionDelegate>>,
+    /// Agent-Question-Automation **M8**: when set, DO NOT auto-switch Codex to
+    /// the writable `auto` session mode. Codex's `auto` mode runs sandboxed
+    /// commands without asking, so a gated in-sandbox operation never surfaces a
+    /// blocking `request_permission`. Leaving Codex in its default
+    /// approval-gating mode makes it ask before the sensitive operation — the
+    /// park point the M8 pipe exercises.
+    pub skip_codex_writable_mode: bool,
 }
 
 pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path) -> Result<()> {
@@ -159,6 +172,12 @@ pub async fn run_agent_scenario_test_with_options(
             .await
             .context("Failed to materialize expected read fixtures")?,
     ));
+    // Agent-Question-Automation M8: install the park-and-hold delegate so a
+    // blocking permission request parks the real agent and is released only
+    // through the production `Session::deliver` → `answer_question` bridge.
+    if let Some(delegate) = options.blocking_question_delegate.clone() {
+        context.lock().await.blocking_question_delegate = Some(delegate);
+    }
     let scenario_timeout = {
         let ctx = context.lock().await;
         scenario_test_timeout(&ctx.scenario)
@@ -287,7 +306,7 @@ pub async fn run_agent_scenario_test_with_options(
             set_default_session_model(agent_type, &connection, &session_id)
                 .await
                 .context("Failed to set default session model")?;
-            {
+            if !options.skip_codex_writable_mode {
                 let ctx = context.lock().await;
                 set_writable_session_mode_if_needed(
                     agent_type,

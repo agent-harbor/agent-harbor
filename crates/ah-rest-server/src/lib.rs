@@ -18,6 +18,7 @@ pub mod agentfs_snapshots;
 pub mod ahr_events;
 pub mod auth;
 pub mod auto_snapshot;
+pub mod blocking_question_bridge;
 pub mod bot_supervisor;
 pub mod channel_inbound;
 pub mod chat_rbac;
@@ -87,6 +88,10 @@ pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};
 pub use acp_client::{
     BlockingAnswer, BlockingQuestion, BlockingQuestionPark, RestAcpClient, RestAcpClientConfig,
     SessionNotificationHandler,
+};
+pub use blocking_question_bridge::{
+    BlockingQuestionAgent, BlockingQuestionReleaseController, ParkedQuestion,
+    ParkedQuestionRegistry,
 };
 pub use config::{DeploymentMode, ServerConfig};
 pub use dependencies::{
