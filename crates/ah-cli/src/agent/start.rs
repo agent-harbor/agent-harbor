@@ -1168,20 +1168,19 @@ impl AgentStartArgs {
             agent_software,
             AgentSoftware::Codex | AgentSoftware::CloudCodex
         ) {
-            // Transparent capture is implemented by raw TCP/TLS redirection to
-            // a local MITM. Prepare Codex for its OpenAI-compatible HTTPS
-            // Responses path before building the command; otherwise ChatGPT
-            // account auth can select the fixed WebSocket endpoint and bypass
-            // capture. The key is intentionally non-secret: if redirect setup
-            // is broken, the real provider rejects the request. Tests may
-            // override it with a mock-scenario key such as `test-key-main_agent`.
+            // Prepare Codex for the OpenAI-compatible provider origin before
+            // building the command so transparent capture can route traffic to
+            // the raw MITM. Do not disable WebSockets here: the MITM records
+            // upgraded Responses streams as semantic request-capture events.
+            // The key is intentionally non-secret: if redirect setup is
+            // broken, the real provider rejects the request. Tests may override
+            // it with a mock-scenario key such as `test-key-main_agent`.
             let codex_api_key = std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "ah-mock-api-key".to_string());
             for (key, value) in [
-                ("AH_CODEX_DISABLE_WEBSOCKETS", "1"),
                 ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                 ("OPENAI_API_BASE", "https://api.openai.com/v1"),
                 ("CODEX_API_BASE", "https://api.openai.com/v1"),
@@ -1204,20 +1203,6 @@ impl AgentStartArgs {
             let codex_home = Self::request_capture_codex_home(&session_id)
                 .with_context(|| "Failed to prepare Codex home for transparent request capture")?;
             prepared.as_std_mut().env("CODEX_HOME", &codex_home);
-
-            let existing_args: Vec<String> = prepared
-                .as_std()
-                .get_args()
-                .map(|arg| arg.to_string_lossy().to_string())
-                .collect();
-            for feature in ["responses_websockets", "responses_websockets_v2"] {
-                let already_disabled = existing_args
-                    .windows(2)
-                    .any(|pair| pair[0] == "--disable" && pair[1] == feature);
-                if !already_disabled {
-                    prepared.as_std_mut().arg("--disable").arg(feature);
-                }
-            }
         }
         let child_program = prepared.as_std().get_program().to_string_lossy().to_string();
         let child_args: Vec<String> = prepared

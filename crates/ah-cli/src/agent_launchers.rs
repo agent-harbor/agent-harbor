@@ -803,16 +803,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         }
     }
     if matches!(agent, AgentSoftware::Codex | AgentSoftware::CloudCodex) {
-        // Codex prefers ChatGPT-account WebSockets when OAuth credentials are
-        // available. Transparent capture needs the OpenAI-compatible HTTPS
-        // Responses path so the native connect redirect can MITM
-        // api.openai.com:443 and emit request events. Use a non-secret API key:
-        // if redirection fails, the real provider rejects the request instead
-        // of leaking a user's account token. Tests may override this with a
+        // Use the OpenAI-compatible provider origin so transparent capture has
+        // a deterministic route and can intercept either HTTPS or WebSocket
+        // Responses traffic. The key is intentionally non-secret: if redirect
+        // setup is broken, the real provider rejects the request instead of
+        // leaking a user's account token. Tests may override it with a
         // mock-scenario key such as `test-key-main_agent`.
         let codex_api_key = request_capture_codex_api_key();
         for assignment in [
-            "AH_CODEX_DISABLE_WEBSOCKETS=1",
             "OPENAI_BASE_URL=https://api.openai.com/v1",
             "OPENAI_API_BASE=https://api.openai.com/v1",
             "CODEX_API_BASE=https://api.openai.com/v1",
@@ -1695,7 +1693,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
-    fn request_capture_wrapper_disables_codex_websockets() {
+    fn request_capture_wrapper_keeps_codex_websockets_interceptable() {
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -1719,7 +1717,6 @@ mod tests {
         .expect("wrapper should be configured");
 
         for expected in [
-            "AH_CODEX_DISABLE_WEBSOCKETS=1",
             "OPENAI_BASE_URL=https://api.openai.com/v1",
             "OPENAI_API_BASE=https://api.openai.com/v1",
             "CODEX_API_BASE=https://api.openai.com/v1",
@@ -1732,6 +1729,12 @@ mod tests {
                 "Codex transparent capture must pass {expected:?} so the MITM captures requests: {args:?}"
             );
         }
+        assert!(
+            !args.windows(2).any(|pair| {
+                pair[0] == "--child-env-template" && pair[1] == "AH_CODEX_DISABLE_WEBSOCKETS=1"
+            }),
+            "Codex transparent capture must exercise the WebSocket-capable MITM path instead of forcing HTTP-only transport: {args:?}"
+        );
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--native-hide-preload-skip-count" && pair[1] == "2" }),

@@ -36,6 +36,7 @@ tracing = { workspace = true }
 agentfs-client = { workspace = true }
 agentfs-proto = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+futures = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

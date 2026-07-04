@@ -15,13 +15,102 @@
 
 #![cfg(all(unix, not(target_os = "windows")))]
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+use ah_remote_session_daemon::READY_LINE_PREFIX;
 use ah_remote_session_daemon::command_exec::{LoopbackFsEnv, serve_command_exec_connection};
 use tokio::net::{UnixListener, UnixStream};
+
+const DAEMON_BIN: &str = env!("CARGO_BIN_EXE_ah-remote-session-daemon");
+
+struct RunningDaemon {
+    child: Child,
+    command_exec_socket: PathBuf,
+    _scratch: tempfile::TempDir,
+}
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn parse_ready_line(line: &str) -> (PathBuf, PathBuf) {
+    let mut fs = None;
+    let mut cmd = None;
+    assert!(
+        line.starts_with(READY_LINE_PREFIX),
+        "ready line does not start with the expected prefix: {line:?}"
+    );
+    for part in line.split_whitespace() {
+        if let Some(rest) = part.strip_prefix("fs=") {
+            fs = Some(PathBuf::from(rest));
+        } else if let Some(rest) = part.strip_prefix("command-exec=") {
+            cmd = Some(PathBuf::from(rest));
+        }
+    }
+    (
+        fs.expect("ready line missing fs= token"),
+        cmd.expect("ready line missing command-exec= token"),
+    )
+}
+
+fn start_real_daemon() -> RunningDaemon {
+    let scratch = tempfile::tempdir().expect("create scratch tempdir");
+    let fs_socket = scratch.path().join("fs.sock");
+    let cmd_socket = scratch.path().join("command-exec.sock");
+    let workdir = scratch.path().join("workdir");
+    std::fs::create_dir(&workdir).expect("create daemon workdir");
+
+    let mut child = Command::new(DAEMON_BIN)
+        .arg(&fs_socket)
+        .arg("--command-exec-socket")
+        .arg(&cmd_socket)
+        .arg("--workdir")
+        .arg(&workdir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ah-remote-session-daemon");
+
+    let stdout = child.stdout.take().expect("daemon stdout piped");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read daemon stdout");
+        if n == 0 {
+            panic!("daemon exited before printing a ready line");
+        }
+        if line.starts_with(READY_LINE_PREFIX) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "timed out waiting for daemon ready line; last line: {line:?}"
+        );
+    }
+
+    let (parsed_fs, parsed_cmd) = parse_ready_line(line.trim_end());
+    assert_eq!(parsed_fs, fs_socket, "ready line fs path mismatch");
+    assert_eq!(
+        parsed_cmd, cmd_socket,
+        "ready line command-exec path mismatch"
+    );
+
+    RunningDaemon {
+        child,
+        command_exec_socket: cmd_socket,
+        _scratch: scratch,
+    }
+}
 
 /// Spawn a loopback command-exec service on a fresh Unix socket and return its
 /// path plus the accept-loop join handle. The service serves exactly one
@@ -71,6 +160,31 @@ async fn run_remote(
     let result = recorder.run().await.expect("run remote recorder");
     let _ = tokio::time::timeout(Duration::from_secs(5), service).await;
 
+    let bytes = output_buffer.lock().unwrap().clone();
+    (result.exit_status.code, bytes)
+}
+
+async fn run_remote_on_socket(
+    cmd_socket: PathBuf,
+    config_command: &str,
+    config_args: Vec<String>,
+) -> (Option<u32>, Vec<u8>) {
+    let output_buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let config = PassthroughRecorderConfig {
+        command: config_command.to_string(),
+        args: config_args,
+        pty_cols: 80,
+        pty_rows: 24,
+        session_socket_grace_period_ms: 0,
+        output_buffer: Some(Arc::clone(&output_buffer)),
+        ..Default::default()
+    };
+
+    let stream = UnixStream::connect(&cmd_socket).await.expect("connect command-exec");
+    let mut recorder = PassthroughRecorder::from_remote_command_exec(stream, config)
+        .await
+        .expect("start remote recorder");
+    let result = recorder.run().await.expect("run remote recorder");
     let bytes = output_buffer.lock().unwrap().clone();
     (result.exit_status.code, bytes)
 }
@@ -181,6 +295,41 @@ async fn remote_command_exit_code_propagated() {
         Some(0),
         "zero remote exit code must propagate locally"
     );
+}
+
+/// Several command-exec clients can share one live daemon concurrently without
+/// starving SpawnAck or corrupting per-command output. This keeps the
+/// remote-session nextest serialization honest: if the shared daemon path has a
+/// load bug, this focused test should catch it directly.
+///
+/// @tag ah-remote-session-daemon ssh-remote-sessions m3 concurrency
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn real_daemon_serves_concurrent_command_exec_clients() {
+    let daemon = start_real_daemon();
+    let tasks = (0..6).map(|index| {
+        let cmd_socket = daemon.command_exec_socket.clone();
+        async move {
+            let marker = format!("remote-concurrent-{index}");
+            let script = format!("printf '%s\\n' {marker}");
+            let (code, out) =
+                run_remote_on_socket(cmd_socket, "/bin/sh", vec!["-c".to_string(), script]).await;
+            (index, marker, code, out)
+        }
+    });
+
+    for (index, marker, code, out) in futures::future::join_all(tasks).await {
+        assert_eq!(
+            code,
+            Some(0),
+            "concurrent command {index} should exit cleanly"
+        );
+        let out = String::from_utf8_lossy(&normalize(&out)).to_string();
+        assert!(
+            out.contains(&marker),
+            "concurrent command {index} output should contain {marker:?}; output was:\n{out}"
+        );
+    }
 }
 
 /// Follower keystrokes and a resize reach the remote PTY and affect the child:

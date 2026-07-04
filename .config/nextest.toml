@@ -123,10 +123,6 @@ snapshot-indicator-heavy = { max-threads = 1 }
 # Manual remote smoke tests launch real REST/mock servers and set their own
 # 90-second orchestration timeout; nextest must not terminate them first.
 manual-remote-smoke = { max-threads = 1 }
-# Remote-session tests spawn loopback ssh/daemon processes and assert startup
-# handshakes. Serialize them so full-workspace load does not starve daemon
-# ready-line and SpawnAck deadlines.
-remote-session-e2e = { max-threads = 1 }
 # ah-tui fuzz + soak tests render the full terminal UI under proptest, each
 # allocating a ~3.76 GB RSS working set (observed during the M33 measurement
 # pass against the ah-test-runner Tart Ubuntu guest). Two concurrent fuzz/soak
@@ -267,7 +263,6 @@ package(ah-remote-session)
 | package(ah-remote-session-daemon)
 | package(agentfs-e2e-tests) & binary(m8_remote_session_fs_view)
 '''
-test-group = 'remote-session-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -421,7 +416,6 @@ package(ah-remote-session)
 | package(ah-remote-session-daemon)
 | package(agentfs-e2e-tests) & binary(m8_remote_session_fs_view)
 '''
-test-group = 'remote-session-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.single.overrides]]
