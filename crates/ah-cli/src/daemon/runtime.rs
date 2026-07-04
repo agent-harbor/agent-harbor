@@ -1604,6 +1604,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     result
 }
 
+// Only called from `#[cfg(unix)]` code paths (the daemon runtime is
+// unix-only for now) and uses unix-scoped imports (`ErrorKind`,
+// `read_pid_file_opt`, the `tracing` macros brought in above). Gate the
+// helper so the Windows build does not try to resolve those imports.
+#[cfg(unix)]
 fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     match read_pid_file_opt(path) {
         Ok(Some(contents)) if contents.pid == owner_pid => {
@@ -1633,6 +1638,7 @@ fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) 
     }
 }
 
+#[cfg(unix)]
 fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,

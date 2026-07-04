@@ -14,16 +14,27 @@
 //! The FD-passing technique mirrors `ah-fs-snapshots-daemon`'s client/server
 //! (`sendmsg`/`recvmsg` + `ControlMessage::ScmRights`).
 
+// The wire types (`BrokerRequest`, `BrokerResponse`, `FD_COUNT`) are pure
+// serde structs shared between the Unix-socket transport (this module's
+// unix-only helpers below) and the Windows named-pipe transport
+// (`crate::win_transport`). The unix-only imports/helpers are gated per-item
+// so the type surface stays cross-platform.
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::io::{IoSlice, IoSliceMut, Read, Write};
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
+#[cfg(unix)]
 use crate::PeerIdentity;
 
 /// Upper bound on a request line (defends against an unbounded peer).
+#[cfg(unix)]
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Upper bound on a response line.
+#[cfg(unix)]
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// The shim always passes exactly stdin/stdout/stderr.
 pub const FD_COUNT: usize = 3;
@@ -86,7 +97,12 @@ impl BrokerResponse {
     }
 }
 
+// Everything below here uses `UnixStream` / `SCM_RIGHTS` / `nix::sys` and is
+// therefore unix-only. The wire types (`BrokerRequest`, `BrokerResponse`,
+// `FD_COUNT`) above stay cross-platform because `win_transport` reuses them.
+
 /// Send a one-line JSON request and attach `fds` via `SCM_RIGHTS`.
+#[cfg(unix)]
 pub fn send_request_with_fds(
     stream: &UnixStream,
     req: &BrokerRequest,
@@ -108,6 +124,7 @@ pub fn send_request_with_fds(
 /// Returns the parsed request and the received raw FDs (caller owns and must
 /// close them). FDs are returned as raw integers so the caller can dup/use them
 /// for the child's stdio and close them deterministically.
+#[cfg(unix)]
 pub fn recv_request_with_fds(stream: &UnixStream) -> std::io::Result<(BrokerRequest, Vec<RawFd>)> {
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 
@@ -165,6 +182,7 @@ pub fn recv_request_with_fds(stream: &UnixStream) -> std::io::Result<(BrokerRequ
 }
 
 /// Send a one-line JSON response (no FDs).
+#[cfg(unix)]
 pub fn send_response(stream: &mut UnixStream, resp: &BrokerResponse) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(resp)?;
     line.push(b'\n');
@@ -172,6 +190,7 @@ pub fn send_response(stream: &mut UnixStream, resp: &BrokerResponse) -> std::io:
 }
 
 /// Receive a one-line JSON response (no FDs).
+#[cfg(unix)]
 pub fn recv_response(stream: &mut UnixStream) -> std::io::Result<BrokerResponse> {
     let mut collected: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
@@ -203,6 +222,7 @@ pub fn recv_response(stream: &mut UnixStream) -> std::io::Result<BrokerResponse>
 /// platforms (or on failure) it returns an unverified [`PeerIdentity`], which
 /// the policy engine denies. Mirrors the `ah-fs-snapshots-daemon` server
 /// peer-cred capture.
+#[cfg(unix)]
 pub fn peer_identity(stream: &UnixStream) -> PeerIdentity {
     peer_identity_impl(stream)
 }
@@ -249,7 +269,9 @@ fn peer_identity_impl(stream: &UnixStream) -> PeerIdentity {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+// This catch-all serves unix targets that are neither Linux nor macOS (e.g.
+// the BSDs). The whole `peer_identity` family is unix-only.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn peer_identity_impl(_stream: &UnixStream) -> PeerIdentity {
     PeerIdentity {
         uid: None,
@@ -259,6 +281,7 @@ fn peer_identity_impl(_stream: &UnixStream) -> PeerIdentity {
 }
 
 /// Close a set of raw FDs, ignoring errors (best-effort cleanup).
+#[cfg(unix)]
 pub fn close_fds(fds: &[RawFd]) {
     for &fd in fds {
         // SAFETY: each fd was received via SCM_RIGHTS and is owned here; we

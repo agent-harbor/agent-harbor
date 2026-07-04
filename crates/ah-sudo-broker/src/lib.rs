@@ -22,17 +22,35 @@
 // everything else stays unsafe-free.
 #![deny(unsafe_code)]
 
+// Cross-platform modules — pure logic + host-testable types.
 mod approval;
-mod arming;
 mod audit;
-mod client;
 mod parse;
 mod policy;
-mod pty_exec;
-mod server;
-mod shim;
 mod store;
+// `transport` is unconditional so its wire types (`BrokerRequest`,
+// `BrokerResponse`, `FD_COUNT`) are visible to `win_transport` — the
+// unix-only serdes/socket helpers inside are gated per-item.
 mod transport;
+
+// Unix-only modules — the current M1..M7 implementation depends on Unix
+// sockets, `SCM_RIGHTS` FD passing, `getpeereid`, mode-0700 permissions, and
+// the POSIX signal machinery. The Windows analogues live under the `win_*`
+// modules below and are wired up in a later Sudo-Broker milestone. Until
+// that lands, the Windows build gets `unimplemented!()` stubs from
+// `not_unix_stubs` (below) that keep the public API surface intact so
+// downstream crates (`ah-cli`, `ah-rest-server`, `ah-tui`, …) compile without
+// per-caller cfg-gating.
+#[cfg(unix)]
+mod arming;
+#[cfg(unix)]
+mod client;
+#[cfg(unix)]
+mod pty_exec;
+#[cfg(unix)]
+mod server;
+#[cfg(unix)]
+mod shim;
 
 // Windows support (M8). The peer-verification *logic* (`win_peer`) and the
 // elevation-hook + launch-mode *decision* logic are cross-platform pure
@@ -47,24 +65,47 @@ mod win_peer;
 mod win_shim;
 mod win_transport;
 
+// Non-unix stubs for the unix-only public surface. Every stub has the same
+// signature as its Unix counterpart so downstream crates keep compiling; every
+// stub errors at runtime (`unsupported`) instead of doing partial work, so a
+// caller that actually reaches the broker on Windows gets a clear signal that
+// the Windows implementation is not yet available.
+#[cfg(not(unix))]
+mod not_unix_stubs;
+
 pub use approval::{
     ApprovalDecider, ApprovalOutcome, Gate, MockDecider, PendingRegistry, RequestIdSource,
     SudoApprovalRequest,
 };
+pub use audit::{AuditDecision, AuditEntry, AuditLog, default_audit_path};
+pub use parse::{ParseError, RawInvocation, parse_invocation};
+pub use policy::{PolicyEngine, PolicyError};
+pub use store::{SessionStore, UserStore, default_user_store_path};
+
+#[cfg(unix)]
 pub use arming::{
     DEFAULT_KEEPALIVE_SECS, Keepalive, invalidate_sudo, real_sudo, refresh_sudo, run_approved,
     validate_sudo,
 };
-pub use audit::{AuditDecision, AuditEntry, AuditLog, default_audit_path};
+#[cfg(unix)]
 pub use client::{GrantResult, request_sudo, run_client};
-pub use parse::{ParseError, RawInvocation, parse_invocation};
-pub use policy::{PolicyEngine, PolicyError};
+#[cfg(unix)]
 pub use pty_exec::Backend;
+#[cfg(unix)]
 pub use server::{Broker, BrokerConfig, BrokerContext, handle_connection};
+#[cfg(unix)]
 pub use shim::{REAL_SUDO_ENV, SESSION_ACTIVE_ENV, SOCKET_ENV, Shim};
-pub use store::{SessionStore, UserStore, default_user_store_path};
-pub use transport::{
-    BrokerRequest, BrokerResponse, FD_COUNT, peer_identity, recv_request_with_fds, send_response,
+// Wire types are cross-platform (they are pure serde structs); the
+// unix-only helpers (`peer_identity`, `recv_request_with_fds`, `send_response`)
+// only exist on unix.
+pub use transport::{BrokerRequest, BrokerResponse, FD_COUNT};
+#[cfg(unix)]
+pub use transport::{peer_identity, recv_request_with_fds, send_response};
+
+#[cfg(not(unix))]
+pub use not_unix_stubs::{
+    Broker, BrokerConfig, BrokerContext, GrantResult, REAL_SUDO_ENV, SESSION_ACTIVE_ENV,
+    SOCKET_ENV, Shim, request_sudo, run_client,
 };
 
 // Windows (M8) public surface. The cross-platform peer/SID and hook/launch-mode

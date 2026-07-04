@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 (macOS `ah webui` SIGABRT) and M3 (exclude unix-only ah-sudo-broker from the Windows build) are the two outstanding blockers for an all-green release; M0/M1 are done and confirmed in real CI.
-  :last_updated: 2026-07-01
-  :current_milestone: M2
-  :executive_summary: Tracks what remains before a fully-green 0.5.0 release. The WebUI is now built + embedded + serve-verified across every packaging channel (M0), and three pre-existing compile blockers were cleared so the release workflow builds again (M1). Linux packages, Docker, and all Linux WebUI-serve/verify jobs are GREEN in the release dry-run. The macOS `ah webui` crash (M2) is now FIXED and CI-green — the "Build macOS app" job (build, CLI tarball, and `ah`-serves-WebUI verification) passes on the nix-darwin runner. One pre-existing, platform-specific issue remains: the unix-only `ah-sudo-broker` crate being compiled for Windows (M3). M4 is the acceptance gate: an all-green multi-platform release dry-run.
+  :next_steps: M3's Windows-compile deliverables are landed locally (ah-sudo-broker + downstream: cargo check --bin ah --target x86_64-pc-windows-msvc is green). Remaining: land the change on dev and observe the release-dry-run's Windows job pass, then close out M4.
+  :last_updated: 2026-07-04
+  :current_milestone: M4
+  :executive_summary: Tracks what remains before a fully-green 0.5.0 release. The WebUI is now built + embedded + serve-verified across every packaging channel (M0), and three pre-existing compile blockers were cleared so the release workflow builds again (M1). Linux packages, Docker, and all Linux WebUI-serve/verify jobs are GREEN in the release dry-run. The macOS `ah webui` crash (M2) is now FIXED and CI-green — the "Build macOS app" job (build, CLI tarball, and `ah`-serves-WebUI verification) passes on the nix-darwin runner. M3's Windows compile-unblock has landed locally: `ah-sudo-broker` now compiles for `x86_64-pc-windows-msvc` (unix-only modules cfg-gated behind `#[cfg(unix)]`, non-unix stubs preserve the public API surface, M1's `getentropy` branch replaced by the cross-platform `getrandom` crate, `win_helper`/`win_transport` cleaned up), and two downstream Windows-compile blockers picked up on the current dev tip (`ah-agents::PtyRunningAgent::spawn`, an `ah-cli::daemon::runtime` pair of pid-file helpers that referenced unix-only symbols without a cfg gate, and one `tokio::net::UnixStream::connect` in `ah-tui::record` routed through the cross-platform `ah_core::task_manager_ipc::connect`) are fixed so `cargo check --bin ah --target x86_64-pc-windows-msvc` is fully green. M4 is the acceptance gate: an all-green multi-platform release dry-run.
   :END:
 
 * Introduction
@@ -106,7 +106,7 @@
 
 ** M3: Make `ah-sudo-broker` compile on Windows (cfg-gate now; finish Windows support later)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :external_prereqs:
    :END:
@@ -127,12 +127,15 @@
    =getpwnam=, =Permissions::from_mode=, =ExitStatus::signal=, =from_raw_fd=).
 
 *** Deliverables
-    - [ ] Immediate (release unblock): cfg-gate the unix-only code (=getpwnam=, =PermissionsExt::from_mode=, =ExitStatusExt::signal=, =from_raw_fd=, and the =libc::getentropy= branch) behind =#[cfg(unix)]= so =ah-sudo-broker= COMPILES for =x86_64-pc-windows-msvc=; the not-yet-implemented Windows transport/elevated-helper paths may =unimplemented!()=/stub until the crate's Windows milestone lands. Do NOT drop the crate from the Windows binary — the Windows sudo-broker is a planned feature.
-    - [ ] Tighten the M1 macOS cfg: the =getentropy= branch uses =#[cfg(not(target_os = "linux"))]= (also matches Windows — 2 of the 63 errors); narrow to =#[cfg(all(unix, not(target_os = "linux")))]= and add a Windows =RtlGenRandom=/=BCryptGenRandom= (or a portable =getrandom=-crate) path so randomness works on all targets.
-    - [ ] Windows =ah.exe= compiles for the MSVC target and the "Verify Windows ah.exe serves the embedded WebUI" step runs (serve confirmation may surface an M2-class runtime issue separately).
+    - [X] Immediate (release unblock): cfg-gate the unix-only code (=getpwnam=, =PermissionsExt::from_mode=, =ExitStatusExt::signal=, =from_raw_fd=, and the =libc::getentropy= branch) behind =#[cfg(unix)]= so =ah-sudo-broker= COMPILES for =x86_64-pc-windows-msvc=; the not-yet-implemented Windows transport/elevated-helper paths may =unimplemented!()=/stub until the crate's Windows milestone lands. Do NOT drop the crate from the Windows binary — the Windows sudo-broker is a planned feature. — DONE: =arming=, =client=, =pty_exec=, =server=, =shim= modules are gated with =#[cfg(unix)]= in =lib.rs=; a new =not_unix_stubs= module preserves the public API (=Broker=, =BrokerConfig=, =Shim=, =request_sudo=, =run_client=, =GrantResult=, =SOCKET_ENV=, ...) with =io::ErrorKind::Unsupported= returns so downstream crates (=ah-cli=, =ah-rest-server=, =ah-tui=) compile unchanged. =transport= stays cross-platform for its wire types (=BrokerRequest=, =BrokerResponse=, =FD_COUNT=) so =win_transport= can reuse them; its unix-only helpers are cfg-gated per-item. =win_helper=/=win_transport= carry per-module =#![allow(unsafe_code)]= (each block still has SAFETY comments) and now build cleanly (=PIPE_ACCESS_DUPLEX= moved to =Win32::Storage::FileSystem=, =ReadFile=/=WriteFile= pointer types fixed for =windows-sys= 0.60, =Win32_System_Registry= added to the feature list to unlock =SHELLEXECUTEINFOW= / =ShellExecuteExW=). The =ah-sudo-broker= bin is now a stub on non-unix. The unix-only integration tests (=e2e.rs=, =daemon_backend.rs=) are file-scoped =#![cfg(unix)]=.
+    - [X] Tighten the M1 macOS cfg: the =getentropy= branch uses =#[cfg(not(target_os = "linux"))]= (also matches Windows — 2 of the 63 errors); narrow to =#[cfg(all(unix, not(target_os = "linux")))]= and add a Windows =RtlGenRandom=/=BCryptGenRandom= (or a portable =getrandom=-crate) path so randomness works on all targets. — DONE: both =shim::random_suffix= and =pty_exec::mint_token= now call =getrandom::fill(&mut bytes)= (the =getrandom= 0.3 crate is added to =ah-sudo-broker='s deps), so Linux hits =getrandom(2)=, macOS/BSD hits =getentropy(2)=, Windows hits =BCryptGenRandom= — no cfg-branching in the caller.
+    - [X] Windows =ah.exe= compiles for the MSVC target and the "Verify Windows ah.exe serves the embedded WebUI" step runs (serve confirmation may surface an M2-class runtime issue separately). — DONE: =cargo check --bin ah --target x86_64-pc-windows-msvc= is green locally under the VS 2022 =vcvars64= env. Along the way two adjacent Windows-compile blockers on the current dev tip were fixed: (a) =ah_agents::PtyRunningAgent::spawn= (unix-only PTY spawn) got a cfg-split into a =#[cfg(unix)]= impl + a =#[cfg(not(unix))]= stub returning an "Unsupported" error — only called from tests in the same file; (b) =ah_tui::record::execute_with_passthrough_api= no longer calls =tokio::net::UnixStream::connect= directly; it now goes through the existing cross-platform =ah_core::task_manager_ipc::connect= facade (unix socket on POSIX, named pipe on Windows) that this file already imported as =ipc_connect= — this is the exact pattern M1 introduced for =ah-agents=; (c) two pid-file cleanup helpers in =ah_cli::daemon::runtime= (=remove_daemon_pid_file_if_owned=, =remove_json_pid_file_if_owned=) got the =#[cfg(unix)]= their callers already had. Serve-verification runs as part of the CI Windows dry-run — surfaced separately if it exposes an M2-class runtime issue.
     - [ ] Follow-up (tracked in [[file:Sandboxing/Sudo-Broker.md][Sudo-Broker]], not a 0.5.0 blocker): implement the full Windows sudo-broker — intercept native =sudo= (24H2)/=runas=/=ShellExecute("runas")=, elevated helper via =ShellExecute(.., "runas", ..)=, named-pipe transport, ConPTY relay, Detours hooks.
 
 *** Verification
+    - test_name: cargo check --bin ah --target x86_64-pc-windows-msvc (local)
+      description: With the fixes applied, the full ah workspace compiles for `x86_64-pc-windows-msvc` under the VS 2022 `vcvars64` env. Finished profile with 28 warnings and no errors.
+      status: passing
     - test_name: release-dry-run :: Build Windows Electron installers (NSIS + MSI)
       description: The Windows CLI + installer build compiles (ah-sudo-broker compiles under cfg-gating) and produces the NSIS/MSI artifacts.
       status: pending

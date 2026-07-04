@@ -1,6 +1,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This module wraps the Win32 named-pipe / token-SID / handle APIs, all of
+// which require `unsafe`. The crate as a whole denies `unsafe_code`; this
+// per-module allow keeps the discipline elsewhere while permitting the
+// small, well-commented FFI blocks below. Each `unsafe` block still carries
+// a SAFETY comment describing the invariant it relies on.
+#![allow(unsafe_code)]
+
 //! Named-pipe transport for the per-session sudo broker on Windows.
 //!
 //! This is the Windows analogue of [`crate::transport`] (the Unix-domain-socket
@@ -40,10 +47,15 @@ mod windows_impl {
     };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
-    use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    // `PIPE_ACCESS_DUPLEX` lives on `Win32::Storage::FileSystem` in
+    // `windows-sys` 0.60 (it is a `FILE_FLAGS_AND_ATTRIBUTES` constant),
+    // not on `Win32::System::Pipes`, even though the pipe-creation API
+    // consumes it. Import it from the right module or the compile fails
+    // with an unresolved-import error.
+    use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_ACCESS_DUPLEX,
-        PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
@@ -196,7 +208,10 @@ mod windows_impl {
                 let ok = unsafe {
                     ReadFile(
                         self.handle.raw(),
-                        buf.as_mut_ptr() as *mut c_void,
+                        // `windows-sys` 0.60's `ReadFile` binding takes
+                        // `*mut u8`; older versions took `*mut c_void`. Pass
+                        // the raw byte pointer directly.
+                        buf.as_mut_ptr(),
                         buf.len() as u32,
                         &mut read,
                         std::ptr::null_mut(),
@@ -231,7 +246,9 @@ mod windows_impl {
                 let ok = unsafe {
                     WriteFile(
                         self.handle.raw(),
-                        data.as_ptr() as *const c_void,
+                        // See the `ReadFile` note above: `windows-sys` 0.60
+                        // takes `*const u8`, not `*const c_void`.
+                        data.as_ptr(),
                         data.len() as u32,
                         &mut written,
                         std::ptr::null_mut(),
@@ -310,8 +327,11 @@ mod windows_impl {
     }
 }
 
+// `OwnedHandle` is an implementation detail — it exists only inside
+// `windows_impl` to close pipe/token/process handles on drop and is not
+// referenced by any downstream crate, so it is not re-exported.
 #[cfg(windows)]
-pub use windows_impl::{OwnedHandle, PipeServer};
+pub use windows_impl::PipeServer;
 
 // ── Non-Windows stubs (so the module type-checks on Linux) ──────────────────
 

@@ -3434,13 +3434,20 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 socket = %socket_path.display(),
                 "Routing passthrough recording to remote command-exec service"
             );
-            let stream =
-                tokio::net::UnixStream::connect(&socket_path).await.with_context(|| {
-                    format!(
-                        "Failed to connect to remote command-exec socket {}",
-                        socket_path.display()
-                    )
-                })?;
+            // Use the cross-platform `ah_ipc::connect` (unix socket on
+            // POSIX, named pipe on Windows) so this remote-command-exec seam
+            // works on every target the ah CLI ships on.
+            // `from_remote_command_exec` is generic over `S: AsyncRead +
+            // AsyncWrite + Send + Unpin + 'static`, so the boxed IPC stream
+            // ah_ipc returns satisfies it as-is. `ipc_connect` is aliased
+            // from `ah_core::task_manager_ipc::connect` at the top of this
+            // file so we go through the crate's canonical facade.
+            let stream = ipc_connect(&socket_path).await.with_context(|| {
+                format!(
+                    "Failed to connect to remote command-exec socket {}",
+                    socket_path.display()
+                )
+            })?;
             ah_recorder::passthrough_recorder::PassthroughRecorder::from_remote_command_exec(
                 stream, config,
             )

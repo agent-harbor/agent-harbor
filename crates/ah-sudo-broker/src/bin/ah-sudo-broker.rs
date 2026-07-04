@@ -13,12 +13,29 @@
 // standard print macros, the documented exception to the logging-method lint.
 #![allow(clippy::disallowed_methods)]
 
+// The M1..M7 broker is Unix-only (socket + `SCM_RIGHTS` + signal handling).
+// The Windows port is tracked in the Sudo-Broker Windows milestone. Until
+// then the Windows target ships a stub `main` that exits with a clear
+// message rather than pulling in the unix-only symbol tree.
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!(
+        "ah-sudo-broker: the Windows implementation is not yet available (Sudo-Broker Windows milestone)."
+    );
+    std::process::ExitCode::from(2)
+}
+
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::ExitCode;
 
+#[cfg(unix)]
 use ah_sudo_broker::{Broker, BrokerConfig, run_client};
+#[cfg(unix)]
 use clap::{Args, Parser, Subcommand};
 
+#[cfg(unix)]
 #[derive(Parser)]
 #[command(
     name = "ah-sudo-broker",
@@ -30,6 +47,7 @@ struct Cli {
     command: Cmd,
 }
 
+#[cfg(unix)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the broker server over a Unix socket.
@@ -40,6 +58,7 @@ enum Cmd {
     Client(ClientArgs),
 }
 
+#[cfg(unix)]
 #[derive(Args)]
 struct ServeArgs {
     /// Path to bind the Unix listening socket (forced to mode 0600).
@@ -65,6 +84,7 @@ struct ServeArgs {
     no_daemon: bool,
 }
 
+#[cfg(unix)]
 #[derive(Args)]
 struct ClientArgs {
     /// The verbatim `sudo` argv (argv[0] is conventionally `sudo`).
@@ -72,6 +92,7 @@ struct ClientArgs {
     argv: Vec<String>,
 }
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -80,6 +101,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
 fn serve(args: ServeArgs) -> ExitCode {
     let mut config = BrokerConfig::new(args.socket, args.allowed_commands, args.allow_dynamic);
     config.ready_file = args.ready_file;
@@ -106,6 +128,7 @@ fn serve(args: ServeArgs) -> ExitCode {
     }
 }
 
+#[cfg(unix)]
 fn client(args: ClientArgs) -> ExitCode {
     // The shim execs `ah-sudo-broker client "$@"`, so argv[0] is the first
     // forwarded token. Prepend a synthetic "sudo" front-end name so the policy
@@ -119,6 +142,7 @@ fn client(args: ClientArgs) -> ExitCode {
 
 /// Clamp an arbitrary process exit code into the 0..=255 range a `u8` exit code
 /// can carry, preserving the common 126/127/128+sig conventions.
+#[cfg(unix)]
 fn clamp_exit(status: i32) -> u8 {
     if (0..=255).contains(&status) {
         status as u8
@@ -129,6 +153,7 @@ fn clamp_exit(status: i32) -> u8 {
 
 /// Install best-effort SIGTERM/SIGINT handlers that set the stop flag so the
 /// broker disarms cleanly on shutdown.
+#[cfg(unix)]
 fn install_signal_stop(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::OnceLock;
     static STOP: OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> = OnceLock::new();
