@@ -25,6 +25,7 @@ import { generateSummary } from './dump/summary.js';
 import { defaultAcpAgentCmd, defaultApiBaseUrl } from './api-url.js';
 import { readTransitionLog, getPhaseDescription } from './state-machine.js';
 import type { LoopConfig, Strategy, LoopState } from './types.js';
+import { resolveMilestoneStrategy, type MilestoneStrategyInput } from './milestone-strategy.js';
 
 // =============================================================================
 // CLI Definition
@@ -100,6 +101,20 @@ program
   .option(
     '--codex-binary <path>',
     'Path or PATH-resolvable name of the codex CLI (used by --direct-spawn when --agent codex). Defaults to codex.',
+  )
+  // Milestone inner strategy (Axis B — --milestone-strategy from ah implement)
+  .option(
+    '--milestone-strategy <strategy>',
+    'Inner per-milestone strategy (single|backlog|auto). ' +
+      'backlog runs the curated-backlog sub-agent loop on the milestone file; ' +
+      'auto picks based on :complexity: (large→backlog, otherwise single). ' +
+      'Default: auto (resolves to single when complexity is absent or non-large).',
+    'auto',
+  )
+  .option(
+    '--milestone-id <id>',
+    'Milestone ID to use as the backlog source when --milestone-strategy backlog (or auto→backlog). ' +
+      'When omitted the first incomplete milestone in the status file is used.',
   )
   // Disable on/off knobs
   .option('--no-learned-context', 'Disable the learned-context supplement (Synthesizer phase)')
@@ -230,6 +245,10 @@ interface RunOptions {
   learnedContext?: boolean;
   /** Set false by `--no-process-meta-review`. */
   processMetaReview?: boolean;
+  /** Inner per-milestone strategy (single|backlog|auto). */
+  milestoneStrategy?: string;
+  /** Milestone ID for milestone-backlog strategy. */
+  milestoneId?: string;
   verbose?: boolean;
 }
 
@@ -254,13 +273,61 @@ async function runCommand(options: RunOptions): Promise<void> {
   }
 
   // Validate strategy
-  const validStrategies = ['ONE_OFF', 'PLANNING', 'RESEARCH', 'CUSTOM', 'SPEC_WRITING'];
+  const validStrategies = ['ONE_OFF', 'PLANNING', 'RESEARCH', 'CUSTOM', 'SPEC_WRITING', 'SMART'];
   if (!validStrategies.includes(options.strategy)) {
     throw new Error(
       `Invalid strategy: ${options.strategy}. Valid strategies: ${validStrategies.join(', ')}`,
     );
   }
-  const forceStrategy = options.strategy as Strategy;
+  let forceStrategy = options.strategy as Strategy;
+
+  // Resolve inner per-milestone strategy (Axis B).
+  // When the operator requested 'backlog' or 'auto', we may switch the outer
+  // TypeScript strategy from PLANNING to CUSTOM (curated-backlog loop) and
+  // configure a milestoneBacklogSource so the loop reads from the milestone file.
+  let milestoneStrategy: 'single' | 'backlog' = 'single';
+  let milestoneBacklogSource: { filePath: string; milestoneId: string } | undefined;
+
+  const rawMilestoneStrategy = (options.milestoneStrategy ?? 'auto') as MilestoneStrategyInput;
+  if (rawMilestoneStrategy !== 'single') {
+    let complexity: string | undefined;
+    let resolvedMilestoneId: string | undefined = options.milestoneId;
+
+    if (statusFilePath) {
+      try {
+        const statusFile = await parseStatusFileFromPath(statusFilePath);
+        // Prefer the explicitly named milestone; fall back to first incomplete.
+        const targetMilestone = resolvedMilestoneId
+          ? statusFile.milestones.find(m => m.id === resolvedMilestoneId)
+          : statusFile.milestones.find(
+              m =>
+                m.status === 'planned' ||
+                m.status === 'in_progress' ||
+                m.status === 'partially_completed',
+            );
+        if (targetMilestone) {
+          complexity = targetMilestone.complexity;
+          resolvedMilestoneId ??= targetMilestone.id;
+        }
+      } catch {
+        // non-fatal: resolution falls back to 'single'
+      }
+    }
+
+    milestoneStrategy = resolveMilestoneStrategy(rawMilestoneStrategy, complexity);
+
+    if (milestoneStrategy === 'backlog' && statusFilePath && resolvedMilestoneId) {
+      milestoneBacklogSource = { filePath: statusFilePath, milestoneId: resolvedMilestoneId };
+      // Switch the outer TypeScript strategy from PLANNING to CUSTOM so the
+      // curated-backlog loop runs instead of the normal PLANNING loop.
+      forceStrategy = 'CUSTOM';
+    } else if (rawMilestoneStrategy === 'backlog' && !milestoneBacklogSource) {
+      console.warn(
+        '[loop-driver] Warning: --milestone-strategy backlog requires --status-file with a ' +
+          'resolvable milestone; falling back to PLANNING strategy.',
+      );
+    }
+  }
 
   // Build llmProvider config if CLI flags are provided
   const llmProvider =
@@ -305,6 +372,11 @@ async function runCommand(options: RunOptions): Promise<void> {
     directSpawn: options.directSpawn ?? false,
     claudeBinary: options.claudeBinary ?? 'claude',
     codexBinary: options.codexBinary ?? 'codex',
+    milestoneStrategy,
+    milestoneBacklogSource,
+    // SMART strategy: enable Manager heartbeats
+    managerHeartbeatEnabled: forceStrategy === 'SMART',
+    managerAutonomyBias: 0.5,
   };
 
   console.log('Loop Driver Configuration:');

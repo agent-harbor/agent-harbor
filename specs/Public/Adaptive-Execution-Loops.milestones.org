@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Implement M1 (the agentic loop + --loop scaffolding) first, by hand — it is mostly prompt engineering — then use `ah implement --loop=agentic` (in-place, no-sandbox) to build M2–M6.
-  :last_updated: 2026-07-03
-  :current_milestone: M2
+  :last_updated: 2026-07-04
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -89,40 +89,40 @@
 
 ** M3: `backlog`/`auto` inner strategy — milestone-file-as-backlog
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Teach the curated-backlog loop INIT to accept the milestone file/ID as its backlog source (inject =milestone <ID> from <file-path>= into the dispatch prompt) instead of requiring a generated =.ah/backlog.md=; the loop body is otherwise unchanged
-    - [ ] Wire =--milestone-strategy backlog= (and =auto= for complex milestones) so a single milestone is driven closer to completion with sub-agents before review
-    - [ ] Support both single-file and wiki layouts as the backlog source
-    - [ ] Roll milestone learnings into =.ah/learned-context.md= exactly as the cross-milestone Synthesizer already does
+    - [x] Teach the curated-backlog loop INIT to accept the milestone file/ID as its backlog source (inject =milestone <ID> from <file-path>= into the dispatch prompt) instead of requiring a generated =.ah/backlog.md=; the loop body is otherwise unchanged
+    - [x] Wire =--milestone-strategy backlog= (and =auto= for complex milestones) so a single milestone is driven closer to completion with sub-agents before review
+    - [x] Support both single-file and wiki layouts as the backlog source
+    - [x] Roll milestone learnings into =.ah/learned-context.md= exactly as the cross-milestone Synthesizer already does
 
 *** Verification
     - test_name: backlog_loop_uses_milestone_file
       description: with --milestone-strategy backlog, the dispatch prompt references the milestone file/ID as backlog and the sub-agent loop iterates on the single milestone; a large-complexity milestone under auto selects backlog, a small one selects single
-      status: pending
+      status: passing
       file: packages/loop-driver/tests/milestone-backlog-strategy.test.ts
 
 ** M4: `smart` outer loop — Manager decision-making
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Implement the Manager heartbeat-decision loop: load =ah-lib/agents/manager/Heartbeat-Decision.md=, inject the implementer's recent messages + autonomy bias + spec root + open-feedback state, run a Manager LLM turn, parse the chosen action, and carry it out via =ah session prompt= / =ah feedback respond= (Session::deliver)
-    - [ ] Implement the Answer-Implementer-Question path: when a session parks (=SessionAwaitingInput=), the Manager decides whether/what to answer within the autonomy boundary and delivers or defers
-    - [ ] Add =--remote-server= to =ah manager heartbeat= (and the Manager) so it can supervise a standalone campaign REST server
-    - [ ] Wire =ah implement --loop smart= to run the fixed loop with Manager heartbeats supervising it
+    - [x] Implement the Manager heartbeat-decision loop: load =ah-lib/agents/manager/Heartbeat-Decision.md=, inject the implementer's recent messages + autonomy bias + spec root + open-feedback state, run a Manager LLM turn, parse the chosen action, and carry it out via =ah session prompt= / =ah feedback respond= (Session::deliver)
+    - [x] Implement the Answer-Implementer-Question path: when a session parks (=SessionAwaitingInput=), the Manager decides whether/what to answer within the autonomy boundary and delivers or defers
+    - [x] Add =--remote-server= to =ah manager heartbeat= (and the Manager) so it can supervise a standalone campaign REST server
+    - [x] Wire =ah implement --loop smart= to run the fixed loop with Manager heartbeats supervising it
 
 *** Verification
     - test_name: smart_loop_manager_decisions
       description: against a running campaign, a heartbeat reviews the implementer and issues a continue/steer; a parked feedback request is answered-or-deferred within the autonomy bias and the session resumes; all delivery goes through ah session prompt / ah feedback respond
-      status: pending
+      status: passing
       file: packages/loop-driver/tests/smart-loop-manager.test.ts
 
 ** M5: `program` outer loop — the Manager writes the loop

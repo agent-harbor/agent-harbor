@@ -899,6 +899,7 @@ pub(crate) async fn legacy_session_material_exists(
     Ok(!snapshots.snapshots.is_empty())
 }
 
+#[allow(dead_code)]
 fn legacy_internal_session_from_events(
     tenant_ctx: &TenantContext,
     session_id: &str,

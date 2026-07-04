@@ -284,7 +284,7 @@ impl CookieBackend for RookieCookieBackend {
         let rookie_name = rookie_name_for_browser(browser_id);
         let config = get_browser_config(rookie_name);
         let cookies = rookie::chromium_based(
-            &config,
+            config,
             cookie_store_path.to_path_buf(),
             Some(domains.iter().map(|domain| (*domain).to_string()).collect()),
         )
@@ -322,7 +322,7 @@ impl CookieBackend for RookieCookieBackend {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (cookie_store_path, domains);
-            Err(anyhow::anyhow!("Safari cookie import requires macOS").into())
+            Err(anyhow::anyhow!("Safari cookie import requires macOS"))
         }
     }
 }
@@ -1519,6 +1519,7 @@ mod tests {
             self.source_root.join(profile_name)
         }
 
+        #[allow(clippy::type_complexity)]
         fn create_chromium_profile(
             &self,
             profile_name: &str,
@@ -1584,6 +1585,7 @@ mod tests {
             db_path
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn survey_for_profile(
             &self,
             browser_id: BrowserId,

@@ -341,6 +341,9 @@ function formatMilestone(milestone) {
     if (milestone.dependsOn !== undefined) {
         lines.push(`   :depends_on: ${milestone.dependsOn}`);
     }
+    if (milestone.complexity !== undefined) {
+        lines.push(`   :complexity: ${milestone.complexity}`);
+    }
     lines.push('   :END:');
     lines.push('');
     // Deliverables

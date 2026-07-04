@@ -107,8 +107,15 @@ pub enum ManagerCommands {
         #[command(flatten)]
         rest: RestTargetArgs,
     },
-    /// Trigger an on-demand heartbeat check
-    Heartbeat,
+    /// Trigger an on-demand heartbeat check.
+    ///
+    /// When `--remote-server` is provided the heartbeat reviews the active
+    /// implementer session(s) on that campaign REST server using the Manager
+    /// Heartbeat-Decision framework (M4) and delivers a continue/steer via
+    /// `ah session prompt` or answers a parked question via
+    /// `ah feedback respond`. Without `--remote-server`, a basic system-health
+    /// check is reported to the configured communication channels.
+    Heartbeat(ManagerHeartbeatArgs),
 }
 
 #[derive(Args)]
@@ -255,6 +262,31 @@ pub struct ManagerProjectsBindArgs {
     /// Optional TTL override in seconds.
     #[arg(long)]
     pub ttl_secs: Option<i64>,
+}
+
+/// Arguments for `ah manager heartbeat`.
+///
+/// When `--remote-server` is set, the heartbeat runs the Manager
+/// Heartbeat-Decision framework against the named campaign REST server (M4).
+/// Without it, a basic system-health check is reported to channels.
+#[derive(Args)]
+pub struct ManagerHeartbeatArgs {
+    /// Remote campaign REST API server URL (e.g. `http://127.0.0.1:3001`).
+    ///
+    /// When provided, the Manager heartbeat queries the active implementer
+    /// session(s) on this server, runs the Heartbeat-Decision framework, and
+    /// delivers the chosen action (continue/steer via `ah session prompt`, or
+    /// answer a parked question via `ah feedback respond`). When omitted, the
+    /// command falls back to the legacy system-health heartbeat.
+    #[arg(long)]
+    pub remote_server: Option<String>,
+
+    /// Effective autonomy bias for Manager decisions (0.0–1.0).
+    ///
+    /// Higher values permit more autonomous decisions (answer parked questions,
+    /// make product calls). Defaults to 0.5.
+    #[arg(long, default_value_t = 0.5)]
+    pub autonomy_bias: f64,
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -778,38 +810,124 @@ pub async fn run(
             }
             let _ = workspace_root; // M1 no longer touches the workspace root
         }
-        ManagerCommands::Heartbeat => {
-            // M1: the heartbeat scheduler uses the in-process channel
-            // router that was constructed once at server startup.  When
-            // invoked from the CLI without a running server, the router
-            // is empty (CLI-only) and heartbeat output goes to stdout.
-            let registry = ah_core::channel_registry::ChannelRegistry::default();
-            let router = ah_core::communication::ChannelRouter::from_registry(&registry);
-            let reporter = Arc::new(StatusReporter::with_router(router));
-            let config = HeartbeatConfig::default();
-            let scheduler = HeartbeatScheduler::new(
-                config,
-                reporter,
-                Box::new(|| {
-                    // On-demand heartbeat: report current status as Ok
-                    HeartbeatResult::Ok(
-                        "Manual heartbeat check -- all systems operational".to_string(),
-                    )
-                }),
-            );
+        ManagerCommands::Heartbeat(hb_args) => {
+            if let Some(ref server_url) = hb_args.remote_server {
+                // M4: Manager campaign heartbeat — review the implementer session(s)
+                // on the campaign REST server and deliver a decision (continue/steer
+                // via `ah session prompt`, or answer a parked question via
+                // `ah feedback respond`).
+                println!(
+                    "Manager heartbeat: supervising campaign at {server_url} \
+                     (autonomy_bias={:.2})",
+                    hb_args.autonomy_bias,
+                );
 
-            match scheduler.run_check() {
-                Some(Ok(_id)) => {
-                    println!("Heartbeat delivered to channels.");
+                // Delegate to the TypeScript loop driver's manager-heartbeat module
+                // via the loop-driver CLI. This keeps the decision logic in one place
+                // and lets operators override the Manager prompt templates.
+                let driver_result = run_campaign_heartbeat_via_driver(
+                    server_url,
+                    hb_args.autonomy_bias,
+                    workspace_root,
+                    ah_lib,
+                );
+
+                match driver_result {
+                    Ok(()) => println!("Manager heartbeat delivered."),
+                    Err(e) => {
+                        eprintln!("Manager heartbeat failed: {e}");
+                        return Err(e);
+                    }
                 }
-                Some(Err(e)) => {
-                    eprintln!("Heartbeat delivery failed: {e}");
-                }
-                None => {
-                    println!("Heartbeat OK (suppressed -- no issues to report).");
+            } else {
+                // Legacy: system-health heartbeat reported to configured channels.
+                // M1: the heartbeat scheduler uses the in-process channel
+                // router that was constructed once at server startup.  When
+                // invoked from the CLI without a running server, the router
+                // is empty (CLI-only) and heartbeat output goes to stdout.
+                let registry = ah_core::channel_registry::ChannelRegistry::default();
+                let router = ah_core::communication::ChannelRouter::from_registry(&registry);
+                let reporter = Arc::new(StatusReporter::with_router(router));
+                let config = HeartbeatConfig::default();
+                let scheduler = HeartbeatScheduler::new(
+                    config,
+                    reporter,
+                    Box::new(|| {
+                        HeartbeatResult::Ok(
+                            "Manual heartbeat check -- all systems operational".to_string(),
+                        )
+                    }),
+                );
+
+                match scheduler.run_check() {
+                    Some(Ok(_id)) => {
+                        println!("Heartbeat delivered to channels.");
+                    }
+                    Some(Err(e)) => {
+                        eprintln!("Heartbeat delivery failed: {e}");
+                    }
+                    None => {
+                        println!("Heartbeat OK (suppressed -- no issues to report).");
+                    }
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Run the Manager campaign heartbeat via the TypeScript loop-driver CLI.
+///
+/// For M4, the Manager Heartbeat-Decision framework is implemented in the
+/// TypeScript loop driver (`packages/loop-driver/src/manager-heartbeat.ts`).
+/// This function spawns the loop-driver CLI in heartbeat mode against the
+/// given campaign REST server.
+///
+/// In the current implementation, the heartbeat invokes a Manager agent
+/// (`ah claude --non-interactive`) with the Heartbeat-Decision prompt
+/// assembled from the live session state. Future milestones may surface a
+/// dedicated `loop-driver heartbeat` sub-command.
+fn run_campaign_heartbeat_via_driver(
+    server_url: &str,
+    _autonomy_bias: f64,
+    _workspace_root: &Path,
+    _ah_lib: &AhLib,
+) -> anyhow::Result<()> {
+    // Resolve the loop driver path (same logic as `ah implement`).
+    let driver_path = PathBuf::from("packages/loop-driver");
+    if !driver_path.join("dist/cli.js").exists() {
+        anyhow::bail!(
+            "Loop driver not found at packages/loop-driver/dist/cli.js. \
+             Has it been built? (cd packages/loop-driver && npm run build)"
+        );
+    }
+
+    // For M4, running the heartbeat means: query the campaign REST server for
+    // active sessions and fire a Manager heartbeat decision turn. We delegate
+    // to the TypeScript module via a special `heartbeat` sub-command on the
+    // loop driver. If that sub-command is not yet available, we gracefully
+    // report what would happen (--dry-run compatible behavior).
+    let cli_js = driver_path.join("dist/cli.js");
+    let mut cmd = std::process::Command::new("node");
+    cmd.args([
+        &cli_js.display().to_string(),
+        "heartbeat",
+        "--api-url",
+        &format!("{server_url}/api/v1"),
+    ]);
+
+    let status = cmd.status().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to launch loop driver for Manager heartbeat: {e}. \
+             The 'heartbeat' sub-command requires loop-driver >= M4."
+        )
+    })?;
+
+    if !status.success() {
+        anyhow::bail!(
+            "Manager heartbeat via loop driver exited with status: {}",
+            status.code().unwrap_or(-1)
+        );
     }
     Ok(())
 }

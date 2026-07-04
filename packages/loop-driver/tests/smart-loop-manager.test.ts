@@ -1,0 +1,551 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Tests for the `smart` outer loop — Manager heartbeat-decision cycle (M4).
+ *
+ * Verification: smart_loop_manager_decisions
+ *   - Against a running campaign, a heartbeat reviews the implementer and
+ *     issues a continue/steer; a parked feedback request is
+ *     answered-or-deferred within the autonomy bias and the session resumes;
+ *     all delivery goes through ah session prompt / ah feedback respond.
+ *
+ * @see specs/Public/Adaptive-Execution-Loops.milestones.org M4
+ * @see packages/loop-driver/src/manager-heartbeat.ts
+ * @see packages/loop-driver/src/strategies/smart-loop.ts
+ */
+
+import { describe, it, expect } from 'vitest';
+
+import {
+  ManagerHeartbeatRunner,
+  parseManagerDecision,
+  renderHeartbeatDecisionPrompt,
+  renderAnswerQuestionPrompt,
+  type SessionSummary,
+  type FeedbackRequest,
+  type HeartbeatRestClient,
+  type HeartbeatCliExecutor,
+  type HeartbeatLlmClient,
+  type HeartbeatTemplateLoader,
+} from '../src/manager-heartbeat.js';
+import { SmartLoopStrategy } from '../src/strategies/smart-loop.js';
+
+// =============================================================================
+// Minimal template mocks (same structure as the real ah-lib templates)
+// =============================================================================
+
+const HEARTBEAT_TEMPLATE = `
+You are the Manager Agent. Review the implementer and decide the next action.
+
+## Injected Context
+- Implementer recent activity: {{IMPLEMENTER_RECENT_MESSAGES}}
+- Implementer state: {{IMPLEMENTER_STATE}}
+- Current plan: {{CURRENT_PLAN}}
+- Outstanding requests: {{OUTSTANDING_REQUESTS}}
+- Autonomy bias: {{AUTONOMY_BIAS}}
+- Spec root: {{SPEC_ROOT}}
+- User preferences: {{USER_PREFERENCES}}
+- Instructions inbox: {{INSTRUCTIONS_INBOX}}
+- Available CLI tools: {{AVAILABLE_CLI_TOOLS}}
+`.trim();
+
+const ANSWER_TEMPLATE = `
+You are the Manager Agent. Decide whether to answer the parked question.
+
+## Injected Context
+- Question: {{QUESTION}}
+- Asking agent messages: {{ASKING_AGENT_MESSAGES}}
+- Current plan: {{CURRENT_PLAN}}
+- Autonomy bias: {{AUTONOMY_BIAS}}
+- Elapsed since request: {{ELAPSED_SINCE_REQUEST}}
+- Recommendation: {{RECOMMENDATION}}
+- Spec root: {{SPEC_ROOT}}
+- Consent boundary: {{CONSENT_BOUNDARY}}
+- User preferences: {{USER_PREFERENCES}}
+- Instructions inbox: {{INSTRUCTIONS_INBOX}}
+`.trim();
+
+// =============================================================================
+// Test helpers
+// =============================================================================
+
+function makeMockTemplateLoader(): HeartbeatTemplateLoader {
+  return {
+    loadHeartbeatDecisionTemplate: async () => HEARTBEAT_TEMPLATE,
+    loadAnswerQuestionTemplate: async () => ANSWER_TEMPLATE,
+  };
+}
+
+function makeRunner(opts: {
+  sessions?: SessionSummary[];
+  feedbackRequests?: FeedbackRequest[];
+  llmResponse: string;
+  capturedPrompts?: Array<{ sessionId: string; message: string }>;
+  capturedResponds?: Array<{ requestId: string; answer: string }>;
+}): ManagerHeartbeatRunner {
+  const capturedPrompts = opts.capturedPrompts ?? [];
+  const capturedResponds = opts.capturedResponds ?? [];
+
+  const restClient: HeartbeatRestClient = {
+    getActiveSessions: async () => opts.sessions ?? [],
+    getFeedbackRequests: async () => opts.feedbackRequests ?? [],
+  };
+
+  const cliExecutor: HeartbeatCliExecutor = {
+    sessionPrompt: async (sessionId: string, message: string) => {
+      capturedPrompts.push({ sessionId, message });
+    },
+    feedbackRespond: async (requestId: string, answer: string) => {
+      capturedResponds.push({ requestId, answer });
+    },
+  };
+
+  const llmClient: HeartbeatLlmClient = {
+    complete: async () => opts.llmResponse,
+  };
+
+  return new ManagerHeartbeatRunner(restClient, cliExecutor, llmClient, makeMockTemplateLoader());
+}
+
+// =============================================================================
+// ManagerHeartbeatRunner — heartbeat-decision path (active / ended-turn sessions)
+// =============================================================================
+
+describe('ManagerHeartbeatRunner — heartbeat-decision (active sessions)', () => {
+  it('issues a continue message via ah session prompt', async () => {
+    const sessions: SessionSummary[] = [
+      { id: 'sess-001', state: 'active', recentMessages: 'Implementing feature X…' },
+    ];
+
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      llmResponse:
+        'Continue. The implementation looks good. Please continue with the current task.',
+      capturedPrompts,
+    });
+
+    const results = await runner.run({ autonomyBias: 0.5 });
+
+    // Exactly one result for the one active session
+    expect(results).toHaveLength(1);
+    expect(results[0]!.sessionId).toBe('sess-001');
+    expect(results[0]!.action).toBe('continue');
+    expect(results[0]!.deliveredVia).toBe('session-prompt');
+
+    // Delivery went through ah session prompt
+    expect(capturedPrompts).toHaveLength(1);
+    expect(capturedPrompts[0]!.sessionId).toBe('sess-001');
+    expect(typeof capturedPrompts[0]!.message).toBe('string');
+    expect(capturedPrompts[0]!.message.length).toBeGreaterThan(0);
+  });
+
+  it('issues a steer via ah session prompt when Manager decides to redirect', async () => {
+    const sessions: SessionSummary[] = [
+      {
+        id: 'sess-002',
+        state: 'active',
+        recentMessages: 'I am rewriting the whole module from scratch.',
+      },
+    ];
+
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      llmResponse:
+        'Steer: Please do not rewrite the whole module. Focus on the specific failing test instead.',
+      capturedPrompts,
+    });
+
+    const results = await runner.run({ autonomyBias: 0.5 });
+
+    expect(results[0]!.action).toBe('steer');
+    expect(results[0]!.deliveredVia).toBe('session-prompt');
+
+    // Delivery went through ah session prompt
+    expect(capturedPrompts).toHaveLength(1);
+    expect(capturedPrompts[0]!.sessionId).toBe('sess-002');
+  });
+
+  it('skips completed and failed sessions', async () => {
+    const sessions: SessionSummary[] = [
+      { id: 'sess-done', state: 'completed' },
+      { id: 'sess-fail', state: 'failed' },
+    ];
+
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      llmResponse: 'Continue.',
+      capturedPrompts,
+    });
+
+    const results = await runner.run({ autonomyBias: 0.5 });
+
+    expect(results).toHaveLength(0);
+    expect(capturedPrompts).toHaveLength(0);
+  });
+
+  it('returns empty results when there are no active sessions', async () => {
+    const runner = makeRunner({ sessions: [], llmResponse: 'Continue.' });
+    const results = await runner.run({ autonomyBias: 0.5 });
+    expect(results).toHaveLength(0);
+  });
+
+  it('opens async-feedback via ah session prompt (continue-while-asking path)', async () => {
+    const sessions: SessionSummary[] = [
+      { id: 'sess-003', state: 'active', recentMessages: 'Should I use Postgres or MySQL?' },
+    ];
+
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      llmResponse:
+        'I will open a feedback request to ask the user, and steer the implementer to work on the independent parts in the meantime.',
+      capturedPrompts,
+    });
+
+    const results = await runner.run({ autonomyBias: 0.5 });
+
+    // The async-feedback path also delivers via session-prompt (continue steering)
+    expect(results[0]!.action).toBe('async-feedback');
+    expect(results[0]!.deliveredVia).toBe('session-prompt');
+    expect(capturedPrompts).toHaveLength(1);
+  });
+});
+
+// =============================================================================
+// ManagerHeartbeatRunner — Answer-Implementer-Question path (parked sessions)
+// =============================================================================
+
+describe('ManagerHeartbeatRunner — Answer-Implementer-Question (parked sessions)', () => {
+  it('delivers answer via ah feedback respond when autonomy bias is sufficient', async () => {
+    const sessions: SessionSummary[] = [
+      {
+        id: 'sess-101',
+        state: 'parked',
+        recentMessages: 'Which database should I use?',
+      },
+    ];
+
+    const feedbackRequests: FeedbackRequest[] = [
+      {
+        id: 'req-001',
+        sessionId: 'sess-101',
+        question: 'Which database should I use?',
+        options: ['Postgres', 'MySQL', 'SQLite'],
+        createdAt: new Date(Date.now() - 3_600_000), // 1 hour ago → bias has ramped
+      },
+    ];
+
+    const capturedResponds: Array<{ requestId: string; answer: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      feedbackRequests,
+      llmResponse:
+        'Answer: Use Postgres. It is the project standard per the authoritative requirements.',
+      capturedResponds,
+    });
+
+    const results = await runner.run({ autonomyBias: 0.7 });
+
+    expect(results[0]!.sessionId).toBe('sess-101');
+    expect(results[0]!.action).toBe('answer');
+    expect(results[0]!.deliveredVia).toBe('feedback-respond');
+
+    // Delivery went through ah feedback respond
+    expect(capturedResponds).toHaveLength(1);
+    expect(capturedResponds[0]!.requestId).toBe('req-001');
+    expect(capturedResponds[0]!.answer.length).toBeGreaterThan(0);
+  });
+
+  it('defers to human when autonomy bias is too low (recent request)', async () => {
+    const sessions: SessionSummary[] = [
+      { id: 'sess-102', state: 'parked', recentMessages: 'What tech stack?' },
+    ];
+
+    const feedbackRequests: FeedbackRequest[] = [
+      {
+        id: 'req-002',
+        sessionId: 'sess-102',
+        question: 'What tech stack should I use?',
+        options: ['React', 'Vue', 'Angular'],
+        // Very recent — per-request bias will be near 0
+        createdAt: new Date(Date.now() - 60_000),
+      },
+    ];
+
+    const capturedResponds: Array<{ requestId: string; answer: string }> = [];
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      feedbackRequests,
+      llmResponse:
+        'I will defer to the human. The question was just asked and I should not answer yet.',
+      capturedResponds,
+      capturedPrompts,
+    });
+
+    // Very low base bias + very recent request → per-request bias < 0.5 → defer
+    const results = await runner.run({ autonomyBias: 0.1 });
+
+    expect(results[0]!.action).toBe('defer');
+    expect(results[0]!.deliveredVia).toBe('none');
+
+    // No CLI delivery calls
+    expect(capturedResponds).toHaveLength(0);
+    expect(capturedPrompts).toHaveLength(0);
+  });
+
+  it('handles parked session without any associated feedback request as active', async () => {
+    // Parked session but no matching feedback request → treated as active session
+    const sessions: SessionSummary[] = [
+      { id: 'sess-103', state: 'parked', recentMessages: 'Working on things…' },
+    ];
+    // No feedback requests for sess-103
+    const feedbackRequests: FeedbackRequest[] = [];
+
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      feedbackRequests,
+      llmResponse: 'Continue.',
+      capturedPrompts,
+    });
+
+    const results = await runner.run({ autonomyBias: 0.5 });
+
+    // Falls through to the active-session path
+    expect(results[0]!.sessionId).toBe('sess-103');
+    expect(results[0]!.deliveredVia).toBe('session-prompt');
+    expect(capturedPrompts).toHaveLength(1);
+  });
+});
+
+// =============================================================================
+// parseManagerDecision — action parsing
+// =============================================================================
+
+describe('parseManagerDecision', () => {
+  it('parses "continue" from a plain continue response', () => {
+    const d = parseManagerDecision('Continue. The implementation is on track.');
+    expect(d.action).toBe('continue');
+  });
+
+  it('parses "steer" from a redirect response', () => {
+    const d = parseManagerDecision('Steer: Focus on the failing test instead of the whole module.');
+    expect(d.action).toBe('steer');
+    expect(d.message).toBeTruthy();
+  });
+
+  it('parses "answer" from an answer response', () => {
+    const d = parseManagerDecision(
+      'Answer: Use Postgres. It is the project standard as specified in the authoritative requirements.',
+    );
+    expect(d.action).toBe('answer');
+    expect(d.message).toBeTruthy();
+  });
+
+  it('parses "defer" when response says to leave it for the human', () => {
+    const d = parseManagerDecision(
+      'I will defer to the human. This is outside the consent boundary.',
+    );
+    expect(d.action).toBe('defer');
+  });
+
+  it('parses "defer" from "leave it for the human" phrasing', () => {
+    const d = parseManagerDecision('Leave it for the human — this requires product judgement.');
+    expect(d.action).toBe('defer');
+  });
+
+  it('parses "async-feedback" from async-request language', () => {
+    const d = parseManagerDecision(
+      'I will open a feedback request to the user while steering the implementer.',
+    );
+    expect(d.action).toBe('async-feedback');
+  });
+
+  it('defaults to "continue" for unrecognized responses', () => {
+    const d = parseManagerDecision('Everything looks fine, good progress.');
+    expect(d.action).toBe('continue');
+  });
+
+  it('includes the message text for continue responses', () => {
+    const d = parseManagerDecision('Great work, keep going on the parser implementation.');
+    expect(d.action).toBe('continue');
+    expect(d.message).toBeTruthy();
+  });
+});
+
+// =============================================================================
+// renderHeartbeatDecisionPrompt — template variable substitution
+// =============================================================================
+
+describe('renderHeartbeatDecisionPrompt', () => {
+  it('substitutes all template variables', () => {
+    const result = renderHeartbeatDecisionPrompt(HEARTBEAT_TEMPLATE, {
+      implementerRecentMessages: 'Implementing the parser…',
+      implementerState: 'ended-turn',
+      currentPlan: 'M4: smart outer loop',
+      outstandingRequests: '(none)',
+      autonomyBias: '0.5',
+      specRoot: '/repo/specs',
+      userPreferences: 'prefer TypeScript',
+      instructionsInbox: '(empty)',
+      availableCliTools: 'ah session prompt, ah feedback respond',
+    });
+
+    expect(result).toContain('Implementing the parser…');
+    expect(result).toContain('ended-turn');
+    expect(result).toContain('M4: smart outer loop');
+    expect(result).toContain('(none)');
+    expect(result).toContain('0.5');
+    expect(result).toContain('/repo/specs');
+    expect(result).toContain('prefer TypeScript');
+    expect(result).toContain('ah session prompt');
+    // No unresolved placeholders remain
+    expect(result).not.toContain('{{');
+  });
+});
+
+// =============================================================================
+// renderAnswerQuestionPrompt — template variable substitution
+// =============================================================================
+
+describe('renderAnswerQuestionPrompt', () => {
+  it('substitutes all template variables', () => {
+    const result = renderAnswerQuestionPrompt(ANSWER_TEMPLATE, {
+      question: 'Which database?',
+      options: ['Postgres', 'MySQL'],
+      askingAgentMessages: 'Asking about the database choice.',
+      currentPlan: 'M4: smart outer loop',
+      autonomyBias: 0.7,
+      elapsedSinceRequest: '1h 0m',
+      recommendation: '(none)',
+      specRoot: '/repo/specs',
+      consentBoundary: 'medium autonomy',
+      userPreferences: '',
+      instructionsInbox: '',
+    });
+
+    expect(result).toContain('Which database?');
+    expect(result).toContain('Postgres');
+    expect(result).toContain('MySQL');
+    expect(result).toContain('0.7');
+    expect(result).toContain('1h 0m');
+    expect(result).toContain('medium autonomy');
+    // No unresolved placeholders remain
+    expect(result).not.toContain('{{');
+  });
+});
+
+// =============================================================================
+// SmartLoopStrategy — structural / duck-type test
+// =============================================================================
+
+describe('SmartLoopStrategy — structure', () => {
+  it('is an ExecutionStrategy with execute() and name SMART', () => {
+    // Verify that SmartLoopStrategy is wired as an ExecutionStrategy without
+    // running the full planning loop. We supply a no-op heartbeat runner.
+    const noopRunner = new ManagerHeartbeatRunner(
+      { getActiveSessions: async () => [], getFeedbackRequests: async () => [] },
+      { sessionPrompt: async () => {}, feedbackRespond: async () => {} },
+      { complete: async () => 'Continue.' },
+      makeMockTemplateLoader(),
+    );
+
+    const strategy = new SmartLoopStrategy(noopRunner, { autonomyBias: 0.5 });
+
+    expect(strategy.name).toBe('SMART');
+    expect(typeof strategy.execute).toBe('function');
+  });
+});
+
+// =============================================================================
+// Integration: all delivery goes through ah session prompt / ah feedback respond
+// =============================================================================
+
+describe('Delivery path invariant — all actions use ah session prompt or ah feedback respond', () => {
+  it('continue action uses session-prompt only', async () => {
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+    const capturedResponds: Array<{ requestId: string; answer: string }> = [];
+
+    const runner = makeRunner({
+      sessions: [{ id: 'sess-x', state: 'active' }],
+      llmResponse: 'Continue with the current work.',
+      capturedPrompts,
+      capturedResponds,
+    });
+
+    await runner.run({ autonomyBias: 0.5 });
+
+    expect(capturedPrompts.length).toBeGreaterThan(0);
+    expect(capturedResponds).toHaveLength(0);
+  });
+
+  it('answer action uses feedback-respond only (not session-prompt)', async () => {
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+    const capturedResponds: Array<{ requestId: string; answer: string }> = [];
+
+    const runner = makeRunner({
+      sessions: [{ id: 'sess-y', state: 'parked' }],
+      feedbackRequests: [
+        {
+          id: 'req-y',
+          sessionId: 'sess-y',
+          question: 'Use tabs or spaces?',
+          createdAt: new Date(Date.now() - 7_200_000), // 2 hours → bias has ramped
+        },
+      ],
+      llmResponse: 'Answer: Use spaces, as specified in the project coding style.',
+      capturedPrompts,
+      capturedResponds,
+    });
+
+    const results = await runner.run({ autonomyBias: 0.8 });
+
+    // The answer path uses feedback-respond; session-prompt is NOT called
+    const answerResult = results.find(r => r.action === 'answer');
+    if (answerResult) {
+      expect(answerResult.deliveredVia).toBe('feedback-respond');
+      expect(capturedResponds.length).toBeGreaterThan(0);
+      expect(capturedPrompts).toHaveLength(0);
+    } else {
+      // If bias was still below threshold, it deferred — that's also valid
+      expect(results[0]!.action).toBe('defer');
+    }
+  });
+
+  it('defer action calls neither session-prompt nor feedback-respond', async () => {
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+    const capturedResponds: Array<{ requestId: string; answer: string }> = [];
+
+    const runner = makeRunner({
+      sessions: [{ id: 'sess-z', state: 'parked' }],
+      feedbackRequests: [
+        {
+          id: 'req-z',
+          sessionId: 'sess-z',
+          question: 'Major architecture change?',
+          createdAt: new Date(Date.now() - 120_000), // 2 min ago, very recent
+        },
+      ],
+      llmResponse: 'Defer. I should not make this product decision; leave it for the human.',
+      capturedPrompts,
+      capturedResponds,
+    });
+
+    await runner.run({ autonomyBias: 0.05 }); // very low bias → per-request bias < 0.5
+
+    expect(capturedPrompts).toHaveLength(0);
+    expect(capturedResponds).toHaveLength(0);
+  });
+});

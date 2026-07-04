@@ -58,6 +58,8 @@ export interface Milestone {
     status: MilestoneStatus;
     /** Dependency expression from :depends_on: or the wiki index. */
     dependsOn?: string;
+    /** Optional :complexity: property value (absent when not set). */
+    complexity?: MilestoneComplexity;
     /** Deliverables with completion status */
     deliverables: Deliverable[];
     /** Verification entries (tests) */
@@ -73,6 +75,8 @@ export interface Milestone {
  * Accepted milestone status values in milestone/status files.
  */
 export type MilestoneStatus = 'planned' | 'in_progress' | 'partially_completed' | 'completed' | 'blocked' | 'done';
+/** Accepted milestone complexity hints. */
+export type MilestoneComplexity = 'small' | 'medium' | 'large';
 /**
  * Path metadata for a milestone wiki root.
  */

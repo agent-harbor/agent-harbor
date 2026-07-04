@@ -3687,10 +3687,12 @@ fn review_cleanup_targets_from_plans(
 /// the gate lives in exactly one place; `ah review` is the outer loop's single
 /// close step (implement → review), never a hand-edit of `:status:`.
 async fn review_milestone(args: ReviewMilestoneArgs) -> anyhow::Result<()> {
-    let repo_root = git_repo_root().unwrap_or_else(|_| {
-        std::env::current_dir().expect("cannot determine current directory")
-    });
-    println!("Reviewing milestone {} (integrity + completion gate)...\n", args.id);
+    let repo_root = git_repo_root()
+        .unwrap_or_else(|_| std::env::current_dir().expect("cannot determine current directory"));
+    println!(
+        "Reviewing milestone {} (integrity + completion gate)...\n",
+        args.id
+    );
     crate::milestone::complete_milestone(
         &args.id,
         args.file.as_deref(),

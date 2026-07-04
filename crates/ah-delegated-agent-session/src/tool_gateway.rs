@@ -118,7 +118,7 @@ pub struct ToolInvocation {
 #[derive(Debug, Clone)]
 pub enum ToolGatewayDecision {
     /// Tool is allowlisted; caller may dispatch the invocation.
-    Accept(AcceptedInvocation),
+    Accept(Box<AcceptedInvocation>),
     /// Tool name is unknown (does not appear in the registered tools
     /// at all) OR is registered in a namespace that has not allowlisted
     /// it for this agent.
@@ -534,10 +534,10 @@ impl ToolGateway {
         // First pass: any allowlisted match wins.
         for tool in &matches {
             if self.is_tool_visible(tool) {
-                return ToolGatewayDecision::Accept(AcceptedInvocation {
+                return ToolGatewayDecision::Accept(Box::new(AcceptedInvocation {
                     tool: (*tool).clone(),
                     args: invocation.args.clone(),
-                });
+                }));
             }
         }
 

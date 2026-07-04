@@ -34,7 +34,7 @@
  *
  * @packageDocumentation
  */
-export type { StatusFile, Milestone, MilestoneStatus, Deliverable, VerificationEntry, VerificationStatus, SourceFileEntry, MilestoneWikiMetadata, MilestoneWikiEntry, } from './types.js';
+export type { StatusFile, Milestone, MilestoneStatus, MilestoneComplexity, Deliverable, VerificationEntry, VerificationStatus, SourceFileEntry, MilestoneWikiMetadata, MilestoneWikiEntry, } from './types.js';
 export { StatusFileParseError } from './types.js';
 export { parseStatusFile, parseStatusFileFromPath, getCurrentMilestone, getNextMilestone, findFirstIncompleteMilestone, isMilestoneIncomplete, areAllDeliverablesCompleted, areAllTestsPassing, isMilestoneReady, } from './parser.js';
 export { writeStatusFile, writeStatusFileToPath, setCurrentMilestoneInText, setMilestoneStatusInText, setCurrentMilestoneInFile, setMilestoneStatusInFile, updateDocumentProperties, updateLastUpdated, updateMilestone, markDeliverableCompleted, updateVerificationStatus, advanceToNextMilestone, addOutstandingTask, removeOutstandingTask, addKeySourceFile, updateImplementationDetails, appendImplementationDetails, addDeliverable, addVerificationEntry, } from './writer.js';

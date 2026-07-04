@@ -34,6 +34,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { ContextFile } from '@agent-harbor/rest-client';
+import { parseStatusFileFromPath } from '@agent-harbor/milestones-file';
 import type {
   ExecutionStrategy,
   StrategyExecutionContext,
@@ -43,6 +44,12 @@ import type {
 import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
 import { renderCuratedBacklogPrompt } from '../prompts/curated-backlog-prompt.js';
 import { appendProcessObservation, computeMetrics, type TranscriptEvent } from '../meta-review.js';
+import {
+  readLearnedContext,
+  LEARNED_CONTEXT_RELATIVE_PATH,
+  LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
+} from '../learned-context.js';
+import { renderSynthesizerPrompt } from '../prompts/synthesizer-prompt.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -98,6 +105,11 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
     }
 
     const customConfig = decision.customLoopConfig;
+    // Milestone-as-backlog source (M3): when set, seed .ah/backlog.md from the
+    // milestone's incomplete deliverables and inject the milestone reference into
+    // each dispatch prompt so sub-agents update the milestone file directly.
+    const milestoneSource = config.milestoneBacklogSource;
+
     // Override hooks (used by the test harness): an absolute backlog path
     // points at a pre-existing handoff document (e.g. an external migration
     // file) instead of `<workspace>/.ah/backlog.md`. When set, the relative
@@ -127,11 +139,17 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
     // /api/v1/tasks/{id}/context-files endpoints can serve it.
     const contextFiles = this.buildContextFiles(config, backlogPath);
 
-    // Make sure the backlog file exists; seed it from the user's prompt if
-    // not. Skipped when an override path was supplied — the override is
-    // expected to already exist on disk.
+    // Make sure the backlog file exists. When a milestone source is configured,
+    // seed it from the milestone's incomplete deliverables instead of the
+    // generic template. Otherwise fall back to the generic template seeded from
+    // the user's prompt. Both paths are skipped when an override path was
+    // supplied — the override is expected to already exist on disk.
     if (!overridePath) {
-      await this.ensureBacklogFile(backlogPath, config.prompt, customConfig);
+      if (milestoneSource) {
+        await this.seedBacklogFromMilestone(backlogPath, milestoneSource, log);
+      } else {
+        await this.ensureBacklogFile(backlogPath, config.prompt, customConfig);
+      }
     } else {
       try {
         await fs.access(backlogPath);
@@ -166,6 +184,20 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       const backlog = await this.parseBacklog(backlogPath);
 
       if (backlog.openItems.length === 0) {
+        // Run Synthesizer to roll milestone learnings into .ah/learned-context.md
+        // before signalling completion — mirrors what the cross-milestone PLANNING
+        // Synthesizer does at each MILESTONE_COMPLETE boundary. Best-effort: a
+        // synthesizer failure must not block the DEVELOPMENT_COMPLETE signal.
+        if (milestoneSource) {
+          try {
+            await this.runSynthesizerForMilestone(context, milestoneSource);
+          } catch (synthErr) {
+            log(
+              `[curated-backlog] Synthesizer phase failed (non-fatal): ` +
+                `${synthErr instanceof Error ? synthErr.message : String(synthErr)}`,
+            );
+          }
+        }
         await transitionTo('completed', 'Curated backlog fully drained');
         return {
           success: true,
@@ -227,6 +259,13 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
           pickedItem: picked,
           recentIterationNumbers: backlog.recentIterationNumbers,
         });
+      }
+
+      // Inject milestone context prefix when the backlog is sourced from a
+      // milestone file. This tells sub-agents to update the milestone file's
+      // deliverables in addition to maintaining the backlog.
+      if (milestoneSource) {
+        dispatchPrompt = this.buildMilestoneContextPrefix(milestoneSource) + dispatchPrompt;
       }
 
       dispatchPrompt = await this.applyInstructionInbox(context, dispatchPrompt, nextIterationId);
@@ -1127,6 +1166,338 @@ Leverage: high (unblocks the rest of the campaign).
   private async gitHead(workspace: string): Promise<string> {
     const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspace });
     return stdout.trim();
+  }
+
+  // ===========================================================================
+  // Milestone-as-backlog source (M3)
+  // ===========================================================================
+
+  /**
+   * Runs the Synthesizer agent to update `.ah/learned-context.md` after the
+   * milestone backlog drains. Mirrors the cross-milestone Synthesizer in the
+   * PLANNING strategy. Best-effort — caller is responsible for catching errors.
+   */
+  private async runSynthesizerForMilestone(
+    context: StrategyExecutionContext,
+    milestoneSource: { filePath: string; milestoneId: string },
+  ): Promise<void> {
+    const { config, log, emit, recorder, apiClient } = context;
+
+    const priorLearnedContext = await readLearnedContext(config.workspace);
+
+    let gitLogOneline = '';
+    try {
+      const { stdout } = await execFileAsync('git', ['log', '--oneline', '-n', '50'], {
+        cwd: config.workspace,
+      });
+      gitLogOneline = stdout;
+    } catch {
+      gitLogOneline = '(git log failed — non-git workspace or no commits yet)';
+    }
+
+    const learnedContextPath = path.join(config.workspace, LEARNED_CONTEXT_RELATIVE_PATH);
+    const mtimeBefore = await fs
+      .stat(learnedContextPath)
+      .then(s => s.mtimeMs)
+      .catch(() => 0);
+
+    const synthPrompt = renderSynthesizerPrompt({
+      learnedContextRelPath: LEARNED_CONTEXT_RELATIVE_PATH,
+      priorLearnedContext,
+      milestoneId: milestoneSource.milestoneId,
+      milestoneName: milestoneSource.milestoneId,
+      gitLogOneline,
+      maxTokens: LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
+    });
+
+    if (config.directSpawn) {
+      // In direct-spawn mode, run the synthesizer as a subprocess (mirrors
+      // the dispatch session path) — no daemon required.
+      const at = (config.agentType ?? '').toLowerCase();
+      if (at === 'codex') {
+        await this.runDirectCodex(context, synthPrompt);
+      } else {
+        await this.runDirectClaude(context, synthPrompt);
+      }
+    } else {
+      const taskRequest = {
+        prompt: synthPrompt,
+        repo: { mode: 'none' as const },
+        runtime: { type: 'local' as const },
+        agents: [
+          {
+            type: config.agentType,
+            version: 'latest',
+            settings: { model: config.model },
+            ...(config.acpAgentCmd
+              ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) }
+              : {}),
+          },
+        ],
+        workspace_path: config.workspace,
+        ...buildExecutionModeFields({
+          workingCopyMode: config.workingCopyMode,
+          noSandbox: config.noSandbox,
+        }),
+        output: { format: 'stream-json' as const, flavor: 'ah' as const, nonInteractive: true },
+        ...(config.llmProvider
+          ? {
+              llmProvider: {
+                ...config.llmProvider,
+                apiKey: config.llmProvider.apiKey.startsWith('test-key-')
+                  ? 'test-key-synthesizer'
+                  : config.llmProvider.apiKey,
+              },
+            }
+          : {}),
+        ...(config.parentSessionId ? { parentSessionId: config.parentSessionId } : {}),
+        labels: {
+          'loop-driver': 'true',
+          'loop-id': context.state.loopId,
+          role: 'synthesizer',
+          iteration: String(context.state.iteration),
+          strategy: 'CUSTOM',
+          'custom-loop': 'curated_backlog',
+          milestone: milestoneSource.milestoneId,
+        },
+      };
+
+      if (recorder) {
+        await recorder.recordApiRequest({ method: 'POST', url: '/tasks', body: taskRequest });
+      }
+      const response = await apiClient.createTask(taskRequest);
+      if (recorder) {
+        await recorder.recordApiResponse({
+          method: 'POST',
+          url: '/tasks',
+          status: 200,
+          body: response,
+        });
+      }
+
+      const sessionId = response.session_ids[0];
+      if (!sessionId) {
+        log('[curated-backlog] Synthesizer: no session ID returned, skipping');
+        return;
+      }
+      context.setActiveSessionId(sessionId);
+      context.addSessionId(sessionId);
+
+      emit({
+        type: 'session_start',
+        loopId: context.state.loopId,
+        sessionId,
+        role: 'synthesizer',
+        iteration: context.state.iteration,
+        timestamp: new Date(),
+      });
+
+      let sessionDir: string | undefined;
+      if (recorder) {
+        sessionDir = await recorder.startSession(sessionId, 'synthesizer', context.state.iteration);
+        await recorder.recordSessionPrompt(sessionDir, synthPrompt);
+      }
+
+      const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
+      const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
+      const statusEvents = events.filter(e => e.type === 'status');
+      const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
+
+      context.setActiveSessionId(null);
+      emit({
+        type: 'session_end',
+        loopId: context.state.loopId,
+        sessionId,
+        role: 'synthesizer',
+        status: finalStatus,
+        timestamp: new Date(),
+      });
+
+      if (recorder && sessionDir) {
+        for (const event of events) {
+          await recorder.recordSseEvent(event);
+          await recorder.recordSessionTranscriptEvent(sessionDir, event);
+        }
+        await recorder.endSession(sessionDir, {
+          sessionId,
+          role: 'synthesizer',
+          iteration: context.state.iteration,
+          status: finalStatus,
+          startedAt: new Date().toISOString(),
+          endedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    const mtimeAfter = await fs
+      .stat(learnedContextPath)
+      .then(s => s.mtimeMs)
+      .catch(() => 0);
+    if (mtimeAfter > mtimeBefore) {
+      log(
+        `[curated-backlog] Synthesizer updated ${LEARNED_CONTEXT_RELATIVE_PATH} ` +
+          `for milestone ${milestoneSource.milestoneId}`,
+      );
+    } else {
+      log(
+        `[curated-backlog] Synthesizer did not modify ${LEARNED_CONTEXT_RELATIVE_PATH}; ` +
+          `next run will see the prior content unchanged.`,
+      );
+    }
+  }
+
+  /**
+   * Seeds `.ah/backlog.md` from the milestone's incomplete deliverables.
+   *
+   * If the file already exists (e.g. outer-restart re-entry), it is left
+   * untouched — the sub-agents are responsible for updating it. On first run
+   * this converts the milestone's deliverable list into section-5 open items
+   * so the curated-backlog loop body can proceed unchanged.
+   *
+   * @internal — exposed as `seedBacklogFromMilestoneForTest` for unit tests.
+   */
+  private async seedBacklogFromMilestone(
+    backlogPath: string,
+    milestoneSource: { filePath: string; milestoneId: string },
+    log: (msg: string) => void,
+  ): Promise<void> {
+    // Idempotent: a file from a prior outer-restart is valid state.
+    try {
+      await fs.access(backlogPath);
+      return;
+    } catch {
+      // not present — fall through to seed
+    }
+
+    await fs.mkdir(path.dirname(backlogPath), { recursive: true });
+
+    let openItemsText: string;
+    let missionText: string;
+
+    try {
+      const statusFile = await parseStatusFileFromPath(milestoneSource.filePath);
+      const milestone = statusFile.milestones.find(m => m.id === milestoneSource.milestoneId);
+
+      if (!milestone) {
+        log(
+          `[curated-backlog] Milestone ${milestoneSource.milestoneId} not found in ` +
+            `${milestoneSource.filePath}; creating a placeholder backlog item`,
+        );
+        missionText = `Implement milestone ${milestoneSource.milestoneId}`;
+        openItemsText =
+          `## ${milestoneSource.milestoneId}-init Complete all deliverables\n\n` +
+          `See milestone \`${milestoneSource.milestoneId}\` in \`${milestoneSource.filePath}\` ` +
+          `for the full deliverable list. Mark each deliverable [x] in the milestone file ` +
+          `as you complete it.\nLeverage: high.\n`;
+      } else {
+        missionText = milestone.name ?? `Implement milestone ${milestoneSource.milestoneId}`;
+        const incomplete = milestone.deliverables.filter(d => !d.completed);
+        if (incomplete.length > 0) {
+          openItemsText = incomplete
+            .map(
+              (d, i) =>
+                `## 5.${i + 1} ${d.description}\n\n` +
+                `From milestone \`${milestoneSource.milestoneId}\` in ` +
+                `\`${milestoneSource.filePath}\`.\n` +
+                `Mark [x] in the milestone file when done.\nLeverage: high.\n`,
+            )
+            .join('\n');
+        } else {
+          // All deliverables already checked — create a single "verify" item so
+          // the loop doesn't exit immediately as DEVELOPMENT_COMPLETE.
+          openItemsText =
+            `## 5.1 Verify milestone completion (${milestoneSource.milestoneId})\n\n` +
+            `All deliverables in milestone \`${milestoneSource.milestoneId}\` are marked [x]. ` +
+            `Verify the implementation is correct and run \`ah milestone complete ${milestoneSource.milestoneId}\`.\n` +
+            `Leverage: high.\n`;
+        }
+      }
+    } catch (err) {
+      log(
+        `[curated-backlog] Could not parse milestone file at ${milestoneSource.filePath}: ` +
+          `${err instanceof Error ? err.message : String(err)}; creating a placeholder backlog`,
+      );
+      missionText = `Implement milestone ${milestoneSource.milestoneId}`;
+      openItemsText =
+        `## 5.1 Implement all deliverables (${milestoneSource.milestoneId})\n\n` +
+        `Milestone file: \`${milestoneSource.filePath}\`\n` +
+        `Milestone ID: \`${milestoneSource.milestoneId}\`\n` +
+        `Implement all deliverables and mark them [x] in the milestone file.\n` +
+        `Leverage: high.\n`;
+    }
+
+    const content =
+      `# Curated Backlog: milestone ${milestoneSource.milestoneId}\n\n` +
+      `> Seeded from milestone \`${milestoneSource.milestoneId}\` in ` +
+      `\`${milestoneSource.filePath}\`.\n` +
+      `> The milestone file is the authoritative deliverable list; update it as you complete work.\n\n` +
+      `# Section 0 — Mission\n\n` +
+      `${missionText}\n\n` +
+      `Source: milestone \`${milestoneSource.milestoneId}\` from \`${milestoneSource.filePath}\`\n\n` +
+      `STATUS: in_progress — work on the deliverables listed in Section 5.\n\n` +
+      `# Section 2 — Status Snapshots\n\n` +
+      `(Updated by agents as deliverables are completed.)\n\n` +
+      `# Section 5 — Open Items\n\n` +
+      `${openItemsText}\n` +
+      `# Section 6 — Picker Heuristics\n\n` +
+      `Work through deliverables in order. After completing one, check it [x] in the ` +
+      `milestone file at \`${milestoneSource.filePath}\`, then move to the next.\n\n` +
+      `# Iterations\n`;
+
+    await fs.writeFile(backlogPath, content, 'utf8');
+  }
+
+  /**
+   * Builds the milestone-context prefix prepended to each dispatch prompt when
+   * the curated-backlog loop is driven by a milestone file instead of a
+   * standalone .ah/backlog.md.
+   *
+   * The prefix injects `milestone <ID> from <file-path>` so sub-agents know
+   * to update the milestone file's deliverables in addition to the backlog.
+   *
+   * @internal — exposed as `buildMilestoneContextPrefixForTest` for unit tests.
+   */
+  private buildMilestoneContextPrefix(milestoneSource: {
+    filePath: string;
+    milestoneId: string;
+  }): string {
+    return (
+      `# Milestone Backlog Source\n\n` +
+      `Your backlog source is milestone \`${milestoneSource.milestoneId}\` from ` +
+      `\`${milestoneSource.filePath}\`.\n\n` +
+      `The milestone file is the authoritative deliverable list. As you complete work:\n` +
+      `- Mark deliverables [x] in the milestone file at \`${milestoneSource.filePath}\`\n` +
+      `- Also update the backlog file (append a 1.X iteration entry, update Section 5)\n\n` +
+      `---\n\n`
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Public test hooks (mirrors of the private methods above; not part of the
+  // production API — the suffix makes the intent clear to readers).
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Public test hook for {@link seedBacklogFromMilestone}.
+   * @internal
+   */
+  async seedBacklogFromMilestoneForTest(
+    backlogPath: string,
+    milestoneSource: { filePath: string; milestoneId: string },
+    log: (msg: string) => void,
+  ): Promise<void> {
+    return this.seedBacklogFromMilestone(backlogPath, milestoneSource, log);
+  }
+
+  /**
+   * Public test hook for {@link buildMilestoneContextPrefix}.
+   * @internal
+   */
+  buildMilestoneContextPrefixForTest(milestoneSource: {
+    filePath: string;
+    milestoneId: string;
+  }): string {
+    return this.buildMilestoneContextPrefix(milestoneSource);
   }
 
   /**

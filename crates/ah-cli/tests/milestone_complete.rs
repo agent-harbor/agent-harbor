@@ -361,8 +361,7 @@ fn write_wiki_fixture(tmp: &std::path::Path) -> (PathBuf, PathBuf) {
     let root_file = tmp.join("wiki-root.milestones.org");
     std::fs::write(
         &root_file,
-        format!(
-            r#"#+TITLE: Wiki Root Test
+        r#"#+TITLE: Wiki Root Test
 
 * Document
   :PROPERTIES:
@@ -383,8 +382,7 @@ fn write_wiki_fixture(tmp: &std::path::Path) -> (PathBuf, PathBuf) {
   | Milestone | Title      | Status  | Page                                                                      |
   |-----------|------------|---------|---------------------------------------------------------------------------|
   | M1        | Wiki Ready | planned | [[file:milestones/M001-wiki-ready.milestones.org][M1: Wiki Ready]] |
-"#
-        ),
+"#,
     )
     .unwrap();
 

@@ -621,8 +621,9 @@ export class LoopDriver {
       return;
     }
 
-    // Get the strategy implementation
-    const strategyImpl = getStrategy(strategy);
+    // Get the strategy implementation. Pass apiBaseUrl so SMART strategy can
+    // wire the Manager heartbeat runner to the campaign REST server.
+    const strategyImpl = getStrategy(strategy, this.config.apiBaseUrl);
 
     // Create execution context
     const context = this.createStrategyContext(decision);

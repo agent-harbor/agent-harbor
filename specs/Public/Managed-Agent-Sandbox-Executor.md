@@ -124,6 +124,26 @@ locally-generated CA. Because the CA is per-sandbox, its trust is
 confined to that sandbox's own trust store and never anchors trust
 for any other environment.
 
+**CA install MUST NOT require root — per-process trust is the default,
+system trust is opt-in.** `install-ca --trust-store system` writes to
+the OS trust store, which **fails on unprivileged CI runners and rootless
+containers** (no write access to `/etc/ssl`, `/usr/local/share/ca-certificates`,
+the macOS System keychain, or the Windows root store) and contradicts the
+"prefer per-process trust over a global store" principle. Therefore the
+**default `--trust-store user`** installs the fresh CA to a **user-writable
+path** (`~/.config/agent-harbor/ca.pem`) and makes the agent's clients trust
+it **per-process**, by exporting the standard CA-bundle env vars into the
+agent process tree (matching
+[LLM-Request-Capture.md § trust injection](LLM-Request-Capture.md)):
+`NODE_EXTRA_CA_CERTS` (Node.js), `SSL_CERT_FILE` + `CURL_CA_BUNDLE`
+(Go/Rust/curl/OpenSSL), and `REQUESTS_CA_BUNDLE` (Python). This needs **no
+elevated privileges** and confines trust to exactly the processes that must
+MITM their own LLM traffic. `--trust-store system` remains available for
+sandboxes that genuinely provide (and want) global trust with the required
+privilege, but it is **never** required for a managed-sandbox attach; a
+conformance test runs `install-ca` as an **unprivileged user** and asserts a
+brokered LLM request succeeds with per-process trust and no root.
+
 ## 3. Lifecycle
 
 ```
@@ -425,8 +445,26 @@ projects: ["acme/billing"]?, label: "my-laptop-codex" }`.
 - `GET /api/v1/users/me/managed-sandbox-tokens` — list tokens by
   label + scope (no token material returned).
 - `DELETE /api/v1/users/me/managed-sandbox-tokens/{id}` — revoke.
-  Effective on the next attach attempt; in-flight sessions
-  finalize normally.
+  **Revocation flags every session attached under this token for
+  termination and proactively tears down its live transport** — it is
+  **not** merely "effective on the next attach." Leaving in-flight
+  sessions to "finalize normally" means a **stolen attach token's live
+  session runs to completion**, exfiltrating and acting for the full
+  session even though the user just revoked. Therefore, on `DELETE`:
+  - the server marks the token `revoked` so **no new attach** succeeds; and
+  - it enumerates the token's **active sessions**, marks them
+    `terminating`, and **proactively drops their QUIC/AHR transport
+    streams** (closing the `exec.agent-harbor.com` connection and any AHR
+    recording stream), failing in-flight work with a terminal
+    `token_revoked` error rather than allowing normal finalize.
+    Propagation is **fail-closed and bounded** (target: sub-second within a
+    region): a session whose owning token can no longer be confirmed valid
+    is suspended, not continued. This mirrors the third-party relay's
+    epoch-bump teardown (see
+    [Third-Party-Web-Integration.md → Revocation and grant epochs](../../platform/specs/Third-Party-Web-Integration.md#revocation-and-grant-epochs)).
+    A regression test revokes a token mid-session and asserts the live
+    session's transport is dropped and its in-flight action fails with
+    `token_revoked` (not a normal completion).
 - `POST /api/v1/users/me/managed-sandbox-tokens/{id}/rotate` —
   rotate; old and new are valid for the
   `rotation_window_seconds` returned at mint time (default 24 h),
@@ -483,11 +521,16 @@ provider_hint = "codex-cloud"
 EOF
 chmod 0600 ~/.config/agent-harbor/managed-sandbox.toml
 ah managed-sandbox install-ca \
-    --trust-store system \
+    --trust-store user \
     --generate-local
-# Generates a FRESH, UNIQUE CA keypair *inside this sandbox* and installs the
-# local cert into the trust store. The AH server does NOT issue or hold this
-# CA's private key (see the security note below).
+# Generates a FRESH, UNIQUE CA keypair *inside this sandbox*. `--trust-store user`
+# (the DEFAULT) writes the cert to the user-writable
+# ~/.config/agent-harbor/ca.pem and exports NODE_EXTRA_CA_CERTS / SSL_CERT_FILE /
+# CURL_CA_BUNDLE / REQUESTS_CA_BUNDLE for the agent process tree — so it works in
+# unprivileged CI/containers with no root. Use `--trust-store system` only where
+# the sandbox actually grants write access to the OS trust store (needs root).
+# The AH server does NOT issue or hold this CA's private key (see the security
+# note below).
 ah managed-sandbox probe --json > /tmp/ah-probe.json
 ```
 

@@ -66,7 +66,15 @@ export type { Runtime };
  * - CUSTOM: User-defined loop modifications
  * - SPEC_WRITING: Focus on specification and design before implementation
  */
-export const Strategy = z.enum(['ONE_OFF', 'PLANNING', 'RESEARCH', 'CUSTOM', 'SPEC_WRITING']);
+export const Strategy = z.enum([
+  'ONE_OFF',
+  'PLANNING',
+  'RESEARCH',
+  'CUSTOM',
+  'SPEC_WRITING',
+  /** Fixed PLANNING loop supervised by Manager heartbeats (M4). */
+  'SMART',
+]);
 export type Strategy = z.infer<typeof Strategy>;
 
 // =============================================================================
@@ -301,6 +309,62 @@ export const LoopConfigSchema = z.object({
    * strategy. Defaults to 8 (production); set to 1 or 2 for testing.
    */
   outerMaxRestarts: z.number().int().nonnegative().optional(),
+
+  /**
+   * Inner per-milestone strategy (Axis B of `ah implement --milestone-strategy`).
+   *
+   * By the time LoopConfig is constructed, `auto` has been resolved by the
+   * caller to either `single` or `backlog` (see `resolveMilestoneStrategy`
+   * in `milestone-strategy.ts`), so this field only accepts the two concrete
+   * values. Defaults to `single` (one implementer session, identical to the
+   * pre-M3 behavior) so existing callers need no change.
+   */
+  milestoneStrategy: z.enum(['single', 'backlog']).default('single'),
+
+  /**
+   * When `milestoneStrategy='backlog'`, identifies the milestone file and
+   * milestone ID that the curated-backlog loop uses as its backlog source.
+   *
+   * The strategy seeds `.ah/backlog.md` from the milestone's incomplete
+   * deliverables and injects `milestone <ID> from <file-path>` into each
+   * dispatch prompt so sub-agents know to update the milestone file.
+   */
+  milestoneBacklogSource: z
+    .object({
+      /** Absolute path to the .milestones.org file. */
+      filePath: z.string(),
+      /** Milestone ID to use as the backlog source (e.g. 'M3'). */
+      milestoneId: z.string(),
+    })
+    .optional(),
+
+  /**
+   * Enable Manager heartbeat decisions after each implementation phase
+   * (required for the SMART strategy; ignored for PLANNING/CUSTOM/ONE_OFF).
+   *
+   * When true, a Manager LLM turn fires after each implementation session,
+   * reads the implementer's state, and delivers a continue/steer via
+   * `ah session prompt` or answers a parked question via `ah feedback respond`.
+   *
+   * @see specs/Public/Adaptive-Execution-Loops.milestones.org M4
+   * @see ah-lib/agents/manager/Heartbeat-Decision.md
+   */
+  managerHeartbeatEnabled: z.boolean().default(false),
+
+  /**
+   * Effective autonomy bias for the Manager heartbeat (0.0–1.0).
+   *
+   * Higher values allow more autonomous decisions (product calls, answering
+   * parked questions). The system computes a per-request bias that grows with
+   * elapsed time; this value serves as the baseline cap.
+   */
+  managerAutonomyBias: z.number().min(0).max(1).default(0.5),
+
+  /**
+   * Absolute path to the project's spec root, injected into Manager heartbeat
+   * prompts as `{{SPEC_ROOT}}` so the Manager can read authoritative requirements.
+   */
+  managerSpecRoot: z.string().optional(),
 
   /**
    * When true, the loop driver bypasses the agent-harbor daemon entirely

@@ -279,10 +279,10 @@ impl ImplementArgs {
                 return self.run_agentic(&path, repo_root);
             }
             LoopMode::Smart => {
-                anyhow::bail!(
-                    "--loop=smart is not yet implemented (milestone M4). Use --loop=rigid \
-                     (default) or --loop=agentic."
-                );
+                // M4: fixed PLANNING loop supervised by Manager heartbeats.
+                // Delegates to the TypeScript loop driver with --strategy SMART,
+                // which runs SmartLoopStrategy (PlanningStrategy + Manager
+                // heartbeat after each implementation phase).
             }
             LoopMode::Program => {
                 anyhow::bail!(
@@ -321,11 +321,29 @@ impl ImplementArgs {
             path.display()
         );
 
+        // Extract the first selected milestone's ID and complexity for the
+        // inner-strategy resolution (auto → single|backlog).
+        let first = selected.first();
+        let first_milestone_id = first.map(|m| m.id.as_str());
+        let first_milestone_complexity = first.and_then(|m| {
+            if m.complexity.is_empty() {
+                None
+            } else {
+                Some(m.complexity.as_str())
+            }
+        });
+
         // Ensure a REST API server is available (auto-start one if needed)
         let (api_url, server_process) = self.ensure_server()?;
 
         let result = match self.mode.as_str() {
-            "opaque" => self.invoke_loop_driver(&path, self.milestones.as_deref(), &api_url),
+            "opaque" => self.invoke_loop_driver(
+                &path,
+                self.milestones.as_deref(),
+                &api_url,
+                first_milestone_id,
+                first_milestone_complexity,
+            ),
             "transparent" => {
                 let workspace_dir = self.setup_transparent_workspace(repo_root)?;
                 println!(
@@ -337,6 +355,8 @@ impl ImplementArgs {
                     &path,
                     self.milestones.as_deref(),
                     &api_url,
+                    first_milestone_id,
+                    first_milestone_complexity,
                 )
             }
             other => {
@@ -361,9 +381,7 @@ impl ImplementArgs {
     /// Execution is in-place, no-sandbox — the supervising agent operates on the
     /// real working copy, exactly as the driver prompt states.
     fn run_agentic(&self, milestones_path: &Path, repo_root: &Path) -> anyhow::Result<()> {
-        let workspace = repo_root
-            .canonicalize()
-            .unwrap_or_else(|_| repo_root.to_path_buf());
+        let workspace = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
         let milestone_abs =
             milestones_path.canonicalize().unwrap_or_else(|_| milestones_path.to_path_buf());
 
@@ -408,8 +426,9 @@ impl ImplementArgs {
         if let Some(parent) = prompt_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        std::fs::write(&prompt_path, &prompt)
-            .with_context(|| format!("failed to write driver prompt to {}", prompt_path.display()))?;
+        std::fs::write(&prompt_path, &prompt).with_context(|| {
+            format!("failed to write driver prompt to {}", prompt_path.display())
+        })?;
 
         // Ensure a dedicated campaign REST server exists and export its URL to
         // the supervisor as `AH_REMOTE_SERVER`. Without this, the supervisor's
@@ -459,10 +478,9 @@ impl ImplementArgs {
             }
         }
 
-        let status =
-            cmd.status().map_err(|e| {
-                anyhow::anyhow!("Failed to launch agentic supervisor ({}): {e}", self.agent)
-            });
+        let status = cmd.status().map_err(|e| {
+            anyhow::anyhow!("Failed to launch agentic supervisor ({}): {e}", self.agent)
+        });
 
         // Tear down the campaign server we own (if any) regardless of outcome.
         if let Some(mut child) = campaign_server {
@@ -486,9 +504,18 @@ impl ImplementArgs {
         milestones_path: &Path,
         selected_milestones: Option<&str>,
         api_url: &str,
+        milestone_id: Option<&str>,
+        milestone_complexity: Option<&str>,
     ) -> anyhow::Result<()> {
         let driver_path = Self::resolve_driver_path()?;
-        self.invoke_loop_driver_from(&driver_path, milestones_path, selected_milestones, api_url)
+        self.invoke_loop_driver_from(
+            &driver_path,
+            milestones_path,
+            selected_milestones,
+            api_url,
+            milestone_id,
+            milestone_complexity,
+        )
     }
 
     /// Invoke the loop driver from a specific directory.
@@ -498,6 +525,8 @@ impl ImplementArgs {
         milestones_path: &Path,
         selected_milestones: Option<&str>,
         api_url: &str,
+        milestone_id: Option<&str>,
+        milestone_complexity: Option<&str>,
     ) -> anyhow::Result<()> {
         let cli_js = driver_dir.join("dist/cli.js");
         if !cli_js.exists() {
@@ -510,7 +539,11 @@ impl ImplementArgs {
         // Operator guidance only applies to a single-milestone run (the analogue
         // of a sub-agent brief); it is ignored for ranges / whole-plan runs.
         let is_single = selected_milestones.is_some_and(|s| !s.contains('-'));
-        let guidance = if is_single { self.guidance.as_deref() } else { None };
+        let guidance = if is_single {
+            self.guidance.as_deref()
+        } else {
+            None
+        };
 
         let args = build_loop_driver_args(
             driver_dir,
@@ -524,6 +557,10 @@ impl ImplementArgs {
             self.max_retries,
             self.timeout,
             guidance,
+            self.milestone_strategy,
+            milestone_id,
+            milestone_complexity,
+            self.loop_mode,
         );
 
         // args[0] is the cli.js path; the rest are the loop-driver arguments.
@@ -675,11 +712,7 @@ fn inherited_campaign_server_url() -> Option<String> {
     std::env::var(CAMPAIGN_SERVER_ENV)
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var(CAMPAIGN_SERVER_ENV_ALT)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
+        .or_else(|| std::env::var(CAMPAIGN_SERVER_ENV_ALT).ok().filter(|s| !s.trim().is_empty()))
 }
 
 /// Find an available TCP port by binding to port 0 and reading back the
@@ -1297,6 +1330,16 @@ fn build_agentic_launch_args(
 /// `--working-copy-mode`, and `--no-sandbox` is emitted when the operator
 /// requested it, so the execution mode is stated end-to-end rather than
 /// relied upon as a default.
+///
+/// When `milestone_strategy` is `Backlog` (or `Auto` on a `large` complexity
+/// milestone), the TypeScript strategy switches from `PLANNING` to `CUSTOM`
+/// and `--milestone-strategy backlog` + `--milestone-id <id>` are appended.
+/// `Single` (and `Auto` resolving to `single`) preserves today's behavior.
+///
+/// When `loop_mode` is `Smart`, the TypeScript outer strategy is always
+/// `SMART` (the fixed PLANNING loop + Manager heartbeats); the
+/// `milestone_strategy` inner-strategy flags are still emitted when
+/// applicable so the smart loop respects the backlog preference.
 #[allow(clippy::too_many_arguments)]
 fn build_loop_driver_args(
     driver_dir: &Path,
@@ -1310,7 +1353,19 @@ fn build_loop_driver_args(
     max_retries: Option<u32>,
     timeout_ms: u64,
     guidance: Option<&str>,
+    milestone_strategy: MilestoneStrategy,
+    milestone_id: Option<&str>,
+    milestone_complexity: Option<&str>,
+    loop_mode: LoopMode,
 ) -> Vec<String> {
+    // Resolve the effective inner strategy so the TypeScript driver sees a
+    // concrete choice, never `auto`.
+    let use_backlog = match milestone_strategy {
+        MilestoneStrategy::Single => false,
+        MilestoneStrategy::Backlog => true,
+        MilestoneStrategy::Auto => milestone_complexity == Some("large"),
+    };
+
     // The cli.js path is forwarded verbatim to `node`, which accepts
     // forward-slash paths on every platform. Normalize the separator so the
     // produced argv is deterministic regardless of host OS.
@@ -1324,12 +1379,22 @@ fn build_loop_driver_args(
         milestones_path.display().to_string(),
     ];
 
-    // The loop driver's milestone-execution path is the PLANNING strategy: when
-    // a status file is present it loads it and drives each incomplete milestone
-    // through implementation → coordination → review. This is a required option
-    // on the driver's `run` command, so it must be stated explicitly.
+    // Outer TypeScript strategy:
+    //   smart → SMART (planning loop with Manager heartbeats after each impl phase)
+    //   single (or auto→single) → PLANNING (one implementer session per milestone)
+    //   backlog (or auto→backlog) → CUSTOM (curated-backlog sub-agent loop)
+    let ts_strategy = match loop_mode {
+        LoopMode::Smart => "SMART",
+        _ => {
+            if use_backlog {
+                "CUSTOM"
+            } else {
+                "PLANNING"
+            }
+        }
+    };
     args.push("--strategy".to_string());
-    args.push("PLANNING".to_string());
+    args.push(ts_strategy.to_string());
 
     // The driver's `run` command requires a top-level `--prompt`. Per
     // `specs/Public/Implementation-Agent.md` the inner agent's task is simply to
@@ -1394,6 +1459,18 @@ fn build_loop_driver_args(
     if let Some(n) = max_retries {
         args.push("--max-iterations".to_string());
         args.push(n.to_string());
+    }
+
+    // For the backlog inner strategy, tell the TypeScript CLI which milestone
+    // to use as the backlog source. Without `--milestone-id`, the TypeScript
+    // driver falls back to the first incomplete milestone in the status file.
+    if use_backlog {
+        args.push("--milestone-strategy".to_string());
+        args.push("backlog".to_string());
+        if let Some(id) = milestone_id {
+            args.push("--milestone-id".to_string());
+            args.push(id.to_string());
+        }
     }
 
     args
@@ -1638,6 +1715,10 @@ mod tests {
             None,
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         // No selector: strategy + a spec-pointer prompt are always emitted; no
         // `--milestones` flag (the driver has no such option).
@@ -1681,6 +1762,10 @@ mod tests {
             None,
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         assert_eq!(
             args,
@@ -1728,6 +1813,10 @@ mod tests {
             None,
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         assert_eq!(
             args,
@@ -1775,6 +1864,10 @@ mod tests {
             Some(3),
             7_200_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         let pos = args.iter().position(|a| a == "--timeout").expect("must emit --timeout");
         assert_eq!(args[pos + 1], "7200000");
@@ -1799,6 +1892,10 @@ mod tests {
             Some(3),
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         assert_eq!(
             args,
@@ -1842,6 +1939,10 @@ mod tests {
             None,
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         assert!(
             !args.iter().any(|a| a == "--max-iterations"),
@@ -1870,6 +1971,10 @@ mod tests {
             Some(3),
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
 
         // --strategy PLANNING present
@@ -1961,6 +2066,10 @@ mod tests {
             None,
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
 
         assert!(args.windows(2).any(|pair| pair == ["--agent", "grok"]));
@@ -2423,6 +2532,10 @@ mod tests {
             None,
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
 
         // Verify --api-url is present and carries the /api/v1-normalized base
@@ -2465,6 +2578,10 @@ mod tests {
             Some(3),
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         let pos = args.iter().position(|a| a == "--model").expect("must emit --model");
         assert_eq!(args[pos + 1], "gpt-5.4");
@@ -2664,6 +2781,10 @@ mod tests {
             None,
             600_000,
             None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         assert!(rigid.iter().any(|a| a == "PLANNING"));
         assert!(!rigid.iter().any(|a| a.contains("Additional guidance")));
@@ -2681,21 +2802,231 @@ mod tests {
             None,
             600_000,
             Some("focus on the gate"),
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
         );
         assert!(guided.iter().any(|a| a.contains("focus on the gate")));
 
         // --loop=agentic renders the driver prompt pointed at the milestone file.
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        if repo_root
-            .join("ah-lib/workflows/subagent-milestone-execution.md")
-            .exists()
-        {
+        if repo_root.join("ah-lib/workflows/subagent-milestone-execution.md").exists() {
             let ms = repo_root.join("specs/Public/Adaptive-Execution-Loops.milestones.org");
             let prompt = render_agentic_driver_prompt(&repo_root, &ms, &repo_root).unwrap();
             assert!(prompt.contains(&ms.display().to_string()));
             assert!(prompt.contains("ah implement"));
             assert!(prompt.contains("ah review"));
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Milestone-strategy wiring: backlog / auto (M3)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_backlog_strategy_emits_custom_strategy_and_milestone_flags() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        // --milestone-strategy backlog → CUSTOM + --milestone-strategy backlog +
+        // --milestone-id when an ID is supplied.
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M3"),
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+            MilestoneStrategy::Backlog,
+            Some("M3"),
+            None, // complexity unused for explicit Backlog
+            LoopMode::Rigid,
+        );
+
+        let strat_pos = args.iter().position(|a| a == "--strategy").expect("--strategy");
+        assert_eq!(
+            args[strat_pos + 1],
+            "CUSTOM",
+            "backlog must use CUSTOM driver strategy"
+        );
+
+        assert!(
+            args.windows(2).any(|p| p == ["--milestone-strategy", "backlog"]),
+            "must emit --milestone-strategy backlog"
+        );
+        assert!(
+            args.windows(2).any(|p| p == ["--milestone-id", "M3"]),
+            "must emit --milestone-id M3"
+        );
+    }
+
+    #[test]
+    fn test_auto_strategy_selects_backlog_for_large_complexity() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M3"),
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+            MilestoneStrategy::Auto,
+            Some("M3"),
+            Some("large"),
+            LoopMode::Rigid,
+        );
+
+        let strat_pos = args.iter().position(|a| a == "--strategy").expect("--strategy");
+        assert_eq!(args[strat_pos + 1], "CUSTOM");
+        assert!(args.windows(2).any(|p| p == ["--milestone-strategy", "backlog"]));
+    }
+
+    #[test]
+    fn test_auto_strategy_selects_single_for_non_large_complexity() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        for (complexity, label) in [
+            (Some("small"), "small"),
+            (Some("medium"), "medium"),
+            (None, "absent"),
+        ] {
+            let args = build_loop_driver_args(
+                driver_dir,
+                milestones_path,
+                Some("M3"),
+                "claude",
+                None,
+                "http://127.0.0.1:3001",
+                ah_fs_snapshots::WorkingCopyMode::InPlace,
+                false,
+                None,
+                600_000,
+                None,
+                MilestoneStrategy::Auto,
+                Some("M3"),
+                complexity,
+                LoopMode::Rigid,
+            );
+
+            let strat_pos = args.iter().position(|a| a == "--strategy").expect("--strategy");
+            assert_eq!(
+                args[strat_pos + 1],
+                "PLANNING",
+                "auto with {label} complexity should use PLANNING (single)"
+            );
+            assert!(
+                !args.iter().any(|a| a == "--milestone-strategy"),
+                "auto with {label} complexity must not emit --milestone-strategy"
+            );
+        }
+    }
+
+    #[test]
+    fn test_single_strategy_behavior_unchanged() {
+        // Regression: MilestoneStrategy::Single must produce exactly the same
+        // args as the pre-M3 baseline (no --milestone-strategy flag, PLANNING
+        // strategy, identical arg order).
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            None,
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Rigid,
+        );
+
+        let strat_pos = args.iter().position(|a| a == "--strategy").expect("--strategy");
+        assert_eq!(args[strat_pos + 1], "PLANNING");
+        assert!(
+            !args.iter().any(|a| a == "--milestone-strategy"),
+            "Single must not emit --milestone-strategy"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--milestone-id"),
+            "Single must not emit --milestone-id"
+        );
+    }
+
+    #[test]
+    fn test_smart_loop_mode_emits_smart_strategy() {
+        // --loop smart must emit --strategy SMART regardless of milestone-strategy.
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            None,
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            LoopMode::Smart,
+        );
+        let strat_pos = args.iter().position(|a| a == "--strategy").expect("--strategy");
+        assert_eq!(
+            args[strat_pos + 1],
+            "SMART",
+            "--loop smart must use SMART driver strategy"
+        );
+
+        // SMART overrides even Backlog/CUSTOM preference.
+        let args_backlog = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M3"),
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+            MilestoneStrategy::Backlog,
+            Some("M3"),
+            None,
+            LoopMode::Smart,
+        );
+        let strat_pos2 = args_backlog.iter().position(|a| a == "--strategy").expect("--strategy");
+        assert_eq!(
+            args_backlog[strat_pos2 + 1],
+            "SMART",
+            "--loop smart overrides backlog strategy"
+        );
     }
 
     #[test]

@@ -392,10 +392,41 @@ fully-trusted, non-third-party local context and is never used for a
 third-party-reachable agent.
 
 A Manager Agent cannot mint additional tokens. M19 mints only the
-manager's task-scoped token. Narrower per-sub-session SDK tokens for
-implementation/reviewer/etc. sessions are future work; those tokens
-will allow reading milestone/context state without granting session
-spawn, notifications, or loop-driver privileges.
+manager's task-scoped token. **But the sub-sessions it spawns inherit
+the same `AH_SDK_SOCK` / supervisor endpoint** — so without a
+capability check, a **prompt-injected implementer/reviewer session could
+call `spawnSession`, `channels.notify`, or `writeLoopState`** and drive
+the whole task (spawn fan-out, spoof user notifications, corrupt the
+loop-driver state) even though only the Manager is meant to orchestrate.
+Deferring narrower per-sub-session tokens to "future work" is therefore
+**not acceptable**: the privilege split is enforced **now**, at the
+supervisor/API layer, independent of token minting.
+
+**Role-gated capabilities (enforced now, not future work).** Every SDK
+call carries the caller session's **role** (attached server-side by the
+supervisor from the session identity — `SO_PEERCRED`-authenticated peer
+or the DPoP/mTLS-signed request — **never** a client-supplied value). The
+supervisor **and** the API authorization middleware **reject** the
+following orchestration capabilities unless the caller's role ∈
+`{manager, supervisor}`:
+
+- `spawnSession` — only a manager/supervisor may spawn sub-sessions;
+- `channels.notify` — only a manager/supervisor may emit user
+  notifications (an implementer must not spoof the user's channel);
+- `writeLoopState` — only a manager/supervisor may mutate loop-driver
+  state (`readLoopState` remains available to sub-sessions).
+
+An implementer/reviewer/coordinator/research session calling any of these
+gets a terminal `role_forbidden` error at **both** layers (the supervisor
+drops it before it reaches the API, and the API re-checks so a direct
+call cannot bypass the supervisor). The check is **role-based and
+in-force in M19**, regardless of whether per-sub-session tokens exist yet;
+narrower per-sub-session **tokens** remain a later refinement, but the
+**capability gate does not wait for them**. Conformance: a prompt-injected
+`implementation` session that inherited `AH_SDK_SOCK` and calls
+`spawnSession` / `channels.notify` / `writeLoopState` MUST be rejected
+with `role_forbidden` at the supervisor and again at the API; a `manager`
+caller succeeds.
 
 Multi-tenant isolation is mandatory:
 `AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint
@@ -566,7 +597,13 @@ debugging any REST client.
 version and the list of capabilities the holder is permitted to call.
 This lets the language wrappers fail fast on calls that aren't
 supported by the deployment (e.g. a self-hosted server without
-managed channels disables `channels.notify`).
+managed channels disables `channels.notify`). **The returned list is
+also role-filtered** (per the role-gated capabilities above): for a
+caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
+`channels.notify`, and `writeLoopState` are **omitted** from
+`capabilities`, so a well-behaved wrapper never offers them — but the
+server still enforces the gate on the wire (the discovery list is a
+convenience, not the boundary).
 
 ```json
 {

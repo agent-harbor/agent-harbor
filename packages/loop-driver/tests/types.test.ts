@@ -110,7 +110,8 @@ describe('Strategy enum', () => {
     expect(strategies).toContain('RESEARCH');
     expect(strategies).toContain('CUSTOM');
     expect(strategies).toContain('SPEC_WRITING');
-    expect(strategies).toHaveLength(5);
+    expect(strategies).toContain('SMART');
+    expect(strategies).toHaveLength(6);
   });
 
   it('validates valid strategies', () => {

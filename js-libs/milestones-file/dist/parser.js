@@ -185,6 +185,17 @@ function asMilestoneStatus(status) {
     const leading = (status ?? 'planned').trim().split(/\s+/)[0] ?? 'planned';
     return leading;
 }
+function asMilestoneComplexity(complexity) {
+    const normalized = complexity?.trim().toLowerCase();
+    switch (normalized) {
+        case 'small':
+        case 'medium':
+        case 'large':
+            return normalized;
+        default:
+            return undefined;
+    }
+}
 function sectionRawContent(content, section) {
     const startLine = section.position?.start.line;
     const endLine = section.position?.end.line;
@@ -621,6 +632,10 @@ function parseMilestonesSection(section) {
         };
         if (props['depends_on']) {
             milestone.dependsOn = props['depends_on'];
+        }
+        const complexity = asMilestoneComplexity(props['complexity']);
+        if (complexity !== undefined) {
+            milestone.complexity = complexity;
         }
         milestones.push(milestone);
     }

@@ -72,8 +72,10 @@ const AGENT_OUTPUTS_RELATIVE_DIR = '.ah/loop-state/agent-outputs';
 
 /**
  * Result from a single phase execution.
+ *
+ * Exported so SmartLoopStrategy can reference it in the onAfterImplementationPhase hook.
  */
-interface PhaseResult {
+export interface PhaseResult {
   success: boolean;
   sessionId: string;
   status: string;
@@ -596,6 +598,28 @@ export class PlanningStrategy implements ExecutionStrategy {
   }
 
   /**
+   * Hook fired after each implementation phase, before coordination.
+   *
+   * Base implementation is a no-op (PLANNING strategy behavior is unchanged).
+   * SmartLoopStrategy overrides this to run the Manager heartbeat decision,
+   * delivering a continue/steer via `ah session prompt` or answering a parked
+   * question via `ah feedback respond`.
+   *
+   * Any error thrown here is caught by the caller and logged as non-fatal so
+   * a heartbeat failure never blocks the implementation loop.
+   *
+   * @see specs/Public/Adaptive-Execution-Loops.milestones.org M4
+   */
+
+  protected async onAfterImplementationPhase(
+    _context: StrategyExecutionContext,
+    _implResult: PhaseResult,
+    _milestone: Milestone,
+  ): Promise<void> {
+    // no-op for PLANNING; SmartLoopStrategy overrides
+  }
+
+  /**
    * Executes the main 4-step loop.
    *
    * @param context - Strategy execution context
@@ -694,6 +718,18 @@ export class PlanningStrategy implements ExecutionStrategy {
       if (!implResult.success) {
         log(`Implementation phase failed: ${implResult.error}`);
         // Continue to coordinator to assess the situation
+      }
+
+      // Smart-loop hook (M4): Manager heartbeat fires here when the strategy
+      // overrides onAfterImplementationPhase (e.g. SmartLoopStrategy). The
+      // base PlanningStrategy no-op keeps PLANNING behavior identical.
+      try {
+        await this.onAfterImplementationPhase(context, implResult, currentMilestone);
+      } catch (err) {
+        log(
+          `Manager heartbeat failed (non-fatal, loop continues): ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+        );
       }
 
       // Process meta-review (Enhancement 3) — best-effort, non-fatal.

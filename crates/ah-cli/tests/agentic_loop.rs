@@ -177,7 +177,11 @@ fn milestone_complete_gate_blocks_incomplete_and_closes_complete() {
         "gate must close M1: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(status_of(&file, "M1"), "completed", "M1 flipped to completed");
+    assert_eq!(
+        status_of(&file, "M1"),
+        "completed",
+        "M1 flipped to completed"
+    );
     assert_eq!(status_of(&file, "M2"), "planned", "M2 untouched");
 }
 
@@ -263,7 +267,11 @@ fn agentic_loop_completes_fixture() {
             "gate should close {id}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(status_of(&file, id), "completed", "{id} closed via the gate");
+        assert_eq!(
+            status_of(&file, id),
+            "completed",
+            "{id} closed via the gate"
+        );
     }
 
     // Campaign complete: no incomplete milestones remain.
